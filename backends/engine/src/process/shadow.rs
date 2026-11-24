@@ -5,28 +5,30 @@
 //! (`ranks::load_ranks(..., Backing::Shadow)` + `ranks::open_shadow_ranks` +
 //! `StepRunner::profile_shadow_model`/`remodel_shadow`), substituting only orthogonal resource
 //! policies: zero-copy read-only weights (`WeightStore::new_readonly`, `0 B` extra weight HBM),
-//! tiny private local KV (`LocalStorage`, `slots = 2`), a single local eager scratch buffer
-//! (`Storage::linear`), two deterministic probe buckets (`prefill(min(64, max_model_len))` and
-//! `decode(1)`), and **no CUDA graphs**. Every parallel topology the engine supports (TP, PP,
-//! EP/expert union, DP, SP, NVLS multicast, multimodal) works identically with zero duplicated
-//! bootstrap logic.
+//! tiny private local KV (`LocalStorage`, up to 2 active probe slots with interleaved
+//! non-contiguous physical pages), a single local eager scratch buffer (`Storage::linear`),
+//! deterministic multi-shape probe buckets (`prefill(128)`, `prefill(64)`, `decode(1)`, and
+//! `decode(2)` when batched decode is configured), and **no CUDA graphs**. Every parallel topology
+//! the engine supports (TP, PP, EP/expert union, DP, SP, NVLS multicast, multimodal) works
+//! identically with zero duplicated bootstrap logic.
 //!
 //! On every kernel/model hot-update `Prepare`, before the live serving engine touches any
 //! candidate `.cubin`, KV cache segment, or CUDA graph:
 //!
 //! 1. The shadow compiles/loads only the changed/missing modules (populating the shared disk
 //!    compile cache so the live engine subsequently hits cache with zero double compilation) and
-//!    runs `prefill -> decode` back-to-back in continuous eager mode (zero intermediate host syncs
-//!    so hardware PDL overlap fires identically to production).
+//!    runs a continuous multi-step eager probe suite covering multi-page prefill, chunked prefill
+//!    continuation past sliding-window boundaries, multi-step autoregressive `BS=1` decode across
+//!    page boundaries, and heterogeneous-length `BS=2` batched decode.
 //! 2. A two-phase watchdog enforces Phase 1 (compile/load) and Phase 2 (strict GPU forward bound)
 //!    on the parent side; on hang, illegal instruction (`715`), illegal memory access (`700`), or
 //!    process crash, the parent `SIGKILL`s only the shadow's process group, spawns a clean
 //!    replacement shadow asynchronously in the background, and fails `Prepare` with zero impact on
 //!    the live serving engine.
-//! 3. Numerical accuracy is judged end-to-end against cached per-rank baseline logits (~50-150 ms
-//!    per update). Only when divergence exceeds `compare_tolerance` or produces non-finite values
-//!    does the healthy shadow lazily run an on-demand per-operator [`ops::Comparison`] diagnostic
-//!    to pinpoint the diverging operator.
+//! 3. Numerical accuracy and finiteness are judged end-to-end across every probe step and batch
+//!    row against cached per-rank baseline logits (~150-250 ms per update). Only when divergence
+//!    exceeds `compare_tolerance` or produces non-finite values does the healthy shadow lazily run
+//!    an on-demand per-operator [`ops::Comparison`] diagnostic on the failing step.
 //! 4. On `Commit`, the shadow promotes the staged candidate and its probe outputs to the new
 //!    baseline in `0 ms`.
 
@@ -72,17 +74,31 @@ use crate::runner::step::StepRunner;
 /// it never collides with live engine launch IDs (`1, 2, ...`).
 pub(crate) const SHADOW_ENGINE_ID: u64 = u64::MAX - 1;
 
-/// Maximum tokens used for the shadow's deterministic prefill probe bucket.
-const PROBE_PREFILL_TOKENS: u32 = 64;
+/// First-chunk prefill length for the multi-shape shadow probe (2 full 64-token KV pages,
+/// exercising multi-tile `tokens >= 128` GEMM kernels).
+const PROBE_PREFILL_CHUNK1: u32 = 128;
 
-/// Top-k candidates extracted per probe step for the `agreement` probe (`Model::forward`).
+/// Continuation and second-slot prefill length (1 full 64-token KV page, exercising `< 128`
+/// prefill paths and chunked continuation with `cache_len > 0` past `sliding_window = 128`).
+const PROBE_PREFILL_CHUNK2: u32 = 64;
+
+/// Consecutive autoregressive `BS=1` decode steps executed on slot 1 (crosses KV page boundaries
+/// and exercises 16 distinct hidden states / MoE routings to catch intra-CTA races and drift).
+const PROBE_DECODE_BS1_STEPS: u32 = 16;
+
+/// Consecutive heterogeneous-length `BS=2` batched decode steps executed across slots 1 & 2 when
+/// the deployment configures batched decode (`rows >= 2`).
+const PROBE_DECODE_BS2_STEPS: u32 = 4;
+
+/// Top-k candidates extracted per probe row for the `agreement` probe (`Model::forward`).
 const AGREEMENT_TOP_K: usize = 5;
 
 /// Phase 1 timeout covering initial shadow warm-up and candidate compilation/module loading.
 const COMPILE_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Minimum Phase 2 timeout for the 2-step GPU forward execution watchdog.
-const MIN_GPU_TIMEOUT: Duration = Duration::from_secs(30);
+/// Minimum Phase 2 timeout for the GPU forward execution watchdog so configured `compare_timeout`
+/// values down to `10s` take effect without clamping.
+const MIN_GPU_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum trailing stderr bytes retained from the shadow child for failure diagnostics.
 const STDERR_TAIL_LIMIT: usize = 64 * 1024;
@@ -720,13 +736,34 @@ impl Budget for ShadowBudget {
     }
 }
 
-/// Per-rank host probe outputs cached from a 2-step (`prefill` + `decode`) eager forward.
+/// One step's host probe outputs: greedy token IDs (`[rows]`) and flattened logits (`[rows * V]`).
+#[derive(Clone)]
+struct StepProbeOutput {
+    rows: usize,
+    chosen: Vec<u32>,
+    logits: Vec<f32>,
+}
+
+/// Per-rank host probe outputs cached across every step in [`ProbePlan`].
 #[derive(Clone)]
 struct RankProbeOutputs {
-    prefill_chosen: u32,
-    prefill_logits: Vec<f32>,
-    decode_chosen: u32,
-    decode_logits: Vec<f32>,
+    steps: Vec<StepProbeOutput>,
+}
+
+/// One deterministic step in the shadow's continuous eager probe suite.
+struct ProbeStep {
+    label: String,
+    bucket_idx: usize,
+    cols: Columns,
+}
+
+/// Complete deterministic multi-shape, multi-step probe suite built once at shadow startup.
+struct ProbePlan {
+    active_slots: u32,
+    pages_per_slot: u32,
+    prefill_tokens: u32,
+    buckets: Vec<Bucket>,
+    steps: Vec<ProbeStep>,
 }
 
 /// One rank's persistent resident shadow state, built directly by `ranks::load_ranks` +
@@ -824,7 +861,7 @@ pub(crate) fn run_shadow_worker(spec_fd: RawFd, ipc_fd: RawFd) -> Result<()> {
         &ShadowFrame::Ready {
             init_ms: started.elapsed().as_millis() as u64,
             ranks: session.ranks.len(),
-            prefill_tokens: session.prefill_bucket.tokens,
+            prefill_tokens: session.plan.prefill_tokens,
         },
     )?;
 
@@ -874,10 +911,7 @@ pub(crate) fn run_shadow_worker(spec_fd: RawFd, ipc_fd: RawFd) -> Result<()> {
 struct ShadowSession {
     compiler: Arc<crate::modules::kernels::Compiler>,
     ranks: Vec<ShadowRank>,
-    prefill_bucket: Bucket,
-    decode_bucket: Bucket,
-    prefill_cols: Columns,
-    decode_cols: Columns,
+    plan: ProbePlan,
     staged: Option<(u64, Arc<ops::compute::Sources>, Vec<StagedRank>)>,
 }
 
@@ -906,17 +940,20 @@ impl ShadowSession {
             .iter()
             .find(|b| b.is_decode())
             .map_or(Cow::Borrowed("decode"), |b| b.function.clone());
-        let prefill_tokens = launch
-            .engine_config
-            .model
-            .max_model_len
-            .min(PROBE_PREFILL_TOKENS)
-            .max(1);
-        let prefill_bucket = Bucket::step(prefill_fn, StepMode::PREFILL_GREEDY, 1, prefill_tokens);
-        let decode_bucket = Bucket::step(decode_fn, StepMode::DECODE_GREEDY, 1, 1);
+        let max_kv_len = launch.engine_config.model.max_model_len;
+        let has_batch_decode = base_runner
+            .buckets()
+            .iter()
+            .any(|b| b.is_decode() && b.rows >= 2);
+        let (active_slots, probe_buckets) = ProbePlan::layout_buckets(
+            max_kv_len,
+            prefill_fn.clone(),
+            decode_fn.clone(),
+            has_batch_decode,
+        );
 
-        // Preserve any expert-union join bucket alongside the 2 deterministic probe buckets.
-        let mut bucket_list = vec![prefill_bucket.clone(), decode_bucket.clone()];
+        // Preserve any expert-union join bucket alongside the deterministic probe buckets.
+        let mut bucket_list = probe_buckets;
         for b in base_runner.buckets().iter() {
             if b.is_expert_join() {
                 bucket_list.push(b.clone());
@@ -927,7 +964,10 @@ impl ShadowSession {
         let model_runners: Vec<ModelRunner> = base_runner
             .ranks()?
             .into_iter()
-            .map(|mr| mr.with_slots(2).with_buckets(shadow_buckets.clone()))
+            .map(|mr| {
+                mr.with_slots(active_slots + 1)
+                    .with_buckets(shadow_buckets.clone())
+            })
             .collect();
         if model_runners.is_empty() {
             bail!("no local ranks selected for resident shadow sandbox");
@@ -955,15 +995,14 @@ impl ShadowSession {
         let drafts = launch.engine_config.speculative.num_draft_tokens;
         let state_blocks_count = crate::batch::cache::state_blocks(drafts);
         let page_size = loaded[0].model_runner.page_tokens();
-        let max_kv_len = launch.engine_config.model.max_model_len;
         let vocabulary = loaded[0].text()?.model.vocabulary();
-        let (prefill_cols, decode_cols) = build_probe_columns(
-            prefill_tokens,
-            vocabulary,
-            page_size,
+        let plan = ProbePlan::build(
             max_kv_len,
-            prefill_bucket.function.clone(),
-            decode_bucket.function.clone(),
+            page_size,
+            vocabulary,
+            prefill_fn,
+            decode_fn,
+            has_batch_decode,
         );
 
         let mut ranks = Vec::with_capacity(loaded.len());
@@ -976,10 +1015,12 @@ impl ShadowSession {
             let Loaded::Text(text) = rank.loaded;
             let runner = text.runner.context("shadow rank missing opened runner")?;
             let layout = Arc::clone(service::lock(&text.cache).layout());
-            let pages_needed = (prefill_tokens + 1)
-                .div_ceil(rank.model_runner.page_tokens())
-                .max(2);
-            let mut tables = setup_probe_block_tables(&layout, pages_needed, state_blocks_count)?;
+            let mut tables = setup_probe_block_tables(
+                &layout,
+                plan.active_slots,
+                plan.pages_per_slot,
+                state_blocks_count,
+            )?;
             service::lock(&text.cache).apply(&tables.take_changes(), Some(&mem.stream))?;
             mem.stream.synchronize()?;
 
@@ -1003,14 +1044,7 @@ impl ShadowSession {
         }
 
         // Compute and cache the serving baseline outputs across all ranks concurrently.
-        let baselines = run_probe_all(
-            &mut ranks,
-            None,
-            &prefill_bucket,
-            &decode_bucket,
-            &prefill_cols,
-            &decode_cols,
-        )?;
+        let baselines = run_probe_all(&mut ranks, None, &plan)?;
         for (rank, baseline) in ranks.iter_mut().zip(baselines) {
             rank.baseline = baseline;
         }
@@ -1018,10 +1052,7 @@ impl ShadowSession {
         Ok(Self {
             compiler,
             ranks,
-            prefill_bucket,
-            decode_bucket,
-            prefill_cols,
-            decode_cols,
+            plan,
             staged: None,
         })
     }
@@ -1064,7 +1095,8 @@ impl ShadowSession {
             }
 
             if !any_replaced {
-                let (b_chosen, b_cands) = first_agreement(self.ranks.iter().filter_map(|r| r.baseline.as_ref()));
+                let (b_chosen, b_cands) =
+                    first_agreement(self.ranks.iter().filter_map(|r| r.baseline.as_ref()));
                 let staged: Vec<StagedRank> = self
                     .ranks
                     .iter()
@@ -1121,7 +1153,6 @@ impl ShadowSession {
             for rank in &self.ranks {
                 rank.store.release_tables();
             }
-            let probe_buckets = [self.prefill_bucket.clone(), self.decode_bucket.clone()];
             let cleanup_tables = |ranks: &[ShadowRank]| {
                 for r in ranks {
                     r.store.abandon();
@@ -1165,7 +1196,7 @@ impl ShadowSession {
                     candidate_written_layouts,
                 ) = rank
                     .runner
-                    .profile_shadow_model(&meta, &unserved, &probe_buckets)
+                    .profile_shadow_model(&meta, &unserved, &self.plan.buckets)
                     .map_err(|e| {
                         cleanup_tables(&self.ranks);
                         FailedVerify::clean(format!("profiling candidate model: {e:#}"))
@@ -1260,35 +1291,55 @@ impl ShadowSession {
             .map_err(|e| FailedVerify::poisoned(format!("sending Executing frame: {e:#}")))?;
 
         let forward_started = Instant::now();
-        let outputs_per_rank = run_probe_all(
-            &mut self.ranks,
-            Some(&mut prepared),
-            &self.prefill_bucket,
-            &self.decode_bucket,
-            &self.prefill_cols,
-            &self.decode_cols,
-        )
-        .map_err(|e| FailedVerify::poisoned(format!("{e:#}")))?;
+        let outputs_per_rank = run_probe_all(&mut self.ranks, Some(&mut prepared), &self.plan)
+            .map_err(|e| FailedVerify::poisoned(format!("{e:#}")))?;
         let forward_ms = forward_started.elapsed().as_millis() as u64;
 
-        // Compute end-to-end max relative logits difference across ALL logits-producing ranks.
+        // Compute end-to-end max relative logits difference across ALL steps and ALL
+        // logits-producing ranks, locking onto the first non-finite step or worst finite step.
         let mut max_relative_diff = 0.0_f64;
+        let mut worst_step: Option<(usize, f64)> = None;
         for (rank, outputs) in self.ranks.iter().zip(&outputs_per_rank) {
             if let (Some(base), Some(cand)) = (&rank.baseline, outputs) {
-                let d_prefill = relative_diff(&base.prefill_logits, &cand.prefill_logits);
-                let d_decode = relative_diff(&base.decode_logits, &cand.decode_logits);
-                max_relative_diff = combine_diff(max_relative_diff, d_prefill);
-                max_relative_diff = combine_diff(max_relative_diff, d_decode);
+                if base.steps.len() != cand.steps.len() {
+                    max_relative_diff = f64::NAN;
+                    worst_step = Some((0, f64::NAN));
+                    continue;
+                }
+                for (step_idx, (b_step, c_step)) in base.steps.iter().zip(&cand.steps).enumerate() {
+                    let d = relative_diff(&b_step.logits, &c_step.logits);
+                    max_relative_diff = combine_diff(max_relative_diff, d);
+                    let replace = match worst_step {
+                        None => true,
+                        Some((_, prev)) if prev.is_nan() => false,
+                        Some((_, prev)) => d.is_nan() || d > prev,
+                    };
+                    if replace {
+                        worst_step = Some((step_idx, d));
+                    }
+                }
             }
         }
 
-        // On-demand per-operator diagnostic pinpoint ONLY when end-to-end diff fails tolerance or
-        // produces non-finite values.
+        // On-demand diagnostic ONLY when end-to-end diff fails tolerance or produces non-finite
+        // values. Always names the failing probe step even on `Plan::Model` updates where
+        // per-operator diffing is unavailable.
         let diagnostic = if !max_relative_diff.is_finite() || max_relative_diff > compare_tolerance
         {
-            match self.run_diagnostic(&prepared) {
-                Ok(detail) => detail,
-                Err(err) => Some(format!("diagnostic pinpoint failed: {err:#}")),
+            let (target_step, step_diff) = worst_step.unwrap_or((0, max_relative_diff));
+            let step_label = self
+                .plan
+                .steps
+                .get(target_step)
+                .map_or("unknown", |s| s.label.as_str());
+            let summary = format!(
+                "step={step_label} (#{target_step}/{}) diff={step_diff}",
+                self.plan.steps.len()
+            );
+            match self.run_diagnostic(&prepared, target_step) {
+                Ok(Some(detail)) => Some(format!("{summary}; {detail}")),
+                Ok(None) => Some(summary),
+                Err(err) => Some(format!("{summary}; diagnostic pinpoint failed: {err:#}")),
             }
         } else {
             None
@@ -1340,10 +1391,15 @@ impl ShadowSession {
     }
 
     /// Lazily allocates a temporary `ops::Comparison` buffer on each rank to pinpoint which
-    /// changed operator diverged when end-to-end logits exceeded tolerance.
-    fn run_diagnostic(&mut self, prepared: &[PreparedCandidate]) -> Result<Option<String>> {
+    /// changed operator diverged on `target_step` when end-to-end logits exceeded tolerance.
+    fn run_diagnostic(
+        &mut self,
+        prepared: &[PreparedCandidate],
+        target_step: usize,
+    ) -> Result<Option<String>> {
         if prepared.iter().all(|p| p.changed_paths.is_empty())
             || prepared.iter().any(|p| p.replacement.is_some())
+            || target_step >= self.plan.steps.len()
         {
             return Ok(None);
         }
@@ -1375,16 +1431,15 @@ impl ShadowSession {
             }
         }
 
-        let prefill_bucket = &self.prefill_bucket;
-        let decode_bucket = &self.decode_bucket;
-        let prefill_cols = &self.prefill_cols;
-        let decode_cols = &self.decode_cols;
+        let plan = &self.plan;
+        let slot_ids: Vec<u32> = (1..=plan.active_slots).collect();
 
         let results: Vec<Result<(usize, f32)>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(self.ranks.len());
             for (rank, cand) in self.ranks.iter_mut().zip(prepared.iter()) {
                 let kernels = Arc::clone(&cand.kernels);
                 let changed = cand.changed_paths.clone();
+                let slots = &slot_ids;
                 let handle = scope.spawn(move || -> Result<(usize, f32)> {
                     let shadow_bytes = (Forward::graphs(&rank.runner).shadow_peak(0) as usize)
                         .max(16 * 1024 * 1024);
@@ -1395,49 +1450,46 @@ impl ShadowSession {
                     let comparison = Arc::new(Mutex::new(ops::Comparison::new(buf)));
 
                     service::lock(&rank.cache).reset_all_units(&rank.stream)?;
-                    rank.runner.start_probe_slot(prefill_cols, false)?;
+                    rank.runner
+                        .start_probe_slots(&plan.steps[0].cols, slots, false)?;
 
+                    // Replay prefix steps `0..target_step` with baseline kernels so KV cache and
+                    // slot state entering `target_step` match the baseline trajectory exactly.
+                    for prefix in &plan.steps[..target_step] {
+                        let bucket = &plan.buckets[prefix.bucket_idx];
+                        let graphs = Forward::graphs(&rank.runner);
+                        graphs.run_shadow_eager(
+                            &rank.runner,
+                            bucket,
+                            Arc::clone(&rank.kernels),
+                            |block| {
+                                rank.runner
+                                    .probe_inputs(bucket, &prefix.cols, &rank.tables, block)
+                            },
+                            |stream| {
+                                let _ = rank.runner.shadow_forward(bucket)?;
+                                sync_and_check_sticky(stream)
+                            },
+                        )?;
+                    }
+
+                    let target = &plan.steps[target_step];
+                    let bucket = &plan.buckets[target.bucket_idx];
                     let graphs = Forward::graphs(&rank.runner);
-                    let (c0, d0) = graphs.run_shadow_diagnostic(
+                    let (calls, diff) = graphs.run_shadow_diagnostic(
                         &rank.runner,
-                        prefill_bucket,
-                        Arc::clone(&rank.kernels),
-                        Arc::clone(&kernels),
-                        rank.model.packages(),
-                        &changed,
-                        Arc::clone(&comparison),
-                        |block| {
-                            rank.runner.probe_inputs(
-                                prefill_bucket,
-                                prefill_cols,
-                                &rank.tables,
-                                block,
-                            )
-                        },
-                    )?;
-                    let (c1, d1) = graphs.run_shadow_diagnostic(
-                        &rank.runner,
-                        decode_bucket,
+                        bucket,
                         Arc::clone(&rank.kernels),
                         kernels,
                         rank.model.packages(),
                         &changed,
                         comparison,
                         |block| {
-                            rank.runner.probe_inputs(
-                                decode_bucket,
-                                decode_cols,
-                                &rank.tables,
-                                block,
-                            )
+                            rank.runner
+                                .probe_inputs(bucket, &target.cols, &rank.tables, block)
                         },
                     )?;
-                    let max_d = if d0.is_nan() || d1.is_nan() {
-                        f32::NAN
-                    } else {
-                        d0.max(d1)
-                    };
-                    Ok((c0 + c1, max_d))
+                    Ok((calls, diff))
                 });
                 handles.push(handle);
             }
@@ -1516,15 +1568,13 @@ impl ShadowSession {
     }
 }
 
-/// Runs the 2-step continuous eager probe concurrently across every rank in `ranks` (using
-/// `prepared`'s candidate kernels/runners when `Some`, or each rank's baseline when `None`).
+/// Runs the multi-step continuous eager probe suite concurrently across every rank in `ranks`
+/// (using `prepared`'s candidate kernels/runners and baseline teacher-forcing when `Some`, or
+/// each rank's free-running baseline when `None`).
 fn run_probe_all(
     ranks: &mut [ShadowRank],
     mut prepared: Option<&mut [PreparedCandidate]>,
-    prefill_bucket: &Bucket,
-    decode_bucket: &Bucket,
-    prefill_cols: &Columns,
-    decode_cols: &Columns,
+    plan: &ProbePlan,
 ) -> Result<Vec<Option<RankProbeOutputs>>> {
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(ranks.len());
@@ -1537,16 +1587,14 @@ fn run_probe_all(
                             Some((_, replacement_runner, _)) => replacement_runner,
                             None => &mut rank.runner,
                         };
-                        run_two_step_probe(
+                        run_probe_suite(
                             runner,
                             &rank.cache,
                             &rank.tables,
                             &rank.stream,
                             kernels,
-                            prefill_bucket,
-                            decode_bucket,
-                            prefill_cols,
-                            decode_cols,
+                            plan,
+                            rank.baseline.as_ref(),
                         )
                     });
                     handles.push(handle);
@@ -1556,16 +1604,14 @@ fn run_probe_all(
                 for rank in ranks.iter_mut() {
                     let kernels = Arc::clone(&rank.kernels);
                     let handle = scope.spawn(move || -> Result<Option<RankProbeOutputs>> {
-                        run_two_step_probe(
+                        run_probe_suite(
                             &mut rank.runner,
                             &rank.cache,
                             &rank.tables,
                             &rank.stream,
                             kernels,
-                            prefill_bucket,
-                            decode_bucket,
-                            prefill_cols,
-                            decode_cols,
+                            plan,
+                            None,
                         )
                     });
                     handles.push(handle);
@@ -1582,225 +1628,482 @@ fn run_probe_all(
     })
 }
 
-/// Populates a standalone local [`BlockTables`] for probe slot `1` over unit pool region `0`.
+/// Populates a standalone local [`BlockTables`] for probe slots `1..=active_slots` over unit pool
+/// region `0`, interleaving physical page units across slots when `active_slots > 1` so every
+/// multi-page KV lookup must honor the block table rather than assuming contiguous physical pages.
 fn setup_probe_block_tables(
     layout: &crate::memory::pool::CacheLayout,
-    pages_needed: u32,
+    active_slots: u32,
+    pages_per_slot: u32,
     state_blocks_count: u32,
 ) -> Result<BlockTables> {
     let mut tables = BlockTables::new(GroupId(0), &[0], &[(0, layout.unit_bytes)]);
-    let owner = OwnerId(1);
-    tables.map(
-        1,
-        RequestId(1),
-        &Request::Attach {
-            owner,
-            group: GroupId(0),
-        },
-        &Completion::Attached { slot: 1 },
-    )?;
-
-    let mut next_unit = 1_u32;
-    let mut req_id = 2_u64;
-    for group in 0..layout.attention_groups() {
-        let runs: Vec<(u8, u32, u32)> = (0..pages_needed)
-            .map(|i| (0_u8, next_unit + i, 1_u32))
-            .collect();
-        next_unit += pages_needed;
+    let mut req_id = 1_u64;
+    for slot in 1..=active_slots {
         tables.map(
-            1,
+            slot,
             RequestId(req_id),
-            &Request::Allocate {
-                owner,
-                class: group as u8,
-                at: 0,
-                count: pages_needed,
-                units: 0,
+            &Request::Attach {
+                owner: OwnerId(u64::from(slot)),
+                group: GroupId(0),
             },
-            &Completion::Allocated {
-                runs,
-                evicted: Vec::new(),
-            },
+            &Completion::Attached { slot },
         )?;
         req_id += 1;
     }
 
+    let mut next_unit = 1_u32;
+    for group in 0..layout.attention_groups() {
+        let base = next_unit;
+        for slot in 1..=active_slots {
+            // Interleave physical unit IDs across slots (`base + p * active_slots + (slot - 1)`),
+            // giving slot 1 units `[1, 3, 5, 7, ...]` and slot 2 units `[2, 4, 6, 8, ...]` when
+            // `active_slots == 2`.
+            let runs: Vec<(u8, u32, u32)> = (0..pages_per_slot)
+                .map(|p| (0_u8, base + p * active_slots + (slot - 1), 1_u32))
+                .collect();
+            tables.map(
+                slot,
+                RequestId(req_id),
+                &Request::Allocate {
+                    owner: OwnerId(u64::from(slot)),
+                    class: group as u8,
+                    at: 0,
+                    count: pages_per_slot,
+                    units: 0,
+                },
+                &Completion::Allocated {
+                    runs,
+                    evicted: Vec::new(),
+                },
+            )?;
+            req_id += 1;
+        }
+        next_unit += pages_per_slot * active_slots;
+    }
+
     if let Some(state_group) = layout.state_group() {
         let su = layout.state_units();
-        let runs: Vec<(u8, u32, u32)> = (0..state_blocks_count)
-            .map(|i| (0_u8, next_unit + i * su, su))
-            .collect();
-        tables.map(
-            1,
-            RequestId(req_id),
-            &Request::Allocate {
-                owner,
-                class: state_group as u8,
-                at: crate::batch::cache::LIVE,
-                count: state_blocks_count,
-                units: 0,
-            },
-            &Completion::Allocated {
-                runs,
-                evicted: Vec::new(),
-            },
-        )?;
+        for slot in 1..=active_slots {
+            let runs: Vec<(u8, u32, u32)> = (0..state_blocks_count)
+                .map(|i| (0_u8, next_unit + i * su, su))
+                .collect();
+            next_unit += state_blocks_count * su;
+            tables.map(
+                slot,
+                RequestId(req_id),
+                &Request::Allocate {
+                    owner: OwnerId(u64::from(slot)),
+                    class: state_group as u8,
+                    at: crate::batch::cache::LIVE,
+                    count: state_blocks_count,
+                    units: 0,
+                },
+                &Completion::Allocated {
+                    runs,
+                    evicted: Vec::new(),
+                },
+            )?;
+            req_id += 1;
+        }
     }
     Ok(tables)
 }
 
-/// Builds deterministic host [`Columns`] for Step 0 (`PREFILL_GREEDY`, committing slot 1) and
-/// Step 1 (`DECODE_GREEDY`, continuing slot 1 from Step 0's committed token and KV pages).
-fn build_probe_columns(
-    prefill_tokens: u32,
+impl ProbePlan {
+    /// Selects `(active_slots, buckets)` for the shadow runner based on model length and decode
+    /// batching support, without requiring loaded model vocabulary.
+    fn layout_buckets(
+        max_model_len: u32,
+        prefill_fn: Cow<'static, str>,
+        decode_fn: Cow<'static, str>,
+        has_batch_decode: bool,
+    ) -> (u32, Vec<Bucket>) {
+        if max_model_len >= 256 {
+            let mut buckets = vec![
+                Bucket::step(
+                    prefill_fn.clone(),
+                    StepMode::PREFILL_GREEDY,
+                    1,
+                    PROBE_PREFILL_CHUNK1,
+                ),
+                Bucket::step(prefill_fn, StepMode::PREFILL_GREEDY, 1, PROBE_PREFILL_CHUNK2),
+                Bucket::step(decode_fn.clone(), StepMode::DECODE_GREEDY, 1, 1),
+            ];
+            let active_slots = if has_batch_decode {
+                buckets.push(Bucket::step(decode_fn, StepMode::DECODE_GREEDY, 2, 2));
+                2
+            } else {
+                1
+            };
+            (active_slots, buckets)
+        } else {
+            let chunk1 = (max_model_len / 2).clamp(1, 64);
+            let bs1_steps = max_model_len
+                .saturating_sub(chunk1)
+                .min(PROBE_DECODE_BS1_STEPS);
+            let mut buckets = vec![Bucket::step(
+                prefill_fn,
+                StepMode::PREFILL_GREEDY,
+                1,
+                chunk1,
+            )];
+            if bs1_steps > 0 {
+                buckets.push(Bucket::step(decode_fn, StepMode::DECODE_GREEDY, 1, 1));
+            }
+            (1, buckets)
+        }
+    }
+
+    /// Builds the complete deterministic multi-shape, multi-step probe suite:
+    ///
+    /// - For standard models (`max_model_len >= 256`):
+    ///   - `prefill_chunk1`: slot 1, 128 tokens (`pos 0..128`, multi-page + `tokens >= 128` GEMM)
+    ///   - `prefill_chunk2`: slot 1, 64 tokens (`pos 128..192`, `cache_len = 128 > 0`, crosses
+    ///     `sliding_window = 128` and reads interleaved non-contiguous pages)
+    ///   - `decode_bs1#0..15`: slot 1, 16 consecutive autoregressive decode steps (`pos 192..208`,
+    ///     crossing page boundary `191 -> 192` and exercising 16 MoE routings / hidden states)
+    ///   - When `has_batch_decode`: `prefill_slot2` (slot 2, 64 tokens, distinct seed) followed by
+    ///     `decode_bs2#0..3` (slots 1 & 2 simultaneously with heterogeneous `seq_lens` `[209, 65]`
+    ///     through `[212, 68]`).
+    /// - For small test models (`max_model_len < 256`): single-slot prefill + up to 16 `BS=1`
+    ///   decode steps fitting within `max_model_len`.
+    fn build(
+        max_model_len: u32,
+        page_size: u32,
+        vocabulary: u32,
+        prefill_fn: Cow<'static, str>,
+        decode_fn: Cow<'static, str>,
+        has_batch_decode: bool,
+    ) -> Self {
+        let (active_slots, buckets) = Self::layout_buckets(
+            max_model_len,
+            prefill_fn.clone(),
+            decode_fn.clone(),
+            has_batch_decode,
+        );
+        let (chunk1, chunk2, bs1_steps, bs2_steps) = if max_model_len >= 256 {
+            (
+                PROBE_PREFILL_CHUNK1,
+                PROBE_PREFILL_CHUNK2,
+                PROBE_DECODE_BS1_STEPS,
+                if has_batch_decode {
+                    PROBE_DECODE_BS2_STEPS
+                } else {
+                    0
+                },
+            )
+        } else {
+            let c1 = (max_model_len / 2).clamp(1, 64);
+            let d1 = max_model_len
+                .saturating_sub(c1)
+                .min(PROBE_DECODE_BS1_STEPS);
+            (c1, 0, d1, 0)
+        };
+
+        let pages_per_slot = (chunk1 + chunk2 + bs1_steps + bs2_steps)
+            .div_ceil(page_size.max(1))
+            .max(2);
+        let mut steps = Vec::new();
+
+        // Step 0: initial multi-page prefill on slot 1 (`pos 0..chunk1`).
+        steps.push(ProbeStep {
+            label: format!("prefill_chunk1({chunk1})"),
+            bucket_idx: 0,
+            cols: build_prefill_columns(
+                1,
+                0,
+                chunk1,
+                17,
+                vocabulary,
+                page_size,
+                max_model_len,
+                prefill_fn.clone(),
+            ),
+        });
+
+        let mut slot1_len = chunk1;
+        if chunk2 > 0 {
+            // Step 1: chunked prefill continuation on slot 1 (`pos chunk1..chunk1+chunk2`,
+            // `cache_len = chunk1 > 0`).
+            steps.push(ProbeStep {
+                label: format!("prefill_chunk2({chunk1}..{})", chunk1 + chunk2),
+                bucket_idx: 1,
+                cols: build_prefill_columns(
+                    1,
+                    chunk1,
+                    chunk2,
+                    17,
+                    vocabulary,
+                    page_size,
+                    max_model_len,
+                    prefill_fn.clone(),
+                ),
+            });
+            slot1_len += chunk2;
+        }
+
+        let decode_bs1_bucket = if chunk2 > 0 { 2 } else { 1 };
+        for i in 0..bs1_steps {
+            let pos = slot1_len + i;
+            steps.push(ProbeStep {
+                label: format!("decode_bs1#{i}(pos={pos})"),
+                bucket_idx: decode_bs1_bucket,
+                cols: build_decode_columns(
+                    &[(1, pos)],
+                    page_size,
+                    max_model_len,
+                    decode_fn.clone(),
+                ),
+            });
+        }
+        slot1_len += bs1_steps;
+
+        if bs2_steps > 0 {
+            // Prefill slot 2 with a distinct token stream into interleaved physical KV pages.
+            steps.push(ProbeStep {
+                label: format!("prefill_slot2({chunk2})"),
+                bucket_idx: 1,
+                cols: build_prefill_columns(
+                    2,
+                    0,
+                    chunk2,
+                    1009,
+                    vocabulary,
+                    page_size,
+                    max_model_len,
+                    prefill_fn,
+                ),
+            });
+
+            let slot2_len = chunk2;
+            let decode_bs2_bucket = 3;
+            for i in 0..bs2_steps {
+                let p1 = slot1_len + i;
+                let p2 = slot2_len + i;
+                steps.push(ProbeStep {
+                    label: format!("decode_bs2#{i}(pos=[{p1},{p2}])"),
+                    bucket_idx: decode_bs2_bucket,
+                    cols: build_decode_columns(
+                        &[(1, p1), (2, p2)],
+                        page_size,
+                        max_model_len,
+                        decode_fn.clone(),
+                    ),
+                });
+            }
+        }
+
+        Self {
+            active_slots,
+            pages_per_slot,
+            prefill_tokens: chunk1,
+            buckets,
+            steps,
+        }
+    }
+}
+
+/// Builds deterministic host [`Columns`] for a single-row prefill chunk on `slot` covering
+/// positions `start..start+count`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit deterministic prefill column builder"
+)]
+fn build_prefill_columns(
+    slot: u32,
+    start: u32,
+    count: u32,
+    seed: u32,
     vocabulary: u32,
     page_size: u32,
     max_kv_len: u32,
     prefill_fn: Cow<'static, str>,
-    decode_fn: Cow<'static, str>,
-) -> (Columns, Columns) {
+) -> Columns {
     let vocab_mod = vocabulary.saturating_sub(1).max(1);
-    let input_ids: Vec<i32> = (0..prefill_tokens)
-        .map(|i| (1 + (i.wrapping_mul(131).wrapping_add(17)) % vocab_mod) as i32)
+    let end = start + count;
+    let input_ids: Vec<i32> = (start..end)
+        .map(|i| (1 + (i.wrapping_mul(131).wrapping_add(seed)) % vocab_mod) as i32)
         .collect();
-    let positions: Vec<i32> = (0..prefill_tokens).map(|i| i as i32).collect();
+    let positions: Vec<i32> = (start..end).map(|i| i as i32).collect();
 
     let mut prefill_commit = vec![0_i64; COMMIT_FIELDS];
-    prefill_commit[commit::column::SLOT] = 1;
+    prefill_commit[commit::column::SLOT] = i64::from(slot);
     prefill_commit[commit::column::MODE] = commit::mode::EXPLICIT;
     prefill_commit[commit::column::TASK] = 0;
-    prefill_commit[commit::column::CACHE_LENGTH] = i64::from(prefill_tokens);
-    prefill_commit[commit::column::LOGICAL] = i64::from(prefill_tokens);
+    prefill_commit[commit::column::CACHE_LENGTH] = i64::from(end);
+    prefill_commit[commit::column::LOGICAL] = i64::from(end);
     prefill_commit[commit::column::SAMPLING] = 1;
     prefill_commit[commit::column::VISIBLE] = 0;
     prefill_commit[commit::column::PENALTIES] = 0;
 
-    let prefill_cols = Columns {
+    Columns {
         rows: Rows {
             calls: vec![Row {
-                slot: 1,
+                slot,
                 function: prefill_fn,
                 cache_group: 0,
                 rows: 0..1,
             }],
             positions: positions.clone(),
             cache_positions: positions,
-            seq_lens: vec![prefill_tokens as i32],
-            query_offsets: vec![0, prefill_tokens as i32],
+            seq_lens: vec![end as i32],
+            query_offsets: vec![0, count as i32],
             logits_rows: vec![0],
         },
         input_ids,
-        slots: vec![1],
+        slots: vec![slot as i32],
         parameters: vec![0.0_f32; PARAMETER_COLUMNS as usize],
         draws: vec![DrawAddress::default()],
         commit: prefill_commit,
         page_size,
         max_kv_len,
         ..Columns::default()
-    };
+    }
+}
 
-    let mut decode_commit = vec![0_i64; COMMIT_FIELDS];
-    decode_commit[commit::column::SLOT] = 1;
-    decode_commit[commit::column::MODE] = commit::mode::DECODE;
-    decode_commit[commit::column::TASK] = 0;
-    decode_commit[commit::column::CACHE_LENGTH] = 0;
-    decode_commit[commit::column::LOGICAL] = 0;
-    decode_commit[commit::column::SAMPLING] = 0;
-    decode_commit[commit::column::VISIBLE] = 0;
-    decode_commit[commit::column::PENALTIES] = 0;
+/// Builds deterministic host [`Columns`] for a `DECODE_GREEDY` batch of `(slot, position)` rows
+/// using the column-major `[COMMIT_FIELDS, rows]` commit layout expected by `columns::fill`.
+fn build_decode_columns(
+    entries: &[(u32, u32)],
+    page_size: u32,
+    max_kv_len: u32,
+    decode_fn: Cow<'static, str>,
+) -> Columns {
+    let n = entries.len();
+    let mut calls = Vec::with_capacity(n);
+    let mut positions = Vec::with_capacity(n);
+    let mut seq_lens = Vec::with_capacity(n);
+    let mut query_offsets = Vec::with_capacity(n + 1);
+    let mut logits_rows = Vec::with_capacity(n);
+    let mut slots = Vec::with_capacity(n);
+    // Column-major `[COMMIT_FIELDS, n]`: cell `(field, row)` lives at `field * n + row`.
+    let mut decode_commit = vec![0_i64; COMMIT_FIELDS * n];
 
-    let decode_cols = Columns {
+    query_offsets.push(0);
+    for (row, &(slot, pos)) in entries.iter().enumerate() {
+        calls.push(Row {
+            slot,
+            function: decode_fn.clone(),
+            cache_group: 0,
+            rows: (row as u32)..(row as u32 + 1),
+        });
+        positions.push(pos as i32);
+        seq_lens.push((pos + 1) as i32);
+        query_offsets.push((row + 1) as i32);
+        logits_rows.push(row as i32);
+        slots.push(slot as i32);
+
+        decode_commit[commit::column::SLOT * n + row] = i64::from(slot);
+        decode_commit[commit::column::MODE * n + row] = commit::mode::DECODE;
+        decode_commit[commit::column::TASK * n + row] = row as i64;
+        decode_commit[commit::column::CACHE_LENGTH * n + row] = 0;
+        decode_commit[commit::column::LOGICAL * n + row] = 0;
+        decode_commit[commit::column::SAMPLING * n + row] = 0;
+        decode_commit[commit::column::VISIBLE * n + row] = 0;
+        decode_commit[commit::column::PENALTIES * n + row] = 0;
+    }
+
+    Columns {
         rows: Rows {
-            calls: vec![Row {
-                slot: 1,
-                function: decode_fn,
-                cache_group: 0,
-                rows: 0..1,
-            }],
-            positions: vec![prefill_tokens as i32],
-            cache_positions: vec![prefill_tokens as i32],
-            seq_lens: vec![(prefill_tokens + 1) as i32],
-            query_offsets: vec![0, 1],
-            logits_rows: vec![0],
+            calls,
+            positions: positions.clone(),
+            cache_positions: positions,
+            seq_lens,
+            query_offsets,
+            logits_rows,
         },
-        input_ids: vec![1],
-        slots: vec![1],
-        parameters: vec![0.0_f32; PARAMETER_COLUMNS as usize],
-        draws: vec![DrawAddress::default()],
+        input_ids: vec![1; n],
+        slots,
+        parameters: vec![0.0_f32; PARAMETER_COLUMNS as usize * n],
+        draws: vec![DrawAddress::default(); n],
         commit: decode_commit,
         page_size,
         max_kv_len,
         ..Columns::default()
-    };
-
-    (prefill_cols, decode_cols)
+    }
 }
 
-/// Runs the deterministic 2-step continuous eager probe (`prefill -> decode`) on one rank and
-/// extracts `(chosen, logits)` to host memory when the rank produces logits (`None` for ranks that
-/// participate only in collectives, still synchronizing and checking sticky CUDA errors).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "self-contained per-rank two-step shadow probe"
-)]
-fn run_two_step_probe(
+/// Runs every step of [`ProbePlan`] continuously on one rank and extracts per-step `(chosen,
+/// logits)` to host memory when the rank produces logits (`None` for ranks that participate only
+/// in collectives, still synchronizing and checking sticky CUDA errors).
+///
+/// When `baseline` is `Some`, if a step's greedy token differs from `baseline` (e.g., due to a
+/// harmless bf16 near-tie), this function overwrites `Slots::future()[slot - 1, 0]` with the
+/// baseline token before the next step so subsequent steps evaluate the exact same input token
+/// stream while preserving the candidate's own accumulated KV cache.
+fn run_probe_suite(
     runner: &mut StepRunner,
     cache: &Arc<Mutex<KvCacheMemory>>,
     tables: &BlockTables,
     stream: &Stream,
     kernels: Arc<ops::Generation>,
-    prefill_bucket: &Bucket,
-    decode_bucket: &Bucket,
-    prefill_cols: &Columns,
-    decode_cols: &Columns,
+    plan: &ProbePlan,
+    baseline: Option<&RankProbeOutputs>,
 ) -> Result<Option<RankProbeOutputs>> {
     service::lock(cache).reset_all_units(stream)?;
-    runner.start_probe_slot(prefill_cols, false)?;
+    let slot_ids: Vec<u32> = (1..=plan.active_slots).collect();
+    runner.start_probe_slots(&plan.steps[0].cols, &slot_ids, false)?;
 
-    let prefill = {
-        let graphs = Forward::graphs(runner);
-        graphs.run_shadow_eager(
-            runner,
-            prefill_bucket,
-            Arc::clone(&kernels),
-            |block| runner.probe_inputs(prefill_bucket, prefill_cols, tables, block),
-            |stream| match runner.shadow_forward(prefill_bucket)? {
-                Some((chosen, logits)) => Ok(Some(read_step_outputs(stream, &chosen, &logits)?)),
-                None => {
-                    sync_and_check_sticky(stream)?;
-                    Ok(None)
+    let mut step_outputs = Vec::with_capacity(plan.steps.len());
+    let mut produces_logits = true;
+
+    for (step_idx, step) in plan.steps.iter().enumerate() {
+        let bucket = &plan.buckets[step.bucket_idx];
+        let rows = bucket.rows as usize;
+        let out = {
+            let graphs = Forward::graphs(runner);
+            graphs.run_shadow_eager(
+                runner,
+                bucket,
+                Arc::clone(&kernels),
+                |block| runner.probe_inputs(bucket, &step.cols, tables, block),
+                |stream| match runner.shadow_forward(bucket)? {
+                    Some((chosen, logits)) => {
+                        Ok(Some(read_step_outputs(stream, rows, &chosen, &logits)?))
+                    }
+                    None => {
+                        sync_and_check_sticky(stream)?;
+                        Ok(None)
+                    }
+                },
+            )?
+        };
+
+        match out {
+            Some(step_out) => {
+                // Keep candidate input tokens aligned with the baseline trajectory on any
+                // greedy near-tie flip so subsequent steps compare apples-to-apples logits
+                // without masking KV-cache or numerical defects.
+                if let Some(base_step) = baseline.and_then(|b| b.steps.get(step_idx)) {
+                    for (row, (&slot_i32, &base_tok)) in step
+                        .cols
+                        .slots
+                        .iter()
+                        .zip(&base_step.chosen)
+                        .enumerate()
+                    {
+                        if step_out.chosen.get(row).copied() != Some(base_tok)
+                            && let Ok(slot) = u32::try_from(slot_i32)
+                        {
+                            runner.set_probe_future(slot, base_tok)?;
+                        }
+                    }
                 }
-            },
-        )?
-    };
-
-    let decode = {
-        let graphs = Forward::graphs(runner);
-        graphs.run_shadow_eager(
-            runner,
-            decode_bucket,
-            kernels,
-            |block| runner.probe_inputs(decode_bucket, decode_cols, tables, block),
-            |stream| match runner.shadow_forward(decode_bucket)? {
-                Some((chosen, logits)) => Ok(Some(read_step_outputs(stream, &chosen, &logits)?)),
-                None => {
-                    sync_and_check_sticky(stream)?;
-                    Ok(None)
-                }
-            },
-        )?
-    };
-
-    Ok(match (prefill, decode) {
-        (Some((prefill_chosen, prefill_logits)), Some((decode_chosen, decode_logits))) => {
-            Some(RankProbeOutputs {
-                prefill_chosen,
-                prefill_logits,
-                decode_chosen,
-                decode_logits,
-            })
+                step_outputs.push(step_out);
+            }
+            None => {
+                produces_logits = false;
+            }
         }
-        _ => None,
+    }
+
+    Ok(if produces_logits && !step_outputs.is_empty() {
+        Some(RankProbeOutputs {
+            steps: step_outputs,
+        })
+    } else {
+        None
     })
 }
 
@@ -1812,13 +2115,14 @@ fn sync_and_check_sticky(stream: &Stream) -> crate::error::Result<()> {
     Ok(())
 }
 
-/// Copies `chosen` (`[1]` U32/I32) and `logits` (`[1, V]` F32/BF16/F16) from GPU to host memory
-/// after synchronizing `stream` and checking for sticky CUDA errors.
+/// Copies `chosen` (`[rows]` U32/I32) and `logits` (`[rows, V]` F32/BF16/F16) from GPU to host
+/// memory after synchronizing `stream` and checking for sticky CUDA errors.
 fn read_step_outputs(
     stream: &Stream,
+    rows: usize,
     chosen: &Tensor,
     logits: &Tensor,
-) -> crate::error::Result<(u32, Vec<f32>)> {
+) -> crate::error::Result<StepProbeOutput> {
     let chosen_c = chosen.contiguous()?;
     let logits_c = logits.contiguous()?;
     let chosen_op = ops::operand(&chosen_c)?;
@@ -1832,7 +2136,7 @@ fn read_step_outputs(
         .storage_bytes(logits_c.elem_count())
         .ok_or_else(|| crate::error::Error::Invariant("logits tensor size overflow".into()))?;
 
-    let mut chosen_host = vec![0_u8; chosen_bytes.max(4)];
+    let mut chosen_host = vec![0_u8; chosen_bytes.max(rows * 4)];
     let mut logits_host = vec![0_u8; logits_bytes];
 
     // Copy asynchronously on `stream` right behind the forward, then synchronize once.
@@ -1858,14 +2162,17 @@ fn read_step_outputs(
     }
     sync_and_check_sticky(stream)?;
 
-    let token = u32::from_ne_bytes([
-        chosen_host[0],
-        chosen_host[1],
-        chosen_host[2],
-        chosen_host[3],
-    ]);
+    let tokens: Vec<u32> = chosen_host
+        .chunks_exact(4)
+        .take(rows)
+        .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
     let floats = decode_logits_f32(logits_c.dtype(), &logits_host)?;
-    Ok((token, floats))
+    Ok(StepProbeOutput {
+        rows,
+        chosen: tokens,
+        logits: floats,
+    })
 }
 
 fn decode_logits_f32(dtype: DType, bytes: &[u8]) -> crate::error::Result<Vec<f32>> {
@@ -1888,7 +2195,8 @@ fn decode_logits_f32(dtype: DType, bytes: &[u8]) -> crate::error::Result<Vec<f32
     }
 }
 
-/// Computes `max |cand - ref| / max |ref|` matching `ops::comparison::Comparison::relative`.
+/// Computes `max |cand - ref| / max |ref|` matching `ops::comparison::Comparison::relative`,
+/// strictly rejecting any non-finite (`NaN` / `±Inf`) reference or candidate element.
 fn relative_diff(reference: &[f32], candidate: &[f32]) -> f64 {
     if reference.len() != candidate.len() {
         return f64::NAN;
@@ -1899,7 +2207,7 @@ fn relative_diff(reference: &[f32], candidate: &[f32]) -> f64 {
     let mut max_diff = 0.0_f64;
     let mut max_ref = 0.0_f64;
     for (&r, &c) in reference.iter().zip(candidate) {
-        if r.is_nan() || c.is_nan() || (!c.is_finite() && r.is_finite()) {
+        if !r.is_finite() || !c.is_finite() {
             return f64::NAN;
         }
         if r == c {
@@ -1947,16 +2255,23 @@ fn top_k_tokens(logits: &[f32], k: usize) -> Vec<u32> {
 fn first_agreement<'a>(
     mut iter: impl Iterator<Item = &'a RankProbeOutputs>,
 ) -> (Vec<u32>, Vec<Vec<u32>>) {
-    match iter.next() {
-        Some(outputs) => (
-            vec![outputs.prefill_chosen, outputs.decode_chosen],
-            vec![
-                top_k_tokens(&outputs.prefill_logits, AGREEMENT_TOP_K),
-                top_k_tokens(&outputs.decode_logits, AGREEMENT_TOP_K),
-            ],
-        ),
-        None => (Vec::new(), Vec::new()),
+    let Some(outputs) = iter.next() else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut chosen = Vec::new();
+    let mut candidates = Vec::new();
+    for step in &outputs.steps {
+        chosen.extend_from_slice(&step.chosen);
+        let rows = step.rows.max(1);
+        let vocab = step.logits.len() / rows;
+        if vocab > 0 {
+            for row in 0..rows {
+                let slice = &step.logits[row * vocab..(row + 1) * vocab];
+                candidates.push(top_k_tokens(slice, AGREEMENT_TOP_K));
+            }
+        }
     }
+    (chosen, candidates)
 }
 
 fn replaced_operator_paths(
@@ -1983,5 +2298,82 @@ fn target_for_options(mr: &ModelRunner, options: &GraphOptions) -> Target {
         package: options.package.clone(),
         builtins: options.builtins.clone(),
         experts: mr.experts(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::pool::CacheLayout;
+    use proto::request::PrefixCacheDtype;
+
+    #[test]
+    fn probe_plan_builds_full_multi_shape_suite_with_batch_decode() {
+        let plan = ProbePlan::build(
+            1_048_576,
+            64,
+            129_280,
+            Cow::Borrowed("prefill"),
+            Cow::Borrowed("decode"),
+            true,
+        );
+        assert_eq!(plan.active_slots, 2);
+        assert_eq!(plan.prefill_tokens, 128);
+        assert_eq!(plan.pages_per_slot, 4);
+        assert_eq!(plan.buckets.len(), 4);
+        // 1 (chunk1) + 1 (chunk2) + 16 (decode bs1) + 1 (prefill slot2) + 4 (decode bs2) = 23.
+        assert_eq!(plan.steps.len(), 23);
+
+        // Chunked prefill continuation crosses sliding_window=128 with cache_len=128.
+        let chunk2 = &plan.steps[1];
+        assert_eq!(chunk2.cols.rows.positions[0], 128);
+        assert_eq!(*chunk2.cols.rows.positions.last().unwrap(), 191);
+        assert_eq!(chunk2.cols.rows.seq_lens, vec![192]);
+
+        // Decode BS=2 uses column-major [COMMIT_FIELDS, 2] and heterogeneous seq_lens.
+        let bs2_first = &plan.steps[19];
+        assert_eq!(bs2_first.cols.slots, vec![1, 2]);
+        assert_eq!(bs2_first.cols.rows.positions, vec![208, 64]);
+        assert_eq!(bs2_first.cols.rows.seq_lens, vec![209, 65]);
+        assert_eq!(bs2_first.cols.commit.len(), COMMIT_FIELDS * 2);
+        assert_eq!(bs2_first.cols.commit[commit::column::SLOT * 2], 1);
+        assert_eq!(bs2_first.cols.commit[commit::column::SLOT * 2 + 1], 2);
+        assert_eq!(bs2_first.cols.commit[commit::column::TASK * 2], 0);
+        assert_eq!(bs2_first.cols.commit[commit::column::TASK * 2 + 1], 1);
+    }
+
+    #[test]
+    fn probe_plan_scales_down_for_small_context_models() {
+        let plan = ProbePlan::build(
+            16,
+            16,
+            1024,
+            Cow::Borrowed("prefill"),
+            Cow::Borrowed("decode"),
+            true,
+        );
+        assert_eq!(plan.active_slots, 1);
+        assert_eq!(plan.prefill_tokens, 8);
+        assert_eq!(plan.buckets.len(), 2);
+        assert_eq!(plan.steps.len(), 9);
+        assert_eq!(plan.steps.last().unwrap().cols.rows.seq_lens, vec![16]);
+    }
+
+    #[test]
+    fn probe_block_tables_interleave_non_contiguous_pages_across_slots() {
+        let layout = CacheLayout::dense(64, 4, 2, 128, PrefixCacheDtype::BFloat16);
+        let tables = setup_probe_block_tables(&layout, 2, 4, 0).unwrap();
+        let slot1: Vec<u32> = (0..4).map(|p| tables.run(1, 0, p).unwrap().1).collect();
+        let slot2: Vec<u32> = (0..4).map(|p| tables.run(2, 0, p).unwrap().1).collect();
+        assert_eq!(slot1, vec![1, 3, 5, 7]);
+        assert_eq!(slot2, vec![2, 4, 6, 8]);
+    }
+
+    #[test]
+    fn relative_diff_rejects_any_non_finite_logits() {
+        assert!(relative_diff(&[1.0, 2.0], &[1.0, f32::NAN]).is_nan());
+        assert!(relative_diff(&[1.0, 2.0], &[1.0, f32::INFINITY]).is_nan());
+        assert!(relative_diff(&[f32::INFINITY], &[f32::INFINITY]).is_nan());
+        assert!(relative_diff(&[1.0, 2.0], &[1.0, 2.0]) == 0.0);
     }
 }
