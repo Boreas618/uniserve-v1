@@ -18,6 +18,10 @@
 //! the next package with the controller as its submitter. While an update is in flight and not
 //! yet on trial (preparing, switching) no controller is called: the events recorded meanwhile are
 //! lent at the next call.
+//!
+//! The loop states the last event the controllers were lent (or that it passed over as no
+//! lifecycle event), so a node coming down waits until its controllers were lent its `stopping`
+//! event before it stops its engines.
 
 use std::time::Duration;
 
@@ -73,17 +77,20 @@ enum Wake {
 
 /// Calls the controllers of `leader`'s deployment until `stop`, lending the lifecycle events
 /// `store` records from now on, and sends each answer that proposes other options to
-/// `proposals`. Ends when `stop` is cancelled or the store is gone.
+/// `proposals`. States in `lent_to` the last event the controllers were lent or the loop passed
+/// over. Ends when `stop` is cancelled or the store is gone.
 pub(crate) async fn run(
     leader: std::sync::Arc<Leader>,
     store: Store,
     proposals: mpsc::UnboundedSender<Proposal>,
+    lent_to: tokio::sync::watch::Sender<u64>,
     stop: CancellationToken,
 ) {
     let mut appended = store.subscribe();
     // The last event the controllers were lent, or that the loop passed over: the controllers
     // observe what happens from when the deployment serves.
     let mut lent = *appended.borrow_and_update();
+    lent_to.send_replace(lent);
     let mut due = Instant::now();
     let mut readings: Option<(u64, Vec<tokio::sync::watch::Receiver<u64>>)> = None;
 
@@ -118,6 +125,7 @@ pub(crate) async fn run(
         let (events, read_to) = lifecycle(&store, lent, last);
         if wake == Wake::Appended && events.is_empty() {
             lent = read_to;
+            lent_to.send_replace(lent);
             continue;
         }
 
@@ -206,6 +214,7 @@ pub(crate) async fn run(
         };
         // The events this call lent are not lent again.
         lent = read_to;
+        lent_to.send_replace(lent);
         due = match next_ns {
             Some(next_ns) => {
                 let until = next_ns.saturating_sub(clock::now_unix_nanos());
@@ -372,7 +381,8 @@ mod tests {
             let store = recorder().store().clone();
             let (proposals, proposed) = mpsc::unbounded_channel();
             let stop = CancellationToken::new();
-            tokio::spawn(run(leader, store.clone(), proposals, stop.clone()));
+            let (lent_to, _) = tokio::sync::watch::channel(0);
+            tokio::spawn(run(leader, store.clone(), proposals, lent_to, stop.clone()));
             Self {
                 engine,
                 proposed,

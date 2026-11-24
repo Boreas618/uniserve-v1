@@ -1011,20 +1011,31 @@ impl Node {
             leader.trace_updates(trace);
         }
         let name = leader.served_model_name().to_string();
+        // The deployment's status sampler and controllers (`status_stop`), and the outbound
+        // connections they and the engines' packages dial (`egress_stop`), outlive the node's
+        // stop signal: as the node comes down the controllers are lent its `stopping` event and
+        // answer it (a controller leaves a discovery service then) before the engines stop. Both
+        // end once that call answered or the shutdown budget ran out, or when this future is
+        // dropped; an exec's handoff stops the sampler and the controllers before it quiesces.
+        let status_stop = CancellationToken::new();
+        let _status_stop = status_stop.clone().drop_guard();
+        let egress_stop = CancellationToken::new();
+        let _egress_stop = egress_stop.clone().drop_guard();
         // The leader carries its engines' outbound connection asks over this node's connections.
         if let Some(link) = daemon.as_ref().and_then(Daemon::egress_link) {
             super::egress::serve(
                 link,
                 Arc::clone(&self.connections),
                 Arc::clone(&leader),
-                token.clone(),
+                egress_stop.clone(),
             );
         }
         let daemon = Arc::new(Mutex::new(daemon));
-        let status_stop = token.child_token();
         status::watch(&leader, self.recorder.clone(), &status_stop);
         leader.spawn_room_maker(&token);
-        tokio::spawn(Arc::clone(&self).control(Arc::clone(&leader), status_stop.clone()));
+        // The last lifecycle event the controllers were lent.
+        let (lent_to, lent) = tokio::sync::watch::channel(0);
+        tokio::spawn(Arc::clone(&self).control(Arc::clone(&leader), lent_to, status_stop.clone()));
         self.recorder
             .store()
             .read_spans(Some(Arc::new(DeploymentSpans(Arc::downgrade(&leader)))));
@@ -1032,7 +1043,7 @@ impl Node {
             leader: Arc::clone(&leader),
             daemon: Arc::clone(&daemon),
             stated,
-            status_stop,
+            status_stop: status_stop.clone(),
         })));
         // The socket bridge hands the connections' bytes to the serving engines' handlers
         // (`super::bridge`). The unread buffer holds the largest request any route takes (a video
@@ -1122,16 +1133,30 @@ impl Node {
                 service_unavailable(&connections, conn_id, bytes)
             })));
         status::node(&self.recorder, NodeState::Stopping, &name, None);
+        // The `stopping` event is the last the store appended, or before it.
+        let stopping = *self.recorder.store().subscribe().borrow();
+        let mut answered = lent.clone();
         let drained = tokio::time::timeout(leader.server_config().shutdown_timeout, async {
-            leader.drained().await;
-            in_flight.drained().await;
+            tokio::join!(
+                // The controllers are lent the `stopping` event; a loop that ended lends no more.
+                async {
+                    let _ = answered.wait_for(|lent| *lent >= stopping).await;
+                },
+                async {
+                    leader.drained().await;
+                    in_flight.drained().await;
+                },
+            );
             self.connections.flush_outbound().await;
         })
         .await;
+        status_stop.cancel();
+        egress_stop.cancel();
         if drained.is_err() {
             warn!(
                 deployment = name,
                 in_flight = in_flight.count(),
+                controllers_lent_stopping = *lent.borrow() >= stopping,
                 "the shutdown budget ran out; requests in flight abort"
             );
         }
@@ -1152,12 +1177,18 @@ impl Node {
     }
 
     /// Calls the deployment's controllers while it serves, until `stop`
-    /// ([`controllers::run`]), and submits what each proposes ([`Self::submit_tuned`]), one
-    /// proposal after another, each after the previous ended.
+    /// ([`controllers::run`], which states in `lent_to` the last event they were lent), and
+    /// submits what each proposes ([`Self::submit_tuned`]), one proposal after another, each
+    /// after the previous ended.
     ///
     /// A proposal made while an update is in flight changes nothing: the controller reads at its
-    /// next call what the update did.
-    async fn control(self: Arc<Self>, leader: Arc<Leader>, stop: CancellationToken) {
+    /// next call what the update did. Nor does one made as the node comes down.
+    async fn control(
+        self: Arc<Self>,
+        leader: Arc<Leader>,
+        lent_to: tokio::sync::watch::Sender<u64>,
+        stop: CancellationToken,
+    ) {
         let (proposals, mut proposed) = tokio::sync::mpsc::unbounded_channel::<Proposal>();
         // The engines keep the deployment's series their packages read, whatever controllers
         // the deployment registers.
@@ -1170,6 +1201,7 @@ impl Node {
             Arc::clone(&leader),
             self.recorder.store().clone(),
             proposals,
+            lent_to,
             stop.clone(),
         ));
         loop {
@@ -1180,6 +1212,13 @@ impl Node {
                     None => return,
                 },
             };
+            if matches!(*service::lock(&self.serving), Serving::Stopping) {
+                info!(
+                    controller = proposal.controller,
+                    "a controller's options are not submitted as the node comes down"
+                );
+                continue;
+            }
             if let Some((number, _)) = leader.updater().in_flight() {
                 // During an update, an answer that changes the update's own step options alone
                 // steers it; any other is not submitted.
