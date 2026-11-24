@@ -118,11 +118,9 @@ impl Leader {
 
     /// Snapshots all serving `(replica, scheduler)` slots for engine-hosted `Schedule::pick`
     /// routing.
-    /// While an epoch update's targets take a part of the new requests, the slots are those of the
-    /// side this request goes to ([`Replicas::offered`]).
     pub(crate) fn routing_slots(&self) -> Vec<proto::request::wire::ReplicaSlot> {
         self.replicas
-            .offered()
+            .serving_now()
             .into_iter()
             .flat_map(|replica| {
                 replica
@@ -323,10 +321,22 @@ impl Leader {
                 })
                 .collect()
         };
+        // While an epoch update's targets take a part of the new requests, this request goes to
+        // one side ([`Replicas::excluded`]): a route the schedule chose on the other side is
+        // decided again by the schedule over this side's schedulers.
+        let excluded = self.replicas.excluded();
+        let on_side = |replica: &Arc<Replica>| {
+            !excluded
+                .iter()
+                .any(|other| Arc::ptr_eq(other, replica))
+        };
         loop {
             self.replicas.wait_ready().await?;
-            // A route the schedule chose names a serving scheduler of whichever side.
-            let candidates = candidates_of(self.replicas.serving_now());
+            let mut serving = self.replicas.serving_now();
+            if serving.iter().any(&on_side) {
+                serving.retain(&on_side);
+            }
+            let candidates = candidates_of(serving);
             let find = |pair: (u32, u32)| {
                 candidates
                     .iter()
@@ -337,9 +347,7 @@ impl Leader {
                 return Ok(target(&candidates, (prefill, decode)));
             }
 
-            // The schedule decides again over the side this request goes to.
-            let offered = candidates_of(self.replicas.offered());
-            (prefill_slot, decode_slot) = self.routed(request, &offered).await?;
+            (prefill_slot, decode_slot) = self.routed(request, &candidates).await?;
             if prefill_slot.is_none() {
                 tokio::time::sleep(ROUTED_AGAIN).await;
             }

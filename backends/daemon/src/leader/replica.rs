@@ -415,32 +415,25 @@ impl Replicas {
             .collect()
     }
 
-    /// The serving replicas a new request may go to: every one, but while an epoch update's
-    /// targets take a part of the new requests ([`Split`]), the replicas of the side this request
-    /// goes to and those the update does not move.
-    pub(super) fn offered(&self) -> Vec<Arc<Replica>> {
-        let serving = self.serving_now();
+    /// The replicas a new request may not go to: none, but while an epoch update's targets take
+    /// a part of the new requests ([`Split`]), those of the side this request does not go to.
+    /// Each call is the choice of one request's side, made once per request.
+    pub(super) fn excluded(&self) -> Vec<Arc<Replica>> {
         let mut split = service::lock(&self.split);
         let Some(split) = split.as_mut() else {
-            return serving;
+            return Vec::new();
         };
         let (side, other) = if split.next_to_targets(self.epochs.routed_share()) {
             (&split.targets, &split.previous)
         } else {
             (&split.previous, &split.targets)
         };
-        let of = |replicas: &[Arc<Replica>], replica: &Arc<Replica>| {
-            replicas.iter().any(|member| Arc::ptr_eq(member, replica))
-        };
         // A side none of whose replicas serves now leaves the request to the other: it is not
         // held for a side that cannot take it.
-        if !serving.iter().any(|replica| of(side, replica)) {
-            return serving;
+        if !side.iter().any(|replica| replica.is_serving()) {
+            return Vec::new();
         }
-        serving
-            .into_iter()
-            .filter(|replica| !of(other, replica))
-            .collect()
+        other.clone()
     }
 
     /// Splits the new requests of the replicas `previous` between them and the target replicas
