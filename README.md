@@ -213,7 +213,11 @@ tests/                  Rust test crates (`crates/`), test-only packages (`packa
 tools/
   verification/         TLA+ models, TLAPS proofs, bidirectional TLC↔Rust checkers, Verus verification script
   eval/                 `evoserve-eval` benchmark and timeline-change evaluator
-  profile/, cases/      Profiling session reader (`evoserve-profile`) and case-study scripts
+  profile/              Profiling session reader (`evoserve-profile`)
+  cases/                Case studies and measured experiments: launchers, generators, protocols, reports
+  ownership/            Layer rules (`just rules`), crate layering (`just verify-arch`), and the defect experiment
+  naming/               The identifier rename tool and its naming decisions
+  release/              Source-release, installation and media-component checks (CI)
 docs/                   User and architecture documentation
 ```
 

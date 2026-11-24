@@ -32,25 +32,15 @@ logs/
 *.profdata
 flamegraph.svg
 
-# EvoServe generated artifacts
-results/
-benchmark-results/
-benchmarks/results/
+# Generated run outputs (AGENTS.md) and build output.
 artifacts/
-
 target/
+
+# Local reference checkouts of other projects.
 refs/
+
 # Local untracked design notes and working drafts; never link from tracked docs or source.
 specs/
-
-/profile/
-
-# Standalone applications are developed and versioned outside this repository.
-/apps/
-
-
-# Run outputs (certification records, check dumps) are not source.
-.scratch/
 
 # Editor and agent settings are each developer's own.
 .claude/
