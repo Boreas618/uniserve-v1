@@ -117,13 +117,52 @@ pub mod http {
         }
     }
 
+    /// Whether `byte` may appear in an HTTP token, a method or a header name (RFC 9110 §5.6.2).
+    fn is_token(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+    }
+
+    /// The method and the target of the request line `line` (RFC 9112 §3): a token, a target free
+    /// of control characters, and `HTTP/1.0` or `HTTP/1.1`, separated by single spaces.
+    fn request_line(line: &str) -> Result<(&str, &str)> {
+        let mut parts = line.split(' ');
+        let method = parts
+            .next()
+            .filter(|part| !part.is_empty() && part.bytes().all(is_token))
+            .ok_or_else(|| Error::new("invalid HTTP method"))?;
+        let target = parts
+            .next()
+            .filter(|part| !part.is_empty() && !part.bytes().any(|byte| byte.is_ascii_control()))
+            .ok_or_else(|| Error::new("invalid HTTP request target"))?;
+        let version = parts
+            .next()
+            .ok_or_else(|| Error::new("missing HTTP version"))?;
+        if parts.next().is_some() || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+            return Err(Error::new(format!("unsupported HTTP version {version:?}")));
+        }
+        Ok((method, target))
+    }
+
     /// Parses one HTTP/1.1 request from the prefix of `bytes`.
+    ///
+    /// A request line is checked as soon as it has arrived, so a malformed one is refused before
+    /// the rest of the head does.
     ///
     /// Returns:
     /// - `Ok(None)` when `bytes` does not yet contain a complete HTTP/1.1 request;
     /// - `Ok(Some((consumed, request)))` when a complete request occupies `bytes[..consumed]`;
     /// - `Err(_)` when the request line, headers, `Content-Length`, or chunked framing is invalid.
     pub fn parse_request(bytes: &[u8]) -> Result<Option<(usize, Request)>> {
+        if let Some(end) = bytes.iter().position(|&byte| byte == b'\n') {
+            let line = end
+                .checked_sub(1)
+                .filter(|&cr| bytes[cr] == b'\r')
+                .map(|cr| &bytes[..cr])
+                .ok_or_else(|| Error::new("malformed HTTP request line"))?;
+            let line = std::str::from_utf8(line)
+                .map_err(|error| Error::new(format!("HTTP request line is not UTF-8: {error}")))?;
+            request_line(line)?;
+        }
         let Some(head_len) = find_crlf_crlf(bytes) else {
             if bytes.len() > MAX_HEAD_BYTES {
                 return Err(Error::new("HTTP header block exceeds maximum size"));
@@ -134,24 +173,10 @@ pub mod http {
         let head = std::str::from_utf8(&bytes[..head_len])
             .map_err(|error| Error::new(format!("HTTP headers are not UTF-8: {error}")))?;
         let mut lines = head.split("\r\n");
-        let request_line = lines
+        let (method, path) = lines
             .next()
-            .ok_or_else(|| Error::new("empty HTTP request line"))?;
-        let mut parts = request_line.split_whitespace();
-        let method = parts
-            .next()
-            .filter(|part| !part.is_empty())
-            .ok_or_else(|| Error::new("missing HTTP method"))?;
-        let path = parts
-            .next()
-            .filter(|part| !part.is_empty())
-            .ok_or_else(|| Error::new("missing HTTP request target"))?;
-        let version = parts
-            .next()
-            .ok_or_else(|| Error::new("missing HTTP version"))?;
-        if !version.starts_with("HTTP/1.") || parts.next().is_some() {
-            return Err(Error::new(format!("unsupported HTTP version {version:?}")));
-        }
+            .ok_or_else(|| Error::new("empty HTTP request line"))
+            .and_then(request_line)?;
 
         let mut headers = Vec::new();
         let mut content_length: Option<usize> = None;
@@ -162,8 +187,9 @@ pub mod http {
             }
             let (name, value) = line
                 .split_once(':')
+                .filter(|(name, _)| !name.is_empty() && name.bytes().all(is_token))
                 .ok_or_else(|| Error::new(format!("malformed HTTP header {line:?}")))?;
-            let lower = name.trim().to_ascii_lowercase();
+            let lower = name.to_ascii_lowercase();
             let trimmed = value.trim().to_owned();
             if lower == "content-length" {
                 let parsed: usize = trimmed.parse().map_err(|error| {
