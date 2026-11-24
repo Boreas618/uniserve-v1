@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use dynamo::{Settings, Worker};
-use evoserve::controller::{Controller, Event};
+use evoserve::controller::{Controller, Event, Trial, TrialPhase};
 use evoserve::handler::http;
 use evoserve::time::Instant;
 use evoserve_testing::Base;
@@ -322,7 +322,18 @@ fn the_planners_decode_workers_become_the_replicas_and_are_acknowledged_once_the
     );
     assert_eq!(acknowledged(&cluster), None);
 
-    // The update serves: the decision is acknowledged and nothing more is proposed.
+    // On the update's trial the worker reads the trial's options, which may still roll back:
+    // nothing is acknowledged or proposed yet.
+    base.set_trial(Some(Trial {
+        kept: options.clone(),
+        since: Instant::from_nanos(0),
+        phase: TrialPhase::Trial,
+    }));
+    assert_eq!(base.run(|| worker.tune(&proposed)), None);
+    assert_eq!(acknowledged(&cluster), None);
+
+    // The update committed and serves: the decision is acknowledged and nothing more is proposed.
+    base.set_trial(None);
     assert_eq!(base.run(|| worker.tune(&proposed)), None);
     assert_eq!(acknowledged(&cluster).as_deref(), Some("3"));
     assert_eq!(base.run(|| worker.tune(&proposed)), None);

@@ -18,8 +18,8 @@
 //!   `num_decode_workers`, `num_prefill_workers` and `decision_id` under
 //!   `v1/<namespace>/planner/`. An aggregated deployment takes the decode workers as its
 //!   replicas (`data_parallel_size`). The worker proposes the change as the deployment's next
-//!   options, and once the options that serve state it, the worker acknowledges the decision
-//!   (`scaled_decision_id`). The base calls the worker at every lifecycle event, and an update
+//!   options, and once the options that serve state it and no update is on trial (a trial's
+//!   options may still roll back), the worker acknowledges the decision (`scaled_decision_id`). The base calls the worker at every lifecycle event, and an update
 //!   the deployment refuses (more replicas than its devices hold) records several, so the
 //!   worker proposes one decision's options again only a period after it last proposed them: a
 //!   refused decision stays unacknowledged and is tried once a period, not at every event. A
@@ -367,6 +367,11 @@ impl Worker {
                 ))
             })?;
 
+        // Options read on an update's trial are the trial's, which may still roll back: the
+        // decision is acknowledged once they serve with no trial in flight.
+        if controller::trial().is_some() {
+            return Ok(None);
+        }
         if options.data_parallel_size == replicas {
             self.etcd.put(
                 &format!(
