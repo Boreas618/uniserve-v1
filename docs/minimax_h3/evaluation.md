@@ -16,7 +16,9 @@ EVAL=$PWD/target/release/evoserve-eval
 export EVOSERVE_MEASURE_LOCK=${EVOSERVE_MEASURE_LOCK:?name the host's measurement lock}
 E=$PWD/docs/minimax_h3/evaluation
 EVOSERVE=$(command -v evoserve)            # the executable every EvoServe server runs
-INPUTS=/workspace/evoserve/artifacts/minimax_h3/inputs   # the referenced workloads' media
+INPUTS=${INPUTS:?name the directory of the referenced workloads' media}
+MODELS=${MODELS:?name the directory holding the local checkpoints}
+export LEADER=$(uname -n)                 # a two-host layout's leader; SECOND (exported) its other host
 
 # words WORD...: the words as a TOML array of literal strings.
 words() {
@@ -41,7 +43,8 @@ server() {
 # `[package] name` is NAME, which names the deployment, and its `[package.metadata.evoserve]` serves
 # the checkpoint directory MODEL under the name SERVED on this host's port 18083, with each OPTION
 # as one TOML line of it (`max_running_requests = 2`, `video_config.max_seconds = 15`) beside the
-# layout's own options and its worker groups.
+# layout's own options and its worker groups. A two-host layout's placeholder hosts `host-0` and
+# `host-1` become the hosts LEADER (this one) and SECOND name.
 package() {
   local package=$PWD/artifacts/minimax_h3/packages/$1 name=$1 model=$2 served=$3
   local layout=$PWD/configs/minimax_h3/$4 options
@@ -55,7 +58,7 @@ package() {
   OPTIONS=$options awk -v name="$name" '
     /^name = / { print "name = \"" name "\""; next }
     /^(model|served_model_name) = / { next }
-    { print }
+    { gsub(/"host-0/, "\"" ENVIRON["LEADER"]); gsub(/"host-1/, "\"" ENVIRON["SECOND"]); print }
     /^\[package\.metadata\.evoserve\]$/ { print ENVIRON["OPTIONS"] }
   ' "$layout/Cargo.toml" > "$package/Cargo.toml"
   printf '%s' "$package"
@@ -123,8 +126,8 @@ The [EvoServe FastH3 post](https://hao-ai-lab.github.io/blogs/evoserve-fasth3/) 
 Every FastH3 deployment states `max_model_len = 16384`, `video_config.max_seconds = 15` and `dtype = "bfloat16"`; the BF16 checkpoint adds `quantization.mode = "quality"`, and the NVFP4 export loads the representation its own configuration states. The `gb200-8` throughput deployment is one Ulysses4 replica on each host; its latency deployment places one Ulysses8 replica across both hosts, whose products the hosts' Storage Servers copy between them.
 
 ```bash
-BF16=/workspace/models/FastVideo-FastH3-8-Step-V2
-NVFP4=/workspace/models/FastVideo-FastH3-8-Step-V2-NVFP4
+BF16=$MODELS/FastVideo-FastH3-8-Step-V2
+NVFP4=$MODELS/FastVideo-FastH3-8-Step-V2-NVFP4
 FASTH3=('max_model_len = 16384' 'video_config.max_seconds = 15' 'dtype = "bfloat16"')
 
 # fasth3 CONFIGURATION PRECISION LATENCY_SERVER THROUGHPUT_SERVER CONCURRENCIES: the servers and
@@ -269,7 +272,7 @@ These workloads run on EvoServe, SGLang, vLLM-Omni and FastVideo:
 
 Every output is 24 fps with a stereo 32-kHz soundtrack. A point states the output's `size`, `fps`, `audio_sample_rate` and `audio_channels` in its `video` table, and each manifest row states its `num_frames`, which must be a count the model generates; EvoServe receives exactly that shape in its `/v1/videos` body and derives the task from the row's `input_references`. A baseline point also states the requested target its native MiniMax-H3 form names: SGLang and vLLM-Omni an `aspect_ratio` (`16:9`, or `auto` where the resolution follows the keyframe or the default) and a `duration_seconds` (5, 8 or 15) that resolve to the stated shape, FastVideo the `duration_seconds`.
 
-Each point sends one unmeasured warmup at seed 42, then its measured requests one at a time: 8 for W1, W3, W4 and W5 and 4 for W2. A referenced workload's point states the inputs directory as `video.reference_root`, and its EvoServe server reads media from it (`media_config.directory`). Reference media decode in the media component (`evoserve-media`, [Media component](../configuration.md#media-component)), which the server's host has installed. The EvoServe deployments of MiniMax-H3 (`/workspace/models/MiniMax-H3`) and of FastH3 OmniRef (`FastVideo/FastVideo-FastH3-Omni-8-Step-V1`, with the base revision it pins in the Hugging Face cache) are:
+Each point sends one unmeasured warmup at seed 42, then its measured requests one at a time: 8 for W1, W3, W4 and W5 and 4 for W2. A referenced workload's point states the inputs directory as `video.reference_root`, and its EvoServe server reads media from it (`media_config.directory`). Reference media decode in the media component (`evoserve-media`, [Media component](../configuration.md#media-component)), which the server's host has installed. The EvoServe deployments of MiniMax-H3 (a local copy of `MiniMaxAI/MiniMax-H3`, `$MODELS/MiniMax-H3`) and of FastH3 OmniRef (`FastVideo/FastVideo-FastH3-Omni-8-Step-V1`, with the base revision it pins in the Hugging Face cache) are:
 
 | Server | Checkpoint | Layout | Options beyond `max_running_requests = 2`, `mem_fraction_static = 0.70`, `dtype = "bfloat16"` and `quantization.mode = "quality"` | Workloads |
 | --- | --- | --- | --- | --- |
@@ -283,7 +286,7 @@ Each point sends one unmeasured warmup at seed 42, then its measured requests on
 The reference servers enlarge references to their encoding size (`enlarge_references`), the sizing of the released pipeline and of the SGLang and FastVideo baselines W4 and W5 are compared with. For example, W3 on four GB200s:
 
 ```bash
-H3=/workspace/models/MiniMax-H3
+H3=$MODELS/MiniMax-H3
 {
   evoserve gb200-4-keyframe $H3 MiniMax-H3 ulysses4 'max_running_requests = 2' 'max_model_len = 2048' \
     'video_config.text_capacities = [2048]' 'video_config.max_seconds = 8' \
@@ -330,7 +333,7 @@ The matrix runs under both reference sizings (`enlarge_references` of `mm_proces
 A point sends one warmup at seed 42 and three measured requests one at a time, seeds 0 to 2, each allowed two hours. One deployment, a Ulysses8 replica across two four-GB200 hosts (`ulysses8-reference-two-host`), serves every cell of a sizing, with a text capacity for each cell's prompt and the condition rows of `full`: `video_config.max_seconds = 15`, `max_model_len = 24576`, `video_config.text_capacities = [4096, 7168, 8192, 9216, 10240, 12288, 15360]` and `video_config.max_condition_rows = 56192` by default, and `max_model_len = 48128`, `video_config.text_capacities = [4096, 7168, 8192, 10240, 14336, 15360, 22528, 37888]`, `video_config.max_condition_rows = 79104` and `mm_processor_kwargs.enlarge_references = true` for the enlarged sizing.
 
 ```bash
-OMNIREF=/workspace/models/FastVideo-FastH3-Omni-8-Step-V1
+OMNIREF=$MODELS/FastVideo-FastH3-Omni-8-Step-V1
 {
   evoserve gb200-8-omniref-refs $OMNIREF MiniMax-H3 ulysses8-reference-two-host 'max_running_requests = 2' \
     'max_model_len = 24576' 'video_config.text_capacities = [4096, 7168, 8192, 9216, 10240, 12288, 15360]' \

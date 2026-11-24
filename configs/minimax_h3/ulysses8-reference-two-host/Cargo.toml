@@ -16,11 +16,11 @@ minimax-h3 = { path = "../../../packages/models/minimax-h3" }
 [package.metadata.evoserve]
 model = "FastVideo/FastVideo-FastH3-Omni-8-Step-V1"
 served_model_name = "MiniMax-H3-OmniRef"
-hosts = ["rank-1", "rank-2"]
+hosts = ["host-0", "host-1"]
 
 [[package.metadata.evoserve.worker_groups]]
 id = "model"
-ranks = ["rank-1/cuda:0-3", "rank-2/cuda:0-3"]
+ranks = ["host-0/cuda:0-3", "host-1/cuda:0-3"]
 queue_depth = 6
 
 [package.metadata.evoserve.worker_groups.blocks.transformer_ref]
