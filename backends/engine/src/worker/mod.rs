@@ -205,6 +205,7 @@ use crate::memory::tables::BlockTables;
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::{Graph, Launches};
 use crate::runner::{GraphOptions, Runner};
+use crate::runner::step::Scratch;
 
 use self::capture::{Capturer, Key, Readiness};
 
@@ -713,6 +714,9 @@ pub struct Worker {
     paired: Arc<AtomicU64>,
     /// The device's fault, which the worker thread settles; see [`Worker::on_fault`].
     fault: Arc<Fault>,
+    /// What a paired forward's rows may take of the scratch page set of the first runner that
+    /// was lent one; see [`Worker::scratch`].
+    scratch: Option<Scratch>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -763,6 +767,7 @@ impl Worker {
 
         // Each runner's forward is instanced twice for the capture thread: over graphs beside
         // the runner's, which capture, and over a rehearsal's, which run kernels' first uses.
+        let scratch = runners.iter().find_map(|runner| runner.scratch());
         let mut instances = capture::Instances::new();
         for (index, runner) in runners.iter().enumerate() {
             let graphs = runner.graphs();
@@ -831,6 +836,7 @@ impl Worker {
             comparison_diffs,
             paired,
             fault,
+            scratch,
             thread: Some(thread),
         })
     }
@@ -843,6 +849,13 @@ impl Worker {
     /// The worker group the device is a rank of.
     pub(crate) fn group(&self) -> GroupId {
         self.group
+    }
+
+    /// What a paired forward's rows may take of the scratch page set the rank's runner was lent
+    /// ([`Scratch`]), which decides the calls of a shadow batch it computes; `None` for a rank
+    /// whose runners were lent none.
+    pub(crate) fn scratch(&self) -> Option<Scratch> {
+        self.scratch
     }
 
     /// The rank's place among those that report to the group's [`Sequences`].

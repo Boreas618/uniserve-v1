@@ -823,7 +823,11 @@ pub(crate) fn start(
             Some(Arc::new(model_runner.checkpoint_read()?)),
         ),
         |_, groups, inbox| {
-            let shadow = Arc::new(Mutex::new(Shadow::over(groups.to_vec())));
+            let scratch = groups
+                .iter()
+                .filter_map(|group| Some((*group, route.scratch(*group)?)))
+                .collect();
+            let shadow = Arc::new(Mutex::new(Shadow::over(groups.to_vec(), scratch)));
             let groups =
                 WorkerExecutor::new(Arc::clone(&route), groups, inbox, Arc::clone(&shadow))?;
             Ok((Box::new(groups) as Box<dyn Executor>, shadow))

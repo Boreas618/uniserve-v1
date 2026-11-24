@@ -1171,6 +1171,16 @@ impl Runner for StepRunner {
         Ok(bucket)
     }
 
+    /// The pages the scratch page set keeps for a paired forward's contexts
+    /// (`StepRunner::scratch_context`); `None` for a runner that was lent no set.
+    fn scratch(&self) -> Option<Scratch> {
+        (!self.scratch.is_empty() && self.config.scratch_pages > 0).then(|| Scratch {
+            pages: Self::scratch_context(&self.config.buckets, self.config.page_size),
+            page_size: self.config.page_size,
+            ahead: self.ahead(),
+        })
+    }
+
     /// Prepares the inputs of a paired forward of `batch`, a batch the runner served, and
     /// returns the bucket the worker passes to `Graphs::shadow`.
     ///
@@ -1184,9 +1194,12 @@ impl Runner for StepRunner {
     /// device is paired before the step it shadows (`crate::executor`), so it reads the
     /// progress that step reads.
     ///
-    /// A batch whose rows need more pages than the set holds prepares nothing: its graphs are
-    /// told it has no paired forward (`Graphs::unpaired`), and each paired forward the worker
-    /// then asks of the bucket reports its operator uncompared.
+    /// A batch whose rows need more pages than the set holds prepares the inputs of its leading
+    /// calls whose rows' contexts the set holds together (`Scratch::calls`, `Batch::prefix`), in
+    /// the bucket that serves the whole batch, whose rows past them are padding. One whose first
+    /// call's rows alone outgrow the set prepares nothing: its graphs are told it has no paired
+    /// forward (`Graphs::unpaired`), and each paired forward the worker then asks of the bucket
+    /// reports its operator uncompared.
     ///
     /// A model that keeps a recurrent state reads each row's state from its live block, which
     /// the forward copies into the row's block of the set and advances there
@@ -1209,11 +1222,6 @@ impl Runner for StepRunner {
             ));
         }
         let bucket = self.choose(batch)?;
-        if self.scratch.is_empty() {
-            return Err(Error::Unsupported(
-                "the runner was lent no scratch page set to compute a paired forward over".into(),
-            ));
-        }
         if !batch.columns.vision.is_empty() {
             return Err(Error::Unsupported(
                 "a paired forward of a prefill with image rows, whose feature buffer holds the \
@@ -1222,13 +1230,54 @@ impl Runner for StepRunner {
             ));
         }
 
-        let rows = &batch.columns.rows;
-        let spans = columns::scratch_spans(rows, self.config.page_size, self.ahead())?;
-        if let Some(reason) = self.outgrows_scratch(batch, &spans) {
+        // The calls whose rows' contexts the set holds together, from the first on: a paired
+        // forward computes those calls over the bucket that serves the whole batch, the rows past
+        // them being the bucket's padding, so the changed functions are compared at the shapes
+        // the served step launches them at.
+        let scratch = self.scratch().ok_or_else(|| {
+            Error::Unsupported(
+                "the runner was lent no scratch page set to compute a paired forward over".into(),
+            )
+        })?;
+        let calls = scratch.calls(batch)?;
+        if calls == 0 {
+            let rows = &batch.columns.rows;
+            let spans = columns::scratch_spans(rows, scratch.page_size, scratch.ahead)?;
+            let needed = rows
+                .calls
+                .first()
+                .and_then(|call| spans.get((call.rows.end as usize).checked_sub(1)?))
+                .map_or(0, |span| span.end);
             self.paired.set(false);
-            self.graphs.unpaired(&bucket, reason);
+            self.graphs.unpaired(
+                &bucket,
+                format!(
+                    "batch {}: its first call's rows' contexts take {needed} scratch pages of {} \
+                     tokens and the scratch page set holds {} for contexts",
+                    batch.id.0, scratch.page_size, scratch.pages,
+                ),
+            );
             return Ok(bucket);
         }
+        let prefix;
+        let batch = match calls < batch.columns.calls() {
+            true => {
+                tracing::debug!(
+                    batch = batch.id.0,
+                    calls,
+                    of = batch.columns.calls(),
+                    %bucket,
+                    "a paired forward computes the leading calls whose contexts the scratch page \
+                     set holds"
+                );
+                prefix = batch.prefix(calls);
+                &prefix
+            }
+            false => batch,
+        };
+
+        let rows = &batch.columns.rows;
+        let spans = columns::scratch_spans(rows, scratch.page_size, scratch.ahead)?;
         // A model that keeps a recurrent state advances each state row's state in its block of
         // the set's pages after those the contexts take.
         let blocks = self.scratch_blocks(bucket.rows);

@@ -132,8 +132,12 @@
 //! whose rows' contexts need no more than `T` tokens always fits, since a row wastes less than
 //! one page, and a row of a model whose step writes a context past its last position takes those
 //! positions too (`columns::scratch_spans`). A batch whose rows need more pages than the set
-//! holds has no paired forward: it is reported uncompared (`Graphs::unpaired`), and the batch
-//! itself was served as it was.
+//! holds is paired on its leading calls whose rows' contexts the set holds together
+//! ([`Scratch::calls`], `Batch::prefix`): the paired forward computes them over the bucket that
+//! serves the whole batch, the rows past them being that bucket's padding, so every changed call
+//! is computed by both sides at the shapes the served step launches it at, over the rows of those
+//! calls. A batch whose first call's rows alone outgrow the set has no paired forward: it is
+//! reported uncompared (`Graphs::unpaired`), and the batch itself was served as it was.
 //!
 //! A batch whose rows name no request slot owns no live block, page or slot: each of its rows
 //! reads and writes only its pages and its state block of the set, where the paired forward
@@ -253,6 +257,59 @@ pub struct StepConfig {
     /// The units of one block of the state group (`CacheLayout::state_units`); zero without
     /// one.
     pub state_units: u32,
+}
+
+/// What the rows of a paired forward may take of a runner's scratch page set
+/// ([`StepRunner::scratch_pages`]): the pages it keeps for the rows' contexts,
+/// `ceil(T / page_size) + R` for the `T` tokens and `R` rows of the runner's largest bucket,
+/// with the tokens of a page and the positions past a step's last one a step writes of any
+/// context (`columns::scratch_spans`).
+///
+/// A paired forward computes the batch's leading calls whose rows' contexts these pages hold
+/// together ([`Scratch::calls`]), over the bucket that serves the whole batch. Every rank of a
+/// worker group states the same, its runners sharing the deployment's buckets, page size and
+/// model: the shadow pass of a generation update reads it to shadow only the batches a paired
+/// forward computes some calls of (`crate::executor::Shadow`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scratch {
+    /// The pages of the set kept for the rows' contexts; the state blocks lie after them.
+    pub pages: u32,
+    /// Tokens of one cache page.
+    pub page_size: u32,
+    /// The positions past its last one a step writes of any context the model declares.
+    pub ahead: u32,
+}
+
+impl Scratch {
+    /// The leading calls of `batch` a paired forward computes: the most calls, in row order,
+    /// whose rows' contexts the set's context pages hold together, each row taking the pages
+    /// `columns::scratch_spans` hands it. Zero when the first call's rows alone outgrow those
+    /// pages, or when the calls do not own the batch's rows in row order from the first on.
+    ///
+    /// # Errors
+    ///
+    /// As `columns::scratch_spans`, for columns that describe different rows or token counts.
+    pub fn calls(&self, batch: &Batch) -> Result<usize> {
+        let spans = columns::scratch_spans(&batch.columns.rows, self.page_size, self.ahead)?;
+        let fitting = spans
+            .iter()
+            .take_while(|span| span.end <= self.pages)
+            .count();
+
+        // A call is kept with every row it owns: the rows past the last call kept are the
+        // bucket's padding in the paired forward.
+        let mut next = 0_usize;
+        let mut calls = 0;
+        for call in &batch.columns.rows.calls {
+            let (start, end) = (call.rows.start as usize, call.rows.end as usize);
+            if start != next || end > fitting {
+                break;
+            }
+            next = end;
+            calls += 1;
+        }
+        Ok(calls)
+    }
 }
 
 /// Which part of a batch's page work the rank's cache issues, with what that part reads.
@@ -687,25 +744,6 @@ impl StepRunner {
 
         let context = Self::scratch_context(&self.config.buckets, self.config.page_size);
         (0..rows).map(|row| context + row * units).collect()
-    }
-
-    /// Why a paired forward of `batch`, whose rows take the scratch pages `spans`
-    /// (`columns::scratch_spans`), cannot compute over the set: its rows' contexts take more
-    /// pages than the set keeps for contexts ([`StepRunner::scratch_context`]). `None` when it
-    /// fits.
-    fn outgrows_scratch(&self, batch: &Batch, spans: &[Range<u32>]) -> Option<String> {
-        let needed = spans.last().map_or(0, |span| span.end);
-        let context = Self::scratch_context(&self.config.buckets, self.config.page_size);
-
-        (needed > context).then(|| {
-            format!(
-                "batch {}: its {} rows' contexts take {needed} scratch pages of {} tokens and the \
-                 scratch page set holds {context} for contexts",
-                batch.id.0,
-                spans.len(),
-                self.config.page_size,
-            )
-        })
     }
 
     /// The bytes a cache write of a paired forward of a runner under `config`, over a cache of

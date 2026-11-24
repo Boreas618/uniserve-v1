@@ -222,7 +222,10 @@ fn preparing(ranks: usize) -> Vec<Arc<crate::worker::Worker>> {
 #[test]
 fn an_idle_scheduler_waits_for_traffic_up_to_the_bound() {
     let workers = preparing(1);
-    let shadow = Arc::new(std::sync::Mutex::new(Shadow::over(vec![GROUP])));
+    let shadow = Arc::new(std::sync::Mutex::new(Shadow::over(
+        vec![GROUP],
+        std::collections::HashMap::new(),
+    )));
     let bound = std::time::Duration::from_millis(200);
 
     let began = std::time::Instant::now();
