@@ -1150,9 +1150,12 @@ impl WeightBinding {
             .collect();
         for (rank, reservation) in self.ranks.iter().zip(&reservations) {
             let rank = lock(rank);
+            // The process's figure counts the rank's standing update room: its rehearsal region
+            // as device memory the process holds, and its graphs part as `update_reserve`.
             tracing::info!(
                 device = rank.device.0,
                 process = reservation.process,
+                update_reserve = rank.update_reserve,
                 "the serving rank reserves its process's device storage"
             );
             self.reserve(&rank, reservation)?;
