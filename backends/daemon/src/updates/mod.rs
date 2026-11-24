@@ -3,7 +3,7 @@
 //! All state transitions execute in [`evoserve_core::updater::Updater`]. This module is the thin
 //! daemon backend over that machine: it owns the engine supervision client ([`Processes`]), the
 //! monotonic clock, the effects whose requests are at the nodes ([`effects`]), the tokio
-//! notification channels (`transitions`, `rooms`, `watch`), the active trial threshold evaluator
+//! notification channels (`transitions`, `rooms`, `watch`), the active trial's measurement
 //! ([`observe::Trial`]), and the convergence trace ([`trace`]). The epoch table ([`Epochs`]) is
 //! written from the machine's outputs alone.
 
