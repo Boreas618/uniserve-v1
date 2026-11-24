@@ -1,5 +1,5 @@
-//! Defects of the EvoServe audit (`specs/core-audit.md` §4) that the rules make unwritable, in
-//! whole or in the part an interface of the core types.
+//! Defects of the EvoServe core audit that the rules make unwritable, in whole or in the part an
+//! interface of the core types.
 //!
 //! Each item is one finding, numbered as the audit numbers it; its doctests are the defect,
 //! which does not compile, and the same code without the defect, which compiles and runs. Where
@@ -208,7 +208,7 @@ pub mod u13 {}
 ///
 /// fn take(_: Program) {}
 ///
-/// take(Program { ticket: 1, host: "rank-0".to_owned(), launch: 4, build: true, restore: false });
+/// take(Program { ticket: 1, host: "host-0".to_owned(), launch: 4, build: true, restore: false });
 /// ```
 ///
 /// Without the defect: the daemon carries out the program the updater asked for and reports how

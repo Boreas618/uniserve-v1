@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Experiment E1 of the ownership design (`specs/ownership.md` Part II §II.11): runs every test of
-# `tests/ownership/` (the compile-fail doctests, their controls and the ledger-refusal tests) and
+# Experiment E1 of the ownership design: runs every test of `tests/ownership/` (the compile-fail
+# doctests, their controls and the ledger-refusal tests) and
 # writes `artifacts/ownership/e1/results.json` and `summary.md` from the defects' classification
 # (`tests/ownership/defects.toml`) and the tests' outcomes.
 #

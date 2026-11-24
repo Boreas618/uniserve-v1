@@ -1,11 +1,10 @@
-//! The defects of experiment E1 of the ownership design (`specs/ownership.md` Part II §II.11),
-//! each written as the smallest code that commits it against EvoServe's interfaces.
+//! The defects of experiment E1 of the ownership design, each written as the smallest code that
+//! commits it against EvoServe's interfaces.
 //!
 //! E1 asks how many defects of the class the design addresses are stopped at compile time. Its
-//! defects are the 17 of the EvoServe audit (`specs/core-audit.md` §4) and the 29 historical
-//! KV-cache defects of vLLM and SGLang that KVGuard collected (arXiv:2611.06138). Each one is
-//! rewritten as the plugin or base code that would commit it in EvoServe, and has one of four
-//! outcomes:
+//! defects are the 17 of the EvoServe core audit and the 29 historical KV-cache defects of vLLM
+//! and SGLang that KVGuard collected (arXiv:2611.06138). Each one is rewritten as the plugin or
+//! base code that would commit it in EvoServe, and has one of four outcomes:
 //!
 //! - **compile error**: the rules make the code unwritable. The defect is a `compile_fail`
 //!   doctest of this crate with the error code the compiler gives, beside a doctest of the same
