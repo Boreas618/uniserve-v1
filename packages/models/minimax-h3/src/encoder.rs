@@ -15,9 +15,9 @@ use layers::ops::{
     PhiloxNormalLikeArgs, StitchTiles, StitchTilesArgs, Window, conv, made, padding,
 };
 use layers::prelude::*;
-use serde_json::Value;
+use serde::Deserialize;
 
-use crate::config::FRAMES;
+use crate::config::{FRAMES, sidecar};
 use crate::vae::tile_ranges;
 
 /// The frames a causal convolution pads in front of the first.
@@ -26,16 +26,30 @@ const CAUSAL_FRONT: usize = 2;
 /// The seed every condition's posterior is sampled under: the reference runtime's.
 const POSTERIOR_SEED: u64 = 42;
 
+/// How a causal convolution pads the rows and columns at a raster's edges
+/// (`spatial_padding_mode`), as PyTorch's `F.pad` modes name them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PaddingMode {
+    Reflect,
+    Replicate,
+}
+
 /// What the encoder reads of `vae/config.json`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub(crate) struct EncoderConfig {
     block_out_channels: Vec<usize>,
     layers_per_block: usize,
+    #[serde(rename = "spatial_downsample_factors")]
     spatial_factors: Vec<usize>,
+    #[serde(rename = "temporal_downsample_factors")]
     temporal_factors: Vec<usize>,
+    #[serde(rename = "norm_num_groups")]
     groups: usize,
+    #[serde(rename = "norm_eps")]
     eps: f32,
-    padding: usize,
+    #[serde(rename = "spatial_padding_mode")]
+    padding_mode: PaddingMode,
     latent_channels: usize,
     latents_mean: Vec<f32>,
     latents_std: Vec<f32>,
@@ -43,55 +57,15 @@ pub(crate) struct EncoderConfig {
 
 impl EncoderConfig {
     pub(crate) fn read(checkpoint: &Checkpoint) -> Result<Self> {
-        let file = "vae/config.json";
-        let value: Value = serde_json::from_slice(&checkpoint.file(file)?)?;
-        let field = |name: &str| -> Result<&Value> {
-            value
-                .get(name)
-                .ok_or_else(|| Error::new(format!("{file} states no `{name}`")))
-        };
-        let counts = |name: &str| -> Result<Vec<usize>> {
-            Ok(field(name)?
-                .as_array()
-                .map(|counts| {
-                    counts
-                        .iter()
-                        .filter_map(Value::as_u64)
-                        .map(|count| count as usize)
-                        .collect()
-                })
-                .unwrap_or_default())
-        };
-        let statistics = |name: &str| -> Result<Vec<f32>> {
-            Ok(field(name)?
-                .as_array()
-                .map(|values| {
-                    values
-                        .iter()
-                        .filter_map(Value::as_f64)
-                        .map(|v| v as f32)
-                        .collect()
-                })
-                .unwrap_or_default())
-        };
-        let padding = match field("spatial_padding_mode")?.as_str() {
-            Some("reflect") => padding::REFLECT,
-            Some("replicate") => padding::REPLICATE,
-            other => return Err(Error::new(format!("{file} states the padding {other:?}"))),
-        };
+        sidecar(checkpoint, "vae/config.json")
+    }
 
-        Ok(Self {
-            block_out_channels: counts("block_out_channels")?,
-            layers_per_block: field("layers_per_block")?.as_u64().unwrap_or(0) as usize,
-            spatial_factors: counts("spatial_downsample_factors")?,
-            temporal_factors: counts("temporal_downsample_factors")?,
-            groups: field("norm_num_groups")?.as_u64().unwrap_or(0) as usize,
-            eps: field("norm_eps")?.as_f64().unwrap_or(0.0) as f32,
-            padding,
-            latent_channels: field("latent_channels")?.as_u64().unwrap_or(0) as usize,
-            latents_mean: statistics("latents_mean")?,
-            latents_std: statistics("latents_std")?,
-        })
+    /// The padding mode the padding operators take.
+    fn padding(&self) -> usize {
+        match self.padding_mode {
+            PaddingMode::Reflect => padding::REFLECT,
+            PaddingMode::Replicate => padding::REPLICATE,
+        }
     }
 }
 
@@ -154,7 +128,7 @@ impl FrameNorm {
                 eps: config.eps,
                 spatial: "1,1,1,1",
                 front: CAUSAL_FRONT,
-                padding: config.padding,
+                padding: config.padding(),
                 out,
             })
         })
@@ -286,7 +260,7 @@ impl VideoEncoder {
     /// The moments of one tile of pixels, `[1, 3, frames, rows, columns]`.
     fn moments(&self, pixels: &Tensor) -> Result<Tensor> {
         let config = &self.config;
-        let padded = causal_pad(pixels, "1,1,1,1", CAUSAL_FRONT, config.padding)?;
+        let padded = causal_pad(pixels, "1,1,1,1", CAUSAL_FRONT, config.padding())?;
         let mut hidden = self.conv_in.forward(&padded)?;
         drop(padded);
 
@@ -300,7 +274,7 @@ impl VideoEncoder {
                     &hidden,
                     &format!("0,{edge},0,{edge}"),
                     CAUSAL_FRONT,
-                    config.padding,
+                    config.padding(),
                 )?;
                 hidden = conv.forward(&padded)?;
             }

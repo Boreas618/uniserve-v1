@@ -21,7 +21,9 @@ use layers::ops::{
 };
 use layers::prelude::*;
 use layers::quantization::Quantization;
-use serde_json::Value;
+use serde::Deserialize;
+
+use crate::config::sidecar;
 
 /// The decoder's projections compute in FP16, its stream in FP32.
 const ACTIVATION: DType = DType::F16;
@@ -50,63 +52,59 @@ pub(crate) struct VideoVaeConfig {
     pub(crate) latents_std: Vec<f32>,
 }
 
+/// The fields of `vae/config.json` the decoder reads.
+#[derive(Deserialize)]
+struct VideoVaeFile {
+    out_channels: u32,
+    latent_channels: u32,
+    /// The encoder's downsampling factors, whose products the decoder upsamples by: one where
+    /// the file states none.
+    spatial_downsample_factors: Option<Vec<u32>>,
+    temporal_downsample_factors: Option<Vec<u32>>,
+    decoder_num_layers: u32,
+    decoder_num_attention_heads: u32,
+    decoder_attention_head_dim: u32,
+    decoder_ffn_mult: u32,
+    decoder_num_register_tokens: u32,
+    decoder_rope_theta: f32,
+    /// The share of a head's channels the decoder's rotary embedding turns.
+    decoder_rope_dim_ratio: f32,
+    decoder_norm_eps: f32,
+    #[serde(default)]
+    latents_mean: Vec<f32>,
+    #[serde(default)]
+    latents_std: Vec<f32>,
+}
+
+impl From<VideoVaeFile> for VideoVaeConfig {
+    fn from(file: VideoVaeFile) -> Self {
+        let product =
+            |factors: Option<Vec<u32>>| factors.map_or(1, |factors| factors.iter().product());
+
+        Self {
+            out_channels: file.out_channels,
+            latent_channels: file.latent_channels,
+            spatial: product(file.spatial_downsample_factors),
+            temporal: product(file.temporal_downsample_factors),
+            layers: file.decoder_num_layers,
+            heads: file.decoder_num_attention_heads,
+            head_dim: file.decoder_attention_head_dim,
+            ffn_mult: file.decoder_ffn_mult,
+            registers: file.decoder_num_register_tokens,
+            rope_theta: file.decoder_rope_theta,
+            rotated: (f64::from(file.decoder_attention_head_dim)
+                * f64::from(file.decoder_rope_dim_ratio))
+            .round() as u32,
+            eps: file.decoder_norm_eps,
+            latents_mean: file.latents_mean,
+            latents_std: file.latents_std,
+        }
+    }
+}
+
 impl VideoVaeConfig {
     pub(crate) fn read(checkpoint: &Checkpoint) -> Result<Self> {
-        let file = "vae/config.json";
-        let value: Value = serde_json::from_slice(&checkpoint.file(file)?)?;
-        let count = |name: &str| -> Result<u32> {
-            value
-                .get(name)
-                .and_then(Value::as_u64)
-                .map(|count| count as u32)
-                .ok_or_else(|| Error::new(format!("{file} states no count `{name}`")))
-        };
-        let number = |name: &str| -> Result<f64> {
-            value
-                .get(name)
-                .and_then(Value::as_f64)
-                .ok_or_else(|| Error::new(format!("{file} states no number `{name}`")))
-        };
-        let product = |name: &str| -> u32 {
-            value
-                .get(name)
-                .and_then(Value::as_array)
-                .map_or(1, |factors| {
-                    factors.iter().filter_map(Value::as_u64).product::<u64>() as u32
-                })
-        };
-        let statistics = |name: &str| -> Vec<f32> {
-            value
-                .get(name)
-                .and_then(Value::as_array)
-                .map(|values| {
-                    values
-                        .iter()
-                        .filter_map(Value::as_f64)
-                        .map(|v| v as f32)
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let head_dim = count("decoder_attention_head_dim")?;
-
-        Ok(Self {
-            out_channels: count("out_channels")?,
-            latent_channels: count("latent_channels")?,
-            spatial: product("spatial_downsample_factors"),
-            temporal: product("temporal_downsample_factors"),
-            layers: count("decoder_num_layers")?,
-            heads: count("decoder_num_attention_heads")?,
-            head_dim,
-            ffn_mult: count("decoder_ffn_mult")?,
-            registers: count("decoder_num_register_tokens")?,
-            rope_theta: number("decoder_rope_theta")? as f32,
-            rotated: (f64::from(head_dim) * f64::from(number("decoder_rope_dim_ratio")? as f32))
-                .round() as u32,
-            eps: number("decoder_norm_eps")? as f32,
-            latents_mean: statistics("latents_mean"),
-            latents_std: statistics("latents_std"),
-        })
+        sidecar::<VideoVaeFile>(checkpoint, "vae/config.json").map(Self::from)
     }
 }
 

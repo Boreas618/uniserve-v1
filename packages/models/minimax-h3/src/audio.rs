@@ -15,16 +15,16 @@
 use evoserve::primitives::ProductPrecision;
 use layers::ops::{Activation1d, Activation1dArgs, Window, conv, made};
 use layers::prelude::*;
-use serde_json::Value;
+use serde::Deserialize;
 
-use crate::config::AUDIO_CHANNELS;
+use crate::config::{AUDIO_CHANNELS, sidecar};
 
 /// The anti-aliased activations' upsampling ratio.
 const ACTIVATION_RATIO: usize = 2;
 
 /// The audio VAE's configuration, `audio_vae/config.json`: what its encoder and its decoder
 /// read of it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub(crate) struct AudioVaeConfig {
     /// The DAC encoder's first width, doubled by each of its stages of stride `encoder_rates`.
     pub(crate) encoder_dim: u32,
@@ -34,9 +34,13 @@ pub(crate) struct AudioVaeConfig {
     pub(crate) latent_dim: u32,
     pub(crate) num_attention_heads: u32,
     pub(crate) latent_channels: u32,
+    #[serde(rename = "decoder_rates")]
     rates: Vec<u32>,
+    #[serde(rename = "decoder_kernel_sizes")]
     kernels: Vec<u32>,
+    #[serde(rename = "resblock_kernel_sizes")]
     resblock_kernels: Vec<u32>,
+    #[serde(rename = "resblock_dilation_sizes")]
     resblock_dilations: Vec<Vec<u32>>,
     pub(crate) latents_mean: Vec<f32>,
     pub(crate) latents_std: Vec<f32>,
@@ -44,54 +48,7 @@ pub(crate) struct AudioVaeConfig {
 
 impl AudioVaeConfig {
     pub(crate) fn read(checkpoint: &Checkpoint) -> Result<Self> {
-        let file = "audio_vae/config.json";
-        let value: Value = serde_json::from_slice(&checkpoint.file(file)?)?;
-        let counts = |value: &Value| -> Vec<u32> {
-            value
-                .as_array()
-                .map(|counts| {
-                    counts
-                        .iter()
-                        .filter_map(Value::as_u64)
-                        .map(|c| c as u32)
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let field = |name: &str| -> Result<&Value> {
-            value
-                .get(name)
-                .ok_or_else(|| Error::new(format!("{file} states no `{name}`")))
-        };
-        let statistics = |name: &str| -> Result<Vec<f32>> {
-            Ok(field(name)?
-                .as_array()
-                .map(|values| {
-                    values
-                        .iter()
-                        .filter_map(Value::as_f64)
-                        .map(|v| v as f32)
-                        .collect()
-                })
-                .unwrap_or_default())
-        };
-
-        Ok(Self {
-            encoder_dim: field("encoder_dim")?.as_u64().unwrap_or(0) as u32,
-            encoder_rates: counts(field("encoder_rates")?),
-            latent_dim: field("latent_dim")?.as_u64().unwrap_or(0) as u32,
-            num_attention_heads: field("num_attention_heads")?.as_u64().unwrap_or(0) as u32,
-            latent_channels: field("latent_channels")?.as_u64().unwrap_or(0) as u32,
-            rates: counts(field("decoder_rates")?),
-            kernels: counts(field("decoder_kernel_sizes")?),
-            resblock_kernels: counts(field("resblock_kernel_sizes")?),
-            resblock_dilations: field("resblock_dilation_sizes")?
-                .as_array()
-                .map(|blocks| blocks.iter().map(counts).collect())
-                .unwrap_or_default(),
-            latents_mean: statistics("latents_mean")?,
-            latents_std: statistics("latents_std")?,
-        })
+        sidecar(checkpoint, "audio_vae/config.json")
     }
 }
 
