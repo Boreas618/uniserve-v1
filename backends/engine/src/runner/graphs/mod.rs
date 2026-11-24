@@ -865,6 +865,24 @@ impl Graphs {
             .collect()
     }
 
+    /// The serving generation's working set (Denning 1968): every bucket it replayed at least
+    /// once, each with the device bytes its serving graph's instantiation took
+    /// ([`Costs::bytes`]), which a graph captured again for it states in its place.
+    pub(crate) fn working_set(&self) -> Vec<(Bucket, u64)> {
+        let state = self.state.borrow();
+        let mut buckets: Vec<(Bucket, u64)> = state
+            .uses
+            .iter()
+            .filter(|(_, uses)| **uses > 0)
+            .filter_map(|(bucket, _)| {
+                let (_, graph) = state.served(bucket)?;
+                Some((bucket.clone(), graph.costs.bytes))
+            })
+            .collect();
+        buckets.sort_by(|a, b| a.0.cmp(&b.0));
+        buckets
+    }
+
     /// The launches of the graph the serving generation serves `bucket` from ([`Launches`]):
     /// its launch table, each entry's fingerprint and its input copies; `None` for a bucket with
     /// no graph.
@@ -1400,21 +1418,32 @@ impl Graphs {
         Ok(())
     }
 
-    /// Refreshes `executable` before replay and records first-instantiation time and memory cost.
+    /// Refreshes `executable` before replay and records its first instantiation's host time and,
+    /// for a graph whose device bytes no figure states yet, the device memory it took.
+    ///
+    /// The bytes are measured by the device's free memory across the instantiation
+    /// (`cuMemGetInfo`), a call that waits for the driver's resource lock: under load it took up
+    /// to 131 ms on the thread that replays, where an instantiation took 3 to 7 ms. A graph
+    /// captured again for a bucket whose graph was measured states that figure already
+    /// ([`Graph::instantiate`]), so a bucket is measured once, at its first instantiation in the
+    /// process, and never again at an update's switch.
     fn refresh_executable(
         device: platform::DeviceId,
         executable: &mut Executable,
         costs: &mut Costs,
     ) -> Result<()> {
         let first = executable.renewed().is_none();
-        let free = match first {
+        let measured = first && costs.bytes == 0;
+        let free = match measured {
             true => device.memory_info()?.free,
             false => 0,
         };
         let began = Instant::now();
         if executable.refresh()? && first {
             costs.instantiate = began.elapsed();
-            costs.bytes = free.saturating_sub(device.memory_info()?.free);
+            if measured {
+                costs.bytes = free.saturating_sub(device.memory_info()?.free);
+            }
         }
         Ok(())
     }
