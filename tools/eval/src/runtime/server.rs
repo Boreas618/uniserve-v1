@@ -451,7 +451,16 @@ impl Deployment {
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let _ = std::fs::copy(&log, first.log.with_file_name(format!("{stem}.{name}")));
+                // A service log that cannot be kept is reported, not fatal: the stop itself
+                // succeeded, and the point's other evidence stands.
+                let kept = first.log.with_file_name(format!("{stem}.{name}"));
+                if let Err(error) = std::fs::copy(&log, &kept) {
+                    eprintln!(
+                        "evoserve-eval: keeping {} as {}: {error}",
+                        log.display(),
+                        kept.display()
+                    );
+                }
             }
         }
         drop(runtime);

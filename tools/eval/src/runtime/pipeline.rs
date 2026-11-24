@@ -602,9 +602,8 @@ async fn measure(
                     arrivals: Random::numpy(0),
                     warmup_requests: point.load.warmup_requests,
                     warmup_rows: warmup_corpus.take(),
-                    inspect: Box::new(|records: &mut [Record]| {
-                        let _ = records;
-                    }),
+                    // The priming requests' records are not inspected.
+                    inspect: Box::new(|_: &mut [Record]| {}),
                 },
                 async { Ok(()) },
             )
