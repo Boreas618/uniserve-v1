@@ -270,13 +270,17 @@ pub struct Deployment {
     pub executable: Option<PathBuf>,
     pub pids: Arc<dyn Fn() -> Vec<u32> + Send + Sync>,
     pub working_directory: PathBuf,
-    pub environment: BTreeMap<String, String>,
+    /// The whole environment the deployment's first process was started with
+    /// ([`crate::spec::Launch::process_environment`]).
+    pub environment: BTreeMap<std::ffi::OsString, std::ffi::OsString>,
 }
 
 /// The timeline record a load fills as it proceeds (so a failed load leaves
 /// what it observed): `load_start`, the run's clock at t = 0; `clock_offset`,
 /// the wall clock less it; `issue_end_s`; per change its declaration,
-/// `issued_s`, `ended_s` and what responded to it; and every event of the
+/// `issued_s`, `ended_s` and what responded to it (and, for a change that tests
+/// an update's phase, `phase_at_s`, `phase_update` and `in_phase`, [`apply`]
+/// and [`phase_order`]); and every event of the
 /// deployment's log, process and revision events ([`EVENTS`]) with
 /// `received_s` and, from its own time, `at_s`. Times ending in `_s` are
 /// seconds from t = 0.
@@ -380,7 +384,8 @@ pub async fn timeline(
             .map(|change| (change.name.clone(), Arc::new(Notify::new())))
             .collect(),
         done: Mutex::new(BTreeSet::new()),
-        arrived: Notify::new(),
+        issued: Mutex::new(BTreeSet::new()),
+        progress: Notify::new(),
         flight: Mutex::new(BTreeMap::new()),
         disconnected: Mutex::new(BTreeSet::new()),
         aborted: Mutex::new(BTreeSet::new()),
@@ -435,6 +440,7 @@ pub async fn timeline(
             }
             lock(&state.done).insert(change.name.clone());
             state.finished[&change.name].notify_waiters();
+            state.progress.notify_waiters();
         }));
     }
     if let Some(socket) = deployment
@@ -692,8 +698,11 @@ struct State {
     last_end: Mutex<f64>,
     finished: BTreeMap<String, Arc<Notify>>,
     done: Mutex<BTreeSet<String>>,
-    /// Signalled when the deployment's events arrive.
-    arrived: Notify,
+    /// The changes whose action has been issued.
+    issued: Mutex<BTreeSet<String>>,
+    /// Signalled when the deployment's events arrive and when a change is
+    /// issued or ends.
+    progress: Notify,
     /// A closed loop's requests in flight, by issue index.
     flight: Mutex<BTreeMap<usize, tokio::task::AbortHandle>>,
     /// The issue indices a cancel change disconnected.
@@ -712,6 +721,15 @@ fn entry(timeline: &mut Map<String, Value>, index: usize) -> Option<&mut Map<Str
 }
 
 /// Waits for a change's time, acts, and returns what responded to it.
+///
+/// A change `after` another without a `phase` acts `delay_s` after that change
+/// ended. One with a `phase` tests that phase of the update the other change
+/// issued: it waits until the other change was issued and the update reported
+/// the phase (an update event from the other change's issue on), and acts
+/// `delay_s` after the phase began, while the phase is still active: the other
+/// change has not ended and no later phase of its update has been reported.
+/// The phase's event time is recorded as `phase_at_s` and its update as
+/// `phase_update`; [`phase_order`] checks the trace afterwards.
 #[expect(
     clippy::too_many_arguments,
     reason = "the change's context, each one's own"
@@ -726,23 +744,28 @@ async fn apply(
     timeout_s: f64,
     since: impl Fn() -> f64,
 ) -> Result<Map<String, Value>> {
+    let index = names
+        .iter()
+        .position(|name| name == &change.name)
+        .context("the change among the timeline's")?;
+    let mut active: Option<(String, Phase)> = None;
     let at = match (&change.at_s, &change.after) {
         (Some(at), _) => *at,
         (None, Some(after)) => {
-            let notified = state.finished[after].notified();
-            if !lock(&state.done).contains(after) {
-                notified.await;
-            }
             let position = names
                 .iter()
                 .position(|name| name == after)
                 .context("an earlier change")?;
-            let reference = entry(&mut lock(record), position)
-                .cloned()
-                .unwrap_or_default();
-            ensure!(!reference.contains_key("error"), "change {after} failed");
             match &change.phase {
                 None => {
+                    let notified = state.finished[after].notified();
+                    if !lock(&state.done).contains(after) {
+                        notified.await;
+                    }
+                    let reference = entry(&mut lock(record), position)
+                        .cloned()
+                        .unwrap_or_default();
+                    ensure!(!reference.contains_key("error"), "change {after} failed");
                     reference
                         .get("ended_s")
                         .and_then(Value::as_f64)
@@ -750,32 +773,41 @@ async fn apply(
                         + change.delay_s
                 }
                 Some(phase) => {
-                    let issued = reference
-                        .get("issued_s")
-                        .and_then(Value::as_f64)
-                        .unwrap_or_default();
+                    ensure!(
+                        deployment.is_some_and(|deployment| deployment.admin_socket.is_some()),
+                        "no admin socket reports the update's phases"
+                    );
                     // The event may never come; the wait is bounded as a request.
                     let reached = tokio::time::timeout(
                         Duration::from_secs_f64(timeout_s),
-                        phase_reached(phase, issued, state, record, deployment),
+                        phase_reached(phase, after, position, state, record),
                     )
                     .await
                     .map_err(|_| {
                         anyhow!("no event reported the phase {phase} within {timeout_s}s")
                     })??;
-                    reached + change.delay_s
+                    if let Some(entry) = entry(&mut lock(record), index) {
+                        entry.insert("phase_at_s".into(), reached.at_s.into());
+                        entry.insert("phase_update".into(), reached.update.clone());
+                    }
+                    let at = reached.at_s + change.delay_s;
+                    active = Some((after.clone(), reached));
+                    at
                 }
             }
         }
         (None, None) => bail!("a change states at_s or after"),
     };
     tokio::time::sleep(Duration::from_secs_f64((at - since()).max(0.0))).await;
+    if let Some((after, phase)) = &active {
+        still_active(phase, after, state, record)?;
+    }
     let issued = since();
-    if let Some(index) = names.iter().position(|name| name == &change.name)
-        && let Some(entry) = entry(&mut lock(record), index)
-    {
+    if let Some(entry) = entry(&mut lock(record), index) {
         entry.insert("issued_s".into(), issued.into());
     }
+    lock(&state.issued).insert(change.name.clone());
+    state.progress.notify_waiters();
     if let Some(count) = change.cancel {
         return disconnect(count, &change.cancel_order, state).await;
     }
@@ -790,46 +822,156 @@ fn update_phase(event: &Value) -> Option<&str> {
         .flatten()
 }
 
-/// The time of the first update event from `after_s` on that reports `phase`.
+/// An update's phase as an event reported it: its name, the event's time on the
+/// load's clock, and the update's label (`null` when the event names none).
+#[derive(Debug, Clone)]
+struct Phase {
+    name: String,
+    at_s: f64,
+    update: Value,
+}
+
+/// The update events of the timeline from `after_s` on, in the order they
+/// arrived, each with its phase and time.
+fn phase_events(timeline: &Map<String, Value>, after_s: f64) -> Vec<Phase> {
+    timeline
+        .get("events")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|event| {
+            let at_s = event.get("at_s").and_then(Value::as_f64)?;
+            let name = update_phase(event)?;
+            (at_s >= after_s).then(|| Phase {
+                name: name.to_owned(),
+                at_s,
+                update: event["labels"]["update"].clone(),
+            })
+        })
+        .collect()
+}
+
+/// The first event, from the issue of change `after` (at `position`) on, that
+/// reports `phase` of the update it began.
+///
+/// # Errors
+///
+/// When change `after` failed, ended before the update reported the phase, or
+/// the update ended in another phase first.
 async fn phase_reached(
     phase: &str,
-    after_s: f64,
+    after: &str,
+    position: usize,
     state: &State,
     record: &Timeline,
-    deployment: Option<&Deployment>,
-) -> Result<f64> {
-    ensure!(
-        deployment.is_some_and(|deployment| deployment.admin_socket.is_some()),
-        "no admin socket reports the update's phases"
-    );
+) -> Result<Phase> {
     loop {
-        let arrived = state.arrived.notified();
-        {
+        let progress = state.progress.notified();
+        if lock(&state.issued).contains(after) {
+            let ended = lock(&state.done).contains(after);
             let timeline = lock(record);
-            for event in timeline
-                .get("events")
+            let reference = timeline
+                .get("changes")
                 .and_then(Value::as_array)
+                .and_then(|changes| changes.get(position))
+                .cloned()
+                .unwrap_or_default();
+            let issued = reference
+                .get("issued_s")
+                .and_then(Value::as_f64)
+                .unwrap_or_default();
+            // The update is the one whose first event follows the issue.
+            let events = phase_events(&timeline, issued);
+            let update = events.first().map(|event| event.update.clone());
+            for event in events
                 .into_iter()
-                .flatten()
+                .filter(|event| Some(&event.update) == update.as_ref())
             {
-                let at = event
-                    .get("at_s")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(f64::NEG_INFINITY);
-                if at < after_s {
-                    continue;
+                if event.name == phase {
+                    return Ok(event);
                 }
-                let reached = update_phase(event);
-                if reached == Some(phase) {
-                    return Ok(at);
-                }
-                if let Some(reached) = reached.filter(|reached| ENDED_PHASES.contains(reached)) {
-                    bail!("the update ended {reached} before {phase}");
+                if ENDED_PHASES.contains(&event.name.as_str()) {
+                    bail!("the update ended {} before {phase}", event.name);
                 }
             }
+            ensure!(
+                reference.get("error").is_none(),
+                "change {after} failed before its update reported {phase}"
+            );
+            ensure!(
+                !ended,
+                "change {after} ended before its update reported {phase}"
+            );
         }
-        arrived.await;
+        progress.await;
     }
+}
+
+/// Refuses to act once `phase` is over: change `after`, which began its update,
+/// has ended, or the update has reported a later phase.
+fn still_active(phase: &Phase, after: &str, state: &State, record: &Timeline) -> Result<()> {
+    ensure!(
+        !lock(&state.done).contains(after),
+        "change {after} ended before the change's time in its phase {}",
+        phase.name
+    );
+    let timeline = lock(record);
+    if let Some(next) = phase_events(&timeline, phase.at_s)
+        .into_iter()
+        .find(|event| event.update == phase.update && event.name != phase.name)
+    {
+        bail!(
+            "the update left its phase {} for {} before the change's time",
+            phase.name,
+            next.name
+        );
+    }
+    Ok(())
+}
+
+/// Checks the trace of every change that tests an update's phase: it was
+/// issued while the phase was active, at or after the phase's event, before the
+/// change that began the update ended, and before any later phase of that
+/// update. Marks each such change's entry `in_phase` and returns whether all of
+/// them were; `None` when no change states a phase.
+pub fn phase_order(timeline: &mut Map<String, Value>) -> Option<bool> {
+    let changes = timeline.get("changes").and_then(Value::as_array)?.clone();
+    let verdicts: Vec<(usize, bool)> = changes
+        .iter()
+        .enumerate()
+        .filter(|(_, change)| change.get("phase").is_some())
+        .map(|(index, change)| {
+            let reference = changes
+                .iter()
+                .find(|other| other["name"] == change["after"]);
+            let (Some(phase_at), Some(issued), Some(ended)) = (
+                change.get("phase_at_s").and_then(Value::as_f64),
+                change.get("issued_s").and_then(Value::as_f64),
+                reference
+                    .and_then(|reference| reference.get("ended_s"))
+                    .and_then(Value::as_f64),
+            ) else {
+                return (index, false);
+            };
+            let left = phase_events(timeline, phase_at).into_iter().any(|event| {
+                event.update == change["phase_update"]
+                    && Some(event.name.as_str()) != change["phase"].as_str()
+                    && event.at_s <= issued
+            });
+            (index, phase_at <= issued && issued < ended && !left)
+        })
+        .collect();
+    if verdicts.is_empty() {
+        return None;
+    }
+    if let Some(entries) = timeline.get_mut("changes").and_then(Value::as_array_mut) {
+        for (index, in_phase) in &verdicts {
+            if let Some(entry) = entries.get_mut(*index).and_then(Value::as_object_mut) {
+                entry.insert("in_phase".into(), (*in_phase).into());
+            }
+        }
+    }
+    Some(verdicts.iter().all(|(_, in_phase)| *in_phase))
 }
 
 /// Cancels `count` requests in flight at once, by issue order: aborting a
@@ -952,6 +1094,7 @@ async fn run_command(
     command
         .args(&argv[1..])
         .current_dir(&deployment.working_directory)
+        .env_clear()
         .envs(&deployment.environment)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -1166,7 +1309,7 @@ async fn read_events(
                                 events.push(Value::Object(event));
                             }
                         }
-                        state.arrived.notify_waiters();
+                        state.progress.notify_waiters();
                     }
                     Ok(None) => break anyhow!("the event subscription ended"),
                     Err(error) => break error,

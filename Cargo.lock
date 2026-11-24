@@ -1510,6 +1510,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "clap",
+ "download",
  "futures",
  "hf-hub",
  "http-body-util",

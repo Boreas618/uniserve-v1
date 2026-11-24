@@ -42,7 +42,7 @@ An answer that does not parse is incorrect, not a request failure. A failed requ
 
 ## Acceptance
 
-Each cell is measured twice with the same point: a reference run that serves the existing implementation (`f1de185a2`), and a candidate run that serves the new one. Each cell is compared with itself — the same checkpoint, the same KV cache dtype — because two different cells differ in the fields below and a cross-cell pair is reported as not comparable. Both runs must be completed, valid `gsm8k` runs over the same `selected_rows` identity whose count is 1319, with `load.num_prompts` equal to that count and the same `workload.sampling`, `workload.provenance`, `workload.model` and resolved daemon model argument. A pair that fails a premise is reported as not comparable instead of a verdict.
+Each cell is measured twice with the same point: a reference run that serves the existing implementation (`f1de185a2`), and a candidate run that serves the new one. Each cell is compared with itself — the same checkpoint, the same KV cache dtype — because two different cells differ in the fields below and a cross-cell pair is reported as not comparable. Both runs must be completed, valid `gsm8k` runs over the same `selected_rows` identity whose count is 1319, with `load.num_prompts` equal to that count and the same `workload.sampling`, `workload.provenance` and `workload.model`, and both runs must have recorded the same checkpoint identity. A run records it once its server serves, before its first measured request: the content of the checkpoint the server's `serve` command states (`model_dir`, or `model` resolved as the server resolves it), as the SHA-256 of each of its files and their digest (`launch.checkpoint` of the run's summary). Equal paths or labels are not compared, since they can name different weights on another day or host. A pair that fails a premise, or a run without a recorded identity, is reported as not comparable instead of a verdict.
 
 For baseline accuracy `p1 = correct1 / n1` and candidate accuracy `p2 = correct2 / n2`, with `n1 = n2 = 1319`:
 
@@ -72,6 +72,9 @@ A cell's point is written at use from the cell's values in [Checkpoint and cells
 ```bash
 cargo build --release -p eval        # target/release/evoserve-eval
 EVAL=$PWD/target/release/evoserve-eval
+# The host's measurement lock, the one file every benchmark launcher of the host locks; `run`
+# refuses to start without it, and takes it through the descriptor of a launcher that holds it.
+export EVOSERVE_MEASURE_LOCK=${EVOSERVE_MEASURE_LOCK:?name the host's measurement lock}
 GSM8K=                               # a local copy of the test split, or empty to download it
 
 # cell NAME CHECKPOINT PRECISION KV_DTYPE SIDE [ATTENTION]: the profile of one cell's run on SIDE

@@ -19,11 +19,13 @@ use serde_json::{Map, Value, json};
 /// The rows of GSM8K's test split, the protocol's sample set.
 const GSM8K_ROWS: u64 = 1319;
 
-/// A bundle's summary and lifecycle record.
+/// A bundle's summary and lifecycle record, and the launch provenance its
+/// summary records.
 struct Bundle {
     directory: String,
     summary: Map<String, Value>,
     run: Map<String, Value>,
+    launch: Map<String, Value>,
 }
 
 fn read(directory: &Path) -> Result<Bundle> {
@@ -37,10 +39,17 @@ fn read(directory: &Path) -> Result<Bundle> {
             _ => bail!("{} does not hold a JSON object", path.display()),
         }
     };
+    let summary = object("summary.json")?;
+    let launch = summary
+        .get("launch")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
     Ok(Bundle {
         directory: directory.display().to_string(),
-        summary: object("summary.json")?,
+        summary,
         run: object("run.json")?,
+        launch,
     })
 }
 
@@ -103,54 +112,29 @@ impl Bundle {
             })
     }
 
-    fn launch(&self) -> Map<String, Value> {
-        self.summary
-            .get("launch")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    /// The checkpoint the daemon's command served: the `model` (or `model_dir`) of the
-    /// configuration `evoserve serve` names, read from the `config.toml` of the policy package it
-    /// names, or from the configuration file it names (`--config FILE`, as a tree that predates
-    /// policy packages serves, such as a quality comparison's reference); `None` when the command
-    /// names neither or the file no longer reads.
-    fn model_argument(&self) -> Option<String> {
-        let command: Vec<String> = self
-            .launch()
-            .get("command")?
-            .as_array()?
-            .iter()
-            .map(|item| {
-                item.as_str()
-                    .map_or_else(|| item.to_string(), str::to_owned)
+    /// The content digest of the checkpoint the run served, as the run
+    /// recorded it once its deployment served ([`crate::runtime::checkpoint`]).
+    fn checkpoint(&self) -> Result<&str> {
+        let identity = self.launch.get("checkpoint");
+        identity
+            .and_then(|identity| identity.get("sha256"))
+            .and_then(Value::as_str)
+            .with_context(|| {
+                format!(
+                    "{} recorded no identity of the checkpoint it served{}",
+                    self.directory,
+                    identity
+                        .and_then(|identity| identity.get("error"))
+                        .and_then(Value::as_str)
+                        .map_or_else(String::new, |error| format!(": {error}"))
+                )
             })
-            .collect();
-        let index = command.iter().position(|word| word == "serve")?;
-        let named = Path::new(
-            command[index + 1..]
-                .iter()
-                .find(|word| !word.starts_with('-'))?,
-        );
-        let file = if named.is_dir() {
-            named.join("config.toml")
-        } else {
-            named.to_path_buf()
-        };
-        let text = std::fs::read_to_string(file).ok()?;
-        let config: toml::Table = text.parse().ok()?;
-        config
-            .get("model")
-            .or_else(|| config.get("model_dir"))
-            .and_then(toml::Value::as_str)
-            .map(str::to_owned)
     }
 
     fn describe(&self) -> Result<Value> {
         let workload = self.section("workload")?;
         let (correct, total) = self.proportion()?;
-        let launch = self.launch();
+        let launch = &self.launch;
         Ok(json!({
             "directory": self.directory,
             "model": workload.get("model"),
@@ -162,6 +146,11 @@ impl Bundle {
             "failed_checks": self.failed_checks()?,
             "selected_rows": self.summary.get("selected_rows"),
             "command": launch.get("command"),
+            "checkpoint": launch.get("checkpoint").map(|checkpoint| json!({
+                "locator": checkpoint.get("locator"),
+                "commit": checkpoint.get("commit"),
+                "sha256": checkpoint.get("sha256"),
+            })),
             "git_head": launch.get("git_head"),
             "dirty": launch.get("dirty"),
         }))
@@ -251,12 +240,13 @@ fn comparable(reference: &Bundle, candidate: &Bundle) -> Result<()> {
             "{role} run scored {total} rows but records {count} selected rows"
         );
     }
-    if let (Some(one), Some(other)) = (reference.model_argument(), candidate.model_argument()) {
-        ensure!(
-            one == other,
-            "the runs served different checkpoints: {one} and {other}"
-        );
-    }
+    // Equal labels do not make equal weights: both runs must have recorded the
+    // content of what they served, and it must be the same.
+    let (one, other) = (reference.checkpoint()?, candidate.checkpoint()?);
+    ensure!(
+        one == other,
+        "the runs served different checkpoints: {one} and {other}"
+    );
     Ok(())
 }
 

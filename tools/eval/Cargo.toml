@@ -17,6 +17,8 @@ anyhow.workspace = true
 base64.workspace = true
 bytes.workspace = true
 clap.workspace = true
+# The Hub cache lookup a server resolves its checkpoint through, for the checkpoint's identity.
+download = { path = "../../backends/download" }
 futures.workspace = true
 hf-hub.workspace = true
 http-body-util.workspace = true

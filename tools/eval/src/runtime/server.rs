@@ -11,7 +11,12 @@
 //! A process whose profile states `ready_fd` is passed the write end of a pipe
 //! as `--ready-fd N` and reports its readiness records on it
 //! ([`service::Readiness`]): it is ready once a record states that it serves,
-//! and that record's admin endpoint is its admin socket.
+//! that record's admin endpoint is its admin socket and its client endpoint the
+//! origin its requests are sent to.
+//!
+//! A process is started with exactly the environment its launch states
+//! ([`Launch::process_environment`]): nothing reaches it that the launch does not
+//! hold.
 
 use std::fs::File;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
@@ -41,6 +46,9 @@ struct Process {
     records: Option<mpsc::Receiver<Record>>,
     /// The admin socket the record that states it serves names.
     admin: Option<PathBuf>,
+    /// The client endpoint the record that states it serves names, as an HTTP
+    /// origin.
+    client: Option<String>,
 }
 
 /// A readiness record, its settings kept as the server wrote them.
@@ -84,7 +92,8 @@ impl Process {
         command
             .args(&self.launch.command[1..])
             .current_dir(&self.launch.working_directory)
-            .envs(&self.launch.environment)
+            .env_clear()
+            .envs(self.launch.process_environment())
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);
@@ -142,6 +151,11 @@ impl Process {
                         .as_ref()
                         .and_then(|endpoint| endpoint.path())
                         .map(Path::to_path_buf);
+                    self.client = record
+                        .endpoints
+                        .client
+                        .as_ref()
+                        .and_then(|endpoint| origin(endpoint, &self.profile.host));
                     self.records = None;
                     return true;
                 }
@@ -202,6 +216,24 @@ impl Process {
     }
 }
 
+/// The HTTP origin of a reported client endpoint. A listener bound on every
+/// interface reports the unspecified address, which names no destination: its
+/// port is reached at the profile's `host`. A Unix socket is no HTTP origin.
+fn origin(endpoint: &service::Endpoint, profile_host: &str) -> Option<String> {
+    let service::Endpoint::Tcp { host, port } = endpoint else {
+        return None;
+    };
+    let unspecified = host
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address.is_unspecified());
+    let host = if unspecified { profile_host } else { host };
+    Some(if host.contains(':') {
+        format!("http://[{host}]:{port}")
+    } else {
+        format!("http://{host}:{port}")
+    })
+}
+
 fn signal_group(group: i32, signal: i32) {
     // SAFETY: killpg(2) takes a group and a signal and touches no memory.
     unsafe {
@@ -255,6 +287,7 @@ impl Deployment {
                         startup_s: None,
                         records: None,
                         admin: None,
+                        client: None,
                     }
                 })
                 .collect(),
@@ -320,6 +353,20 @@ impl Deployment {
         self.processes
             .iter()
             .map(|process| process.admin.clone())
+            .collect()
+    }
+
+    /// Each process's HTTP origin: the client endpoint its readiness record
+    /// named, else the profile's `host` and `port`.
+    pub fn base_urls(&self) -> Vec<String> {
+        self.processes
+            .iter()
+            .map(|process| {
+                process
+                    .client
+                    .clone()
+                    .unwrap_or_else(|| process.profile.base_url())
+            })
             .collect()
     }
 
