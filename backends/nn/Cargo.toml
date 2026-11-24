@@ -35,7 +35,7 @@ half.workspace = true
 float8.workspace = true
 
 [dev-dependencies]
-# The integration tests' checkpoints, meta forwards and values (`crates/nn/testing`).
+# The integration tests' checkpoints, meta forwards and values (`tests/crates/nn-testing`).
 nn-testing.workspace = true
 tempfile.workspace = true
 

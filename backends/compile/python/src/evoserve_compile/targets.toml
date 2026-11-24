@@ -2,7 +2,7 @@
 # keys, with the hardware facts of each one's architecture.
 #
 # This is the one description of those facts. The compile cache reads it when it
-# is compiled (`crates/compile/src/target.rs`) to know the targets it may
+# is compiled (`backends/compile/src/target.rs`) to know the targets it may
 # build for and the target a device of a compute capability is built for, and
 # hands a target's facts to every compilation in its request
 # (`evoserve_compile.request.Target`), so a package states what it

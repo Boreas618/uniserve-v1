@@ -66,7 +66,7 @@ The crate builds for Linux on x86_64 and aarch64 with the default features of it
 
 The CPU backend multiplies `F32` and `F64` matrices with [`gemm`](https://crates.io/crates/gemm). `F16` and `BF16` products are computed in `F32` on every target: the operands are widened, which is exact, the product accumulates in `F32` and is rounded to the 16-bit type once. `gemm`'s `f16` feature is not enabled because its half-precision kernels do not keep that contract: they round the running sums into `F16` after each block of the inner dimension, and on aarch64 CPUs with FP16 arithmetic they accumulate in `F16` (they also do not compile in unoptimized aarch64 builds).
 
-The crate is the workspace member `crates/tensor` of EvoServe and takes the workspace's edition, lints and the versions of the element-type crates `half` and `float8`; it depends on no other member.
+The crate is the workspace member `backends/tensor` of EvoServe and takes the workspace's edition, lints and the versions of the element-type crates `half` and `float8`; it depends on no other member.
 
 ```sh
 cargo build -p tensor

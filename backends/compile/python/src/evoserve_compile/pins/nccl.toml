@@ -4,7 +4,7 @@
 # wheels beside its torch, which requires another NCCL.
 #
 # A module linked against the library needs it by the soname the file states, the
-# library `crates/platform` opens in the serving process and refuses there when it is
+# library `backends/platform` opens in the serving process and refuses there when it is
 # older than this release; the serving host provides it on the loader's default search
 # path.
 

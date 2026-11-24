@@ -11,7 +11,7 @@ build-backend = "setuptools.build_meta"
 # and installs: the `evoserve` executable, onto the environment's `bin/`, with
 # the development and test tools beside it. Its Python packages are
 # the workspace's members (`[tool.uv.workspace]`). The compile cache keeps its
-# own locked environment (`crates/compile/python`), the one place a compiler
+# own locked environment (`backends/compile/python`), the one place a compiler
 # runs Python.
 #
 # `requires-python` is the one statement of the Python release: uv selects the
@@ -53,7 +53,7 @@ dev = [
 ]
 # The NCCL and CUPTI of this environment's GPU tools (PyTorch), at the releases
 # the serving processes require. The serving processes themselves open NCCL
-# and CUPTI from the host's default loader path (`crates/platform`), never
+# and CUPTI from the host's default loader path (`backends/platform`), never
 # from this environment.
 gpu = [
     "nvidia-cuda-cupti; sys_platform == 'linux'",
@@ -72,7 +72,7 @@ members = ["tests/support", "backends/compile/python/kernels"]
 exclude = ["backends/compile/python"]
 
 [tool.uv]
-# NCCL 2.30.4 is the oldest release `crates/platform` accepts on a host: an
+# NCCL 2.30.4 is the oldest release `backends/platform` accepts on a host: an
 # older NCCL crashes on the first replay of a graph that holds a collective.
 #
 # PyTorch's `cuda-toolkit` 13.0.3 pins CUPTI 13.0.85, whose software kernel
@@ -81,7 +81,7 @@ exclude = ["backends/compile/python"]
 # reaches a page the allocator returned faults the device front end (Xid 31)
 # and leaves the context unusable. CUPTI 13.4.92 records kernels, copies and
 # fills on the CUDA 13.0 driver without it. Records keep the field offsets the
-# reader decodes (`crates/platform/src/cupti/records.rs`).
+# reader decodes (`backends/platform/src/cupti/activity.rs`).
 override-dependencies = [
     "nvidia-nccl-cu13==2.30.4; sys_platform == 'linux'",
     "nvidia-cuda-cupti==13.4.92; sys_platform == 'linux'",
@@ -91,7 +91,7 @@ override-dependencies = [
 # build uv cached: the Cargo workspace's manifests, lockfile and pinned
 # toolchain, the Rust sources and build scripts (including the built-in Wasm
 # packages under `packages/`), and the files those compile in (Protobuf
-# schemas, the media shim, kernel sources under `crates/kernels/src/`, and the
+# schemas, the media shim, kernel sources under `packages/kernels/builtin-kernels/kernels/`, and the
 # templates, schemas, tables and modules embedded with `include_str!` and
 # `include_bytes!`).
 cache-keys = [

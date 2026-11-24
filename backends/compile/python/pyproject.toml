@@ -4,10 +4,10 @@
 # CuTe DSL and CUDA kernel sources. The environment locks the compiler
 # distributions and the external packages the kernel sources import, and
 # installs the `evoserve-compile` program, through which the compile cache
-# (`crates/compile`) reads its toolchain description and runs every compile
+# (`backends/compile`) reads its toolchain description and runs every compile
 # job.
 #
-#   uv sync --locked --project crates/compile/python
+#   uv sync --locked --project backends/compile/python
 #
 # creates the environment from this file and `uv.lock` with an interpreter that
 # meets `requires-python`. The compile cache runs it the first time a compile
@@ -48,8 +48,8 @@ evoserve-kernels = { path = "kernels", editable = true }
 evoserve-compile = "evoserve_compile.__main__:main"
 
 # The package's own tests (`tests/`), run in this environment:
-#   uv run --locked --project crates/compile/python --group test \
-#     pytest crates/compile/python/tests
+#   uv run --locked --project backends/compile/python --group test \
+#     pytest backends/compile/python/tests
 [dependency-groups]
 test = ["pytest==9.1.1"]
 
