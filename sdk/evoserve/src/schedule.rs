@@ -94,7 +94,10 @@ pub trait Schedule {
     /// has not started, those that end now without running, each answered with an error (an
     /// overload, a quota, a deadline it can no longer meet). A waiting request neither rejected
     /// nor placed in a batch waits; `pick` is then lent the requests without the rejected ones.
-    fn reject<'s>(&mut self, requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>>;
+    /// A schedule that rejects nothing keeps every waiting request waiting.
+    fn reject<'s>(&mut self, _requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>> {
+        Vec::new()
+    }
 
     /// The schedule's soft state (statistics, cached orderings, turns), encoded for the
     /// implementation that replaces it at its mount point: the base calls it on the serving
@@ -302,6 +305,39 @@ impl<'s> Packing<'s> {
         self.batches[index].push(pick, tokens);
         self.free[index] = self.free[index].saturating_sub(reserved);
         self.load[index] += 1;
+    }
+
+    /// Admits the `waiting` requests in their order, each to the group of `range` with the most
+    /// free positions ([`Packing::worst_fit`]), reserving its whole pending prompt there so its
+    /// later chunks fit and computing up to `chunk` of its tokens in the step
+    /// ([`Packing::admit`]). A request with nothing pending is passed over. Admission stops at
+    /// the first request the roomiest group cannot hold, which holds the order's fairness, or
+    /// once the step's tokens or requests are spent. Returns each admitted request with the tokens
+    /// it computes in the step.
+    pub fn admit_waiting(
+        &mut self,
+        waiting: impl IntoIterator<Item = (Pick<'s, Request>, Request)>,
+        range: Range<usize>,
+        chunk: NonZeroU32,
+    ) -> Vec<(Request, NonZeroU32)> {
+        let mut admitted = Vec::new();
+        for (pick, request) in waiting {
+            let Some(pending) = NonZeroU32::new(request.pending()) else {
+                continue;
+            };
+            if self.room().is_none() {
+                break;
+            }
+            let Some(index) = self.worst_fit(range.clone(), pending.get()) else {
+                break;
+            };
+            let Some(tokens) = self.admit(index, pick, pending.min(chunk).get(), pending.get())
+            else {
+                break;
+            };
+            admitted.push((request, tokens));
+        }
+        admitted
     }
 
     /// Counts a running request moving from group `from` to group `to` (a handoff): one request
@@ -761,6 +797,13 @@ impl Block {
     /// When a step last read the block.
     pub fn used_at(&self) -> Instant {
         self.used_at
+    }
+
+    /// The least-recently-used eviction key of the block (Linux's LRU lists): when a step last
+    /// read it, while no request holds it; `None` for a held block, which a shortage keeps. The
+    /// block order of [`reclaim`] for a schedule that gives up the least recently read first.
+    pub fn lru(&self) -> Option<Instant> {
+        (self.holders == 0).then_some(self.used_at)
     }
 
     /// The positions the block holds.

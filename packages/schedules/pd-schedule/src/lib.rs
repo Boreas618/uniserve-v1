@@ -296,10 +296,6 @@ impl Schedule for Disaggregated {
             |request| Reverse(request.arrived_at()),
         )
     }
-
-    fn reject<'s>(&mut self, _requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>> {
-        Vec::new()
-    }
 }
 
 /// Registers the schedule with the deployment's targets: `pinned` prefill groups when stated

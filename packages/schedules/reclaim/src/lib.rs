@@ -54,18 +54,11 @@ impl Schedule for Reclaim {
             .collect();
         waiting.sort_by_key(|(_, request, _)| (request.priority(), request.arrived_at()));
 
-        for (pick, _, pending) in waiting {
-            // Once the step's tokens or requests are spent, every later request waits too.
-            if step.room().is_none() {
-                break;
-            }
-
-            let Some(index) = step.worst_fit(0..step.groups().len(), pending.get()) else {
-                break;
-            };
-
-            step.admit(index, pick, pending.min(chunk).get(), pending.get());
-        }
+        let groups = 0..step.groups().len();
+        let ranked = waiting
+            .into_iter()
+            .map(|(pick, request, _)| (pick, request));
+        step.admit_waiting(ranked, groups, chunk);
 
         step.finish()
     }
@@ -85,10 +78,6 @@ impl Schedule for Reclaim {
             |block| Some((block.holders() > 0, block.used_at())),
             |request| (Reverse(request.priority()), Reverse(request.arrived_at())),
         )
-    }
-
-    fn reject<'s>(&mut self, _requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>> {
-        Vec::new()
     }
 }
 

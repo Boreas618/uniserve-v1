@@ -138,17 +138,9 @@ impl Schedule for Arrival {
         blocks: Candidates<'s, Block>,
         shortage: Shortage,
     ) -> Vec<Victim<'s>> {
-        schedule::reclaim(
-            requests,
-            blocks,
-            shortage,
-            |block| (block.holders() == 0).then(|| block.used_at()),
-            |request| Reverse((request.priority(), request.arrived_at())),
-        )
-    }
-
-    fn reject<'s>(&mut self, _requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>> {
-        Vec::new()
+        schedule::reclaim(requests, blocks, shortage, Block::lru, |request| {
+            Reverse((request.priority(), request.arrived_at()))
+        })
     }
 
     fn save(&mut self) -> Vec<u8> {

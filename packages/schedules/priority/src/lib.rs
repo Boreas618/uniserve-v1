@@ -46,7 +46,7 @@ impl Schedule for Priority {
         budget: Budget,
     ) -> Vec<Batch<'s>> {
         let options = schedule::options();
-        let chunk = NonZeroU32::new(options.chunked_prefill_size).unwrap_or(NonZeroU32::MIN);
+        let chunk = schedule::chunk();
         let mut step = Packing::new(groups, &budget);
 
         let running = requests.iter().filter(|request| request.group().is_some());
@@ -108,17 +108,9 @@ impl Schedule for Priority {
         blocks: Candidates<'s, Block>,
         shortage: Shortage,
     ) -> Vec<Victim<'s>> {
-        schedule::reclaim(
-            requests,
-            blocks,
-            shortage,
-            |block| (block.holders() == 0).then(|| block.used_at()),
-            |request| Reverse(order(request)),
-        )
-    }
-
-    fn reject<'s>(&mut self, _requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>> {
-        Vec::new()
+        schedule::reclaim(requests, blocks, shortage, Block::lru, |request| {
+            Reverse(order(request))
+        })
     }
 }
 

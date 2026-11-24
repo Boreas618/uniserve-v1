@@ -49,21 +49,12 @@ impl Schedule for ShortestFirst {
             .collect();
         waiting.sort_by_key(|(_, request, pending)| (*pending, request.arrived_at()));
 
-        for (pick, _, pending) in waiting {
-            // Once the step's tokens or requests are spent, every later request waits too.
-            if step.room().is_none() {
-                break;
-            }
-
-            // The group with the most room; a request it cannot hold fits nowhere, and neither
-            // does any longer one.
-            let Some(index) = step.worst_fit(0..step.groups().len(), pending.get()) else {
-                break;
-            };
-
-            // The whole prompt is reserved at admission, so a later step's chunk still fits.
-            step.admit(index, pick, pending.min(chunk).get(), pending.get());
-        }
+        // A request the roomiest group cannot hold fits nowhere, and neither does any longer one.
+        let groups = 0..step.groups().len();
+        let shortest = waiting
+            .into_iter()
+            .map(|(pick, request, _)| (pick, request));
+        step.admit_waiting(shortest, groups, chunk);
 
         step.finish()
     }
@@ -76,17 +67,9 @@ impl Schedule for ShortestFirst {
         blocks: Candidates<'s, Block>,
         shortage: Shortage,
     ) -> Vec<Victim<'s>> {
-        schedule::reclaim(
-            requests,
-            blocks,
-            shortage,
-            |block| (block.holders() == 0).then(|| block.used_at()),
-            |request| (Reverse(request.pending()), Reverse(request.arrived_at())),
-        )
-    }
-
-    fn reject<'s>(&mut self, _requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>> {
-        Vec::new()
+        schedule::reclaim(requests, blocks, shortage, Block::lru, |request| {
+            (Reverse(request.pending()), Reverse(request.arrived_at()))
+        })
     }
 }
 
