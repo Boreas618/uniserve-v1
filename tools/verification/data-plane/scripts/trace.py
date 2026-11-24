@@ -928,7 +928,7 @@ def write_check(out, composer, constants, windows):
 def run_tlc(directory, workers):
     """One batch's TLC run; its output."""
     log = directory / "tlc.log"
-    command = [str(TOOLS / "jdk-21.0.13+9/bin/java"), "-XX:+UseParallelGC", f"-Xmx{os.environ.get('TLC_HEAP', '16g')}",
+    command = [_tool_paths.find_java(), "-XX:+UseParallelGC", f"-Xmx{os.environ.get('TLC_HEAP', '16g')}",
                f"-DTLA-Library={MODEL / 'model'}:{MODEL / 'properties'}:{MODEL / 'proof'}",
                "-cp", str(TOOLS / "tla2tools.jar"), "tlc2.TLC", "-workers", str(workers), "-continue",
                "-noGenerateSpecTE", "-metadir", str(directory / "states"), "-config", "PlaneTrace.cfg",

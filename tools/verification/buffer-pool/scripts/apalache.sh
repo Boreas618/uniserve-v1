@@ -9,7 +9,8 @@
 set -u
 source "$(dirname "$0")/../../scripts/env.sh"
 T=$(resolve_tla_tools)
-export JAVA_HOME=$T/jdk-21.0.13+9 PATH=$T/jdk-21.0.13+9/bin:$PATH
+java=$(resolve_java) || exit 1
+export JAVA_HOME=$(dirname "$(dirname "$java")") PATH=$(dirname "$java"):$PATH
 here=$(cd "$(dirname "$0")/.." && pwd)
 work=${APALACHE_WORK:-$(mktemp -d)}
 mkdir -p "$work"

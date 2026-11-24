@@ -1622,7 +1622,7 @@ def check(job):
         out.writelines(f"    {name} {value}\n" for name, value in constants.items())
         out.write("CHECK_DEADLOCK FALSE\n")
 
-    java = os.path.join(TOOLS, "jdk-21.0.13+9", "bin", "java")
+    java = _tool_paths.find_java()
     states_dir = tempfile.mkdtemp(prefix=f"run{run}-", dir=scratch)
     command = [java, "-XX:+UseParallelGC", "-XX:ParallelGCThreads=2", f"-Xmx{heap}", "-Xss64m",
                f"-DTLA-Library={TOOLS}/tlaps/lib/tlapm/stdlib", "-cp", f"{TOOLS}/tla2tools.jar",

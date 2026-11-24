@@ -13,14 +13,14 @@ The model of `specs/buffer-pool.md` and what checks it. Nothing here needs a dev
 | `scripts/` | The runners (below), including `verus.sh` (in-place Verus verification of shipped `core/src/buffer_pool/`), `tlc_drive.py` (bidirectional TLC→Rust replay across all 8 `KvCore` configs), `rust_hazards.py` (dual-side Rust hazards for all 13 hazards `H1`, `H3`..`H14`), and `mutations.py` (rule mutations `R1`..`R11`) |
 | `log.md` | Every run with the prediction written before it and its outcome |
 
-The tools are TLC (`tla2tools.jar` 1.8.0) under a JDK 21, Apalache 0.63.0, TLAPS (`tlapm`) and z3 4.8.9; the scripts read their directory from `TLA_TOOLS`. A configuration runs from `configs/` with `model/`, `properties/` and `proof/` as TLC's library; TLAPS proves a module in `proof/` with the other two folders on its include path; Apalache, which reads a module's imports only beside it, runs on links to every module in a directory of its own.
+The tools are TLC (`tla2tools.jar` 1.8.0) under a JDK 21, Apalache 0.63.0, TLAPS (`tlapm`) and z3 4.8.9; their discovery and the options of `tlc.sh`, `prove.sh` and `verus.sh` are those of [Running the checks](../README.md#running-the-checks). Apalache, which reads a module's imports only beside it, runs on links to every module in a directory of its own.
 
 ## Running the checks
 
 | Script | What it runs |
 | --- | --- |
 | `suite.sh [pins\|design\|mutations\|hazards\|validation\|addresses\|verus\|trace\|bidirectional\|rust-hazards]...` | The whole suite with the verdict expected of every run (`pins mutations hazards bidirectional rust-hazards` are the quick parts; `verus` verifies shipped `core/src/buffer_pool/` in place) |
-| `verus.sh` | In-place Verus proof of the shipped `core/src/buffer_pool/` module (`mod`, `copies`, `holds`, `lends`, `machine`, `region`, `sessions`, `spec`, `state`, `tasks`, `util`) via `tools/verification/scripts/verus_core.sh --verify-module buffer_pool` |
+| `verus.sh` | In-place Verus proof of the shipped `core/src/buffer_pool/` module (`--verify-only-module buffer_pool`) |
 | `tlc_drive.py` | Bidirectional TLC→Rust cross-check: generates TLC `-simulate` behaviours across all 8 `KvCore` configs (`MC_Core`, `MC_Copies`, `MC_Handoff`, `MC_Trial`, `MC_Tiers`, `MC_Resize`, `MC_Loss`, `MC_Cross`), drives shipped `core/src/buffer_pool/`, and asserts item-for-item `Completion`/`started`/`stopped`, `check()`, P7 capacity identity, and canonical `replay_stated` agreement |
 | `rust_hazards.py` | Dual-side Rust hazard checks: mutates the shipped guard in `core/src/buffer_pool/*.rs` (in a temporary copy) for all 13 hazards (`H1`, `H3`..`H14`) and confirms each breaks its corresponding safety/finality property while the unmutated baseline passes |
 | `tlc.sh MODULE [CONFIG]` | One configuration (`RULES=NoRn` leaves a rule out, `HAZARDS=Hn` switches a hazard on, `ONLY="Inv..."` checks only those invariants); `trace.py` prints a counterexample from a TLC log |

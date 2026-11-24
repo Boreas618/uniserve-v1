@@ -1,24 +1,11 @@
 #!/bin/bash
 # Verifies the shipped `Handles<T>` and `Registry` / `Binding` modules in place
-# (`core/src/handles.rs` and `core/src/registry.rs`).
-#   verus.sh [extra verus args...]
+# (`core/src/handles.rs` and `core/src/registry.rs`),
+# its log in $VERUS_LOGS (default artifacts/verification/registry).
+#   verus.sh [VERUS_ARGUMENT...]
 set -euo pipefail
-
 source "$(dirname "$0")/../../scripts/env.sh"
-VERUS=$(resolve_verus)
-ROOT=$(cd "$(dirname "$0")/../../../.." && pwd)
-LOGS=${VERUS_LOGS:-$ROOT/artifacts/verification/registry}
-mkdir -p "$LOGS"
-LOG="$LOGS/verus-registry.log"
-
-"$VERUS" \
-    --edition=2024 \
-    --crate-type=lib \
-    --triggers-mode silent \
-    --num-threads "${VERUS_THREADS:-8}" \
+verus_check "${VERUS_LOGS:-$REPO_ROOT/artifacts/verification/registry}/verus-registry.log" \
     --verify-only-module handles \
     --verify-only-module registry \
-    "$ROOT/core/src/lib.rs" \
-    "$@" 2>&1 | tee "$LOG"
-
-verus_verified "$LOG"
+    "$@"

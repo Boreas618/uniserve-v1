@@ -1,17 +1,12 @@
 #!/bin/bash
-# Proves RequestsProof and RequestsStep with TLAPS.
+# Proves modules of proof/ with TLAPS and prints each one's verdict line
+# (`tlaps_prove` of ../../scripts/env.sh states the run, its logs and its limits).
+#   prove.sh [MODULE...]
+# The default is RequestsProof, then RequestsStep.
 set -u
 source "$(dirname "$0")/../../scripts/env.sh"
-T=$(resolve_tla_tools)
-export PATH=$T/tlaps/bin:$T/jdk-21.0.13+9/bin:$PATH
-here=$(cd "$(dirname "$0")/.." && pwd)
-modules=${*:-RequestsProof RequestsStep}
-cd "$here/proof"
-status=0
-for module in $modules; do
-    tlapm -I ../model -I ../properties --threads "${TLAPS_THREADS:-16}" --stretch 6 \
-        --solver "$here/scripts/z3-capped.sh \"\$file\"" "$module.tla" > "$module.log" 2>&1 || status=1
-    reap_provers "$module" "$here"
-    echo "$module: $(grep -E 'obligations (proved|failed)' "$module.log" | tail -1)"
-done
-exit $status
+modules=(
+    RequestsProof RequestsStep
+)
+(($#)) && modules=("$@")
+tlaps_prove "$(cd "$(dirname "$0")/.." && pwd)" -- "${modules[@]}"

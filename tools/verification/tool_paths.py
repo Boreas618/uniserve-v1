@@ -1,14 +1,16 @@
 """Shared tool-path discovery for `tools/verification/` Python scripts.
 
-Resolves `rustc`, `cargo`, `verus`, and `TLA_TOOLS` from environment variables,
-`PATH`, or `${EVOSERVE_TOOLS_DIR:-<repo>/../tools}` with zero machine-specific
-hardcoded paths.
+Resolves `rustc`, `cargo`, `verus`, `TLA_TOOLS` and the `java` that runs the
+TLA+ tools from environment variables, `PATH`, or
+`${EVOSERVE_TOOLS_DIR:-<repo>/../tools}`, in the order `scripts/env.sh`
+resolves them for the shell scripts.
 """
 
 from __future__ import annotations
 
 import os
 import platform
+import re
 import shutil
 from pathlib import Path
 
@@ -80,3 +82,30 @@ def find_tla_tools(repo: Path = REPO) -> Path:
     if explicit:
         return Path(explicit)
     return _tools_base(repo) / "tla"
+
+
+def _version_order(java: Path) -> list[int | str]:
+    """Orders `jdk-<version>/bin/java` paths by the numbers of the version."""
+    jdk = java.parts[-3]
+    return [int(p) if p.isdigit() else p for p in re.split(r"(\d+)", jdk)]
+
+
+def find_java(repo: Path = REPO) -> str:
+    """Returns the `java` that runs TLC and Apalache.
+
+    The order is `$JAVA`, the newest JDK of the TLA+ tools directory (`jdk-*`),
+    `$JAVA_HOME/bin/java`, then `java` on `PATH`.
+    """
+    explicit = os.environ.get("JAVA")
+    if explicit:
+        return explicit
+    bundled = sorted(
+        find_tla_tools(repo).glob("jdk-*/bin/java"),
+        key=_version_order,
+    )
+    if bundled:
+        return str(bundled[-1])
+    java_home = os.environ.get("JAVA_HOME")
+    if java_home and (Path(java_home) / "bin" / "java").is_file():
+        return str(Path(java_home) / "bin" / "java")
+    return shutil.which("java") or "java"

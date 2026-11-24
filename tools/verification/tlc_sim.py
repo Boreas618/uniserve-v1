@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Shared TLC `-simulate` trace generator and TLA+ value parser for bidirectional
-TLA+ -> Rust cross-checking across all 8 `evoserve-core` models.
+"""TLC `-simulate` traces and TLA+ values for the TLA+ -> Rust cross-checks.
 
 Invokes TLC with `-simulate num=N,file=... -depth D -seed S` to generate genuine
 model behaviours with exact action names, arguments, and full post-states, and
-serializes them as structured JSON for Rust replay drivers (`core/tests/tlc_replay.rs`).
+serializes them as structured JSON for the Rust replay drivers that
+`tlc_drive.py` and the models' `scripts/tlc_drive.py` compile against
+`core/src/`.
 """
 
 from __future__ import annotations
@@ -12,25 +13,17 @@ from __future__ import annotations
 import argparse
 import glob
 import json
-import os
-import tool_paths as _tool_paths
-
 import re
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
 
+import tool_paths as _tool_paths
+from tool_paths import find_java
+
 REPO = Path(__file__).resolve().parents[2]
 TLA_TOOLS = _tool_paths.find_tla_tools()
-
-
-def find_java() -> str:
-    for p in sorted(TLA_TOOLS.glob("jdk*/bin/java")):
-        if p.is_file():
-            return str(p)
-    return shutil.which("java") or "java"
 
 
 # ---------------------------------------------------------------------------

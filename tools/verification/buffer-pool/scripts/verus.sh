@@ -1,22 +1,9 @@
 #!/bin/bash
-# Verifies the shipped `BufferPool` state machine in place (`core/src/buffer_pool/`).
-#   verus.sh [extra verus args...]
+# Verifies the shipped `BufferPool` state machine in place (`core/src/buffer_pool/`),
+# its log in $VERUS_LOGS (default artifacts/verification/buffer-pool).
+#   verus.sh [VERUS_ARGUMENT...]
 set -euo pipefail
-
 source "$(dirname "$0")/../../scripts/env.sh"
-VERUS=$(resolve_verus)
-ROOT=$(cd "$(dirname "$0")/../../../.." && pwd)
-LOGS=${VERUS_LOGS:-$ROOT/artifacts/verification/buffer-pool}
-mkdir -p "$LOGS"
-LOG="$LOGS/verus-buffer-pool.log"
-
-"$VERUS" \
-    --edition=2024 \
-    --crate-type=lib \
-    --triggers-mode silent \
-    --num-threads "${VERUS_THREADS:-8}" \
+verus_check "${VERUS_LOGS:-$REPO_ROOT/artifacts/verification/buffer-pool}/verus-buffer-pool.log" \
     --verify-only-module buffer_pool \
-    "$ROOT/core/src/lib.rs" \
-    "$@" 2>&1 | tee "$LOG"
-
-verus_verified "$LOG"
+    "$@"

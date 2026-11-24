@@ -1,22 +1,9 @@
 #!/bin/bash
-# Verifies the shipped `Connections` state machine in place (`core/src/connections.rs`).
-#   verus.sh [extra verus args...]
+# Verifies the shipped `Connections` state machine in place (`core/src/connections.rs`),
+# its log in $VERUS_LOGS (default artifacts/verification/connections).
+#   verus.sh [VERUS_ARGUMENT...]
 set -euo pipefail
-
 source "$(dirname "$0")/../../scripts/env.sh"
-VERUS=$(resolve_verus)
-ROOT=$(cd "$(dirname "$0")/../../../.." && pwd)
-LOGS=${VERUS_LOGS:-$ROOT/artifacts/verification/connections}
-mkdir -p "$LOGS"
-LOG="$LOGS/verus-connections.log"
-
-"$VERUS" \
-    --edition=2024 \
-    --crate-type=lib \
-    --triggers-mode silent \
-    --num-threads "${VERUS_THREADS:-8}" \
+verus_check "${VERUS_LOGS:-$REPO_ROOT/artifacts/verification/connections}/verus-connections.log" \
     --verify-only-module connections \
-    "$ROOT/core/src/lib.rs" \
-    "$@" 2>&1 | tee "$LOG"
-
-verus_verified "$LOG"
+    "$@"

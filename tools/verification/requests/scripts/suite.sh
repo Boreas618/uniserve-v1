@@ -5,6 +5,7 @@
 #   suite.sh [design|hazards|witnesses|liveness|verus|trace|bidirectional|rust-hazards]...
 set -u
 cd "$(dirname "$0")"
+source ../../scripts/env.sh
 ROOT=$(cd ../../../.. && pwd)
 PYTHON=${PYTHON:-$ROOT/.venv/bin/python}
 export TLC_LOGS=${TLC_LOGS:-$ROOT/artifacts/verification/requests/suite}
@@ -36,47 +37,30 @@ MC_Loss NoEngineLost NoEngineRestarted NoResumedAfterLoss NoTokenAfterLoss NoDon
 MC_Preempt NoPreempted NoRemounted NoTokenAfterPreempt
 "
 
-run() {
-    local label=$1 config=$2 expected=$3 output violated
-    output=$(./tlc.sh "$config" 2>&1)
-    violated=$(echo "$output" | sed -nE 's/^Error: (Invariant|Temporal property|Action property) (.*) (is|was) violated.*/\2/p' | head -1)
-    if [ "$expected" = none ]; then
-        if echo "$output" | grep -q "Model checking completed. No error has been found."; then
-            echo "ok    $label: $(echo "$output" | grep 'distinct states found' | tail -1)" >> "$results"
-        else
-            echo "FAIL  $label: expected complete search, got: ${violated:-$(echo "$output" | tail -1)}" >> "$results"
-        fi
-    elif [ -n "$violated" ] && echo "$violated" | grep -Eqx "$expected"; then
-        echo "ok    $label: $violated" >> "$results"
-    else
-        echo "FAIL  $label: expected $expected, got: ${violated:-no violation}" >> "$results"
-    fi
-}
-
 for part in $parts; do
     case $part in
         design)
             for cfg in MC_Decode MC_Loss MC_MultiReq MC_Preempt; do
-                TLC_WORKERS=16 TLC_HEAP=16g run "$cfg" "$cfg" none &
+                TLC_WORKERS=16 TLC_HEAP=16g tlc_expect "$results" "$cfg" "$cfg" none &
             done
             wait ;;
         hazards)
             while read -r config hazard expected; do
                 [ -n "$config" ] && TLC_WORKERS=4 TLC_HEAP=8g HAZARDS=$hazard ONLY="$safety" \
-                    run "$config $hazard" "$config" "$expected" &
+                    tlc_expect "$results" "$config $hazard" "$config" "$expected" &
             done <<< "$hazards"
             wait ;;
         witnesses)
             while read -r config names; do
                 [ -n "$config" ] || continue
                 for name in $names; do
-                    TLC_WORKERS=4 TLC_HEAP=8g ONLY=$name run "$config $name" "$config" "$name" &
+                    TLC_WORKERS=4 TLC_HEAP=8g ONLY=$name tlc_expect "$results" "$config $name" "$config" "$name" &
                 done
             done <<< "$witnesses"
             wait ;;
         liveness)
             for cfg in MC_Decode MC_Loss MC_MultiReq MC_Preempt; do
-                TLC_WORKERS=16 TLC_HEAP=32g LIVE=1 run "$cfg FairSpec" "$cfg" none &
+                TLC_WORKERS=16 TLC_HEAP=32g LIVE=1 tlc_expect "$results" "$cfg FairSpec" "$cfg" none &
             done
             wait ;;
         verus)

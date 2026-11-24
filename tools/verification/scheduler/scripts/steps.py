@@ -90,7 +90,7 @@ def check(work: Path, part: int, traces: list[list[dict]]) -> tuple[list[tuple[i
     (work / f"{module}.tla").write_text(
         f"---- MODULE {module} ----\nEXTENDS SchedulerTrace\n\nMCTraces ==\n{tla(traces)}\n====\n")
     (work / f"{module}.cfg").write_text("INIT Init\nNEXT Next\nCONSTANTS\n    Traces <- MCTraces\n")
-    java = next(TOOLS.glob("jdk-*/bin/java"))
+    java = _tool_paths.find_java()
     result = subprocess.run(
         [str(java), "-Xmx4g", f"-DTLA-Library={HERE / 'properties'}", "-cp", str(TOOLS / "tla2tools.jar"),
          "tlc2.TLC", "-workers", "1", "-metadir", str(work / f"states{part}"), "-config", f"{module}.cfg",
