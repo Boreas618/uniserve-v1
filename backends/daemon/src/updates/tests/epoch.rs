@@ -1427,6 +1427,49 @@ fn a_proven_stop_lets_the_commit_retire_the_previous_epoch() {
     assert!(report.storage_kept.is_empty());
 }
 
+/// A commit's claim of the previous epoch on a host where only the update's own node ran, whose
+/// stops ended without proof, keeps the scopes that node used: the engine may still serve on
+/// them. The claim names no bystander there (the epoch's bystander runs on another host), so a
+/// claim of its own scopes alone would name none and end the epoch's storage under the engine.
+#[test]
+fn a_commit_keeps_the_storage_an_unproven_engine_uses_where_no_bystander_runs() {
+    let mut deployment = Deployment::new(Refusals::default());
+    deployment.engines.serve(SECOND);
+    let nodes = deployment.nodes(1);
+    let mut switch = deployment.switch(vec![(target_launch(HOST, 0, SPAWNED), Vec::new())]);
+    switch.keeps = PreviousEpoch::Weights;
+    switch.bystanders = vec![Node::new(
+        OTHER.to_owned(),
+        1,
+        SECOND,
+        SECOND,
+        scopes(1..2),
+        deployment.layout(),
+        SERVING,
+    )];
+    let update = deployment.epoch_over(1, nodes, switch, LONG);
+    deployment.engines.refuse(Refusals {
+        stop: Some("rank-0: the processes of launch generations [4] did not end".to_owned()),
+        ..Refusals::default()
+    });
+    deployment.apply(update);
+    assert!(deployment.updater.commit().is_some());
+    deployment.run();
+    assert_eq!(deployment.status()["phase"], "committed");
+
+    let kept: Vec<_> = deployment
+        .engines
+        .claims()
+        .into_iter()
+        .filter(|claim| claim.host == HOST && claim.epoch == SERVING)
+        .collect();
+    assert!(!kept.is_empty(), "the previous epoch is claimed on its host");
+    for claim in kept {
+        assert_eq!(claim.scopes, scopes(0..1), "{claim:?}");
+        assert!(claim.release.is_empty(), "{claim:?}");
+    }
+}
+
 /// An epoch update whose plan starts no target engine is abandoned at preparation: no engine
 /// would serve its epoch, so neither a share of the new requests nor its commit could route
 /// there. Nothing is routed to its epoch, the previous epoch serves on untouched, and the next
