@@ -571,6 +571,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "deployment-trial-failures"
+version = "2.0.0"
+dependencies = [
+ "evoserve",
+ "trial",
+]
+
+[[package]]
 name = "deployment-trial-relaunch"
 version = "2.0.0"
 dependencies = [

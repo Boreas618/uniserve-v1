@@ -1398,6 +1398,80 @@ def test_a_fault_on_trial_returns_to_the_previous_epoch_under_a_request(
         )
 
 
+#: The requests the threshold case sends beside the count it streams on trial:
+#: each is shed with ``503`` while the count holds the deployment's one
+#: request, so that every request that ends on trial failed.
+SHED_REQUESTS = 4
+
+
+def test_a_trial_rolls_back_once_its_failed_requests_pass_the_registered_rate(
+    deployments: Deployments, repository: Path
+):
+    """An update rolls back on a threshold the deployment's root package
+    registers the trial controller with, the decision the controller's.
+
+    The root package (``tests/deployments/trial-failures``) registers
+    ``trial`` with a failure rate of a quarter, and the deployment admits one
+    request at a time (``server_config.max_concurrent_requests``). While an
+    epoch update is on trial, a count holds that request and the requests
+    sent beside it are shed with ``503``: every request that ended on trial
+    failed. The trial controller reads the trial's requests, which the base
+    publishes as the deployment's series, and rolls the update back: the
+    update fails with the kind ``decision``, naming the controller, the
+    count goes on whole on the previous epoch, and the previous epoch
+    answers as it did before the update.
+    """  # noqa: D205
+    name = "qwen3-live-threshold"
+    options = merged(
+        OPTIONS,
+        {
+            "server_config": {"max_concurrent_requests": 1},
+            "update_config": {"trial": HELD_TRIAL},
+        },
+    )
+    thresholds = _trial_controller(repository, "trial-failures")
+    with _serve(deployments, name, options=options, **thresholds) as server:
+        revision = updates.epoch_change(1)
+        response = _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32)
+        applying = admin.now(server)
+        with admin.changing(server, revision) as applied:
+            trial = admin.wait_for_log(
+                server, "update", after=applying, phase="trial"
+            ).fields
+            assert trial["change"] == "epoch", trial
+
+            # The count holds the one request the deployment admits; the
+            # requests beside it are shed.
+            stream = _start_count(server, name)
+            shed = [
+                httpx.post(
+                    f"{server.base_url}/v1/chat/completions",
+                    json=_request(name, RECOVERY_PROMPT, 8),
+                    timeout=chat.COMPLETION_S,
+                )
+                for _ in range(SHED_REQUESTS)
+            ]
+            assert [answer.status_code for answer in shed] == [503] * len(
+                shed
+            ), [answer.text for answer in shed]
+
+            update = admin.wait_for_log(
+                server,
+                "update",
+                after=applying,
+                phase=("rolled_back", "committed"),
+            ).fields
+            print("rolled back:", json.dumps(update))
+            assert update["phase"] == "rolled_back", update
+            assert update["failure"]["kind"] == "decision", update
+            assert "`trial`" in update["failure"]["reason"], update
+        _rolled_back(applied.result())
+        _assert_whole(stream)
+        assert _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32) == (
+            response
+        )
+
+
 #: The trial of the part-share case: long enough for the case to split new
 #: requests, lose the target and see it serve again, and steer the share whole
 #: before the trial ends and commits.
