@@ -2104,6 +2104,23 @@ impl Replicas {
             );
         }
 
+        // The update goes back to the previous epoch: the moved replicas serve their previous
+        // configuration again, every replica the update moved routing to the engines
+        // `serving_again` names (each moved replica's engine before the update, or the world a
+        // rollback started in its place), and the targets that served beside them retire.
+        let go_back = |routed: &[Arc<Replica>], serving_again: &[Option<Arc<EngineClient>>]| {
+            for (replica, (_, args)) in previous.iter().zip(&before) {
+                replica.replace_served(args.clone());
+                replica.set_config(config_before.clone());
+            }
+            let mut everyone = previous.clone();
+            everyone.extend(routed.iter().skip(previous.len()).cloned());
+            route(&everyone, &previous, serving_again, false);
+            if routed.is_empty() {
+                retire_beside(&beside, &previous);
+            }
+        };
+
         let previous_epoch = before
             .iter()
             .find_map(|(client, _)| client.as_ref())
@@ -2259,16 +2276,7 @@ impl Replicas {
             }
             if !returned && *served.borrow_and_update() < epoch {
                 returned = true;
-                for (replica, (_, args)) in previous.iter().zip(&before) {
-                    replica.replace_served(args.clone());
-                    replica.set_config(config_before.clone());
-                }
-                let mut everyone = previous.clone();
-                everyone.extend(routed.iter().skip(previous.len()).cloned());
-                route(&everyone, &previous, &serving_again, false);
-                if routed.is_empty() {
-                    retire_beside(&beside, &previous);
-                }
+                go_back(&routed, &serving_again);
                 warn!(
                     epoch,
                     "the update returns the deployment to the previous epoch"
@@ -2330,16 +2338,7 @@ impl Replicas {
             retire_beside(&beside, &routed);
         }
         if phase != Some(Phase::Committed) && !returned {
-            for (replica, (_, args)) in previous.iter().zip(&before) {
-                replica.replace_served(args.clone());
-                replica.set_config(config_before.clone());
-            }
-            let mut everyone = previous.clone();
-            everyone.extend(routed.iter().skip(previous.len()).cloned());
-            route(&everyone, &previous, &serving_again, false);
-            if routed.is_empty() {
-                retire_beside(&beside, &previous);
-            }
+            go_back(&routed, &serving_again);
         }
         if phase != Some(Phase::Committed) {
             restore_fractions().await;
