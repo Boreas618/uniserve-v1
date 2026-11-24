@@ -20,6 +20,8 @@ use super::keys;
 #[cfg(verus_keep_ghost)]
 use super::keys::*;
 #[cfg(verus_keep_ghost)]
+use super::safety::lemma_snap_digest_extend;
+#[cfg(verus_keep_ghost)]
 use super::spec::*;
 use super::types::*;
 
@@ -1661,6 +1663,7 @@ pub(crate) proof fn lemma_commit_preserves(pre: Contexts, post: Contexts, r: int
     lemma_commit_step_inv(pre, post, r, snaps);
     lemma_commit_content_inv(pre, post, r, snaps);
     lemma_commit_retained_inv(pre, post, r, snaps);
+    lemma_commit_snap_inv(pre, post, r, snaps);
     reveal(spec_commit);
     lemma_landing(pre, r);
     assert forall|rr: int| 0 <= rr < pre.reqs@.len() && rr < post.reqs@.len()
@@ -1673,6 +1676,95 @@ pub(crate) proof fn lemma_commit_preserves(pre: Contexts, post: Contexts, r: int
             let p = pre.reqs@[r];
             let s = p.steps@[0];
             assert(post.reqs@[r].rec@ =~= p.rec@ + s.out@);
+        }
+    };
+}
+
+/// The commit keeps `snap_inv`: a snapshot the landing request held lies below its old
+/// committed positions, whose digest the extended record keeps, and the one it takes lies at the
+/// boundary it committed, under its own key over the step's record.
+#[verifier::spinoff_prover]
+proof fn lemma_commit_snap_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
+    requires
+        pre.state_wf(),
+        0 <= r <= usize::MAX,
+        spec_commit(pre, post, r as usize, snaps),
+    ensures
+        post.snap_inv(),
+{
+    reveal(spec_commit);
+    reveal(Contexts::snap_inv);
+    let p = pre.reqs@[r];
+    lemma_landing(pre, r);
+    assert(pre.reqs@[r] == p);
+    let b = pre.block_size as int;
+    let nc = pre.decls@.len() as int;
+    let ni = pre.num_indices as int;
+    let s = p.steps@[0];
+    let r2 = s.record@;
+    let m = s.committed_pos as int;
+    let bd = commit_boundary(pre, p);
+    assert(bd <= m) by {
+        assert((m / b) * b <= m) by (nonlinear_arith) requires b >= 1, m >= 0;
+    };
+    assert(r2.subrange(0, p.rec@.len() as int) == p.rec@) by {
+        assert(r2.subrange(0, p.rec@.len() as int) =~= p.rec@);
+    };
+    assert((p.n as int) < p.rec@.len());
+    assert forall|rr: int| 0 <= rr < post.reqs@.len() && (#[trigger] post.reqs@[rr]).state == RequestState::Running implies {
+        let req = post.reqs@[rr];
+        forall|c: int, k: int|
+            0 <= c < post.decls@.len()
+            && post.decls@[c].kind == Kind::Overwrite
+            && 0 <= k < post.num_indices as int ==>
+            match #[trigger] req.tab@[c]@[k] {
+                Cell::Shared(x) => {
+                    &&& (k + 1) * (post.block_size as int) <= req.n as int
+                    &&& x.0@ == spec_snap_digest(
+                        post.ver as nat,
+                        c as nat,
+                        req.salt@,
+                        req.rec@,
+                        req.inputs@,
+                        (k + 1) * (post.block_size as int),
+                        post.block_size as nat,
+                    )
+                },
+                _ => true,
+            }
+    } by {
+        if rr != r {
+            assert(post.reqs@[rr] == pre.reqs@[rr]);
+            assert(pre.reqs@[rr].state == RequestState::Running);
+        } else {
+            let q = post.reqs@[r];
+            assert(q.rec@ == r2);
+            assert(q.n as int == m);
+            assert forall|c: int, k: int|
+                0 <= c < nc && pre.decls@[c].kind == Kind::Overwrite && 0 <= k < ni implies
+                match #[trigger] q.tab@[c]@[k] {
+                    Cell::Shared(x) => {
+                        &&& (k + 1) * b <= m
+                        &&& x.0@ == spec_snap_digest(pre.ver as nat, c as nat, q.salt@, r2, q.inputs@, (k + 1) * b, b as nat)
+                    },
+                    _ => true,
+                }
+            by {
+                let cell = q.tab@[c]@[k];
+                assert(commit_cell(pre, p, snaps, c, k, cell));
+                if commit_snap(pre, p, snaps, c) && (k + 1) * b == bd {
+                } else {
+                    assert(cell == p.tab@[c]@[k]);
+                    match p.tab@[c]@[k] {
+                        Cell::Shared(x) => {
+                            assert((k + 1) * b <= p.n as int);
+                            assert(0 <= (k + 1) * b) by (nonlinear_arith) requires k >= 0, b >= 1;
+                            lemma_snap_digest_extend(pre.ver as nat, c as nat, p.salt@, p.rec@, r2, p.inputs@, (k + 1) * b, b as nat);
+                        },
+                        _ => {},
+                    }
+                }
+            };
         }
     };
 }

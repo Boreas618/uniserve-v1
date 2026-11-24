@@ -478,6 +478,95 @@ pub(crate) proof fn lemma_holders_kept(pre: Contexts, post: Contexts)
     };
 }
 
+/// Request `q` keeps every snapshot `p` holds as `p` held it: it runs only if `p` ran, with the
+/// same isolation key, inputs and snapshot cells, at least `p`'s committed positions, and a
+/// record that extends `p`'s.
+pub(crate) open spec fn spec_snaps_kept(decls: Seq<ContextDecl>, ni: int, p: Request, q: Request) -> bool {
+    q.state == RequestState::Running ==> {
+        &&& p.state == RequestState::Running
+        &&& q.salt@ == p.salt@
+        &&& q.inputs@ == p.inputs@
+        &&& p.n <= q.n
+        &&& p.rec@.len() <= q.rec@.len()
+        &&& q.rec@.subrange(0, p.rec@.len() as int) == p.rec@
+        &&& forall|c: int, k: int|
+            0 <= c < decls.len() && decls[c].kind == Kind::Overwrite && 0 <= k < ni
+            ==> #[trigger] q.tab@[c]@[k] == p.tab@[c]@[k]
+    }
+}
+
+/// `snap_inv` holds of `post` when its configuration and version are `pre`'s and every request
+/// of `post` that runs keeps the snapshots it held in `pre` (`spec_snaps_kept`): a snapshot lies
+/// at most at the committed positions, so the record's extension keeps its digest.
+pub(crate) proof fn lemma_snap_frame(pre: Contexts, post: Contexts)
+    requires
+        pre.state_wf(),
+        post.block_size == pre.block_size,
+        post.num_indices == pre.num_indices,
+        post.decls@ == pre.decls@,
+        post.ver == pre.ver,
+        forall|r: int| 0 <= r < post.reqs@.len() && (#[trigger] post.reqs@[r]).state == RequestState::Running ==> {
+            &&& r < pre.reqs@.len()
+            &&& spec_snaps_kept(pre.decls@, pre.num_indices as int, pre.reqs@[r], post.reqs@[r])
+        },
+    ensures
+        post.snap_inv(),
+{
+    reveal(Contexts::snap_inv);
+    let b = pre.block_size as int;
+    assert forall|r: int| 0 <= r < post.reqs@.len() && (#[trigger] post.reqs@[r]).state == RequestState::Running implies {
+        let req = post.reqs@[r];
+        forall|c: int, k: int|
+            0 <= c < post.decls@.len()
+            && post.decls@[c].kind == Kind::Overwrite
+            && 0 <= k < post.num_indices as int ==>
+            match #[trigger] req.tab@[c]@[k] {
+                Cell::Shared(d) => {
+                    &&& (k + 1) * (post.block_size as int) <= req.n as int
+                    &&& d.0@ == spec_snap_digest(
+                        post.ver as nat,
+                        c as nat,
+                        req.salt@,
+                        req.rec@,
+                        req.inputs@,
+                        (k + 1) * (post.block_size as int),
+                        post.block_size as nat,
+                    )
+                },
+                _ => true,
+            }
+    } by {
+        let p = pre.reqs@[r];
+        let q = post.reqs@[r];
+        assert(spec_snaps_kept(pre.decls@, pre.num_indices as int, p, q));
+        assert(pre.reqs@[r] == p);
+        assert((p.n as int) < p.rec@.len());
+        assert forall|c: int, k: int|
+            0 <= c < post.decls@.len()
+            && post.decls@[c].kind == Kind::Overwrite
+            && 0 <= k < post.num_indices as int implies
+            match #[trigger] q.tab@[c]@[k] {
+                Cell::Shared(d) => {
+                    &&& (k + 1) * b <= q.n as int
+                    &&& d.0@ == spec_snap_digest(post.ver as nat, c as nat, q.salt@, q.rec@, q.inputs@, (k + 1) * b, b as nat)
+                },
+                _ => true,
+            }
+        by {
+            assert(q.tab@[c]@[k] == p.tab@[c]@[k]);
+            match p.tab@[c]@[k] {
+                Cell::Shared(d) => {
+                    assert((k + 1) * b <= p.n as int);
+                    assert(d.0@ == spec_snap_digest(pre.ver as nat, c as nat, p.salt@, p.rec@, p.inputs@, (k + 1) * b, b as nat));
+                    assert(0 <= (k + 1) * b) by (nonlinear_arith) requires k >= 0, b >= 1;
+                    lemma_snap_digest_extend(pre.ver as nat, c as nat, p.salt@, p.rec@, q.rec@, p.inputs@, (k + 1) * b, b as nat);
+                },
+                _ => {},
+            }
+        };
+    };
+}
+
 /// The invariant holds of `post` when the configuration and version are `pre`'s, `post`'s
 /// shared blocks satisfy `shared_inv` and still include every one a running request holds, and
 /// every request of `post` is either unchanged from `pre` or idle (`spec_idle`).
@@ -581,6 +670,12 @@ pub(crate) proof fn lemma_idle_frame(pre: Contexts, post: Contexts)
             implies r < pre.reqs@.len() && post.reqs@[r] == pre.reqs@[r]
         by {};
     };
+    assert(post.snap_inv()) by {
+        reveal(Contexts::snap_inv);
+        assert forall|r: int| 0 <= r < post.reqs@.len() && (#[trigger] post.reqs@[r]).state == RequestState::Running
+            implies r < pre.reqs@.len() && post.reqs@[r] == pre.reqs@[r]
+        by {};
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -588,7 +683,7 @@ pub(crate) proof fn lemma_idle_frame(pre: Contexts, post: Contexts)
 // ---------------------------------------------------------------------------
 
 impl Contexts {
-    /// C1–C6, C9, C10 and C12 follow from the invariant.
+    /// C1–C6, C9, C10, C12 and C15 follow from the invariant.
     pub(crate) proof fn lemma_wf_implies_safety(&self)
         requires
             self.state_wf(),
@@ -604,11 +699,89 @@ impl Contexts {
             self.released(),
             self.salt_isolated(),
     {
-        reveal(Contexts::content_inv);
         self.lemma_wf_implies_coherent();
         self.lemma_wf_implies_retained();
         self.lemma_wf_implies_isolated();
         self.lemma_wf_implies_released();
+        self.lemma_wf_implies_salt_isolated();
+    }
+
+    /// C15: an appended block a running request holds is named by its own block key
+    /// (`content_inv`), a snapshot by its own snapshot key (`snap_inv`).
+    proof fn lemma_wf_implies_salt_isolated(&self)
+        requires
+            self.state_wf(),
+        ensures
+            self.salt_isolated(),
+    {
+        reveal(Contexts::content_inv);
+        reveal(Contexts::snap_inv);
+        assert forall|r: int| 0 <= r < self.reqs@.len() && (#[trigger] self.reqs@[r]).state == RequestState::Running implies {
+            let req = self.reqs@[r];
+            forall|c: int, k: int|
+                0 <= c < self.decls@.len() && 0 <= k < self.num_indices as int ==>
+                match #[trigger] req.tab@[c]@[k] {
+                    Cell::Shared(d) => d.0@ == if self.decls@[c].kind == Kind::Append {
+                        spec_block_digest(
+                            self.ver as nat,
+                            c as nat,
+                            self.decls@[c].by_content,
+                            self.decls@[c].after as nat,
+                            req.salt@,
+                            req.rec@,
+                            req.inputs@,
+                            k,
+                            self.block_size as nat,
+                        )
+                    } else {
+                        spec_snap_digest(
+                            self.ver as nat,
+                            c as nat,
+                            req.salt@,
+                            req.rec@,
+                            req.inputs@,
+                            (k + 1) * (self.block_size as int),
+                            self.block_size as nat,
+                        )
+                    },
+                    _ => true,
+                }
+        } by {
+            let req = self.reqs@[r];
+            assert forall|c: int, k: int| 0 <= c < self.decls@.len() && 0 <= k < self.num_indices as int implies
+                match #[trigger] req.tab@[c]@[k] {
+                    Cell::Shared(d) => d.0@ == if self.decls@[c].kind == Kind::Append {
+                        spec_block_digest(
+                            self.ver as nat,
+                            c as nat,
+                            self.decls@[c].by_content,
+                            self.decls@[c].after as nat,
+                            req.salt@,
+                            req.rec@,
+                            req.inputs@,
+                            k,
+                            self.block_size as nat,
+                        )
+                    } else {
+                        spec_snap_digest(
+                            self.ver as nat,
+                            c as nat,
+                            req.salt@,
+                            req.rec@,
+                            req.inputs@,
+                            (k + 1) * (self.block_size as int),
+                            self.block_size as nat,
+                        )
+                    },
+                    _ => true,
+                }
+            by {
+                // Every context is appended or overwritten.
+                if self.decls@[c].kind != Kind::Append {
+                    assert(self.decls@[c].kind == Kind::Overwrite);
+                }
+            };
+        };
     }
 
     /// C1: the device's record extends each running request's own, and every position it reads

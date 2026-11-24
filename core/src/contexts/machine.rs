@@ -38,6 +38,9 @@ impl Contexts {
             assert(self.retained_inv()) by {
                 reveal(Contexts::retained_inv);
             };
+            assert(self.snap_inv()) by {
+                reveal(Contexts::snap_inv);
+            };
         }
     }
 }
@@ -65,6 +68,9 @@ impl Contexts {
             };
             assert(self.retained_inv()) by {
                 reveal(Contexts::retained_inv);
+            };
+            assert(self.snap_inv()) by {
+                reveal(Contexts::snap_inv);
             };
         }
         out

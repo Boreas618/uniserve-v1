@@ -935,6 +935,36 @@ impl Contexts {
         }
     }
 
+    /// The snapshots a running request holds: a snapshot cell of an overwritten context at
+    /// index `k` lies at a committed block boundary, `(k + 1) * B <= n`, and is the shared block
+    /// under the digest of the request's own snapshot key at that depth, chained from its
+    /// isolation key (what `spec_admit` maps and `spec_commit` publishes).
+    #[verifier::opaque]
+    pub open(crate) spec fn snap_inv(&self) -> bool {
+        forall|r: int| 0 <= r < self.reqs@.len() && (#[trigger] self.reqs@[r]).state == RequestState::Running ==> {
+            let req = self.reqs@[r];
+            forall|c: int, k: int|
+                0 <= c < self.decls@.len()
+                && self.decls@[c].kind == Kind::Overwrite
+                && 0 <= k < self.num_indices as int ==>
+                match #[trigger] req.tab@[c]@[k] {
+                    Cell::Shared(d) => {
+                        &&& (k + 1) * (self.block_size as int) <= req.n as int
+                        &&& d.0@ == spec_snap_digest(
+                            self.ver as nat,
+                            c as nat,
+                            req.salt@,
+                            req.rec@,
+                            req.inputs@,
+                            (k + 1) * (self.block_size as int),
+                            self.block_size as nat,
+                        )
+                    },
+                    _ => true,
+                }
+        }
+    }
+
     #[verifier::opaque]
     pub open(crate) spec fn retained_inv(&self) -> bool {
         forall|r: int| 0 <= r < self.reqs@.len() && (#[trigger] self.reqs@[r]).state == RequestState::Running ==> {
@@ -954,6 +984,7 @@ impl Contexts {
         &&& self.req_inv()
         &&& self.step_inv()
         &&& self.content_inv()
+        &&& self.snap_inv()
         &&& self.retained_inv()
     }
 
@@ -1101,30 +1132,40 @@ impl Contexts {
             self.ever@.contains(self.entry(g, d).tokens@)
     }
 
-    /// C15 (`SaltIsolated`): every shared block an appended context of a running request holds
-    /// is named by the digest of the request's own key for it, which is chained from the
-    /// request's isolation key (`keys::spec_chain_root`): under H1 a request maps no block a
-    /// request of another salt published. (A snapshot of an overwritten context is looked up and
-    /// published under the request's salt by `spec_admit` and `spec_commit`.)
+    /// C15 (`SaltIsolated`): every shared block a running request holds is named by the digest
+    /// of the request's own key for it, which is chained from the request's isolation key
+    /// (`keys::spec_chain_root`): a block of an appended context by its block key, a snapshot of
+    /// an overwritten context by its snapshot key at the depth it holds. Under H1 a request maps
+    /// no block or snapshot a request of another salt published.
     pub open(crate) spec fn salt_isolated(&self) -> bool {
         forall|r: int| 0 <= r < self.reqs@.len() && (#[trigger] self.reqs@[r]).state == RequestState::Running ==> {
             let req = self.reqs@[r];
             forall|c: int, k: int|
-                0 <= c < self.decls@.len()
-                && self.decls@[c].kind == Kind::Append
-                && 0 <= k < self.num_indices as int ==>
+                0 <= c < self.decls@.len() && 0 <= k < self.num_indices as int ==>
                 match #[trigger] req.tab@[c]@[k] {
-                    Cell::Shared(d) => d.0@ == spec_block_digest(
-                        self.ver as nat,
-                        c as nat,
-                        self.decls@[c].by_content,
-                        self.decls@[c].after as nat,
-                        req.salt@,
-                        req.rec@,
-                        req.inputs@,
-                        k,
-                        self.block_size as nat,
-                    ),
+                    Cell::Shared(d) => d.0@ == if self.decls@[c].kind == Kind::Append {
+                        spec_block_digest(
+                            self.ver as nat,
+                            c as nat,
+                            self.decls@[c].by_content,
+                            self.decls@[c].after as nat,
+                            req.salt@,
+                            req.rec@,
+                            req.inputs@,
+                            k,
+                            self.block_size as nat,
+                        )
+                    } else {
+                        spec_snap_digest(
+                            self.ver as nat,
+                            c as nat,
+                            req.salt@,
+                            req.rec@,
+                            req.inputs@,
+                            (k + 1) * (self.block_size as int),
+                            self.block_size as nat,
+                        )
+                    },
                     _ => true,
                 }
         }

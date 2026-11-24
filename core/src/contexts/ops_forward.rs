@@ -11,6 +11,8 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use super::keys::*;
 #[cfg(verus_keep_ghost)]
+use super::safety::{lemma_snap_frame, spec_snaps_kept};
+#[cfg(verus_keep_ghost)]
 use super::spec::*;
 use super::types::*;
 
@@ -871,6 +873,17 @@ pub(crate) proof fn lemma_forward_preserves(pre: Contexts, post: Contexts, r: us
     lemma_forward_retained(pre, post, r, tokens);
 
     reveal(spec_forward);
+    // The request keeps its cells, committed positions and record.
+    assert forall|rr: int| 0 <= rr < post.reqs@.len() && (#[trigger] post.reqs@[rr]).state == RequestState::Running implies {
+        &&& rr < pre.reqs@.len()
+        &&& spec_snaps_kept(pre.decls@, pre.num_indices as int, pre.reqs@[rr], post.reqs@[rr])
+    } by {
+        if rr != r as int {
+            assert(post.reqs@[rr] == pre.reqs@[rr]);
+        }
+        assert(post.reqs@[rr].rec@.subrange(0, pre.reqs@[rr].rec@.len() as int) =~= pre.reqs@[rr].rec@);
+    };
+    lemma_snap_frame(pre, post);
     assert forall|rr: int| 0 <= rr < pre.reqs@.len() && rr < post.reqs@.len() implies
         post.reqs@[rr].state == (#[trigger] pre.reqs@[rr]).state
         && post.reqs@[rr].n == pre.reqs@[rr].n
