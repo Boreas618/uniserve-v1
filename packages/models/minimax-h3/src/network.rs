@@ -413,21 +413,17 @@ impl Attention {
                 let gate = self.project(GATE, rows)?;
                 drop(gathered_rows);
 
-                let (fine, compressed) = match gathers {
-                    false => vsa.attend(
-                        (query, key, value),
-                        (cos, sin),
-                        (sizes, segments, keep),
-                        max_rows,
-                    )?,
-                    true => vsa.attend_gathered(
-                        (query, key, value),
-                        (cos, sin),
-                        (sizes, segments, keep),
-                        (interval.0 / vsa.tile_rows(), self.gather.parts as usize),
-                        max_rows,
-                    )?,
+                let split = match gathers {
+                    false => (0, 1),
+                    true => (interval.0 / vsa.tile_rows(), self.gather.parts as usize),
                 };
+                let (fine, compressed) = vsa.attend(
+                    (query, key, value),
+                    (cos, sin),
+                    (sizes, segments, keep),
+                    split,
+                    max_rows,
+                )?;
                 vsa.add_gated(fine, &compressed, &gate)?
             }
         };
@@ -487,6 +483,7 @@ impl Attention {
             (query, key, value),
             factors,
             (sizes, segments, keep),
+            (0, 1),
             max_rows,
         )?;
         if let Some(work) = travelling {
