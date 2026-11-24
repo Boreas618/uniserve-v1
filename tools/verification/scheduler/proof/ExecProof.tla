@@ -337,7 +337,34 @@ LEMMA StepRelease ==
         /\ stamps'[nid] = ns
     BY <1>0, AppendProperties
   <1>1. ExecTypeInv'
-    BY <1>0, <1>a, <1>b DEF ExecIndInv, ExecTypeInv
+    \* By parts: the variables `Release` leaves, the job and stamp it appends, and the bounds
+    \* that read their lengths.
+    <2>1. /\ free' \subseteq Units /\ owner' \in [Positions -> Units \cup {None}]
+          /\ pending' \subseteq [p : Positions, u : Units, s : Nat]
+          /\ nbatch' \in 0..MaxBatch
+          /\ tbl' \in [Ranks -> [Positions -> Units \cup {None}]]
+          /\ launched' \in [Ranks -> 0..nbatch'] /\ done' \in [Ranks -> 0..nbatch']
+          /\ ended' \in [Ranks -> 0..nbatch'] /\ word' \in 0..nbatch'
+      BY DEF ExecIndInv, ExecTypeInv
+    <2>2. /\ DOMAIN running' = Ranks
+          /\ running' = [rx \in Ranks |-> running'[rx]]
+          /\ \A r \in Ranks : \A b \in running'[r] :
+                /\ b = [n |-> b.n, reads |-> b.reads]
+                /\ b.n \in 1..launched'[r]
+                /\ b.reads \subseteq Positions \X Units
+      BY DEF ExecIndInv, ExecTypeInv
+    <2>3. jobs' \in Seq(AllJobs) /\ Len(jobs') <= MaxJobs
+      BY <1>0, <1>a
+    <2>4. at' \in [Ranks -> 0..Len(jobs')]
+      <3>1. at \in [Ranks -> 0..Len(jobs)] BY DEF ExecIndInv, ExecTypeInv
+      <3> QED BY <3>1, <1>0, <1>a
+    <2>5. /\ stamps' \in Seq([Ranks -> {-1} \cup (0..nbatch')])
+          /\ releasing' \subseteq Positions
+      BY <1>b DEF ExecIndInv, ExecTypeInv
+    <2>6. sent' \subseteq 1..Len(stamps')
+      <3>1. sent \subseteq 1..Len(stamps) BY DEF ExecIndInv, ExecTypeInv
+      <3> QED BY <3>1, <1>0, <1>b
+    <2> QED BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6 DEF ExecTypeInv
   <1>2. PoolInv'
     BY DEF ExecIndInv, PoolInv
   <1>3. BatchOrderInv'
@@ -568,7 +595,25 @@ LEMMA StepBatch ==
     <2>1. owner'[px] = None => PosFree(px)'
       BY <1>0, <2>0, <1>a DEF ExecIndInv, TableInv, PosFree, ExecTypeInv
     <2>2. owner'[px] # None /\ px \notin releasing' => PosHeld(px)'
-      BY <1>0, <2>0, <1>a DEF ExecIndInv, TableInv, PosHeld, ExecTypeInv
+      \* By rank and by job: the batch job appended names no position.
+      <3> SUFFICES ASSUME owner[px] # None, px \notin releasing, NEW r \in Ranks
+                   PROVE  /\ tbl[r][px] \in {None, owner[px]}
+                          /\ \A m \in (at[r] + 1)..Len(jobs') :
+                                /\ (jobs'[m].k = "map" /\ jobs'[m].p = px => jobs'[m].u = owner[px])
+                                /\ ~(jobs'[m].k = "stamp" /\ jobs'[m].p = px)
+        BY DEF PosHeld
+      <3>1. PosHeld(px) BY DEF ExecIndInv, TableInv
+      <3>2. at[r] \in 0..Len(jobs) BY DEF ExecIndInv, ExecTypeInv
+      <3>3. ASSUME NEW m \in (at[r] + 1)..Len(jobs')
+            PROVE  /\ (jobs'[m].k = "map" /\ jobs'[m].p = px => jobs'[m].u = owner[px])
+                   /\ ~(jobs'[m].k = "stamp" /\ jobs'[m].p = px)
+        <4>1. CASE m \in 1..Len(jobs)
+          <5>1. jobs'[m] = jobs[m] /\ m \in (at[r] + 1)..Len(jobs) BY <4>1, <1>0, <1>a, <3>2
+          <5> QED BY <3>1, <5>1 DEF PosHeld
+        <4>2. CASE m = Len(jobs) + 1
+          BY <4>2, <1>a, <2>0
+        <4> QED BY <1>0, <1>a, <3>2, <4>1, <4>2
+      <3> QED BY <3>1, <3>3 DEF PosHeld
     <2>3. px \in releasing' => PosReleasing(px)'
       <3> SUFFICES ASSUME px \in releasing PROVE PosReleasing(px)' OBVIOUS
       <3>1. PICK i \in 1..Len(jobs) :
