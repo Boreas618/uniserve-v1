@@ -21,6 +21,12 @@ use crate::triton::{
     row_warps, rows,
 };
 
+/// Whether the device executes the multimem instructions of a multicast all-reduce: compute
+/// capability 9.0 (Hopper) and later. Otherwise a reduction takes the communicator's path.
+fn multicast_capable() -> Result<bool> {
+    Ok(compute::properties()?.capability >= (9, 0))
+}
+
 const EMBEDDING_SOURCE: Source = Source::Triton {
     files: &[evoserve::kernel_file!(
         "embedding.py",
@@ -565,14 +571,17 @@ impl Kernel<AllReduce> for BuiltinAllReduce {
         if count == 0 {
             return Ok(());
         }
+        // The multimem kernel reduces 16-byte vectors: whole ones of BF16 or FP32 elements.
         let dtype_code = match a.x.dtype() {
-            DType::Bf16 if count.is_multiple_of(8) => Some(4_usize), // EVOSERVE_DTYPE_BF16
-            DType::F32 if count.is_multiple_of(4) => Some(5_usize),  // EVOSERVE_DTYPE_F32
+            DType::Bf16 if count.is_multiple_of(8) => {
+                Some(crate::triton::native_dtype_code(DType::Bf16))
+            }
+            DType::F32 if count.is_multiple_of(4) => {
+                Some(crate::triton::native_dtype_code(DType::F32))
+            }
             _ => None,
         };
-        let sm_ok = compute::properties()
-            .map(|p| p.capability >= (9, 0))
-            .unwrap_or(false);
+        let sm_ok = multicast_capable()?;
         match collective::multicast(axis)?.filter(|_| sm_ok && dtype_code.is_some()) {
             Some(mut window) => {
                 let program = compute::module(ALL_REDUCE_SOURCE, &[])?;
@@ -1013,14 +1022,12 @@ impl Kernel<AllReduceArgmax> for BuiltinAllReduceArgmax {
         let axis = Axis::of(a.axis as u32)
             .ok_or_else(|| Error::new(format!("all_reduce_argmax: unknown axis {}", a.axis)))?;
         let dtype_code = match a.local_logits.dtype() {
-            DType::Bf16 => Some(4_usize), // EVOSERVE_DTYPE_BF16
-            DType::F16 => Some(3_usize),  // EVOSERVE_DTYPE_F16
-            DType::F32 => Some(5_usize),  // EVOSERVE_DTYPE_F32
+            dtype @ (DType::Bf16 | DType::F16 | DType::F32) => {
+                Some(crate::triton::native_dtype_code(dtype))
+            }
             _ => None,
         };
-        let sm_ok = compute::properties()
-            .map(|p| p.capability >= (9, 0))
-            .unwrap_or(false);
+        let sm_ok = multicast_capable()?;
         let fits = sm_ok && dtype_code.is_some() && rows <= MAX_MULTICAST_ROWS;
 
         if let Some(mut window) = collective::multicast(axis)?.filter(|_| fits) {
