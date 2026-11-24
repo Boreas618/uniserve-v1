@@ -26,7 +26,7 @@ All shell and Python scripts under `tools/cases/` resolve paths and cluster host
 
 ### Regenerating `shape/profiles.toml`
 
-`tools/cases/shape/profiles.toml` is a checked-in snapshot; regenerate it for a specific tree export and environment with:
+`tools/cases/shape/profiles.toml` names no host path: its server commands, change packages and prompts are `${EVOSERVE_TREE}` (the export of the tree under test) and `${EVOSERVE_ARTIFACTS_DIR}` references, which `evoserve-eval` expands when it runs, so set both before `plan` or `run`. Regenerate it with:
 
 ```bash
 python3 tools/cases/shape/profiles.py <tree>
