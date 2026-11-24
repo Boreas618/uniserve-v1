@@ -55,6 +55,8 @@ required-features = ["ffmpeg"]
 cc = "1.2"
 pkg-config = "0.3.33"
 sha2.workspace = true
+# The pinned source archives of the `vendored` build (`sources.toml`).
+toml.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -1,0 +1,41 @@
+Corresponding Source of evoserve-media
+
+This package is object code conveyed under section 6 of the GNU General
+Public License, version 3 (COPYING). Its Corresponding Source is the source
+release
+
+    evoserve-media-VERSION-source.tar.gz
+
+where VERSION is this package's version. The source release is offered for
+copying, at no further charge, from the same place as this package (GPLv3
+section 6(d)): whoever conveys this package offers that source release beside
+it, for as long as they offer the package. It is made from the EvoServe
+repository at the revision this package is built from, by
+tools/release/media_source.sh, and holds:
+
+- the EvoServe sources the executable is built from: the media crate
+  (backends/media) and every crate of the repository it depends on by path,
+  with the workspace manifest, the lockfile, the toolchain file and the Cargo
+  configuration they build with;
+
+- the source of every Rust crate the build uses, as `cargo vendor` places it
+  (vendor/);
+
+- the FFmpeg 8.1.2 and libx264 source archives (backends/media/archives/),
+  at the SHA-256 digests backends/media/sources.toml pins;
+
+- the scripts that control the build and installation:
+  backends/media/build.rs, which configures, builds and links FFmpeg and
+  libx264 (it states every configure argument), and this package's
+  definition, backends/media/package/pyproject.toml and setup.py;
+
+- the license texts and notices (COPYING, COPYING.GPLv2, LICENSE, NOTICE).
+
+To build and install this package from the source release:
+
+    tar -xzf evoserve-media-VERSION-source.tar.gz
+    pip install ./evoserve-media-VERSION/backends/media/package
+
+The build fetches nothing but the Rust toolchain that rust-toolchain.toml
+names (through rustup). It needs a C compiler, make, tar with xz, and nasm
+on x86-64.

@@ -1,0 +1,34 @@
+[build-system]
+requires = [
+    # PEP 639 license metadata (`license` as an SPDX expression, `license-files`).
+    "setuptools>=77",
+    "wheel",
+]
+build-backend = "setuptools.build_meta"
+
+# EvoServe's media component, a distribution of its own: the `evoserve-media`
+# executable with the FFmpeg and libx264 libraries it links, which make it a
+# work under the GPL-3.0-or-later. EvoServe's own distribution (the
+# repository's root project, Apache-2.0) contains none of it. `setup.py`
+# builds and places the files.
+[project]
+name = "evoserve-media"
+version = "2.0.0"
+description = "EvoServe's media component: the evoserve-media codec process with the FFmpeg and libx264 it links."
+readme = "README.md"
+# The combined work's license. NOTICE states the Apache-2.0 EvoServe sources
+# it is built from, and CORRESPONDING-SOURCE where its source is offered.
+license = "GPL-3.0-or-later"
+license-files = [
+    "COPYING",
+    "COPYING.GPLv2",
+    "LICENSE",
+    "NOTICE",
+    "CORRESPONDING-SOURCE",
+]
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[tool.setuptools]
+# The distribution holds an executable and shared libraries, no Python package.
+packages = []

@@ -1,0 +1,25 @@
+# The source archives the `vendored` feature builds FFmpeg and libx264 from
+# (`build.rs`), each pinned by its SHA-256. The media component's source
+# release (`tools/release/media_source.sh`) holds these archives in `archives/`
+# beside this file, where the build takes them instead of fetching them.
+#
+#   url        where the archive is fetched from
+#   sha256     the archive's SHA-256, in hexadecimal
+#   file       the file the archive is stored as
+#   directory  the directory the archive unpacks to
+
+# libx264 at upstream commit `0480cb05`, the source of the encoder's build 165
+# (`libx264.so.165`), as VideoLAN's repository archives that commit. GPL-2.0-or-later.
+[x264]
+url = "https://code.videolan.org/videolan/x264/-/archive/0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee/x264-0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee.tar.gz"
+sha256 = "d0967a1348c85dfde363bb52610403be898171493100561efa0dd05d5fd1ae50"
+file = "x264-0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee.tar.gz"
+directory = "x264-0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee"
+
+# The FFmpeg 8.1.2 release. Configured with `--enable-gpl --enable-version3`,
+# it is GPL-3.0-or-later.
+[ffmpeg]
+url = "https://ffmpeg.org/releases/ffmpeg-8.1.2.tar.xz"
+sha256 = "464beb5e7bf0c311e68b45ae2f04e9cc2af88851abb4082231742a74d97b524c"
+file = "ffmpeg-8.1.2.tar.xz"
+directory = "ffmpeg-8.1.2"

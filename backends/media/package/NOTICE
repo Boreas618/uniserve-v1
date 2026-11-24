@@ -1,0 +1,34 @@
+EvoServe media component (evoserve-media)
+Copyright 2026 Hao AI Lab
+
+This package is EvoServe's media component: the `evoserve-media` executable,
+which probes, decodes, encodes and muxes media for EvoServe, and the FFmpeg
+and libx264 shared libraries it links. As a whole it is licensed under the
+GNU General Public License, version 3 or later (COPYING).
+
+It is a combined work of:
+
+- The EvoServe sources it is built from: the media crate (backends/media) and
+  the crates of the EvoServe repository it depends on, Copyright 2026 Hao AI
+  Lab, licensed under the Apache License, Version 2.0 (LICENSE). That license
+  permits their combination into a work under the GNU GPL, version 3; on
+  their own, those sources remain under the Apache License, Version 2.0.
+
+- FFmpeg 8.1.2 (https://ffmpeg.org), Copyright the FFmpeg developers,
+  configured with `--enable-gpl --enable-version3 --enable-libx264` and
+  therefore licensed under the GNU GPL, version 3 or later (COPYING).
+
+- libx264 (https://www.videolan.org/developers/x264.html) at commit
+  0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee, Copyright the x264 project,
+  licensed under the GNU GPL, version 2 or later (COPYING.GPLv2), and
+  combined here under version 3.
+
+- The Rust crates the executable links, each under its own license, which
+  its source in the Corresponding Source states.
+
+CORRESPONDING-SOURCE states where the Corresponding Source of this package
+is offered and what it holds.
+
+EvoServe itself (the `evoserve` distribution) is licensed under the Apache
+License, Version 2.0, and contains none of this package: it starts
+`evoserve-media` as a separate program when the component is installed.
