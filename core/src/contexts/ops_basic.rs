@@ -45,14 +45,6 @@ pub open(crate) spec fn spec_replaced(p: Request, q: Request, nc: int, ni: int, 
     &&& spec_cells_released(q, b)
 }
 
-/// The declarations a `Replace` states, as `spec_replace` takes them.
-pub open(crate) spec fn decls_view(decls: Option<Vec<ContextDecl>>) -> Option<Seq<ContextDecl>> {
-    match decls {
-        Some(ds) => Some(ds@),
-        None => None,
-    }
-}
-
 /// A slot holder with nothing in it, swapped into `reqs` while a request is changed in place.
 /// Every vector is empty, so it allocates nothing.
 pub(super) fn vacant_request() -> (res: Request) {
@@ -1177,13 +1169,68 @@ impl Contexts {
         }
     }
 
-    /// `Input::Replace`.
+    /// Whether `Input::Replace` of `decls` is enabled ([`spec_replace_enabled`]): the version
+    /// can advance, no step is in flight, and every declaration fits the layer's indices.
+    pub(crate) fn replaceable(&self, decls: &Option<Vec<ContextDecl>>) -> (res: bool)
+        requires
+            self.wf(),
+        ensures
+            res == spec_replace_enabled(*self, decls_view(*decls)),
+    {
+        if self.ver == usize::MAX {
+            return false;
+        }
+        let count = self.reqs.len();
+        let mut r: usize = 0;
+        while r < count
+            invariant
+                self.wf(),
+                r <= count,
+                count == self.reqs@.len(),
+                forall|rr: int| 0 <= rr < r ==> (#[trigger] self.reqs@[rr]).steps@.len() == 0,
+            decreases count - r,
+        {
+            if self.reqs[r].steps.len() > 0 {
+                return false;
+            }
+            r = r + 1;
+        }
+        match decls {
+            Some(ds) => {
+                let mut c: usize = 0;
+                while c < ds.len()
+                    invariant
+                        self.wf(),
+                        (self.ver as int) < usize::MAX as int,
+                        forall|rr: int| 0 <= rr < self.reqs@.len() ==> (#[trigger] self.reqs@[rr]).steps@.len() == 0,
+                        decls_view(*decls) == Some(ds@),
+                        c <= ds@.len(),
+                        forall|j: int| 0 <= j < c ==> self.decl_ok(#[trigger] ds@[j]),
+                    decreases ds@.len() - c,
+                {
+                    if !decl_fits(&ds[c], self.max_ahead) {
+                        proof {
+                            assert(!self.decl_ok(ds@[c as int]));
+                            assert(!spec_decls_ok(*self, ds@));
+                        }
+                        return false;
+                    }
+                    c = c + 1;
+                }
+                true
+            },
+            None => true,
+        }
+    }
+
+    /// `Input::Replace`. Accepted whenever it is enabled.
     pub(crate) fn replace(&mut self, decls: Option<Vec<ContextDecl>>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            spec_replace(*old(self), *final(self), match decls { Some(ds) => Some(ds@), None => None }) || spec_stutter(*old(self), *final(self)),
+            spec_replace(*old(self), *final(self), decls_view(decls)) || spec_stutter(*old(self), *final(self)),
+            spec_replace_enabled(*old(self), decls_view(decls)) ==> spec_replace(*old(self), *final(self), decls_view(decls)),
     {
         let ghost arg = decls_view(decls);
         let ghost nd = match arg { Some(ds) => ds, None => old(self).decls@ };
@@ -1196,11 +1243,17 @@ impl Contexts {
                     invariant
                         *self == *old(self),
                         self.wf(),
+                        arg == decls_view(decls),
+                        arg == Some(ds@),
                         c <= ds@.len(),
                         forall|j: int| 0 <= j < c ==> self.decl_ok(#[trigger] ds@[j]),
                     decreases ds@.len() - c,
                 {
                     if !decl_fits(&ds[c], self.max_ahead) {
+                        proof {
+                            assert(!old(self).decl_ok(ds@[c as int]));
+                            assert(!spec_decls_ok(*old(self), ds@));
+                        }
                         self.emit(Output::Rejected { reason: "replace: declaration the layer cannot run" });
                         return;
                     }
@@ -1238,6 +1291,9 @@ impl Contexts {
             decreases count - r,
         {
             if self.reqs[r].steps.len() > 0 {
+                proof {
+                    assert(old(self).reqs@[r as int].steps@.len() > 0);
+                }
                 self.emit(Output::Rejected { reason: "replace: steps in flight" });
                 return;
             }

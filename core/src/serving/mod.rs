@@ -55,6 +55,12 @@
 //!   reaches that prefix. The positions past it are computed again: the request's steps stage its
 //!   whole record from the host (its [`RequestView::prompt`] is the record's length from then
 //!   on), and a step that ends before the record does commits no token.
+//! - **A change of declaration** ([`Input::Replace`]): at a step boundary (no answer waiting
+//!   for its placements, no step in flight, no row on the device) every running request is
+//!   preempted, then `Contexts` advances its declaration version and takes the new declaration
+//!   in every slot: a key of the new version names none of the blocks published before. The
+//!   backend resumes the preempted requests, which recompute their records under the new
+//!   declaration.
 //! - **Drain** ([`Input::Drain`]): the scheduler admits nothing more; preempted requests leave at
 //!   once and running ones by themselves or at the drain's deadline, as [`End::Evicted`];
 //!   [`Serving::drained`] tells when none is held. [`Input::Uncordon`] admits again. Giving the
@@ -285,6 +291,14 @@ pub enum Input {
     Preempt { request: RequestId },
     /// A preempted request is admitted again at the deepest cached prefix of its record.
     Resume { request: RequestId },
+    /// The deployment's packages are replaced at a step boundary (a change of numerics): the
+    /// contexts are declared `decls` (as before when `None`) and commits snapshot the overwritten
+    /// contexts `snapshots` (as before when `None`). Every running request is preempted and
+    /// waits for [`Input::Resume`]; the keys of the new declaration version name none of the
+    /// blocks published before. Refused while an answer waits for its placements or a request
+    /// has a step in flight, a reservation or a row on the device, or when a declaration is one
+    /// the context layer cannot run.
+    Replace { decls: Option<Vec<ContextDecl>>, snapshots: Option<Vec<usize>> },
     /// Drain the scheduler: from now on it admits nothing ([`End::Refused`]), every preempted
     /// request leaves at once ([`End::Evicted`]), and the running ones run to their end or, once
     /// the time reaches `deadline` ([`Input::Tick`]), leave ([`End::Evicted`]), whatever steps
