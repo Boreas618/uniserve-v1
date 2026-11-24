@@ -37,18 +37,19 @@
 //!   stage, the next stage's input and, from the last stage, every stage's rows, from which each
 //!   reads the velocities.
 
+use evoserve::compute::collective::Work;
+use evoserve::mesh::Projection;
+use evoserve::primitives::Unary;
 use layers::nn::{
     AdaLnBlock, AdaLnOut, DenseAttention, FeedForward, Linear, RmsNorm, Rotary, Tiles,
-    TimestepEmbedding, VsaAttention, silu,
+    TimestepEmbedding, VsaAttention,
 };
 use layers::ops::{
     DenseAttentionVarlen, DenseAttentionVarlenArgs, Linear as LinearOp, LinearArgs, QkNormRope,
-    QkNormRopeArgs, Sinusoidal, SinusoidalArgs,
+    QkNormRopeArgs, Sinusoidal, SinusoidalArgs, made,
 };
 use layers::prelude::*;
 use layers::quantization::Quantization;
-use evoserve::compute::collective::Work;
-use evoserve::mesh::Projection;
 
 use crate::config::{DenoiserConfig, ScheduleConfig, TransformerConfig};
 
@@ -59,13 +60,6 @@ const TAGS: usize = 3;
 /// The time a visual condition is anchored at, and an audio condition's.
 pub(crate) const VISUAL_CONDITION_TIME: f32 = 0.999;
 const AUDIO_CONDITION_TIME: f32 = 1.0;
-
-/// A tensor the operator `launch` binds.
-pub(crate) fn made(launch: impl FnOnce(&mut Tensor) -> Result<()>) -> Result<Tensor> {
-    let mut out = Tensor::unbound();
-    launch(&mut out)?;
-    Ok(out)
-}
 
 /// The attention of a block: dense over the layout's rows, or video sparse.
 enum Mixer {
@@ -179,13 +173,7 @@ impl Attention {
                     index: tensor.index * members + index,
                 }),
             };
-            Linear::new(
-                weights.at(name),
-                quantization,
-                hidden,
-                inner,
-                parallel,
-            )
+            Linear::new(weights.at(name), quantization, hidden, inner, parallel)
         };
         let reads = match config.vsa {
             Some(_) => &INPUTS[..],
@@ -234,13 +222,7 @@ impl Attention {
 
         Ok(Self {
             inputs,
-            output: Linear::new(
-                weights.at("to_out.0"),
-                quantization,
-                inner,
-                hidden,
-                output,
-            )?,
+            output: Linear::new(weights.at("to_out.0"), quantization, inner, hidden, output)?,
             mixer,
             heads,
             head_dim,
@@ -1299,7 +1281,7 @@ impl Modulation {
     pub(crate) fn fill(&self) -> Result<()> {
         let dtype = self.dtype;
         let time = self.time.forward(&self.sinusoid)?;
-        let activated = silu(&time)?.to_dtype(dtype)?;
+        let activated = time.unary(Unary::Silu)?.to_dtype(dtype)?;
         let mut tables = self.tables.borrow_mut();
         let (blocks, output) = &mut *tables;
         for (block, table) in self.blocks.iter().zip(blocks.iter_mut()) {

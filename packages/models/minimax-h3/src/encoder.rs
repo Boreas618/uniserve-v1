@@ -9,10 +9,10 @@
 //! sampled from the condition's moments under a fixed seed, rounded through FP16 as the
 //! reference does, and normalized by the latent space's statistics.
 
+use evoserve::primitives::{ProductPrecision, Unary};
 use layers::ops::{
-    Affine, AffineArgs, CausalPad, CausalPadArgs, Clamp, ClampArgs, Conv3d, Conv3dArgs, Exp,
-    ExpArgs, FrameNormPad, FrameNormPadArgs, PhiloxNormalLike, PhiloxNormalLikeArgs, StitchTiles,
-    StitchTilesArgs, padding, precision,
+    CausalPad, CausalPadArgs, FrameNormPad, FrameNormPadArgs, PhiloxNormalLike,
+    PhiloxNormalLikeArgs, StitchTiles, StitchTilesArgs, Window, conv, made, padding,
 };
 use layers::prelude::*;
 use serde_json::Value;
@@ -25,13 +25,6 @@ const CAUSAL_FRONT: usize = 2;
 
 /// The seed every condition's posterior is sampled under: the reference runtime's.
 const POSTERIOR_SEED: u64 = 42;
-
-/// A tensor the operator `launch` binds.
-fn made(launch: impl FnOnce(&mut Tensor) -> Result<()>) -> Result<Tensor> {
-    let mut out = Tensor::unbound();
-    launch(&mut out)?;
-    Ok(out)
-}
 
 /// What the encoder reads of `vae/config.json`.
 #[derive(Clone, Debug, PartialEq)]
@@ -106,7 +99,7 @@ impl EncoderConfig {
 struct Convolution {
     weight: Tensor,
     bias: Tensor,
-    stride: [usize; 3],
+    window: Window,
 }
 
 impl Convolution {
@@ -114,7 +107,10 @@ impl Convolution {
         Ok(Self {
             weight: weights.at("weight").tensor(&[], Parallel::None)?,
             bias: weights.at("bias").tensor(&[], Parallel::None)?,
-            stride,
+            window: Window {
+                stride: stride.map(|step| step as u32),
+                ..Window::UNIT
+            },
         })
     }
 
@@ -123,19 +119,14 @@ impl Convolution {
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let [t, h, w] = self.stride;
-        let config = format!("{t},{h},{w};0,0,0;1,1,1");
-        made(|out| {
-            call::<Conv3d>(Conv3dArgs {
-                x,
-                weight: &self.weight,
-                bias: &self.bias,
-                config: &config,
-                groups: 1,
-                precision: precision::TF32,
-                out,
-            })
-        })
+        conv(
+            x,
+            &self.weight,
+            Some(&self.bias),
+            self.window,
+            false,
+            ProductPrecision::Tf32,
+        )
     }
 }
 
@@ -367,23 +358,8 @@ impl VideoEncoder {
         let moments = concat(&clips.iter().collect::<Vec<_>>(), 1)?;
         drop(clips);
         let mean = moments.narrow(0, 0, channels)?;
-        let log_variance = made(|out| {
-            call::<Clamp>(ClampArgs {
-                x: &moments.narrow(0, channels, channels)?,
-                low: -30.0,
-                high: 20.0,
-                out,
-            })
-        })?;
-        let halved = made(|out| {
-            call::<Affine>(AffineArgs {
-                x: &log_variance,
-                mul: 0.5,
-                add: 0.0,
-                out,
-            })
-        })?;
-        let std = made(|out| call::<Exp>(ExpArgs { x: &halved, out }))?;
+        let log_variance = moments.narrow(0, channels, channels)?.clamp(-30.0, 20.0)?;
+        let std = log_variance.affine(0.5, 0.0)?.unary(Unary::Exp)?;
 
         // The sample, rounded through FP16 as a step of its own, then the latent space's
         // normalization in FP32.

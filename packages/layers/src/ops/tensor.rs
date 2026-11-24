@@ -9,14 +9,13 @@
 
 use evoserve::kernel::call;
 use evoserve::primitives::{
-    Binary, Cast, CastArgs, CopyStrided, CopyStridedArgs, ElementwiseBinary, ElementwiseBinaryArgs,
-    ElementwiseUnary, ElementwiseUnaryArgs, ElementwiseWhere, ElementwiseWhereArgs, Fill, FillArgs,
-    Index, IndexArgs, Indexing, Reduce, ReduceArgs, Reduction, Unary,
+    Binary, Cast, CastArgs, Conv, ConvArgs, CopyStrided, CopyStridedArgs, ElementwiseBinary,
+    ElementwiseBinaryArgs, ElementwiseUnary, ElementwiseUnaryArgs, ElementwiseWhere,
+    ElementwiseWhereArgs, Fill, FillArgs, Index, IndexArgs, Indexing, ProductPrecision, Reduce,
+    ReduceArgs, Reduction, Unary,
 };
 use evoserve::tensor::{DType, Element, Tensor};
 use evoserve::{Error, Result, base};
-
-use super::functional::{Affine, AffineArgs};
 
 operator! {
     /// `out = lhs @ rhs`.
@@ -207,6 +206,102 @@ pub fn concat(inputs: &[&Tensor], axis: usize) -> Result<Tensor> {
     Ok(out)
 }
 
+/// The window a convolution slides over its spatial axes, as XLA's convolution states it: the
+/// step between output positions, the zero padding before and after the input, and the spacing
+/// between filter taps. An axis past the input's rank steps 1, pads 0 and spaces its taps 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window {
+    pub stride: [u32; 3],
+    pub padding: [u32; 3],
+    pub dilation: [u32; 3],
+}
+
+impl Window {
+    /// Stride 1, no padding and adjacent taps along every axis.
+    pub const UNIT: Self = Self {
+        stride: [1; 3],
+        padding: [0; 3],
+        dilation: [1; 3],
+    };
+
+    /// The window of a one-dimensional convolution: `stride`, `padding` and `dilation` along its
+    /// one spatial axis.
+    pub const fn linear(stride: u32, padding: u32, dilation: u32) -> Self {
+        Self {
+            stride: [stride, 1, 1],
+            padding: [padding, 0, 0],
+            dilation: [dilation, 1, 1],
+        }
+    }
+}
+
+/// The convolution of `input` by `weight`, one channel group, plus `bias` where there is one: the
+/// tensor library's [`Conv`] into a tensor of `input`'s element type it allocates.
+///
+/// `input` is `[n, c, l]` or `[n, c, d, h, w]`. The filter is `[k, c, taps…]`, or `[c, k, taps…]`
+/// for a `transposed` convolution, the backward-data pass of the convolution it transposes. Each
+/// output extent is PyTorch's: `(x + 2p − d·(t − 1) − 1) / s + 1` forward and
+/// `(x − 1)·s + d·(t − 1) + 1 − 2p` transposed.
+///
+/// # Errors
+///
+/// A rank other than 3 or 5, a filter of another rank, or a window the input is too short for.
+pub fn conv(
+    input: &Tensor,
+    weight: &Tensor,
+    bias: Option<&Tensor>,
+    window: Window,
+    transposed: bool,
+    precision: ProductPrecision,
+) -> Result<Tensor> {
+    let (input_shape, weight_shape) = (input.shape(), weight.shape());
+    if !matches!(input_shape.len(), 3 | 5) || weight_shape.len() != input_shape.len() {
+        return Err(Error::new(format!(
+            "a convolution of a [n, c, l] or [n, c, d, h, w] input by a filter of its rank, not \
+             {input_shape:?} by {weight_shape:?}"
+        )));
+    }
+
+    let mut shape = vec![input_shape[0], weight_shape[usize::from(transposed)]];
+    for (axis, (&extent, &taps)) in input_shape[2..].iter().zip(&weight_shape[2..]).enumerate() {
+        let (stride, padding, dilation) = (
+            window.stride[axis] as usize,
+            window.padding[axis] as usize,
+            window.dilation[axis] as usize,
+        );
+        let span = dilation * taps.saturating_sub(1);
+        let output = match transposed {
+            false => (extent + 2 * padding)
+                .checked_sub(span + 1)
+                .map(|reach| reach / stride.max(1) + 1),
+            true => (extent.saturating_sub(1) * stride + span + 1).checked_sub(2 * padding),
+        };
+        shape.push(output.ok_or_else(|| {
+            Error::new(format!(
+                "a convolution window of {window:?} over an input of shape {input_shape:?} by a \
+                 filter of shape {weight_shape:?} has no output"
+            ))
+        })?);
+    }
+
+    let mut out = Tensor::temporary(&shape, input.dtype());
+    if !shape.contains(&0) {
+        call::<Conv>(ConvArgs {
+            input,
+            weight,
+            bias,
+            out: &mut out,
+            transposed,
+            stride: window.stride,
+            padding: window.padding,
+            dilation: window.dilation,
+            groups: 1,
+            precision,
+        })?;
+    }
+    Ok(out)
+}
+
 /// The tensor operations of the layer library, each one primitive call into a tensor it
 /// allocates (or, for [`TensorExt::slice_set`], into the tensor it is called on).
 pub trait TensorExt {
@@ -230,6 +325,7 @@ pub trait TensorExt {
     fn scalar(&self, function: Binary, value: f32) -> Result<Tensor>;
     fn mean(&self, axis: usize) -> Result<Tensor>;
     fn affine(&self, mul: f32, add: f32) -> Result<Tensor>;
+    fn clamp(&self, low: f32, high: f32) -> Result<Tensor>;
     fn constant<T: Element>(&self, values: &[T], shape: &[usize]) -> Result<Tensor>;
 }
 
@@ -411,15 +507,15 @@ impl TensorExt for Tensor {
         }
     }
 
+    /// `self · mul + add`.
     fn affine(&self, mul: f32, add: f32) -> Result<Tensor> {
-        let mut out = Tensor::unbound();
-        call::<Affine>(AffineArgs {
-            x: self,
-            mul,
-            add,
-            out: &mut out,
-        })?;
-        Ok(out)
+        mapped(self, Unary::Affine, (f64::from(mul), f64::from(add)))
+    }
+
+    /// `min(max(self, low), high)`.
+    fn clamp(&self, low: f32, high: f32) -> Result<Tensor> {
+        self.scalar(Binary::Maximum, low)?
+            .scalar(Binary::Minimum, high)
     }
 
     fn constant<T: Element>(&self, values: &[T], shape: &[usize]) -> Result<Tensor> {

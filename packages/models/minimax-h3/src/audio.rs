@@ -12,9 +12,8 @@
 //! Every convolution's weight is weight-normalized in the checkpoint; the base reads the
 //! normalized weight. Everything is FP32.
 
-use layers::ops::{
-    Activation1d, Activation1dArgs, Conv1d, Conv1dArgs, ConvTranspose1d, ConvTranspose1dArgs,
-};
+use evoserve::primitives::ProductPrecision;
+use layers::ops::{Activation1d, Activation1dArgs, Window, conv, made};
 use layers::prelude::*;
 use serde_json::Value;
 
@@ -22,13 +21,6 @@ use crate::config::AUDIO_CHANNELS;
 
 /// The anti-aliased activations' upsampling ratio.
 const ACTIVATION_RATIO: usize = 2;
-
-/// A tensor the operator `launch` binds.
-fn made(launch: impl FnOnce(&mut Tensor) -> Result<()>) -> Result<Tensor> {
-    let mut out = Tensor::unbound();
-    launch(&mut out)?;
-    Ok(out)
-}
 
 /// The audio VAE's configuration, `audio_vae/config.json`: what its encoder and its decoder
 /// read of it.
@@ -151,33 +143,22 @@ impl Convolution {
         Tensor::host(values, shape)?.to_device(&self.weight)
     }
 
-    /// The convolution of `x`, `[batch, channels, length]`.
+    /// The convolution of `x`, `[batch, channels, length]`, its products exact FP32.
     pub(crate) fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let unbound = Tensor::unbound();
-        let bias = self.bias.as_ref().unwrap_or(&unbound);
+        let window = Window::linear(
+            self.stride as u32,
+            self.padding as u32,
+            self.dilation as u32,
+        );
 
-        made(|out| match self.transposed {
-            false => call::<Conv1d>(Conv1dArgs {
-                x,
-                weight: &self.weight,
-                bias,
-                stride: self.stride,
-                padding: self.padding,
-                dilation: self.dilation,
-                groups: 1,
-                out,
-            }),
-            true => call::<ConvTranspose1d>(ConvTranspose1dArgs {
-                x,
-                weight: &self.weight,
-                bias,
-                stride: self.stride,
-                padding: self.padding,
-                dilation: self.dilation,
-                groups: 1,
-                out,
-            }),
-        })
+        conv(
+            x,
+            &self.weight,
+            self.bias.as_ref(),
+            window,
+            self.transposed,
+            ProductPrecision::Exact,
+        )
     }
 }
 
