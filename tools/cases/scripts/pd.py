@@ -1,19 +1,18 @@
 """Case 2's baselines: a static prefill/decode split of vLLM or SGLang.
 
-The protocol is ../shape/protocol.md: six TP1 instances over rank-0 and rank-4
-behind the system's own proxy or router.
+The protocol is ../shape/protocol.md: six TP1 instances over the two hosts of
+EVOSERVE_HOSTS behind the system's own proxy or router.
 
 `serve STATE` starts the split of STATE/config.json (`system`, `prefill` k,
-`port` of the proxy): prefill instances on the GPUs in the order rank-4 GPU
-0..3 then rank-0 GPU 0..1, decode instances on the rest; then vLLM's toy proxy
-(tag v0.34.0) or sglang-router 0.3.2 in its P/D mode. It stops everything when
-it is stopped. `resplit STATE k` changes the split to k prefill instances by
-restart (see `resplit`); its window `{"name", "start", "end"}` is appended to
-STATE/windows.jsonl.
+`port` of the proxy): prefill instances on the GPUs in the order the primary
+host's GPUs 0..3 then the secondary host's GPUs 0..1, decode instances on the
+rest; then vLLM's toy proxy (tag v0.34.0) or sglang-router 0.3.2 in its P/D
+mode. It stops everything when it is stopped. `resplit STATE k` changes the
+split to k prefill instances by restart (see `resplit`); its window `{"name",
+"start", "end"}` is appended to STATE/windows.jsonl.
 """
 
 import json
-import os
 import signal
 import subprocess
 import sys
@@ -21,27 +20,17 @@ import time
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import env  # noqa: E402
+
 SCRIPTS = Path(__file__).resolve().parent
-REPO = Path(os.environ.get("EVOSERVE_ROOT", SCRIPTS.parents[2]))
-CASES_WORK = Path(
-    os.environ.get("EVOSERVE_CASES_WORK", REPO / "target/agents/cases")
-)
+REPO = env.ROOT
+CASES_WORK = env.cases_work()
 ENVS = CASES_WORK / "envs"
 
-_hosts = [
-    h.strip()
-    for h in os.environ.get("EVOSERVE_HOSTS", "").split(",")
-    if h.strip()
-]
 # The host the deployment's supervisor and proxy run on.
-LOCAL = os.environ.get("RANK4", _hosts[0] if _hosts else "rank-4")
-REMOTE = os.environ.get(
-    "RANK0", _hosts[1] if len(_hosts) > 1 else "rank-0"
-)
-ADDRESS = {
-    REMOTE: os.environ.get("RANK0_ADDR", "10.244.15.213"),
-    LOCAL: os.environ.get("RANK4_ADDR", "10.244.19.78"),
-}
+LOCAL, REMOTE = env.hosts()
+ADDRESS = {REMOTE: env.address(REMOTE), LOCAL: env.address(LOCAL)}
 SLOTS = [(LOCAL, gpu) for gpu in range(4)] + [
     (REMOTE, gpu) for gpu in range(2)
 ]

@@ -2,19 +2,20 @@
 
 The protocol is artifacts/cases/memory/protocol.md. Qwen3.6-35B-A3B BF16 as TP1
 groups with the host tier on and Mooncake as the remote store (its master on
-rank-4). Two layouts:
+the primary host of EVOSERVE_HOSTS). Two layouts:
 
-- over two nodes, rank-0 (the leader) and rank-4, four groups (each node's GPUs
-  0 and 1), each node's peer the other node's storage server through the
-  cluster directory, every group computing both phases under the reference
-  reclamation order `packages/reclaim`: `reference` (the fault points but the
-  transfer's), and `wrong-schedule` and `wrong-reclaim`, that schedule wrapped
-  by `../wrong`, which returns an illegal batch or victim with probability 0.05
-  per call, its generator seeded 5;
-- the handoff points on rank-0 alone, its GPU 0 the prefill group and its GPU 1
-  the decode group under `pd-schedule` pinned to one prefill group: `handoff`
-  (the transfer's fault points), and `wrong-route` and `wrong-all`, that
-  schedule wrapped, corrupting its groups (the handoff choice), and every kind.
+- over two nodes, the secondary host (the leader) and the primary host, four
+  groups (each node's GPUs 0 and 1), each node's peer the other node's storage
+  server through the cluster directory, every group computing both phases under
+  the reference reclamation order `packages/reclaim`: `reference` (the fault
+  points but the transfer's), and `wrong-schedule` and `wrong-reclaim`, that
+  schedule wrapped by `../wrong`, which returns an illegal batch or victim with
+  probability 0.05 per call, its generator seeded 5;
+- the handoff points on the leader alone, its GPU 0 the prefill group and its
+  GPU 1 the decode group under `pd-schedule` pinned to one prefill group:
+  `handoff` (the transfer's fault points), and `wrong-route` and `wrong-all`,
+  that schedule wrapped, corrupting its groups (the handoff choice), and every
+  kind.
 
 `restart-1` and `restart-2` are `reference` with a daemon's own option changed,
 the state-holding process restarted in place by its exec.
@@ -26,27 +27,23 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import env  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 PACKAGES = HERE / "packages"
 # The repository's root, as the packages' path dependencies name it from
 # packages/<name>/.
 ROOT = "../../../../.."
-MODELS_DIR = Path(os.environ.get("EVOSERVE_MODELS_DIR", "/workspace/models"))
+MODELS_DIR = env.models_dir()
 
-_hosts = [
-    h.strip()
-    for h in os.environ.get("EVOSERVE_HOSTS", "").split(",")
-    if h.strip()
-]
-PRIMARY_HOST = os.environ.get("RANK4", _hosts[0] if _hosts else "rank-4")
-LEADER_HOST = os.environ.get(
-    "RANK0", _hosts[1] if len(_hosts) > 1 else "rank-0"
-)
-PRIMARY_ADDR = os.environ.get("RANK4_ADDR", "10.244.19.78")
+PRIMARY_HOST, LEADER_HOST = env.hosts()
+# The Mooncake master, which serve.sh starts on the primary host.
 MOONCAKE_ADDR = os.environ.get(
-    "EVOSERVE_MOONCAKE_MASTER_ADDR", f"{PRIMARY_ADDR}:50281"
+    "EVOSERVE_MOONCAKE_MASTER_ADDR", f"{env.address(PRIMARY_HOST)}:50281"
 )
 
 TARGETS = (
@@ -55,7 +52,8 @@ TARGETS = (
     "tpot: std::time::Duration::from_millis(50), "
     "keep: 0.6 }"
 )
-# The disaggregating schedule: one prefill group, the first (rank-0 GPU 0).
+# The disaggregating schedule: one prefill group, the first (the leader's
+# GPU 0).
 DISAGGREGATED = f"pd_schedule::Disaggregated::new({TARGETS}, Some(1))"
 RECLAIM = "reclaim::Reclaim"
 
@@ -93,8 +91,7 @@ def cargo_toml(
 ) -> str:
     groups = GROUPS if inner == RECLAIM else HANDOFF
     lines = [
-        "# Case 5 of specs/design.md §13.5 "
-        "(artifacts/cases/memory/protocol.md),",
+        "# Case 5 (artifacts/cases/memory/protocol.md),",
         f"# point package {name}. Written by ../../packages.py.",
         "[package]",
         'name = "memory"',
@@ -145,11 +142,11 @@ def cargo_toml(
         "[package.metadata.evoserve.storage_config]",
         "# Each host's own transfer calibration, measured there by serve.sh.",
         "transfer_calibration = "
-        '"/var/tmp/cases-memory/transfer-calibration.json"',
+        f'"{env.cases_state()}/memory/transfer-calibration.json"',
         "# Every input of each host's buffer pool, replayed with its check",
         "# after the point (tools/verification/buffer-pool/scripts/replay.sh),",
         "# on the host's own disk.",
-        'buffer_pool_trace = "/var/tmp/cases-memory/trace"',
+        f'buffer_pool_trace = "{env.cases_state()}/memory/trace"',
     ]
     for i, ranks in enumerate(groups):
         lines += [

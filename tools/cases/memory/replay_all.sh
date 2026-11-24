@@ -5,12 +5,13 @@
 #
 # Usage:
 #   replay_all.sh [TRACE_DIR ...]
-# With no arguments, scans target/agents/cases/{iteration,shape,layers,bespoke,memory}/traces/.
+# With no arguments, scans $EVOSERVE_CASES_WORK/{iteration,shape,layers,bespoke,memory}/traces/.
 # Exits 0 iff at least one trace is found and every trace replays `ok`.
 set -uo pipefail
 
-REPO=${EVOSERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
-CASES_WORK=${EVOSERVE_CASES_WORK:-$REPO/target/agents/cases}
+source "$(dirname "${BASH_SOURCE[0]}")/../scripts/env.sh"
+REPO=$EVOSERVE_ROOT
+CASES_WORK=$EVOSERVE_CASES_WORK
 REPLAY=$REPO/tools/verification/buffer-pool/scripts/replay.sh
 WORK=$CASES_WORK/memory/replay
 export TMPDIR=$CASES_WORK/tmp/replay-$(hostname)

@@ -4,20 +4,18 @@
 # with the executable of the export of the tree under test (EVOSERVE_TREE).
 #
 # On a fresh start (`--ready-fd`): clears prior state, archives earlier buffer-pool traces to
-# Lustre, measures transfer calibration if the package names one and the host lacks it, sets
+# the shared work tree, measures transfer calibration if the package names one and the host lacks it, sets
 # offline Hugging Face and FFmpeg environment for video deployments, and serves in foreground.
 # Without `--ready-fd`: applies `<package>` as a live update against the running deployment.
 set -uo pipefail
 
-REPO=${EVOSERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
-CASES_WORK=${EVOSERVE_CASES_WORK:-$REPO/target/agents/cases}
-TOOLS_BIN=${EVOSERVE_TOOLS_BIN:-/root/.cargo/bin:/workspace/tools/uv}
-FFMPEG_LIB=${EVOSERVE_FFMPEG_LIB:-/workspace/tools/ffmpeg-8.1.2/shared-lib}
-HUB_CACHE=${HF_HUB_CACHE:-$REPO/target/agents/u8/hf-cache-ac981e}
+source "$(dirname "${BASH_SOURCE[0]}")/../scripts/env.sh"
+FFMPEG_LIB=${EVOSERVE_FFMPEG_LIB:-$EVOSERVE_CASES_WORK/ffmpeg-lib}
 TREE=${EVOSERVE_TREE:?the export of the tree under test}
 BIN=${EVOSERVE_BIN:-$TREE/target/release/evoserve}
-WORK=$CASES_WORK/bespoke
-RUNTIME=/tmp/cases-bespoke-run
+WORK=$EVOSERVE_CASES_WORK/bespoke
+STATE=$EVOSERVE_CASES_STATE/bespoke
+RUNTIME=/tmp/evoserve-cases-bespoke-run
 
 [ "${1:-}" = serve ] && [ -n "${2:-}" ] || {
   echo "usage: serve.sh serve <package> [--ready-fd N]" >&2
@@ -32,13 +30,13 @@ for arg in "$@"; do
 done
 
 run_env() {
-  env PATH="$TOOLS_BIN:/usr/local/bin:/usr/bin:/bin" \
+  env PATH="$PATH" \
     TMPDIR="$WORK/tmp" \
     XDG_RUNTIME_DIR="$RUNTIME" \
     XDG_STATE_HOME="$WORK/state" \
     XDG_CACHE_HOME="$WORK/cache" \
     HF_HUB_OFFLINE=1 \
-    HF_HUB_CACHE="$HUB_CACHE" \
+    HF_HUB_CACHE="$HF_HUB_CACHE" \
     LD_LIBRARY_PATH="$FFMPEG_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
     NCCL_NVLS_ENABLE=0 \
     CARGO_BUILD_JOBS=48 \
@@ -54,15 +52,15 @@ if [ $start = 1 ]; then
 
   # Archive previous buffer-pool traces and link a fresh trace directory for this run.
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
-  if [ -d /var/tmp/cases-bespoke/traces ]; then
-    for old in $(ls /var/tmp/cases-bespoke/traces 2>/dev/null); do
+  if [ -d "$STATE/traces" ]; then
+    for old in $(ls "$STATE/traces" 2>/dev/null); do
       mkdir -p "$WORK/traces/$old/$(uname -n)"
-      cp -r "/var/tmp/cases-bespoke/traces/$old/." "$WORK/traces/$old/$(uname -n)/"
-      rm -rf "/var/tmp/cases-bespoke/traces/$old"
+      cp -r "$STATE/traces/$old/." "$WORK/traces/$old/$(uname -n)/"
+      rm -rf "$STATE/traces/$old"
     done
   fi
-  mkdir -p "/var/tmp/cases-bespoke/traces/$stamp"
-  ln -sfn "/var/tmp/cases-bespoke/traces/$stamp" /var/tmp/cases-bespoke/trace
+  mkdir -p "$STATE/traces/$stamp"
+  ln -sfn "$STATE/traces/$stamp" "$STATE/trace"
 
   # Calibrate transfer rates if the package references a calibration file absent on this host.
   cal=$(sed -n 's/.*transfer_calibration *= *"\([^"]*\)".*/\1/p' "$package/Cargo.toml" | head -n 1)

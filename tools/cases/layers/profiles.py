@@ -23,13 +23,15 @@ paths name (serve.sh runs that tree's `evoserve`). Points:
 from __future__ import annotations
 
 import json
-import os
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import env  # noqa: E402
+
 HERE = Path(__file__).resolve().parent
-REPO = Path(os.environ.get("EVOSERVE_ROOT", HERE.parents[2]))
-ARTIFACTS = Path(os.environ.get("EVOSERVE_ARTIFACTS_DIR", REPO / "artifacts"))
+REPO = env.ROOT
+ARTIFACTS = env.artifacts_dir()
 PROMPTS = str(ARTIFACTS / "cases/prompts/fixed-512.jsonl")
 
 # The changes of the protocol's table, lightest to heaviest: (name, package,

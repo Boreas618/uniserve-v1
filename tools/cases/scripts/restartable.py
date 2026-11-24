@@ -21,11 +21,12 @@ import time
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import env  # noqa: E402
+
 SCRIPTS = Path(__file__).resolve().parent
-REPO = Path(os.environ.get("EVOSERVE_ROOT", SCRIPTS.parents[2]))
-CASES_WORK = Path(
-    os.environ.get("EVOSERVE_CASES_WORK", REPO / "target/agents/cases")
-)
+REPO = env.ROOT
+CASES_WORK = env.cases_work()
 SITE = {
     "vllm": CASES_WORK / "envs/vllm-0.34.0/lib/python3.12/site-packages",
     "sglang": CASES_WORK / "envs/sglang-0.5.23/lib/python3.12/site-packages",

@@ -1,4 +1,4 @@
-# Case 2 of the architecture documentation (artifacts/cases/shape/protocol-2.md): TP1 x DP4 on rank-4 alone: rank-0 removed.
+# Case 2 of the architecture documentation (artifacts/cases/shape/protocol-2.md): TP1 x DP4 on the primary host alone: the secondary host removed.
 [package]
 name = "shape"
 version = "0.1.0"
@@ -11,12 +11,12 @@ pd-schedule = { path = "../../../../../packages/schedules/pd-schedule" }
 evoserve = { path = "../../../../../sdk/evoserve" }
 
 [package.metadata.evoserve]
-model_dir = "/workspace/models/Qwen3.6-35B-A3B"
+model = "Qwen/Qwen3.6-35B-A3B@345d467b117d1fd5eda9b879a5988de9ae5f47a7"
 served_model_name = "Qwen3.6-35B-A3B"
 max_model_len = 16384
 mem_fraction_static = 0.85
 max_running_requests = 256
-hosts = ["rank-4"]
+hosts = ["{primary_host}"]
 data_parallel_size = 4
 
 [package.metadata.evoserve.admin_config]
@@ -31,37 +31,37 @@ lease = "300s"
 
 [package.metadata.evoserve.storage_config]
 # Each host's own calibration, measured there by tools/cases/shape/serve.sh.
-transfer_calibration = "/var/tmp/cases-shape/transfer-calibration.json"
+transfer_calibration = "{cases_state}/shape/transfer-calibration.json"
 # Every input of each host's buffer pool, replayed with its check after the run
 # (tools/verification/buffer-pool/scripts/replay.sh), on the host's own disk: the pool's
 # thread writes it as it serves. serve.sh links the path to a directory of the run's own
 # and moves the runs before to the shared file system.
-buffer_pool_trace = "/var/tmp/cases-shape/trace"
+buffer_pool_trace = "{cases_state}/shape/trace"
 
 [[package.metadata.evoserve.worker_groups]]
 id = "model-0"
-ranks = ["rank-4/cuda:0"]
+ranks = ["{primary_host}/cuda:0"]
 queue_depth = 2
 
 [package.metadata.evoserve.worker_groups.blocks.model]
 
 [[package.metadata.evoserve.worker_groups]]
 id = "model-1"
-ranks = ["rank-4/cuda:1"]
+ranks = ["{primary_host}/cuda:1"]
 queue_depth = 2
 
 [package.metadata.evoserve.worker_groups.blocks.model]
 
 [[package.metadata.evoserve.worker_groups]]
 id = "model-2"
-ranks = ["rank-4/cuda:2"]
+ranks = ["{primary_host}/cuda:2"]
 queue_depth = 2
 
 [package.metadata.evoserve.worker_groups.blocks.model]
 
 [[package.metadata.evoserve.worker_groups]]
 id = "model-3"
-ranks = ["rank-4/cuda:3"]
+ranks = ["{primary_host}/cuda:3"]
 queue_depth = 2
 
 [package.metadata.evoserve.worker_groups.blocks.model]

@@ -3,9 +3,10 @@
 # not benchmark points and run side by side on separate GPUs: each holds a lock of its own, in the
 # point's temporary directory, as its measurement lock.
 set -euo pipefail
-REPO=${EVOSERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
-ARTIFACTS=${EVOSERVE_ARTIFACTS_DIR:-$REPO/artifacts}
-CASES_WORK=${EVOSERVE_CASES_WORK:-$REPO/target/agents/cases}
+source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
+REPO=$EVOSERVE_ROOT
+ARTIFACTS=$EVOSERVE_ARTIFACTS_DIR
+CASES_WORK=$EVOSERVE_CASES_WORK
 FFMPEG_LIB=${EVOSERVE_FFMPEG_LIB:-$CASES_WORK/ffmpeg-lib}
 EVAL_BIN=${EVOSERVE_EVAL_BIN:-$CASES_WORK/cargo/release/evoserve-eval}
 point=$1; profile=${2:-$ARTIFACTS/cases/controls/profiles.toml}

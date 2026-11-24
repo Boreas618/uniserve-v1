@@ -11,8 +11,9 @@
 # second SIGNAL, the second is sent that many seconds after the first (a stop and its continue).
 # Prints the process signalled; fails when none matches.
 set -euo pipefail
-REPO=${EVOSERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
-CASES_WORK=${EVOSERVE_CASES_WORK:-$REPO/target/agents/cases}
+source "$(dirname "${BASH_SOURCE[0]}")/../scripts/env.sh"
+REPO=$EVOSERVE_ROOT
+CASES_WORK=$EVOSERVE_CASES_WORK
 host=$1 kind=$2 first=$3 delay=${4:-} second=${5:-}
 WORK=$CASES_WORK/memory
 case $kind in

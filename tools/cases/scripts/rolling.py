@@ -1,7 +1,7 @@
 """Case 3's baseline: replicas behind nginx, changed by rolling restarts.
 
 The protocol is ../layers/protocol.md: replicas of vLLM or SGLang behind nginx
-on rank-4.
+on the primary host of EVOSERVE_HOSTS.
 
 `serve STATE` starts nginx and the replicas of STATE/config.json (`system`,
 `port` of nginx) in their base configuration, writes the replica table to
@@ -15,7 +15,6 @@ eval check-case --windows`.
 """
 
 import json
-import os
 import signal
 import subprocess
 import sys
@@ -23,13 +22,14 @@ import time
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import env  # noqa: E402
+
 SCRIPTS = Path(__file__).resolve().parent
 CASES = SCRIPTS.parent
-REPO = Path(os.environ.get("EVOSERVE_ROOT", SCRIPTS.parents[2]))
-CASES_WORK = Path(
-    os.environ.get("EVOSERVE_CASES_WORK", REPO / "target/agents/cases")
-)
-MODELS_DIR = Path(os.environ.get("EVOSERVE_MODELS_DIR", "/workspace/models"))
+REPO = env.ROOT
+CASES_WORK = env.cases_work()
+MODELS_DIR = env.models_dir()
 SITE = {
     "vllm": CASES_WORK / "envs/vllm-0.34.0/lib/python3.12/site-packages",
     "sglang": CASES_WORK / "envs/sglang-0.5.23/lib/python3.12/site-packages",
@@ -48,17 +48,9 @@ BASE_PORT = 18600
 DRAIN_S = 300
 
 
-_hosts = [
-    h.strip()
-    for h in os.environ.get("EVOSERVE_HOSTS", "").split(",")
-    if h.strip()
-]
 # The host of the serving replicas, nginx and this script; the host change adds
 # the other one.
-LOCAL = os.environ.get("RANK4", _hosts[0] if _hosts else "rank-4")
-REMOTE = os.environ.get(
-    "RANK0", _hosts[1] if len(_hosts) > 1 else "rank-0"
-)
+LOCAL, REMOTE = env.hosts()
 
 
 def base_replicas():
@@ -157,7 +149,7 @@ http {{
 # address.
 ADDRESS = {
     LOCAL: "127.0.0.1",
-    REMOTE: os.environ.get("RANK0_ADDR", "10.244.15.213"),
+    REMOTE: env.address(REMOTE),
 }
 
 

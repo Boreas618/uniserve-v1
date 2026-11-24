@@ -30,16 +30,21 @@ from __future__ import annotations
 
 import argparse
 import socket
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import env  # noqa: E402
 
 #: The deployment's name: every package of the experiment names the same one.
 NAME = "e5-faults"
 
-#: The pinned checkpoint of the end-to-end tests, read from the shared Hub
+#: The pinned checkpoint of the end-to-end tests, read from the Hugging Face
 #: cache's snapshot directory.
 MODEL_DIR = (
-    "/workspace/dev/uniserve-v1/target/agents/u8/hf-cache-ac981e/models--Qwen--"
-    "Qwen3.6-35B-A3B/snapshots/345d467b117d1fd5eda9b879a5988de9ae5f47a7"
+    env.hf_hub_cache()
+    / "models--Qwen--Qwen3.6-35B-A3B"
+    / "snapshots/345d467b117d1fd5eda9b879a5988de9ae5f47a7"
 )
 
 #: The client API's port.
@@ -48,13 +53,13 @@ PORT = 18812
 #: The compiled kernel modules' root, on each serving host's own disk and
 #: shared with the composition experiment's deployments of the same tree,
 #: which compile the same kernels: a kernel compiled once serves both.
-MODULES = "/var/tmp/evoserve-e4e5/modules"
+MODULES = env.cases_state() / "modules"
 
 #: Each host's transfer calibration in the two-host deployment, with NIXL's
 #: READs between hosts, which `run_point.sh` measures on each host's GPU of the
 #: deployment before it starts: the decode replica's Transfer Server reads a
 #: handoff's pages from the prefill replica's host by it.
-CALIBRATION = "/var/tmp/evoserve-e4e5/calibration-e5.json"
+CALIBRATION = env.cases_state() / "calibration-faults.json"
 
 #: The port the leader of the two-host deployment accepts the other node at.
 JOIN = 29712

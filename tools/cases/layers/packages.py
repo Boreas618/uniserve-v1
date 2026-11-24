@@ -13,9 +13,12 @@ rollback and the commit of a change apply the same package. Run from anywhere:
 
 from __future__ import annotations
 
-import os
 import shutil
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import env  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 PACKAGES = HERE / "packages"
@@ -23,24 +26,14 @@ PACKAGES = HERE / "packages"
 # packages/<name>/.
 ROOT = "../../../../.."
 
-REPO = Path(os.environ.get("EVOSERVE_ROOT", HERE.parents[2]))
-CASES_WORK = Path(
-    os.environ.get("EVOSERVE_CASES_WORK", REPO / "target/agents/cases")
-)
-MODELS_DIR = Path(os.environ.get("EVOSERVE_MODELS_DIR", "/workspace/models"))
+REPO = env.ROOT
+CASES_WORK = env.cases_work()
+MODELS_DIR = env.models_dir()
 CHECKPOINTS = str(CASES_WORK / "checkpoints")
 RESAVED = f"{CHECKPOINTS}/Qwen3.6-35B-A3B-resaved"
 NVFP4 = f"{CHECKPOINTS}/Qwen3.6-35B-A3B-NVFP4-served"
 
-_hosts = [
-    h.strip()
-    for h in os.environ.get("EVOSERVE_HOSTS", "").split(",")
-    if h.strip()
-]
-PRIMARY_HOST = os.environ.get("RANK4", _hosts[0] if _hosts else "rank-4")
-PEER_HOST = os.environ.get(
-    "RANK0", _hosts[1] if len(_hosts) > 1 else "rank-0"
-)
+PRIMARY_HOST, PEER_HOST = env.hosts()
 
 
 def groups(ranks: list[tuple[str, int]]) -> list[dict]:
@@ -228,8 +221,7 @@ CHANGES = [
 
 def cargo_toml(name: str, what: str, s: dict) -> str:
     lines = [
-        "# Case 3 of specs/design.md §13.3 "
-        "(artifacts/cases/layers/protocol.md),",
+        "# Case 3 (artifacts/cases/layers/protocol.md),",
         f"# package {name}: {what}.",
         "# Written by ../../packages.py.",
         "[package]",
@@ -287,11 +279,11 @@ def cargo_toml(name: str, what: str, s: dict) -> str:
         "[package.metadata.evoserve.storage_config]",
         "# Each host's own transfer calibration, measured there by serve.sh.",
         "transfer_calibration = "
-        '"/var/tmp/cases-layers/transfer-calibration.json"',
+        f'"{env.cases_state()}/layers/transfer-calibration.json"',
         "# Every input of each host's buffer pool, replayed with its check",
         "# after the run (tools/verification/buffer-pool/scripts/replay.sh),",
         "# on the host's own disk.",
-        'buffer_pool_trace = "/var/tmp/cases-layers/trace"',
+        f'buffer_pool_trace = "{env.cases_state()}/layers/trace"',
     ]
     for i, g in enumerate(s["groups"]):
         lines += [

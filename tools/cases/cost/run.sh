@@ -35,18 +35,18 @@ main() {
   esac
 
   # The comparison's points run on the measurement host alone, one GPU of it.
-  host=${EVOSERVE_COST_HOST:-rank-2}
+  host=${EVOSERVE_COST_HOST:?set EVOSERVE_COST_HOST to the measurement host of the comparison}
   if [ "$(hostname)" != "$host" ]; then
     echo "run.sh: the comparison runs on $host, not $(hostname)" >&2
     exit 1
   fi
   export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0}
-  export EVOSERVE_ARTIFACTS_DIR=${EVOSERVE_ARTIFACTS_DIR:-$REPO/artifacts}
+  # The cases' configuration (../scripts/env.sh), which the profile's servers read.
+  source "$REPO/tools/cases/scripts/env.sh"
+  export EVOSERVE_ROOT EVOSERVE_ARTIFACTS_DIR EVOSERVE_CASES_WORK PATH
   # The EvoServe deployment's state, temporary files and compile cache, on the host's own disk: its
   # admin socket's path stays within the 108 bytes a Unix socket address holds.
-  export EVOSERVE_COST_WORK=${EVOSERVE_COST_WORK:-/var/tmp/evoserve-cost}
-  export HF_HUB_CACHE=${HF_HUB_CACHE:-/workspace/dev/uniserve-v1/target/agents/u8/hf-cache-ac981e}
-  export PATH=/root/.cargo/bin:/workspace/tools/uv:$PATH
+  export EVOSERVE_COST_WORK=${EVOSERVE_COST_WORK:-$EVOSERVE_CASES_STATE/cost}
   out=$EVOSERVE_ARTIFACTS_DIR/ownership/e2/$system/$run
   if [ -e "$out" ]; then
     echo "run.sh: $out exists; move it out of the canonical path first" >&2

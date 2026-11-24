@@ -12,8 +12,9 @@
 # harness is stopped and the point is invalid. A bundle that exists is never overwritten:
 # earlier evidence is moved out of the canonical path by hand. Whatever the outcome, every
 # process of the point's deployment, on both hosts, is stopped before the script returns. A
-# remote point (`remote-*`) runs replica 1 on a free GPU of the second host (E5_PEER, rank-3 by
-# default), whose GPU lock it holds for the whole point. The point holds the host's measurement
+# remote point (`remote-*`) runs replica 1 on a free GPU of the second host (E5_PEER), whose GPU
+# lock, `$EVOSERVE_GPU_LOCKS/<host>-<gpu>.lock`, it holds for the whole point. The point holds
+# the host's measurement
 # lock, the file EVOSERVE_MEASURE_LOCK names, for its whole run
 # (tools/cases/scripts/measure_lock.sh):
 #   EVOSERVE_MEASURE_LOCK=<the host's measurement lock> \
@@ -28,16 +29,16 @@ main() {
   limit=$3
   port=18812
   join=29712
-  locks=/workspace/uniserve-v1/specs/gpu-locks
 
-  export PATH=/root/.cargo/bin:/usr/local/bin:/usr/bin:/bin:$PATH
-  export E5_WORK=${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}
-  export E5_PROMPTS=${E5_PROMPTS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/fixed-512.jsonl}
-  export E5_BIN=${E5_BIN:-/workspace/dev/uniserve-v1/target/agents/e4e5/release}
+  # The cases' configuration (../scripts/env.sh); the profile reads these variables.
+  source "$REPO/tools/cases/scripts/env.sh"
+  export PATH EVOSERVE_CASES_STATE
+  export E5_WORK=${E5_WORK:-$EVOSERVE_CASES_WORK/faults}
+  export E5_PROMPTS=${E5_PROMPTS:-$EVOSERVE_ARTIFACTS_DIR/cases/prompts/fixed-512.jsonl}
+  export E5_BIN=${E5_BIN:-$EVOSERVE_CASES_WORK/e4e5/release}
   export MAX_JOBS=8 CARGO_BUILD_JOBS=16
   export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0}
-  artifacts=${EVOSERVE_ARTIFACTS_DIR:-/workspace/uniserve-v1/artifacts}
-  out=$artifacts/ownership/e5/$run
+  out=$EVOSERVE_ARTIFACTS_DIR/ownership/e5/$run
   remote=false
   case $point in remote-*) remote=true ;; esac
 
@@ -64,7 +65,7 @@ main() {
     echo "run_point.sh: ${available_gb} GB available, below the 200 GB floor" >&2
     return 1
   fi
-  mkdir -p /var/tmp/evoserve-e4e5/compile-venv
+  mkdir -p "$EVOSERVE_CASES_STATE/compile-venv"
   for gpu in ${CUDA_VISIBLE_DEVICES//,/ }; do
     if [ -n "$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader)" ]; then
       echo "run_point.sh: GPU $gpu is not free" >&2
@@ -83,7 +84,8 @@ main() {
   # A remote point's second host: a GPU of it free under its lock, held until the point ends.
   peer_args=()
   if $remote; then
-    export E5_PEER=${E5_PEER:-rank-3}
+    export E5_PEER=${E5_PEER:?set E5_PEER to the second host of a remote point}
+    locks=${EVOSERVE_GPU_LOCKS:?set EVOSERVE_GPU_LOCKS to the directory of the GPU locks}
     export E5_PEER_RUNTIME=/tmp/e5-peer-$stamp
     peer_gpu=
     for gpu in 0 1 2 3; do
@@ -104,16 +106,16 @@ main() {
     fi
     peer_args=(--peer "$E5_PEER" --peer-gpu 0)
     peer_env=(env "XDG_RUNTIME_DIR=$E5_PEER_RUNTIME" "XDG_STATE_HOME=$E5_STATE-peer"
-      "XDG_CACHE_HOME=/var/tmp/evoserve-e4e5/cache" "CUDA_VISIBLE_DEVICES=$peer_gpu"
+      "XDG_CACHE_HOME=$EVOSERVE_CASES_STATE/cache" "CUDA_VISIBLE_DEVICES=$peer_gpu"
       "CUDA_DEVICE_ORDER=PCI_BUS_ID" "HF_HUB_OFFLINE=1" "MAX_JOBS=8" "CARGO_BUILD_JOBS=16"
-      "PATH=/root/.cargo/bin:/usr/local/bin:/usr/bin:/bin")
-    ssh -o BatchMode=yes "$E5_PEER" mkdir -p /var/tmp/evoserve-e4e5/compile-venv "$E5_PEER_RUNTIME" \
+      "PATH=$PATH")
+    ssh -o BatchMode=yes "$E5_PEER" mkdir -p "$EVOSERVE_CASES_STATE/compile-venv" "$E5_PEER_RUNTIME" \
       "$E5_STATE-peer" < /dev/null
     # Each host's transfer calibration with NIXL's READs, on the GPU of the deployment there.
     if ! "$E5_BIN/evoserve" storage-server calibrate --reads \
-        --output /var/tmp/evoserve-e4e5/calibration-e5.json > "$out/calibration-$point.log" 2>&1 \
+        --output "$EVOSERVE_CASES_STATE/calibration-faults.json" > "$out/calibration-$point.log" 2>&1 \
       || ! ssh -o BatchMode=yes "$E5_PEER" "${peer_env[@]}" "$E5_BIN/evoserve" storage-server \
-        calibrate --reads --output /var/tmp/evoserve-e4e5/calibration-e5.json \
+        calibrate --reads --output "$EVOSERVE_CASES_STATE/calibration-faults.json" \
         > "$out/peer-calibration-$point.log" 2>&1 < /dev/null; then
       echo "run_point.sh: a transfer calibration failed: $out/*calibration-$point.log" >&2
       return 1

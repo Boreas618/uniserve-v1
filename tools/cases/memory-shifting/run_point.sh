@@ -14,7 +14,11 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)
 point=$1; trace=$2; limit=$3
 port=18796
-out=$REPO/artifacts/memory-design/e2e/sglang/$trace
+
+# The cases' configuration (../scripts/env.sh), which the profile's server reads.
+source "$REPO/tools/cases/scripts/env.sh"
+export EVOSERVE_CASES_WORK
+out=$EVOSERVE_ARTIFACTS_DIR/memory-design/e2e/sglang/$trace
 
 if [ -e "$out" ]; then
   echo "run_point.sh: $out exists; move it out of the canonical path first" >&2

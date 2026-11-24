@@ -24,17 +24,18 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import statistics
+import sys
 from datetime import datetime
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import env  # noqa: E402
+
 HERE = Path(__file__).resolve().parent
-REPO = Path(os.environ.get("EVOSERVE_ROOT", HERE.parents[2]))
-CASES_WORK = Path(
-    os.environ.get("EVOSERVE_CASES_WORK", REPO / "target/agents/cases")
-)
+REPO = env.ROOT
+CASES_WORK = env.cases_work()
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z)\s+")

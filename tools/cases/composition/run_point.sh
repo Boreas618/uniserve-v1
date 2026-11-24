@@ -26,14 +26,15 @@ main() {
   limit=$3
   port=18811
 
-  export PATH=/root/.cargo/bin:/usr/local/bin:/usr/bin:/bin:$PATH
-  export E4_WORK=${E4_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/composition}
-  export E4_ROWS=${E4_ROWS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/composition}
-  export E4_BIN=${E4_BIN:-/workspace/dev/uniserve-v1/target/agents/e4e5/release}
+  # The cases' configuration (../scripts/env.sh); the profile reads these variables.
+  source "$REPO/tools/cases/scripts/env.sh"
+  export PATH EVOSERVE_CASES_STATE
+  export E4_WORK=${E4_WORK:-$EVOSERVE_CASES_WORK/composition}
+  export E4_ROWS=${E4_ROWS:-$EVOSERVE_ARTIFACTS_DIR/cases/prompts/composition}
+  export E4_BIN=${E4_BIN:-$EVOSERVE_CASES_WORK/e4e5/release}
   export MAX_JOBS=8 CARGO_BUILD_JOBS=16
   export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1}
-  artifacts=${EVOSERVE_ARTIFACTS_DIR:-/workspace/uniserve-v1/artifacts}
-  out=$artifacts/ownership/e4/$run
+  out=$EVOSERVE_ARTIFACTS_DIR/ownership/e4/$run
 
   # The points the selection runs: a suite's, or the point itself.
   points=$(python3 - "$HERE/profiles.toml" "$selection" <<'EOF'
@@ -79,10 +80,10 @@ EOF
   fi
   # The deployment's caches lie on this host's own disk (profiles.py, CACHE): its compile
   # environment and modules take tens of GB.
-  mkdir -p /var/tmp/evoserve-e4e5/compile-venv
-  free_gb=$(df -BG --output=avail /var/tmp/evoserve-e4e5 | tail -1 | tr -dc 0-9)
+  mkdir -p "$EVOSERVE_CASES_STATE/compile-venv"
+  free_gb=$(df -BG --output=avail "$EVOSERVE_CASES_STATE" | tail -1 | tr -dc 0-9)
   if [ "$free_gb" -lt 60 ]; then
-    echo "run_point.sh: ${free_gb} GB free under /var/tmp, below 60 GB" >&2
+    echo "run_point.sh: ${free_gb} GB free under $EVOSERVE_CASES_STATE, below 60 GB" >&2
     return 1
   fi
   for gpu in ${CUDA_VISIBLE_DEVICES//,/ }; do
@@ -98,7 +99,7 @@ EOF
 
   # The transfer calibration the packages name, measured on this run's GPUs: the Transfer Server
   # copies a handoff's pages by it.
-  if ! "$E4_BIN/evoserve" storage-server calibrate --output /var/tmp/evoserve-e4e5/calibration-e4.json \
+  if ! "$E4_BIN/evoserve" storage-server calibrate --output "$EVOSERVE_CASES_STATE/calibration-composition.json" \
       > "$out/calibration-$selection.log" 2>&1; then
     echo "run_point.sh: the transfer calibration failed: $out/calibration-$selection.log" >&2
     return 1

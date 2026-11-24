@@ -6,7 +6,7 @@
 # to artifacts/memory-design/e2e/<system>/<trace>/ (`--output-root`).
 root = "../../.."
 
-# SGLang at refs/sglang 505120f0c3 with unified memory: one KV arena sized
+# SGLang at 505120f0c3 with unified memory: one KV arena sized
 # for 262144 full-attention tokens and 48 state slots, any sub-pool taking any
 # free byte at run time. sglang-serve.sh adds the served name, the context
 # length (MAX_MODEL_LEN), --mem-fraction-static 0.85 and Qwen3.6's reasoning
@@ -33,7 +33,7 @@ command = [
 CUDA_DEVICE_ORDER = "PCI_BUS_ID"
 CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-2}"
 EVOSERVE_CASES_ENV = "tools/cases/memory-shifting/env.sh"
-EVOSERVE_CASES_WORK = "${EVOSERVE_CASES_WORK:-/workspace/dev/uniserve-v1/target/agents/cases}"
+EVOSERVE_CASES_WORK = "${EVOSERVE_CASES_WORK}"
 MAX_MODEL_LEN = "32768"
 SGLANG_LOG_LAZY_COMPACTION_STATS = "1"
 

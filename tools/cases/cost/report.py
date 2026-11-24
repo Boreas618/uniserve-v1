@@ -505,7 +505,7 @@ def table(header: list[str], rows: list[list[str]]) -> list[str]:
 
 INTRODUCTION = (
     "Protocol: `tools/cases/cost/protocol.md`. Qwen3.6-35B-A3B in BF16 on "
-    "one GB200 (rank-2, GPU 0), a closed loop of `c` streams, 1024 prompt "
+    "one GB200 (GPU 0), a closed loop of `c` streams, 1024 prompt "
     "and 1024 output tokens a request, greedy, prefix cache off, no "
     "speculative decoding. A cell is the median of the valid repetitions, "
     "their minimum and maximum in brackets; `valid` counts them. Written by "
