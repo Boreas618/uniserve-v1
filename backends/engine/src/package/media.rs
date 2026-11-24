@@ -290,8 +290,10 @@ impl MediaObject for HostMedia {
         }
         let samples = pcm.len() / 4;
         let interleaved: Vec<i16> = pcm
-            .chunks_exact(2)
-            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| i16::from_le_bytes(pair))
             .collect();
         encode_audio_track(&interleaved, samples, sample_rate)
             .map_err(|err| Error::new(err.to_string()))
