@@ -142,6 +142,7 @@ layers = { path = "packages/layers" }
 bands = { path = "packages/allocators/bands" }
 slab = { path = "packages/allocators/slab" }
 chat = { path = "packages/chat" }
+accept = { path = "packages/kernels/accept" }
 builtin-kernels = { path = "packages/kernels/builtin-kernels" }
 qwen3 = { path = "packages/models/qwen3" }
 qwen36 = { path = "packages/models/qwen36" }

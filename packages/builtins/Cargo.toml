@@ -11,6 +11,7 @@ name = "evoserve-builtins"
 path = "src/main.rs"
 
 [dependencies]
+accept.workspace = true
 arrival.workspace = true
 builtin-kernels.workspace = true
 dynamo.workspace = true

@@ -380,7 +380,6 @@ dependencies = [
 name = "builtin-kernels"
 version = "2.0.0"
 dependencies = [
- "accept",
  "evoserve",
  "layers",
 ]
@@ -1556,6 +1555,7 @@ dependencies = [
 name = "evoserve-builtins"
 version = "2.0.0"
 dependencies = [
+ "accept",
  "arrival",
  "builtin-kernels",
  "dynamo",
