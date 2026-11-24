@@ -610,7 +610,7 @@ mod tests {
             kv_cache: None,
             cache_groups: Vec::new(),
             seeds: vec![storage::Key([4; 32])],
-            buckets: vec![Shape::decode(2, true)],
+            buckets: vec![Shape::decode(2, true)].into(),
             max_model_len: 4096,
             bos_token_id: 1,
             eos_token_ids: vec![2],

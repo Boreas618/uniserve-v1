@@ -638,7 +638,7 @@ impl Scheduler {
                 continue;
             };
             if group.capacity.buckets != *buckets {
-                group.capacity.buckets.clone_from(buckets);
+                group.capacity.buckets = buckets.clone().into();
                 let calls = buckets.iter().map(|shape| shape.rows).max();
                 let window = crate::memory::division::call_window(
                     group.config.queue_depth,

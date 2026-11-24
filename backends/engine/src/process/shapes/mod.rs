@@ -81,7 +81,7 @@ impl Bounds {
     ) -> Self {
         let buckets = capacities
             .iter()
-            .map(|(group, capacity)| (*group, capacity.buckets.clone()))
+            .map(|(group, capacity)| (*group, capacity.buckets.to_vec()))
             .collect();
         let functions = capacities
             .iter()
@@ -134,7 +134,7 @@ impl Bounds {
                             .filter(|shape| !token_shape(shape))
                             .cloned(),
                     );
-                    capacity.buckets = buckets;
+                    capacity.buckets = buckets.into();
                 }
                 (*group, capacity)
             })
@@ -167,7 +167,7 @@ impl Bounds {
                 config: scheduling,
                 buckets: capacities
                     .iter()
-                    .map(|(group, capacity)| (*group, capacity.buckets.clone()))
+                    .map(|(group, capacity)| (*group, capacity.buckets.to_vec()))
                     .collect(),
                 functions: capacities
                     .iter()

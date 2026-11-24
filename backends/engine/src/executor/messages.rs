@@ -749,7 +749,8 @@ mod link_tests {
             buckets: vec![
                 Shape::decode(8, true),
                 Shape::prefill(8, 512, StepMode::PREFILL_OUTPUT),
-            ],
+            ]
+            .into(),
             max_model_len: 4096,
             bos_token_id: 1,
             eos_token_ids: vec![2, 3],

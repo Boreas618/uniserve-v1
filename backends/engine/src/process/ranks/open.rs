@@ -717,7 +717,9 @@ pub(crate) fn served(
             continue;
         };
 
-        capacity.buckets = worker.served(std::mem::take(&mut capacity.buckets))?;
+        capacity.buckets = worker
+            .served(std::mem::take(&mut capacity.buckets).into_inner())?
+            .into();
     }
     Ok(())
 }

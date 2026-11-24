@@ -94,7 +94,7 @@ fn group(id: u8, functions: &[&str], window: u32, chunk: u32) -> WorkerGroup {
         functions,
         slots: 16,
         kv_cache: Some(KvCacheConfig::default()),
-        buckets,
+        buckets: buckets.into(),
         max_model_len: 4096,
         bos_token_id: 1,
         eos_token_ids: vec![EOS],
