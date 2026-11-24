@@ -426,7 +426,8 @@ pub struct CausalPad;
 
 pub struct CausalPadArgs<'a> {
     pub x: &'a Tensor,
-    pub spatial: &'a str,
+    /// The rows and columns padded `[top, bottom, left, right]`.
+    pub spatial: [usize; 4],
     pub front: usize,
     pub padding: usize,
     pub out: &'a mut Tensor,
@@ -439,7 +440,10 @@ impl Op for CausalPad {
     fn arguments<'a>(arguments: &'a mut CausalPadArgs<'_>) -> Vec<Arg<'a>> {
         vec![
             Arg::Read(arguments.x),
-            Arg::Text(arguments.spatial),
+            Arg::from(arguments.spatial[0]),
+            Arg::from(arguments.spatial[1]),
+            Arg::from(arguments.spatial[2]),
+            Arg::from(arguments.spatial[3]),
             Arg::from(arguments.front),
             Arg::from(arguments.padding),
             Arg::Output(arguments.out),
@@ -447,10 +451,10 @@ impl Op for CausalPad {
     }
 
     fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<CausalPadArgs<'a>> {
-        let [x, spatial, front, padding, out] = listed(Self::NAME, arguments)?;
+        let [x, top, bottom, left, right, front, padding, out] = listed(Self::NAME, arguments)?;
         Ok(CausalPadArgs {
             x: x.read()?,
-            spatial: spatial.text()?,
+            spatial: [top.integer()?, bottom.integer()?, left.integer()?, right.integer()?],
             front: front.integer()?,
             padding: padding.integer()?,
             out: out.output()?,
@@ -467,7 +471,8 @@ pub struct FrameNormPadArgs<'a> {
     pub bias: &'a Tensor,
     pub groups: usize,
     pub eps: f32,
-    pub spatial: &'a str,
+    /// The rows and columns padded `[top, bottom, left, right]`.
+    pub spatial: [usize; 4],
     pub front: usize,
     pub padding: usize,
     pub out: &'a mut Tensor,
@@ -484,7 +489,10 @@ impl Op for FrameNormPad {
             Arg::Read(arguments.bias),
             Arg::from(arguments.groups),
             Arg::from(arguments.eps),
-            Arg::Text(arguments.spatial),
+            Arg::from(arguments.spatial[0]),
+            Arg::from(arguments.spatial[1]),
+            Arg::from(arguments.spatial[2]),
+            Arg::from(arguments.spatial[3]),
             Arg::from(arguments.front),
             Arg::from(arguments.padding),
             Arg::Output(arguments.out),
@@ -492,7 +500,7 @@ impl Op for FrameNormPad {
     }
 
     fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<FrameNormPadArgs<'a>> {
-        let [x, weight, bias, groups, eps, spatial, front, padding, out] =
+        let [x, weight, bias, groups, eps, top, bottom, left, right, front, padding, out] =
             listed(Self::NAME, arguments)?;
         Ok(FrameNormPadArgs {
             x: x.read()?,
@@ -500,7 +508,7 @@ impl Op for FrameNormPad {
             bias: bias.read()?,
             groups: groups.integer()?,
             eps: eps.float()?,
-            spatial: spatial.text()?,
+            spatial: [top.integer()?, bottom.integer()?, left.integer()?, right.integer()?],
             front: front.integer()?,
             padding: padding.integer()?,
             out: out.output()?,

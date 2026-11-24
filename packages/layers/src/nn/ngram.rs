@@ -1,6 +1,6 @@
 //! Shared n-gram token history, chunked table loading, E4M3 decoding, and PLE n-gram layers.
 //!
-//! Used by both Engram (`deepseek-v41`) and PLE (`qwen4-exp`) n-gram memory architectures:
+//! The pieces of hash-based n-gram memories (Engram's, PLE's):
 //! - [`token_history`] reads each row's preceding token ids the base lends the step;
 //! - [`chunked_rows`] loads row slices from huge tables stored across `<name>.<k>` row chunks;
 //! - [`e4m3_to_f32`] / [`e4m3_lut`] decode E4M3 table bytes into exact BF16/FP32 values;
