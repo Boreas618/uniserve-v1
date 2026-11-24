@@ -655,7 +655,9 @@ def test_an_epoch_change_continues_a_streaming_request_and_commits(
             _reused_by_the_migrated_request(server, counters)
             record = _committed(trial)
         print(f"committed: {json.dumps(record)}")
-        assert _executing(server) == trial.epoch
+        # The leader's last sample may predate the commit, still stating the
+        # previous epoch: read one taken after it.
+        assert _executing(server, after=admin.now(server)) == trial.epoch
         configured = admin.current(server).config["worker_config"]
         assert (
             configured["host_queue_depth"]
@@ -1013,7 +1015,9 @@ def test_a_change_of_model_files_loads_the_targets_weights(
             # greedy decoding may part from a response computed alone.
             assert _chat(server, CACHED_PROMPT) != original
             return
-        assert _executing(server) == previous
+        # The leader's last sample may be the failed target's, taken before
+        # the rollback promoted the previous epoch: read one taken after it.
+        assert _executing(server, after=admin.now(server)) == previous
         streaming.join()
         assert _chat(server, CACHED_PROMPT) == original
         server.wait_until(
