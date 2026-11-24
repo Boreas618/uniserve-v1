@@ -1,5 +1,5 @@
 ----------------------------- MODULE PlaneSafety -----------------------------
-(* The safety properties of the KV data plane (specs/kv-data-plane.md §2),  *)
+(* The safety properties of the KV data plane,                              *)
 (* as formulas over KvPlane.                                                *)
 EXTENDS KvPlane
 

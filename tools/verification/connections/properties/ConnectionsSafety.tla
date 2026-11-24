@@ -1,6 +1,6 @@
 ------------------------- MODULE ConnectionsSafety --------------------------
 (***************************************************************************)
-(* Safety properties C1 to C3 of Connections (specs/core.md §6.2).         *)
+(* Safety properties C1 to C3 of Connections.                              *)
 (*                                                                         *)
 (* - C1: every byte read on a connection is delivered to the handler in    *)
 (*   order, at most once (liveness gives exactly once unless closed).      *)

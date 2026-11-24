@@ -1,5 +1,5 @@
 -------------------------------- MODULE KvP6 --------------------------------
-(* P6 Exactness of specs/buffer-pool.md §17, as a formula over KvCore. *)
+(* P6 Exactness of the buffer pool, as a formula over KvCore.          *)
 EXTENDS KvCore
 
 (* P6 Exactness: a completion states what the buffer pool holds when it is *)

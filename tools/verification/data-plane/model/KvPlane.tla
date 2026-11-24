@@ -18,7 +18,7 @@
 (* page and, for a hybrid model, the live recurrent state), which have     *)
 (* none. A page lies on the ranks of its replica's layout: each rank holds *)
 (* the slice of the content of the KV heads the layout gives it. The one   *)
-(* property the data plane keeps (`specs/kv-data-plane.md` §3) is that    *)
+(* property the data plane keeps is that                                  *)
 (* every content a request reads is the content it needs, through role     *)
 (* switches, epoch switches, a stale directory, moves in flight, failed    *)
 (* copies and resharding between layouts.                                  *)

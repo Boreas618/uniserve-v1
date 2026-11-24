@@ -1,7 +1,7 @@
 ---------------------------- MODULE Connections -----------------------------
 (***************************************************************************)
 (* The design model of EvoServe's Connections machine                      *)
-(* (specs/core.md §3.6, §6.2, §6.4 O1; specs/design.md §8.3, §8.4, §11).   *)
+(* (docs/architecture.md, The request interface).                          *)
 (*                                                                         *)
 (* Connections lives in the state-holding daemon: it owns listener and     *)
 (* connection file descriptors and shared-memory receive/send buffers.     *)

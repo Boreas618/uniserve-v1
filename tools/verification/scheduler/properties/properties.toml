@@ -1,5 +1,4 @@
-# The property list of the scheduler's side (specs/scheduler-design.md §3.4 to §3.6, §4.4, §4.5;
-# specs/core.md §4.1 to §4.3, §6.2, §6.3).
+# The property list of the scheduler's side of the buffer pool and of the core scheduler.
 #
 # One entry per property: its identifier, the module that states it, its kind, its statement, the
 # formulas that state it, what it rests on, the hazards that violate it, and its status: proved
@@ -113,7 +112,7 @@ the scheduler's passes, the pool's answers and the executor's batches with ENABL
 model, which TLAPS's support for ENABLED does not reach."""
 
 # The executor of one worker group (`KvExecutor`): its guarantees are the buffer pool
-# model's assumptions A1 to A4 (specs/buffer-pool.md §9, §17).
+# model's assumptions A1 to A4 (`../buffer-pool/README.md`).
 
 [[property]]
 id = "X1"

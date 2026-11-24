@@ -1,6 +1,6 @@
 ------------------------------- MODULE KvCore -------------------------------
 (***************************************************************************)
-(* The design model of the buffer pool of specs/buffer-pool.md: who holds  *)
+(* The design model of the Storage Server's buffer pool: who holds         *)
 (* each block, with the buffer pool's request handlers, the work it defers *)
 (* until a worker group's `completed` word reaches a stamp, and the        *)
 (* neighbours it relies on: an executor that meets the assumptions A1 to   *)
@@ -1505,7 +1505,7 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
-(* What a property may speak about (specs/buffer-pool.md §17.1): who holds *)
+(* What a property may speak about: who holds                              *)
 (* each unit, and the values the variables take. The properties are in the *)
 (* modules KvP1 to KvP6, one each.                                         *)
 

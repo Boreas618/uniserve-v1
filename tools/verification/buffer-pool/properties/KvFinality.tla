@@ -1,6 +1,6 @@
 ----------------------------- MODULE KvFinality -----------------------------
 (***************************************************************************)
-(* P4 Finality of specs/buffer-pool.md §17, as a property of the design    *)
+(* P4 Finality of the buffer pool, as a property of the design             *)
 (* model that TLC checks: a request that waits on a copy, on a task of the *)
 (* tiers, on a crossing or on an import goes on, and a lend ends. It is    *)
 (* checked, not proved.                                                    *)

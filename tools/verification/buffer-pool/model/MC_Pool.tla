@@ -3,7 +3,7 @@
 (* stamps, `launched` standing for the `completed` word of each group, and *)
 (* no batch, executor or scheduler. The Rust buffer pool is driven by the  *)
 (* same requests, and every state it reaches is compared with the states   *)
-(* of this relation (L1 of specs/buffer-pool.md §19).                      *)
+(* of this relation (L1 of the buffer pool's README).                      *)
 EXTENDS KvCore, TLC
 
 CONSTANTS ga, gb, sa, sb, sc, sd, e1,

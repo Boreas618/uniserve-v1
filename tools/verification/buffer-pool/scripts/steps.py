@@ -1828,7 +1828,7 @@ def main():
             verdict += f"; and {len(errors)} TLC runs did not complete, the first: {errors[0]}"
     elif errors:
         # A run that stops before its search is complete settles nothing
-        # (specs/buffer-pool.md §18).
+        # (the trace's check is of every transition or of none).
         verdict = (f"INCONCLUSIVE  {name}: {len(errors)} TLC runs did not complete, the first: {errors[0]}"
                    f"{'; ' + detail if failures else ''}; {summary}")
     elif arguments.expect == "pass":

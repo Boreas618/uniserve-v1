@@ -1,7 +1,7 @@
 ---------------------------- MODULE DeviceStorage ----------------------------
 (***************************************************************************)
 (* The design model of the Storage Server's device storage and of its      *)
-(* Transfer Server (`specs/storage.md`, `backends/storage-server`, the     *)
+(* Transfer Server (`backends/storage-server`, the                         *)
 (* machine `core/src/device_storage/`): claims of a deployment by its      *)
 (* heads, the scopes and epochs that retain tensors, the epochs a head     *)
 (* claims, publishes and retires, the storages the server allocates for a  *)

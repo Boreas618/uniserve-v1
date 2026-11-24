@@ -1,7 +1,7 @@
 ---------------------------- MODULE ExecutorSafety ---------------------------
 (***************************************************************************)
 (* The executor's guarantees to the buffer pool model, which takes them as *)
-(* its assumptions A1 to A4 (specs/buffer-pool.md §9, §17), and the        *)
+(* its assumptions A1 to A4 (../buffer-pool/README.md), and the            *)
 (* isolation they give a batch, as formulas over `KvExecutor`.             *)
 (***************************************************************************)
 EXTENDS KvExecutor

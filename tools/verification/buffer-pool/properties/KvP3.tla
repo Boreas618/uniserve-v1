@@ -1,5 +1,5 @@
 -------------------------------- MODULE KvP3 --------------------------------
-(* P3 Conservation of specs/buffer-pool.md §17, as formulas over KvCore. *)
+(* P3 Conservation of the buffer pool, as formulas over KvCore.          *)
 EXTENDS KvCore
 
 (* P3 Conservation: every unit is free or held, and when no owner exists,  *)

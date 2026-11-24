@@ -1,5 +1,5 @@
 #!/bin/bash
-# The trace of a run of the Storage Server (specs/buffer-pool.md §18): each
+# The trace of a run of the Storage Server (`buffer_pool_trace`): each
 # deployment's trace in TRACE_DIR (written by a Storage Server whose settings
 # state `buffer_pool_trace = TRACE_DIR`) is replayed on a new Rust buffer pool
 # (`buffer-pool-verify replay`), with

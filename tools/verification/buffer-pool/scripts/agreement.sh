@@ -1,5 +1,5 @@
 #!/bin/bash
-# L1 of specs/buffer-pool.md §19: every request sequence of thirteen small
+# L1 (README.md): every request sequence of thirteen small
 # configurations, one for each configuration of the suite, is enumerated on the Rust buffer pool, no sequence breaks an
 # invariant, and every state reached is a state of the design model's buffer
 # pool (MC_Pool under the configuration of the same name). Prints one line per

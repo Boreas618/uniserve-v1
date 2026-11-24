@@ -1,5 +1,5 @@
 # The property list of the Storage Server's device storage and its Transfer Server
-# (specs/storage.md, core/src/device_storage/, tools/verification/device-storage).
+# (core/src/device_storage/, tools/verification/device-storage).
 #
 # One entry per property: its identifier, the module that states it, its kind, its statement,
 # the formulas that state it, the hazards that violate it, the neighbours it is a guarantee to,

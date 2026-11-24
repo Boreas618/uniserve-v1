@@ -1,5 +1,5 @@
 #!/bin/bash
-# L1 of specs/buffer-pool.md §19, step by step: every transition the
+# L1 (README.md), step by step: every transition the
 # enumeration of the Rust buffer pool reaches (a state, the input taken in
 # it, the state it leads to) in the named configurations, `core` by default,
 # is a path of MC_Pool's steps between the two states (steps.py,

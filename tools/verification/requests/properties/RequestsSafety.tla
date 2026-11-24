@@ -1,6 +1,6 @@
 --------------------------- MODULE RequestsSafety ---------------------------
 (***************************************************************************)
-(* Safety properties Q1 to Q4 of Requests (specs/core.md §6.2).            *)
+(* Safety properties Q1 to Q4 of Requests.                                 *)
 (*                                                                         *)
 (* - Q1: every token in a request's record came from a step launched by    *)
 (*   the scheduler for that request that completed on every rank.          *)

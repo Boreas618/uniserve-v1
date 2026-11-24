@@ -11,11 +11,11 @@ trace records beside its pool's, composes them into the states of the data
 plane's model (`model/KvPlane.tla`) and checks every transition between two
 consecutive states as one step of it, with TLC, in `OUT`.
 
-The abstraction (`specs/kv-data-plane.md` §6):
+The abstraction:
 
 - A request is a handoff, named by its continuation's `Import`: its prefill
   owner is the import's lender, its decode owner the importing owner. A
-  replica is its group's device memory, which names its host (`rank-3/cuda:0`).
+  replica is its group's device memory, which names its host (`host-0/cuda:0`).
 - A request's items are the positions of the lend's KV class: each full page,
   shared and cached under its key, and the tail, the last page, private. A
   frame is a device block of an item's position or of a key of a request's
@@ -44,7 +44,7 @@ every transition is a step.
 
 Options:
     --deployment NAME   the deployment whose trace is read (default: the only one)
-    --role R=ROLE       a replica's role (R is its device, `rank-3/cuda:0`), `mixed` by default
+    --role R=ROLE       a replica's role (R is its device, `host-0/cuda:0`), `mixed` by default
     --forge             check, beside the run's, a transition made by hand that the
                         model forbids (a push that reads another page than its
                         prefill's), which must be reported
@@ -154,7 +154,7 @@ class Pool:
                     entries[name] = value
 
     def replica(self, owner, group):
-        # A group's device memory names its host and its device (`rank-3/cuda:0`).
+        # A group's device memory names its host and its device (`host-0/cuda:0`).
         client = owner.split(".")[0]
         return self.layout["groups"].get(f"{client}.{group}")
 

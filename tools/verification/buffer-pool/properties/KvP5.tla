@@ -1,5 +1,5 @@
 -------------------------------- MODULE KvP5 --------------------------------
-(* P5 Trial visibility of specs/buffer-pool.md §17, as a formula over KvCore. *)
+(* P5 Trial visibility of the buffer pool, as a formula over KvCore.          *)
 EXTENDS KvCore
 
 (* P5 Trial visibility: until its update is committed, what an epoch on    *)
