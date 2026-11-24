@@ -80,7 +80,7 @@ pub use memory::vmm::{
 };
 pub use nccl::{Communicator, DataType, MulticastWindow, UniqueId};
 pub use nvml::{Nvml, NvmlMemory};
-pub use stream::{CaptureStatus, Device, Event, EventFlags, IpcEventHandle, Stream, WaitValue};
+pub use stream::{CaptureStatus, Device, Event, EventFlags, Stream, WaitValue};
 
 /// Lock `mutex`.
 ///

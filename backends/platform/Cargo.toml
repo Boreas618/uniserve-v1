@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 libc.workspace = true
 libloading.workspace = true
-# The ELF reader of `NativeLibrary::defined_functions` and `NativeLibrary::run_path`.
+# The ELF reader of `NativeLibrary::defined_functions` and `NativeLibrary::section`.
 object = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "std"] }
 # Joins a driver call's name to its generated CUPTI callback id, so the id and the name the
 # collectors report are one token (`cupti::blocking`).
@@ -36,12 +36,3 @@ mem_forget = "warn"
 unwrap_used = "deny"
 expect_used = "deny"
 undocumented_unsafe_blocks = "deny"
-
-# The process half of the device test that checks interprocess event storage is released with
-# its contexts (`tests/it/gpu.rs`), which starts it as a child (`CARGO_BIN_EXE_interprocess-event`).
-[[bin]]
-name = "interprocess-event"
-path = "tests/helpers/interprocess_event.rs"
-test = false
-bench = false
-doc = false

@@ -132,10 +132,6 @@ pub enum Error {
     #[error("the cuda-reclaim background thread exited unexpectedly")]
     ReclaimThreadExited,
 
-    /// `atexit` refused the handler of
-    /// `PrimaryContext::reset_all_at_exit`.
-    #[error("cannot register the exit handler that destroys the device contexts")]
-    ExitHandler,
 }
 
 /// Driver results after which the process cannot continue using CUDA.

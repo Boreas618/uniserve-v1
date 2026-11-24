@@ -1,24 +1,14 @@
 //! Primary context retention and per-thread selection.
 
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::driver::{Handle, driver, in_context};
 use crate::sys::cuda as sys;
 use crate::{DeviceId, Error, Result};
 
-/// Live `ContextRetain` handles currently owned by Rust values in this process.
-///
-/// Checked by `reset_at_exit` after `platform`'s own background threads
-/// (`cupti-flush`, `cuda-reclaim`) have been joined so an `atexit` handler
-/// never tears down CUDA primary contexts underneath live daemon threads that
-/// still hold streams, allocations, or contexts.
-static LIVE_CONTEXTS: AtomicUsize = AtomicUsize::new(0);
-
-/// Serializes [`PrimaryContext::reset_all`] and `reset_at_exit`, ensuring
-/// primary-context teardown runs at most once even if explicit shutdown is
-/// followed by `exit()`.
+/// Whether [`PrimaryContext::reset_all`] already ran: the process's contexts are destroyed at
+/// most once, and a later call finds nothing to do.
 static RESET_LOCK: Mutex<bool> = Mutex::new(false);
 
 /// A retained reference to a device's primary context.
@@ -64,7 +54,6 @@ impl PrimaryContext {
             "cuDevicePrimaryCtxRetain",
         )?;
 
-        LIVE_CONTEXTS.fetch_add(1, Ordering::AcqRel);
         Ok(Self {
             retained: Arc::new(ContextRetain {
                 device,
@@ -192,12 +181,12 @@ impl PrimaryContext {
     /// returns the devices whose context was destroyed.
     ///
     /// Some driver state outlives the process unless its context is
-    /// destroyed: the driver backs the interprocess events of a context with
-    /// a POSIX shared-memory object named for the process
-    /// (`/dev/shm/cuda.shm.<uid>.<pid>.<n>`, ids in hexadecimal), created by the first
-    /// `cuEventCreate` with `CU_EVENT_INTERPROCESS`, and unlinks it only when
-    /// the context is destroyed. Destroying the events does not unlink it, and neither does
-    /// the process's exit, by `exit` or `_exit`. A context the CUDA runtime
+    /// destroyed: the driver backs the interprocess events a library of the
+    /// process creates (`CU_EVENT_INTERPROCESS`) with a POSIX shared-memory
+    /// object named for the process (`/dev/shm/cuda.shm.<uid>.<pid>.<n>`, ids
+    /// in hexadecimal) and unlinks it only when the context is destroyed.
+    /// Destroying the events does not unlink it, and neither does the
+    /// process's exit, by `exit` or `_exit`. A context the CUDA runtime
     /// retains (PyTorch's) is never released before a rank process ends, so
     /// the rank destroys its contexts as the last step of an orderly end.
     ///
@@ -208,8 +197,10 @@ impl PrimaryContext {
     /// the call does not return while some of that work cannot complete. A
     /// process that never used the driver through this crate has no context
     /// to destroy here, and the call loads nothing. Every active context is
-    /// reset even when a reset or a prior deferred release failed; the first
-    /// failure is returned.
+    /// reset, one thread per device so that a multi-GPU process does not pay
+    /// each device's teardown in turn, even when a reset or a prior deferred
+    /// release failed; the first failure is returned. The contexts are
+    /// destroyed at most once: a later call returns no device.
     ///
     /// # Safety
     ///
@@ -219,20 +210,6 @@ impl PrimaryContext {
     /// calls meanwhile. The handles of every context's objects, including
     /// this crate's owners still alive, dangle once it is destroyed.
     pub unsafe fn reset_all() -> Result<Vec<DeviceId>> {
-        // SAFETY: forwarded from the caller.
-        unsafe { Self::reset_all_inner(false) }
-    }
-
-    /// Shared teardown path for explicit [`Self::reset_all`] (`skip_if_live =
-    /// false`) and the `atexit` handler (`skip_if_live = true`).
-    ///
-    /// # Safety
-    ///
-    /// As for [`Self::reset_all`] when `skip_if_live` is `false`; when
-    /// `skip_if_live` is `true`, primary contexts are reset only after
-    /// `platform`'s background threads are joined and no live Rust
-    /// [`PrimaryContext`] handles remain.
-    unsafe fn reset_all_inner(skip_if_live: bool) -> Result<Vec<DeviceId>> {
         let mut reset_done = RESET_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         if *reset_done {
             return Ok(Vec::new());
@@ -243,16 +220,12 @@ impl PrimaryContext {
         *reset_done = true;
 
         // Join `platform`'s own background daemon threads (`cupti-flush` and
-        // `cuda-reclaim`) before checking live contexts or calling
-        // `cuDevicePrimaryCtxReset_v2`. Joining `cuda-reclaim` also finishes
+        // `cuda-reclaim`) before calling `cuDevicePrimaryCtxReset_v2`. Joining
+        // `cuda-reclaim` also finishes
         // any in-flight deferred release and drops any `PrimaryContext` clones
         // held inside discarded release closures.
         crate::cupti::subscriber::shutdown();
         let mut result = crate::reclaim::discard();
-
-        if skip_if_live && should_skip_exit_reset(LIVE_CONTEXTS.load(Ordering::Acquire)) {
-            return result.map(|()| Vec::new());
-        }
 
         let mut count = 0;
         // SAFETY: the driver writes the number of visible devices.
@@ -262,8 +235,6 @@ impl PrimaryContext {
         );
         result = result.and(counted);
 
-        // Reset all active primary contexts concurrently across devices so multi-GPU shutdown does
-        // not pay serial per-GPU teardown latency.
         let mut active_devices = Vec::new();
         for ordinal in 0..count {
             let device = DeviceId(ordinal);
@@ -283,120 +254,45 @@ impl PrimaryContext {
             }
         }
 
-        let mut reset = Vec::with_capacity(active_devices.len());
-        if active_devices.len() <= 1 {
-            for (device, handle) in active_devices {
-                let res = driver.check(
-                    // SAFETY: the caller guarantees that nothing uses the context again; the next
-                    // retain would create a new one.
-                    unsafe { (driver.primary_ctx_reset)(handle) },
-                    "cuDevicePrimaryCtxReset_v2",
-                );
-                match res {
-                    Ok(()) => reset.push(device),
-                    Err(error) => result = result.and(Err(error)),
-                }
-            }
-        } else {
-            let outcomes: Vec<(DeviceId, Result<()>)> = std::thread::scope(|scope| {
-                let handles: Vec<_> = active_devices
-                    .into_iter()
-                    .map(|(device, handle)| {
-                        scope.spawn(move || {
-                            let res = driver.check(
-                                // SAFETY: the caller guarantees that nothing uses the context
-                                // again; each thread resets a distinct device handle.
-                                unsafe { (driver.primary_ctx_reset)(handle) },
-                                "cuDevicePrimaryCtxReset_v2",
-                            );
-                            (device, res)
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join().unwrap_or_else(|_| {
-                            (
-                                DeviceId(-1),
-                                Err(Error::invalid("a device context reset thread panicked")),
-                            )
-                        })
-                    })
-                    .collect()
-            });
-            for (device, outcome) in outcomes {
-                match outcome {
-                    Ok(()) => reset.push(device),
-                    Err(error) => result = result.and(Err(error)),
-                }
+        let outcomes: Vec<(DeviceId, Result<()>)> = std::thread::scope(|scope| {
+            let resets: Vec<_> = active_devices
+                .into_iter()
+                .map(|(device, handle)| {
+                    let reset = scope.spawn(move || {
+                        driver.check(
+                            // SAFETY: the caller guarantees that nothing uses the context
+                            // again; each thread resets a distinct device's context.
+                            unsafe { (driver.primary_ctx_reset)(handle) },
+                            "cuDevicePrimaryCtxReset_v2",
+                        )
+                    });
+                    (device, reset)
+                })
+                .collect();
+            resets
+                .into_iter()
+                .map(|(device, reset)| {
+                    let outcome = reset.join().unwrap_or_else(|_| {
+                        Err(Error::invalid("a device context reset thread panicked"))
+                    });
+                    (device, outcome)
+                })
+                .collect()
+        });
+
+        let mut reset = Vec::with_capacity(outcomes.len());
+        for (device, outcome) in outcomes {
+            match outcome {
+                Ok(()) => reset.push(device),
+                Err(error) => result = result.and(Err(error)),
             }
         }
         result.map(|()| reset)
-    }
-
-    /// Arranges for a race-safe primary-context reset to run when this process
-    /// exits by `exit`: returning from `main` or `std::process::exit`, as a
-    /// test harness does once every test has completed. The first interprocess
-    /// event a process creates calls this ([`crate::EventFlags::interprocess`]):
-    /// such a process would otherwise leave the events' shared memory behind,
-    /// as the CUDA runtime's convention of calling `cudaDeviceReset` before
-    /// exiting avoids. A rank destroys its contexts explicitly before exiting.
-    ///
-    /// At exit, `reset_at_exit` joins `platform`'s background threads
-    /// (`cupti-flush`, `cuda-reclaim`) and skips `cuDevicePrimaryCtxReset_v2`
-    /// if explicit [`Self::reset_all`] already ran or if live daemon threads
-    /// still hold any [`PrimaryContext`].
-    ///
-    /// The driver is loaded first, so the exit handlers it registers as it
-    /// loads run after this one, while it still serves the reset. Later
-    /// calls register nothing more. A failure of the reset at exit is
-    /// reported on standard error.
-    ///
-    /// # Safety
-    ///
-    /// When the process exits with no live [`PrimaryContext`] handles, queued
-    /// device work must be able to complete so context reset can finish.
-    pub(crate) unsafe fn reset_all_at_exit() -> Result<()> {
-        static REGISTERED: OnceLock<bool> = OnceLock::new();
-
-        driver()?;
-        // SAFETY: registers a handler that takes no arguments and does not
-        // unwind; `reset_at_exit` stops background threads and checks that no
-        // live `PrimaryContext` remains before resetting contexts.
-        let registered = *REGISTERED.get_or_init(|| unsafe { libc::atexit(reset_at_exit) } == 0);
-        if registered {
-            Ok(())
-        } else {
-            Err(crate::Error::ExitHandler)
-        }
-    }
-}
-
-/// Whether `reset_at_exit` must skip `cuDevicePrimaryCtxReset_v2` because
-/// external live threads still own at least one [`PrimaryContext`].
-fn should_skip_exit_reset(live_contexts: usize) -> bool {
-    live_contexts > 0
-}
-
-/// The exit handler [`PrimaryContext::reset_all_at_exit`] registers.
-extern "C" fn reset_at_exit() {
-    // SAFETY: `reset_all_inner(true)` serializes against explicit `reset_all`,
-    // joins `cupti-flush` and `cuda-reclaim`, and skips `cuDevicePrimaryCtxReset_v2`
-    // if any live Rust `PrimaryContext` is still held by another thread.
-    if let Err(error) = unsafe { PrimaryContext::reset_all_inner(true) } {
-        use std::io::Write;
-        // A closed standard error must not panic inside an exit handler.
-        let _ = writeln!(
-            std::io::stderr(),
-            "cuda: destroying the device contexts at exit failed: {error}"
-        );
     }
 }
 
 impl Drop for ContextRetain {
     fn drop(&mut self) {
-        LIVE_CONTEXTS.fetch_sub(1, Ordering::AcqRel);
         if crate::reclaim::discarding() {
             return;
         }
@@ -471,13 +367,6 @@ pub fn profiler_stop(device: DeviceId) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn exit_reset_skips_when_live_contexts_remain() {
-        assert!(!should_skip_exit_reset(0));
-        assert!(should_skip_exit_reset(1));
-        assert!(should_skip_exit_reset(4));
-    }
 
     #[test]
     fn reset_all_is_a_noop_when_driver_was_never_initialized() {

@@ -3,8 +3,6 @@
 //! `cargo test -p platform --test it -- --ignored --test-threads=1`.
 
 use std::ffi::{CString, c_char, c_int, c_void};
-use std::path::Path;
-use std::process::Command;
 use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 
@@ -304,59 +302,6 @@ fn a_shared_stream_handle_outlives_the_handle_it_was_cloned_from() {
     unsafe { memcpy_async(host.address(), device.address(), 1024, &shared).unwrap() };
     shared.synchronize().unwrap();
     assert!(read(&host).iter().all(|byte| *byte == 5));
-}
-
-#[test]
-#[ignore = "requires a CUDA device"]
-fn interprocess_events_export_and_open() {
-    let _driver = exclusive_driver();
-    let stream = Stream::new(DEVICE).unwrap();
-    let event = Event::new(EventFlags {
-        interprocess: true,
-        ..EventFlags::default()
-    });
-    assert!(matches!(event.ipc_handle(), Err(Error::NotRecorded)));
-
-    event.record(&stream).unwrap();
-    let handle = event.ipc_handle().unwrap();
-    // Opening a handle in its own process is rejected by the driver; the
-    // export itself is what a peer receives.
-    assert_ne!(handle.0, [0; 64]);
-    stream.synchronize().unwrap();
-}
-
-/// A process that created interprocess events, destroyed its primary
-/// contexts and exited leaves none of the shared memory the driver mapped
-/// for those events, although another library's reference kept the context
-/// alive: the driver removes that storage with its context, and a process's
-/// exit alone does not.
-#[test]
-#[ignore = "requires a CUDA device"]
-fn resetting_primary_contexts_releases_interprocess_event_storage() {
-    let _driver = exclusive_driver();
-    // The process half is the package's helper executable
-    // (`tests/helpers/interprocess_event.rs`).
-    let output = Command::new(env!("CARGO_BIN_EXE_interprocess-event"))
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success(),
-        "the event process failed: {stdout}{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let mapped: Vec<&str> = stdout
-        .lines()
-        .filter_map(|line| line.strip_prefix("mapped "))
-        .collect();
-    assert!(
-        !mapped.is_empty(),
-        "an interprocess event maps no shared memory: {stdout}"
-    );
-    for path in mapped {
-        assert!(!Path::new(path).exists(), "{path} outlived its process");
-    }
 }
 
 /// A retainable allocation's descriptor keeps its physical storage alive
