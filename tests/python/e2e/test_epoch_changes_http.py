@@ -305,20 +305,54 @@ class Trial:
     began: int
 
 
-@contextmanager
-def _on_trial(server: Server, changes: Config) -> Iterator[Trial]:
-    """Apply `changes` over the deployment's package as an epoch change, on
-    a thread of its own; the change once its target is on trial, while the
-    block runs. The block's end waits for the change's response.
+def _streamed_until_trial(
+    server: Server, after: int, streams: list[Streaming]
+) -> admin.Event:
+    """Keep the count streaming until the update begun after the moment
+    `after` enters its trial, or ends without one: whenever the last of
+    `streams` ends first, its result is read and the next count starts and
+    is appended, so a request is in flight however long the target
+    prepares. The update's log event as it entered that phase.
     """  # noqa: D205
-    after = admin.now(server)
-    with admin.changing(server, changes) as response:
-        entered = admin.wait_for_log(
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        on_trial = executor.submit(
+            admin.wait_for_log,
             server,
             "update",
             after=after,
             phase=("trial", "abandoned", "rolled_back"),
         )
+        while True:
+            wait((on_trial, streams[-1].done), return_when=FIRST_COMPLETED)
+            if on_trial.done():
+                return on_trial.result()
+            streams[-1].join()
+            streams.append(Streaming(server))
+
+
+@contextmanager
+def _on_trial(
+    server: Server, changes: Config, streams: list[Streaming] | None = None
+) -> Iterator[Trial]:
+    """Apply `changes` over the deployment's package as an epoch change, on
+    a thread of its own; the change once its target is on trial, while the
+    block runs. The block's end waits for the change's response.
+
+    With `streams`, the count streams until the trial begins, the next count
+    starting whenever the last ends (:func:`_streamed_until_trial`), so the
+    last of `streams` is in flight across the switch.
+    """  # noqa: D205
+    after = admin.now(server)
+    with admin.changing(server, changes) as response:
+        if streams is None:
+            entered = admin.wait_for_log(
+                server,
+                "update",
+                after=after,
+                phase=("trial", "abandoned", "rolled_back"),
+            )
+        else:
+            entered = _streamed_until_trial(server, after, streams)
         update = entered.fields
         assert update["phase"] == "trial", update
         assert update["change"] == "epoch", update
@@ -368,24 +402,8 @@ def _change_under_traffic(
     """  # noqa: D205
     streams = [streaming]
     after = admin.now(server)
-    with (
-        admin.changing(server, changes) as response,
-        ThreadPoolExecutor(max_workers=1) as executor,
-    ):
-        on_trial = executor.submit(
-            admin.wait_for_log,
-            server,
-            "update",
-            after=after,
-            phase=("trial", "abandoned", "rolled_back"),
-        )
-        while True:
-            wait((on_trial, streams[-1].done), return_when=FIRST_COMPLETED)
-            if on_trial.done():
-                break
-            streams[-1].join()
-            streams.append(Streaming(server))
-        update = on_trial.result().fields
+    with admin.changing(server, changes) as response:
+        update = _streamed_until_trial(server, after, streams).fields
         assert update["phase"] == "trial", update
         streams[-1].mark()
         epoch = update["epoch"]
@@ -920,11 +938,15 @@ def test_a_change_of_model_files_loads_the_targets_weights(
         original = _chat(server, CACHED_PROMPT)
         previous = _executing(server)
         assert _weights_of(server) == {(previous,)}
-        streaming = Streaming(server)
-        streaming.wait_for(EARLY_TOKENS)
+        streams = [Streaming(server)]
+        streams[0].wait_for(EARLY_TOKENS)
 
         rolled: dict[str, Any] | None = None
-        with _on_trial(server, change) as trial:
+        # The target loads every changed weight before its switch, longer
+        # than one count streams: the count starts again whenever it ends, so
+        # the last one is in flight across the switch.
+        with _on_trial(server, change, streams) as trial:
+            streaming = streams[-1]
             streaming.mark()
             epoch = trial.epoch
             update = trial.update
