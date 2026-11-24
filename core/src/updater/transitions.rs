@@ -1826,7 +1826,24 @@ impl Phases {
                 }
                 r = r + 1;
             }
-            let release = if u64_vec_contains(unproven.as_slice(), step.epoch) {
+            // A claim of an epoch an unproven engine may still use keeps the scopes it would
+            // release with the ones it names (`Updater.tla` `BeginWith`): on a host where none of
+            // the epoch's other engines runs, the scopes it names are none, and a claim of no
+            // scope would end the epoch's storage there.
+            let open = u64_vec_contains(unproven.as_slice(), step.epoch);
+            let mut scopes = clone_scopes(step.scopes.as_slice());
+            let release = if open {
+                let mut k: usize = 0;
+                while k < step.release.len()
+                    invariant
+                        0 <= k <= step.release@.len(),
+                    decreases step.release@.len() - k,
+                {
+                    if !scopes_contains(scopes.as_slice(), &step.release[k]) {
+                        scopes.push(clone_scope(&step.release[k]));
+                    }
+                    k = k + 1;
+                }
                 Vec::new()
             } else {
                 clone_scopes(step.release.as_slice())
@@ -1834,7 +1851,7 @@ impl Phases {
             kept.push(ClaimStep {
                 host: clone_string(&step.host),
                 epoch: step.epoch,
-                scopes: clone_scopes(step.scopes.as_slice()),
+                scopes,
                 retire,
                 release,
                 stop_on_error: step.stop_on_error,
