@@ -10,9 +10,9 @@
 //!
 //! The levels are tracing's (`off`, `error`, `warn`, `info`, `debug`, `trace`) and come from the
 //! command line alone: `--log-level` for every target, and the level a module states for the
-//! targets it owns (the daemon's HTTP stack takes `--log-level-http`). The environment states
-//! none. A child process of the same deployment is given its parent's level on its own command
-//! line ([`arguments`]).
+//! targets it owns (the daemon's connection layer takes `--log-level-connections`). The
+//! environment states none. A child process of the same deployment is given its parent's level
+//! on its own command line ([`arguments`]).
 //!
 //! The daemon and the engine log to stdout. A deployment's server, whose standard error is the
 //! log beside its socket, logs to stderr ([`Output`]). A line is written by a thread of its own
@@ -66,7 +66,7 @@ pub enum Output {
 }
 
 /// A process's log levels: one for every target, and one for each set of targets a module owns
-/// and the command line names (the daemon's HTTP stack, `--log-level-http`).
+/// and the command line names (the daemon's connection layer, `--log-level-connections`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Levels {
     /// The level of every target that no entry of `targets` names.

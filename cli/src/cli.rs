@@ -38,7 +38,7 @@ pub(crate) struct LogLevels {
     /// Log level of the daemon's connection layer (`daemon::connections::LOG_TARGETS`), the
     /// `--log-level` when unset.
     #[arg(long, global = true)]
-    pub log_level_http: Option<LevelFilter>,
+    pub log_level_connections: Option<LevelFilter>,
 }
 
 impl LogLevels {
@@ -50,7 +50,7 @@ impl LogLevels {
     /// The levels of a process that serves the daemon's connection layer.
     pub(crate) fn serving(&self) -> logging::Levels {
         self.levels()
-            .with(daemon::connections::LOG_TARGETS, self.log_level_http)
+            .with(daemon::connections::LOG_TARGETS, self.log_level_connections)
     }
 }
 
@@ -131,14 +131,14 @@ mod tests {
     fn log_levels_are_global() {
         let levels = |args: &[&str]| {
             let cli = Cli::try_parse_from(args).expect("parses");
-            (cli.log.log_level, cli.log.log_level_http)
+            (cli.log.log_level, cli.log.log_level_connections)
         };
         assert_eq!(
             levels(&["evoserve", "--log-level", "debug", "serve", "m"]),
             (Some(LevelFilter::DEBUG), None)
         );
         assert_eq!(
-            levels(&["evoserve", "serve", "m", "--log-level-http", "warn"]),
+            levels(&["evoserve", "serve", "m", "--log-level-connections", "warn"]),
             (None, Some(LevelFilter::WARN))
         );
     }
