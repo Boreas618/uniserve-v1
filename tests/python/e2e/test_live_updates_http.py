@@ -181,8 +181,12 @@ def _serve(
     options: Config = OPTIONS,
     runtime: Path | None = None,
     host_gib: int | None = HOST_CACHE_GIB,
+    calibration: Path | None = None,
 ) -> AbstractContextManager[Server]:
-    """The deployment `name` of Qwen3 serving `name` with `options`."""
+    """The deployment `name` of Qwen3 serving `name` with `options`, its
+    Storage Server copying by the transfer calibration `calibration` when
+    one is given.
+    """  # noqa: D205
     return deployments.serve(
         merged(
             {
@@ -194,6 +198,7 @@ def _serve(
         name=name,
         runtime=runtime,
         host_gib=host_gib,
+        calibration=calibration,
     )
 
 
@@ -1804,7 +1809,14 @@ def test_a_previous_epoch_in_host_storage_moves_its_weights_and_returns(
             "update_config": {"previous_epoch": "host", "trial": HELD_TRIAL},
         },
     )
-    with _serve(deployments, name, options=options) as server:
+    # The weights move to host storage and back as Transfer Server copies,
+    # which copy by the calibration of the case's GPU and host.
+    with _serve(
+        deployments,
+        name,
+        options=options,
+        calibration=deployments.calibration(),
+    ) as server:
         response = _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32)
         stream = _start_count(server, name)
         previous = admin.replica(server).epoch
