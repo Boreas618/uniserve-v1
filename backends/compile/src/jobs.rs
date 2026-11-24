@@ -13,7 +13,7 @@
 //!   toolchain reserves (`peak_memory`), and every process of the job is killed once their
 //!   resident memory together exceeds that peak;
 //! - **in time**: every process of the job is killed once the job runs past its deadline
-//!   ([`DEFAULT_JOB_TIMEOUT`]), and when the job's program exits, whatever it left running;
+//!   ([`JOB_TIMEOUT`]), and when the job's program exits, whatever it left running;
 //! - **in filesystem scope**: the job writes only its workspace, its output directory and the
 //!   record of its misses, and reads every file but the base's sealing key: the job is a
 //!   toolchain child ([`crate::child`]), which the kernel confines. The base writes the
@@ -55,7 +55,7 @@ use crate::{Error, Result};
 const WAIT: Duration = Duration::from_millis(200);
 
 /// The wall-clock limit of every compile job (J1).
-pub const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(600);
+pub const JOB_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// The most times one request's job runs: once, and once more after each provisioning of the
 /// pinned files the job missed. A job misses a pin's published manifest, then its files, one pin
@@ -360,7 +360,7 @@ pub struct Jobs {
     /// The memory one job of each toolchain reserves (and the per-job RSS ceiling).
     peak_memory: PeakMemory,
     /// Wall-clock deadline enforced on each compile subprocess (J1).
-    job_timeout: Duration,
+
     /// The host's directory of job slots, on a file system of this host alone: every process of
     /// the host that compiles shares the slots it holds.
     slots: PathBuf,
@@ -438,20 +438,12 @@ impl Jobs {
             max_jobs: config.max_jobs.get(),
             host_reserve: config.host_reserve,
             peak_memory: config.peak_memory,
-            job_timeout: DEFAULT_JOB_TIMEOUT,
             slots,
             gate: SlotGate::new(),
             pins,
             target,
             build,
         })
-    }
-
-    /// Overrides the per-job wall-clock timeout enforced on compile subprocesses (J1).
-    #[must_use]
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.job_timeout = timeout;
-        self
     }
 
     /// What every key of these jobs is computed against.
@@ -666,7 +658,7 @@ impl Jobs {
         let finished = environment
             .compile(
                 workspace,
-                self.job_timeout,
+                JOB_TIMEOUT,
                 peak(&self.peak_memory, request.source.kind()),
             )
             .env("XDG_CACHE_HOME", workspace.join(".cache"))
@@ -713,7 +705,7 @@ impl Jobs {
                 &miss.files,
                 &self.pins,
                 self.max_jobs,
-                self.job_timeout,
+                JOB_TIMEOUT,
                 peak(&self.peak_memory, request.source.kind()),
             )
             .stdout(Sink::Null)

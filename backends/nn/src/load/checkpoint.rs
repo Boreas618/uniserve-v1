@@ -396,62 +396,6 @@ impl Checkpoint {
         dtypes
     }
 
-    /// The floating-point element types this checkpoint's own tensors are stored in, each once and
-    /// with the name of one tensor that carries it.
-    ///
-    /// Integer tensors (a table, an index) are not weights a precision describes and do not count.
-    /// A stage lists its own shards'; a pipeline root with no shards of its own lists
-    /// none.
-    pub fn stored_types(&self) -> Vec<(DType, String)> {
-        let mut found: Vec<(DType, String)> = Vec::new();
-        for (name, location) in &self.shards.tensors {
-            if location.dtype.is_float() && !found.iter().any(|(dtype, _)| *dtype == location.dtype)
-            {
-                found.push((location.dtype, name.clone()));
-            }
-        }
-        found
-    }
-
-    /// The one floating-point element type this checkpoint's weights are stored in.
-    ///
-    /// A loader that converts nothing keeps each weight in its stored type, so a consumer that
-    /// takes one element type for a whole stage (a block whose activations follow its
-    /// weights) asks this. A checkpoint of several stored types is legal — each weight loads in its
-    /// own — and is refused here only because the caller asked for one, with every type named.
-    ///
-    /// # Errors
-    ///
-    /// When the checkpoint holds no floating-point tensor, or more than one floating-point type.
-    pub fn stored_dtype(&self) -> Result<DType> {
-        let found = self.stored_types();
-        match found.as_slice() {
-            [(dtype, _)] => Ok(*dtype),
-            [] => Err(Error::Checkpoint {
-                path: self.root().to_path_buf(),
-                problem: "holds no floating-point tensor, so no element type describes its weights"
-                    .to_owned(),
-            }),
-            several => Err(Error::Checkpoint {
-                path: self.root().to_path_buf(),
-                problem: format!(
-                    "stores {} floating-point types ({}), and the consumer that asked takes one \
-                     element type for the whole checkpoint; each weight still loads in its own \
-                     stored type, so this is a limit of that consumer, not of the export",
-                    several.len(),
-                    several
-                        .iter()
-                        .map(|(dtype, example)| format!(
-                            "{dtype} (such as `{example}`)",
-                            dtype = ops::abi::name(*dtype)
-                        ))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            }),
-        }
-    }
-
     /// The JSON document at the checkpoint-relative path `relative`, or `None` when it is absent.
     ///
     /// A checkpoint's configuration lives beside its shards rather than in them (`config.json`, a

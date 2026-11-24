@@ -2015,17 +2015,6 @@ impl Operand {
         Ok(())
     }
 
-    /// Check that this view has the extents `dims`, another view's.
-    pub fn require_dims(&self, operator: &'static str, dims: &[usize]) -> Result<()> {
-        if self.dims() != dims {
-            return Err(Error::argument(
-                operator,
-                format!("expected shape {dims:?}, found {:?}", self.dims()),
-            ));
-        }
-        Ok(())
-    }
-
     /// Whether this view has the extents `dims`.
     pub fn has_dims(&self, dims: &[u64]) -> bool {
         self.rank() == dims.len()
