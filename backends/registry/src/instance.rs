@@ -122,7 +122,16 @@ impl Module {
             // compatibility hash and tagged under the user's sealing key, verified over this
             // file, and no base process writes a sealed file in place, so the pages wasmtime maps
             // are the ones verified.
-            Ok(file) => unsafe { wasmtime::Module::deserialize_open_file(engine, file) }.ok(),
+            Ok(file) => match unsafe { wasmtime::Module::deserialize_open_file(engine, file) } {
+                Ok(module) => Some(module),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "a module's sealed compiled code does not load; the module is compiled again"
+                    );
+                    None
+                }
+            },
             Err(compile::seal::Refused::Unsealed(_)) => None,
             Err(refused) => {
                 tracing::warn!(
