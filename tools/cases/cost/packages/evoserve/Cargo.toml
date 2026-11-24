@@ -28,6 +28,10 @@ host_tier = false
 
 [package.metadata.evoserve.scheduler_config]
 chunked_prefill_size = 8192
+# A forward batch holds up to the 256 requests the deployment runs, as vLLM's `--max-num-seqs 256`
+# and SGLang's `--max-running-requests 256` bound theirs; at the default, 128, a decode batch of 256
+# running requests holds half of them, each decoding every other step (protocol.md section 11.5).
+max_batch = 256
 
 # Decode graphs up to the 256 requests the deployment runs: the built-in runner's default rows
 # (every size to 32, then strides of eight) carried on from its default end, 128, to 256, as
