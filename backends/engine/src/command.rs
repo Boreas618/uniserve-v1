@@ -125,6 +125,7 @@ fn follow_lifeline(lifeline: Option<i32>) {
                 let read = unsafe { libc::read(descriptor, byte.as_mut_ptr().cast(), 1) };
                 if read == 0 {
                     eprintln!("the daemon that supervised this process is gone; exiting");
+                    crate::process::unlink_self_nccl_shm_files();
                     // SAFETY: ends the process at once, as a signal would.
                     unsafe { libc::_exit(1) };
                 }

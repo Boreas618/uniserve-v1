@@ -52,7 +52,7 @@ mod shadow;
 mod shapes;
 pub(crate) mod start;
 
-pub(crate) use self::shadow::run_shadow_worker;
+pub(crate) use self::shadow::{run_shadow_worker, unlink_self_nccl_shm_files};
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::NonZeroU32;
