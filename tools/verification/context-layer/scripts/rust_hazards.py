@@ -296,6 +296,25 @@ HAZARDS: tuple[Hazard, ...] = (
         workload="discard",
     ),
     Hazard(
+        name="ReplaceInFlight",
+        prop="Released",
+        # A declaration changes only at a step boundary.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_basic.rs",
+                old="""            if self.reqs[r].steps.len() > 0 {
+                proof {
+                    assert(old(self).reqs@[r as int].steps@.len() > 0);
+                }""",
+                new="""            if false && self.reqs[r].steps.len() > 0 {
+                proof {
+                    assert(old(self).reqs@[r as int].steps@.len() > 0);
+                }""",
+            ),
+        ),
+        workload="replace_in_flight",
+    ),
+    Hazard(
         name="ForwardUnplaced",
         prop="Placement",
         # A step runs only once the pool placed its reservation.
@@ -832,6 +851,16 @@ fn replace() -> Run {
     run
 }
 
+/// The declaration changes while a request has a step in flight.
+fn replace_in_flight() -> Run {
+    let mut run = Run::new("replace_in_flight", vec![kv()], 1);
+    let r = run.add(0, &[A, B, A]);
+    run.admit(r);
+    run.pick(r, 2);
+    run.take(Input::Replace { decls: None });
+    run
+}
+
 /// A request with a step in flight that has not run is named a victim, then admitted again.
 fn preempt() -> Run {
     let mut run = Run::new("preempt", vec![kv()], 1);
@@ -937,6 +966,7 @@ fn main() {
         ("window", window),
         ("hybrid_start", hybrid_start),
         ("replace", replace),
+        ("replace_in_flight", replace_in_flight),
         ("preempt", preempt),
         ("move", move_group),
         ("fault", fault),
@@ -1234,10 +1264,11 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=16)
     args = ap.parse_args()
 
-    # Every hazard of the suite, with the property it states, has a mutation.
-    listed = suite_hazards()
-    ours = [(h.name, h.prop) for h in HAZARDS]
-    if sorted(listed) != sorted(ours):
+    # Every hazard of the suite, with the property it states, has a mutation (a hazard the
+    # suite searches in several configurations is listed once per configuration).
+    listed = set(suite_hazards())
+    ours = {(h.name, h.prop) for h in HAZARDS}
+    if listed != ours:
         print(
             "FAIL  rust-hazards context-layer: suite.sh lists "
             f"{sorted(set(listed) ^ set(ours))} differently"
