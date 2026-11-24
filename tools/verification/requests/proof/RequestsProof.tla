@@ -1,9 +1,10 @@
 ---------------------------- MODULE RequestsProof ---------------------------
 (***************************************************************************)
 (* Shared sequence lemmas, initiation (Init => IndInv), and safety         *)
-(* implication (IndInv => Safety) for Requests.                            *)
+(* implication (IndInv => Safety) for Requests; the sums of committed      *)
+(* positions are proved in `RequestsSums`.                                 *)
 (***************************************************************************)
-EXTENDS RequestsInductive, SequenceTheorems, TLAPS
+EXTENDS RequestsInductive, RequestsSums, SequenceTheorems, TLAPS
 
 ASSUME Assumptions == Design /\ Sizes
 
@@ -23,17 +24,29 @@ LEMMA PromptSeqType ==
   <1> QED
     BY <1>1, SeqDef
 
+\* A sequence of n values of S, for n in Nat, is a sequence of S of length n.
+LEMMA FcnSeqType ==
+  ASSUME NEW S, NEW n \in Nat, NEW f \in [1..n -> S]
+  PROVE  f \in Seq(S) /\ Len(f) = n
+  BY SeqDef
+
+(***************************************************************************)
+(* Initiation and safety implication.                                      *)
+(***************************************************************************)
+
 LEMMA InitInv == Init => IndInv
   <1> SUFFICES ASSUME Init PROVE IndInv
     OBVIOUS
+  <1>0. <<>> \in Seq(StepRecs)
+    BY EmptySeq
   <1>1. TypeOK
-    BY Assumptions DEF Init, TypeOK, Sizes, ReqStates, StepRecs, NoStep, StopRecs, NoStop
+    BY <1>0, Assumptions DEF Init, TypeOK, Sizes, ReqStates, StopRecs, NoStop
   <1>2. Q1_TokenFromCompletedStep /\ Q3_PositionCommitted /\ Q4_ResumableAfterLoss
         /\ Q5_RunningMeetsNoStop
     BY DEF Init, Q1_TokenFromCompletedStep, Q3_PositionCommitted, Q4_ResumableAfterLoss,
            Q5_RunningMeetsNoStop
   <1>3. StepInv /\ RecordInv
-    BY DEF Init, StepInv, RecordInv, NoStep
+    BY Assumptions DEF Init, StepInv, RecordInv, Sizes
   <1> QED
     BY <1>1, <1>2, <1>3 DEF IndInv
 

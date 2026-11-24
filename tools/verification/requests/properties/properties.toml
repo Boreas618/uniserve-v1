@@ -12,7 +12,7 @@ violated_by = ["PartialRankCommit", "UnlaunchedToken", "WrongRequestToken", "Rec
 status = "proved"
 assumes = ["Design", "Sizes"]
 proof = "proof/RequestsStep.tla"
-configurations = ["MC_Decode", "MC_Loss", "MC_MultiReq"]
+configurations = ["MC_Decode", "MC_Loss", "MC_MultiReq", "MC_Preempt"]
 
 [[property]]
 id = "Q2"
@@ -26,7 +26,7 @@ violated_by = ["OverwriteToken", "TruncateTokensOnLoss"]
 status = "proved"
 assumes = ["Design", "Sizes"]
 proof = "proof/RequestsStep.tla"
-configurations = ["MC_Decode", "MC_Loss", "MC_MultiReq"]
+configurations = ["MC_Decode", "MC_Loss", "MC_MultiReq", "MC_Preempt"]
 
 [[property]]
 id = "Q3"
@@ -34,13 +34,15 @@ file = "RequestsSafety.tla"
 name = "Record position aligned with committed context"
 kind = "safety"
 statement = """The position a request's record claims to have reached is committed in its \
-context and durable blocks."""
+context and durable blocks: a mounted record reaches no further than its context, which \
+reaches no further than the durable blocks, and the record reaches its context exactly unless \
+the context commit of its oldest step in flight awaits the record."""
 formulas = ["Q3_PositionCommitted"]
-violated_by = ["RecordBeforeContext", "DropBlocksOnLoss"]
+violated_by = ["RecordBeforeContext", "DropBlocksOnLoss", "PreemptKeepsPos", "LoseDropsBlocks", "CommitOutOfOrder"]
 status = "proved"
 assumes = ["Design", "Sizes"]
 proof = "proof/RequestsStep.tla"
-configurations = ["MC_Decode", "MC_Loss", "MC_MultiReq"]
+configurations = ["MC_Decode", "MC_Loss", "MC_MultiReq", "MC_Preempt"]
 
 [[property]]
 id = "Q4"
@@ -48,14 +50,14 @@ file = "RequestsSafety.tla"
 name = "Resumable continuation record across engine loss"
 kind = "safety+liveness"
 statement = """After an engine is lost, every running request's record retains its prompt, \
-seed, committed tokens, and committed position with no dangling volatile step, and under \
+seed, committed tokens, and committed position with no volatile mount or step in flight, and under \
 fairness a replacement engine resumes and finishes every running request."""
 formulas = ["Q4_ResumableAfterLoss", "RequestsFinish", "EngineRecovers"]
 violated_by = ["DropSeedOnLoss", "DropBlocksOnLoss", "KeepStepOnLoss", "TruncateTokensOnLoss"]
 status = "proved_safety_checked_liveness"
 assumes = ["Design", "Sizes"]
 proof = "proof/RequestsStep.tla"
-configurations = ["MC_Decode", "MC_Loss", "MC_MultiReq"]
+configurations = ["MC_Decode", "MC_Loss", "MC_MultiReq", "MC_Preempt"]
 
 [[property]]
 id = "Q5"
@@ -70,4 +72,4 @@ violated_by = ["IgnoreStop", "ForgetRunning"]
 status = "proved"
 assumes = ["Design", "Sizes"]
 proof = "proof/RequestsStep.tla"
-configurations = ["MC_Decode", "MC_Loss", "MC_MultiReq"]
+configurations = ["MC_Decode", "MC_Loss", "MC_MultiReq", "MC_Preempt"]

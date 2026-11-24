@@ -7,11 +7,11 @@ EXTENDS RequestsSafety
 
 StepProgress(q) ==
     \/ Mount(q)
-    \/ \E k \in 1..(PromptLen[q] + MaxGen) : Launch(q, k)
+    \/ \E b \in 1..MaxBound : Launch(q, b)
     \/ \E r \in Ranks : RankFinish(q, r)
-    \/ ContextCommit(q)
-    \/ RecordCommitPosOnly(q)
-    \/ \E tok \in Tokens : RecordCommitToken(q, tok)
+    \/ \E c \in 1..MaxBound : ContextCommit(q, c)
+    \/ \E k \in 0..MaxBound : \E toks \in [1..k -> Tokens] : RecordCommitTokens(q, toks)
+    \/ \E k \in 1..MaxBound : \E toks \in [1..k -> Tokens] : \E j \in 1..k : RecordStop(q, toks, j)
     \/ RecordFinish(q)
 
 FairSpec ==

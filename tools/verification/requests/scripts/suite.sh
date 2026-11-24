@@ -29,10 +29,11 @@ MC_Decode IgnoreStop Q5_RunningMeetsNoStop
 MC_Decode ForgetRunning Q5_EndsOnce
 MC_Preempt PreemptKeepsPos Q3_PositionCommitted|Q4_ResumableAfterLoss
 MC_Loss LoseDropsBlocks Q3_PositionCommitted|Q4_ResumableAfterLoss
+MC_Decode CommitOutOfOrder Q3_PositionCommitted
 "
 
 witnesses="
-MC_Decode NoAdmitted NoMounted NoLaunched NoRankDone NoCtxCommitted NoPosCommitted NoTokenCommitted NoRequestDone NoStopped NoMapped NoDiscarded NoForgotten
+MC_Decode NoAdmitted NoMounted NoLaunched NoRankDone NoCtxCommitted NoPosCommitted NoTokenCommitted NoRequestDone NoStopped NoMapped NoDiscarded NoForgotten NoPipelined NoSpeculativeCommit
 MC_Loss NoEngineLost NoEngineRestarted NoResumedAfterLoss NoTokenAfterLoss NoDoneAfterLoss NoLost
 MC_Preempt NoPreempted NoRemounted NoTokenAfterPreempt
 "
