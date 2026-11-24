@@ -2,8 +2,9 @@
 //! responded as one document.
 //!
 //! `accept` reads what the response needs of the request (its model, the response fields it
-//! asks for) and states the request to the base as it came, in OpenAI's chat completion schema,
-//! which the base parses, renders with the model's processor and computes. `respond` writes the
+//! asks for) and translates OpenAI's chat completion schema into the base's typed generation
+//! ([`Generate`](evoserve::request::Generate)): its conversation, which the base renders with
+//! the model's processor, tokenizes and computes, and its sampling parameters. `respond` writes the
 //! outputs: one step's at a time as `chat.completion.chunk` events, or every output at once as
 //! one `chat.completion`.
 //!
@@ -24,6 +25,7 @@ use evoserve::handler::{
 use evoserve::request::Request;
 
 use crate::error::{document, failure, refusal};
+use crate::generate;
 use crate::response::{
     CompletionUsage, DONE, UNLIKELY_LOGPROB, continuing, event, kept, now_nanos, response_id,
     stop_reason, stream_head, wire,
@@ -166,8 +168,9 @@ impl ChatCompletions {
             )));
         }
 
-        // A body that is not JSON is refused here; one that is JSON but not a chat completion
-        // request is refused by the base, which parses the schema.
+        // A body that is not JSON, or not a chat completion request, is refused here; a request
+        // the model cannot compute (its context, its vocabulary, the candidates its workers
+        // compute) is refused by the base.
         let mut body: Value = serde_json::from_slice(http.body()).map_err(|error| {
             failure(&refusal(
                 400,
@@ -189,7 +192,7 @@ impl ChatCompletions {
         }
 
         let stop = StopCriteria::parse(&body)?;
-        let merged = merge_generation_defaults(&mut body, generation_defaults, true);
+        merge_generation_defaults(&mut body, generation_defaults, true);
 
         let id = response_id("chatcmpl", &[http.header("x-request-id")], now_ns);
         let created = now_ns / 1_000_000_000;
@@ -197,12 +200,8 @@ impl ChatCompletions {
         let incremental = stream || stop.is_active();
         let fields = Fields::of(&body, id, created, stream, stop);
 
-        let payload = if merged {
-            serde_json::to_vec(&body).unwrap_or_else(|_| http.body().to_vec())
-        } else {
-            http.body().to_vec()
-        };
-        let request = Request::chat(payload)
+        let generate = generate::chat(&body).map_err(|refused| failure(&refused))?;
+        let request = Request::generate(generate)
             .with_extra(FIELDS, serde_json::to_string(&fields).unwrap_or_default());
         Ok(if incremental {
             request.streamed()
@@ -1113,6 +1112,7 @@ struct TopLogprob {
 #[cfg(test)]
 mod tests {
     use evoserve::handler::Usage;
+    use evoserve::request::TokenBound;
 
     use super::*;
 
@@ -1394,7 +1394,8 @@ mod tests {
     }
 
     /// The checkpoint's `max_new_tokens` reaches the base as the default bound of a request
-    /// whose client states none, never as a bound the client stated.
+    /// whose client states none, never as a bound the client stated; its sampling defaults fill
+    /// what the client leaves out.
     #[test]
     fn generation_max_new_tokens_is_stated_as_the_default_bound() {
         let served = vec!["qwen3-test".to_owned()];
@@ -1413,25 +1414,25 @@ mod tests {
                     1_700_000_000_000_000_000,
                 )
                 .expect("accept");
-            let Some(evoserve::request::Action::Chat(payload)) = request.action() else {
-                panic!("a chat request");
+            let Some(evoserve::request::Action::Generate(generate)) = request.action() else {
+                panic!("a generation");
             };
-            serde_json::from_slice::<Value>(payload).expect("a JSON body")
+            generate.params.clone()
         };
         let messages = serde_json::json!([{"role": "user", "content": "hi"}]);
 
         let unbounded = body_of(serde_json::json!({"model": "qwen3-test", "messages": messages}));
-        assert_eq!(unbounded["max_new_tokens"], 512);
-        assert_eq!(unbounded["temperature"], 0.6);
-        assert!(unbounded.get("max_completion_tokens").is_none());
+        assert_eq!(unbounded.max_tokens, TokenBound::Room { cap: Some(512) });
+        assert_eq!(unbounded.temperature, 0.6);
 
         let bounded = body_of(serde_json::json!({
             "model": "qwen3-test",
             "messages": messages,
             "max_tokens": 8,
+            "temperature": 0.2,
         }));
-        assert_eq!(bounded["max_tokens"], 8);
-        assert!(bounded.get("max_new_tokens").is_none());
+        assert_eq!(bounded.max_tokens, TokenBound::Stated(8));
+        assert_eq!(bounded.temperature, 0.2);
     }
 
     /// A step whose request holds a state this handler cannot read fails the response rather

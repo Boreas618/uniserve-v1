@@ -18,6 +18,7 @@
 mod chat;
 mod completions;
 mod error;
+mod generate;
 mod models;
 mod response;
 mod stop;

@@ -21,6 +21,11 @@ endpoint wrapped to decode every request greedily.
   completion asked at temperature 1.5, under three seeds, is the greedy
   completion each time, and streamed it is the same text; ``/v1/models``,
   which the deployment does not cover, is the built-in listing.
+- **A path the deployment does not cover is the built-in endpoint's.** The
+  greedy text completion of a prompt at ``/v1/completions`` is the same text
+  as one document and streamed; two samples that echo their prompt are two
+  choices, each the prompt and its completion; a bound the model's context
+  cannot hold is refused by the base with 400 naming ``max_tokens``.
 - **The handler's refusal is the client's error.** An empty prompt, which
   ``accept`` refuses, is answered 400 with the handler's message, and a path
   no handler covers is not found.
@@ -136,6 +141,26 @@ def streamed_content(base_url: str, request: dict[str, Any]) -> str:
     return "".join(text)
 
 
+def streamed_text(base_url: str, request: dict[str, Any]) -> str:
+    """The text of the streamed completion `request`: its chunks' texts,
+    concatenated.
+    """  # noqa: D205
+    text = []
+    with httpx.stream(
+        "POST",
+        f"{base_url}/v1/completions",
+        json={**request, "stream": True},
+        timeout=chat.COMPLETION_S,
+    ) as response:
+        response.raise_for_status()
+        for line in response.iter_lines():
+            if not line.startswith("data: ") or line == "data: [DONE]":
+                continue
+            for choice in json.loads(line.removeprefix("data: "))["choices"]:
+                text.append(choice["text"])
+    return "".join(text)
+
+
 def test_a_path_the_deployment_registers_is_served_by_its_handler(
     deployments: Deployments, repository: Path
 ) -> None:
@@ -178,6 +203,28 @@ def test_a_path_the_deployment_registers_is_served_by_its_handler(
             ),
         )
         listing = httpx.get(f"{server.base_url}/v1/models", timeout=60.0)
+        completion_request = {
+            "model": SERVED_MODEL,
+            "prompt": PROMPTS[1],
+            "max_tokens": 8,
+            "temperature": 0,
+        }
+        completion = httpx.post(
+            f"{server.base_url}/v1/completions",
+            json=completion_request,
+            timeout=chat.COMPLETION_S,
+        )
+        echoed_samples = httpx.post(
+            f"{server.base_url}/v1/completions",
+            json={**completion_request, "n": 2, "echo": True},
+            timeout=chat.COMPLETION_S,
+        )
+        streamed_completion = streamed_text(server.base_url, completion_request)
+        past_context = httpx.post(
+            f"{server.base_url}/v1/completions",
+            json={**completion_request, "max_tokens": 5000},
+            timeout=60.0,
+        )
 
         refused = httpx.post(
             f"{server.base_url}/v1/echo", content=b"", timeout=60.0
@@ -198,6 +245,22 @@ def test_a_path_the_deployment_registers_is_served_by_its_handler(
     assert streamed == references[0], streamed
     assert listing.status_code == 200, listing.text
     assert [model["id"] for model in listing.json()["data"]] == [SERVED_MODEL]
+    # Greedy decoding is compared between requests of one shape, each alone:
+    # two samples share a batch, whose numerics may differ from a request's
+    # alone.
+    assert completion.status_code == 200, completion.text
+    [text] = [choice["text"] for choice in completion.json()["choices"]]
+    assert text, text
+    assert streamed_completion == text, streamed_completion
+    assert echoed_samples.status_code == 200, echoed_samples.text
+    samples = echoed_samples.json()["choices"]
+    assert [choice["index"] for choice in samples] == [0, 1], samples
+    for choice in samples:
+        assert choice["text"].startswith(PROMPTS[1]), samples
+        assert len(choice["text"]) > len(PROMPTS[1]), samples
+    assert past_context.status_code == 400, past_context.text
+    error = past_context.json()["error"]
+    assert error["param"] == "max_tokens", error
     assert refused.status_code == 400, refused.text
     assert "states no prompt" in refused.text, refused.text
     assert unknown.status_code == 404, unknown.text
