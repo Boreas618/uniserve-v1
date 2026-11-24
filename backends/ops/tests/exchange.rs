@@ -20,6 +20,9 @@
 //! cargo test --release -p ops --test exchange -- --test-threads 1
 //! ```
 
+// A device case fails at its first refused call, whose message names the call.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use std::ffi::{c_char, c_void};
 use std::path::Path;
 use std::sync::{Arc, Barrier, Mutex};

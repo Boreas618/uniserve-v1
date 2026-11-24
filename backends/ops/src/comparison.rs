@@ -453,7 +453,7 @@ impl Comparison {
         // into it completed.
         let host = unsafe { host.as_slice() };
         let mut widest = 0.0_f32;
-        for (pair, (real, _)) in host[..bytes].chunks_exact(8).zip(&measured.pairs) {
+        for (pair, (real, _)) in host[..bytes].as_chunks::<8>().0.iter().zip(&measured.pairs) {
             // A pair of no element wrote nothing: it does not differ.
             if real.numel() == 0 {
                 continue;
