@@ -102,7 +102,6 @@ pub struct TensorRecord {
     pub shape: Vec<u64>,
     /// Strides in elements.
     pub strides: Vec<u64>,
-    #[serde(alias = "access")]
     pub access: Sharing,
 }
 

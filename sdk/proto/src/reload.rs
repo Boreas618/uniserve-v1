@@ -54,12 +54,6 @@ impl Effect {
             Self::Daemon => "daemon",
         }
     }
-
-    /// Whether this effect starts processes in place of running ones: what a change must
-    /// prepare before it serves.
-    pub fn starts_processes(self) -> bool {
-        matches!(self, Self::Epoch | Self::Daemon)
-    }
 }
 
 impl std::fmt::Display for Effect {

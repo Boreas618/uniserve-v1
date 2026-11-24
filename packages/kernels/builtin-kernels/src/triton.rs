@@ -111,7 +111,7 @@ pub(crate) fn row_tile(columns: usize) -> usize {
     columns.max(1).next_power_of_two()
 }
 
-/// Warp count matching `crates/kernels` row programs: 8 from tile 2048 up, 4 below.
+/// The warps of a row program over a row tile: 8 from a tile of 2048 up, 4 below.
 pub(crate) const fn row_warps(tile: usize) -> i64 {
     if tile >= 2048 { 8 } else { 4 }
 }

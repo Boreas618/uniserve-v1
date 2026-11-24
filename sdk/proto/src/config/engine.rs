@@ -307,7 +307,7 @@ impl SchedulerConfig {
 
 impl SchedulerConfig {
     /// The limits of a scheduler of `engine` whose ranks' captured buckets bound a step to
-    /// `max_batch` calls and `max_num_batched_tokens` tokens (§4.4, §4.5).
+    /// `max_batch` calls and `max_num_batched_tokens` tokens.
     ///
     /// The rest is the configuration's: its running requests, its waiting queue and the prefill
     /// chunk it states (the policy package's own when it states none), the drafter's tokens, the
@@ -821,7 +821,7 @@ pub struct EngineArgs {
     /// process of a new epoch starts, and that process's engine number becomes the epoch's.
     pub epoch: u64,
     /// The engine this one succeeds: present for an epoch switch's target and for the serving
-    /// process's standby (§2.5), each of which parks once it is prepared and serves when it is
+    /// process's standby, each of which parks once it is prepared and serves when it is
     /// promoted. It maps nothing of its predecessor: both open sessions with the host's buffer
     /// pool, which keeps two epochs from writing one block.
     pub predecessor: Option<Predecessor>,

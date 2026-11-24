@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// The device side of the engine's range markers (`crates/engine/src/profiling/markers.rs`): a
+// The device side of the engine's range markers (`backends/engine/src/profiling/markers.rs`): a
 // stamp of the device's `%globaltimer` at the entry and the exit of a model module, and a read of
 // the same clock for a calibration against the host's clocks.
 //

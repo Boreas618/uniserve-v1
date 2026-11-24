@@ -25,7 +25,7 @@
 // `cudnnBackendExecute` and nothing else. The workspace comes from the stream's
 // pool, so a captured graph records it like any other work.
 //
-// The call structure (`crates/kernels/src/conv/mod.rs`, `evoserve_conv_call`) carries three spatial axes for every convolution, so this
+// The call structure (`launch_conv` in `src/functional.rs`, `evoserve_conv_call`) carries three spatial axes for every convolution, so this
 // module always describes three spatial dimensions: a 1-d convolution passes
 // `[l, 1, 1]`, whose filters and strides are trivial along the other two, and
 // cuDNN's arithmetic with them is the 1-d convolution's.
@@ -45,7 +45,7 @@
 //
 // The element types are the module's, known when it is compiled: the kernel's constants
 // define `EVOSERVE_CONV_INPUT`, `EVOSERVE_CONV_WEIGHT` and `EVOSERVE_CONV_OUTPUT` as
-// cuDNN's data types of the operands' element types (`crates/kernels/src/conv/mod.rs`). cuDNN computes every convolution here in FP32, which keeps
+// cuDNN's data types of the operands' element types (`launch_conv` in `src/functional.rs`). cuDNN computes every convolution here in FP32, which keeps
 // the video VAE's precision and lets the engine use its tensor cores for it.
 //
 // **The bias is added to the FP32 sum, and the output is rounded once.** The bias kernel reads the

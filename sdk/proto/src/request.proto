@@ -117,7 +117,7 @@ message Metrics {
   // The calls into the schedulers' schedules, summed over the scheduler
   // threads since the main process started.
   uint64 schedule_calls = 8;
-  // The devices' allocators, for the invariant design §4.1 and §8 state:
+  // The devices' allocators, for the invariant they keep:
   // a device never maps more physical memory than its budget allows.
   repeated DeviceMemory memory = 9;
   // The answers of the deployment's schedule to the main process's routing
@@ -134,19 +134,19 @@ message QueueDepth {
 // One device's memory as the main process reports it.
 message DeviceMemory {
   uint32 device = 1;
-  // The bytes the device's budget allows this epoch (design §8): the limit
+  // The bytes the device's budget allows this epoch: the limit
   // of the deployment's quota of the GPU, the shares of the ranks it places
   // there (each its group's `mem_fraction_static`, or the deployment's),
   // which the deployment's epochs and transfers account against.
   uint64 budget = 2;
-  // The pools of the device's allocators (`crates/platform`'s `Allocator`,
-  // design §4.1), and the planes of its KV regions.
+  // The pools of the device's allocators (`backends/platform`'s `Allocator`),
+  // and the planes of its KV regions.
   repeated PoolMemory pools = 3;
 }
 
 // One pool of a device's memory.
 message PoolMemory {
-  // The pool: an allocator's `graph`, `scratch` or `resident` (design §4.1),
+  // The pool: an allocator's `graph`, `scratch` or `resident`,
   // or `kv`, the planes of the device's KV regions: the segments its ranks
   // map, with the flags, scales, index keys and state planes beside them.
   string pool = 1;

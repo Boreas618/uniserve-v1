@@ -99,7 +99,7 @@ def compile(request):
     with cuda.scratch(request) as directory:
         objects = cuda.objects(request, [unit], directory)
         # The module needs NCCL by the soname the pinned library states: the
-        # serving process's loader resolves it to the NCCL `crates/platform`
+        # serving process's loader resolves it to the NCCL `backends/platform`
         # opens.
         cuda.link(
             request,

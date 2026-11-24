@@ -285,7 +285,7 @@ impl CudaGraphConfig {
 }
 
 /// The compile cache an engine process compiles and finds its kernels' modules through
-/// (`compile_config`, `crates/compile`): its roots and the bounds of its compile jobs.
+/// (`compile_config`, `backends/compile`): its roots and the bounds of its compile jobs.
 ///
 /// Every engine process reads it once, at its start, so a change is a new epoch. The job bounds
 /// are the host's: every process of the host that compiles shares one set of job slots, and each

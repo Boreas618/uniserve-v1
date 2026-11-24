@@ -14,11 +14,9 @@
 //!
 //! The digest covers what Cargo compiles those artifacts from: the
 //! workspace's manifest, lockfile and toolchain file, and of each member
-//! crate under `crates/` its manifest, its build script
-//! and every file under its `src/`; the workspace's root package is the
-//! `evoserve` executable, whose manifest is the workspace manifest and whose
-//! sources are the root `src/`. A member's tests, benches and examples
-//! are part of no artifact and are left out. Each file enters with its path
+//! crate under `cli/`, `core/`, `sdk/`, `backends/` and `packages/` its
+//! manifest, its build script and every file under its `src/`. A member's
+//! tests, benches and examples are part of no artifact and are left out. Each file enters with its path
 //! relative to the workspace root and its length, so the digest depends on
 //! neither where the tree is checked out nor how files split their bytes.
 
