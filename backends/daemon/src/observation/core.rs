@@ -35,10 +35,7 @@ impl Clock for System {
 
 /// Nanoseconds since the Unix epoch; earlier times are the epoch.
 pub(super) fn nanos(time: SystemTime) -> i64 {
-    time.duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |since| {
-            i64::try_from(since.as_nanos()).unwrap_or(i64::MAX)
-        })
+    i64::try_from(crate::clock::unix_nanos(time)).unwrap_or(i64::MAX)
 }
 
 /// Shared state of one observation store, independent of the DataFusion tables and read views

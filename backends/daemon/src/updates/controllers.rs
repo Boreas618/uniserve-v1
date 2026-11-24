@@ -28,6 +28,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
+use crate::clock;
 use crate::engine::client::{EngineOp, EngineReply};
 use crate::leader::Leader;
 use crate::leader::prepare::request_counts;
@@ -47,16 +48,6 @@ const KINDS: [&str; 3] = ["log", "process", "revision"];
 
 /// The writers of `log` events whose events are lifecycle events (`node/status.rs`).
 const SOURCES: [&str; 3] = ["update", "engine", "node"];
-
-/// Nanoseconds since the UNIX epoch now: the clock of `evoserve::time::Instant`, of the events
-/// lent and of the controllers' periods.
-pub(crate) fn unix_nanos() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
-        })
-}
 
 /// The options a controller returned that differ from those it read, which the node submits as
 /// the next package with `controller` as the revision's submitter.
@@ -191,7 +182,7 @@ pub(crate) async fn run(
                 let op = EngineOp::TuneControllers {
                     options,
                     trial: None,
-                    now_ns: unix_nanos(),
+                    now_ns: clock::now_unix_nanos(),
                     events,
                 };
                 (read, op, None)
@@ -218,7 +209,8 @@ pub(crate) async fn run(
         lent = read_to;
         due = match next_ns {
             Some(next_ns) => {
-                Instant::now() + Duration::from_nanos(next_ns.saturating_sub(unix_nanos()))
+                let until = next_ns.saturating_sub(clock::now_unix_nanos());
+                Instant::now() + Duration::from_nanos(until)
             }
             None => Instant::now() + RETRY,
         };
@@ -335,12 +327,7 @@ fn lent(event: &Event) -> Option<wire::ControllerEvent> {
         };
         labels.insert(name.clone(), value);
     }
-    let at_ns = event
-        .time
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
-        });
+    let at_ns = clock::unix_nanos(event.time);
     Some(wire::ControllerEvent {
         at_ns,
         source: source.to_owned(),
