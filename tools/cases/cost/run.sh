@@ -62,13 +62,11 @@ main() {
     fi
   done
 
-  # The host's measurement lock, held until the script ends: other measurement points of the host
-  # wait for it, and this run waits for theirs.
-  lock=${EVOSERVE_MEASURE_LOCK:-/workspace/uniserve-v1/specs/gpu-locks/rank-2-measure.lock}
-  exec 9>"$lock"
-  echo "run.sh: waiting for $lock" >&2
-  flock -x 9
-  echo "run.sh: holding $lock from $(date -u +%FT%TZ)" >&2
+  # The host's measurement lock (EVOSERVE_MEASURE_LOCK), held until the script ends: other
+  # measurement points of the host wait for it, this run waits for theirs, and the evaluator
+  # takes it through the descriptor it inherits.
+  source "$REPO/tools/cases/scripts/measure_lock.sh"
+  hold_measure_lock || exit 1
 
   # Host memory floor: a server's loading peak (~70 GB of weights through the page cache, its
   # processes and kernel compilation) with a reserve for the host's other work.

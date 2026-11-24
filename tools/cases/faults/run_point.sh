@@ -13,9 +13,10 @@
 # earlier evidence is moved out of the canonical path by hand. Whatever the outcome, every
 # process of the point's deployment, on both hosts, is stopped before the script returns. A
 # remote point (`remote-*`) runs replica 1 on a free GPU of the second host (E5_PEER, rank-3 by
-# default), whose GPU lock it holds for the whole point. A formal point is run under the measure
-# lock by its caller:
-#   flock -x /workspace/uniserve-v1/specs/gpu-locks/rank-2-measure.lock \
+# default), whose GPU lock it holds for the whole point. The point holds the host's measurement
+# lock, the file EVOSERVE_MEASURE_LOCK names, for its whole run
+# (tools/cases/scripts/measure_lock.sh):
+#   EVOSERVE_MEASURE_LOCK=<the host's measurement lock> \
 #     tools/cases/faults/run_point.sh plugin-run runs 3600
 set -uo pipefail
 
@@ -50,6 +51,12 @@ main() {
     echo "run_point.sh: $E5_PROMPTS is not the protocol's prompt set" >&2
     return 1
   fi
+
+  # The host's measurement lock (EVOSERVE_MEASURE_LOCK), held until the script ends; a caller
+  # that holds it already (`flock -x LOCK run_point.sh ...`) passes its descriptor, and the
+  # evaluator takes it through the descriptor it inherits.
+  source "$REPO/tools/cases/scripts/measure_lock.sh"
+  hold_measure_lock || return 1
 
   # Host memory floor (protocol.md section 9) and the host's own disk for the caches.
   available_gb=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)

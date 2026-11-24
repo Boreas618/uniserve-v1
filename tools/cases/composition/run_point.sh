@@ -11,9 +11,10 @@
 # `calibration`, `r1`, `r2`, `r3`); LIMIT_S bounds the whole run, the deployment's start
 # included: at the limit the harness is stopped and the run is invalid. A bundle that exists is
 # never overwritten: earlier evidence is moved out of the canonical path by hand. Whatever the
-# outcome, every process of the run's deployment is stopped before the script returns. A formal
-# run is run under the measure lock by its caller:
-#   flock -x /workspace/uniserve-v1/specs/gpu-locks/rank-2-measure.lock \
+# outcome, every process of the run's deployment is stopped before the script returns. The run
+# holds the host's measurement lock, the file EVOSERVE_MEASURE_LOCK names, for its whole run
+# (tools/cases/scripts/measure_lock.sh):
+#   EVOSERVE_MEASURE_LOCK=<the host's measurement lock> \
 #     tools/cases/composition/run_point.sh single-rates r1 3600
 set -uo pipefail
 
@@ -62,6 +63,12 @@ EOF
     echo "run_point.sh: the rows under $E4_ROWS are not the protocol's" >&2
     return 1
   fi
+
+  # The host's measurement lock (EVOSERVE_MEASURE_LOCK), held until the script ends; a caller
+  # that holds it already (`flock -x LOCK run_point.sh ...`) passes its descriptor, and the
+  # evaluator takes it through the descriptor it inherits.
+  source "$REPO/tools/cases/scripts/measure_lock.sh"
+  hold_measure_lock || return 1
 
   # Host memory floor (protocol.md section 8): two engines' weights through the page cache and
   # the compile jobs, with a reserve for the host's other work.

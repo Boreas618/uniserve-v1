@@ -21,6 +21,7 @@ All shell and Python scripts under `tools/cases/` resolve paths and cluster host
 | `RANK4_ADDR` | `10.244.19.78` | Routable IP address of `RANK4` (used by `pd.py` and `memory/packages.py` Mooncake master) |
 | `RANK0_ADDR` | `10.244.15.213` | Routable IP address of `RANK0` (used by `pd.py` and `rolling.py`) |
 | `EVOSERVE_MOONCAKE_MASTER_ADDR` | `$RANK4_ADDR:50281` | Mooncake master `host:port` written by `memory/packages.py` |
+| `EVOSERVE_MEASURE_LOCK` | *(required)* | The host's measurement lock: the one file every benchmark launcher of the host and `evoserve-eval run` lock, so no two servers or harnesses measure on the host at once (`scripts/measure_lock.sh`). A launcher run under `flock -x LOCK` takes it through its caller's descriptor |
 | `HF_HUB_CACHE` | `$EVOSERVE_ROOT/target/agents/u8/hf-cache-ac981e` (in `bespoke/serve.sh`) | Hugging Face Hub cache directory |
 
 ### Regenerating `shape/profiles.toml`
