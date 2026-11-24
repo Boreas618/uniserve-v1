@@ -1537,391 +1537,380 @@ fn compared_module(
 /// Inline stack buffer size for zero-allocation kernel key reads on the hot `evoserve::call` path.
 const INLINE_KEY_BYTES: usize = 128;
 
-/// Links the 8 unified `evoserve` boundary imports (`register`, `object`, `startup`, `call`,
-/// `invoke_mounted`, `error`, `panic`, `probe`) onto `linker`.
+/// Links the base's imports of the `evoserve` module (`register`, `object`, `startup`, `call`,
+/// `invoke_mounted`, `error`, `panic`, `probe`), each a host function below, onto `linker`.
 pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
     const M: &str = abi::IMPORTS;
 
-    linker.func_wrap(
-        M,
-        "register",
-        |mut caller: Caller<'_, StoreState>,
-         interface: u32,
-         interface_len: u32,
-         key: u32,
-         key_len: u32,
-         entry: u32,
-         dispatch: u32|
-         -> wasmtime::Result<i32> {
-            let memory = active_memory(&mut caller)?;
-            let fault = {
-                let (data, state) = memory.data_and_store_mut(&mut caller);
-                let interface = std::str::from_utf8(memory_slice(data, interface, interface_len)?)?;
-                let key = std::str::from_utf8(memory_slice(data, key, key_len)?)?;
-                let registered = Entry {
-                    origin: state.active_origin,
-                    entry,
-                    dispatch,
-                };
-                let fault = state.table.register(interface, key, registered).err();
-                if fault.is_none() {
-                    state
-                        .registered
-                        .push((interface.to_owned(), key.to_owned(), registered));
-                }
-                fault
-            };
-            if let Some(fault) = fault {
-                return Err(fault_trap(&mut caller, fault));
-            }
-            Ok(abi::OK)
-        },
-    )?;
-
-    linker.func_wrap(
-        M,
-        abi::OBJECT,
-        |mut caller: Caller<'_, StoreState>,
-         handle: u32,
-         interface: u32,
-         interface_len: u32,
-         method: u32,
-         input_ptr: u32,
-         input_len: u32|
-         -> wasmtime::Result<i64> {
-            let memory = active_memory(&mut caller)?;
-            REARMED.set(false);
-            let outcome = {
-                let (data, state) = memory.data_and_store_mut(&mut caller);
-                let interface = std::str::from_utf8(memory_slice(data, interface, interface_len)?)?;
-                let input = memory_slice(data, input_ptr, input_len)?;
-                // A charged backend bounds its wait by what the call's deadline leaves.
-                crate::egress::set_remaining(
-                    state
-                        .wasm_remaining_ticks
-                        .map(|ticks| {
-                            std::time::Duration::from_millis(
-                                ticks.saturating_mul(crate::EPOCH_TICK_MS),
-                            )
-                        }),
-                );
-                let outcome = state
-                    .objects
-                    .dispatch_object(handle, interface, method, input);
-
-                // A charged service's time counts as the instance's own: once it spends the
-                // call's remaining deadline, the return into the instance traps with
-                // `EpochTimeout` (`new_store`'s `ReturningFromHost` hook).
-                let charged = state.objects.take_charged();
-                if let Some(remaining_ticks) = state.wasm_remaining_ticks.as_mut() {
-                    *remaining_ticks = remaining_ticks.saturating_sub(charged);
-                }
-                outcome
-            };
-            // The object delivered a batch of the call's input: the call's budget starts over.
-            if REARMED.replace(false)
-                && let Some(budget) = caller.data().budget
-            {
-                caller.set_fuel(budget.fuel)?;
-                let state = caller.data_mut();
-                state.wasm_remaining_ticks = budget.epoch_ticks();
-                state.wasm_entered_epoch = None;
-            }
-
-            match outcome {
-                Err(fault) => Err(fault_trap(&mut caller, fault)),
-                Ok(Ok(reply)) => {
-                    if let Some(inline) = encode_inline_object_reply(&reply) {
-                        Ok(inline)
-                    } else {
-                        Ok(give(&mut caller, &reply)? as i64)
-                    }
-                }
-                Ok(Err(error)) => Ok(i64::from(failed(&mut caller, error.to_string()))),
-            }
-        },
-    )?;
-
-    linker.func_wrap(
-        M,
-        abi::STARTUP,
-        |mut caller: Caller<'_, StoreState>,
-         interface: u32,
-         interface_len: u32|
-         -> wasmtime::Result<i64> {
-            let memory = active_memory(&mut caller)?;
-            let lent = {
-                let data = memory.data(&caller);
-                let interface = std::str::from_utf8(memory_slice(data, interface, interface_len)?)?;
-                caller
-                    .data()
-                    .objects
-                    .startup(interface)
-                    .ok_or_else(|| format!("the base lent this instance no `{interface}`"))
-            };
-            Ok(match lent {
-                Ok(handle) => i64::from(handle),
-                Err(error) => i64::from(failed(&mut caller, error)),
-            })
-        },
-    )?;
-
-    linker.func_wrap(
-        M,
-        "call",
-        |mut caller: Caller<'_, StoreState>,
-         key_ptr: u32,
-         key_len: u32,
-         typed: u32,
-         entries: u32,
-         count: u32|
-         -> wasmtime::Result<i32> {
-            let memory = active_memory(&mut caller)?;
-
-            // Read the kernel key and validate all tensor handles directly from linear memory
-            // before reaching any module kernel or operator backend (`NoHandle`, `WrongInterface`,
-            // `ReadOnly`, `Aliased`).
-            let mut key_buf = [0u8; INLINE_KEY_BYTES];
-            let mut key_heap: Option<String> = None;
-            let key_inline_len: usize;
-            {
-                let (data, state) = memory.data_and_store_mut(&mut caller);
-                let key_slice = std::str::from_utf8(memory_slice(data, key_ptr, key_len)?)?;
-                if key_slice.len() <= INLINE_KEY_BYTES {
-                    key_inline_len = key_slice.len();
-                    key_buf[..key_inline_len].copy_from_slice(key_slice.as_bytes());
-                } else {
-                    key_inline_len = 0;
-                    key_heap = Some(key_slice.to_owned());
-                }
-
-                if let Err(fault) =
-                    check_raw_operator_arguments(data, state.objects.handles(), entries, count)?
-                {
-                    return Err(fault_trap(&mut caller, fault));
-                }
-            }
-            let key: &str = match key_heap.as_deref() {
-                Some(owned) => owned,
-                None => std::str::from_utf8(&key_buf[..key_inline_len])?,
-            };
-
-            let observed = caller.data().observer.is_some();
-            let has_operators = caller.data().objects.has_operators();
-            let needs_path = observed || has_operators;
-            let start = observed.then(Clock::now);
-
-            let caller_origin = caller.data().active_origin;
-            let resolved = caller
-                .data()
-                .table
-                .resolve_with_path("Kernel", key)
-                .map(|(path, entry)| (needs_path.then(|| path.to_owned()), *entry));
-
-            let (path, module, result) = match resolved {
-                Some((path, entry)) => {
-                    let path_str = path.as_deref().unwrap_or("");
-                    if let Some(operators) = caller.data_mut().objects.operators_mut()
-                        && let Err(error) = operators.begin_call(key, path_str)
-                    {
-                        return Ok(failed(&mut caller, error));
-                    }
-                    let same_instance = entry.origin == caller_origin;
-                    let compares = has_operators
-                        && caller
-                            .data_mut()
-                            .objects
-                            .operators_mut()
-                            .is_some_and(|operators| operators.compares(key));
-
-                    // A trap out of the kernel's call is the fault of the innermost kernel of the
-                    // deployment's module it unwound, which the registry takes down.
-                    let launched = if compares {
-                        let (arguments, outputs) =
-                            decode_arguments(&mut caller, &memory, entries, count)?;
-                        compared_module(
-                            &mut caller,
-                            &memory,
-                            key,
-                            entry,
-                            same_instance,
-                            typed,
-                            &arguments,
-                            &outputs,
-                        )
-                    } else if same_instance {
-                        launch_same_instance(&mut caller, entry, typed)
-                    } else {
-                        let (arguments, outputs) =
-                            decode_arguments(&mut caller, &memory, entries, count)?;
-                        launch_cross_instance(
-                            &mut caller,
-                            &memory,
-                            entry,
-                            &arguments,
-                            &outputs,
-                            key,
-                        )
-                    };
-                    let result = launched.inspect_err(|_| {
-                        let state = caller.data_mut();
-                        if entry.origin == Origin::Deployment && state.unwound.is_none() {
-                            state.unwound = Some(key.to_owned());
-                        }
-                    })?;
-
-                    let ended = if has_operators {
-                        let path_str = path.as_deref().unwrap_or("");
-                        caller
-                            .data_mut()
-                            .objects
-                            .operators_mut()
-                            .map_or(Ok(()), |operators| operators.end_call(key, path_str))
-                    } else {
-                        Ok(())
-                    };
-                    (path, entry.origin == Origin::Deployment, result.and(ended))
-                }
-                None => (
-                    observed.then(|| key.to_owned()),
-                    false,
-                    Err(format!("no kernel covers `{key}`")),
-                ),
-            };
-
-            if let Some(start) = start {
-                let span = Span {
-                    interface: "Kernel".to_owned(),
-                    key: path.unwrap_or_default(),
-                    method: 0,
-                    module,
-                    start,
-                    end: Clock::now(),
-                };
-                observe(caller.data_mut(), &span);
-            }
-            Ok(match result {
-                Ok(()) => abi::OK,
-                Err(error) => failed(&mut caller, error),
-            })
-        },
-    )?;
-
-    linker.func_wrap(
-        M,
-        abi::INVOKE_MOUNTED,
-        |mut caller: Caller<'_, StoreState>,
-         interface: u32,
-         interface_len: u32,
-         key: u32,
-         key_len: u32,
-         method: u32,
-         input: u32,
-         input_len: u32|
-         -> wasmtime::Result<i64> {
-            let memory = active_memory(&mut caller)?;
-            let (interface, key, input) = {
-                let data = memory.data(&caller);
-                let interface =
-                    std::str::from_utf8(memory_slice(data, interface, interface_len)?)?.to_owned();
-                let key = std::str::from_utf8(memory_slice(data, key, key_len)?)?.to_owned();
-                let input = memory_slice(data, input, input_len)?.to_vec();
-                (interface, key, input)
-            };
-            let failure = |caller: &mut Caller<'_, StoreState>, error: String| {
-                Ok(i64::from(failed(caller, error)))
-            };
-
-            // The implementation mounted at the path that covers `key`, as a kernel's call
-            // resolves its kernel by the longest registered path.
-            let resolved = caller
-                .data()
-                .table
-                .resolve_with_path(&interface, &key)
-                .map(|(path, entry)| (path.to_owned(), *entry));
-            let Some((path, entry)) = resolved else {
-                return failure(&mut caller, format!("no {interface} is mounted at `{key}`"));
-            };
-            // A registration whose call is in progress is borrowed by it: calling it again
-            // would alias its implementation. A path that resolves to its caller (a child path
-            // nothing is mounted at) is refused this way.
-            if caller.data().calls.contains(&entry) {
-                return failure(
-                    &mut caller,
-                    format!(
-                        "the {interface} covering `{key}` is mounted at `{path}`, whose call is in \
-                         progress"
-                    ),
-                );
-            }
-            let Some(exports) = caller.data().exports(entry.origin) else {
-                return failure(&mut caller, "the module of the implementation is not loaded".into());
-            };
-            // The call is a decision lent on: it holds a share of its mount point until it
-            // returns.
-            let lease = match caller.data_mut().mount_table.lease(&interface, &path) {
-                Ok(lease) => lease,
-                Err(refusal) => {
-                    return failure(
-                        &mut caller,
-                        format!(
-                            "the mount point of the {interface} at `{path}` lends no share: \
-                             {refusal:?}"
-                        ),
-                    );
-                }
-            };
-
-            let previous = caller.data().active_origin;
-            caller.data_mut().calls.push(entry);
-            caller.data_mut().activate(entry.origin);
-            let reply = exchange_respond(&mut caller, &exports, entry, method, &input);
-            let state = caller.data_mut();
-            state.activate(previous);
-            state.calls.pop();
-
-            // A call that trapped ended without an answer: its mount point falls back, and the
-            // trap goes on unwinding its caller.
-            let revealed = match &reply {
-                Ok(_) => state.mount_table.returned(lease),
-                Err(_) => state.mount_table.expired(lease),
-            };
-            for (interface, path, _) in revealed {
-                state.table.unregister(&interface, &path);
-            }
-            match reply? {
-                Ok(value) => Ok(give(&mut caller, &value)? as i64),
-                Err(error) => failure(&mut caller, error.to_string()),
-            }
-        },
-    )?;
-
-    linker.func_wrap(M, "error", |mut caller: Caller<'_, StoreState>| {
-        let error = std::mem::take(&mut caller.data_mut().error);
-        give(&mut caller, error.as_bytes())
-    })?;
-
-    linker.func_wrap(
-        M,
-        "panic",
-        |mut caller: Caller<'_, StoreState>, pointer: u32, len: u32| {
-            let memory = active_memory(&mut caller)?;
-            let message =
-                std::str::from_utf8(memory_slice(memory.data(&caller), pointer, len)?)?.to_owned();
-            caller.data_mut().panic = Some(message);
-            Ok(())
-        },
-    )?;
-
-    linker.func_wrap(
-        M,
-        PROBE,
-        |mut caller: Caller<'_, StoreState>, function: u32, exit: u32| {
-            caller.data_mut().objects.notify_probe(function, exit != 0);
-        },
-    )?;
+    linker.func_wrap(M, "register", register)?;
+    linker.func_wrap(M, abi::OBJECT, object)?;
+    linker.func_wrap(M, abi::STARTUP, startup)?;
+    linker.func_wrap(M, "call", call)?;
+    linker.func_wrap(M, abi::INVOKE_MOUNTED, invoke_mounted)?;
+    linker.func_wrap(M, "error", error)?;
+    linker.func_wrap(M, "panic", panic)?;
+    linker.func_wrap(M, PROBE, probe)?;
 
     Ok(())
+}
+
+/// `register`: records a registration of the calling module (its interface, key, entry and
+/// dispatch index) in the instance's table, before `main` returns and seals it.
+fn register(
+    mut caller: Caller<'_, StoreState>,
+    interface: u32,
+    interface_len: u32,
+    key: u32,
+    key_len: u32,
+    entry: u32,
+    dispatch: u32,
+) -> wasmtime::Result<i32> {
+    let memory = active_memory(&mut caller)?;
+    let fault = {
+        let (data, state) = memory.data_and_store_mut(&mut caller);
+        let interface = std::str::from_utf8(memory_slice(data, interface, interface_len)?)?;
+        let key = std::str::from_utf8(memory_slice(data, key, key_len)?)?;
+        let registered = Entry {
+            origin: state.active_origin,
+            entry,
+            dispatch,
+        };
+        let fault = state.table.register(interface, key, registered).err();
+        if fault.is_none() {
+            state
+                .registered
+                .push((interface.to_owned(), key.to_owned(), registered));
+        }
+        fault
+    };
+    if let Some(fault) = fault {
+        return Err(fault_trap(&mut caller, fault));
+    }
+    Ok(abi::OK)
+}
+
+/// `object`: calls `method` of the object behind `handle` (an `interface` the instance holds)
+/// with `input`, its reply returned inline when it fits an `i64`, else lent in linear memory.
+fn object(
+    mut caller: Caller<'_, StoreState>,
+    handle: u32,
+    interface: u32,
+    interface_len: u32,
+    method: u32,
+    input_ptr: u32,
+    input_len: u32,
+) -> wasmtime::Result<i64> {
+    let memory = active_memory(&mut caller)?;
+    REARMED.set(false);
+    let outcome = {
+        let (data, state) = memory.data_and_store_mut(&mut caller);
+        let interface = std::str::from_utf8(memory_slice(data, interface, interface_len)?)?;
+        let input = memory_slice(data, input_ptr, input_len)?;
+        // A charged backend bounds its wait by what the call's deadline leaves.
+        crate::egress::set_remaining(state.wasm_remaining_ticks.map(|ticks| {
+            std::time::Duration::from_millis(ticks.saturating_mul(crate::EPOCH_TICK_MS))
+        }));
+        let outcome = state
+            .objects
+            .dispatch_object(handle, interface, method, input);
+
+        // A charged service's time counts as the instance's own: once it spends the
+        // call's remaining deadline, the return into the instance traps with
+        // `EpochTimeout` (`new_store`'s `ReturningFromHost` hook).
+        let charged = state.objects.take_charged();
+        if let Some(remaining_ticks) = state.wasm_remaining_ticks.as_mut() {
+            *remaining_ticks = remaining_ticks.saturating_sub(charged);
+        }
+        outcome
+    };
+    // The object delivered a batch of the call's input: the call's budget starts over.
+    if REARMED.replace(false)
+        && let Some(budget) = caller.data().budget
+    {
+        caller.set_fuel(budget.fuel)?;
+        let state = caller.data_mut();
+        state.wasm_remaining_ticks = budget.epoch_ticks();
+        state.wasm_entered_epoch = None;
+    }
+
+    match outcome {
+        Err(fault) => Err(fault_trap(&mut caller, fault)),
+        Ok(Ok(reply)) => {
+            if let Some(inline) = encode_inline_object_reply(&reply) {
+                Ok(inline)
+            } else {
+                Ok(give(&mut caller, &reply)? as i64)
+            }
+        }
+        Ok(Err(error)) => Ok(i64::from(failed(&mut caller, error.to_string()))),
+    }
+}
+
+/// `startup`: the handle of the object of `interface` the base lent the instance at its start.
+fn startup(
+    mut caller: Caller<'_, StoreState>,
+    interface: u32,
+    interface_len: u32,
+) -> wasmtime::Result<i64> {
+    let memory = active_memory(&mut caller)?;
+    let lent = {
+        let data = memory.data(&caller);
+        let interface = std::str::from_utf8(memory_slice(data, interface, interface_len)?)?;
+        caller
+            .data()
+            .objects
+            .startup(interface)
+            .ok_or_else(|| format!("the base lent this instance no `{interface}`"))
+    };
+    Ok(match lent {
+        Ok(handle) => i64::from(handle),
+        Err(error) => i64::from(failed(&mut caller, error)),
+    })
+}
+
+/// `call`: runs the kernel `key` on the tensor arguments the instance passes, each handle checked
+/// in the instance's own table before any kernel or operator backend is reached.
+fn call(
+    mut caller: Caller<'_, StoreState>,
+    key_ptr: u32,
+    key_len: u32,
+    typed: u32,
+    entries: u32,
+    count: u32,
+) -> wasmtime::Result<i32> {
+    let memory = active_memory(&mut caller)?;
+
+    // Read the kernel key and validate all tensor handles directly from linear memory
+    // before reaching any module kernel or operator backend (`NoHandle`, `WrongInterface`,
+    // `ReadOnly`, `Aliased`).
+    let mut key_buf = [0u8; INLINE_KEY_BYTES];
+    let mut key_heap: Option<String> = None;
+    let key_inline_len: usize;
+    {
+        let (data, state) = memory.data_and_store_mut(&mut caller);
+        let key_slice = std::str::from_utf8(memory_slice(data, key_ptr, key_len)?)?;
+        if key_slice.len() <= INLINE_KEY_BYTES {
+            key_inline_len = key_slice.len();
+            key_buf[..key_inline_len].copy_from_slice(key_slice.as_bytes());
+        } else {
+            key_inline_len = 0;
+            key_heap = Some(key_slice.to_owned());
+        }
+
+        if let Err(fault) =
+            check_raw_operator_arguments(data, state.objects.handles(), entries, count)?
+        {
+            return Err(fault_trap(&mut caller, fault));
+        }
+    }
+    let key: &str = match key_heap.as_deref() {
+        Some(owned) => owned,
+        None => std::str::from_utf8(&key_buf[..key_inline_len])?,
+    };
+
+    let observed = caller.data().observer.is_some();
+    let has_operators = caller.data().objects.has_operators();
+    let needs_path = observed || has_operators;
+    let start = observed.then(Clock::now);
+
+    let caller_origin = caller.data().active_origin;
+    let resolved = caller
+        .data()
+        .table
+        .resolve_with_path("Kernel", key)
+        .map(|(path, entry)| (needs_path.then(|| path.to_owned()), *entry));
+
+    let (path, module, result) = match resolved {
+        Some((path, entry)) => {
+            let path_str = path.as_deref().unwrap_or("");
+            if let Some(operators) = caller.data_mut().objects.operators_mut()
+                && let Err(error) = operators.begin_call(key, path_str)
+            {
+                return Ok(failed(&mut caller, error));
+            }
+            let same_instance = entry.origin == caller_origin;
+            let compares = has_operators
+                && caller
+                    .data_mut()
+                    .objects
+                    .operators_mut()
+                    .is_some_and(|operators| operators.compares(key));
+
+            // A trap out of the kernel's call is the fault of the innermost kernel of the
+            // deployment's module it unwound, which the registry takes down.
+            let launched = if compares {
+                let (arguments, outputs) = decode_arguments(&mut caller, &memory, entries, count)?;
+                compared_module(
+                    &mut caller,
+                    &memory,
+                    key,
+                    entry,
+                    same_instance,
+                    typed,
+                    &arguments,
+                    &outputs,
+                )
+            } else if same_instance {
+                launch_same_instance(&mut caller, entry, typed)
+            } else {
+                let (arguments, outputs) = decode_arguments(&mut caller, &memory, entries, count)?;
+                launch_cross_instance(&mut caller, &memory, entry, &arguments, &outputs, key)
+            };
+            let result = launched.inspect_err(|_| {
+                let state = caller.data_mut();
+                if entry.origin == Origin::Deployment && state.unwound.is_none() {
+                    state.unwound = Some(key.to_owned());
+                }
+            })?;
+
+            let ended = if has_operators {
+                let path_str = path.as_deref().unwrap_or("");
+                caller
+                    .data_mut()
+                    .objects
+                    .operators_mut()
+                    .map_or(Ok(()), |operators| operators.end_call(key, path_str))
+            } else {
+                Ok(())
+            };
+            (path, entry.origin == Origin::Deployment, result.and(ended))
+        }
+        None => (
+            observed.then(|| key.to_owned()),
+            false,
+            Err(format!("no kernel covers `{key}`")),
+        ),
+    };
+
+    if let Some(start) = start {
+        let span = Span {
+            interface: "Kernel".to_owned(),
+            key: path.unwrap_or_default(),
+            method: 0,
+            module,
+            start,
+            end: Clock::now(),
+        };
+        observe(caller.data_mut(), &span);
+    }
+    Ok(match result {
+        Ok(()) => abi::OK,
+        Err(error) => failed(&mut caller, error),
+    })
+}
+
+/// `invoke_mounted`: calls `method` of the implementation of `interface` mounted at the path that
+/// covers `key` in the mount table, with `input`, refusing one whose call is in progress.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the import's wasm signature: two strings, a method and an input in linear memory"
+)]
+fn invoke_mounted(
+    mut caller: Caller<'_, StoreState>,
+    interface: u32,
+    interface_len: u32,
+    key: u32,
+    key_len: u32,
+    method: u32,
+    input: u32,
+    input_len: u32,
+) -> wasmtime::Result<i64> {
+    let memory = active_memory(&mut caller)?;
+    let (interface, key, input) = {
+        let data = memory.data(&caller);
+        let interface =
+            std::str::from_utf8(memory_slice(data, interface, interface_len)?)?.to_owned();
+        let key = std::str::from_utf8(memory_slice(data, key, key_len)?)?.to_owned();
+        let input = memory_slice(data, input, input_len)?.to_vec();
+        (interface, key, input)
+    };
+    let failure =
+        |caller: &mut Caller<'_, StoreState>, error: String| Ok(i64::from(failed(caller, error)));
+
+    // The implementation mounted at the path that covers `key`, as a kernel's call
+    // resolves its kernel by the longest registered path.
+    let resolved = caller
+        .data()
+        .table
+        .resolve_with_path(&interface, &key)
+        .map(|(path, entry)| (path.to_owned(), *entry));
+    let Some((path, entry)) = resolved else {
+        return failure(&mut caller, format!("no {interface} is mounted at `{key}`"));
+    };
+    // A registration whose call is in progress is borrowed by it: calling it again
+    // would alias its implementation. A path that resolves to its caller (a child path
+    // nothing is mounted at) is refused this way.
+    if caller.data().calls.contains(&entry) {
+        return failure(
+            &mut caller,
+            format!(
+                "the {interface} covering `{key}` is mounted at `{path}`, whose call is in \
+                 progress"
+            ),
+        );
+    }
+    let Some(exports) = caller.data().exports(entry.origin) else {
+        return failure(
+            &mut caller,
+            "the module of the implementation is not loaded".into(),
+        );
+    };
+    // The call is a decision lent on: it holds a share of its mount point until it
+    // returns.
+    let lease = match caller.data_mut().mount_table.lease(&interface, &path) {
+        Ok(lease) => lease,
+        Err(refusal) => {
+            return failure(
+                &mut caller,
+                format!(
+                    "the mount point of the {interface} at `{path}` lends no share: \
+                     {refusal:?}"
+                ),
+            );
+        }
+    };
+
+    let previous = caller.data().active_origin;
+    caller.data_mut().calls.push(entry);
+    caller.data_mut().activate(entry.origin);
+    let reply = exchange_respond(&mut caller, &exports, entry, method, &input);
+    let state = caller.data_mut();
+    state.activate(previous);
+    state.calls.pop();
+
+    // A call that trapped ended without an answer: its mount point falls back, and the
+    // trap goes on unwinding its caller.
+    let revealed = match &reply {
+        Ok(_) => state.mount_table.returned(lease),
+        Err(_) => state.mount_table.expired(lease),
+    };
+    for (interface, path, _) in revealed {
+        state.table.unregister(&interface, &path);
+    }
+    match reply? {
+        Ok(value) => Ok(give(&mut caller, &value)? as i64),
+        Err(error) => failure(&mut caller, error.to_string()),
+    }
+}
+
+/// `error`: lends the instance the message of its last failed import call.
+fn error(mut caller: Caller<'_, StoreState>) -> wasmtime::Result<u64> {
+    let error = std::mem::take(&mut caller.data_mut().error);
+    give(&mut caller, error.as_bytes())
+}
+
+/// `panic`: records the message of the instance's panic, which the trap that follows reports.
+fn panic(mut caller: Caller<'_, StoreState>, pointer: u32, len: u32) -> wasmtime::Result<()> {
+    let memory = active_memory(&mut caller)?;
+    let message =
+        std::str::from_utf8(memory_slice(memory.data(&caller), pointer, len)?)?.to_owned();
+    caller.data_mut().panic = Some(message);
+    Ok(())
+}
+
+/// [`PROBE`]: notes the entry (`exit == 0`) or exit of the rewritten function `function`.
+fn probe(mut caller: Caller<'_, StoreState>, function: u32, exit: u32) {
+    caller.data_mut().objects.notify_probe(function, exit != 0);
 }
 
 /// The file name of the compiled code of `bytes` under `engine`: the digest of the bytes and the
