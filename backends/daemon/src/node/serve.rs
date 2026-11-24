@@ -2386,7 +2386,10 @@ impl Node {
         .await?;
         match &ended {
             Ok(()) => {
+                // The daemon's own samples and the engines' reports carry the converged
+                // revision from here on, which `/metrics` reads as the active one.
                 self.recorder.serve(number, leader.replicas().len());
+                leader.serve_revision(number).await;
                 self.observe_revision(number);
                 // Old revisions are removed beside the reply, which waits for none of it.
                 let revisions = Arc::clone(&self.revisions);
