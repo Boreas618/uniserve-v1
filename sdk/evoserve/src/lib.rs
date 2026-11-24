@@ -33,6 +33,7 @@ mod entropy;
 pub mod kernel;
 pub mod mesh;
 pub mod objects;
+pub mod observation;
 pub mod prelude;
 pub mod primitives;
 pub mod register;

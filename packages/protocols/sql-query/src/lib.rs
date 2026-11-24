@@ -14,8 +14,8 @@ use evoserve::request::{Action, Request};
 use serde_json::{Map, Value, json};
 
 pub use engine::{
-    EventRow, HistogramBucket, HistogramValue, Snapshot, StatRow, TableProvider, execute,
-    execute_at, execute_statement,
+    EventRow, Histogram, Snapshot, StatRow, TableProvider, event_columns, execute, execute_at,
+    execute_statement,
 };
 use parser::{Expr, SelectItem, SelectStmt, Statement};
 
@@ -458,6 +458,8 @@ mod tests {
             stats: vec![
                 StatRow {
                     time: 1_000_000_000,
+                    end_ns: 1_000_000_000 + 1_000_000_000,
+                    instrument: evoserve::observation::Instrument::Gauge,
                     name: "evoserve_requests_total".to_owned(),
                     labels: BTreeMap::from([("replica".to_owned(), "0".to_owned())]),
                     value: 3.0,
@@ -466,6 +468,8 @@ mod tests {
                 },
                 StatRow {
                     time: 2_000_000_000,
+                    end_ns: 2_000_000_000 + 1_000_000_000,
+                    instrument: evoserve::observation::Instrument::Gauge,
                     name: "evoserve_requests_total".to_owned(),
                     labels: BTreeMap::from([("replica".to_owned(), "1".to_owned())]),
                     value: 5.0,
@@ -474,6 +478,8 @@ mod tests {
                 },
                 StatRow {
                     time: 2_000_000_000,
+                    end_ns: 2_000_000_000 + 1_000_000_000,
+                    instrument: evoserve::observation::Instrument::Gauge,
                     name: "evoserve_kv_cache_usage_ratio".to_owned(),
                     labels: BTreeMap::from([
                         ("replica".to_owned(), "0".to_owned()),
@@ -804,6 +810,8 @@ mod tests {
                 // Earlier whole second (sec 8)
                 StatRow {
                     time: sec(8),
+                    end_ns: sec(8) + 1_000_000_000,
+                    instrument: evoserve::observation::Instrument::Gauge,
                     name: "evoserve_requests_held".to_owned(),
                     labels: BTreeMap::from([("replica".to_owned(), "0".to_owned())]),
                     value: 1.0,
@@ -813,6 +821,8 @@ mod tests {
                 // Latest whole second (sec 9), two revisions out of order to test ORDER BY revision
                 StatRow {
                     time: sec(9),
+                    end_ns: sec(9) + 1_000_000_000,
+                    instrument: evoserve::observation::Instrument::Gauge,
                     name: "evoserve_requests_held".to_owned(),
                     labels: BTreeMap::from([("replica".to_owned(), "0".to_owned())]),
                     value: 4.0,
@@ -821,6 +831,8 @@ mod tests {
                 },
                 StatRow {
                     time: sec(9),
+                    end_ns: sec(9) + 1_000_000_000,
+                    instrument: evoserve::observation::Instrument::Gauge,
                     name: "evoserve_requests_held".to_owned(),
                     labels: BTreeMap::from([("replica".to_owned(), "0".to_owned())]),
                     value: 2.0,
@@ -830,6 +842,8 @@ mod tests {
                 // Current incomplete second (sec 10) must be excluded by `time < date_trunc('second', now())`
                 StatRow {
                     time: sec(10),
+                    end_ns: sec(10) + 1_000_000_000,
+                    instrument: evoserve::observation::Instrument::Gauge,
                     name: "evoserve_requests_held".to_owned(),
                     labels: BTreeMap::from([("replica".to_owned(), "0".to_owned())]),
                     value: 99.0,
@@ -1029,6 +1043,8 @@ mod tests {
         let stats: Vec<StatRow> = (0..10_000i64)
             .map(|i| StatRow {
                 time: i * 1_000_000_000,
+                end_ns: i * 1_000_000_000 + 1_000_000_000,
+                instrument: evoserve::observation::Instrument::Gauge,
                 name: if i % 3 == 0 { "a" } else { "b" }.to_owned(),
                 labels: BTreeMap::from([("expert".to_owned(), (i % 7).to_string())]),
                 value: i as f64,
@@ -1084,6 +1100,8 @@ mod tests {
             };
             stats.push(StatRow {
                 time: base_ns + (i / 4) * 1_000_000_000,
+                end_ns: base_ns + (i / 4) * 1_000_000_000 + 1_000_000_000,
+                instrument: evoserve::observation::Instrument::Gauge,
                 name: name.to_owned(),
                 labels: BTreeMap::from([("replica".to_owned(), (i % 4).to_string())]),
                 value: i as f64,
