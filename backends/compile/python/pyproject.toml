@@ -55,6 +55,9 @@ test = ["pytest==9.1.1"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "gpu: launches the compiled programs on a CUDA device (`just test-python-kernels`)",
+]
 
 [build-system]
 requires = ["uv_build>=0.12,<0.13"]

@@ -1,12 +1,12 @@
 # Testing
 
-The repository's checks run from the `justfile`: `just lint`, `just test-rust`, `just test-python-fast` (no GPU) and the GPU suites `just test-python-gpu` and `just test-python-sanitizer`. This page states how the Python tests are organized and what the GPU suites need from the host.
+The repository's checks run from the `justfile`: `just lint`, `just test-rust`, `just test-python-fast` (no GPU) and the GPU suites `just test-python-kernels`, `just test-python-gpu` and `just test-python-sanitizer`. This page states how the Python tests are organized and what the GPU suites need from the host.
 
 ## The Python tests
 
 The Python tests run in the repository's environment (`uv sync --locked --extra dev --extra test`), which installs the root project's executable (`evoserve`, a release build) and the test-support package `evoserve-testing` (`tests/support`). The package is a pytest plugin, which pytest loads through its `pytest11` entry point, and the helpers the test directories share; a test module imports them by name (`evoserve_testing.servers`, `evoserve_testing.chat`, ...), never by its place in the tree, and pytest imports each test module on its own (`--import-mode=importlib`). The tests run the `evoserve` the environment installed, so a change to the Rust sources is tested once `uv sync` has installed it again.
 
-A plain `pytest` deselects the GPU end-to-end cases (`addopts` in `pyproject.toml` holds `-m "not (e2e and gpu)"`); a run that states its own marker expression replaces it: `-m "unit and not gpu"` is the fast suite, `-m "e2e and gpu"` the GPU suite.
+A plain `pytest` deselects the GPU end-to-end cases (`addopts` in `pyproject.toml` holds `-m "not (e2e and gpu)"`); a run that states its own marker expression replaces it: `-m "unit and not gpu"` is the fast suite, `-m "unit and gpu"` the kernel checks ([Kernel checks](#kernel-checks)), `-m "e2e and gpu"` the GPU suite.
 
 The plugin's options:
 
@@ -21,7 +21,9 @@ The plugin's options:
 
 ## Kernel checks
 
-The built-in kernel package's sources lie in `packages/kernels/builtin-kernels/kernels/`, compiled through the compile cache (`backends/compile`) with the repository's compile environment (`backends/compile/python`). Their checks run at three layers. On a host with a GPU, the Python checks `tests/python/test_*_kernel.py` (marked `unit` and `gpu`, skipped without a CUDA device) launch a kernel's program on device tensors and hold the result to a reference: run them with `.venv/bin/python -m pytest -m "unit and gpu" tests/python`. Without a GPU, `cargo test -p compile --test builtin_kernels` checks that every source the package declares names files that exist, that a Triton source defines its `@triton.jit` kernel, and that a native module's `metadata.json` layout is the call structure its C header asserts. The C ABI headers the native kernels compile against (`backends/compile/python/kernels/src/evoserve_kernels/include/`) are compared with their generator's output by `cargo test -p ops --test headers`, which needs no GPU; `UPDATE_EXPECT=1` writes the new output.
+The kernels of the built-in kernel package (`packages/kernels/builtin-kernels`, its sources in `kernels/`) are checked on the device by the Python tests `tests/python/test_*_kernel.py`, marked `unit and gpu`: each loads a kernel source as the package's operator compiles it, launches it on device tensors as the operator's launch does, and holds the result to a reference (a formula evaluated in FP32 or wider, the element's integer arithmetic, or the same computation by PyTorch). `just test-python-kernels` runs them on a host with a GPU in the repository's environment (`pytest -m "unit and gpu"`), and then the tests that compile through the compile environment's own drivers (`evoserve_compile`), `backends/compile/python/tests` marked `gpu`, such as the quantized products' kernels (`test_quantized_kernels.py`, which needs a data-center Blackwell GPU): those run in an environment of the compile environment's lock and its `test` group, `backends/compile/python/.venv-test`, apart from the compile environment engines compile with, since every distribution installed there is part of each module's key ([The compile cache](architecture.md#the-compile-cache)). Without a GPU, `cargo test -p compile --test builtin_kernels` checks that every source the package declares names files that exist, that a Triton source defines its `@triton.jit` kernel, and that a native module's `metadata.json` layout is the call structure its C header asserts.
+
+The C ABI headers the native kernels compile against (`backends/compile/python/kernels/src/evoserve_kernels/include/`) are compared with their generator's output, the operators' call structures in `backends/ops`, by `cargo test -p ops --test headers`, which needs no GPU; `UPDATE_EXPECT=1` writes the new output.
 
 ## GPU end-to-end tests
 

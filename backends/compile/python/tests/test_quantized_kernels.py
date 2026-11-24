@@ -9,6 +9,10 @@ constants and through the compile environment's own drivers, launch them as
 the launches do, and compare with the operators' formulas evaluated in FP32:
 an encoder's bytes exactly, a measured scale exactly, a product to the one
 rounding of its FP32 result into the output's type.
+
+The tests run in the compile environment, whose drivers and locked Triton
+they compile with, on a host with a data-center Blackwell GPU
+(``just test-python-kernels``, ``docs/testing.md``).
 """
 
 from __future__ import annotations
@@ -25,18 +29,15 @@ import subprocess
 import sys
 
 import pytest
-
-torch = pytest.importorskip("torch")
-triton = pytest.importorskip("triton")
-compile_triton = pytest.importorskip("evoserve_compile.triton")
-request_module = pytest.importorskip("evoserve_compile.request")
-toolchain_module = pytest.importorskip("evoserve_compile.toolchain")
-
-from triton.backends.compiler import GPUTarget  # noqa: E402
-from triton.compiler.compiler import ASTSource  # noqa: E402
+import torch
+import triton
+from evoserve_compile import request as request_module
+from evoserve_compile import toolchain as toolchain_module
+from evoserve_compile import triton as compile_triton
+from triton.backends.compiler import GPUTarget
+from triton.compiler.compiler import ASTSource
 
 pytestmark = [
-    pytest.mark.unit,
     pytest.mark.gpu,
     pytest.mark.skipif(
         not torch.cuda.is_available()
@@ -47,7 +48,7 @@ pytestmark = [
 
 #: The package's kernel sources, by their paths in its ``kernels`` directory.
 KERNELS = (
-    pathlib.Path(__file__).resolve().parents[2]
+    pathlib.Path(__file__).resolve().parents[4]
     / "packages"
     / "kernels"
     / "builtin-kernels"

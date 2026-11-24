@@ -18,11 +18,11 @@
 //! `EVOSERVE_MESSAGE`). Each header ends with the size and every field offset of each of its
 //! structures as Rust lays it out, asserted, so a declaration the C compiler lays out otherwise
 //! fails the package's build. The headers are files of the kernel-source library
-//! `evoserve_kernels` (`crates/kernels/python/src/evoserve_kernels/include/`), which the compile
-//! environment (`crates/compile/python`) installs, digests into every module's key and passes as
-//! the include directory of every native compilation. `cargo test -p kernels` regenerates them
-//! and compares them with the committed files (`kernels`' `headers`); `UPDATE_EXPECT=1` writes the
-//! new output.
+//! `evoserve_kernels` (`backends/compile/python/kernels/src/evoserve_kernels/include/`), which the
+//! compile environment (`backends/compile/python`) installs, digests into every module's key and
+//! passes as the include directory of every native compilation. `cargo test -p ops --test headers`
+//! regenerates them and compares them with the committed files; `UPDATE_EXPECT=1` writes the new
+//! output.
 //!
 //! An enumeration a package reads, in a call field or in a definition its build compiles in, is
 //! rendered with its enumerators named `<ENUMERATION>_<VARIANT>` in capitals: the element type a
