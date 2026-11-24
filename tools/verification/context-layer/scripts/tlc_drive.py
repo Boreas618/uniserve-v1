@@ -324,6 +324,8 @@ class Normalizer:
             elif act == "Move":
                 norm["r"] = self.meta["requests"].index(args[0])
                 norm["g"] = self.meta["groups"].index(args[1])
+            elif act == "Fault":
+                norm["g"] = self.meta["groups"].index(args[0])
             elif args:
                 norm["r"] = self.meta["requests"].index(args[0])
             out.append(norm)
@@ -1207,10 +1209,11 @@ impl Driver {
                 self.ids.remove(&(g, d));
             }
             "Fault" => {
+                let g = v.get("g").as_usize();
                 let has_ow = self.decls.iter().any(|d| d.kind == Kind::Overwrite);
                 let (mut reset, mut kept, mut released) = (Vec::new(), Vec::new(), Vec::new());
                 for r in 0..pre.phase.len() {
-                    let lost = pre.phase[r] == RequestState::Running && !pre.steps[r].is_empty();
+                    let lost = pre.phase[r] == RequestState::Running && !pre.steps[r].is_empty() && pre.grp[r] == g;
                     if !lost {
                         continue;
                     }
@@ -1224,7 +1227,7 @@ impl Driver {
                     }
                     self.asked[r].clear();
                 }
-                self.expect(Input::Fault, vec![Output::FaultRecovered { reset, kept, released }], ctx);
+                self.expect(Input::Fault { group: g }, vec![Output::FaultRecovered { reset, kept, released }], ctx);
             }
             "Replace" => {
                 let reset = (0..pre.phase.len())

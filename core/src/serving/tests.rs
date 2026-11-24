@@ -738,6 +738,156 @@ fn a_replaced_declaration_preempts_running_requests_and_maps_nothing_published_b
     )));
 }
 
+/// An answer that computes `tokens` of each listed request on group `group`, and the outputs it
+/// gives.
+fn decide_on(s: &mut Serving, group: GroupId, tokens: &[(RequestId, u32)]) -> Vec<Output> {
+    s.decide(|requests, groups| {
+        let (pick, _) = groups
+            .split()
+            .into_iter()
+            .find(|(_, g)| *g == group)
+            .expect("the group is lent");
+        let work = requests
+            .split()
+            .into_iter()
+            .filter_map(|(pick, id)| {
+                let (_, t) = tokens.iter().find(|(r, _)| *r == id)?;
+                Some((pick, NonZeroU32::new(*t).expect("a token")))
+            })
+            .collect();
+        vec![(pick, work)]
+    });
+    settled(s)
+}
+
+/// Request `request` arrives on group `home` with `prompt`, its prompt computed in one step
+/// that samples `token`; returns the model's open question.
+fn computed_on(s: &mut Serving, request: RequestId, home: GroupId, prompt: &[Token], token: Token) -> Vec<Output> {
+    s.take(Input::Arrived(Arrival {
+        request,
+        prompt: prompt.to_vec(),
+        seed: 0,
+        stop: stop(8),
+        home,
+        params: Vec::new(),
+        inputs: Vec::new(),
+        salt: Vec::new(),
+    }));
+    let out = settled(s);
+    let _ = answer_next(s, out, prompt.len() as u32);
+    let out = decide_on(s, home, &[(request, prompt.len() as u32)]);
+    let mut out = place(s, out);
+    let launch = launches(&mut out).pop_front().expect("the prompt step launches");
+    let question = out;
+    let _ = finish(s, launch, &[&[token]]);
+    question
+}
+
+/// A lost batch takes every step in flight on its group: the requests there keep the positions
+/// they committed and release the rest, the batches behind the lost one are counted out (their
+/// later report changes nothing), and the requests continue; a request of another group keeps
+/// its step in flight.
+#[test]
+fn a_lost_batch_drops_its_groups_steps_and_its_requests_continue_from_their_committed_positions() {
+    let mut s = serving_on(2, 2);
+    let question = computed_on(&mut s, 7, 0, &[1, 2, 3, 4], 10);
+    let other = computed_on(&mut s, 8, 1, &[6, 7, 8], 20);
+
+    // Two decode steps of request 7 in flight on group 0, one of request 8 on group 1.
+    let _ = answer_next(&mut s, question, 1);
+    let out = decide_on(&mut s, 0, &[(7, 1)]);
+    let mut out = place(&mut s, out);
+    let first = launches(&mut out).pop_front().expect("7's first decode step");
+    let out = answer_next(&mut s, out, 1);
+    assert!(out.is_empty());
+    let out = decide_on(&mut s, 0, &[(7, 1)]);
+    let mut out = place(&mut s, out);
+    let second = launches(&mut out).pop_front().expect("7's second decode step");
+    let question = out;
+    let _ = answer_next(&mut s, other, 1);
+    let out = decide_on(&mut s, 1, &[(8, 1)]);
+    let mut out = place(&mut s, out);
+    let spared = launches(&mut out).pop_front().expect("8's decode step");
+    assert_eq!(s.view(7).map(|v| (v.computed, v.in_flight)), Some((4, 2)));
+
+    // The first batch of group 0 is lost: request 7 keeps its four committed positions (its
+    // published block), releases the block its steps were given, and is asked again; its client
+    // is told nothing.
+    s.take(first.lost());
+    let out = settled(&mut s);
+    assert!(contains(&out, |o| matches!(o, Output::Release(r) if r.request() == 7)));
+    assert!(told(&out).is_empty());
+    assert_eq!(s.view(7).map(|v| (v.computed, v.in_flight)), Some((4, 0)));
+    assert!(contains(&out, |o| matches!(o, Output::Next(n) if n.request() == 7)));
+    let asked = out;
+    let refused = s.refusals();
+    let _ = answer_next(&mut s, question, 1);
+    assert_eq!(s.refusals(), refused + 1, "the question before the loss is answered by nothing");
+
+    // The batch behind it was counted out with it: its report changes nothing.
+    s.take(second.finished(vec![RowOutcome::Done { tokens: vec![12], named: BTreeMap::new() }]));
+    assert!(settled(&mut s).is_empty());
+    assert_eq!(s.refusals(), refused + 2);
+
+    // Request 8, on group 1, lands its step.
+    let out = finish(&mut s, spared, &[&[21]]);
+    assert_eq!(told(&out), vec![(8, &Event::Tokens(vec![21]))]);
+
+    // Request 7 continues from its committed positions on group 0.
+    let _ = answer_next(&mut s, out, 1);
+    let _ = answer_next(&mut s, asked, 1);
+    let out = decide_on(&mut s, 0, &[(7, 1)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out).pop_front().expect("7's step after the loss");
+    assert_eq!(launch.rows()[0].base, 4);
+    let _ = answer_next(&mut s, out, 1);
+    let out = finish(&mut s, launch, &[&[11]]);
+    assert_eq!(told(&out), vec![(7, &Event::Tokens(vec![11]))]);
+}
+
+/// A lost row may have overwritten a context's value in place: with an overwritten context
+/// declared, a request one of whose rows was on the device is preempted and waits; resumed, it
+/// starts from what it can map.
+#[test]
+fn a_lost_row_preempts_its_request_when_a_context_is_overwritten_in_place() {
+    let budget = Budget {
+        tokens: 64,
+        requests: 8,
+        queue_depth: 2,
+        call_window: 2,
+    };
+    let mut s = Serving::try_new(
+        1,
+        budget,
+        1000,
+        B,
+        64,
+        16,
+        vec![
+            ContextDecl::new("kv", Kind::Append, 0, false),
+            ContextDecl::new("state", Kind::Overwrite, 0, false),
+        ],
+        vec![1],
+    )
+    .expect("valid parameters");
+    let question = computed_on(&mut s, 7, 0, &[1, 2, 3, 4, 5], 10);
+    let _ = answer_next(&mut s, question, 1);
+    let out = decide_on(&mut s, 0, &[(7, 1)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out).pop_front().expect("7's decode step");
+
+    s.take(launch.lost());
+    let out = settled(&mut s);
+    assert!(contains(&out, |o| matches!(o, Output::Release(r) if r.request() == 7)));
+    assert!(told(&out).is_empty());
+    assert_eq!(s.preempted(), vec![7]);
+
+    // Resumed: it maps the snapshot published at the block boundary and recomputes the rest.
+    s.take(Input::Resume { request: 7 });
+    let out = settled(&mut s);
+    assert!(contains(&out, |o| matches!(o, Output::Map(m) if m.request() == 7 && m.prefix() == 4)));
+}
+
 /// A request whose prompt was computed on one group moves to another with no step in flight:
 /// the pool copies what it holds, and its next steps launch on the new group only.
 #[test]

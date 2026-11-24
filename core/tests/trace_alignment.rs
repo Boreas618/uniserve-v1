@@ -2313,6 +2313,7 @@ impl RequestsDriver {
                 "Preempt",
                 Json::obj(vec![("q", Json::Uint(*request))]),
             ),
+            ReqInput::Lose { request } => ("Lose", Json::obj(vec![("q", Json::Uint(*request))])),
             ReqInput::Mapped { request, prefix } => (
                 "Mapped",
                 Json::obj(vec![
@@ -3351,7 +3352,7 @@ impl ContextsDriver {
                     ]),
                 )
             }
-            CtxInput::Fault => ("Fault", Json::obj(vec![])),
+            CtxInput::Fault { group } => ("Fault", Json::obj(vec![("g", Json::usize(*group))])),
             CtxInput::Replace { decls } => {
                 assert!(
                     decls.is_none(),
@@ -3630,7 +3631,7 @@ fn export_contexts_traces() {
     text.pick(1, 1);
     text.place(1);
     text.run(1, 0);
-    text.accept(CtxInput::Fault);
+    text.accept(CtxInput::Fault { group: 0 });
     assert_eq!((text.phase(1), text.n(1)), (RequestState::Running, 2));
     text.accept(CtxInput::Preempt { request: 1 });
     text.accept(CtxInput::Reclaim { block: 0 });
@@ -3675,12 +3676,12 @@ fn export_contexts_traces() {
     assert_eq!(hybrid.admit(1), 2);
     hybrid.pick(1, 1);
     hybrid.place(1);
-    hybrid.accept(CtxInput::Fault);
+    hybrid.accept(CtxInput::Fault { group: 0 });
     assert_eq!((hybrid.phase(1), hybrid.n(1)), (RequestState::Running, 2));
     hybrid.pick(1, 1);
     hybrid.place(1);
     hybrid.run(1, 0);
-    hybrid.accept(CtxInput::Fault);
+    hybrid.accept(CtxInput::Fault { group: 0 });
     let fault_after_forward = hybrid.last();
     assert_eq!((hybrid.phase(1), hybrid.n(1)), (RequestState::Waiting, 0));
     assert_eq!(hybrid.admit(1), 2);

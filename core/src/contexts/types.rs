@@ -278,9 +278,11 @@ pub enum Input {
     Reclaim { block: usize },
     /// The buffer pool states it holds shared block `block` in `group` under `key`.
     Learned { group: usize, block: usize, key: BlockKey },
-    /// Handle a step fault (package trap or lost engine): discard in-flight step writes; running
-    /// requests keep committed positions unless a forwarded step overwrote an `Overwrite` context.
-    Fault,
+    /// The steps in flight on `group` are lost (a function trapped in them, or a rank of the
+    /// group was lost): their writes are discarded; the group's running requests keep their
+    /// committed positions unless a forwarded step overwrote an `Overwrite` context. Requests of
+    /// other groups are untouched.
+    Fault { group: usize },
     /// Replace the package declaration version at a step boundary, dropping all running contexts.
     Replace {
         /// Optional updated context declarations; `None` keeps existing declarations under `ver + 1`.
@@ -764,7 +766,7 @@ impl Clone for Input {
                 block: *block,
                 key: key.clone(),
             },
-            Self::Fault => Self::Fault,
+            Self::Fault { group } => Self::Fault { group: *group },
             Self::Replace { decls } => Self::Replace {
                 decls: decls.clone(),
             },

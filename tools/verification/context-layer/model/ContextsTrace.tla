@@ -97,7 +97,7 @@ Refused(m) ==
       [] m.input = "Preempt" -> ~ENABLED Preempt(m.r)
       [] m.input = "Reclaim" -> ~m.known \/ ~ENABLED Reclaim(m.g, m.key)
       [] m.input = "Learned" -> m.named
-      [] m.input = "Fault" -> ~ENABLED Fault
+      [] m.input = "Fault" -> m.g \notin Groups \/ ~ENABLED Fault(m.g)
       [] m.input = "Replace" -> ~ENABLED Replace
       [] m.input = "Move" -> m.g \notin Groups \/ m.g = grp[m.r] \/ ~ENABLED Move(m.r, m.g)
       [] m.input = "Forget" -> ~ENABLED Forget(m.r)
@@ -118,7 +118,7 @@ Act(m) ==
       [] m.act = "Reclaim" -> Reclaim(m.g, m.key)
       [] m.act = "Learned" -> Learned(m.g, m.key)
       [] m.act = "Named" -> Found(m.g, m.key) /\ Same
-      [] m.act = "Fault" -> Fault
+      [] m.act = "Fault" -> Fault(m.g)
       [] m.act = "Replace" -> Replace
       [] m.act = "Move" -> Move(m.r, m.g)
       [] m.act = "Forget" -> Forget(m.r)

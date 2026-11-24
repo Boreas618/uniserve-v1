@@ -69,7 +69,7 @@ THEOREM Step == IndInv /\ [Next]_vars => IndInv'
     BY <1>13, StepReclaim
   <1>14. CASE \E g \in Groups, key \in pubs : Learned(g, key)
     BY <1>14, StepLearned
-  <1>15. CASE Fault
+  <1>15. CASE \E g \in Groups : Fault(g)
     BY <1>15, StepFault
   <1>16. CASE Replace
     BY <1>16, StepReplace
@@ -152,7 +152,7 @@ LEMMA NextHandoff == IndInv /\ [Next]_vars => [HandoffStep]_vars
     BY <1>0, <1>5 DEF Reclaim
   <1>6. CASE \E g \in Groups, key \in pubs : Learned(g, key)
     BY <1>0, <1>6 DEF Learned
-  <1>7. CASE Fault \/ Replace
+  <1>7. CASE (\E g \in Groups : Fault(g)) \/ Replace
     BY <1>0, <1>7 DEF Fault, Replace
   <1>8. CASE UNCHANGED vars
     BY <1>8
@@ -210,19 +210,21 @@ LEMMA NextFault == IndInv /\ [Next]_vars => [FaultStep]_vars
     BY <1>0, <1>5 DEF Learned
   <1>6. CASE Replace
     BY <1>0, <1>6 DEF Replace
-  <1>7. CASE Fault
+  <1>7. CASE \E g \in Groups : Fault(g)
     <2> SUFFICES ASSUME faults' > faults, NEW r \in Requests, phase[r] = "running",
                         Ran(r) = {} \/ Overwritten = {}
                  PROVE  phase'[r] = "running" /\ n'[r] = n[r]
       BY DEF FaultStep
-    <2> DEFINE lost == {x \in Requests : steps[x] # <<>> /\ phase[x] = "running"}
+    <2> PICK g \in Groups : Fault(g)
+      BY <1>7
+    <2> DEFINE lost == {x \in Requests : steps[x] # <<>> /\ phase[x] = "running" /\ grp[x] = g}
                invalid == {x \in lost : Ran(x) # {} /\ Overwritten # {}}
     <2>0. "FaultReleases" \notin Hazards /\ "FaultKeep" \notin Hazards
       BY ONLY Assumptions DEF Design
     <2>1. r \notin invalid
       OBVIOUS
     <2> QED
-      BY <1>7, <2>0, <2>1 DEF Fault
+      BY <2>0, <2>1 DEF Fault
   <1>8. CASE UNCHANGED vars
     BY <1>8
   <1> QED
@@ -387,7 +389,7 @@ LEMMA NextRecorded == IndInv /\ [Next]_vars => [RecordedStep]_vars
       BY <1>6 DEF Learned
     <2> QED
       BY <1>0, <2>1, RecUnchangedRecorded
-  <1>7. CASE Fault
+  <1>7. CASE \E g \in Groups : Fault(g)
     <2>1. UNCHANGED rec
       BY <1>7 DEF Fault
     <2> QED

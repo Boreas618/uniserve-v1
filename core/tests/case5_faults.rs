@@ -327,7 +327,7 @@ fn case5_fault_injection_preserves_contexts_requests_connections_and_executor() 
         request: 0,
         tokens: vec![5],
     });
-    ctx.take(CtxInput::Fault);
+    ctx.take(CtxInput::Fault { group: 0 });
     let mut recovered = false;
     while let Some(out) = ctx.next() {
         if matches!(out, CtxOutput::FaultRecovered { .. }) {

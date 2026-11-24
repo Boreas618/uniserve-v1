@@ -1381,6 +1381,11 @@ pub enum Input {
     /// up the positions its contexts held, so the record reaches none (`rec_pos` and
     /// `durable_pos` return to `0`) and it is unmounted until it is mounted again.
     Preempt { request: RequestId },
+    /// The group computing mounted running request `request` lost its steps in flight (a rank
+    /// was lost or a function trapped) while the engine lives on: they are dropped and the
+    /// record is unmounted, keeping its tokens and the positions it committed (`rec_pos`), at
+    /// which it is mounted again.
+    Lose { request: RequestId },
     /// An ended request's record leaves the machine, so its id may be admitted again.
     Forget { request: RequestId },
     /// Active engine process was lost: clear volatile mount/step state while preserving durable
@@ -1437,6 +1442,12 @@ pub enum Output {
     },
     /// The record was preempted at `pos`: it reaches no position until it is mounted again.
     Preempted {
+        request: RequestId,
+        pos: usize,
+    },
+    /// The record's steps in flight were lost: it still reaches `pos`, at which it is mounted
+    /// again.
+    Lost {
         request: RequestId,
         pos: usize,
     },
@@ -2080,6 +2091,43 @@ pub open spec fn spec_preempt(pre: Requests, post: Requests, q: RequestId) -> bo
     &&& post.loss_count_spec() == pre.loss_count_spec()
 }
 
+/// `Lose(q)`: mounted running request `q` loses its steps in flight with the group computing
+/// them: they are dropped and it is unmounted; its record keeps its tokens, the positions it
+/// committed and their durable blocks. Counted with the engine's losses (the count saturates at
+/// `u64::MAX`, past which `Requests.tla` counts on).
+pub open spec fn spec_lose(pre: Requests, post: Requests, q: RequestId) -> bool {
+    &&& pre.engine_alive_spec()
+    &&& pre.records_spec().dom().contains(q)
+    &&& {
+        let old_r = pre.records_spec()[q];
+        let new_r = post.records_spec()[q];
+        &&& old_r.state == RecordState::Running
+        &&& old_r.mounted
+        &&& post.records_spec().dom() =~= pre.records_spec().dom()
+        &&& other_records_unchanged(pre, post, q)
+        &&& new_r.state == old_r.state
+        &&& new_r.prompt@ == old_r.prompt@
+        &&& new_r.seed == old_r.seed
+        &&& new_r.stop == old_r.stop
+        &&& new_r.generated@ == old_r.generated@
+        &&& new_r.rec_pos == old_r.rec_pos
+        &&& new_r.durable_pos == old_r.durable_pos
+        &&& new_r.origins@ == old_r.origins@
+        &&& !new_r.mounted
+        &&& new_r.ctx_committed == 0
+        &&& new_r.steps@.len() == 0
+    }
+    &&& post.ranks_spec() =~= pre.ranks_spec()
+    &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
+    &&& post.engine_alive_spec() == pre.engine_alive_spec()
+    &&& post.engine_gen_spec() == pre.engine_gen_spec()
+    &&& post.loss_count_spec() == if pre.loss_count_spec() < u64::MAX {
+        (pre.loss_count_spec() + 1) as u64
+    } else {
+        pre.loss_count_spec()
+    }
+}
+
 /// `LoseEngine`.
 pub open spec fn spec_lose_engine(pre: Requests, post: Requests) -> bool {
     &&& pre.engine_alive_spec()
@@ -2133,6 +2181,7 @@ pub open spec fn spec_next(pre: Requests, post: Requests) -> bool {
     ||| (exists|q: RequestId| spec_discard(pre, post, q))
     ||| (exists|q: RequestId| spec_forget(pre, post, q))
     ||| (exists|q: RequestId| spec_preempt(pre, post, q))
+    ||| (exists|q: RequestId| spec_lose(pre, post, q))
     ||| spec_lose_engine(pre, post)
     ||| spec_restart_engine(pre, post)
 }
@@ -2621,6 +2670,18 @@ proof fn lemma_preempt_preserves_inv(pre: Requests, post: Requests, q: RequestId
     lemma_other_records_preserve_inv(pre, post, q);
 }
 
+proof fn lemma_lose_preserves_inv(pre: Requests, post: Requests, q: RequestId)
+    requires
+        spec_inv(pre),
+        spec_lose(pre, post, q),
+    ensures
+        spec_inv(post),
+        q2_tokens_append_only(pre, post),
+        q5_ends_once(pre, post),
+{
+    lemma_other_records_preserve_inv(pre, post, q);
+}
+
 proof fn lemma_lose_engine_preserves_inv(pre: Requests, post: Requests)
     requires
         spec_inv(pre),
@@ -2692,6 +2753,9 @@ pub proof fn lemma_requests_next_preserves_inv(pre: Requests, post: Requests)
     } else if exists|q: RequestId| spec_preempt(pre, post, q) {
         let q = choose|q: RequestId| spec_preempt(pre, post, q);
         lemma_preempt_preserves_inv(pre, post, q);
+    } else if exists|q: RequestId| spec_lose(pre, post, q) {
+        let q = choose|q: RequestId| spec_lose(pre, post, q);
+        lemma_lose_preserves_inv(pre, post, q);
     } else if spec_lose_engine(pre, post) {
         lemma_lose_engine_preserves_inv(pre, post);
     } else {
@@ -2741,7 +2805,15 @@ pub open spec fn spec_is_tokens_committed(
     }
 }
 
-/// `Mount(q)` is enabled.
+/// `Lose(q)` is enabled.
+pub open spec fn spec_lose_guard(pre: Requests, q: RequestId) -> bool {
+    &&& pre.engine_alive_spec()
+    &&& pre.records_spec().dom().contains(q)
+    &&& pre.records_spec()[q].state == RecordState::Running
+    &&& pre.records_spec()[q].mounted
+}
+
+/// `Preempt(q)` is enabled.
 pub open spec fn spec_preempt_guard(pre: Requests, q: RequestId) -> bool {
     &&& pre.engine_alive_spec()
     &&& pre.records_spec().dom().contains(q)
@@ -2958,6 +3030,14 @@ pub open spec fn spec_take(pre: Requests, post: Requests, input: Input) -> bool 
             if spec_preempt_guard(pre, request) {
                 &&& spec_preempt(pre, post, request)
                 &&& spec_emits(pre, post, Output::Preempted { request, pos: pre.records_spec()[request].rec_pos })
+            } else {
+                spec_refused(pre, post)
+            }
+        }
+        Input::Lose { request } => {
+            if spec_lose_guard(pre, request) {
+                &&& spec_lose(pre, post, request)
+                &&& spec_emits(pre, post, Output::Lost { request, pos: pre.records_spec()[request].rec_pos })
             } else {
                 spec_refused(pre, post)
             }
@@ -4026,6 +4106,47 @@ impl Requests {
         }
     }
 
+    fn take_lose(&mut self, request: RequestId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            spec_take(*old(self), *final(self), Input::Lose { request }),
+    {
+        if !self.engine_alive {
+            self.reject("engine not alive");
+            return;
+        }
+        let (pos, found) = self.records.find_pos(request);
+        if !found {
+            self.reject("unknown request");
+            return;
+        }
+        if !matches!(self.records.entries[pos].1.state, RecordState::Running)
+            || !self.records.entries[pos].1.mounted
+        {
+            self.reject("request is not mounted and running");
+            return;
+        }
+        let rec_pos = self.records.entries[pos].1.rec_pos;
+
+        // The steps in flight are dropped with the group that computed them; the record keeps
+        // the positions it committed.
+        if self.loss_count < u64::MAX {
+            self.loss_count = self.loss_count + 1;
+        }
+        self.records.entries[pos].1.mounted = false;
+        self.records.entries[pos].1.ctx_committed = 0;
+        self.records.entries[pos].1.steps = Vec::new();
+        self.emit(Output::Lost { request, pos: rec_pos });
+        proof {
+            RecordMap::lemma_update_at_preserves_map(&old(self).records, &self.records, pos as int);
+            assert(spec_lose(*old(self), *self, request));
+            lemma_requests_next_preserves_inv(*old(self), *self);
+            assert(self.wf());
+        }
+    }
+
     fn take_forget(&mut self, request: RequestId)
         requires
             old(self).inv(),
@@ -4236,6 +4357,7 @@ impl Machine for Requests {
             } => self.take_record_finish(request, named_outputs),
             Input::Discard { request } => self.take_discard(request),
             Input::Preempt { request } => self.take_preempt(request),
+            Input::Lose { request } => self.take_lose(request),
             Input::Forget { request } => self.take_forget(request),
             Input::LoseEngine => self.take_lose_engine(),
             Input::RestartEngine => self.take_restart_engine(),
@@ -4312,6 +4434,7 @@ impl Clone for Input {
             },
             Self::Discard { request } => Self::Discard { request: *request },
             Self::Preempt { request } => Self::Preempt { request: *request },
+            Self::Lose { request } => Self::Lose { request: *request },
             Self::Forget { request } => Self::Forget { request: *request },
             Self::LoseEngine => Self::LoseEngine,
             Self::RestartEngine => Self::RestartEngine,
@@ -4377,6 +4500,10 @@ impl Clone for Output {
                 pos: *pos,
             },
             Self::Preempted { request, pos } => Self::Preempted {
+                request: *request,
+                pos: *pos,
+            },
+            Self::Lost { request, pos } => Self::Lost {
                 request: *request,
                 pos: *pos,
             },

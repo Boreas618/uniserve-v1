@@ -1012,10 +1012,11 @@ THEOREM StepMove ==
 
 
 -----------------------------------------------------------------------------
-(* Fault: the steps in flight are lost. A request whose overwritten value  *)
-(* a lost step settled starts again; every other one keeps its committed   *)
-(* positions: its positions past them are dropped (FaultTabOK) and so is   *)
-(* what its private positions hold past them (FaultPvalOK).                *)
+(* Fault(g): the steps in flight on group g are lost. A request of the    *)
+(* group whose overwritten value a lost step settled starts again; every   *)
+(* other one of it keeps its committed positions: its positions past them  *)
+(* are dropped (FaultTabOK) and so is what its private positions hold past *)
+(* them (FaultPvalOK). A request of another group is untouched.           *)
 
 FaultTabOK(r) ==
     \A c \in Contexts, k \in Indices :
@@ -1245,11 +1246,11 @@ LEMMA FaultKept ==
        DEF RInv, RunI
 
 THEOREM StepFault ==
-  ASSUME IndInv, Fault
+  ASSUME IndInv, NEW g \in Groups, Fault(g)
   PROVE  IndInv'
   <1>0. TypeInv /\ CatalogInv
     BY DEF IndInv
-  <1> DEFINE lost == {x \in Requests : steps[x] # <<>> /\ phase[x] = "running"}
+  <1> DEFINE lost == {x \in Requests : steps[x] # <<>> /\ phase[x] = "running" /\ grp[x] = g}
              invalid == {x \in lost : Ran(x) # {} /\ Overwritten # {}}
              kept == lost \ invalid
              past(x, c, k) == x \in kept /\ c \in Appended /\ (k - 1) * B >= n[x]
@@ -1277,7 +1278,7 @@ THEOREM StepFault ==
         /\ steps' = [x \in Requests |-> IF x \in lost THEN <<>> ELSE steps[x]]
     BY <1>a DEF Fault
   <1>4. \A x \in Requests :
-          /\ x \in lost <=> (steps[x] # <<>> /\ phase[x] = "running")
+          /\ x \in lost <=> (steps[x] # <<>> /\ phase[x] = "running" /\ grp[x] = g)
           /\ x \in invalid <=> (x \in lost /\ Ran(x) # {} /\ Overwritten # {})
           /\ x \in kept <=> (x \in lost /\ x \notin invalid)
     OBVIOUS

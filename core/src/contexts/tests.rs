@@ -625,18 +625,47 @@ fn learned_binds_or_adds_a_block_and_reclaim_refuses_a_held_one() {
     assert!(refused(&take(&mut m, Input::Reclaim { block: 99 })));
 }
 
+/// A fault loses the steps in flight on its group only: a request of another group keeps its
+/// steps and positions.
+#[test]
+fn a_fault_of_one_group_leaves_another_groups_requests_untouched() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 2);
+    let a = add(&mut m, 0, vec![1, 2, 3, 4, 5]);
+    admit_request(&mut m, a);
+    let b = add(&mut m, 1, vec![1, 2, 3, 4, 5]);
+    admit_request(&mut m, b);
+    let top = pick(&mut m, a, 2);
+    place(&mut m, a, top);
+    let top = pick(&mut m, b, 2);
+    place(&mut m, b, top);
+    let spared = m.requests()[b].clone();
+
+    match take(&mut m, Input::Fault { group: 0 }).as_slice() {
+        [Output::FaultRecovered { reset, kept, .. }] => {
+            assert!(reset.is_empty());
+            assert_eq!(kept, &[a]);
+        }
+        other => panic!("expected FaultRecovered, got {other:?}"),
+    }
+    assert_eq!(m.in_flight(a), 0);
+    assert_eq!(m.requests()[b], spared);
+
+    // With no step in flight on group 0 any more, its fault is refused.
+    assert!(refused(&take(&mut m, Input::Fault { group: 0 })));
+}
+
 #[test]
 fn fault_keeps_appended_positions_and_restarts_a_written_overwritten_value() {
     // Appended contexts only: a lost step costs the request nothing it committed.
     let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
-    assert!(refused(&take(&mut m, Input::Fault)));
+    assert!(refused(&take(&mut m, Input::Fault { group: 0 })));
     let a = add(&mut m, 0, vec![1, 2, 3, 4, 5]);
     admit_request(&mut m, a);
     step(&mut m, a, 2, Vec::new());
     let top = pick(&mut m, a, 2);
     place(&mut m, a, top);
     forward(&mut m, a, Vec::new());
-    match take(&mut m, Input::Fault).as_slice() {
+    match take(&mut m, Input::Fault { group: 0 }).as_slice() {
         [
             Output::FaultRecovered {
                 reset,
@@ -665,7 +694,7 @@ fn fault_keeps_appended_positions_and_restarts_a_written_overwritten_value() {
     let landed = commit(&mut m, a, vec![1]);
     assert_eq!(landed.published.len(), 2);
     pick(&mut m, a, 1);
-    take(&mut m, Input::Fault);
+    take(&mut m, Input::Fault { group: 0 });
     assert_eq!(
         (m.requests()[a].state, m.requests()[a].n),
         (RequestState::Running, 2)
@@ -676,7 +705,7 @@ fn fault_keeps_appended_positions_and_restarts_a_written_overwritten_value() {
     let top = pick(&mut m, a, 1);
     place(&mut m, a, top);
     forward(&mut m, a, Vec::new());
-    match take(&mut m, Input::Fault).as_slice() {
+    match take(&mut m, Input::Fault { group: 0 }).as_slice() {
         [Output::FaultRecovered { reset, kept, .. }] => {
             assert_eq!(reset, &[a]);
             assert!(kept.is_empty());

@@ -18,6 +18,7 @@ NoReplaced == "replaced" \notin seen          \* the declaration changes
 NoReplacedAdmitted == "replacedAdmitted" \notin seen \* a request that generated under the old declaration is admitted under the new one
 NoMovedCommit == "movedCommit" \notin seen    \* a request moved with positions commits a step after it
 NoFaultCommit == "faultCommit" \notin seen    \* a request that kept its positions over a lost step commits after it
+NoFaultSpared == "faultSpared" \notin seen    \* a fault of one group leaves a request of another group with its steps in flight
 NoOverlapped == "overlapped" \notin seen      \* a step is given while another is in flight
 NoBehind == "behind" \notin seen              \* a step runs from progress behind the bound its reservation assumed
 NoLandedBehind == "landedBehind" \notin seen  \* a step lands while the one behind it already ran
