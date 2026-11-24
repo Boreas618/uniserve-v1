@@ -5,8 +5,9 @@ name: Nightly GPU suites
 # process under compute-sanitizer's memcheck (`just test-python-sanitizer`),
 # so that code assuming an optional derived state is present fails there first.
 # The runner host provides what the README's requirements name: the driver,
-# NCCL and CUPTI on the default loader path, FFmpeg 8.1 through pkg-config, the
-# CUDA toolkit and cuDNN NVIDIA's packages register, and rustup. The cases
+# NCCL and CUPTI on the default loader path, the CUDA toolkit and cuDNN NVIDIA's
+# packages register, rustup, and nasm for the media component's build, which
+# the environment installs (`--extra media`) for the video cases. The cases
 # serve released checkpoints by Hugging Face repository and pinned revision
 # from the runner's Hugging Face cache (docs/testing.md).
 
@@ -36,7 +37,7 @@ jobs:
       - run: rustup toolchain install
       - uses: astral-sh/setup-uv@v6
       - uses: extractions/setup-just@v2
-      - run: uv sync --locked --extra dev --extra test --extra gpu
+      - run: uv sync --locked --extra dev --extra test --extra gpu --extra media
       - run: uv sync --locked --project backends/compile/python
       - run: just e2e="$E2E" ${{ matrix.suite }}
       - uses: actions/upload-artifact@v4
