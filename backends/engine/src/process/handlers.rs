@@ -105,16 +105,51 @@ impl SharedContext {
     }
 }
 
+/// The cursor number the engine reads the exported series through for
+/// [`ObservationObject::stats_snapshot`], beyond those a handler numbers its own cursors with.
+const METRICS_CURSOR: u32 = u32::MAX;
+
+impl SharedContext {
+    /// Every row of the series the deployment exports at `/metrics`: the rows a daemon of an
+    /// interface before `proto::METRICS` handed with the request, else those of a cursor over
+    /// the daemon's `metrics` table, read to its end; none for a request that reads no table.
+    fn exported(&self) -> evoserve::Result<Vec<u8>> {
+        let ctx = self.context.load();
+        if !ctx.stats_json.is_empty() || ctx.fetch.is_none() {
+            return Ok(ctx.stats_json.clone());
+        }
+
+        // Each batch is a JSON array of rows; the rows of every batch form one array.
+        let mut rows = vec![b'['];
+        loop {
+            let batch = self.fetch("metrics", METRICS_CURSOR, &[])?;
+            let inner = batch
+                .strip_prefix(b"[")
+                .and_then(|batch| batch.strip_suffix(b"]"))
+                .ok_or_else(|| evoserve::Error::new("a batch of rows is not a JSON array"))?;
+            if inner.is_empty() {
+                break;
+            }
+            if rows.len() > 1 {
+                rows.push(b',');
+            }
+            rows.extend_from_slice(inner);
+        }
+        rows.push(b']');
+        Ok(rows)
+    }
+}
+
 impl ObservationObject for SharedContext {
     fn stats_snapshot(&self, names: &[String]) -> evoserve::Result<Vec<u8>> {
-        let ctx = self.context.load();
-        if ctx.stats_json.is_empty() {
+        let exported = self.exported()?;
+        if exported.is_empty() {
             return Ok(b"[]".to_vec());
         }
         if names.is_empty() {
-            return Ok(ctx.stats_json.clone());
+            return Ok(exported);
         }
-        Ok(filter_stats_json(&ctx.stats_json, names))
+        Ok(filter_stats_json(&exported, names))
     }
 
     fn fetch_stats(&self, cursor: u32, names: &[String]) -> evoserve::Result<Vec<u8>> {

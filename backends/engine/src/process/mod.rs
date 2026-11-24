@@ -727,33 +727,13 @@ fn install_term_signal(inbox: Sender<Input>) -> Option<TermSignalGuard> {
 
 /// What the daemon is handed for the subscription `request`, which the handler at `key` accepted
 /// from the connection's first `consumed` bytes: the subscription's head, which the daemon writes
-/// at once, and the subscription it notifies of each batch of events (`Notify`). On a connection
-/// agreed on a version of the engine interface before subscriptions (`proto::SUBSCRIPTIONS`),
-/// whose daemon notifies none, the request is answered `501`.
+/// at once, and the subscription it notifies of each batch of events (`Notify`).
 fn subscribed(
     consumed: usize,
     key: String,
     request: evoserve::request::Request,
-    agreed: proto::Version,
 ) -> Result<wire::HandledBytes> {
     let consumed = u64::try_from(consumed).unwrap_or(u64::MAX);
-    if agreed.0 < proto::SUBSCRIPTIONS {
-        return Ok(wire::HandledBytes {
-            need_more: false,
-            need_bytes: 0,
-            consumed,
-            response: handlers::http_error_response(
-                501,
-                "unsupported_action",
-                "this deployment's daemon does not stream events",
-                false,
-            ),
-            close_after: false,
-            compute: None,
-            subscription: None,
-            job: None,
-        });
-    }
     let Some(evoserve::request::Action::Subscribe { head, after, kinds }) = request.action() else {
         bail!("a subscription's request asks no subscription");
     };
@@ -1224,7 +1204,7 @@ impl MainProcess {
     /// the engine-hosted wasm `Handler` (`evoserve-builtins` + optional deployment module), lowers
     /// compute requests via `ChatEngine`, routes them through the deployment's wasm `Schedule`,
     /// and returns either an immediate wire reply or a [`wire::ComputeTask`] for `Leader::submit`.
-    fn handle_bytes(&mut self, front: usize, mut req: wire::HandleBytes) {
+    fn handle_bytes(&mut self, front: usize, req: wire::HandleBytes) {
         let handlers = Arc::clone(&self.handlers);
         let router_slot = Arc::clone(&self.router);
         let (builtins, package) = (self.options.builtins.clone(), self.options.package.clone());
@@ -1239,27 +1219,27 @@ impl MainProcess {
         let agreed = self.agreed;
         let arrived_at = registry::clock::now();
 
-        let is_observability =
-            req.is_admin || !req.stats_json.is_empty() || !req.events_json.is_empty();
+        // An admin request, or a `/metrics` request whose rows a daemon of an interface before
+        // `proto::METRICS` handed with it, runs on the admin worker.
+        let is_observability = req.is_admin || !req.stats_json.is_empty();
         // A statement executes in the statements' pool, apart from the admin worker.
         let is_query = req.is_admin
             && handlers::request_target(&req.input).is_some_and(|path| path == "/admin/query");
         // The id the command's response names: the `HandleBytes`' own until its handler fetches,
         // then that of the `FetchResponse` that answered the handler's last fetch.
         let reply_to = Arc::new(AtomicU64::new(req.id));
-        // An admin request's handler reads the store's tables from the daemon a message of rows
-        // at a time: each fetch reports a `Fetch` as the response to the command `reply_to`
-        // names, waits on the handler's thread for the `FetchResponse` that answers it, and makes
-        // that response the command the handler's next response answers.
+        // A request's handler reads the store's tables from the daemon a message of rows at a
+        // time, the ones its listener admits (the daemon refuses the others): each fetch reports
+        // a `Fetch` as the response to the command `reply_to` names, waits on the handler's
+        // thread for the `FetchResponse` that answers it, and makes that response the command
+        // the handler's next response answers.
         #[expect(
             clippy::type_complexity,
             reason = "the callable `HandlerContext::fetch` holds"
         )]
         let fetch: Option<
             Arc<dyn Fn(&str, u32, &[String]) -> std::result::Result<Vec<u8>, String> + Send + Sync>,
-        > = if !req.is_admin {
-            None
-        } else if agreed.0 >= proto::FETCH {
+        > = {
             let fetches = Arc::clone(&self.fetches);
             let control = self.completed.0.clone();
             let reply_to = Arc::clone(&reply_to);
@@ -1295,29 +1275,6 @@ impl MainProcess {
                     }
                 },
             ))
-        } else {
-            // A daemon of an earlier interface hands the tables whole within the request: each
-            // cursor's first fetch reads the rows its filter admits, and its next none.
-            let stats = std::mem::take(&mut req.stats_json);
-            let events = std::mem::take(&mut req.events_json);
-            let read = std::sync::Mutex::new(std::collections::BTreeSet::new());
-            Some(Arc::new(
-                move |table: &str, cursor: u32, filter: &[String]| {
-                    let rows = match table {
-                        "stats" => &stats,
-                        "events" => &events,
-                        other => return Err(format!("the request carries no table `{other}`")),
-                    };
-                    if !service::lock(&read).insert(cursor) || rows.is_empty() {
-                        return Ok(b"[]".to_vec());
-                    }
-                    Ok(match (table, filter.is_empty()) {
-                        (_, true) => rows.clone(),
-                        ("stats", false) => handlers::filter_stats_json(rows, filter),
-                        _ => handlers::filter_events_json(rows, filter, 0, 0),
-                    })
-                },
-            ))
         };
         let job_reply_to = Arc::clone(&reply_to);
         let job: Job = Box::new(move || {
@@ -1326,7 +1283,7 @@ impl MainProcess {
                     models: req.models,
                     capabilities: req.capabilities,
                     stats_json: req.stats_json,
-                    events_json: req.events_json,
+                    events_json: Vec::new(),
                     fetch,
                     generation_config: chat.generation_config().to_vec(),
                 };
@@ -1517,21 +1474,7 @@ impl MainProcess {
                                 message: "action is not supported on this engine".to_owned(),
                                 param: None,
                             }),
-                        }
-                        .and_then(|choices| {
-                            // A daemon of an earlier interface computes one choice per response.
-                            if choices.len() > 1 && agreed.0 < proto::CHOICES {
-                                return Err(evoserve::handler::Failure {
-                                    status: 501,
-                                    code: "unsupported_action".to_owned(),
-                                    message: "this deployment's daemon computes one choice per \
-                                              response"
-                                        .to_owned(),
-                                    param: Some("prompt".to_owned()),
-                                });
-                            }
-                            Ok(choices)
-                        });
+                        };
                         let mut choices = match lowered {
                             Ok(choices) => choices.into_iter(),
                             Err(failure) => {
@@ -1627,7 +1570,7 @@ impl MainProcess {
                         consumed,
                         key,
                         request,
-                    } => subscribed(consumed, key, request, agreed)?,
+                    } => subscribed(consumed, key, request)?,
                 };
                 Ok(Some(wire::operated::Reports::HandledBytes(handled)))
             })();
@@ -3679,7 +3622,6 @@ impl MainProcess {
                 connection = req.connection,
                 input_len = req.input.len(),
                 stats_len = req.stats_json.len(),
-                events_len = req.events_json.len(),
                 slots = req.slots.len(),
                 "an engine command (HandleBytes)"
             ),

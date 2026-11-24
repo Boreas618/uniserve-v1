@@ -88,13 +88,11 @@ pub mod process {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(IMAGE, UPDATE_TAGS);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, METRICS);
 
 /// The version of the engine interface whose records name no engine package: a daemon starts
 /// every engine from its own image, so an epoch's module set, its launch and the configuration it
-/// hands a successor state no `engine` and no `worker_config.engine` or `engine_revision`. The
-/// change removed fields a receiver of an earlier version's record refuses, so this version is the
-/// window's oldest as well as its newest.
+/// hands a successor state no `engine` and no `worker_config.engine` or `engine_revision`.
 pub const IMAGE: u32 = 16;
 
 /// The version of the engine interface in which a compute response has several choices, each an
@@ -182,6 +180,18 @@ pub const CONNECTIONS: u32 = 26;
 /// on an earlier version states no update (0), and its reports are taken as the update's in
 /// flight.
 pub const UPDATE_TAGS: u32 = 27;
+
+// NAME-PENDING: `METRICS`.
+/// The version of the engine interface in which the daemon hands a `HandleBytes` no rows of its
+/// observation store and reads none of its request: the handler of every request reads what it
+/// needs through cursors (`Fetch`), over the tables the request's listener admits (`stats` and
+/// `events` on the admin socket, `metrics`, the series the deployment exports at `/metrics`, on
+/// every listener). On a connection that agreed on an earlier version the daemon hands a request
+/// whose target is `/metrics` the exported series (`HandleBytes::stats_json`).
+///
+/// The window's oldest version is [`FETCH`]: no release serves an engine of an earlier one, so
+/// the store's rows never cross whole within a request (`HandleBytes::events_json`, reserved).
+pub const METRICS: u32 = 29;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the

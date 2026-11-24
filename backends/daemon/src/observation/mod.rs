@@ -273,7 +273,8 @@ impl Store {
     /// names (every metric when empty) hold now, in the schema of [`Self::stats_snapshot_json`];
     /// over `events`, the events of the kinds `filter` names (every kind when empty) appended up
     /// to now and the spans the deployment's processes hold now when those kinds admit spans, in
-    /// the schema of [`Self::events_snapshot_json`].
+    /// the schema of [`Self::events_snapshot_json`]; over `metrics`, the series the deployment
+    /// exports at `/metrics`, as [`Self::prometheus_snapshot_json`] states them (`filter` unread).
     ///
     /// # Errors
     ///
@@ -301,8 +302,9 @@ impl Store {
                     spans,
                 ))
             }
+            "metrics" => Ok(Cursor::metrics(Arc::clone(&self.core))),
             other => Err(format!(
-                "the observation store holds no table `{other}` (`stats` or `events`)"
+                "the observation store holds no table `{other}` (`stats`, `events` or `metrics`)"
             )),
         }
     }

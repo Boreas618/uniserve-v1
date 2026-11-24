@@ -812,30 +812,52 @@ fn a_statement_waiting_for_its_rows_delays_neither_metrics_nor_another_statement
         _ => None,
     });
 
-    // A scrape and another statement are answered meanwhile.
+    // A scrape and another statement are answered meanwhile. The scrape reads the exported
+    // series through a cursor over `metrics`, which the daemon answers with its rows, then none.
     let rows = br#"[{"time":1795678971000000000,"name":"request_success_total","instrument":"counter","labels":{},"value":12.0,"histogram":null,"revision":1}]"#;
     handle_bytes(
         &mut requests,
         2,
         "GET /metrics HTTP/1.1\r\nhost: local\r\n\r\n",
         false,
-        rows,
+        b"",
     );
     handle_bytes(&mut requests, 3, &statement("SELECT 1"), true, b"");
+    let fetched = |requests: &mut Connection, id: u64, correlation_id: u64, rows: &[u8]| {
+        requests
+            .deliver(&wire::ToEngine {
+                kind: Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(wire::engine_command::Kind::FetchResponse(
+                        wire::FetchResponse {
+                            id,
+                            correlation_id,
+                            rows: rows.to_vec(),
+                            error: String::new(),
+                        },
+                    )),
+                })),
+            })
+            .unwrap();
+    };
     let mut answered = std::collections::BTreeMap::new();
     while answered.len() < 2 {
-        let (id, handled) = until(&mut requests, LONG, |kind| match kind {
-            from_engine::Kind::Operated(operated) if operated.id == 2 || operated.id == 3 => {
-                match operated.reports {
-                    Some(wire::operated::Reports::HandledBytes(handled)) => {
-                        Some((operated.id, handled))
-                    }
-                    other => panic!("command {} was answered {other:?}", operated.id),
-                }
+        let (id, reports) = until(&mut requests, LONG, |kind| match kind {
+            from_engine::Kind::Operated(operated) if [2, 3, 5, 6].contains(&operated.id) => {
+                Some((operated.id, operated.reports))
             }
             _ => None,
         });
-        answered.insert(id, response(handled));
+        match (id, reports) {
+            (2, Some(wire::operated::Reports::Fetch(fetch))) => {
+                assert_eq!(fetch.table, "metrics");
+                fetched(&mut requests, 5, 2, rows);
+            }
+            (5, Some(wire::operated::Reports::Fetch(_))) => fetched(&mut requests, 6, 5, b"[]"),
+            (6 | 3, Some(wire::operated::Reports::HandledBytes(handled))) => {
+                answered.insert(if id == 6 { 2 } else { 3 }, response(handled));
+            }
+            (id, other) => panic!("command {id} was answered {other:?}"),
+        }
     }
     assert!(
         answered[&2].contains("request_success_total 12"),

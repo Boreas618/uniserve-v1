@@ -88,16 +88,16 @@ pub enum EngineOp {
         groups: std::collections::BTreeMap<String, f64>,
     },
     /// Forwards raw connection bytes to the engine's wasm protocol `Handler`. `store` is the
-    /// observation store whose `stats` the handler fetches through cursors (`wire::Fetch`), on
-    /// a connection whose agreed version is `proto::FETCH` or later; `None` for a request that
-    /// reads none, whose handler's fetches fail.
+    /// observation store whose tables the handler fetches through cursors (`wire::Fetch`): the
+    /// ones the request's listener admits ([`readable`]); `None` for a daemon that holds no
+    /// store, whose handler's fetches fail. `stats_json` carries the exported series with a
+    /// `/metrics` request on a connection whose agreed version is before `proto::METRICS`.
     HandleBytes {
         connection: u64,
         input: Vec<u8>,
         models: Vec<String>,
         capabilities: Vec<u8>,
         stats_json: Vec<u8>,
-        events_json: Vec<u8>,
         slots: Vec<wire::ReplicaSlot>,
         is_admin: bool,
         api_key: Option<String>,
@@ -1131,7 +1131,6 @@ impl EngineClient {
                 models,
                 capabilities,
                 stats_json,
-                events_json,
                 slots,
                 is_admin,
                 api_key,
@@ -1146,7 +1145,6 @@ impl EngineClient {
                     models,
                     capabilities,
                     stats_json,
-                    events_json,
                     slots,
                     is_admin,
                     api_key,
@@ -1194,15 +1192,12 @@ impl EngineClient {
         handle: wire::HandleBytes,
         store: Option<Store>,
     ) -> Result<EngineReply, String> {
-        let may_fetch = handle.is_admin;
+        // Every handler may fetch: the exchange runs to the handler's response on a task of its
+        // own, so a caller that stops waiting never leaves the handler waiting for a fetch.
         let exchange = fetch_session(Arc::clone(&self.shared), handle, store);
-        let response = if may_fetch {
-            tokio::spawn(exchange).await.map_err(|error| {
-                format!("the request's exchange with its handler ended: {error}")
-            })??
-        } else {
-            exchange.await?
-        };
+        let response = tokio::spawn(exchange)
+            .await
+            .map_err(|error| format!("the request's exchange with its handler ended: {error}"))??;
         match response {
             Some(wire::operated::Reports::HandledBytes(handled)) => Ok(EngineReply::HandledBytes {
                 need_more: handled.need_more,
@@ -1762,7 +1757,8 @@ impl Drop for EngineClient {
 /// Hands `handle` to the engine's handler and answers each `Fetch` the handler reports with the
 /// next rows of its cursor over `store` (declared at its first fetch), a batch of at most
 /// `proto::FETCH_MAX_BYTES`, until the handler responds otherwise, and returns that response.
-/// Without a store, each fetch is answered with why it reads nothing.
+/// A fetch of a table the request's listener does not admit ([`readable`]), and each fetch
+/// without a store, is answered with why it reads nothing.
 ///
 /// A batch is read on a blocking thread: a cursor takes the store's lock for each series it
 /// reads, and writes as many rows as the batch holds.
@@ -1778,6 +1774,7 @@ async fn fetch_session(
     // The command whose response the handler's next fetch is: the `HandleBytes`, then each
     // `FetchResponse`.
     let mut correlation_id = 0;
+    let admin = handle.is_admin;
     let response = shared
         .ask(|id| {
             correlation_id = id;
@@ -1793,6 +1790,10 @@ async fn fetch_session(
     loop {
         let declared = match (&store, cursors.remove(&fetch.cursor)) {
             (_, Some(cursor)) => Ok(cursor),
+            _ if !readable(&fetch.table, admin) => Err(format!(
+                "a request on this listener reads no table `{}`",
+                fetch.table
+            )),
             (Some(store), None) => store.cursor(&fetch.table, &fetch.names).await,
             (None, None) => Err("this request reads no observation store".to_owned()),
         };
@@ -1826,6 +1827,13 @@ async fn fetch_session(
             other => return Ok(other),
         }
     }
+}
+
+/// Whether a request's handler reads `table` of the observation store: the series the deployment
+/// exports at `/metrics` (`metrics`) on every listener, and every table on the admin socket
+/// (`admin`), which only the deployment's operator reaches.
+fn readable(table: &str, admin: bool) -> bool {
+    admin || table == "metrics"
 }
 
 fn unexpected(command: &str, reports: Response) -> String {
@@ -3003,7 +3011,6 @@ mod tests {
             models: Vec::new(),
             capabilities: Vec::new(),
             stats_json,
-            events_json: Vec::new(),
             slots: Vec::new(),
             is_admin: true,
             api_key: None,
@@ -3155,7 +3162,6 @@ mod tests {
             models: Vec::new(),
             capabilities: Vec::new(),
             stats_json: Vec::new(),
-            events_json: Vec::new(),
             slots: Vec::new(),
             is_admin: true,
             api_key: None,
@@ -3197,6 +3203,106 @@ mod tests {
             })
             .collect();
         assert_eq!(sequence, ["0", "1", "2"]);
+    }
+
+    /// A request accepted on the client listener reads the series the deployment exports at
+    /// `/metrics` through a cursor over `metrics`, and no other table of the store: its fetch of
+    /// `stats` or `events` is answered with why it reads none.
+    #[tokio::test]
+    async fn a_client_request_s_handler_reads_the_exported_series_and_no_other_table() {
+        let supervision = Supervision::serve(|_| Ok(()));
+        let (client, mut engine) = linked(supervised(7, &supervision));
+        let store = Store::new(
+            Arc::new(crate::observation::System),
+            crate::observation::Retention::default(),
+        )
+        .unwrap();
+        store
+            .add("requests_total", &Default::default(), 1, 3.0)
+            .unwrap();
+
+        // Each fetch's response: the rows, and the error.
+        let answering = std::thread::spawn(move || {
+            let receive = |engine: &mut Connection| {
+                let (frame, _) = engine.recv_next_with::<wire::ToEngine>().unwrap();
+                let Some(to_engine::Kind::Engine(wire::EngineCommand { kind: Some(kind) })) =
+                    frame.kind
+                else {
+                    panic!("the engine receives an engine command, not {frame:?}");
+                };
+                kind
+            };
+            let respond = |engine: &mut Connection, id: u64, reports| {
+                engine
+                    .deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Operated(wire::Operated {
+                            id,
+                            error: String::new(),
+                            reports: Some(reports),
+                        })),
+                    })
+                    .unwrap();
+            };
+
+            let wire::engine_command::Kind::HandleBytes(handle) = receive(&mut engine) else {
+                panic!("the engine receives the request first");
+            };
+            let mut asked = handle.id;
+            let mut answers = Vec::new();
+            for (cursor, table) in [(0, "stats"), (1, "events"), (2, "metrics")] {
+                let fetch = wire::Fetch {
+                    cursor,
+                    names: Vec::new(),
+                    table: table.to_owned(),
+                };
+                respond(&mut engine, asked, wire::operated::Reports::Fetch(fetch));
+                let wire::engine_command::Kind::FetchResponse(response) = receive(&mut engine)
+                else {
+                    panic!("a fetch is answered");
+                };
+                asked = response.id;
+                answers.push((response.rows, response.error));
+            }
+            let handled = wire::HandledBytes::default();
+            respond(
+                &mut engine,
+                asked,
+                wire::operated::Reports::HandledBytes(handled),
+            );
+            answers
+        });
+
+        client
+            .operate(EngineOp::HandleBytes {
+                connection: 1,
+                input: b"GET /metrics HTTP/1.1\r\n\r\n".to_vec(),
+                models: Vec::new(),
+                capabilities: Vec::new(),
+                stats_json: Vec::new(),
+                slots: Vec::new(),
+                is_admin: false,
+                api_key: None,
+                max_request_body: 0,
+                max_request_head: 0,
+                store: Some(store),
+            })
+            .await
+            .expect("the request is answered");
+        let answers = tokio::task::spawn_blocking(move || answering.join().unwrap())
+            .await
+            .unwrap();
+
+        for (rows, error) in &answers[..2] {
+            assert!(rows.is_empty(), "{rows:?}");
+            assert!(error.contains("reads no table"), "{error}");
+        }
+        let (rows, error) = &answers[2];
+        assert_eq!(error, "");
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(rows).unwrap();
+        assert!(
+            rows.iter().any(|row| row["name"] == "requests_total"),
+            "{rows:?}"
+        );
     }
 
     /// A response longer than a message arrives as its parts, then the `Operated` holding the
@@ -3248,7 +3354,6 @@ mod tests {
                 models: Vec::new(),
                 capabilities: Vec::new(),
                 stats_json: Vec::new(),
-                events_json: Vec::new(),
                 slots: Vec::new(),
                 is_admin: false,
                 api_key: None,
