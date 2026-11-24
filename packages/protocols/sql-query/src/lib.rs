@@ -115,10 +115,7 @@ fn wants_event_stream(req: &http::Request) -> bool {
 /// The head of a subscription's response: an event stream whose messages are the chunks of a
 /// chunked body (RFC 9112, section 7.1), since the stream has no length.
 fn event_stream_head() -> Vec<u8> {
-    http::Response::new(200)
-        .header("content-type", "text/event-stream")
-        .header("cache-control", "no-cache")
-        .to_http1_stream_head()
+    http::sse::head().to_http1_stream_head()
 }
 
 /// The extra field of a subscription's request that keeps its statement.
@@ -177,9 +174,10 @@ pub fn notify(request: &Request, snapshot: &Snapshot) -> evoserve::handler::Resp
     match rows {
         Ok(rows) if rows.is_empty() => evoserve::handler::Response::more(Vec::new()),
         Ok(rows) => {
-            // A JSON text holds no raw line break, so the rows are one `data:` line.
-            let message = format!("id: {last}\ndata: {}\n\n", Value::Array(rows));
-            evoserve::handler::Response::more(http::encode_chunk(message.as_bytes()))
+            let mut message = Vec::new();
+            let rows = Value::Array(rows).to_string();
+            http::sse::event(&mut message, None, Some(&last.to_string()), rows.as_bytes());
+            evoserve::handler::Response::more(http::encode_chunk(&message))
         }
         Err(error) => notify_failed(&error),
     }
@@ -189,8 +187,14 @@ pub fn notify(request: &Request, snapshot: &Snapshot) -> evoserve::handler::Resp
 /// `data:` is the error document, then the body's last chunk.
 fn notify_failed(error: &str) -> evoserve::handler::Response {
     let document = json!({ "error": { "code": "sql_error", "message": error } });
-    let message = format!("event: error\ndata: {document}\n\n");
-    let mut bytes = http::encode_chunk(message.as_bytes());
+    let mut message = Vec::new();
+    http::sse::event(
+        &mut message,
+        Some("error"),
+        None,
+        document.to_string().as_bytes(),
+    );
+    let mut bytes = http::encode_chunk(&message);
     bytes.extend_from_slice(http::FINAL_CHUNK);
 
     evoserve::handler::Response::finished(bytes)

@@ -418,6 +418,52 @@ pub mod http {
         out
     }
 
+    /// Server-sent events (HTML Living Standard, "Server-sent events"): the `text/event-stream`
+    /// a streamed response's chunks carry.
+    pub mod sse {
+        use super::Response;
+
+        /// The head of an event stream: `200`, `text/event-stream`, not to be cached.
+        pub fn head() -> Response {
+            Response::new(200)
+                .header("content-type", "text/event-stream")
+                .header("cache-control", "no-cache")
+        }
+
+        /// Appends one event to `body`: its `event:` name and `id:` when stated, then `data` as
+        /// one `data:` field per line of it (a `\r\n`, `\r` or `\n` ends a line), and the blank
+        /// line that dispatches it. A client joins the `data:` fields with line feeds, so any
+        /// `data` arrives whole.
+        pub fn event(body: &mut Vec<u8>, name: Option<&str>, id: Option<&str>, data: &[u8]) {
+            if let Some(name) = name {
+                body.extend_from_slice(format!("event: {name}\n").as_bytes());
+            }
+            if let Some(id) = id {
+                body.extend_from_slice(format!("id: {id}\n").as_bytes());
+            }
+
+            let mut rest = data;
+            loop {
+                let end = rest
+                    .iter()
+                    .position(|&byte| byte == b'\n' || byte == b'\r')
+                    .unwrap_or(rest.len());
+                body.extend_from_slice(b"data: ");
+                body.extend_from_slice(&rest[..end]);
+                body.push(b'\n');
+                if end == rest.len() {
+                    break;
+                }
+                let skip = match rest[end..] {
+                    [b'\r', b'\n', ..] => 2,
+                    _ => 1,
+                };
+                rest = &rest[end + skip..];
+            }
+            body.push(b'\n');
+        }
+    }
+
     /// Terminal zero-length HTTP/1.1 chunk frame.
     pub const FINAL_CHUNK: &[u8] = b"0\r\n\r\n";
 
@@ -857,5 +903,21 @@ mod tests {
                 .is_none()
         );
         assert!(parse_request(b"GET / HTTP/1.1\r\nBad Header: x\r\n\r\n").is_err());
+    }
+
+    #[test]
+    fn an_event_carries_each_line_of_its_data_in_a_field_of_its_own() {
+        use super::http::sse::event;
+
+        let mut body = Vec::new();
+        event(&mut body, None, None, b"{\"a\":1}");
+        assert_eq!(body, b"data: {\"a\":1}\n\n");
+
+        let mut body = Vec::new();
+        event(&mut body, Some("error"), Some("7"), b"one\ntwo\r\nthree");
+        assert_eq!(
+            body,
+            b"event: error\nid: 7\ndata: one\ndata: two\ndata: three\n\n"
+        );
     }
 }
