@@ -41,18 +41,6 @@ pub mod compute {
     pub use crate::sources::{Sources, Text};
 }
 
-pub mod error {
-    pub use crate::base::{Error, Result};
-}
-
-pub mod generation {
-    pub use crate::context::{Generation, has_build, set_build};
-}
-
-pub mod operand {
-    pub use crate::kernel::Operand;
-}
-
 pub mod packages {
     pub use crate::kernel::{Argument, Entered, Listed, Packages, enter};
 }
@@ -60,11 +48,6 @@ pub mod packages {
 pub mod profiler {
     pub use crate::base::Profiler;
     pub use crate::dispatch::{Range, enter, range};
-}
-
-pub mod registry {
-    pub use crate::dispatch::{begin_call, call, end_call};
-    pub use crate::kernel::{Args, Op, PACKAGE};
 }
 
 pub mod tolerance {
@@ -87,7 +70,7 @@ pub use context::{
     Context, ContextGuard, Generation, Group, Member, StepBarrier, clone_templates, has_build,
     retarget, set_build, set_sources,
 };
-pub use dispatch::{LOAD_ENTRY, begin_call, call, end_call, graph_break};
+pub use dispatch::{begin_call, call, end_call};
 pub use kernel::{
     Args, Argument, Arguments, CubinMetadata, Entry, Image, LaunchGrid, Listed, LoadCall,
     NativeCall, NativeEntry, NativeMetadata, Op, Operand, PACKAGE, Packages, Replacement,

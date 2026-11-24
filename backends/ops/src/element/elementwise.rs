@@ -63,7 +63,7 @@ use tensor::DType;
 use evoserve::primitives::{Binary, Unary};
 
 use crate::Op;
-use crate::operand::Operand;
+use crate::Operand;
 
 crate::listed_enumerations!(Unary, Binary);
 
