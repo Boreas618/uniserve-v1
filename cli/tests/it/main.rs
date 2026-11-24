@@ -5,5 +5,6 @@
 
 mod architecture;
 mod engine;
+mod media;
 mod nodes;
 mod readiness;

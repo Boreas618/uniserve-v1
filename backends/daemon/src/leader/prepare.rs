@@ -572,6 +572,16 @@ pub(crate) fn prepare_engine(
     };
     crate::config::refuse_foreign_options(stated, kind, label)?;
 
+    // A video deployment's requests are probed, encoded and muxed by the media component, which
+    // is installed apart from EvoServe (`service::program::MEDIA`): a deployment this host could
+    // not serve is refused at its start or update, naming how to install the component, rather
+    // than started to fail every request.
+    if kind == ModelKind::Video {
+        service::program::MEDIA
+            .locate()
+            .context("this host cannot serve a video deployment")?;
+    }
+
     let mut engine = crate::config::engine_config(config)?;
     if kind == ModelKind::Chat {
         engine.model.generation_limits.max_logprobs = u32::MAX;

@@ -316,7 +316,9 @@ fn error_response(error: Error) -> Response {
         Error::Invalid(message) => (ErrorKind::Invalid, message),
         Error::MissingCodec(codec) => (ErrorKind::MissingCodec, codec),
         Error::Codec(message) => (ErrorKind::Codec, message),
-        other @ Error::Io { .. } => (ErrorKind::Codec, other.to_string()),
+        // The child spawns no media component of its own, so it reports no `Missing`; both are
+        // the child's failure as the parent receives it.
+        other @ (Error::Io { .. } | Error::Missing(_)) => (ErrorKind::Codec, other.to_string()),
     };
     Response::Error { kind, message }
 }
@@ -983,14 +985,16 @@ impl Client {
         })
     }
 
-    /// Spawns `evoserve-media` discovered via `EVOSERVE_MEDIA_BIN`, as a sibling beside the
-    /// current executable, or on `PATH`.
+    /// Spawns the installed media component, found by `service::program::MEDIA`: the path
+    /// `EVOSERVE_MEDIA_BIN` names, else `evoserve-media` beside the current executable, else on
+    /// `PATH`.
     ///
     /// # Errors
     ///
-    /// As [`Client::spawn`].
-    pub fn spawn_sibling() -> Result<Self> {
-        let executable = discover_executable();
+    /// [`Error::Missing`] when the media component is not installed there, and otherwise as
+    /// [`Client::spawn`].
+    pub fn spawn_installed() -> Result<Self> {
+        let executable = service::program::MEDIA.locate().map_err(Error::Missing)?;
         Self::spawn(&executable)
     }
 
@@ -1514,8 +1518,9 @@ struct Pool {
 }
 
 impl SupervisedClient {
-    /// Creates a lazy supervisor that locates `evoserve-media` via `EVOSERVE_MEDIA_BIN`, as a
-    /// sibling beside the current executable, or on `PATH`.
+    /// Creates a lazy supervisor of the installed media component ([`Client::spawn_installed`]),
+    /// located each time it spawns a child: a call while the component is not installed fails
+    /// with [`Error::Missing`], and a later call finds it once it is installed.
     pub fn new() -> Self {
         Self::default()
     }
@@ -1551,7 +1556,7 @@ impl SupervisedClient {
     fn spawn_child(&self) -> Result<Client> {
         match &self.executable {
             Some(path) => Client::spawn(path),
-            None => Client::spawn_sibling(),
+            None => Client::spawn_installed(),
         }
     }
 
@@ -2015,14 +2020,6 @@ fn child_limits() -> io::Result<[(libc::__rlimit_resource_t, libc::rlimit); 2]> 
             },
         ),
     ])
-}
-
-fn discover_executable() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("evoserve-media")))
-        .filter(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from("evoserve-media"))
 }
 
 fn pcm_to_le_bytes(pcm: &[i16]) -> Vec<u8> {
