@@ -14,6 +14,13 @@
 //! starter blocks on that lock until the first serves or dies, and never waits by probing. A
 //! client reads the owner's record with [`running`]; the record carries the settings the server
 //! serves with.
+//!
+//! An owner that stops removes its record and its socket before it releases its ownership lock
+//! ([`SocketLock`]), so that no reader finds the record of a server that is gone; the lock may
+//! also outlive its owner's close for as long as a child the owner forked meanwhile has not yet
+//! executed (a lock belongs to the open file, which a fork shares). A held ownership lock without
+//! a record is therefore an owner that is stopping: [`running`] finds no server serving, and
+//! [`bind`] waits for the lock's release and takes the socket over.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
@@ -225,19 +232,33 @@ pub fn bind<S: DeserializeOwned>(socket: &Path) -> io::Result<Bound<S>> {
 
     let start = open_lock(&beside(socket, "start"))?;
     flock(&start, libc::LOCK_EX)?;
-    let Some((listener, lock)) = own(socket)? else {
+    loop {
+        if let Some((listener, lock)) = own(socket)? {
+            std::fs::set_permissions(socket, std::fs::Permissions::from_mode(PRIVATE_FILE))?;
+            return Ok(Bound::Owner {
+                listener,
+                starting: Starting {
+                    lock,
+                    _start: start,
+                },
+            });
+        }
         // The owner finished its start before this process took the start lock, so its record
-        // is published.
-        return read_published(socket).map(|record| Bound::Serving(Box::new(record)));
-    };
-    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(PRIVATE_FILE))?;
-    Ok(Bound::Owner {
-        listener,
-        starting: Starting {
-            lock,
-            _start: start,
-        },
-    })
+        // is published, unless the owner is stopping.
+        match read_published(socket) {
+            Ok(record) => return Ok(Bound::Serving(Box::new(record))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => released(socket)?,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Waits until no process holds the ownership lock of `socket`: its owner stopped, and every
+/// child it forked while it held the lock has executed or ended.
+fn released(socket: &Path) -> io::Result<()> {
+    let lock = open_lock(&beside(socket, "lock"))?;
+    flock(&lock, libc::LOCK_SH)?;
+    Ok(())
 }
 
 /// Binds the Unix socket `socket` as its owner, or finds that another process owns it.
@@ -302,7 +323,12 @@ pub fn running<S: DeserializeOwned>(socket: &Path) -> io::Result<Option<Readines
     if flock(&lock, libc::LOCK_SH | libc::LOCK_NB)? {
         return Ok(None);
     }
-    read_published(socket).map(Some)
+    match read_published(socket) {
+        Ok(record) => Ok(Some(record)),
+        // The owner is stopping: it removed its record and releases its lock next.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// The record the owner of `socket` published.
@@ -364,6 +390,41 @@ mod tests {
         assert!(!socket.exists());
         assert!(running::<u32>(&socket).unwrap().is_none());
         assert!(matches!(bind::<u32>(&socket).unwrap(), Bound::Owner { .. }));
+    }
+
+    /// An owner that is stopping (its record removed, its ownership lock still held, as by a
+    /// child it forked that has not executed yet) serves no one: a reader finds no server, and a
+    /// starter takes the socket over once the lock is released.
+    #[test]
+    fn a_stopping_owner_serves_no_one_and_a_starter_takes_its_socket_once_released() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("service.sock");
+        let Bound::Owner { listener, starting } = bind::<u32>(&socket).unwrap() else {
+            panic!("the first server does not own the socket");
+        };
+        let lock = starting.finish(&record(&socket)).unwrap();
+
+        // A second open file of the lock, holding it as a forked child's copy does.
+        let held = open_lock(&beside(&socket, "lock")).unwrap();
+        drop(listener);
+        drop(lock);
+        assert!(flock(&held, libc::LOCK_EX | libc::LOCK_NB).unwrap());
+        assert!(running::<u32>(&socket).unwrap().is_none());
+
+        let starter = {
+            let socket = socket.clone();
+            std::thread::spawn(move || matches!(bind::<u32>(&socket), Ok(Bound::Owner { .. })))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            !starter.is_finished(),
+            "the starter took a socket whose lock is held"
+        );
+        drop(held);
+        assert!(
+            starter.join().unwrap(),
+            "the starter did not take the released socket"
+        );
     }
 
     /// A starter that finds a server starting waits until it published its record, and then
