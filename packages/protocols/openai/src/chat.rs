@@ -27,8 +27,8 @@ use evoserve::request::Request;
 use crate::error::{document, failure, refusal};
 use crate::generate;
 use crate::response::{
-    CompletionUsage, DONE, UNLIKELY_LOGPROB, continuing, event, kept, now_nanos, response_id,
-    stop_reason, stream_head, wire,
+    CompletionUsage, DONE, UNLIKELY_LOGPROB, accepted, continuing, event, failed, kept, now_nanos,
+    response_id, stop_reason, stored, stream_head, wire,
 };
 use crate::stop::{
     StopCriteria, TextStopBuffer, cut_at_stop, find_stop_string, match_stop_token,
@@ -103,11 +103,8 @@ impl Fields {
     }
 
     /// The fields `request` was accepted with.
-    fn read(request: &Request) -> Self {
-        request
-            .extra(FIELDS)
-            .and_then(|fields| serde_json::from_str(&fields).ok())
-            .unwrap_or_default()
+    fn read(request: &Request) -> Result<Self, Failure> {
+        accepted(request, FIELDS)
     }
 
     /// Whether the outbound wire format is SSE chunks rather than a single JSON document.
@@ -201,8 +198,10 @@ impl ChatCompletions {
         let fields = Fields::of(&body, id, created, stream, stop);
 
         let generate = generate::chat(&body).map_err(|refused| failure(&refused))?;
-        let request = Request::generate(generate)
-            .with_extra(FIELDS, serde_json::to_string(&fields).unwrap_or_default());
+        let request = Request::generate(generate).with_extra(
+            FIELDS,
+            stored(&fields).map_err(|refused| failure(&refused))?,
+        );
         Ok(if incremental {
             request.streamed()
         } else {
@@ -213,7 +212,10 @@ impl ChatCompletions {
     /// Formats `outputs` for `request` as an HTTP response (head/chunk for streamed, full document
     /// otherwise).
     pub fn respond_http(&self, request: &Request, outputs: &[Output]) -> http::Response {
-        let fields = Fields::read(request);
+        let fields = match Fields::read(request) {
+            Ok(fields) => fields,
+            Err(refused) => return failure(&refused),
+        };
 
         if !fields.is_sse(request) {
             return completion(&fields, outputs);
@@ -540,7 +542,10 @@ impl Handler for ChatCompletions {
         if let Some(evoserve::request::Action::Reply(bytes)) = request.action() {
             return Response::finished(bytes.clone());
         }
-        let fields = Fields::read(request);
+        let fields = match Fields::read(request) {
+            Ok(fields) => fields,
+            Err(refused) => return failed(&refused, request.is_streamed() && !outputs.is_empty()),
+        };
         if fields.stop.is_active() {
             return self.respond_with_stop(request, &fields, outputs);
         }
@@ -1461,5 +1466,20 @@ mod tests {
         let text = String::from_utf8(response.bytes).expect("UTF-8 response");
         assert!(text.starts_with("HTTP/1.1 500 "), "{text}");
         assert!(text.contains("protocol state"), "{text}");
+    }
+
+    #[test]
+    fn response_fields_that_do_not_decode_fail_the_response() {
+        let request = Request::generate(evoserve::request::Generate::new(
+            Vec::new(),
+            evoserve::request::SamplingParams::default(),
+        ))
+        .with_extra(FIELDS, "not the fields");
+
+        let response = ChatCompletions.respond(&request, &[Output::Text("hello".to_owned())]);
+        assert!(response.finished);
+        let text = String::from_utf8(response.bytes).expect("UTF-8 response");
+        assert!(text.starts_with("HTTP/1.1 500 "), "{text}");
+        assert!(text.contains("response fields"), "{text}");
     }
 }

@@ -144,6 +144,46 @@ pub(crate) fn failed(failed: &Failure, sse: bool) -> evoserve::handler::Response
     evoserve::handler::Response::finished(bytes)
 }
 
+/// The response fields of type `T` that `accept` stored with `request` as its extra field
+/// `name`.
+///
+/// # Errors
+///
+/// A request that stores none, or fields that do not decode as `T` (a request another handler,
+/// or another build of this one, accepted): a server error, rather than a response formatted
+/// from defaults that the client did not ask for.
+pub(crate) fn accepted<T: DeserializeOwned>(request: &Request, name: &str) -> Result<T, Failure> {
+    let stored = request.extra(name).ok_or_else(|| {
+        refusal(
+            500,
+            "server_error",
+            format!("the request stores no response fields `{name}`"),
+        )
+    })?;
+    serde_json::from_str(&stored).map_err(|error| {
+        refusal(
+            500,
+            "server_error",
+            format!("the request's response fields `{name}` do not decode: {error}"),
+        )
+    })
+}
+
+/// `fields` encoded as the extra field a request stores for [`accepted`].
+///
+/// # Errors
+///
+/// Fields that do not encode: a server error.
+pub(crate) fn stored<T: Serialize>(fields: &T) -> Result<String, Failure> {
+    serde_json::to_string(fields).map_err(|error| {
+        refusal(
+            500,
+            "server_error",
+            format!("the response fields do not encode: {error}"),
+        )
+    })
+}
+
 /// The protocol state of type `T` that `request`'s last response kept ([`Request::state`]), or
 /// `T::default()` before its first response.
 ///

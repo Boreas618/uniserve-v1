@@ -37,8 +37,8 @@ use evoserve::request::Request;
 use crate::error::{document, failure, refusal};
 use crate::generate;
 use crate::response::{
-    CompletionUsage, DONE, UNLIKELY_LOGPROB, continuing, event, failed, kept, now_nanos,
-    response_id, stop_reason, stream_head, wire,
+    CompletionUsage, DONE, UNLIKELY_LOGPROB, accepted, continuing, event, failed, kept, now_nanos,
+    response_id, stop_reason, stored, stream_head, wire,
 };
 use crate::stop::{
     StopCriteria, TextStopBuffer, cut_at_stop, find_stop_string, match_stop_token,
@@ -133,11 +133,8 @@ impl Fields {
     }
 
     /// The fields `request` was accepted with.
-    fn read(request: &Request) -> Self {
-        request
-            .extra(FIELDS)
-            .and_then(|fields| serde_json::from_str(&fields).ok())
-            .unwrap_or_default()
+    fn read(request: &Request) -> Result<Self, Failure> {
+        accepted(request, FIELDS)
     }
 
     fn is_sse(&self, request: &Request) -> bool {
@@ -242,8 +239,10 @@ impl Completions {
         let fields = Fields::of(&body, id, created, stream, stop);
 
         let generate = generate::completion(&body).map_err(|refused| failure(&refused))?;
-        let request = Request::generate(generate)
-            .with_extra(FIELDS, serde_json::to_string(&fields).unwrap_or_default());
+        let request = Request::generate(generate).with_extra(
+            FIELDS,
+            stored(&fields).map_err(|refused| failure(&refused))?,
+        );
         Ok(if incremental {
             request.streamed()
         } else {
@@ -254,7 +253,10 @@ impl Completions {
     /// Formats `outputs` for `request` as an HTTP response: the head or one step's chunk of a
     /// streamed response, the whole document otherwise.
     pub fn respond_http(&self, request: &Request, outputs: &[Output]) -> http::Response {
-        let fields = Fields::read(request);
+        let fields = match Fields::read(request) {
+            Ok(fields) => fields,
+            Err(refused) => return failure(&refused),
+        };
 
         if !fields.is_sse(request) {
             return completion(&fields, outputs);
@@ -608,7 +610,10 @@ impl Handler for Completions {
         if let Some(evoserve::request::Action::Reply(bytes)) = request.action() {
             return Response::finished(bytes.clone());
         }
-        let fields = Fields::read(request);
+        let fields = match Fields::read(request) {
+            Ok(fields) => fields,
+            Err(refused) => return failed(&refused, request.is_streamed() && !outputs.is_empty()),
+        };
         if fields.stop.is_active() {
             return self.respond_with_stop(request, &fields, outputs);
         }
