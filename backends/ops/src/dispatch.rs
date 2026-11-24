@@ -381,15 +381,17 @@ where
 /// What every module key a package's kernel computed of the source it names stands for: the
 /// source by name and the constants, from which a generation of other kernel sources computes the
 /// key of the same call ([`crate::Generation::replaced`]).
-static NAMED: LazyLock<Mutex<HashMap<Key, (Named, Vec<(String, Value)>)>>> =
-    LazyLock::new(Mutex::default);
+static NAMED: LazyLock<Mutex<HashMap<Key, NamedCall>>> = LazyLock::new(Mutex::default);
+
+/// A source a package names, by name, with the constants one call compiled it with.
+type NamedCall = (Named, Vec<(String, Value)>);
 
 /// Records what `key`, the key of a source a package names, stands for: the compile request of
 /// the files' texts, and the source by name with its constants.
 pub(crate) fn remember_named(
     key: &Key,
     request: compile::Request,
-    named: (Named, Vec<(String, Value)>),
+    named: NamedCall,
 ) {
     REQUESTS
         .lock()
@@ -405,7 +407,7 @@ pub(crate) fn remember_named(
 
 /// The source by name and the constants `key` was computed from, for a key of a source a
 /// package names; `None` for any other key.
-pub(crate) fn named(key: &Key) -> Option<(Named, Vec<(String, Value)>)> {
+pub(crate) fn named(key: &Key) -> Option<NamedCall> {
     NAMED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
