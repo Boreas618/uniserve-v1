@@ -38,6 +38,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -191,10 +192,27 @@ struct ChildState {
     /// worker thread.
     _lifeline: OwnedFd,
     stderr_tail: Arc<Mutex<VecDeque<u8>>>,
+    /// `/dev/shm/nccl-*` segments mapped or opened exclusively by this shadow process.
+    ///
+    /// NCCL only unlinks its POSIX shared-memory fallback files on clean `ncclCommDestroy`, which
+    /// never runs when a shadow child exits via `_exit` (poisoned CUDA context / fast shutdown) or
+    /// is terminated by the parent's `SIGKILL` watchdog. Recording them at readiness and again
+    /// immediately before `SIGKILL` guarantees they are unlinked after reaping so repeated faulted
+    /// candidates cannot exhaust `/dev/shm`.
+    nccl_shm_files: BTreeSet<PathBuf>,
 }
 
 impl ChildState {
+    fn snapshot_nccl_shm_files(&mut self) {
+        if self.pid > 0 {
+            let proc_root = PathBuf::from(format!("/proc/{}", self.pid));
+            self.nccl_shm_files
+                .extend(collect_nccl_shm_files_from_proc(&proc_root));
+        }
+    }
+
     fn kill_and_reap(&mut self) {
+        self.snapshot_nccl_shm_files();
         if self.pid > 0 {
             // SAFETY: child called `setpgid(0, 0)` in `pre_exec`, so `-self.pid` targets only the
             // shadow process group (and any compiler/Triton children it spawned).
@@ -204,6 +222,7 @@ impl ChildState {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        unlink_nccl_shm_files(&mut self.nccl_shm_files);
     }
 
     fn stderr_summary(&self) -> String {
@@ -559,7 +578,10 @@ fn wait_child_ready(child: &mut ChildState) -> Result<(u64, usize, u32)> {
             init_ms,
             ranks,
             prefill_tokens,
-        }) => Ok((init_ms, ranks, prefill_tokens)),
+        }) => {
+            child.snapshot_nccl_shm_files();
+            Ok((init_ms, ranks, prefill_tokens))
+        }
         Ok(ShadowFrame::Failed { reason, .. }) => {
             bail!("resident shadow initialization failed: {reason}")
         }
@@ -673,7 +695,67 @@ fn spawn_child(spec: &ShadowSpec) -> Result<ChildState> {
         ipc: parent_ipc,
         _lifeline: lifeline_write,
         stderr_tail,
+        nccl_shm_files: BTreeSet::new(),
     })
+}
+
+fn is_nccl_shm_path(path: &Path) -> bool {
+    path.parent() == Some(Path::new("/dev/shm"))
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("nccl-"))
+}
+
+fn parse_proc_maps_nccl_shm(maps: &str) -> BTreeSet<PathBuf> {
+    let mut paths = BTreeSet::new();
+    for line in maps.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(path_field) = fields.nth(5) else {
+            continue;
+        };
+        // Skip entries already unlinked by the kernel or NCCL (`... (deleted)`).
+        if fields.next().is_some_and(|tag| tag == "(deleted)") {
+            continue;
+        }
+        let path = Path::new(path_field);
+        if is_nccl_shm_path(path) {
+            paths.insert(path.to_path_buf());
+        }
+    }
+    paths
+}
+
+fn collect_nccl_shm_files_from_proc(proc_root: &Path) -> BTreeSet<PathBuf> {
+    let mut paths = std::fs::read_to_string(proc_root.join("maps"))
+        .map(|maps| parse_proc_maps_nccl_shm(&maps))
+        .unwrap_or_default();
+
+    if let Ok(entries) = std::fs::read_dir(proc_root.join("fd")) {
+        for entry in entries.flatten() {
+            if let Ok(target) = std::fs::read_link(entry.path())
+                && is_nccl_shm_path(&target)
+            {
+                paths.insert(target);
+            }
+        }
+    }
+
+    paths
+}
+
+fn unlink_nccl_shm_files(paths: &mut BTreeSet<PathBuf>) {
+    for path in std::mem::take(paths) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Unlinks any `/dev/shm/nccl-*` segments mapped or held open by the calling process before an
+/// immediate `libc::_exit` that bypasses `ncclCommDestroy`. Existing mappings stay valid until the
+/// kernel tears down the process address space, at which point tmpfs reclaims the pages.
+pub(crate) fn unlink_self_nccl_shm_files() {
+    let mut paths = collect_nccl_shm_files_from_proc(Path::new("/proc/self"));
+    unlink_nccl_shm_files(&mut paths);
 }
 
 fn create_memfd(bytes: &[u8]) -> Result<OwnedFd> {
@@ -845,6 +927,7 @@ pub(crate) fn run_shadow_worker(spec_fd: RawFd, ipc_fd: RawFd) -> Result<()> {
     let mut session = match ShadowSession::initialize(&spec) {
         Ok(session) => session,
         Err(error) => {
+            unlink_self_nccl_shm_files();
             let _ = write_frame(
                 &mut ipc,
                 &ShadowFrame::Failed {
@@ -868,7 +951,10 @@ pub(crate) fn run_shadow_worker(spec_fd: RawFd, ipc_fd: RawFd) -> Result<()> {
     loop {
         let request: ShadowRequest = match read_frame(&mut ipc) {
             Ok(req) => req,
-            Err(_) => return Ok(()),
+            Err(_) => {
+                unlink_self_nccl_shm_files();
+                return Ok(());
+            }
         };
         match request {
             ShadowRequest::Verify {
@@ -881,6 +967,7 @@ pub(crate) fn run_shadow_worker(spec_fd: RawFd, ipc_fd: RawFd) -> Result<()> {
                 Err(FailedVerify { reason, poisoned }) => {
                     let _ = write_frame(&mut ipc, &ShadowFrame::Failed { reason, poisoned });
                     if poisoned {
+                        unlink_self_nccl_shm_files();
                         let _ = std::io::Write::flush(&mut std::io::stderr());
                         // SAFETY: terminating a poisoned worker process immediately so the OS
                         // reclaims the CUDA context without blocking on CUDA/NCCL atexit handlers.
@@ -900,6 +987,7 @@ pub(crate) fn run_shadow_worker(spec_fd: RawFd, ipc_fd: RawFd) -> Result<()> {
                 write_frame(&mut ipc, &ShadowFrame::Ack)?;
             }
             ShadowRequest::Shutdown => {
+                unlink_self_nccl_shm_files();
                 let _ = std::io::Write::flush(&mut std::io::stderr());
                 // SAFETY: clean immediate exit; OS reclaims read-only mappings & CUDA context.
                 unsafe { libc::_exit(0) };
@@ -2375,5 +2463,24 @@ mod tests {
         assert!(relative_diff(&[1.0, 2.0], &[1.0, f32::INFINITY]).is_nan());
         assert!(relative_diff(&[f32::INFINITY], &[f32::INFINITY]).is_nan());
         assert!(relative_diff(&[1.0, 2.0], &[1.0, 2.0]) == 0.0);
+    }
+
+    #[test]
+    fn parse_proc_maps_nccl_shm_collects_only_live_nccl_shm_entries() {
+        let sample = "\
+7f0000000000-7f0002100000 rw-s 00000000 00:1a 101 /dev/shm/nccl-KWIvas\n\
+7f0002100000-7f0004200000 rw-s 00000000 00:1a 102 /dev/shm/nccl-WlJCFJ (deleted)\n\
+7f0004200000-7f0004201000 rw-s 00000000 00:1a 103 /dev/shm/sem.unrelated\n\
+7f0004201000-7f0004202000 rw-p 00000000 00:00 0\n\
+7f0004202000-7f0006302000 rw-s 00000000 00:1a 104 /dev/shm/nccl-OGxOIN\n\
+7f0006302000-7f0006402000 r--p 00000000 08:01 105 /tmp/nccl-not-shm\n";
+        let got = parse_proc_maps_nccl_shm(sample);
+        assert_eq!(
+            got,
+            BTreeSet::from([
+                PathBuf::from("/dev/shm/nccl-KWIvas"),
+                PathBuf::from("/dev/shm/nccl-OGxOIN"),
+            ])
+        );
     }
 }
