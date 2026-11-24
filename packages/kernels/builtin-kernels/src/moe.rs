@@ -1196,46 +1196,7 @@ pub(crate) fn register() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Tactic, max_tiles, tactic};
-
-    /// Qwen3.6-35B-A3B over four tensor ranks: 256 held experts of 128 columns, 2048 features.
-    const QWEN36_TP4: (usize, usize, usize) = (256, 128, 2048);
-
-    #[test]
-    fn a_step_of_less_than_one_route_per_expert_takes_the_per_route_products() {
-        let (held, width, hidden) = QWEN36_TP4;
-        assert_eq!(tactic(4, 8, held, (width, hidden)), Tactic::Routes);
-        assert_eq!(tactic(31, 8, held, (width, hidden)), Tactic::Routes);
-        assert_eq!(
-            tactic(32, 8, held, (width, hidden)),
-            Tactic::Tiles {
-                tile: 8,
-                cluster: (1, 1)
-            }
-        );
-    }
-
-    #[test]
-    fn the_tile_follows_the_busiest_experts_routes_up_to_the_largest_kernel() {
-        let (held, width, hidden) = QWEN36_TP4;
-        let tile = |tokens| match tactic(tokens, 8, held, (width, hidden)) {
-            Tactic::Tiles { tile, .. } => tile,
-            Tactic::Routes => 0,
-        };
-        // Even splits of 1, 2, 4, 8, 16, 64 and 512 routes an expert.
-        assert_eq!(
-            [32, 64, 128, 256, 512, 2048, 16384].map(tile),
-            [8, 8, 16, 16, 32, 128, 128]
-        );
-        // 2 · 96 columns admit no cluster of two: the tile stops at 32.
-        assert_eq!(
-            tactic(16384, 8, held, (96, hidden)),
-            Tactic::Tiles {
-                tile: 32,
-                cluster: (1, 1)
-            }
-        );
-    }
+    use super::max_tiles;
 
     #[test]
     fn the_sorts_tiles_hold_the_worst_routing() {

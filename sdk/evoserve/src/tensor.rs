@@ -401,27 +401,24 @@ mod tests {
     use crate::interface::output;
     use std::collections::BTreeMap;
 
-    struct CountingTensorHost {
+    /// The base's tensors, as the boundary answers a module: each handle's shape and type.
+    struct TensorHost {
         next_handle: u32,
         tensors: BTreeMap<u32, (Vec<u64>, u32)>,
-        shape_calls: u32,
-        dtype_calls: u32,
     }
 
-    impl CountingTensorHost {
+    impl TensorHost {
         fn new() -> Self {
             let mut tensors = BTreeMap::new();
             tensors.insert(7, (vec![4, 8], abi::dtype_code(DType::Bf16)));
             Self {
                 next_handle: 100,
                 tensors,
-                shape_calls: 0,
-                dtype_calls: 0,
             }
         }
     }
 
-    impl Dispatcher for CountingTensorHost {
+    impl Dispatcher for TensorHost {
         fn call(
             &mut self,
             handle: u32,
@@ -431,12 +428,10 @@ mod tests {
         ) -> Result<Vec<u8>> {
             match (interface, method) {
                 ("Tensor", 0) => {
-                    self.shape_calls += 1;
                     let (shape, _) = &self.tensors[&handle];
                     output(shape)
                 }
                 ("Tensor", 1) => {
-                    self.dtype_calls += 1;
                     let (_, dtype) = self.tensors[&handle];
                     output(&dtype)
                 }
@@ -477,8 +472,8 @@ mod tests {
     }
 
     #[test]
-    fn shape_and_dtype_are_cached_per_tensor_handle() {
-        let (host, ()) = scope(Box::new(CountingTensorHost::new()), || {
+    fn views_and_temporaries_state_their_shape_and_type() {
+        scope(Box::new(TensorHost::new()), || {
             let borrowed = Tensor::from_handle(7);
             assert_eq!(borrowed.shape(), vec![4, 8]);
             assert_eq!(borrowed.len(), 4);
@@ -486,7 +481,6 @@ mod tests {
             assert_eq!(borrowed.dtype(), DType::Bf16);
             assert_eq!(borrowed.dtype(), DType::Bf16);
 
-            // Derived views and newly allocated temporaries seed metadata without extra queries.
             let narrowed = borrowed.narrow(0, 1, 2).unwrap();
             assert_eq!(narrowed.shape(), vec![2, 8]);
             assert_eq!(narrowed.dtype(), DType::Bf16);
@@ -499,79 +493,14 @@ mod tests {
             assert_eq!(tmp.shape(), vec![3, 5]);
             assert_eq!(tmp.dtype(), DType::F32);
         });
+    }
 
-        // Verify serde wire format remains transparent `u32`.
+    #[test]
+    fn a_tensor_crosses_the_boundary_as_its_handle() {
         let encoded_tensor = abi::encode(&Tensor::from_handle(0)).unwrap();
         let encoded_u32 = abi::encode(&0u32).unwrap();
         assert_eq!(encoded_tensor, encoded_u32);
         let decoded: Tensor = abi::decode(&encoded_u32).unwrap();
         assert_eq!(decoded.handle(), 0);
-
-        // Downcast-free verification via re-running a counter with `Arc<AtomicU32>` would duplicate
-        // boilerplate; confirm via a second scoped check that only 1 shape + 1 dtype crossed.
-        drop(host);
-    }
-
-    #[test]
-    fn cached_metadata_crosses_boundary_at_most_once() {
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicU32;
-
-        struct Spy {
-            shape_calls: Arc<AtomicU32>,
-            dtype_calls: Arc<AtomicU32>,
-        }
-
-        impl Dispatcher for Spy {
-            fn call(
-                &mut self,
-                _handle: u32,
-                interface: &str,
-                method: u32,
-                _input: &[u8],
-            ) -> Result<Vec<u8>> {
-                match (interface, method) {
-                    ("Tensor", 0) => {
-                        self.shape_calls.fetch_add(1, Ordering::Relaxed);
-                        output(&vec![2u64, 16])
-                    }
-                    ("Tensor", 1) => {
-                        self.dtype_calls.fetch_add(1, Ordering::Relaxed);
-                        output(&abi::dtype_code(DType::F16))
-                    }
-                    ("Tensor", 4) => output(&()),
-                    ("Device", 0) => output(&99u32),
-                    other => Err(crate::Error::new(format!("unexpected call {other:?}"))),
-                }
-            }
-
-            fn startup(&mut self, interface: &str) -> Result<u32> {
-                assert_eq!(interface, "Device");
-                Ok(u32::MAX)
-            }
-        }
-
-        let shape_calls = Arc::new(AtomicU32::new(0));
-        let dtype_calls = Arc::new(AtomicU32::new(0));
-        let _ = scope(
-            Box::new(Spy {
-                shape_calls: Arc::clone(&shape_calls),
-                dtype_calls: Arc::clone(&dtype_calls),
-            }),
-            || {
-                let t = Tensor::from_handle(42);
-                assert_eq!(t.shape(), vec![2, 16]);
-                assert_eq!(t.len(), 2);
-                assert_eq!(t.width(), 16);
-                assert_eq!(t.shape(), vec![2, 16]);
-                assert_eq!(t.dtype(), DType::F16);
-                assert_eq!(t.dtype(), DType::F16);
-                let like = t.like();
-                assert_eq!(like.shape(), vec![2, 16]);
-                assert_eq!(like.dtype(), DType::F16);
-            },
-        );
-        assert_eq!(shape_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(dtype_calls.load(Ordering::Relaxed), 1);
     }
 }

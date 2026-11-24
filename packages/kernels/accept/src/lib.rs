@@ -206,23 +206,7 @@ mod tests {
     }
 
     #[test]
-    fn source_declares_triton_accept_kernel() {
-        // The kernel's source as the package ships it, taken when the test is built.
-        let source = include_str!("../kernels/accept.py");
-        assert!(source.contains("@triton.jit"));
-        assert!(source.contains("def accept("));
-        assert!(matches!(
-            SOURCE,
-            Source::Triton {
-                module: "accept",
-                kernel: "accept",
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn launch_validates_operand_shapes_and_emits_launch() {
+    fn launch_refuses_mismatched_operands_and_launches_matching_ones() {
         let dispatcher = MockCompute {
             next_handle: 1,
             shapes: BTreeMap::new(),

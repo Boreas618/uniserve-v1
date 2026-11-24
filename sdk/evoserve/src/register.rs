@@ -56,7 +56,7 @@ pub trait Architecture {
 impl Interface for dyn Architecture {
     const NAME: &'static str = "Model";
     const METHODS: &'static [&'static str] =
-        &["open", "state", "next", "forward", "compute_logits", "blocks"];
+        &["open", "contexts", "next", "forward", "compute_logits", "blocks"];
     const ACCESS: &'static [interface::Access] = &[
         interface::Access::Read,
         interface::Access::Read,
