@@ -79,18 +79,9 @@ impl CompletionUsage {
     }
 }
 
-/// Appends `payload` as a server-sent `data:` event. A JSON payload holds no raw line break,
-/// but one is escaped all the same, so a payload is always one event.
+/// Appends `payload` as one server-sent event of data alone.
 pub(crate) fn event(body: &mut Vec<u8>, payload: &[u8]) {
-    body.extend_from_slice(b"data: ");
-    for &byte in payload {
-        match byte {
-            b'\n' => body.extend_from_slice(b"\\n"),
-            b'\r' => body.extend_from_slice(b"\\r"),
-            other => body.push(other),
-        }
-    }
-    body.extend_from_slice(b"\n\n");
+    http::sse::event(body, None, None, payload);
 }
 
 /// The terminal server-sent event of a streamed response.
@@ -98,10 +89,7 @@ pub(crate) const DONE: &[u8] = b"data: [DONE]\n\n";
 
 /// The head of a streamed response, sent before any output.
 pub(crate) fn stream_head() -> http::Response {
-    http::Response::new(200)
-        .header("content-type", "text/event-stream")
-        .header("cache-control", "no-cache")
-        .header("connection", "keep-alive")
+    http::sse::head().header("connection", "keep-alive")
 }
 
 /// The wire bytes of `response`, which the endpoint formatted from `outputs` of `request`: one
