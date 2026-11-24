@@ -435,9 +435,12 @@ pub(crate) struct StoreState {
     /// `Deployment`): each instance has a handle table of its own, so an instance reaches only
     /// the handles lent to it or made by it.
     instances: [usize; 2],
-    /// Exported handles of the instantiated modules, indexed by [`Origin`].
-    pub(crate) builtins_exports: Option<ModuleExports>,
-    pub(crate) deployment_exports: Option<ModuleExports>,
+    /// Exported handles of the instantiated modules, indexed by [`Origin`]. Each is shared by
+    /// reference within the store: a [`ModuleExports`] holds wasmtime function types, whose
+    /// clone and drop count references on the engine's shared type registry, which every thread
+    /// that calls a module of the process updates; a call takes the store's own `Arc` instead.
+    pub(crate) builtins_exports: Option<Arc<ModuleExports>>,
+    pub(crate) deployment_exports: Option<Arc<ModuleExports>>,
     /// Text of the last boundary error read by `evoserve::error`.
     pub(crate) error: String,
     /// Panic text reported by `evoserve::panic` right before a wasm trap.
@@ -477,11 +480,21 @@ pub(crate) struct StoreState {
 }
 
 impl StoreState {
-    pub(crate) fn exports(&self, origin: Origin) -> Option<ModuleExports> {
+    pub(crate) fn exports(&self, origin: Origin) -> Option<Arc<ModuleExports>> {
         match origin {
             Origin::Builtin => self.builtins_exports.clone(),
             Origin::Deployment => self.deployment_exports.clone(),
         }
+    }
+
+    /// The linear memory of `origin`'s module instance: a handle into the store, read without
+    /// taking its exports.
+    pub(crate) fn memory(&self, origin: Origin) -> Option<Memory> {
+        let exports = match origin {
+            Origin::Builtin => self.builtins_exports.as_deref(),
+            Origin::Deployment => self.deployment_exports.as_deref(),
+        };
+        exports.map(|exports| exports.memory)
     }
 
     /// The number in `objects` of `origin`'s module instance.
@@ -665,9 +678,10 @@ pub(crate) fn instantiate_and_run_main(
     let instance = module.instantiate(linker, store)?;
     let (exports, main) = ModuleExports::bind(&instance, store)?;
 
+    let shared = Some(Arc::new(exports.clone()));
     match origin {
-        Origin::Builtin => store.data_mut().builtins_exports = Some(exports.clone()),
-        Origin::Deployment => store.data_mut().deployment_exports = Some(exports.clone()),
+        Origin::Builtin => store.data_mut().builtins_exports = shared,
+        Origin::Deployment => store.data_mut().deployment_exports = shared,
     }
     store.data_mut().renew(origin)?;
     store.data_mut().activate(origin);
@@ -956,14 +970,14 @@ pub(crate) fn observe(state: &mut StoreState, span: &Span) {
 }
 
 /// Returns the cached [`ModuleExports`] for the currently active wasm instance.
-fn active_exports(caller: &Caller<'_, StoreState>) -> Option<ModuleExports> {
+fn active_exports(caller: &Caller<'_, StoreState>) -> Option<Arc<ModuleExports>> {
     caller.data().exports(caller.data().active_origin)
 }
 
 /// Returns the linear memory of the currently executing module, using cached exports first.
 fn active_memory(caller: &mut Caller<'_, StoreState>) -> wasmtime::Result<Memory> {
-    if let Some(exports) = active_exports(caller) {
-        return Ok(exports.memory);
+    if let Some(memory) = caller.data().memory(caller.data().active_origin) {
+        return Ok(memory);
     }
     caller
         .get_export("memory")
@@ -980,19 +994,18 @@ fn give(caller: &mut Caller<'_, StoreState>, bytes: &[u8]) -> wasmtime::Result<u
         return Ok(0);
     }
     let len = u32::try_from(bytes.len())?;
-    let (alloc, memory) = match active_exports(caller) {
-        Some(exports) => (exports.alloc, exports.memory),
+    let pointer = match active_exports(caller) {
+        Some(exports) => exports.alloc.call(&mut *caller, len)?,
         None => {
             let alloc: TypedFunc<u32, u32> = caller
                 .get_export(abi::ALLOC)
                 .and_then(|export| export.into_func())
                 .ok_or_else(|| wasmtime::Error::msg("the module exports no allocator"))?
                 .typed(&*caller)?;
-            let memory = active_memory(caller)?;
-            (alloc, memory)
+            alloc.call(&mut *caller, len)?
         }
     };
-    let pointer = alloc.call(&mut *caller, len)?;
+    let memory = active_memory(caller)?;
     if pointer >= 0x8000_0000 {
         return Err(wasmtime::Error::msg(
             "guest reply allocation pointer exceeds 2 GiB inline-reply boundary",
