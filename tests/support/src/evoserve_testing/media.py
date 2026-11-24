@@ -435,41 +435,15 @@ def job_video(server: Server, job_id: str) -> httpx.Response:
 #: ``graph_capture``, ``eager``), a counter of the observation store.
 GRAPH_DISPATCHES = "evoserve_graph_dispatches_total"
 
-#: How many successive reads, a second apart, must agree before the graph
-#: dispatches count as settled.
-SETTLED_READS = 3
-
-#: How long the graph dispatches may take to settle, in seconds (scaled):
-#: the workers' counters reach the observation store with the engine's
-#: report, one each ``worker_config.report_period`` (a second by default),
-#: so the calls of a finished request appear within a few periods.
-SETTLE_S = 120.0
-
-
 def graph_dispatches(server: Server, *modes: str) -> dict[str, float]:
     """The workers' graph dispatches of each of `modes`, as the observation
-    store counts them once they stopped moving.
-
-    The counters reach the store with the engine's periodic report, and no
-    response reports the dispatches of its own request, so the counts are read
-    a second apart until :data:`SETTLED_READS` successive reads agree with
-    the one before them.
+    store counts them once they stopped moving (:func:`admin.settled`).
     """  # noqa: D205
-    reads: list[dict[str, float]] = []
-
-    def settled() -> bool:
-        reads.append(
-            {
-                mode: admin.counter(server, GRAPH_DISPATCHES, mode=mode)
-                for mode in modes
-            }
-        )
-        latest = reads[-SETTLED_READS - 1 :]
-        return len(latest) > SETTLED_READS and all(
-            counts == reads[-1] for counts in latest
-        )
-
-    server.wait_until(
-        settled, SETTLE_S, "the workers' graph dispatches did not settle"
+    return admin.settled(
+        server,
+        lambda: {
+            mode: admin.counter(server, GRAPH_DISPATCHES, mode=mode)
+            for mode in modes
+        },
+        "the workers' graph dispatches",
     )
-    return reads[-1]

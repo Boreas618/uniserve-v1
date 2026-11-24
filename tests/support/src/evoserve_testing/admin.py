@@ -421,6 +421,44 @@ def gauge(
     return list(latest.values())
 
 
+#: How many successive reads, a second apart, must agree before counters
+#: count as settled (:func:`settled`).
+SETTLED_READS = 3
+
+#: How long counters may take to settle, in seconds (scaled): a worker's and
+#: a scheduler's counters reach the observation store with the engine's
+#: report, one each ``worker_config.report_period`` (a second by default),
+#: so the work of a finished request appears within a few periods.
+SETTLE_S = 120.0
+
+
+def settled[T](server: Server, read: Callable[[], T], what: str) -> T:
+    """What `read` returns once its counters stopped moving.
+
+    A counter reaches the store with the report of the interval it was
+    counted in, and no response reports the work of its own request, so
+    after the work ends the counts are read a second apart until
+    :data:`SETTLED_READS` successive reads agree with the one before them:
+    a read taken earlier can hold some of the work's reports and not the
+    rest.
+
+    Raises:
+        TimeoutError: Naming `what` when the reads did not settle within
+            :data:`SETTLE_S` seconds (scaled).
+    """  # noqa: D205
+    reads: list[T] = []
+
+    def stopped() -> bool:
+        reads.append(read())
+        latest = reads[-SETTLED_READS - 1 :]
+        return len(latest) > SETTLED_READS and all(
+            value == reads[-1] for value in latest
+        )
+
+    server.wait_until(stopped, SETTLE_S, f"{what} did not settle")
+    return reads[-1]
+
+
 def counter(server: Server, name: str, **labels: str) -> float:
     """The counter `name`'s total over the store's retention, summed over
     the series that hold every label of `labels`, such as ``mode="eager"``.
