@@ -17,7 +17,7 @@ use evoserve_core::decision::{Candidates, Pick};
 use evoserve_core::requests::{Input as ReqInput, RecordState, Requests, Stop};
 use evoserve_core::scheduler::{
     Batch as CoreBatch, Budget as CoreBudget, Input as SchedInput, Launch as CoreLaunch,
-    Output as SchedOutput, Scheduler as CoreScheduler, Work as CoreWork,
+    Output as SchedOutput, Proposal, Refusal, Scheduler as CoreScheduler, Work as CoreWork,
 };
 use proto::request::RequestId;
 
@@ -313,12 +313,16 @@ impl CoreDriver {
     /// waiting by its own state, the fact `Model::next` stated: the prompt left for an ingest call,
     /// one token for a decode, one and its drafts for a verification.
     ///
-    /// The answer is the core's pure `Scheduler::judge` of the step with this work added, as an
-    /// answer of its step decision ([`answer`]), so the caller asks before it changes anything of
-    /// its own: a refused call leaves nothing behind (neither the request's progress nor its batch
-    /// row), and an accepted one is added to `pick` with [`StepPick::add`] once the caller placed
-    /// its row. The step's decision is the same judgement of the same state, so it accepts what
-    /// each call was accepted under.
+    /// The answer is the core's pure `Scheduler::accepts` of this work added to the step's
+    /// proposal: the step's decision (`Scheduler::judge` of the step with the work added, as an
+    /// answer of its decision, [`answer`]) relative to the work already accepted, judged in time
+    /// independent of the step's size and logarithmic in the requests the core holds. The caller
+    /// asks before it changes anything of its own: a refused call leaves nothing behind (neither
+    /// the request's progress nor its batch row), and an accepted one is added to `pick` with
+    /// [`StepPick::add`] once the caller placed its row. Between two calls the core's state
+    /// changes only by the statement of the asking request's waiting tokens, which no other work
+    /// of the step depends on; the launch judges the whole step again
+    /// ([`Self::launch_step`]).
     fn check(
         &mut self,
         pick: &StepPick,
@@ -338,13 +342,19 @@ impl CoreDriver {
             self.active_sched.insert(id, ());
         }
 
-        let trial = pick.with(group, id, tokens);
-        self.judged(&trial).map_err(|refusal| {
-            package::Fault::Illegal(format!(
-                "evoserve-core scheduler refused request {} on group {group}: {refusal}",
-                id.0
-            ))
-        })
+        let work = CoreWork {
+            request: id.0,
+            tokens,
+        };
+        self.scheduler
+            .accepts(&pick.proposal, group, &work)
+            .map_err(|refusal| {
+                package::Fault::Illegal(format!(
+                    "evoserve-core scheduler refused request {} on group {group}: {}",
+                    id.0,
+                    refused(&refusal)
+                ))
+            })
     }
 
     /// Whether the core accepts `batches` as the answer of its step decision: every group and
@@ -374,11 +384,15 @@ impl CoreDriver {
         sealed: &[Batch],
         groups: &[WorkerGroup],
     ) -> Result<(), String> {
-        if pick.batches.is_empty() {
+        if let Some(defect) = pick.defect {
+            return Err(defect);
+        }
+        let batches = pick.proposal.batches();
+        if batches.is_empty() {
             return Ok(());
         }
         // The calls were accepted against the state the decision sees.
-        if let Err(refusal) = self.judged(&pick.batches) {
+        if let Err(refusal) = self.judged(batches) {
             return Err(format!(
                 "evoserve-core refused a step whose every call it accepted: {refusal}"
             ));
@@ -388,7 +402,7 @@ impl CoreDriver {
         self.inputs += 1;
         self.scheduler.decide(|requests, groups| {
             let mut unlent = None;
-            answer(requests, groups, &pick.batches, &mut unlent)
+            answer(requests, groups, batches, &mut unlent)
         });
         let launched = self.drain_scheduler();
         if let Some(fault) = self.faults.first() {
@@ -599,25 +613,18 @@ fn answer<'s>(
     let mut answer = Vec::with_capacity(batches.len());
     for batch in batches {
         let Some(group) = groups.remove(&batch.group) else {
-            *unlent = Some(format!(
-                "the core lends no batch of group {} in this step: its queue is full",
-                batch.group
-            ));
+            *unlent = Some(refused(&Refusal::Group(batch.group)));
             return Vec::new();
         };
 
         let mut work = Vec::with_capacity(batch.work.len());
         for entry in &batch.work {
             let Some(request) = requests.remove(&entry.request) else {
-                *unlent = Some(format!(
-                    "the core lends no step of request {}: it has no tokens waiting, its steps \
-                     in flight fill the queue's depth, or the step names it twice",
-                    entry.request
-                ));
+                *unlent = Some(refused(&Refusal::Request(entry.request)));
                 return Vec::new();
             };
             let Some(tokens) = NonZeroU32::new(entry.tokens) else {
-                *unlent = Some(format!("request {} computes no token", entry.request));
+                *unlent = Some(refused(&Refusal::Empty(entry.request)));
                 return Vec::new();
             };
             work.push((request, tokens));
@@ -625,6 +632,21 @@ fn answer<'s>(
         answer.push((group, work));
     }
     answer
+}
+
+/// Why the core does not accept a piece of work of a step, as the scheduler reports it.
+fn refused(refusal: &Refusal) -> String {
+    match refusal {
+        Refusal::Group(group) => {
+            format!("the core lends no batch of group {group} in this step: its queue is full")
+        }
+        Refusal::Request(request) => format!(
+            "the core lends no step of request {request}: it has no tokens waiting, its steps in \
+             flight fill the queue's depth, or the step names it twice"
+        ),
+        Refusal::Empty(request) => format!("request {request} computes no token"),
+        Refusal::Fault(fault) => fault.to_string(),
+    }
 }
 
 /// The core's group index of native batch `batch`: its worker group's position among `groups`.
@@ -637,32 +659,32 @@ fn core_group(batch: &Batch, groups: &[WorkerGroup]) -> Option<u32> {
 /// batch per worker group, whatever functions the group's native batches of the step run.
 #[derive(Debug, Default)]
 pub(super) struct StepPick {
-    batches: Vec<CoreBatch>,
+    /// The step's core batches, with the totals and requests the core judges the next call by.
+    proposal: Proposal,
     /// Each accepted call's request and token count, in the order they were accepted.
     launches: Vec<(RequestId, usize)>,
+    /// A call added that the proposal could not hold (its request already named): a defect of
+    /// the caller's own, which fails the step's launch.
+    defect: Option<String>,
 }
 
 impl StepPick {
-    /// The step's work with request `id` computing `tokens` tokens on group `group` added.
-    fn with(&self, group: u32, id: RequestId, tokens: u32) -> Vec<CoreBatch> {
-        let mut batches = self.batches.clone();
+    /// Adds the call the core accepted and the caller placed in its batch.
+    pub(super) fn add(&mut self, group: u32, id: RequestId, tokens: u32) {
         let work = CoreWork {
             request: id.0,
             tokens,
         };
-        match batches.iter_mut().find(|batch| batch.group == group) {
-            Some(batch) => batch.work.push(work),
-            None => batches.push(CoreBatch {
-                group,
-                work: vec![work],
-            }),
+        if self.proposal.push(group, work) {
+            self.launches.push((id, tokens as usize));
+        } else {
+            self.defect.get_or_insert_with(|| {
+                format!(
+                    "the step added request {} on group {group} beside a call of it, or beyond \
+                     the step's totals",
+                    id.0
+                )
+            });
         }
-        batches
-    }
-
-    /// Adds the call the core accepted and the caller placed in its batch.
-    pub(super) fn add(&mut self, group: u32, id: RequestId, tokens: u32) {
-        self.batches = self.with(group, id, tokens);
-        self.launches.push((id, tokens as usize));
     }
 }
