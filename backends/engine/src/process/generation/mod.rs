@@ -1669,6 +1669,47 @@ fn switch_whole(
     Ok(())
 }
 
+/// The groups of buckets generation `generation` switches, in order ([`SWITCHED_TOGETHER`] at a
+/// time), and how many of the first groups switch before its trial begins: the hottest group, and
+/// every group of a bucket no kept graph serves, which come first, since the generation's runner
+/// policy may replay such a bucket from its switch on. `None` when no worker of this process
+/// prepares the generation.
+fn switch_groups(workers: &[Arc<Worker>], generation: u64) -> Option<(Vec<Vec<Key>>, usize)> {
+    let (order, fresh) = workers.iter().find_map(|worker| worker.order(generation))?;
+    let groups: Vec<Vec<Key>> = order
+        .chunks(SWITCHED_TOGETHER)
+        .map(<[Key]>::to_vec)
+        .collect();
+    let before = fresh.div_ceil(SWITCHED_TOGETHER).max(1).min(groups.len());
+    Some((groups, before))
+}
+
+/// Waits until every rank of `route` installed the groups of buckets generation `generation`
+/// switches before its trial begins ([`switch_groups`]), each captured, and for a bucket the
+/// serving generation replays instantiated, beside serving. Called at the end of a preparation,
+/// so the generation is stated prepared only once its switch has nothing left to wait for: the
+/// switch then moves those buckets at the next batch boundary, and their captures and
+/// instantiations, whose driver calls contend with the serving thread's, never overlap it.
+/// Nothing for a process with no route or no worker that prepares the generation.
+///
+/// # Errors
+///
+/// When a rank's capture of one of those buckets failed, or the generation was rolled back.
+pub(crate) fn ready_first(
+    route: Option<&Arc<Route>>,
+    workers: &[Arc<Worker>],
+    generation: u64,
+) -> Result<()> {
+    let (Some(route), Some((groups, before))) = (route, switch_groups(workers, generation)) else {
+        return Ok(());
+    };
+    let what = format!("capturing the first buckets of generation {generation}");
+    for group in &groups[..before] {
+        ended(vec![route.ready(generation, Some(group.clone()))], &what)?;
+    }
+    Ok(())
+}
+
 /// The kernels' half of [`switch`]: the hottest group of buckets as every rank installed it, then
 /// the generation whole, its trial beginning; the other groups switch on a thread of their own
 /// ([`Switching`]). Nothing when no worker of this process prepared the generation, which then
@@ -1681,19 +1722,13 @@ fn switch_kernels(
     let Some(route) = route else {
         return Ok(None);
     };
-    let Some((order, fresh)) = workers.iter().find_map(|worker| worker.order(generation)) else {
+    let Some((mut groups, before)) = switch_groups(workers, generation) else {
         return Ok(None);
     };
 
+    // The preparation waited for these groups already ([`ready_first`]); a switch of a
+    // preparation that did not wait (a peer's) waits here.
     let what = format!("switching the buckets of generation {generation}");
-    let mut groups: Vec<Vec<Key>> = order
-        .chunks(SWITCHED_TOGETHER)
-        .map(<[Key]>::to_vec)
-        .collect();
-    // The hottest group serves the generation before its trial begins, and so does every group
-    // of a bucket no kept graph serves, which come first: the generation's runner policy may
-    // replay such a bucket from its switch on.
-    let before = fresh.div_ceil(SWITCHED_TOGETHER).max(1).min(groups.len());
     for group in groups.drain(..before) {
         ended(vec![route.ready(generation, Some(group.clone()))], &what)?;
         ended(vec![route.switch_buckets(generation, group)], &what)?;

@@ -2577,6 +2577,9 @@ impl MainProcess {
 
         let shadows = engine.shadows();
         let workers = engine.workers.clone();
+        // The scheduler node waits, before it states the generation prepared, until every rank
+        // installed the buckets the switch moves first; a peer's ranks are waited for through it.
+        let route = engine.upstream.is_none().then(|| engine.groups.clone()).flatten();
         let binding = Arc::clone(&engine.binding);
         let peer_modules = engine.peer_modules.clone();
         let control = self.completed.0.clone();
@@ -2763,6 +2766,7 @@ impl MainProcess {
                     bound,
                     Some(&judge),
                 )?;
+                generation::ready_first(route.as_ref(), &workers, generation)?;
                 let prepared = Prepared {
                     schedule,
                     shaped,
