@@ -97,6 +97,19 @@ pub fn encode_ack(refused: Option<&str>) -> Vec<u8> {
     }
 }
 
+/// The bytes a worker opens a response stream with on the connection it dials back to the
+/// frontend's response server (Dynamo's `TcpClient::create_response_stream`): the call-home
+/// handshake, a header-only message `{"subject", "stream_type": "response"}` that maps the
+/// connection to the stream the frontend registered under `subject`, then the stream's prologue,
+/// a header-only `{"error": null}` stating the worker took the request.
+pub fn response_preamble(subject: &str) -> Vec<u8> {
+    let handshake = serde_json::json!({"subject": subject, "stream_type": "response"});
+    let prologue = serde_json::json!({"error": null});
+    let mut preamble = encode_two_part(handshake.to_string().as_bytes(), &[]);
+    preamble.extend_from_slice(&encode_two_part(prologue.to_string().as_bytes(), &[]));
+    preamble
+}
+
 /// Encodes a two-part Dynamo message `[u64 header_len][u64 body_len][u64 0][header][body]`.
 pub fn encode_two_part(header: &[u8], body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(24 + header.len() + body.len());

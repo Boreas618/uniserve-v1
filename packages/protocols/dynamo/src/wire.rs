@@ -171,6 +171,44 @@ pub struct Connection {
     pub info: String,
 }
 
+/// Where a frontend reads a request's response stream over TCP (Dynamo's
+/// `TcpStreamConnectionInfo`, the `info` of a `tcp_server` connection): its response server's
+/// `host:port`, the subject the stream is registered under, the request's context and the
+/// stream's type, `response`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ResponseStream {
+    pub address: String,
+    pub subject: String,
+    pub context: String,
+    pub stream_type: String,
+}
+
+/// The transport of a response stream a worker dials back (`ResponsePlaneMode::Tcp`).
+pub const TCP_RESPONSE: &str = "tcp_server";
+
+impl Connection {
+    /// The TCP response stream this connection information names, or why it names none the
+    /// worker can answer on: another response transport (QUIC, Velo), information that does not
+    /// parse, or a stream that is not a response stream.
+    pub fn response_stream(&self) -> Result<ResponseStream, String> {
+        if self.transport != TCP_RESPONSE {
+            return Err(format!(
+                "the worker answers on the `{TCP_RESPONSE}` response plane, not `{}`",
+                self.transport
+            ));
+        }
+        let stream: ResponseStream = serde_json::from_str(&self.info)
+            .map_err(|error| format!("invalid response connection info: {error}"))?;
+        if stream.stream_type != "response" {
+            return Err(format!(
+                "the connection info names a `{}` stream, not a response stream",
+                stream.stream_type
+            ));
+        }
+        Ok(stream)
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Request {
     pub token_ids: Vec<u32>,

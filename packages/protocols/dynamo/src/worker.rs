@@ -1,16 +1,17 @@
 //! The deployment as a Dynamo worker: its registration in Dynamo's discovery and its answer to
 //! Dynamo's planner, kept by a [`Controller`] the base calls every third of the lease's time to
-//! live and at every lifecycle event.
+//! live and at every lifecycle event, an update's preparation included.
 //!
 //! - **Discovery.** The worker holds an etcd lease whose id is its instance id. Under it, the
 //!   worker writes its model card (`v1/mdc/<namespace>/backend/generate/<id>`) and then its
 //!   instance (`v1/instances/...`, the TCP address of its request plane), so a frontend finds the
-//!   card before it can reach the worker. Each call renews the lease. A lease that expired (the
-//!   base calls no controller while an update prepares) is replaced by a new registration at the
-//!   next call. A controller that starts with no lease, such as the next module's after an
-//!   update, adopts the lease of the instance registered at its address, so one deployment is
-//!   one instance. At the node's `stopping` event the worker deletes its instance and revokes
-//!   its lease, which removes every key it holds.
+//!   card before it can reach the worker. Each call renews the lease. A lease that expired
+//!   anyway (a call that came late) is replaced by a new registration at the next call. A
+//!   controller that starts with no lease, such as the next module's after an update, adopts the
+//!   lease of the instance registered at its address, so one deployment is one instance. When
+//!   the serving options state other data-parallel ranks than the card, the worker writes the
+//!   card again under its lease. At the node's `stopping` event the worker deletes its instance
+//!   and revokes its lease, which removes every key it holds.
 //! - **Worker.** The deployment is one aggregated worker (component `backend`, worker type
 //!   `aggregated`). Its data-parallel ranks are its replicas, among which the deployment's
 //!   schedule chooses.
@@ -19,12 +20,13 @@
 //!   `v1/<namespace>/planner/`. An aggregated deployment takes the decode workers as its
 //!   replicas (`data_parallel_size`). The worker proposes the change as the deployment's next
 //!   options, and once the options that serve state it and no update is on trial (a trial's
-//!   options may still roll back), the worker acknowledges the decision (`scaled_decision_id`). The base calls the worker at every lifecycle event, and an update
-//!   the deployment refuses (more replicas than its devices hold) records several, so the
-//!   worker proposes one decision's options again only a period after it last proposed them: a
-//!   refused decision stays unacknowledged and is tried once a period, not at every event. A
-//!   decision for prefill workers is not one an aggregated worker applies: it is logged and left
-//!   unacknowledged.
+//!   options may still roll back), the worker acknowledges the decision (`scaled_decision_id`).
+//!   Options proposed while an update is in flight are not submitted, so the worker proposes a
+//!   decision's options again a period after it last proposed them. Options the deployment
+//!   refuses (more replicas than its devices hold) are lent back as a `revision` event of kind
+//!   `refused`: the decision then stays unacknowledged and unproposed until the planner decides
+//!   again. A decision for prefill workers is not one an aggregated worker applies: it is logged
+//!   and left unacknowledged.
 
 use evoserve::abi::Level;
 use evoserve::base;
@@ -36,6 +38,12 @@ use serde_json::{Map, Value};
 
 use crate::etcd::Etcd;
 use crate::wire::{self, Card, Kind};
+
+/// The name the worker is registered under as a controller ([`register_with`]), which the base
+/// names as the submitter of the options it proposes.
+///
+/// [`register_with`]: crate::register_with
+pub const CONTROLLER: &str = "dynamo.worker";
 
 /// What a deployment states of its Dynamo worker, in its `main`
 /// ([`register_with`](crate::register_with)).
@@ -106,6 +114,9 @@ struct Lease {
     id: i64,
     /// The instance id frontends address the worker by: the lease id.
     instance: u64,
+    /// The data-parallel ranks the registered card states; 0 for a card this worker did not
+    /// write (an adopted registration), which it writes again.
+    ranks: u32,
 }
 
 /// The planner's decision the worker took up and has not seen served.
@@ -116,6 +127,9 @@ struct Applying {
     /// When the worker last proposed the decision's options; `None` for a decision it does not
     /// apply (prefill workers), which it logged once.
     proposed: Option<Instant>,
+    /// Whether the deployment refused the options the worker proposed for the decision: it does
+    /// not propose them again.
+    refused: bool,
 }
 
 /// The deployment's Dynamo worker.
@@ -191,7 +205,11 @@ impl Worker {
             let id = i64::try_from(instance)
                 .map_err(|_| Error::new(format!("instance {instance:x} is no etcd lease id")))?;
             if self.etcd.keep_alive(id)? > 0 {
-                return Ok(Some(Lease { id, instance }));
+                return Ok(Some(Lease {
+                    id,
+                    instance,
+                    ranks: 0,
+                }));
             }
         }
         Ok(None)
@@ -211,33 +229,10 @@ impl Worker {
             u64::try_from(id).map_err(|_| Error::new(format!("etcd granted lease {id}")))?;
         let namespace = &self.settings.namespace;
         let component = Kind::Aggregated.component();
-        let model = self
-            .settings
-            .served_model_name
-            .as_deref()
-            .unwrap_or(&options.model);
-
-        let card = Card {
-            namespace,
-            instance,
-            kind: Kind::Aggregated,
-            model,
-            source: &options.model,
-            context_length: options.max_model_len,
-            block_size: self.settings.block_size,
-            total_blocks: None,
-            // The options read an unset count as 0: the card states no bound then, rather than
-            // a bound of none.
-            max_num_seqs: stated(options.max_running_requests),
-            max_num_batched_tokens: stated(options.max_num_batched_tokens),
-            ranks: options.data_parallel_size,
-            bootstrap: None,
-            files: self.settings.files.clone(),
-        };
         let records = [
             (
                 wire::card_key(namespace, component, instance),
-                card.record(),
+                self.card(options, instance),
             ),
             (
                 self.instance_key(instance),
@@ -257,7 +252,70 @@ impl Worker {
                 self.settings.address
             ),
         );
-        Ok(Lease { id, instance })
+        Ok(Lease {
+            id,
+            instance,
+            ranks: options.data_parallel_size,
+        })
+    }
+
+    /// The model card of the worker's instance `instance` serving `options`.
+    fn card(&self, options: &Options, instance: u64) -> Value {
+        let model = self
+            .settings
+            .served_model_name
+            .as_deref()
+            .unwrap_or(&options.model);
+        Card {
+            namespace: &self.settings.namespace,
+            instance,
+            kind: Kind::Aggregated,
+            model,
+            source: &options.model,
+            context_length: options.max_model_len,
+            block_size: self.settings.block_size,
+            total_blocks: None,
+            // The options read an unset count as 0: the card states no bound then, rather than
+            // a bound of none.
+            max_num_seqs: stated(options.max_running_requests),
+            max_num_batched_tokens: stated(options.max_num_batched_tokens),
+            ranks: options.data_parallel_size,
+            bootstrap: None,
+            files: self.settings.files.clone(),
+        }
+        .record()
+    }
+
+    /// Writes the card again, under the worker's lease, when the serving options state other
+    /// data-parallel ranks than it does: a router that addresses the worker's ranks reads them
+    /// there. Options read on an update's trial may still roll back, so they are not stated.
+    fn restate(&mut self, options: &Options) -> Result<()> {
+        let Some(lease) = self.lease else {
+            return Ok(());
+        };
+        if lease.ranks == options.data_parallel_size || controller::trial().is_some() {
+            return Ok(());
+        }
+        let key = wire::card_key(
+            &self.settings.namespace,
+            Kind::Aggregated.component(),
+            lease.instance,
+        );
+        let card = self.card(options, lease.instance);
+        self.etcd
+            .put_leased(&key, card.to_string().as_bytes(), lease.id)?;
+        self.lease = Some(Lease {
+            ranks: options.data_parallel_size,
+            ..lease
+        });
+        Self::log(
+            Level::Info,
+            &format!(
+                "the card of instance {:x} states {} data-parallel ranks",
+                lease.instance, options.data_parallel_size
+            ),
+        );
+        Ok(())
     }
 
     /// Keeps the worker registered: renews its lease, or registers it again.
@@ -354,6 +412,7 @@ impl Worker {
                 self.applying = Some(Applying {
                     decision,
                     proposed: None,
+                    refused: false,
                 });
             }
             return Ok(None);
@@ -395,10 +454,14 @@ impl Worker {
         if let Some(Applying {
             decision: applying,
             proposed: Some(proposed),
+            refused,
         }) = self.applying
             && applying == decision
         {
-            if now - proposed < self.period() {
+            // The deployment refused the decision's options (more replicas than its devices
+            // hold): they stay unproposed, and the decision unacknowledged, until the planner
+            // decides again.
+            if refused || now - proposed < self.period() {
                 return Ok(None);
             }
             Self::log(
@@ -413,6 +476,7 @@ impl Worker {
         self.applying = Some(Applying {
             decision,
             proposed: Some(now),
+            refused: false,
         });
         Ok(Some(Options {
             data_parallel_size: replicas,
@@ -441,6 +505,25 @@ impl Controller for Worker {
                     }
                 }
                 ("node", "serving") => self.retired = false,
+                // The deployment refused the options this worker proposed.
+                ("revision", "refused")
+                    if event.labels.get("submitter").map(String::as_str) == Some(CONTROLLER) =>
+                {
+                    if let Some(applying) = &mut self.applying
+                        && applying.proposed.is_some()
+                        && !applying.refused
+                    {
+                        applying.refused = true;
+                        let reason = event.labels.get("reason").cloned().unwrap_or_default();
+                        Self::log(
+                            Level::Warn,
+                            &format!(
+                                "the deployment refused planner decision {}: {reason}",
+                                applying.decision
+                            ),
+                        );
+                    }
+                }
                 _ => {}
             }
         }
@@ -451,6 +534,9 @@ impl Controller for Worker {
         if let Err(error) = self.keep(options) {
             Self::log(Level::Warn, &format!("keeping the registration: {error}"));
             return None;
+        }
+        if let Err(error) = self.restate(options) {
+            Self::log(Level::Warn, &format!("writing the card again: {error}"));
         }
         if !self.settings.planner {
             return None;

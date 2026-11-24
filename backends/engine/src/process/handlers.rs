@@ -1680,12 +1680,19 @@ mod tests {
     }
 
     /// A Dynamo request-plane frame asking for the completion of tokens `[10, 20, 30]`, with the
-    /// header map `headers` (JSON).
+    /// header map `headers` (JSON), whose response stream the frontend reads at
+    /// `127.0.0.1:9000`.
     fn dynamo_frame(headers: &[u8]) -> Vec<u8> {
+        let info = serde_json::json!({
+            "address": "127.0.0.1:9000",
+            "subject": "ctx-9",
+            "context": "ctx-9",
+            "stream_type": "response"
+        });
         let control = serde_json::json!({
             "id": "ctx-9",
             "payload_codec": "json",
-            "connection_info": {"transport": "tcp_server", "info": "{}"}
+            "connection_info": {"transport": "tcp_server", "info": info.to_string()}
         });
         let body = serde_json::json!({
             "token_ids": [10, 20, 30],
@@ -1734,6 +1741,11 @@ mod tests {
                 assert_eq!(
                     generate.prompts,
                     vec![evoserve::request::Prompt::Tokens(vec![10, 20, 30])]
+                );
+                // Its response goes to the frontend's response server.
+                assert_eq!(
+                    request.replies_to().map(|reply_to| reply_to.address.as_str()),
+                    Some("127.0.0.1:9000")
                 );
             }
             other => panic!("expected Compute from Dynamo frame, got {other:?}"),
