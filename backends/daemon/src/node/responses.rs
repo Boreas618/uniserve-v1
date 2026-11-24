@@ -1,0 +1,1334 @@
+//! The responses the daemon drives for the requests a handler framed (`super::bridge`): a
+//! compute request's events formatted by a serving engine as they come, a subscription to the
+//! observation store's events, and an operation on the job records.
+//!
+//! Every response is registered in [`ActiveStreams`] while it runs, so that a daemon exec's pause
+//! reaches it: it hands itself over at its next clean event boundary ([`StreamHandoff`]), and the
+//! next image (or this one, when the exec does not happen) resumes it.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tracing::warn;
+
+use super::bridge::{InFlightGuard, http_error_response};
+use super::choices::{ChoiceHandoff, Choices};
+use super::handoff::StreamHandoff;
+use crate::connections::ConnectionManager;
+use crate::leader::Leader;
+use crate::observation::record::{self, Recorder};
+
+type PauseTx = tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<Option<StreamHandoff>>>;
+pub(super) type PauseRx =
+    tokio::sync::oneshot::Receiver<tokio::sync::oneshot::Sender<Option<StreamHandoff>>>;
+
+/// How long an exec waits for each compute response to reach a clean event boundary and hand
+/// itself over; one that does not by then is stopped and ended with an error response.
+const PAUSE_GRACE: Duration = Duration::from_secs(2);
+
+/// Resumes in this image a response an exec that did not happen had handed over.
+pub(crate) type Resume = Arc<dyn Fn(&Arc<ActiveStreams>, StreamHandoff) + Send + Sync>;
+
+/// One in-flight compute response: its connection, whether it streams (its head left with its
+/// request's commit), where an exec's pause reaches it, and its task.
+struct ActiveStream {
+    conn_id: evoserve_core::connections::ConnId,
+    streamed: bool,
+    pause: PauseTx,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct ActiveStreamsState {
+    paused: bool,
+    /// The identity the next response takes: responses are keyed by their own identity, so two
+    /// responses of one connection (a pipelined request's after another's) never collide.
+    next: u64,
+    entries: BTreeMap<u64, ActiveStream>,
+}
+
+/// Registry of in-flight compute response tasks that can pause at a clean event boundary and
+/// serialize their state across an in-place daemon `exec`.
+#[derive(Default)]
+pub(crate) struct ActiveStreams {
+    state: Mutex<ActiveStreamsState>,
+    /// What resumes the responses a failed exec had handed over; installed while a deployment
+    /// serves.
+    resume: Mutex<Option<Resume>>,
+}
+
+/// The responses paused for a daemon `exec` ([`ActiveStreams::pause_all`]). A successful exec
+/// replaces the process and drops nothing; dropping it means the exec did not happen: the
+/// registry takes responses again, and every response handed over goes on in this image.
+pub(crate) struct ActiveStreamsPauseGuard {
+    streams: Arc<ActiveStreams>,
+    handed: Vec<StreamHandoff>,
+}
+
+impl Drop for ActiveStreamsPauseGuard {
+    fn drop(&mut self) {
+        service::lock(&self.streams.state).paused = false;
+        let resume = service::lock(&self.streams.resume).clone();
+        let handed = std::mem::take(&mut self.handed);
+        match resume {
+            Some(resume) => {
+                for stream in handed {
+                    resume(&self.streams, stream);
+                }
+            }
+            None => {
+                if !handed.is_empty() {
+                    warn!(
+                        responses = handed.len(),
+                        "responses handed over to an exec that did not happen have no deployment to go on in"
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl ActiveStreams {
+    /// Starts the response `task` makes for `conn_id`, registered so that an exec's pause
+    /// reaches it; `streamed` says whether its head already left. Returns `false`, starting
+    /// nothing, once [`Self::pause_all`] froze the registry for an exec.
+    pub(super) fn spawn<F, Fut>(
+        self: &Arc<Self>,
+        conn_id: evoserve_core::connections::ConnId,
+        streamed: bool,
+        task: F,
+    ) -> bool
+    where
+        F: FnOnce(PauseRx, ActiveStreamGuard) -> Fut,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let id = {
+            let mut state = service::lock(&self.state);
+            if state.paused {
+                return false;
+            }
+            state.next += 1;
+            state.next - 1
+        };
+        let (pause, pause_rx) = tokio::sync::oneshot::channel();
+        // Made outside the lock: a task that drops its registration at once removes it then.
+        let future = task(
+            pause_rx,
+            ActiveStreamGuard {
+                streams: Arc::clone(self),
+                id,
+            },
+        );
+        let mut state = service::lock(&self.state);
+        if state.paused {
+            // An exec's pause came meanwhile: the response does not start.
+            drop(state);
+            drop(future);
+            return false;
+        }
+        // Spawned under the lock: the task's registration, which its end removes, is in place
+        // before it can end.
+        let task = tokio::spawn(future);
+        state.entries.insert(
+            id,
+            ActiveStream {
+                conn_id,
+                streamed,
+                pause,
+                task,
+            },
+        );
+        true
+    }
+
+    /// Installs what resumes the responses a failed exec had handed over.
+    pub(crate) fn set_resume(&self, resume: Option<Resume>) {
+        *service::lock(&self.resume) = resume;
+    }
+
+    /// Signals every active compute task to pause at its next clean event boundary, detach its
+    /// engine streams without cancelling them, and return its serializable [`StreamHandoff`].
+    ///
+    /// Every response whose request bytes were committed is accounted for: it is handed over,
+    /// or it ended its own response, or, when it does not reach a boundary within
+    /// [`PAUSE_GRACE`], it is stopped before it writes again and ended here with an error
+    /// response (or, when its head already left, with the connection's close).
+    pub(crate) async fn pause_all(
+        self: &Arc<Self>,
+        conns: &Arc<ConnectionManager>,
+    ) -> (Vec<StreamHandoff>, ActiveStreamsPauseGuard) {
+        let pending: Vec<ActiveStream> = {
+            let mut state = service::lock(&self.state);
+            state.paused = true;
+            std::mem::take(&mut state.entries).into_values().collect()
+        };
+        let paused = pending.into_iter().map(|stream| async move {
+            let ActiveStream {
+                conn_id,
+                streamed,
+                pause,
+                mut task,
+            } = stream;
+            let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
+            // A task that no longer listens for the pause has the grace to end by itself.
+            let listening = pause.send(reply_tx).is_ok();
+            let answered = tokio::time::timeout(PAUSE_GRACE, async {
+                if listening {
+                    (&mut reply_rx).await.ok()
+                } else {
+                    let _ = (&mut task).await;
+                    None
+                }
+            })
+            .await;
+            match answered {
+                Ok(Some(handoff)) => handoff,
+                // The task ended its response without handing it over.
+                Ok(None) if listening || task.is_finished() => None,
+                Ok(None) | Err(_) => {
+                    // Past the grace: the task stops at its next await, before it writes again,
+                    // unless it handed itself over meanwhile.
+                    task.abort();
+                    let ended = (&mut task).await.is_ok();
+                    match reply_rx.try_recv() {
+                        Ok(handoff) => handoff,
+                        Err(_) if ended => None,
+                        Err(_) => {
+                            end_unfinished(conns, conn_id, streamed);
+                            None
+                        }
+                    }
+                }
+            }
+        });
+        let handed: Vec<StreamHandoff> = futures::future::join_all(paused)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        let guard = ActiveStreamsPauseGuard {
+            streams: Arc::clone(self),
+            handed: handed.clone(),
+        };
+        (handed, guard)
+    }
+}
+
+/// Ends a compute response that cannot go on, whose request bytes were committed: a response
+/// whose head has not left is answered with a 503 its client retries; one that streams, whose
+/// head left, ends with its connection's close.
+pub(super) fn end_unfinished(
+    conns: &ConnectionManager,
+    conn_id: evoserve_core::connections::ConnId,
+    streamed: bool,
+) {
+    if !streamed {
+        let response = http_error_response(
+            503,
+            "Service Unavailable",
+            "server_restarting",
+            "The server restarted before the response was ready; retry the request",
+            Some(1),
+            true,
+        );
+        conns.respond_current(conn_id, response);
+    }
+    conns.close_connection(conn_id);
+    crate::observation::record::REQUESTS.record_completed(true);
+}
+
+/// A response's registration in [`ActiveStreams`], which its end removes.
+pub(super) struct ActiveStreamGuard {
+    streams: Arc<ActiveStreams>,
+    id: u64,
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        service::lock(&self.streams.state).entries.remove(&self.id);
+    }
+}
+
+/// What every response the daemon drives holds while it runs: its connection, the deployment's
+/// leader and recorder, the connections it writes to, and its registration in [`ActiveStreams`]
+/// with the pause an exec sends it there.
+pub(super) struct Response {
+    pub(super) conn_id: evoserve_core::connections::ConnId,
+    pub(super) leader: Arc<Leader>,
+    pub(super) recorder: Recorder,
+    pub(super) conns: Arc<ConnectionManager>,
+    pub(super) pause: PauseRx,
+    pub(super) registration: ActiveStreamGuard,
+}
+
+fn now_unix_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// How many times one formatting is attempted again after the serving engines changed under it.
+/// `Leader::wait_client` already waits for a serving engine, so each attempt formats on the
+/// engines serving after one change; the bound ends a formatting whose engines keep changing (a
+/// crash loop) instead of retrying it forever.
+const FORMAT_ATTEMPTS: u32 = 8;
+
+/// The pause before a formatting that failed on an engine being replaced is attempted again: a
+/// few scheduler ticks, for the replica's status to name the engine that replaces it.
+const FORMAT_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+struct FormatResult {
+    session: Vec<u8>,
+    finished: bool,
+    failed: bool,
+    live: bool,
+}
+
+/// Formats a response's next bytes with `op` (`EngineOp::FormatEvents` of a compute response's
+/// events, or `EngineOp::Notify` of a subscription's batch) on a serving engine and writes them
+/// to `conn_id`; `None` when no engine formats them.
+async fn send_format(
+    leader: &Arc<Leader>,
+    recorder: &Recorder,
+    conns: &Arc<ConnectionManager>,
+    conn_id: evoserve_core::connections::ConnId,
+    op: crate::engine::client::EngineOp,
+) -> Option<FormatResult> {
+    send_format_with(leader, recorder, conns, conn_id, op, None).await
+}
+
+/// [`send_format`], writing `body` after the formatted bytes in the same write when the
+/// response did not fail: the media a handler's response announces (`Output::Media`), whose
+/// bytes the daemon holds and the engine never reads.
+async fn send_format_with(
+    leader: &Arc<Leader>,
+    recorder: &Recorder,
+    conns: &Arc<ConnectionManager>,
+    conn_id: evoserve_core::connections::ConnId,
+    op: crate::engine::client::EngineOp,
+    body: Option<&[u8]>,
+) -> Option<FormatResult> {
+    // Retry across transient engine deaths (such as trial rollback or standby promotion/relaunch)
+    // by awaiting a live serving client via `leader.wait_client()`. The response is written under
+    // the engine generation the connections machine stated when the formatting began: when the
+    // serving engines changed meanwhile the machine refuses it, nothing is written, and the same
+    // events are formatted again under the engines serving now.
+    let mut attempt = 0u32;
+    loop {
+        let generation = conns.serving_generation().await;
+        let client = match leader.wait_client().await {
+            Ok(client) => client,
+            Err(error) => {
+                warn!(conn_id, %error, "no serving engine available to format a response");
+                return None;
+            }
+        };
+        match client.operate(op.clone()).await {
+            Ok(crate::engine::client::EngineReply::FormattedEvents {
+                session: next_session,
+                mut response,
+                finished,
+                failed,
+                samples,
+            }) => {
+                if let Some(body) = body.filter(|_| !failed) {
+                    response.extend_from_slice(body);
+                }
+                let live = if response.is_empty() {
+                    conns.is_live(conn_id)
+                } else {
+                    match conns.respond(conn_id, generation, response) {
+                        Ok(()) => true,
+                        Err(
+                            evoserve_core::connections::ConnectionFault::StaleGeneration { .. }
+                            | evoserve_core::connections::ConnectionFault::EngineNotAlive,
+                        ) if attempt < FORMAT_ATTEMPTS => {
+                            attempt += 1;
+                            continue;
+                        }
+                        Err(fault) => {
+                            if conns.is_live(conn_id) {
+                                warn!(conn_id, %fault, "a formatted response was refused");
+                            }
+                            false
+                        }
+                    }
+                };
+                if !samples.is_empty() {
+                    recorder.samples(
+                        &crate::observation::Labels::new(),
+                        recorder.revision(),
+                        &samples,
+                    );
+                }
+                return Some(FormatResult {
+                    session: next_session,
+                    finished,
+                    failed,
+                    live,
+                });
+            }
+            Err(error)
+                if attempt < FORMAT_ATTEMPTS
+                    && (!client.is_serving()
+                        || leader
+                            .any_client()
+                            .is_none_or(|c| !Arc::ptr_eq(&c, &client))) =>
+            {
+                warn!(conn_id, attempt, %error, "formatting hit a replaced or ended engine; waiting for a live engine");
+                attempt += 1;
+                tokio::time::sleep(FORMAT_RETRY_DELAY).await;
+            }
+            Err(error) => {
+                warn!(conn_id, %error, "formatting failed on the serving engine");
+                return None;
+            }
+            Ok(other) => {
+                warn!(conn_id, ?other, "unexpected engine reply to a formatting");
+                return None;
+            }
+        }
+    }
+}
+
+/// The most events one batch of a subscription carries to the engine: as many as an admin
+/// request's statement reads at once.
+const BATCH_EVENTS: usize = 65_536;
+
+/// Notifies `subscription`, whose head left on `conn_id`, of the events the observation store
+/// appends: each batch is the events of its kinds appended after the previous batch (the first
+/// after the event the client named in `Last-Event-ID`, or from the oldest event the store
+/// keeps), which the engine's handler formats into one message, or none for no rows
+/// (`EngineOp::Notify`), written as it comes; between two batches it waits for the store's next
+/// append.
+///
+/// It ends when the client closes the connection, when the handler ends the stream (a statement
+/// that failed over a batch), or, closing the connection, when no engine formats a batch. An
+/// exec's pause ends it too, closing the connection: the next image's store issues identities
+/// of its own, so the client reconnects naming the last event it read, which starts the stream
+/// over from the oldest event that store keeps.
+pub(super) async fn drive_subscription(
+    response: Response,
+    subscription: proto::request::wire::Subscription,
+) {
+    let Response {
+        conn_id,
+        leader,
+        recorder,
+        conns,
+        pause: mut pause_rx,
+        registration: _registration,
+    } = response;
+
+    let proto::request::wire::Subscription {
+        mut session,
+        after,
+        kinds,
+    } = subscription;
+    let store = recorder.store().clone();
+    // Subscribed before the first read, so that an append after the read wakes the wait.
+    let mut appended = store.subscribe();
+    let mut after = store.position(after);
+    let closed = conns.closed(conn_id);
+    tokio::pin!(closed);
+
+    loop {
+        if let Ok(reply) = pause_rx.try_recv() {
+            let _ = reply.send(None);
+            conns.close_connection(conn_id);
+            return;
+        }
+        if let Some(batch) = store.batch_after(&kinds, after, BATCH_EVENTS) {
+            after = batch.last;
+            // A batch of none of the subscription's kinds has no rows to format.
+            let Some(rows) = batch.rows else {
+                continue;
+            };
+            let op = crate::engine::client::EngineOp::Notify {
+                session,
+                events_json: rows,
+            };
+            let Some(formatted) = send_format(&leader, &recorder, &conns, conn_id, op).await else {
+                conns.close_connection(conn_id);
+                return;
+            };
+            session = formatted.session;
+            if formatted.finished {
+                if formatted.live {
+                    conns.drive_if_pending(conn_id);
+                }
+                return;
+            }
+            if !formatted.live {
+                return;
+            }
+            continue;
+        }
+
+        tokio::select! {
+            biased;
+            Ok(reply) = &mut pause_rx => {
+                let _ = reply.send(None);
+                conns.close_connection(conn_id);
+                return;
+            }
+            () = &mut closed => return,
+            changed = appended.changed() => {
+                // The store is gone with the node: nothing appends again.
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Serves the operation on the leader's job records `job` asked for on `conn_id`, and has the
+/// handler that accepted it respond (`EngineOp::FormatJob`): with the records it concerns, the
+/// media whose bytes follow the response (`content`), or the refusal of the records.
+///
+/// A creation (`JobCreate`) records the job, submits its request on the route its task names
+/// among `slot_coords`, and leaves a driver that records the request's progress and outcome
+/// (`jobs::drive`) apart from the connection; a request the leader cannot submit removes the
+/// record and refuses the creation. An exec's pause before the response is written closes the
+/// connection; a job created before it lives in this image's records alone.
+pub(super) async fn serve_job(
+    response: Response,
+    job: proto::request::wire::JobRequest,
+    slot_coords: Vec<(u32, u32)>,
+) {
+    use crate::leader::jobs;
+    use proto::request::wire::job_request::Kind;
+
+    let Response {
+        conn_id,
+        leader,
+        recorder,
+        conns,
+        pause: mut pause_rx,
+        registration: _registration,
+    } = response;
+
+    let proto::request::wire::JobRequest { session, kind } = job;
+    let records = Arc::clone(leader.jobs());
+    let limits = leader.server_config().video_jobs;
+    let now = jobs::unix_now();
+
+    let answered = match kind {
+        Some(Kind::Create(create)) => {
+            let served = tokio::select! {
+                biased;
+                Ok(reply) = &mut pause_rx => {
+                    let _ = reply.send(None);
+                    conns.close_connection(conn_id);
+                    return;
+                }
+                created = create_job(&leader, create, &slot_coords, &limits, now) => created,
+            };
+            served.map(|record| (vec![record], None))
+        }
+        Some(Kind::Retrieve(id)) => records
+            .retrieve(&id, now)
+            .map(|record| (vec![record], None)),
+        Some(Kind::List(_)) => Ok((records.list(now), None)),
+        Some(Kind::Cancel(id)) => records.cancel(&id, now).map(|record| (vec![record], None)),
+        Some(Kind::Content(id)) => records
+            .content(&id, now)
+            .map(|(record, media)| (vec![record], Some(media))),
+        None => Err(proto::request::wire::JobFailure {
+            status: 500,
+            code: "server_error".to_owned(),
+            message: "the handler asked for no operation on the job records".to_owned(),
+            param: None,
+        }),
+    };
+    let (op, body) = match answered {
+        Ok((jobs, media)) => {
+            let head = media.as_ref().map(|media| proto::request::wire::JobMedia {
+                content_type: media.content_type.clone(),
+                length: media.bytes.bytes().len() as u64,
+            });
+            let op = crate::engine::client::EngineOp::FormatJob {
+                session,
+                jobs,
+                media: head,
+                failure: None,
+            };
+            (op, media)
+        }
+        Err(failure) => {
+            let op = crate::engine::client::EngineOp::FormatJob {
+                session,
+                jobs: Vec::new(),
+                media: None,
+                failure: Some(failure),
+            };
+            (op, None)
+        }
+    };
+
+    if let Ok(reply) = pause_rx.try_recv() {
+        let _ = reply.send(None);
+        conns.close_connection(conn_id);
+        return;
+    }
+    let body = body.as_ref().map(|media| media.bytes.bytes());
+    match send_format_with(&leader, &recorder, &conns, conn_id, op, body).await {
+        Some(formatted) => {
+            crate::observation::record::REQUESTS.record_completed(formatted.failed);
+            if formatted.live {
+                conns.drive_if_pending(conn_id);
+            }
+        }
+        None => {
+            conns.close_connection(conn_id);
+            crate::observation::record::REQUESTS.record_completed(true);
+        }
+    }
+}
+
+/// Records the job `create` states and submits its request on its route among `slot_coords`,
+/// leaving its driver to record what the request computes: the job's record as created.
+///
+/// # Errors
+///
+/// The refusal of the records (`max_jobs`), of a request that does not decode (400), or of a
+/// request the leader cannot submit (503), whose record is removed.
+pub(crate) async fn create_job(
+    leader: &Arc<Leader>,
+    create: proto::request::wire::JobCreate,
+    slot_coords: &[(u32, u32)],
+    limits: &proto::config::VideoJobs,
+    now: u64,
+) -> Result<proto::request::wire::JobRecord, proto::request::wire::JobFailure> {
+    use crate::leader::jobs;
+    use proto::request::Request as EngineRequest;
+    use proto::request::wire::JobFailure;
+
+    let refused = |status: u32, code: &str, message: String| JobFailure {
+        status,
+        code: code.to_owned(),
+        message,
+        param: None,
+    };
+    let proto::request::wire::JobCreate { task, record } = create;
+    let (Some(task), Some(record)) = (task, record) else {
+        return Err(refused(
+            500,
+            "server_error",
+            "a job's creation states no request or no record".to_owned(),
+        ));
+    };
+    let request = prost::Message::decode(&task.request[..])
+        .map_err(|error| error.to_string())
+        .and_then(|wire| EngineRequest::from_wire(wire).map_err(|error| error.to_string()))
+        .map_err(|error| refused(400, "invalid_request_error", error))?;
+
+    let records = Arc::clone(leader.jobs());
+    let (record, cancel) = records.create(record, limits, now)?;
+    let target =
+        |slot: Option<u32>| slot.and_then(|index| slot_coords.get(index as usize).copied());
+    let submitted = leader
+        .submit_routed(request, target(task.prefill_slot), target(task.decode_slot))
+        .await;
+    let events = match submitted {
+        Ok((events, (replica, _))) => (events, replica as usize),
+        Err(error) => {
+            let _ = records.cancel(&record.id, now);
+            return Err(refused(503, "server_overloaded", error.to_string()));
+        }
+    };
+
+    // The driver reads the bounds as they stand when the job ends.
+    let bounds = Arc::clone(leader);
+    tokio::spawn(jobs::drive(
+        records,
+        record.id.clone(),
+        events,
+        cancel,
+        move || bounds.server_config().video_jobs,
+    ));
+    Ok(record)
+}
+
+/// Where one choice of a compute response is computed: the prefill and decode schedulers its
+/// route names, as `(replica, scheduler)` coordinates; none where the schedule placed it nowhere,
+/// and the leader has the schedule route it again.
+type ChoiceRoute = (Option<(u32, u32)>, Option<(u32, u32)>);
+
+/// Executes one lowered compute request through `Leader::submit_routed` (preserving multi-replica
+/// routing, prefill/decode KV handoff, and mid-stream epoch migration) and streams formatted wire
+/// chunks back to `conn_id` via `EngineOp::FormatEvents`.
+///
+/// Each choice of the response (`ComputeTask::request`, then `ComputeTask::choices`) is an
+/// engine request of its own, submitted in index order on its route (`routes`); a choice that is
+/// refused refuses the response. Each choice's request is recorded when it ends, from `arrived`,
+/// when the response's request arrived.
+pub(super) async fn drive_compute_request(
+    response: Response,
+    task: proto::request::wire::ComputeTask,
+    routes: Vec<ChoiceRoute>,
+    _permit: InFlightGuard,
+    request_timeout: Option<Duration>,
+    arrived: std::time::SystemTime,
+) {
+    use proto::request::{Event, RejectionKind, Request as EngineRequest, RequestId, wire};
+
+    let Response {
+        conn_id,
+        leader,
+        recorder,
+        conns,
+        pause: pause_rx,
+        registration: _registration,
+    } = response;
+
+    // Per `ServerConfig::request_timeout`, timeout bounds time until response head is sent,
+    // counted from the request's arrival, so the time its acceptance took is spent; streamed
+    // requests have already sent their HTTP response head during `HandleBytes`.
+    let head_deadline = (!task.streamed)
+        .then(|| response_head_deadline(arrived, request_timeout))
+        .flatten();
+    let send_timeout_504 = |conns: &ConnectionManager| {
+        let response = http_error_response(
+            504,
+            "Gateway Timeout",
+            "request_timeout",
+            "Request timed out before response head was sent",
+            None,
+            true,
+        );
+        conns.respond_current(conn_id, response);
+        conns.close_connection(conn_id);
+        crate::observation::record::REQUESTS.record_completed(true);
+    };
+
+    let wire::ComputeTask {
+        request,
+        session,
+        streamed,
+        return_logprobs,
+        choices: further,
+        ..
+    } = task;
+    // A refusal fails the response as its first choice's event: the engine formats it as the
+    // request's failure.
+    let refuse = |session: Vec<u8>, kind: RejectionKind, message: String| {
+        let (ev, _) = Event::Rejected { kind, message }.to_wire(RequestId(0));
+        let leader = Arc::clone(&leader);
+        let recorder = recorder.clone();
+        let conns = Arc::clone(&conns);
+        async move {
+            let op = crate::engine::client::EngineOp::FormatEvents {
+                session,
+                events: vec![wire::TimedEvent {
+                    at_ns: now_unix_ns(),
+                    event: Some(ev),
+                    choice: 0,
+                }],
+            };
+            let _ = send_format(&leader, &recorder, &conns, conn_id, op).await;
+            crate::observation::record::REQUESTS.record_completed(true);
+        }
+    };
+
+    let mut streams = Vec::with_capacity(1 + further.len());
+    let requests = std::iter::once(request).chain(further.into_iter().map(|choice| choice.request));
+    for (bytes, (prefill_target, decode_target)) in requests.zip(routes) {
+        let wire_request: wire::Request = match prost::Message::decode(&bytes[..]) {
+            Ok(req) => req,
+            Err(error) => {
+                warn!(%error, "decoding ComputeTask wire request failed");
+                conns.close_connection(conn_id);
+                crate::observation::record::REQUESTS.record_completed(true);
+                return;
+            }
+        };
+        let request = match EngineRequest::from_wire(wire_request) {
+            Ok(request) => request,
+            Err(error) => {
+                refuse(session, RejectionKind::Invalid, error.to_string()).await;
+                return;
+            }
+        };
+
+        let submit = leader.submit_routed(request, prefill_target, decode_target);
+        let submitted = match head_deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, submit).await {
+                Ok(result) => result,
+                Err(_) => {
+                    send_timeout_504(&conns);
+                    return;
+                }
+            },
+            None => submit.await,
+        };
+        match submitted {
+            Ok((events, served)) => {
+                let replica = prefill_target.map_or(0, |(r, _)| r as usize);
+                let request = record::Request::new(recorder.clone(), served, arrived);
+                streams.push((Some(events), replica, Some(request)));
+            }
+            Err(error) => {
+                // The choices submitted before it are cancelled as their streams drop.
+                refuse(session, RejectionKind::Overloaded, error.to_string()).await;
+                return;
+            }
+        }
+    }
+
+    run_compute_loop(
+        Response {
+            conn_id,
+            leader,
+            recorder,
+            conns,
+            pause: pause_rx,
+            registration: _registration,
+        },
+        Choices::new(streams),
+        session,
+        streamed,
+        return_logprobs,
+        Vec::new(),
+        head_deadline,
+        arrived,
+    )
+    .await;
+}
+
+/// Resumes an in-flight compute response handed across daemon `exec` by taking over each of its
+/// choices' engine streams at the position the response consumed, and continuing formatting
+/// onto `stream.conn_id`.
+pub(super) async fn resume_compute_request(
+    response: Response,
+    stream: StreamHandoff,
+    _permit: InFlightGuard,
+    request_timeout: Option<Duration>,
+) {
+    use proto::request::{Request as EngineRequest, RequestId, wire};
+
+    let Response {
+        conn_id,
+        leader,
+        recorder,
+        conns,
+        pause: pause_rx,
+        registration: _registration,
+    } = response;
+
+    let arrived = std::time::UNIX_EPOCH + Duration::from_nanos(stream.arrival);
+
+    // A response of one choice states its stream in the handoff's own fields.
+    let handoffs = if stream.choices.is_empty() {
+        vec![ChoiceHandoff {
+            replica: stream.replica,
+            engine_request: stream.engine_request,
+            consumed: stream.consumed,
+            record: stream.record.clone(),
+            ended: false,
+        }]
+    } else {
+        stream.choices.clone()
+    };
+    let mut streams = Vec::with_capacity(handoffs.len());
+    for handoff in handoffs {
+        if handoff.ended {
+            streams.push((None, handoff.replica, None));
+            continue;
+        }
+        let record = handoff.record.as_deref().and_then(|bytes| {
+            let wire_req: wire::Request = prost::Message::decode(bytes).ok()?;
+            EngineRequest::from_wire(wire_req).ok()
+        });
+        match leader.take_over(
+            handoff.replica,
+            RequestId(handoff.engine_request),
+            handoff.consumed,
+            record,
+        ) {
+            Ok(events) => {
+                // The previous image handed the request over unrecorded; this one records it.
+                let at = (u32::try_from(handoff.replica).unwrap_or(u32::MAX), None);
+                let request = record::Request::new(recorder.clone(), at, arrived);
+                streams.push((Some(events), handoff.replica, Some(request)));
+            }
+            Err(error) => {
+                warn!(
+                    conn_id,
+                    engine_request = handoff.engine_request,
+                    %error,
+                    "taking over in-flight compute stream after exec failed"
+                );
+                conns.close_connection(conn_id);
+                crate::observation::record::REQUESTS.record_completed(true);
+                return;
+            }
+        }
+    }
+    let buffered: Vec<wire::TimedEvent> = stream
+        .buffered_events
+        .iter()
+        .filter_map(|bytes| prost::Message::decode(&bytes[..]).ok())
+        .collect();
+    // The previous image's deadline goes on: the time the request spent before the exec is
+    // spent.
+    let head_deadline = (!stream.streamed)
+        .then(|| response_head_deadline(arrived, request_timeout))
+        .flatten();
+
+    run_compute_loop(
+        Response {
+            conn_id,
+            leader,
+            recorder,
+            conns,
+            pause: pause_rx,
+            registration: _registration,
+        },
+        Choices::new(streams),
+        stream.session,
+        stream.streamed,
+        stream.return_logprobs,
+        buffered,
+        head_deadline,
+        arrived,
+    )
+    .await;
+}
+
+/// Formats a compute response's `choices`' events onto `conn_id` until the response ends: each
+/// batch of events of one choice as it comes when the response streams, every choice's events at
+/// once otherwise; and hands the response over at an exec's pause, with `arrived`, when its
+/// request arrived.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "drives both fresh and resumed compute event loops with exec-pause handoff support"
+)]
+async fn run_compute_loop(
+    response: Response,
+    mut choices: Choices,
+    mut session: Vec<u8>,
+    streamed: bool,
+    return_logprobs: bool,
+    mut buffered: Vec<proto::request::wire::TimedEvent>,
+    head_deadline: Option<tokio::time::Instant>,
+    arrived: std::time::SystemTime,
+) {
+    use proto::request::{Event, RequestId, wire};
+
+    let Response {
+        conn_id,
+        leader,
+        recorder,
+        conns,
+        pause: mut pause_rx,
+        registration: _registration,
+    } = response;
+
+    let send_timeout_504 = |conns: &ConnectionManager| {
+        let response = http_error_response(
+            504,
+            "Gateway Timeout",
+            "request_timeout",
+            "Request timed out before response head was sent",
+            None,
+            true,
+        );
+        conns.respond_current(conn_id, response);
+        conns.close_connection(conn_id);
+        crate::observation::record::REQUESTS.record_completed(true);
+    };
+    let timed = |choice: u32, at_ns: u64, ev: Event| wire::TimedEvent {
+        at_ns,
+        event: Some(ev.to_wire(RequestId(0)).0),
+        choice,
+    };
+    // The handoff of the response at an exec's pause: its choices' streams, its session, and the
+    // events read but not formatted yet. A response of several choices states every choice; one
+    // of one states its stream in the handoff's own fields.
+    let build_handoff = |choices: &mut Choices,
+                         session: Vec<u8>,
+                         pending: Vec<wire::TimedEvent>|
+     -> Option<StreamHandoff> {
+        let mut handoffs = choices.hand_over()?;
+        let buffered_events = pending.iter().map(prost::Message::encode_to_vec).collect();
+        let first = if handoffs.len() == 1 {
+            handoffs.pop().unwrap_or_default()
+        } else {
+            ChoiceHandoff::default()
+        };
+        Some(StreamHandoff {
+            conn_id,
+            arrival: arrived
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| {
+                    u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+                }),
+            replica: first.replica,
+            engine_request: first.engine_request,
+            consumed: first.consumed,
+            record: first.record,
+            session,
+            streamed,
+            return_logprobs,
+            buffered_events,
+            choices: handoffs,
+        })
+    };
+
+    if streamed {
+        let mut lookahead: Option<(u32, u64, Event)> =
+            buffered.drain(..).next().and_then(|timed| {
+                let choice = timed.choice;
+                let (_, ev) = timed.event.and_then(|ev| Event::from_wire(ev, None).ok())?;
+                Some((choice, timed.at_ns, ev))
+            });
+        loop {
+            if !conns.is_live(conn_id) {
+                choices.cancel();
+                return;
+            }
+            // Check whether a daemon `exec` requested a clean boundary before pulling more events.
+            if let Ok(reply_tx) = pause_rx.try_recv() {
+                let pending = lookahead
+                    .take()
+                    .map(|(choice, at_ns, ev)| timed(choice, at_ns, ev))
+                    .into_iter()
+                    .collect();
+                let _ = reply_tx.send(build_handoff(&mut choices, session, pending));
+                return;
+            }
+            let (choice, at_ns, ev) = match lookahead.take() {
+                Some(next) => next,
+                None => {
+                    let next = match head_deadline {
+                        Some(deadline) => {
+                            tokio::select! {
+                                biased;
+                                Ok(reply_tx) = &mut pause_rx => {
+                                    let _ = reply_tx.send(build_handoff(&mut choices, session, Vec::new()));
+                                    return;
+                                }
+                                next = tokio::time::timeout_at(deadline, choices.recv()) => match next {
+                                    Ok(next) => next,
+                                    Err(_) => {
+                                        choices.cancel();
+                                        send_timeout_504(&conns);
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            tokio::select! {
+                                biased;
+                                Ok(reply_tx) = &mut pause_rx => {
+                                    let _ = reply_tx.send(build_handoff(&mut choices, session, Vec::new()));
+                                    return;
+                                }
+                                next = choices.recv() => next,
+                            }
+                        }
+                    };
+                    match next {
+                        Some((choice, ev)) => (choice, now_unix_ns(), ev),
+                        None => return,
+                    }
+                }
+            };
+            // A batch holds events of one choice, which a stop string or an acknowledgement then
+            // concerns.
+            let mut terminal = ev.is_terminal();
+            let mut batch = vec![(at_ns, ev)];
+            // Drain any additional events of the choice already buffered in its channel (e.g.
+            // all accepted tokens emitted together by one speculative verification step) so they
+            // share a single `EngineOp::FormatEvents` IPC round-trip.
+            const MAX_COALESCED_EVENTS: usize = 64;
+            while !terminal && batch.len() < MAX_COALESCED_EVENTS {
+                if let Some(next_ev) = choices.try_recv(choice) {
+                    terminal = next_ev.is_terminal();
+                    batch.push((now_unix_ns(), next_ev));
+                } else {
+                    break;
+                }
+            }
+            // Pair a trailing `TextToken` with its immediately following `TokenLogprobs` so
+            // streamed OpenAI chunks include both `delta` and `logprobs` in one SSE event.
+            if return_logprobs && let Some((_, Event::TextToken { id, .. })) = batch.last() {
+                let id = *id;
+                if let Some(next_ev) = choices.recv_from(choice).await {
+                    let next_ns = now_unix_ns();
+                    if matches!(&next_ev, Event::TokenLogprobs { id: lid, .. } if *lid == id) {
+                        batch.push((next_ns, next_ev));
+                    } else {
+                        lookahead = Some((choice, next_ns, next_ev));
+                    }
+                }
+            }
+            let wire_events: Vec<wire::TimedEvent> = batch
+                .into_iter()
+                .map(|(at_ns, ev)| timed(choice, at_ns, ev))
+                .collect();
+            let op = crate::engine::client::EngineOp::FormatEvents {
+                session,
+                events: wire_events,
+            };
+            let Some(formatted) = send_format(&leader, &recorder, &conns, conn_id, op).await else {
+                choices.cancel();
+                conns.close_connection(conn_id);
+                crate::observation::record::REQUESTS.record_completed(true);
+                return;
+            };
+            session = formatted.session;
+            if formatted.finished {
+                // End every open choice when the handler finishes the response (whether normally,
+                // early on a protocol stop condition, or on failure).
+                choices.finish(if formatted.failed { "error" } else { "stop" });
+                crate::observation::record::REQUESTS.record_completed(formatted.failed);
+                if formatted.live {
+                    conns.drive_if_pending(conn_id);
+                }
+                return;
+            }
+            if !formatted.live {
+                choices.cancel();
+                return;
+            }
+        }
+    } else {
+        // Every choice's events, until every choice ended or one failed.
+        let mut collected = buffered;
+        loop {
+            let next = match head_deadline {
+                Some(deadline) => {
+                    tokio::select! {
+                        biased;
+                        Ok(reply_tx) = &mut pause_rx => {
+                            let _ = reply_tx.send(build_handoff(&mut choices, session, collected));
+                            return;
+                        }
+                        next = tokio::time::timeout_at(deadline, choices.recv()) => match next {
+                            Ok(next) => next,
+                            Err(_) => {
+                                choices.cancel();
+                                send_timeout_504(&conns);
+                                return;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        biased;
+                        Ok(reply_tx) = &mut pause_rx => {
+                            let _ = reply_tx.send(build_handoff(&mut choices, session, collected));
+                            return;
+                        }
+                        next = choices.recv() => next,
+                    }
+                }
+            };
+            let Some((choice, ev)) = next else {
+                break;
+            };
+            if !conns.is_live(conn_id) {
+                choices.cancel();
+                return;
+            }
+            let failed = matches!(
+                ev,
+                Event::Rejected { .. }
+                    | Event::Error { .. }
+                    | Event::Finished {
+                        reason: proto::request::FinishReason::Error,
+                        ..
+                    }
+            );
+            collected.push(timed(choice, now_unix_ns(), ev));
+            if failed {
+                // The response fails with its choice: the others end with it.
+                choices.finish("error");
+                break;
+            }
+        }
+        if collected.is_empty() {
+            return;
+        }
+        let op = crate::engine::client::EngineOp::FormatEvents {
+            session,
+            events: collected,
+        };
+        if let Some(formatted) = send_format(&leader, &recorder, &conns, conn_id, op).await {
+            crate::observation::record::REQUESTS.record_completed(formatted.failed);
+            if formatted.live {
+                conns.drive_if_pending(conn_id);
+            }
+        } else {
+            conns.close_connection(conn_id);
+            crate::observation::record::REQUESTS.record_completed(true);
+        }
+    }
+}
+
+/// When the response head of a request that `arrived` is due under `request_timeout`
+/// (`server_config.request_timeout`): the timeout after the arrival, on the runtime's clock, so
+/// every stage until the head (acceptance, compute, a resumption after an exec) spends one
+/// deadline; now when the timeout already elapsed. `None` when the deployment states no timeout.
+pub(super) fn response_head_deadline(
+    arrived: std::time::SystemTime,
+    request_timeout: Option<Duration>,
+) -> Option<tokio::time::Instant> {
+    let timeout = request_timeout?;
+    // The arrival is wall-clock time, which a successor image reads from the handoff; a clock
+    // set back counts no time as elapsed.
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(arrived)
+        .unwrap_or_default();
+    Some(tokio::time::Instant::now() + timeout.saturating_sub(elapsed))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::io::AsyncReadExt as _;
+    use tokio::net::UnixStream;
+    use tokio_util::either::Either;
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+
+    /// A request's response head is due `request_timeout` after its arrival whichever stage
+    /// asks: what its acceptance (or the image before an exec) spent is spent, and a request
+    /// past its timeout is due at once.
+    #[tokio::test]
+    async fn the_response_head_deadline_counts_from_the_arrival() {
+        let timeout = Some(Duration::from_secs(5));
+        let now = std::time::SystemTime::now();
+
+        let accepted_late =
+            response_head_deadline(now - Duration::from_secs(3), timeout).expect("a deadline");
+        let left = accepted_late - tokio::time::Instant::now();
+        assert!(left <= Duration::from_secs(2), "{left:?}");
+        assert!(left > Duration::from_millis(1500), "{left:?}");
+
+        let expired =
+            response_head_deadline(now - Duration::from_secs(10), timeout).expect("a deadline");
+        assert!(expired <= tokio::time::Instant::now());
+
+        assert_eq!(response_head_deadline(now, None), None);
+    }
+
+    /// The handoff of a response on `conn_id`.
+    fn handoff(conn_id: evoserve_core::connections::ConnId) -> StreamHandoff {
+        StreamHandoff {
+            conn_id,
+            arrival: 0,
+            replica: 0,
+            engine_request: 7,
+            consumed: 3,
+            record: None,
+            session: b"session".to_vec(),
+            streamed: true,
+            return_logprobs: false,
+            buffered_events: Vec::new(),
+            choices: Vec::new(),
+        }
+    }
+
+    /// A response that answers an exec's pause with its handoff.
+    async fn handing_over(
+        conn_id: evoserve_core::connections::ConnId,
+        pause: PauseRx,
+        _guard: ActiveStreamGuard,
+    ) {
+        if let Ok(reply) = pause.await {
+            let _ = reply.send(Some(handoff(conn_id)));
+        }
+    }
+
+    /// A connection served by `conns`, and its client.
+    fn connection(
+        conns: &Arc<ConnectionManager>,
+        shutdown: &CancellationToken,
+    ) -> (evoserve_core::connections::ConnId, UnixStream) {
+        let (server, client) = UnixStream::pair().unwrap();
+        let id = conns
+            .accept_stream(Either::Right(server), shutdown.clone())
+            .unwrap();
+        (id, client)
+    }
+
+    /// Every response whose request bytes were committed is accounted for at an exec's pause:
+    /// one that hands itself over is in the handover, and one that reaches no clean boundary
+    /// within the grace is stopped and ended with an error response, never left without one.
+    #[tokio::test]
+    async fn a_response_that_does_not_pause_is_ended_with_an_error() {
+        let shutdown = CancellationToken::new();
+        let conns = ConnectionManager::new(64 * 1024);
+        let streams = Arc::new(ActiveStreams::default());
+        let (slow, mut slow_client) = connection(&conns, &shutdown);
+        let (quick, _quick_client) = connection(&conns, &shutdown);
+
+        // Its response waits on something that never ends (a submission or a formatting
+        // call), never reaching a boundary at which it reads the pause.
+        assert!(streams.spawn(slow, false, |pause, guard| async move {
+            let _held = (pause, guard);
+            std::future::pending::<()>().await;
+        }));
+        assert!(streams.spawn(quick, true, move |pause, guard| {
+            handing_over(quick, pause, guard)
+        }));
+        let (handed, paused) = streams.pause_all(&conns).await;
+
+        assert_eq!(handed.len(), 1);
+        assert_eq!(handed[0].conn_id, quick);
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            slow_client.read_to_end(&mut response),
+        )
+        .await
+        .expect("the stopped response's connection closes")
+        .unwrap();
+        let response = String::from_utf8_lossy(&response);
+        assert!(
+            response.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{response}"
+        );
+        assert!(!conns.is_live(slow));
+        assert!(conns.is_live(quick));
+        // The exec replaces this image: nothing is resumed here.
+        let _replaced = std::mem::ManuallyDrop::new(paused);
+        shutdown.cancel();
+    }
+
+    /// An exec that does not happen gives the responses it paused back: the registry takes
+    /// responses again, and each one handed over goes on in this image.
+    #[tokio::test]
+    async fn a_failed_exec_resumes_the_responses_it_handed_over() {
+        let shutdown = CancellationToken::new();
+        let conns = ConnectionManager::new(64 * 1024);
+        let streams = Arc::new(ActiveStreams::default());
+        let (id, _client) = connection(&conns, &shutdown);
+        let resumed = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&resumed);
+        streams.set_resume(Some(Arc::new(
+            move |_streams: &Arc<ActiveStreams>, stream: StreamHandoff| {
+                service::lock(&seen).push(stream.conn_id);
+            },
+        )));
+
+        assert!(streams.spawn(id, true, move |pause, guard| handing_over(id, pause, guard)));
+        let (handed, paused) = streams.pause_all(&conns).await;
+        assert_eq!(handed.len(), 1);
+        assert!(!streams.spawn(id, true, |_pause, _guard| async {}));
+
+        drop(paused);
+        assert_eq!(*service::lock(&resumed), vec![id]);
+        assert!(streams.spawn(id, true, |_pause, _guard| async {}));
+        shutdown.cancel();
+    }
+}

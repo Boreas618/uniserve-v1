@@ -113,7 +113,7 @@ pub(crate) struct ExecContext {
     pub(crate) deployment: String,
     pub(crate) instance: PathBuf,
     pub(crate) connections: Arc<ConnectionManager>,
-    pub(crate) active_streams: Arc<crate::node::serve::ActiveStreams>,
+    pub(crate) active_streams: Arc<crate::node::responses::ActiveStreams>,
     pub(crate) listeners: [(ListenerHandoff, Vec<OwnedFd>); 3],
     pub(crate) leader: Arc<Leader>,
     pub(crate) daemon: Arc<Mutex<Option<Daemon>>>,
@@ -1334,7 +1334,7 @@ mod tests {
             }
         };
         let now = unix_now();
-        let kept = crate::node::serve::create_job(&leader, create(), &[], &limits, now)
+        let kept = crate::node::responses::create_job(&leader, create(), &[], &limits, now)
             .await
             .unwrap();
         let completed = until(
@@ -1343,7 +1343,7 @@ mod tests {
             Arc::clone(leader.jobs()),
         )
         .await;
-        let running = crate::node::serve::create_job(&leader, create(), &[], &limits, now)
+        let running = crate::node::responses::create_job(&leader, create(), &[], &limits, now)
             .await
             .unwrap();
         until(
