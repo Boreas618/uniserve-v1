@@ -8,6 +8,7 @@
 //! request interface's Protobuf messages.
 
 mod convert;
+mod diffusion;
 mod dtype;
 mod event;
 mod generation;
@@ -19,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::media::ArtifactMedia;
 pub use convert::WireError;
+pub use diffusion::{MediaRequest, MediaRequestError};
 pub use dtype::ModelDtype;
 pub use event::{
     ArtifactEvent, Event, FinishReason, Lend, MediaKind, MigrationCause, PositionLogprobs,

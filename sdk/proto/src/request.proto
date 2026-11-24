@@ -1391,6 +1391,115 @@ message GenerationRequest {
   Lend lend = 20;
 }
 
+// A media generation request: the record its model's processor lowered from a video request
+// (`evoserve::request::Media`). Its calls are its positions: the engine counts the calls whose
+// results landed as its computed positions, and the model maps that count to the function the
+// next call runs. Its conditions' containers travel with the `Submit` that carries it, in
+// condition order.
+message MediaRequest {
+  // The token ids of the prompt the model's text encoder reads, vision blocks included.
+  repeated uint32 prompt_token_ids = 1;
+  // The generated video's raster in pixels, its frames and its frame rate.
+  uint32 width = 2;
+  uint32 height = 3;
+  uint32 frames = 4;
+  uint32 fps = 5;
+  // The seed every draw of the request's noise starts from.
+  uint64 seed = 6;
+  // The denoising steps of the request's schedule.
+  uint32 steps = 7;
+  // The temporal units the video decodes in: one decode call each.
+  uint32 units = 8;
+  // The prompt rows that are vision blocks of the conditions, in prompt order.
+  repeated PromptSpan vision_spans = 9;
+  repeated MediaCondition conditions = 10;
+  // The denoiser rows the conditions take.
+  uint32 condition_rows = 11;
+  MediaCapacity capacity = 12;
+  // The request's cache partition and, for a request continued from another engine, the calls
+  // its previous life computed (`CacheResume::num_computed_tokens`).
+  CachePolicy cache = 13;
+}
+
+// Rows `[first, first + rows)` of a prompt.
+message PromptSpan {
+  uint32 first = 1;
+  uint32 rows = 2;
+}
+
+// One condition of a media request: its role, the extents it is read at, and how the engine
+// decodes its container before a function of it runs.
+message MediaCondition {
+  ConditionRole role = 1;
+  uint32 frames = 2;
+  uint32 height = 3;
+  uint32 width = 4;
+  // The samples of its soundtrack, per channel; zero without one.
+  uint32 audio_samples = 5;
+  oneof decode {
+    ImageDecode image = 6;
+    VideoDecode video = 7;
+    AudioDecode audio = 8;
+  }
+  // What the text encoder reads of it, when the prompt presents it as a vision block.
+  optional ConditionVision vision = 9;
+}
+
+// A condition as a vision encoder reads it: the frames at the generated video's frame rate at
+// `width` by `height`, patched into `grid` (time, rows, columns).
+message ConditionVision {
+  repeated uint32 grid = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  repeated uint32 frames = 4;
+}
+
+enum ConditionRole {
+  CONDITION_ROLE_REFERENCE = 0;
+  CONDITION_ROLE_FIRST_FRAME = 1;
+  CONDITION_ROLE_LAST_FRAME = 2;
+}
+
+// An image resized to `resized_width` by `resized_height`, of which the window at
+// (`crop_left`, `crop_top`) of `crop_width` by `crop_height` is kept.
+message ImageDecode {
+  uint32 resized_width = 1;
+  uint32 resized_height = 2;
+  uint32 crop_left = 3;
+  uint32 crop_top = 4;
+  uint32 crop_width = 5;
+  uint32 crop_height = 6;
+}
+
+// A video's `frames` frames from `start_frame` at `fps`, scaled to `width` by `height`, and its
+// soundtrack when the model reads one.
+message VideoDecode {
+  uint32 fps = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  uint32 start_frame = 4;
+  uint32 frames = 5;
+  optional AudioDecode soundtrack = 6;
+}
+
+// An audio track resampled from `native_rate` to `target_rate` Hz: `samples` per channel from
+// `start_sample`, `source_samples` of them read from the container.
+message AudioDecode {
+  uint32 native_rate = 1;
+  uint32 target_rate = 2;
+  uint64 start_sample = 3;
+  uint64 source_samples = 4;
+  uint64 samples = 5;
+}
+
+// The capacities a deployment computes a media request in (`evoserve::request::Capacity`).
+message MediaCapacity {
+  uint32 text_rows = 1;
+  uint32 condition_rows = 2;
+  uint32 max_condition_rows = 3;
+  uint32 max_frames = 4;
+}
+
 // The KV of a request's prompt that a prefill replica's engine lent: its
 // owner in the buffer pool of its host (`storage::runtime::Lender`).
 message Lend {
