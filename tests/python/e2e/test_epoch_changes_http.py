@@ -66,6 +66,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -157,12 +158,18 @@ MOVE_TO_HOST_S = 300.0
 
 
 def _serve(
-    deployments: Deployments, *configs: Config, host_gib: int = HOST_CACHE_GIB
+    deployments: Deployments,
+    *configs: Config,
+    host_gib: int = HOST_CACHE_GIB,
+    calibration: Path | None = None,
 ) -> AbstractContextManager[Server]:
     """A deployment of Qwen3 with :data:`OPTIONS` and `configs` over them,
-    its host tier `host_gib` GiB.
+    its host tier `host_gib` GiB, its Storage Server copying by the transfer
+    calibration `calibration` when one is given.
     """  # noqa: D205
-    return deployments.serve(merged(OPTIONS, *configs), host_gib=host_gib)
+    return deployments.serve(
+        merged(OPTIONS, *configs), host_gib=host_gib, calibration=calibration
+    )
 
 
 def _topology(topology: str) -> Config:
@@ -897,8 +904,18 @@ def test_a_change_of_model_files_loads_the_targets_weights(
     """  # noqa: D205
     change = _model_change()
     trial_length = READ_TRIAL if end == "commit" else FAULT_TRIAL
+    # A previous epoch kept in host storage moves its weights there and back
+    # as Transfer Server copies, which copy by the calibration of the case's
+    # GPU and host.
+    calibration = (
+        deployments.calibration() if previous_epoch == "host" else None
+    )
     with _serve(
-        deployments, WEIGHTS_SHARE, trial_length, _kept(previous_epoch)
+        deployments,
+        WEIGHTS_SHARE,
+        trial_length,
+        _kept(previous_epoch),
+        calibration=calibration,
     ) as server:
         original = _chat(server, CACHED_PROMPT)
         previous = _executing(server)
