@@ -34,7 +34,7 @@ fn gen_spec() -> UpdateSpec {
         has_package_source: false,
         nodes: vec![
             Node::new(
-                "rank-0".to_owned(),
+                "host-0".to_owned(),
                 0,
                 4,
                 4,
@@ -46,7 +46,7 @@ fn gen_spec() -> UpdateSpec {
                 1,
             ),
             Node::new(
-                "rank-1".to_owned(),
+                "host-1".to_owned(),
                 1,
                 5,
                 5,
@@ -76,7 +76,7 @@ fn generation_update_commits_on_tick_and_replays_deterministically() {
         Input::Events {
             events: vec![
                 EngineEvent::Report {
-                    host: "rank-0".to_owned(),
+                    host: "host-0".to_owned(),
                     launch: 4,
                     report: EngineReport::Prepared {
                         generation: 2,
@@ -85,7 +85,7 @@ fn generation_update_commits_on_tick_and_replays_deterministically() {
                     },
                 },
                 EngineEvent::Report {
-                    host: "rank-1".to_owned(),
+                    host: "host-1".to_owned(),
                     launch: 5,
                     report: EngineReport::Prepared {
                         generation: 2,
@@ -99,7 +99,7 @@ fn generation_update_commits_on_tick_and_replays_deterministically() {
         Input::Events {
             events: vec![
                 EngineEvent::Report {
-                    host: "rank-0".to_owned(),
+                    host: "host-0".to_owned(),
                     launch: 4,
                     report: EngineReport::Switched {
                         generation: 2,
@@ -107,7 +107,7 @@ fn generation_update_commits_on_tick_and_replays_deterministically() {
                     },
                 },
                 EngineEvent::Report {
-                    host: "rank-1".to_owned(),
+                    host: "host-1".to_owned(),
                     launch: 5,
                     report: EngineReport::Switched {
                         generation: 2,
@@ -152,7 +152,7 @@ fn shared_harness_enumerates_generation_updater_without_invariant_violations() {
     let alphabet = vec![
         Input::Events {
             events: vec![EngineEvent::Report {
-                host: "rank-0".to_owned(),
+                host: "host-0".to_owned(),
                 launch: 4,
                 report: EngineReport::Prepared {
                     generation: 2,
@@ -164,7 +164,7 @@ fn shared_harness_enumerates_generation_updater_without_invariant_violations() {
         },
         Input::Events {
             events: vec![EngineEvent::Report {
-                host: "rank-1".to_owned(),
+                host: "host-1".to_owned(),
                 launch: 5,
                 report: EngineReport::Prepared {
                     generation: 2,
@@ -176,7 +176,7 @@ fn shared_harness_enumerates_generation_updater_without_invariant_violations() {
         },
         Input::Events {
             events: vec![EngineEvent::Report {
-                host: "rank-0".to_owned(),
+                host: "host-0".to_owned(),
                 launch: 4,
                 report: EngineReport::Switched {
                     generation: 2,
@@ -187,7 +187,7 @@ fn shared_harness_enumerates_generation_updater_without_invariant_violations() {
         },
         Input::Events {
             events: vec![EngineEvent::Report {
-                host: "rank-1".to_owned(),
+                host: "host-1".to_owned(),
                 launch: 5,
                 report: EngineReport::Switched {
                     generation: 2,
@@ -248,7 +248,7 @@ fn generation_on_trial(u: &mut Updater) {
         Input::Events {
             events: vec![
                 EngineEvent::Report {
-                    host: "rank-0".to_owned(),
+                    host: "host-0".to_owned(),
                     launch: 4,
                     report: EngineReport::Prepared {
                         generation: 2,
@@ -257,7 +257,7 @@ fn generation_on_trial(u: &mut Updater) {
                     },
                 },
                 EngineEvent::Report {
-                    host: "rank-1".to_owned(),
+                    host: "host-1".to_owned(),
                     launch: 5,
                     report: EngineReport::Prepared {
                         generation: 2,
@@ -271,7 +271,7 @@ fn generation_on_trial(u: &mut Updater) {
         Input::Events {
             events: vec![
                 EngineEvent::Report {
-                    host: "rank-0".to_owned(),
+                    host: "host-0".to_owned(),
                     launch: 4,
                     report: EngineReport::Switched {
                         generation: 2,
@@ -279,7 +279,7 @@ fn generation_on_trial(u: &mut Updater) {
                     },
                 },
                 EngineEvent::Report {
-                    host: "rank-1".to_owned(),
+                    host: "host-1".to_owned(),
                     launch: 5,
                     report: EngineReport::Switched {
                         generation: 2,
@@ -306,7 +306,7 @@ fn generation_rollback_settles_when_faulted_node_exits_during_rollback() {
     // and node 1 exits instead of reporting RolledBack: the update must settle to RolledBack.
     u.take(Input::Events {
         events: vec![EngineEvent::Report {
-            host: "rank-1".to_owned(),
+            host: "host-1".to_owned(),
             launch: 5,
             report: EngineReport::Fault(Failure::new(
                 FailureKind::Fault,
@@ -320,7 +320,7 @@ fn generation_rollback_settles_when_faulted_node_exits_during_rollback() {
 
     u.take(Input::Events {
         events: vec![EngineEvent::Report {
-            host: "rank-0".to_owned(),
+            host: "host-0".to_owned(),
             launch: 4,
             report: EngineReport::RolledBack {
                 reason: "rollback requested".to_owned(),
@@ -335,7 +335,7 @@ fn generation_rollback_settles_when_faulted_node_exits_during_rollback() {
 
     u.take(Input::Events {
         events: vec![EngineEvent::Exit {
-            host: "rank-1".to_owned(),
+            host: "host-1".to_owned(),
             launch: 5,
             status: "exit status: 1".to_owned(),
             reason: "engine crashed".to_owned(),
@@ -383,7 +383,7 @@ fn a_generation_rollback_that_does_not_reach_a_node_ends_at_its_exit() {
 
     u.take(Input::Events {
         events: vec![EngineEvent::Report {
-            host: "rank-0".to_owned(),
+            host: "host-0".to_owned(),
             launch: 4,
             report: EngineReport::RolledBack {
                 reason: "rollback requested".to_owned(),
@@ -402,7 +402,7 @@ fn a_generation_rollback_that_does_not_reach_a_node_ends_at_its_exit() {
 
     u.take(Input::Events {
         events: vec![EngineEvent::Exit {
-            host: "rank-1".to_owned(),
+            host: "host-1".to_owned(),
             launch: 5,
             status: "signal: 9".to_owned(),
             reason: String::new(),
@@ -421,7 +421,7 @@ fn a_generation_rollback_that_does_not_reach_a_node_ends_at_its_exit() {
 #[test]
 fn an_earlier_updates_reports_answer_nothing_the_next_update_awaits() {
     let report = |launch: u64, report: EngineReport| EngineEvent::Report {
-        host: if launch == 4 { "rank-0" } else { "rank-1" }.to_owned(),
+        host: if launch == 4 { "host-0" } else { "host-1" }.to_owned(),
         launch,
         report,
     };
@@ -693,7 +693,7 @@ fn retain_epoch_one(u: &mut Updater, ended: Vec<u64>) -> Vec<Output> {
         engines: vec![("engine".to_owned(), 4), ("engine".to_owned(), 5)],
         ended,
         epochs: vec![1],
-        hosts: vec!["rank-0".to_owned()],
+        hosts: vec!["host-0".to_owned()],
     });
     drain(u)
 }
@@ -725,7 +725,7 @@ fn a_retention_keeps_the_weights_once_every_engine_is_proven_ended() {
         })
         .collect();
     assert_eq!(keeps.len(), 1);
-    assert_eq!((keeps[0].host(), keeps[0].epoch()), ("rank-0", 1));
+    assert_eq!((keeps[0].host(), keeps[0].epoch()), ("host-0", 1));
 
     u.take(keeps.remove(0).kept(0, String::new(), 20));
     let outputs = drain(&mut u);
@@ -782,7 +782,7 @@ fn a_retention_whose_stop_proves_nothing_releases_no_storage() {
     assert!(reason.contains("launch generation 4"), "{reason}");
 }
 
-/// A recovery of replicas 0 and 1, whose engines' first ranks are on `rank-0` and `rank-1`, at
+/// A recovery of replicas 0 and 1, whose engines' first ranks are on `host-0` and `host-1`, at
 /// epoch 2, which both hosts publish.
 fn recovery_spec() -> UpdateSpec {
     UpdateSpec {
@@ -790,8 +790,8 @@ fn recovery_spec() -> UpdateSpec {
         nodes: Vec::new(),
         form: UpdateForm::Recovery {
             epoch: 2,
-            replicas: vec![(0, "rank-0".to_owned()), (1, "rank-1".to_owned())],
-            hosts: vec!["rank-0".to_owned(), "rank-1".to_owned()],
+            replicas: vec![(0, "host-0".to_owned()), (1, "host-1".to_owned())],
+            hosts: vec!["host-0".to_owned(), "host-1".to_owned()],
         },
         ..gen_spec()
     }
@@ -849,7 +849,7 @@ fn a_recovery_commits_once_every_replica_started_and_every_host_published() {
                 restart.epoch()
             ))
             .collect::<Vec<_>>(),
-        vec![(0, "rank-0".to_owned(), 2), (1, "rank-1".to_owned(), 2)]
+        vec![(0, "host-0".to_owned(), 2), (1, "host-1".to_owned(), 2)]
     );
     assert_eq!(u.stage_of(3), Some(Stage::Preparing));
 
@@ -868,7 +868,7 @@ fn a_recovery_commits_once_every_replica_started_and_every_host_published() {
     let (restarts, publications, others) = recovery_effects_of(drain(&mut u));
     assert!(restarts.is_empty() && publications.is_empty());
     assert!(others.contains(&Output::Adopt {
-        host: "rank-0".to_owned(),
+        host: "host-0".to_owned(),
         group: "engine".to_owned(),
         rank: 0,
         launch: 40,
@@ -979,7 +979,7 @@ fn standbys_take_programs_through_the_updater() {
     u.take(Input::Apply {
         spec: UpdateSpec {
             form: UpdateForm::Program {
-                standbys: vec![("rank-0".to_owned(), 8)],
+                standbys: vec![("host-0".to_owned(), 8)],
             },
             ..gen_spec()
         },
@@ -1002,7 +1002,7 @@ fn standbys_take_programs_through_the_updater() {
     assert_eq!(u.refusals(), 0);
 
     u.take(Input::PromoteStandby {
-        host: "rank-0".to_owned(),
+        host: "host-0".to_owned(),
         group: "engine".to_owned(),
         rank: 0,
         launch: 9,

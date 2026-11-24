@@ -29,7 +29,7 @@
 //! use evoserve_core::updater::Claim;
 //! let forged = Claim {
 //!     ticket: 1,
-//!     host: "rank-0".to_owned(),
+//!     host: "host-0".to_owned(),
 //!     epoch: 2,
 //!     scopes: Vec::new(),
 //!     retire: vec![1],
@@ -43,7 +43,7 @@
 //! use evoserve_core::updater::Program;
 //! let forged = Program {
 //!     ticket: 1,
-//!     host: "rank-0".to_owned(),
+//!     host: "host-0".to_owned(),
 //!     launch: 4,
 //!     build: true,
 //!     restore: false,
@@ -101,7 +101,7 @@
 //!     UpdateSpec, Updater,
 //! };
 //!
-//! /// One serving engine of launch 4 on `rank-0`, which takes every command at once.
+//! /// One serving engine of launch 4 on `host-0`, which takes every command at once.
 //! struct Engine {
 //!     events: VecDeque<Input>,
 //!     ended: Option<Stage>,
@@ -130,7 +130,7 @@
 //!         };
 //!         self.events.push_back(Input::Events {
 //!             events: vec![EngineEvent::Report {
-//!                 host: "rank-0".to_owned(),
+//!                 host: "host-0".to_owned(),
 //!                 launch: 4,
 //!                 report,
 //!             }],
@@ -150,7 +150,7 @@
 //!     group: "engine".to_owned(),
 //!     target_modules: "next".to_owned(),
 //!     has_package_source: false,
-//!     nodes: vec![Node::new("rank-0".to_owned(), 0, 4, 4, Vec::new(), "L".to_owned(), 1)],
+//!     nodes: vec![Node::new("host-0".to_owned(), 0, 4, 4, Vec::new(), "L".to_owned(), 1)],
 //!     trial_ns: 10,
 //!     form: UpdateForm::Generation,
 //! };
