@@ -11,6 +11,9 @@ The shell functions below write the parts of a profile; every campaign of this p
 ```bash
 cargo build --release -p eval
 EVAL=$PWD/target/release/evoserve-eval
+# The host's measurement lock, the one file every benchmark launcher of the host locks; `run`
+# refuses to start without it, and takes it through the descriptor of a launcher that holds it.
+export EVOSERVE_MEASURE_LOCK=${EVOSERVE_MEASURE_LOCK:?name the host's measurement lock}
 E=$PWD/docs/minimax_h3/evaluation
 EVOSERVE=$(command -v evoserve)            # the executable every EvoServe server runs
 INPUTS=/workspace/evoserve/artifacts/minimax_h3/inputs   # the referenced workloads' media

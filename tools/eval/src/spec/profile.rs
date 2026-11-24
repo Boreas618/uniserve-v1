@@ -1,6 +1,6 @@
 //! Profile TOML loading, environment expansion, and server launch resolution.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -8,8 +8,8 @@ use indexmap::IndexMap;
 use serde_json::Value;
 
 use super::{
-    Change, DatasetKind, Direction, Image, Launch, Load, Metric, Point, Profile, Sampling, Server,
-    TOKEN_SAMPLING_CONTROLS, TaskName, Video,
+    Change, DatasetKind, Direction, Image, Launch, Load, Metric, PUBLISHED_ENVIRONMENT, Point,
+    Profile, Sampling, Server, TOKEN_SAMPLING_CONTROLS, TaskName, Video,
 };
 
 /// Loads and validates a profile.
@@ -96,28 +96,45 @@ fn to_json(value: toml::Value) -> Value {
 /// is set, leaving it in place otherwise; recursively through arrays and object
 /// values.
 pub fn expand_environment(value: &Value) -> Value {
+    expand_named(value, &|_| true)
+}
+
+/// [`expand_environment`] of the references whose name `expands` accepts; every
+/// other reference stays as written, default included.
+fn expand_named(value: &Value, expands: &dyn Fn(&str) -> bool) -> Value {
     match value {
-        Value::String(text) => Value::String(expand_text(text)),
-        Value::Array(items) => Value::Array(items.iter().map(expand_environment).collect()),
+        Value::String(text) => Value::String(expand_text(text, expands)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| expand_named(item, expands))
+                .collect(),
+        ),
         Value::Object(entries) => Value::Object(
             entries
                 .iter()
-                .map(|(key, item)| (key.clone(), expand_environment(item)))
+                .map(|(key, item)| (key.clone(), expand_named(item, expands)))
                 .collect(),
         ),
         other => other.clone(),
     }
 }
 
-/// One string's references expanded. The default of `${NAME:-default}` ends at
-/// the first `}`.
-fn expand_text(text: &str) -> String {
+/// One string's references expanded, those `expands` accepts. The default of
+/// `${NAME:-default}` ends at the first `}`.
+fn expand_text(text: &str, expands: &dyn Fn(&str) -> bool) -> String {
     let with_default = environment_with_default();
     let expanded = with_default.replace_all(text, |captures: &regex::Captures<'_>| {
+        if !expands(&captures[1]) {
+            return captures[0].to_owned();
+        }
         std::env::var(&captures[1]).unwrap_or_else(|_| captures[2].to_owned())
     });
     environment_reference()
         .replace_all(&expanded, |captures: &regex::Captures<'_>| {
+            if !expands(&captures[1]) {
+                return captures[0].to_owned();
+            }
             std::env::var(&captures[1]).unwrap_or_else(|_| captures[0].to_owned())
         })
         .into_owned()
@@ -216,7 +233,8 @@ fn reject_unknown(
 /// One `[servers.<name>]` table. A table with `replicas` lists two or more
 /// single-process tables, each inheriting the table's `host`, `ready_path` and
 /// `ready_fd` unless it names its own and its `environment` beneath its own, on
-/// distinct listeners.
+/// distinct listeners. `publish_environment` (table level only) names the
+/// variables beyond [`PUBLISHED_ENVIRONMENT`] whose values a bundle records.
 fn server(name: &str, raw: &Value) -> Result<Server> {
     let context = format!("servers.{name}");
     let expanded = expand_environment(raw);
@@ -231,11 +249,19 @@ fn server(name: &str, raw: &Value) -> Result<Server> {
             "ready_path",
             "ready_fd",
             "replicas",
+            "publish_environment",
         ],
         &context,
     )?;
+    let published = published_names(value, &context)?;
+    // The commands as a bundle records them: the profile's text with only the
+    // published variables' references expanded.
+    let recorded = expand_named(raw, &|name| published.contains(name));
     let Some(replicas) = value.get("replicas") else {
-        return process(name, value, &context);
+        let mut server = process(name, value, &context)?;
+        server.published_command = command(&recorded, &context)?;
+        server.published = published;
+        return Ok(server);
     };
     ensure!(
         !["command", "port"]
@@ -287,11 +313,10 @@ fn server(name: &str, raw: &Value) -> Result<Server> {
                     .collect(),
             ),
         );
-        instances.push(process(
-            &format!("{name}.replica-{index}"),
-            &merged,
-            &where_,
-        )?);
+        let mut instance = process(&format!("{name}.replica-{index}"), &merged, &where_)?;
+        instance.published_command = command(&recorded["replicas"][index], &where_)?;
+        instance.published = published.clone();
+        instances.push(instance);
     }
     let mut listeners: Vec<(String, u16)> = instances
         .iter()
@@ -306,17 +331,20 @@ fn server(name: &str, raw: &Value) -> Result<Server> {
     Ok(Server {
         name: name.to_owned(),
         command: instances[0].command.clone(),
+        published_command: instances[0].published_command.clone(),
         host,
         port: instances[0].port,
         environment: shared,
+        published,
         replicas: instances,
         ready_path,
         ready_fd,
     })
 }
 
-fn process(name: &str, value: &serde_json::Map<String, Value>, context: &str) -> Result<Server> {
-    let command: Vec<String> = value
+/// A table's `command`: a non-empty array of strings.
+fn command(value: &Value, context: &str) -> Result<Vec<String>> {
+    value
         .get("command")
         .and_then(Value::as_array)
         .filter(|items| !items.is_empty())
@@ -326,7 +354,37 @@ fn process(name: &str, value: &serde_json::Map<String, Value>, context: &str) ->
                 .map(|item| item.as_str().map(str::to_owned))
                 .collect()
         })
-        .with_context(|| format!("{context}.command must be a non-empty string array"))?;
+        .with_context(|| format!("{context}.command must be a non-empty string array"))
+}
+
+/// The variables whose values a bundle of the server records:
+/// [`PUBLISHED_ENVIRONMENT`] and the names the table's `publish_environment`
+/// lists.
+fn published_names(
+    value: &serde_json::Map<String, Value>,
+    context: &str,
+) -> Result<BTreeSet<String>> {
+    let mut names: BTreeSet<String> = PUBLISHED_ENVIRONMENT
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    if let Some(listed) = value.get("publish_environment") {
+        let listed: Vec<String> = listed
+            .as_array()
+            .and_then(|items| {
+                items
+                    .iter()
+                    .map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .with_context(|| format!("{context}.publish_environment must be a string array"))?;
+        names.extend(listed);
+    }
+    Ok(names)
+}
+
+fn process(name: &str, value: &serde_json::Map<String, Value>, context: &str) -> Result<Server> {
+    let command = command(&Value::Object(value.clone()), context)?;
     let port = value
         .get("port")
         .and_then(Value::as_u64)
@@ -334,10 +392,12 @@ fn process(name: &str, value: &serde_json::Map<String, Value>, context: &str) ->
         .with_context(|| format!("{context}.port must be a valid TCP port"))?;
     Ok(Server {
         name: name.to_owned(),
+        published_command: command.clone(),
         command,
         host: host(value, context)?,
         port: u16::try_from(port)?,
         environment: environment(value, context)?,
+        published: BTreeSet::new(),
         replicas: Vec::new(),
         ready_path: ready_path(value, context)?,
         ready_fd: ready_fd(value, context)?,
@@ -795,9 +855,22 @@ pub fn launch(server: &Server, executable: Option<&Path>, root: &Path) -> Launch
         root.join(selected)
     };
     command[0] = absolute.display().to_string();
+    let mut published_command = server.published_command.clone();
+    published_command[0].clone_from(&command[0]);
+    // The evaluator's environment as it is now: what the process inherits of
+    // it, every variable the profile states replacing the inherited one.
+    let inherited = std::env::vars_os()
+        .filter(|(name, _)| {
+            name.to_str()
+                .is_none_or(|name| !server.environment.contains_key(name))
+        })
+        .collect();
     Launch {
         command,
+        published_command,
         working_directory: root.to_path_buf(),
         environment: server.environment.clone(),
+        inherited,
+        published: server.published.clone(),
     }
 }

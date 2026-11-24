@@ -6,9 +6,13 @@
 //! states; `compare` holds a GSM8K candidate to its reference; `check-change`,
 //! `check-faults` and `check-stop` compute the heavy cases' passes from bundles,
 //! and `check-case` the bar under every case study.
+//!
+//! `run` holds the host's measurement lock, the file `EVOSERVE_MEASURE_LOCK`
+//! names, for the whole selection: one lock every benchmark launcher of the host
+//! takes, so no two servers or harnesses measure on it at once.
 
 use eval::reports::{case, check, compare, stops};
-use eval::runtime::{bundle, load, pipeline, server};
+use eval::runtime::{bundle, checkpoint, load, pipeline, server};
 use eval::spec;
 
 use std::collections::BTreeMap;
@@ -230,7 +234,8 @@ async fn dispatch(command: Command) -> Result<ExitCode> {
                     "benchmark": point.name,
                     "task": point.task.as_str(),
                     "server": server.name,
-                    "server_commands": launches.iter().map(|launch| &launch.command).collect::<Vec<_>>(),
+                    // As a bundle records them: no withheld variable's value.
+                    "server_commands": launches.iter().map(|launch| &launch.published_command).collect::<Vec<_>>(),
                     "server_working_directory": launches[0].working_directory,
                     "base_urls": server.base_urls(),
                     "dataset": point.dataset,
@@ -436,27 +441,66 @@ fn report(
     })
 }
 
-/// Holds the host-wide lock that keeps one harness's servers on a host at a
-/// time: an advisory lock on a file in the system's temporary directory, which
-/// excludes only other harness processes.
-fn host_lock() -> Result<std::fs::File> {
-    let path = std::env::temp_dir().join("evoserve-eval.lock");
+/// The variable naming the host's measurement lock: the one lock every
+/// benchmark launcher of the host takes, the evaluator included.
+const MEASURE_LOCK: &str = "EVOSERVE_MEASURE_LOCK";
+
+/// The host's measurement lock, held while a selection runs, so no other
+/// launcher's server or harness runs on the host meanwhile: an exclusive
+/// flock(2) of the file `EVOSERVE_MEASURE_LOCK` names. A launcher that holds the
+/// lock and runs the evaluator under it passes its descriptor down (as `flock
+/// FILE command` and `exec 9>FILE; flock 9` do): the lock is then taken through
+/// that inherited descriptor, whose open file already holds it. Otherwise the
+/// file is opened and the lock taken without waiting.
+///
+/// # Errors
+///
+/// When the variable is unset, or another process holds the lock.
+fn measure_lock() -> Result<std::fs::File> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::fs::MetadataExt as _;
+
+    let path = std::env::var_os(MEASURE_LOCK).with_context(|| {
+        format!(
+            "{MEASURE_LOCK} names no lock: set it to the host's measurement lock, the file every \
+             benchmark launcher of the host locks"
+        )
+    })?;
+    let path = PathBuf::from(path);
     let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&path)?;
-    // SAFETY: flock(2) on a descriptor this function owns.
-    let status = unsafe {
-        libc::flock(
-            std::os::fd::AsRawFd::as_raw_fd(&file),
-            libc::LOCK_EX | libc::LOCK_NB,
-        )
+        .open(&path)
+        .with_context(|| format!("opening the measurement lock {}", path.display()))?;
+    let lock = file.metadata()?;
+    // A descriptor this process inherited on the same file: its holder is the
+    // launcher that started this process.
+    let inherited = std::fs::read_dir("/proc/self/fd")?
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|fd| *fd > 2 && *fd != file.as_raw_fd())
+        .find(|fd| {
+            std::fs::metadata(format!("/proc/self/fd/{fd}"))
+                .is_ok_and(|meta| meta.dev() == lock.dev() && meta.ino() == lock.ino())
+        });
+    let held = match inherited {
+        // SAFETY: dup(2) of a descriptor that is open in this process; the copy
+        // shares its open file, and so the lock that open file holds.
+        Some(fd) => unsafe {
+            let copy = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3);
+            anyhow::ensure!(copy >= 0, "{}", std::io::Error::last_os_error());
+            std::fs::File::from_raw_fd(copy)
+        },
+        None => file,
     };
+    // SAFETY: flock(2) on a descriptor this function owns.
+    let status = unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     anyhow::ensure!(
         status == 0,
-        "another evoserve-eval process holds the host lock"
+        "another process holds the measurement lock {}",
+        path.display()
     );
-    Ok(file)
+    Ok(held)
 }
 
 /// A read-only provenance command's output, empty when it fails.
@@ -476,15 +520,12 @@ fn capture(command: &[&str], directory: Option<&Path>) -> String {
     }
 }
 
-/// One process's provenance: its command, directory and environment; the
-/// source revision and whether the work tree is dirty, where Git reads one; the
-/// selected GPU's name and driver (one selected device, else the first listed).
+/// One process's provenance, safe to share: its launch's provenance
+/// ([`spec::Launch::provenance`]); the source revision and whether the work tree
+/// is dirty, where Git reads one; the selected GPU's name and driver (one
+/// selected device, else the first listed).
 fn describe(launch: &spec::Launch) -> Value {
-    let mut record = json!({
-        "command": launch.command,
-        "working_directory": launch.working_directory,
-        "environment": launch.environment,
-    });
+    let mut record = launch.provenance();
     let head = capture(
         &["git", "rev-parse", "HEAD"],
         Some(&launch.working_directory),
@@ -500,8 +541,7 @@ fn describe(launch: &spec::Launch) -> Value {
     }
     let mut query = vec!["nvidia-smi".to_owned()];
     if let Some(selector) = launch
-        .environment
-        .get("CUDA_VISIBLE_DEVICES")
+        .variable("CUDA_VISIBLE_DEVICES")
         .filter(|selector| !selector.contains(',') && !selector.is_empty())
     {
         query.push(format!("--id={selector}"));
@@ -549,7 +589,7 @@ async fn run(
     }
     // Held for the whole selection, so another harness cannot start a server
     // between points.
-    let _lock = host_lock()?;
+    let _lock = measure_lock()?;
     let mut invalid = 0;
     for group in groups {
         let first = group[0];
@@ -612,7 +652,29 @@ async fn run(
         let mut deployment =
             server::Deployment::start(processes, Duration::from_secs_f64(launch_timeout_s)).await?;
         launch_record["deployment"]["startup_s"] = deployment.startup_s().into();
+        // A comparison of GSM8K runs claims that they served one checkpoint:
+        // its identity is read now that the deployment serves, from what the
+        // deployment resolved, before any measured request.
+        if group
+            .iter()
+            .any(|point| point.task == spec::TaskName::Gsm8k)
+            && let Some(launch) = deployment.launch().cloned()
+        {
+            // Reading every file of a checkpoint takes a while: off the runtime's threads.
+            let identified =
+                tokio::task::spawn_blocking(move || checkpoint::identity(&launch)).await?;
+            launch_record["checkpoint"] = match identified {
+                Ok(identity) => identity,
+                Err(error) => {
+                    eprintln!("evoserve-eval: the served checkpoint is not identified: {error:#}");
+                    json!({"error": format!("{error:#}")})
+                }
+            };
+        }
         let admin_sockets = deployment.admin_sockets();
+        // Where the deployment's processes serve: the endpoint each readiness
+        // record reported, else the profile's.
+        let base_urls = deployment.base_urls();
         let acting = Arc::new(load::Deployment {
             admin_socket: admin_sockets.first().cloned().flatten(),
             executable: deployment
@@ -626,7 +688,7 @@ async fn run(
                 .unwrap_or_default(),
             environment: deployment
                 .launch()
-                .map(|launch| launch.environment.clone())
+                .map(spec::Launch::process_environment)
                 .unwrap_or_default(),
         });
         for point in group {
@@ -640,7 +702,7 @@ async fn run(
             let summary = pipeline::run_point(
                 point,
                 pipeline::Target {
-                    base_urls: server.base_urls(),
+                    base_urls: base_urls.clone(),
                     admin_sockets: admin_sockets.clone(),
                     launch: launch_record.clone(),
                     timeout: request_timeout_s.map(Duration::from_secs_f64),

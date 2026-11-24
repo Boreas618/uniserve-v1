@@ -10,7 +10,16 @@
 //! measured (`run.json`).
 //!
 //! String values in server and benchmark tables may name the process
-//! environment as `${NAME}` or `${NAME:-default}` ([`expand_environment`]). Every
+//! environment as `${NAME}` or `${NAME:-default}` ([`expand_environment`]).
+//!
+//! A server's launch and what a bundle records of it are apart ([`Launch`]): the
+//! process receives every expanded value and the evaluator's environment, while
+//! the bundle records the value only of a variable [`PUBLISHED_ENVIRONMENT`] or
+//! the server's `publish_environment` names, the other variables by name, and a
+//! command reference to an unpublished variable as written. A credential is
+//! therefore given to a server through a variable, never written into a
+//! benchmark table: a benchmark's values are its workload, recorded whole.
+//! Every
 //! path a benchmark states is relative to `root` unless absolute: its
 //! `dataset_path`, `load.warmup_manifest`, `load.priming_manifest`,
 //! `video.media_dir` and `video.reference_root`, each change's `package` directory, and a
@@ -20,7 +29,8 @@ mod profile;
 
 pub use profile::{expand_environment, launch, load, require_resolved, unresolved};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -366,9 +376,18 @@ impl Profile {
 pub struct Server {
     pub name: String,
     pub command: Vec<String>,
+    /// The command as a bundle records it: each environment reference expanded
+    /// only when it names a published variable ([`Server::published`]), every
+    /// other one left as written (`${NAME}`).
+    pub published_command: Vec<String>,
     pub host: String,
     pub port: u16,
     pub environment: BTreeMap<String, String>,
+    /// The environment variables whose values a bundle records: the ones of
+    /// [`PUBLISHED_ENVIRONMENT`] and those the table names in
+    /// `publish_environment`. Every other variable the process is given is
+    /// recorded by name alone.
+    pub published: BTreeSet<String>,
     pub replicas: Vec<Server>,
     pub ready_path: Option<String>,
     pub ready_fd: bool,
@@ -1187,12 +1206,92 @@ impl Point {
     }
 }
 
+/// The environment variables whose values every bundle records: they select
+/// the devices a server runs on, which the GPU utilization of a run is read
+/// for, and carry no credential.
+pub const PUBLISHED_ENVIRONMENT: &[&str] = &["CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER"];
+
 /// A server's resolved launch: its command with its executable resolved, the
 /// directory it runs in (the profile's root, so a relative path it was given
 /// reads as in the file) and its environment.
-#[derive(Debug, Clone, Serialize)]
+///
+/// This is launch configuration, which may hold credentials: the process is
+/// started with exactly [`Launch::process_environment`], the evaluator's own
+/// environment as it was when the launch was resolved (`inherited`) with the
+/// profile's `environment` over it, and nothing else. What a bundle records of
+/// a launch is [`Launch::provenance`], which publishes values only of the
+/// variables `published` names.
+#[derive(Debug, Clone)]
 pub struct Launch {
     pub command: Vec<String>,
+    /// The command as [`Launch::provenance`] records it: its executable
+    /// resolved as in `command`, its other words as [`Server::published_command`].
+    pub published_command: Vec<String>,
     pub working_directory: PathBuf,
+    /// The profile's environment for the process, expanded.
     pub environment: BTreeMap<String, String>,
+    /// The evaluator's environment the process inherits: every variable the
+    /// profile does not state.
+    pub inherited: BTreeMap<OsString, OsString>,
+    /// The variables whose values the provenance records ([`Server::published`]).
+    pub published: BTreeSet<String>,
+}
+
+impl Launch {
+    /// The whole environment the process is started with: the inherited
+    /// variables with the profile's over them.
+    pub fn process_environment(&self) -> BTreeMap<OsString, OsString> {
+        let mut environment = self.inherited.clone();
+        environment.extend(
+            self.environment
+                .iter()
+                .map(|(name, value)| (OsString::from(name), OsString::from(value))),
+        );
+        environment
+    }
+
+    /// The value the process is given for `name`, stated or inherited.
+    pub fn variable(&self, name: &str) -> Option<String> {
+        self.environment.get(name).cloned().or_else(|| {
+            self.inherited
+                .get(std::ffi::OsStr::new(name))
+                .and_then(|value| value.to_str())
+                .map(str::to_owned)
+        })
+    }
+
+    /// What a bundle may record of the launch, safe to share: the published
+    /// command, the working directory, `environment` with the value of each
+    /// published variable the process is given (stated or inherited),
+    /// `environment_withheld` naming every other variable the profile states
+    /// or the process inherits that holds a value, and `environment_inherited`
+    /// naming the variables inherited from the evaluator rather than stated by
+    /// the profile. No withheld value appears anywhere in it.
+    pub fn provenance(&self) -> Value {
+        let mut published = serde_json::Map::new();
+        let mut withheld = BTreeSet::new();
+        for (name, value) in self.process_environment() {
+            let name = name.to_string_lossy().into_owned();
+            match value.to_str() {
+                Some(value) if self.published.contains(&name) => {
+                    published.insert(name, Value::String(value.to_owned()));
+                }
+                _ => {
+                    withheld.insert(name);
+                }
+            }
+        }
+        let inherited: BTreeSet<String> = self
+            .inherited
+            .keys()
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        serde_json::json!({
+            "command": self.published_command,
+            "working_directory": self.working_directory,
+            "environment": published,
+            "environment_withheld": withheld,
+            "environment_inherited": inherited,
+        })
+    }
 }

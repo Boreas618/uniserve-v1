@@ -119,7 +119,8 @@ pub struct Target<'a> {
 
 /// Runs one point and writes its bundle; returns its summary. A point whose
 /// validation fails returns normally with `validation.valid` false; one with
-/// changes is valid only if every change applied (`changes_applied`).
+/// changes is valid only if every change applied (`changes_applied`) and every
+/// change that tests an update's phase acted inside it (`changes_in_phase`).
 ///
 /// # Errors
 ///
@@ -252,6 +253,39 @@ struct Collection {
     gpu_summary: Option<Value>,
 }
 
+/// The part of a run a request belongs to: the warm-up, the queue priming, or
+/// the measured load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Phase {
+    Warmup,
+    Priming,
+    Measured,
+}
+
+/// Requests prepared before the measured window, each bound to the phase and
+/// the row it was built from: a row of one phase never sends the request of
+/// another phase's row, even one with the same ID.
+#[derive(Default)]
+struct Prepared {
+    requests: std::collections::HashMap<(Phase, String), (Example, TaskRequest)>,
+}
+
+impl Prepared {
+    fn insert(&mut self, phase: Phase, row: &Example, request: TaskRequest) {
+        self.requests
+            .insert((phase, row.id.clone()), (row.clone(), request));
+    }
+
+    /// The request prepared for `row` in `phase`, when it was built from this
+    /// very row; `None` sends a request built from the row itself.
+    fn get(&self, phase: Phase, row: &Example) -> Option<&TaskRequest> {
+        self.requests
+            .get(&(phase, row.id.clone()))
+            .filter(|(prepared, _)| prepared == row)
+            .map(|(_, request)| request)
+    }
+}
+
 /// The excluded rows of a manifest, every one in its frozen order.
 fn manifest_rows(point: &Point, path: Option<&str>) -> Result<Option<Vec<Example>>> {
     let Some(path) = path.filter(|path| !path.is_empty()) else {
@@ -312,16 +346,25 @@ async fn measure(
         }
         _ => None,
     };
-    // A video row's request reads its media now, outside every slot.
-    let mut requests: std::collections::HashMap<String, TaskRequest> =
-        std::collections::HashMap::new();
+    // A video row's request reads its media now, outside every slot. Each phase
+    // keeps the requests of its own rows: a warm-up without a manifest sends
+    // the first row of the load it precedes (the priming's, else the measured
+    // load's).
+    let mut requests = Prepared::default();
     if point.task == TaskName::Video {
-        for row in rows
-            .iter()
-            .chain(warmup_rows.iter().flatten())
-            .chain(priming_rows.iter().flatten())
-        {
-            requests.insert(row.id.clone(), task.build_request(row)?);
+        let warmup: Vec<&Example> = match (&warmup_rows, &priming_rows) {
+            (Some(warmup), _) => warmup.iter().collect(),
+            (None, Some(priming)) => priming.first().into_iter().collect(),
+            (None, None) => rows.first().into_iter().collect(),
+        };
+        for (phase, phase_rows) in [
+            (Phase::Measured, rows.iter().collect::<Vec<_>>()),
+            (Phase::Warmup, warmup),
+            (Phase::Priming, priming_rows.iter().flatten().collect()),
+        ] {
+            for row in phase_rows {
+                requests.insert(phase, row, task.build_request(row)?);
+            }
         }
     }
     let selected = rows_identity(&rows);
@@ -415,7 +458,14 @@ async fn measure(
             );
             Box::pin(async move {
                 let task = Task::new(&point);
-                let request = match requests.get(&example.id) {
+                let phase = if scheduled.is_none() {
+                    Phase::Warmup
+                } else if priming_phase.load(std::sync::atomic::Ordering::SeqCst) {
+                    Phase::Priming
+                } else {
+                    Phase::Measured
+                };
+                let request = match requests.get(phase, &example) {
                     Some(request) => Ok(request.clone()),
                     None => task.build_request(&example),
                 };
@@ -458,9 +508,9 @@ async fn measure(
                 };
                 router.release(index);
                 // Records are kept as they finish, so a failed load leaves them.
-                let stream = if scheduled.is_none() {
+                let stream = if phase == Phase::Warmup {
                     &warmup_records
-                } else if priming_phase.load(std::sync::atomic::Ordering::SeqCst) {
+                } else if phase == Phase::Priming {
                     &priming_records
                 } else {
                     if let Some(spool) = &spool {
@@ -660,7 +710,10 @@ async fn measure(
     if !point.changes.is_empty() {
         summary["cancelled_count"] = (records.len() - served.len()).into();
     }
-    let timeline = lock(&lock(collected).timeline).clone();
+    let mut timeline = lock(&lock(collected).timeline).clone();
+    // Whether each change that tests an update's phase acted inside it, as the
+    // trace's own times show.
+    let in_phase = load::phase_order(&mut timeline);
     {
         let checks = summary["validation"]["checks"]
             .as_object_mut()
@@ -683,6 +736,9 @@ async fn measure(
                     })
                 });
             checks.insert("changes_applied".into(), applied.into());
+            if let Some(in_phase) = in_phase {
+                checks.insert("changes_in_phase".into(), in_phase.into());
+            }
         }
         let valid = checks.values().all(|ok| ok.as_bool() == Some(true));
         summary["validation"]["valid"] = valid.into();
@@ -964,6 +1020,9 @@ pub fn build_summary(
     if launch.get("dirty").and_then(Value::as_bool) == Some(true) {
         warnings.push("dirty_workspace".into());
     }
+    if launch.pointer("/checkpoint/error").is_some() {
+        warnings.push("checkpoint_unidentified".into());
+    }
     let mut classifiers: Map<String, Value> = Map::new();
     for record in records {
         record.count_classifier(&mut classifiers);
@@ -1057,4 +1116,50 @@ pub fn render_markdown(summary: &Value) -> String {
         ));
     }
     lines.join("\n") + "\n"
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Map, json};
+
+    use super::{Phase, Prepared};
+    use crate::record::Example;
+    use crate::transport::TaskRequest;
+
+    fn row(id: &str, prompt: &str) -> Example {
+        Example {
+            id: id.to_owned(),
+            prompt: prompt.to_owned(),
+            ..Example::default()
+        }
+    }
+
+    fn request(prompt: &str) -> TaskRequest {
+        let mut payload = Map::new();
+        payload.insert("prompt".into(), json!(prompt));
+        TaskRequest::new("/v1/videos/sync", payload, false)
+    }
+
+    /// A measured row and a warm-up row that share an ID each send their own
+    /// request, whichever was prepared last; a row that differs from the one a
+    /// request was prepared from gets none (its request is built from it).
+    #[test]
+    fn a_prepared_request_is_sent_only_for_its_own_phase_and_row() {
+        let (measured, warmup) = (row("seed0", "measured"), row("seed0", "warm-up"));
+        let mut prepared = Prepared::default();
+        prepared.insert(Phase::Measured, &measured, request("measured"));
+        prepared.insert(Phase::Warmup, &warmup, request("warm-up"));
+        prepared.insert(Phase::Priming, &warmup, request("warm-up"));
+
+        let sent = |phase, example: &Example| {
+            prepared
+                .get(phase, example)
+                .map(|request| request.payload["prompt"].clone())
+        };
+        assert_eq!(sent(Phase::Measured, &measured), Some(json!("measured")));
+        assert_eq!(sent(Phase::Warmup, &warmup), Some(json!("warm-up")));
+        assert_eq!(sent(Phase::Priming, &warmup), Some(json!("warm-up")));
+        assert_eq!(sent(Phase::Measured, &warmup), None);
+        assert_eq!(sent(Phase::Warmup, &measured), None);
+    }
 }
