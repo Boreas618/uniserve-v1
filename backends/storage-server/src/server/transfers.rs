@@ -67,7 +67,7 @@
 //! held by the peer's connection, but its host reads the lent blocks over
 //! other connections and RDMA registrations of its Transfer Server's, and
 //! this host's Transfer Server may copy them for it (a pushed import), so the
-//! connection's close proves nothing of those reads (`specs/core.md` §6.4).
+//! connection's close proves nothing of those reads.
 //! The pool then asks for the revocation of every reader of the borrowed
 //! blocks ([`Revoke`]): the server deregisters every exposure whose ranges
 //! reach the blocks' bytes, cancels every task of its Transfer Server that

@@ -544,8 +544,7 @@ impl BufferMemory {
         self.check_part(region, self.rank, bytes)?;
 
         // A region of blocks held whole by one rank has one part, the region's part 0, which
-        // every epoch and replica on this host that names the region shares
-        // (`specs/buffer-pool.md` §15).
+        // every epoch and replica on this host that names the region shares.
         let (units, descriptor) = client.host_part(name, 0, bytes, numa_node)?;
         let length = u64::from(units)
             .checked_mul(bytes)

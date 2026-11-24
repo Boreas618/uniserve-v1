@@ -98,7 +98,7 @@
 //! }
 //! ```
 //!
-//! The backend's assumptions are named in `specs/core.md` §6.4: H1 (chain digests do not
+//! The machine assumes three facts of its backend: H1 (chain digests do not
 //! collide), E1 (the executor applies the buffer pool's placement of a step's positions before
 //! the step's `Launch` runs), and E2 (`Launch::finished` is reported only after every rank of
 //! the group ended the batch).

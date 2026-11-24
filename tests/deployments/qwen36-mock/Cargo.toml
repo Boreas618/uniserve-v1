@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "Mock Qwen3.6 + MTP deployment: real hybrid model and kernels over dummy weights, mock tier, constant sampler, and fixed acceptance (`specs/core.md` §5.2)."
+description = "Mock Qwen3.6 + MTP deployment: real hybrid model and kernels over dummy weights, mock tier, constant sampler, and fixed acceptance."
 
 [package.metadata.evoserve]
 load_format = "dummy"

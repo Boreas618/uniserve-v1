@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "The independent numerical layer and operator library for EvoServe model packages (`specs/core.md` §7)."
+description = "The independent numerical layer and operator library for EvoServe model packages."
 
 [dependencies]
 serde.workspace = true

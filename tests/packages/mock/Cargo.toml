@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "Dummy weight loader, mock tier, constant sampler, and fixed acceptance registrations (`specs/core.md` §5.2)."
+description = "Dummy weight loader, mock tier, constant sampler, and fixed acceptance registrations."
 
 [dependencies]
 layers.workspace = true
