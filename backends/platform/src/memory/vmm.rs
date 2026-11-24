@@ -764,13 +764,6 @@ impl SegmentedMapping {
         self.segments.len()
     }
 
-    /// Segment `index`'s length; zero for a segment that does not exist.
-    pub fn segment_len(&self, index: usize) -> usize {
-        self.segments
-            .get(index)
-            .map_or(0, |(_, bytes, _, _)| *bytes)
-    }
-
     /// Whether segment `index` is mapped.
     pub fn is_mapped(&self, index: usize) -> bool {
         self.segments
@@ -1147,34 +1140,6 @@ impl SegmentedMapping {
         Ok(())
     }
 
-    /// Changes access protection (`cuMemSetAccess`) over `[offset, offset + bytes)` within this
-    /// mapping and keeps per-segment protection metadata synchronized.
-    ///
-    /// Both `offset` and `bytes` must be non-zero multiples of the device's VMM allocation
-    /// granularity (typically 2 MiB), align to mapped segment boundaries, and lie within the
-    /// mapping extent.
-    ///
-    /// # Errors
-    ///
-    /// Fails on unaligned, partial-segment, unmapped, or out-of-bounds ranges, or driver refusal.
-    pub fn protect_range(
-        &mut self,
-        offset: usize,
-        bytes: usize,
-        protection: Protection,
-    ) -> Result<()> {
-        let granularity = HandleType::Descriptor.granularity(self.device)?;
-        let covered =
-            resolve_protect_range(&self.segments, self.bytes, granularity, offset, bytes)?;
-        let context = PrimaryContext::retain(self.device)?;
-        let _guard = context.enter()?;
-        self.grant(offset, bytes, protection)?;
-        for segment in &mut self.segments[covered] {
-            segment.3 = protection;
-        }
-        Ok(())
-    }
-
     /// Segment `index`'s offset and length, when it is not mapped.
     fn unmapped(&self, index: usize) -> Result<(usize, usize)> {
         match self.segments.get(index) {
@@ -1267,52 +1232,6 @@ impl Drop for SegmentedMapping {
     }
 }
 
-/// Validates `[offset, offset + bytes)` against `segments` and returns the
-/// contiguous segment index range it covers.
-///
-/// Requires `[offset, end)` to be granularity-aligned, within `total_bytes`,
-/// aligned on segment boundaries (so per-segment `Protection` metadata cannot
-/// desynchronize from `cuMemSetAccess`), and backed by mapped segments.
-fn resolve_protect_range(
-    segments: &[(usize, usize, Option<Arc<u64>>, Protection)],
-    total_bytes: usize,
-    granularity: usize,
-    offset: usize,
-    bytes: usize,
-) -> Result<std::ops::Range<usize>> {
-    if bytes == 0 || !offset.is_multiple_of(granularity) || !bytes.is_multiple_of(granularity) {
-        return Err(Error::invalid(
-            "protection range offset and length must be non-zero multiples of VMM granularity",
-        ));
-    }
-    let end = offset
-        .checked_add(bytes)
-        .ok_or_else(|| Error::invalid("protection range overflows"))?;
-    if end > total_bytes {
-        return Err(Error::invalid("protection range exceeds mapping extent"));
-    }
-
-    let start_index = segments
-        .iter()
-        .position(|(seg_offset, _, _, _)| *seg_offset == offset)
-        .ok_or_else(|| Error::invalid("protection range start must align to a segment boundary"))?;
-    let end_index = segments[start_index..]
-        .iter()
-        .position(|(seg_offset, seg_bytes, _, _)| *seg_offset + *seg_bytes == end)
-        .map(|rel| start_index + rel + 1)
-        .ok_or_else(|| Error::invalid("protection range end must align to a segment boundary"))?;
-
-    for (index, (_, _, handle, _)) in segments[start_index..end_index].iter().enumerate() {
-        if handle.is_none() {
-            return Err(Error::invalid(format!(
-                "segment {} in protection range is not mapped",
-                start_index + index
-            )));
-        }
-    }
-    Ok(start_index..end_index)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1349,47 +1268,5 @@ mod tests {
             message: "invalid argument",
         };
         assert!(is_fabric_unsupported_error(&invalid));
-    }
-
-    #[test]
-    fn protect_range_resolves_aligned_mapped_segments_and_rejects_desync() {
-        let gran = 2 << 20;
-        let mut segments = vec![
-            (0, gran, Some(Arc::new(1)), Protection::ReadWrite),
-            (gran, 2 * gran, Some(Arc::new(2)), Protection::ReadWrite),
-            (3 * gran, gran, None, Protection::ReadWrite),
-        ];
-        let total = 4 * gran;
-
-        // Covers segments 0..2 cleanly.
-        let range = resolve_protect_range(&segments, total, gran, 0, 3 * gran).unwrap();
-        assert_eq!(range, 0..2);
-        for seg in &mut segments[range] {
-            seg.3 = Protection::ReadOnly;
-        }
-        assert_eq!(segments[0].3, Protection::ReadOnly);
-        assert_eq!(segments[1].3, Protection::ReadOnly);
-        assert_eq!(segments[2].3, Protection::ReadWrite);
-
-        // Partial overlap into the middle of segment 1 is rejected so metadata stays in sync.
-        assert!(matches!(
-            resolve_protect_range(&segments, total, gran, gran, gran),
-            Err(Error::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            resolve_protect_range(&segments, total, gran, 2 * gran, gran),
-            Err(Error::InvalidArgument(_))
-        ));
-
-        // Covering an unmapped segment is rejected.
-        assert!(matches!(
-            resolve_protect_range(&segments, total, gran, 0, 4 * gran),
-            Err(Error::InvalidArgument(_))
-        ));
-
-        // Unaligned, empty, and out-of-bounds ranges are rejected.
-        assert!(resolve_protect_range(&segments, total, gran, 0, 0).is_err());
-        assert!(resolve_protect_range(&segments, total, gran, 4096, gran).is_err());
-        assert!(resolve_protect_range(&segments, total, gran, 0, 5 * gran).is_err());
     }
 }

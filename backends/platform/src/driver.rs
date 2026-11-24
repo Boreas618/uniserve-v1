@@ -144,8 +144,6 @@ driver_table! {
     event_synchronize = "cuEventSynchronize": fn(Handle);
     event_elapsed_time = "cuEventElapsedTime_v2": fn(*mut f32, Handle, Handle);
     event_destroy = "cuEventDestroy_v2": fn(Handle);
-    ipc_get_event_handle = "cuIpcGetEventHandle": fn(*mut sys::CUipcEventHandle, Handle);
-    ipc_open_event_handle = "cuIpcOpenEventHandle": fn(*mut Handle, sys::CUipcEventHandle);
 
     mem_alloc = "cuMemAlloc_v2": fn(*mut u64, usize);
     mem_free = "cuMemFree_v2": fn(u64);

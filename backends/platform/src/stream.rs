@@ -398,17 +398,8 @@ impl Stream {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EventFlags {
     /// Records timestamps for [`Event::elapsed_ms`]. Timing events cost more
-    /// to record and cannot be interprocess.
+    /// to record.
     pub timing: bool,
-    /// The event can be exported with [`Event::ipc_handle`].
-    ///
-    /// The driver backs a context's interprocess events with shared memory
-    /// that it removes only when the context is destroyed. Creating the
-    /// first one therefore arranges for the process's contexts to be
-    /// destroyed when it exits by `exit`
-    /// (`PrimaryContext::reset_all_at_exit`), so a process that ends that
-    /// way, once nothing uses a device, leaves none of it behind.
-    pub interprocess: bool,
     /// During stream capture, records and waits become explicit graph nodes
     /// (`CU_EVENT_RECORD_EXTERNAL` / `CU_EVENT_WAIT_EXTERNAL`), so the
     /// dependency also holds across separately captured graph segments.
@@ -419,19 +410,6 @@ pub struct EventFlags {
     /// (`CU_EVENT_BLOCKING_SYNC`) instead of spinning or yielding as the context's scheduling
     /// flags choose, so a thread that waits for each of its copies holds no core meanwhile.
     pub blocking: bool,
-}
-
-/// The 64-byte interprocess handle of an event (`CUipcEventHandle`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IpcEventHandle(pub [u8; 64]);
-
-impl IpcEventHandle {
-    /// The token as the driver's ABI passes it.
-    fn raw(&self) -> sys::CUipcEventHandle {
-        sys::CUipcEventHandle {
-            reserved: self.0.map(|byte| std::ffi::c_char::from_ne_bytes([byte])),
-        }
-    }
 }
 
 /// One driver event and the context it was created in.
@@ -520,9 +498,6 @@ impl Event {
         if !self.flags.timing {
             flags |= sys::CU_EVENT_DISABLE_TIMING;
         }
-        if self.flags.interprocess {
-            flags |= sys::CU_EVENT_INTERPROCESS;
-        }
         if self.flags.blocking {
             flags |= sys::CU_EVENT_BLOCKING_SYNC;
         }
@@ -560,14 +535,6 @@ impl Event {
                         "cuEventCreate",
                     )
                 })?;
-                if self.flags.interprocess {
-                    // A process exits by `exit` only once its threads are
-                    // done with the devices: a test harness after its last
-                    // test. A rank never does. An unregistered handler only leaves
-                    // the storage behind, so the event is not failed for it.
-                    // SAFETY: as above.
-                    let _ = unsafe { PrimaryContext::reset_all_at_exit() };
-                }
                 slot.insert(Arc::new(EventHandle {
                     raw,
                     context: stream.context(),
@@ -631,55 +598,6 @@ impl Event {
             "cuEventElapsedTime_v2",
         )?;
         Ok(milliseconds)
-    }
-
-    /// Exports the current driver event of an interprocess event. A later
-    /// record on a stream of another context creates a different driver event,
-    /// so exporters record on one context only.
-    pub fn ipc_handle(&self) -> Result<IpcEventHandle> {
-        let handle = self.current().ok_or(Error::NotRecorded)?;
-        let mut exported = sys::CUipcEventHandle::default();
-        in_context(handle.context, |driver| {
-            // SAFETY: the handle is live; the driver writes 64 bytes.
-            driver.check(
-                unsafe { (driver.ipc_get_event_handle)(&mut exported, handle.raw) },
-                "cuIpcGetEventHandle",
-            )
-        })?;
-        // `c_char` is signed on some targets; the token's bytes are the same either way.
-        Ok(IpcEventHandle(
-            exported.reserved.map(|byte| byte.to_ne_bytes()[0]),
-        ))
-    }
-
-    /// Opens another process's interprocess event in `device`'s primary
-    /// context, which the imported event retains.
-    ///
-    /// The imported event can be queried, synchronized and waited on; recording
-    /// it on a stream of a different context replaces it with a local event.
-    pub fn open_ipc(device: DeviceId, handle: &IpcEventHandle) -> Result<Self> {
-        let context = PrimaryContext::retain(device)?;
-        let mut raw = std::ptr::null_mut();
-        in_context(context.raw(), |driver| {
-            // SAFETY: the driver writes an event handle in the current context.
-            let status = unsafe { (driver.ipc_open_event_handle)(&mut raw, handle.raw()) };
-            driver.check(status, "cuIpcOpenEventHandle")
-        })?;
-
-        Ok(Self {
-            flags: EventFlags {
-                timing: false,
-                interprocess: true,
-                external: false,
-                blocking: false,
-            },
-            current: Mutex::new(Some(Arc::new(EventHandle {
-                raw,
-                context: context.raw(),
-                _retention: Retention::Primary { _context: context },
-            }))),
-            queued: AtomicUsize::new(0),
-        })
     }
 }
 

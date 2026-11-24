@@ -88,7 +88,6 @@ const CUDA: Library = Library {
         "CUevent_record_flags",
         "CUevent_wait_flags",
         "CUfunction_attribute",
-        "CUipcEventHandle",
         "CUuuid",
         "CUtensorMap",
         "CUtensorMapInterleave",
