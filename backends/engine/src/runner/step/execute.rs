@@ -473,6 +473,8 @@ impl Forward for StepRunner {
                 "bucket {bucket} is none the runner states"
             )));
         }
+        // A function of a model of blocks computes over its block's groups.
+        self.partition(&bucket.function)?;
 
         // A member of an expert union is lent the exchange of the bucket's capacity class.
         let exchange = match &self.regions {

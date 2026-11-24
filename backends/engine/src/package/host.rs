@@ -724,6 +724,11 @@ impl TensorHost {
         }
     }
 
+    /// Partitions the forwards that follow along `axes` ([`Self::position`]).
+    pub(crate) fn partition(&mut self, axes: Option<Vec<Axis>>) {
+        self.axes = axes;
+    }
+
     /// The place of `axis` among the axes the forward in progress is partitioned along, `None`
     /// for a forward of one axis, whose collectives go along it.
     pub(super) fn position(&self, axis: Axis) -> Result<Option<usize>, String> {

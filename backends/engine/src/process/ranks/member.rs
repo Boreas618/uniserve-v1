@@ -318,4 +318,16 @@ impl ModelRunner {
 
         blocks::collectives(declared, groups, own)
     }
+
+    /// How this rank partitions the forwards of each function of a model of blocks
+    /// ([`blocks::partitionings`]), over the groups `formed` it holds; empty for a whole model.
+    pub(crate) fn partitionings(
+        &self,
+        formed: &[(String, evoserve::mesh::Axis, Arc<ops::Group>)],
+    ) -> std::collections::BTreeMap<String, blocks::Partitioning> {
+        match &self.declared {
+            Some(declared) => blocks::partitionings(declared, &self.member.blocks, formed),
+            None => std::collections::BTreeMap::new(),
+        }
+    }
 }

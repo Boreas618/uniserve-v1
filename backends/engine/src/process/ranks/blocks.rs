@@ -446,6 +446,58 @@ fn names(declared: &[Block]) -> String {
         .join(", ")
 }
 
+// NAME-PENDING: `Partitioning`, `partitionings`.
+/// How a rank partitions the forwards of one function: the axes of the block that computes it,
+/// in the order the block declares them (`Partition::Mesh`), and per axis the collective group
+/// along it with the rank's place in it, `None` for an axis the block does not divide or a
+/// fiber of one rank. The runner binds it before every forward of the function (eager, profile
+/// or capture), so the model's collectives along an axis resolve to that axis's group.
+#[derive(Clone)]
+pub(crate) struct Partitioning {
+    pub(crate) axes: Vec<Axis>,
+    pub(crate) members: Vec<ops::Member>,
+}
+
+/// The partitioning of every function a rank computes, by function: for each block `placed`
+/// holds the rank in (its place in it), the block's declared functions, each partitioned along
+/// the block's declared axes with the groups `formed` holds for the block and the axis. A block
+/// of units, or one the rank is not placed in, contributes nothing: its calls run whole on one
+/// rank.
+pub(crate) fn partitionings(
+    declared: &[Block],
+    placed: &BTreeMap<String, DeviceMesh>,
+    formed: &[(String, Axis, std::sync::Arc<ops::Group>)],
+) -> BTreeMap<String, Partitioning> {
+    let mut functions = BTreeMap::new();
+    for block in declared {
+        let (Some(mesh), Partition::Mesh(axes)) = (placed.get(&block.name), &block.partition)
+        else {
+            continue;
+        };
+        let members: Vec<ops::Member> = axes
+            .iter()
+            .map(|axis| {
+                let split = mesh.split(*axis);
+                let group = formed
+                    .iter()
+                    .find(|(name, along, _)| *name == block.name && along == axis)
+                    .map(|(_, _, group)| std::sync::Arc::clone(group));
+                ops::Member::new(group, u64::from(split.index), u64::from(split.parts))
+            })
+            .collect();
+        for function in &block.functions {
+            functions.insert(
+                function.clone(),
+                Partitioning {
+                    axes: axes.clone(),
+                    members: members.clone(),
+                },
+            );
+        }
+    }
+    functions
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -844,5 +896,54 @@ mod tests {
     fn a_text_model_is_one_whole_block() {
         assert!(whole(&[Block::model()]));
         assert!(!whole(&declared()));
+    }
+
+    /// Each function of a block the rank is placed in is partitioned along the block's declared
+    /// axes in declaration order, at the rank's place on each; a function of a block of units
+    /// or of a block the rank is not placed in is not.
+    #[test]
+    fn a_function_is_partitioned_along_the_axes_of_its_block() {
+        let denoiser = Block {
+            name: "transformer".to_owned(),
+            components: Vec::new(),
+            functions: vec!["denoise".to_owned(), "condition".to_owned()],
+            partition: Partition::Mesh(vec![Axis::Sequence, Axis::Tensor]),
+        };
+        let encoder = Block {
+            name: "text_encoder".to_owned(),
+            components: Vec::new(),
+            functions: vec!["encode".to_owned()],
+            partition: Partition::Mesh(vec![Axis::Tensor]),
+        };
+        let decoder = Block {
+            name: "video_decoder".to_owned(),
+            components: Vec::new(),
+            functions: vec!["decode_video".to_owned()],
+            partition: Partition::Units,
+        };
+        let mesh = DeviceMesh {
+            sequence: Split { parts: 2, index: 1 },
+            tensor: Split { parts: 2, index: 0 },
+            ..DeviceMesh::WHOLE
+        };
+        let placed = BTreeMap::from([
+            ("transformer".to_owned(), mesh),
+            ("video_decoder".to_owned(), DeviceMesh::WHOLE),
+        ]);
+
+        let partitioned = partitionings(&[denoiser, encoder, decoder], &placed, &[]);
+
+        assert_eq!(
+            partitioned.keys().collect::<Vec<_>>(),
+            ["condition", "denoise"]
+        );
+        let denoise = &partitioned["denoise"];
+        assert_eq!(denoise.axes, [Axis::Sequence, Axis::Tensor]);
+        let places: Vec<(u64, u64)> = denoise
+            .members
+            .iter()
+            .map(|member| (member.rank, member.ranks))
+            .collect();
+        assert_eq!(places, [(1, 2), (0, 2)]);
     }
 }

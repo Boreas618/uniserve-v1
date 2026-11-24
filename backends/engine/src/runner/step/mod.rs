@@ -298,6 +298,11 @@ pub(crate) type PageWorkHook = Box<dyn FnMut(PageWork<'_>) -> Result<()> + Send>
 /// The runner of a causal language model (module documentation).
 pub struct StepRunner {
     model: Arc<crate::package::PackageModel>,
+    /// How the forwards of each function of a model of blocks are partitioned: the axes of the
+    /// function's block and the rank's groups along them, which every forward of the function
+    /// binds first (`process::ranks::blocks::partitionings`); empty for a whole model, whose
+    /// runner binds its worker group's one axis once.
+    partitionings: std::collections::BTreeMap<String, crate::process::ranks::Partitioning>,
     config: StepConfig,
     graphs: Graphs,
     /// Where each input tensor lies in the input block.
@@ -558,6 +563,32 @@ impl Drop for Lander {
 }
 
 impl StepRunner {
+    /// Partitions the forwards of each function of a model of blocks along its block's axes
+    /// (`process::ranks::blocks::partitionings`), which each forward of the function binds
+    /// before it computes.
+    pub(crate) fn set_partitionings(
+        &mut self,
+        partitionings: std::collections::BTreeMap<String, crate::process::ranks::Partitioning>,
+    ) {
+        self.partitionings = partitionings;
+    }
+
+    /// Binds the partitioning of `function`'s forwards, when the model's blocks state one: the
+    /// graphs' contexts take the block's groups along its axes and the model host the axes'
+    /// order, so the model's collectives along an axis resolve to that axis's group.
+    pub(super) fn partition(&self, function: &str) -> Result<()> {
+        let Some(partitioning) = self.partitionings.get(function) else {
+            return Ok(());
+        };
+        self.graphs
+            .set_axes(partitioning.members.clone())
+            .map_err(|error| Error::Invariant(format!("binding {function}'s axes: {error}")))?;
+        self.model.partition(Some(partitioning.axes.clone()));
+        Ok(())
+    }
+}
+
+impl StepRunner {
     /// The inputs of a join (`forward`): the idle columns of a decode of one row, whose row
     /// holds no token, so its routed layers dispatch no route.
     fn join_inputs(&self, columns: &mut [u8]) -> Result<()> {
@@ -793,6 +824,7 @@ impl StepRunner {
             buckets,
             policy: Arc::new(Mutex::new(policy)),
             eager: Cell::new(false),
+            partitionings: std::collections::BTreeMap::new(),
             model,
             config,
             graphs,
@@ -1204,6 +1236,8 @@ impl StepRunner {
         } = shape;
 
         Self {
+            // A capturer partitions each function's forwards as its runner does.
+            partitionings: self.partitionings.clone(),
             model,
             config,
             graphs,

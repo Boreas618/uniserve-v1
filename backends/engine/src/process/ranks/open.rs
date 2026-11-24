@@ -252,6 +252,7 @@ fn open_rank(
         if let Some(memory) = &media {
             runner.set_content(Arc::clone(memory), class)?;
         }
+        runner.set_partitionings(model_runner.partitionings(&rank.block_axes));
         crate::runner::Forward::graphs(&runner).adopt_profiles(&rank.profiles);
 
         rank.config = config;
@@ -352,6 +353,8 @@ fn open_rank(
     if let Some(memory) = &media {
         runner.set_content(Arc::clone(memory), class)?;
     }
+    // A model of blocks computes each function over the groups of the block that computes it.
+    runner.set_partitionings(model_runner.partitionings(&rank.block_axes));
     let graphs = crate::runner::Forward::graphs(&runner);
     graphs.set_shadow(pool.shadow(rank.peaks.shadow)?)?;
     graphs.adopt_profiles(&rank.profiles);
