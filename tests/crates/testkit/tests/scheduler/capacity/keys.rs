@@ -76,14 +76,15 @@ fn reads(harness: &Harness, owner: OwnerId) -> bool {
     })
 }
 
-/// The first cache position request `id`'s first prefill after the `skip` first batches the
-/// executor was passed wrote: where its computation started.
+/// The first cache position request `id`'s first prefill or decode after the `skip` first
+/// batches the executor was passed wrote: where its computation started.
 fn first_written(harness: &Harness, id: RequestId, skip: usize) -> i32 {
     let batches = harness.batches().into_iter().skip(skip);
-    let mut prefills =
-        batches.filter(|batch| batch.function == "prefill" && batch.requests.contains(&id));
-    let prefill = prefills.next().expect("a prefill of the request");
-    row_positions(&prefill, id)[0]
+    let mut calls = batches.filter(|batch| {
+        (batch.function == "prefill" || batch.function == "decode") && batch.requests.contains(&id)
+    });
+    let first = calls.next().expect("a call of the request");
+    row_positions(&first, id)[0]
 }
 
 /// The requests that read cached blocks (`Pin`, `Load`, `Clone`) the buffer pool took after the

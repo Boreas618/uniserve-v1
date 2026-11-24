@@ -387,6 +387,23 @@ impl Request {
         }
     }
 
+    /// Whether the request feeds its last sampled token to a decode as its first call here: it
+    /// resumed (a handoff's import, or a continuation whose admission found its blocks) with
+    /// every position before that token computed, and has made no call yet. The token is part of
+    /// a continuation's context (`num_prompt_tokens` counts the tokens it generated), but the
+    /// engine that sampled it would have fed it to a decode, so the call that continues the
+    /// request computes it as that engine would have: a decode, the same numerical path, rather
+    /// than a one-token ingest of the prompt kernels, whose other rounding changes every later
+    /// token's logits.
+    pub(crate) fn decodes_resumed_token(&self) -> bool {
+        let Some(request) = self.generation() else {
+            return false;
+        };
+        !request.generated_token_ids.is_empty()
+            && self.scheduled.is_empty()
+            && self.num_computed_tokens.saturating_add(1) == self.num_prompt_tokens
+    }
+
     /// Whether the request may be given one more call of `function` now.
     pub(crate) fn ready(&self, function: &str, groups: &[WorkerGroup]) -> bool {
         if self.status != RequestStatus::Running {
@@ -405,11 +422,14 @@ impl Request {
         let speculates = groups
             .iter()
             .any(|group| group.capacity.verify_function().is_some());
+        // A speculating group ingests a resumed request's last sampled token instead: the call
+        // that ends a prompt proposes the drafts its first verification reads.
+        let resumed = !speculates && self.decodes_resumed_token();
         let window = group.capacity.call_window.max(1);
-        let generates = computed && !request.transfer;
+        let generates = (computed || resumed) && !request.transfer;
 
         if group.capacity.is_ingest(function) {
-            !computed && self.idle() && !self.awaits_encoding()
+            !computed && !resumed && self.idle() && !self.awaits_encoding()
         } else if let Some(kind) = group.capacity.encoder_kind(function) {
             self.idle() && self.encodes_next(kind, groups)
         } else if group.capacity.is_verify(function) {

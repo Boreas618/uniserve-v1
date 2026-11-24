@@ -371,17 +371,15 @@ fn the_policys_victim_request_ends_as_migratable_and_resumes_from_its_committed_
     // The daemon resubmits it with what it generated; a new request arrives after it.
     let mut resumed = token(2, 7, 30);
     resumed.generated_token_ids = generated.clone();
-    let before = harness.batches().len();
+    let lived = harness.batches_of(victim).len();
     harness.submit(resumed);
     let newer = harness.submit(token(3, 6, 2));
     harness.settle(300);
 
-    let prefill = harness
-        .batches()
-        .split_off(before)
-        .into_iter()
-        .find(|batch| batch.function == "prefill" && batch.requests.contains(&victim));
-    let first = prefill.unwrap().columns.rows.cache_positions[0];
+    // Its first call there decodes the last token it generated, as its first life would have.
+    let call = harness.batches_of(victim).into_iter().nth(lived).unwrap();
+    assert_eq!(call.function, "decode");
+    let first = harness.first_written(victim, lived).unwrap();
     assert_eq!(first as u32, computed, "it computes from where it stopped");
     let cloned = harness
         .taken()

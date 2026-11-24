@@ -1178,6 +1178,7 @@ impl Scheduler {
             .filter_map(|id| self.requests.get(id))
             .filter(|request| request.status == RequestStatus::Running)
             .filter(|request| request.num_computed_tokens < request.num_prompt_tokens)
+            .filter(|request| !request.decodes_resumed_token())
             .filter(|request| {
                 !request
                     .ingest_function(&self.groups)

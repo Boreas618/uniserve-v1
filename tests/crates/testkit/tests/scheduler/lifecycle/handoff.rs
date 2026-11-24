@@ -96,8 +96,9 @@ fn a_request_that_transfers_ends_with_a_lend_of_its_prompt() {
 }
 
 /// A continuation whose lent pages are read (`Read`) or written to it (`Push`) imports every
-/// page of the lend into blocks of its own and runs from the lend's tokens: its first prefill
-/// computes no prompt token, and it generates the rest of its tokens.
+/// page of the lend into blocks of its own and runs from the lend's tokens: it computes no prompt
+/// token, its first call is the decode of the token the prefill sampled, as on the engine that
+/// sampled it, and it generates the rest of its tokens.
 #[test]
 fn a_read_or_a_push_imports_every_lent_page_and_runs_from_the_lend() {
     for (path, push) in [
@@ -127,6 +128,14 @@ fn a_read_or_a_push_imports_every_lent_page_and_runs_from_the_lend() {
         assert_eq!(*pushed, push);
         assert_eq!(runs.len() as u32, PROMPT.div_ceil(BLOCK));
         assert_eq!(harness.first_written(id, skip), Some(PROMPT as i32));
+        assert_eq!(
+            harness
+                .batches_of(id)
+                .get(skip)
+                .map(|batch| batch.function.to_string()),
+            Some("decode".to_owned()),
+            "{path:?}: the continuation's first call"
+        );
         assert_eq!(harness.tokens(id).len(), 4, "{path:?}");
         assert!(harness.finished_with(id, proto::request::FinishReason::MaxTokens));
     }
