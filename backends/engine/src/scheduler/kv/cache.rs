@@ -44,7 +44,7 @@ pub(crate) const SHORTAGE_BLOCKS: usize = 512;
 /// Bounding the installed head keeps `Schedule::preempt` chunk counts, `Victims` record sizes,
 /// and `Kv::refresh_head_cache` scans strictly bounded even when a 64 MiB ring and hundreds of
 /// thousands of cached prefix blocks are active.
-const MAX_VICTIM_HEAD: usize = SHORTAGE_BLOCKS * 8;
+pub(crate) const MAX_VICTIM_HEAD: usize = SHORTAGE_BLOCKS * 8;
 
 /// The most blocks one step offers to the host KV cache: a long context's blocks leave over the
 /// steps after it.
@@ -937,12 +937,23 @@ impl Kv {
         config: &SchedulerConfig,
         groups: &[WorkerGroup],
     ) -> (Vec<VictimRegion>, bool) {
-        let fits = (self.record.saturating_sub(VICTIMS_RECORD) / size_of::<Key>())
-            .min(MAX_VICTIM_HEAD);
+        let record_fits = self.record.saturating_sub(VICTIMS_RECORD) / size_of::<Key>();
         let mut regions = Vec::with_capacity(self.used.len());
         for (number, region) in self.used.clone() {
             let taken = taking.get(region).copied().unwrap_or(0);
             let whole = shrinking || self.excess(region) > 0 || self.stale(region);
+            // Steady-state incremental heads stay bounded by `MAX_VICTIM_HEAD` so per-step
+            // `Schedule::preempt` chunks and `Victims` records stay small. When `whole` holds
+            // (`stale` view where `beyond = 0`, shrinking, or excess past bound), the buffer
+            // pool's `available` word is the sole source of evictable capacity and must cover
+            // every unpinned block that fits in one ring record; capping at `MAX_VICTIM_HEAD`
+            // would truncate a stale 1M-context pool to 4,096 blocks (262K tokens) and deadlock
+            // longer prompts in `Waiting`.
+            let fits = if whole {
+                record_fits
+            } else {
+                record_fits.min(MAX_VICTIM_HEAD)
+            };
             let reserve = (!whole)
                 .then(|| self.reserve(region, running, config, groups).max(taken))
                 .unwrap_or(u32::MAX);

@@ -52,12 +52,29 @@ struct Session {
 /// (the device's KV units), 5 (the host's) and 6 (slot rows), one class per cache group and
 /// the class of trajectories after them.
 fn serving(shapes: &[(ContextPolicy, u32)], kv: KvCacheConfig) -> Session {
-    layout(shapes, kv, 0)
+    layout_with_ring(shapes, kv, 0, 1 << 16)
+}
+
+fn serving_with_ring(
+    shapes: &[(ContextPolicy, u32)],
+    kv: KvCacheConfig,
+    ring_bytes: usize,
+) -> Session {
+    layout_with_ring(shapes, kv, 0, ring_bytes)
 }
 
 /// A session as [`serving`] states it, with `sized` sized classes before the trajectories':
 /// with 14, the encoder-output class and the product classes.
 fn layout(shapes: &[(ContextPolicy, u32)], kv: KvCacheConfig, sized: usize) -> Session {
+    layout_with_ring(shapes, kv, sized, 1 << 16)
+}
+
+fn layout_with_ring(
+    shapes: &[(ContextPolicy, u32)],
+    kv: KvCacheConfig,
+    sized: usize,
+    ring_bytes: usize,
+) -> Session {
     let region = |name: &str, tier| Region {
         name: name.to_owned(),
         tier,
@@ -112,7 +129,7 @@ fn layout(shapes: &[(ContextPolicy, u32)], kv: KvCacheConfig, sized: usize) -> S
         version: None,
     };
 
-    let pool = QueuePair::create(1 << 16, 10).unwrap();
+    let pool = QueuePair::create(ring_bytes, 10).unwrap();
     let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
     let groups = WorkerGroupConfig::data_parallel(
         &["localhost".to_owned()],
@@ -1020,5 +1037,66 @@ fn install_victims_chunks_large_warm_cache_within_schedule_fuel() {
     assert!(
         installed > crate::scheduler::kv::cache::SHORTAGE_BLOCKS,
         "expected chunked victim installation beyond one batch, got {installed}"
+    );
+}
+
+/// When a region's view becomes stale (`Completion::Full` latches `beyond = 0`), `install_victims`
+/// must install unpinned blocks past `MAX_VICTIM_HEAD` up to the ring record limit so the buffer
+/// pool's `available` word still exposes the full evictable cache rather than capping effective
+/// capacity at `MAX_VICTIM_HEAD` blocks (e.g. 262K tokens on a 1M-context pool).
+#[test]
+fn stale_region_installs_victims_past_max_victim_head() {
+    use crate::scheduler::kv::cache::MAX_VICTIM_HEAD;
+
+    let mut session = serving_with_ring(&[full(4)], KvCacheConfig::default(), 1 << 20);
+    let (output, outputs) = crossbeam_channel::unbounded();
+    session.scheduler.output = output;
+    let count = MAX_VICTIM_HEAD + 1024;
+    let listed: Vec<(Key, u8, u8)> = (0..count)
+        .map(|i| {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+            (Key(bytes), 0, DEVICE)
+        })
+        .collect();
+    session.list(&listed);
+    session
+        .pool
+        .register(1)
+        .store(count as u64, Ordering::Release);
+
+    // Trigger a stale view via `Completion::Full` on an allocation in region 0 (pool number 4).
+    session.scheduler.kv.judge_view((
+        &runtime::Request::Allocate {
+            owner: OwnerId(1),
+            class: 0,
+            at: 0,
+            count: 1,
+            units: 1,
+        },
+        &Completion::Full { region: 4 },
+    ));
+    assert!(session.scheduler.kv.stale(0));
+
+    session.scheduler.install_victims();
+    session.scheduler.post().unwrap();
+
+    for output in outputs.try_iter() {
+        assert!(
+            !matches!(output, Output::ScheduleRolledBack(_)),
+            "schedule faulted while installing stale-region victims: {output:?}"
+        );
+    }
+    let mut record = Vec::new();
+    let mut installed = 0usize;
+    while session.pool.next_request(&mut record).unwrap() {
+        if let runtime::Request::Victims { keys, .. } = runtime::Request::decode(&record).unwrap().1
+        {
+            installed = keys.len();
+        }
+    }
+    assert_eq!(
+        installed, count,
+        "stale region must install all {count} unpinned blocks past MAX_VICTIM_HEAD ({MAX_VICTIM_HEAD})"
     );
 }
