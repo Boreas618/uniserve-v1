@@ -339,6 +339,7 @@ pub(crate) fn scripted_client_with(
                         };
                         let handled = wire::HandledBytes {
                             need_more: end.is_none(),
+                            need_bytes: 0,
                             consumed: end.map_or(0, |end| end as u64 + 4),
                             response: response.to_vec(),
                             close_after: end.is_some() && subscription.is_none(),

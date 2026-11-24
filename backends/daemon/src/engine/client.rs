@@ -206,6 +206,9 @@ pub enum EngineReply {
     WeightReports(Vec<wire::WeightReport>),
     HandledBytes {
         need_more: bool,
+        /// When `need_more`: the unread bytes the frame needs at least, 0 when unknown
+        /// (`HandledBytes::need_bytes`).
+        need_bytes: usize,
         consumed: usize,
         response: Vec<u8>,
         close_after: bool,
@@ -1203,6 +1206,7 @@ impl EngineClient {
         match response {
             Some(wire::operated::Reports::HandledBytes(handled)) => Ok(EngineReply::HandledBytes {
                 need_more: handled.need_more,
+                need_bytes: usize::try_from(handled.need_bytes).unwrap_or(usize::MAX),
                 consumed: usize::try_from(handled.consumed).unwrap_or(0),
                 response: handled.response,
                 close_after: handled.close_after,

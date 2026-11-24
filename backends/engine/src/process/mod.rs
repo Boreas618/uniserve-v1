@@ -740,6 +740,7 @@ fn subscribed(
     if agreed.0 < proto::SUBSCRIPTIONS {
         return Ok(wire::HandledBytes {
             need_more: false,
+            need_bytes: 0,
             consumed,
             response: handlers::http_error_response(
                 501,
@@ -767,6 +768,7 @@ fn subscribed(
         .map_err(|err| anyhow::anyhow!("encoding a subscription: {err}"))?;
     Ok(wire::HandledBytes {
         need_more: false,
+        need_bytes: 0,
         consumed,
         response: head,
         close_after: false,
@@ -1371,6 +1373,8 @@ impl MainProcess {
                 let handled = match accepted {
                     handlers::AcceptedFrame::NeedMore => wire::HandledBytes {
                         need_more: true,
+                        need_bytes: u64::try_from(handlers::awaited_bytes(&req.input))
+                            .unwrap_or(u64::MAX),
                         consumed: 0,
                         response: Vec::new(),
                         close_after: false,
@@ -1380,6 +1384,7 @@ impl MainProcess {
                     },
                     handlers::AcceptedFrame::Reply { consumed, bytes } => wire::HandledBytes {
                         need_more: false,
+                        need_bytes: 0,
                         consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
                         response: bytes,
                         close_after: false,
@@ -1389,6 +1394,7 @@ impl MainProcess {
                     },
                     handlers::AcceptedFrame::Close { consumed, bytes } => wire::HandledBytes {
                         need_more: false,
+                        need_bytes: 0,
                         consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
                         response: bytes,
                         close_after: true,
@@ -1445,6 +1451,7 @@ impl MainProcess {
                                 };
                                 Ok(wire::HandledBytes {
                                     need_more: false,
+                                    need_bytes: 0,
                                     consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
                                     response,
                                     close_after: false,
@@ -1478,6 +1485,7 @@ impl MainProcess {
                             return Ok(Some(wire::operated::Reports::HandledBytes(
                                 wire::HandledBytes {
                                     need_more: false,
+                                    need_bytes: 0,
                                     consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
                                     response: Vec::new(),
                                     close_after: false,
@@ -1598,6 +1606,7 @@ impl MainProcess {
                             .map_err(|err| anyhow::anyhow!("encoding chat session: {err}"))?;
                         wire::HandledBytes {
                             need_more: false,
+                            need_bytes: 0,
                             consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
                             response: initial,
                             close_after: false,

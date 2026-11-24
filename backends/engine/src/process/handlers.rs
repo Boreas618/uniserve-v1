@@ -493,6 +493,58 @@ pub(crate) fn request_target(input: &[u8]) -> Option<&str> {
     Some(target.split_once('?').map_or(target, |(path, _)| path))
 }
 
+// NAME-PENDING: `awaited_bytes`.
+/// The unread bytes an HTTP request at the front of `bytes`, which its framing found incomplete,
+/// cannot be complete before: its head and its declared body (`Content-Length`), or for a
+/// chunked body the end of the chunk that is still arriving; 0 when the head itself is
+/// incomplete, the request carries no body, or its last chunk arrived (its trailers end it).
+///
+/// The daemon makes no further call on the connection until that many bytes are buffered, so a
+/// body that arrives in many reads is parsed and copied once, as an incremental HTTP parser
+/// (httparse, hyper) reads a declared body before it hands the request on.
+pub(crate) fn awaited_bytes(bytes: &[u8]) -> usize {
+    let Some(head_len) = bytes.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return 0;
+    };
+    let Ok(head) = std::str::from_utf8(&bytes[..head_len]) else {
+        return 0;
+    };
+    let Ok((declared, chunked)) = inspect_headers(head) else {
+        return 0;
+    };
+    let body = head_len + 4;
+    if let Some(length) = declared {
+        return body.saturating_add(length);
+    }
+    if !chunked {
+        return 0;
+    }
+
+    // Each chunk is its size in hex (extensions after `;`), CRLF, its bytes and CRLF.
+    let mut at = body;
+    loop {
+        let Some(line) = bytes[at..].windows(2).position(|window| window == b"\r\n") else {
+            return 0;
+        };
+        let size = bytes[at..at + line]
+            .split(|&byte| byte == b';')
+            .next()
+            .and_then(|size| std::str::from_utf8(size).ok())
+            .and_then(|size| usize::from_str_radix(size.trim(), 16).ok());
+        let Some(size) = size.filter(|&size| size > 0) else {
+            return 0;
+        };
+        let end = at
+            .saturating_add(line + 2)
+            .saturating_add(size)
+            .saturating_add(2);
+        if end > bytes.len() {
+            return end;
+        }
+        at = end;
+    }
+}
+
 fn is_admin_path(path: &str) -> bool {
     path == "/admin" || path.starts_with("/admin/")
 }
@@ -1509,6 +1561,34 @@ mod tests {
             let frame = host.accept_with(other.as_bytes(), &public_policy).unwrap();
             assert!(is_too_large(&frame), "{line}: {frame:?}");
         }
+    }
+
+    /// An incomplete request awaits its head and declared body, or the end of the chunk still
+    /// arriving; one whose head is incomplete, that has no body, or whose last chunk arrived
+    /// awaits any further byte.
+    #[test]
+    fn an_incomplete_request_awaits_its_declared_body_or_its_next_chunk() {
+        let head = "POST /v1/completions HTTP/1.1\r\nContent-Length: 100\r\n\r\n";
+        let partial = format!("{head}{}", "x".repeat(40));
+        assert_eq!(awaited_bytes(partial.as_bytes()), head.len() + 100);
+        assert_eq!(
+            awaited_bytes(b"POST /v1/completions HTTP/1.1\r\nContent-Le"),
+            0
+        );
+        assert_eq!(
+            awaited_bytes(b"GET /v1/models HTTP/1.1\r\nHost: a\r\n\r\n"),
+            0
+        );
+
+        let chunked = "POST /v1/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let first = format!("{chunked}4\r\nabcd\r\n");
+        let arriving = format!("{first}10;ext=1\r\n0123");
+        assert_eq!(
+            awaited_bytes(arriving.as_bytes()),
+            first.len() + "10;ext=1\r\n".len() + 16 + 2
+        );
+        assert_eq!(awaited_bytes(first.as_bytes()), 0);
+        assert_eq!(awaited_bytes(format!("{first}0\r\n").as_bytes()), 0);
     }
 
     #[test]
