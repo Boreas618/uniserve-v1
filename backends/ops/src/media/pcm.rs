@@ -22,7 +22,7 @@
 //! does not, so one compiled module serves every clip.
 
 use crate::Op;
-use crate::operand::Operand;
+use crate::Operand;
 
 /// The arguments of one interleave.
 #[derive(Clone, crate::Args)]

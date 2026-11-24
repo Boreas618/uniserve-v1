@@ -16,7 +16,7 @@
 
 use crate::Op;
 use crate::abi;
-use crate::operand::Operand;
+use crate::Operand;
 
 /// How the weight matrix is stored.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

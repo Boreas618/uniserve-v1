@@ -43,7 +43,7 @@
 //! like `pcm_interleave`'s sample count.
 
 use crate::Op;
-use crate::operand::Operand;
+use crate::Operand;
 
 /// The arguments of one `rgb_bytes` launch.
 #[derive(Clone, crate::Args)]

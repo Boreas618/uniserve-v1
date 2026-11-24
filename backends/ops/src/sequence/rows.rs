@@ -10,7 +10,7 @@
 //! negative one names no row.
 
 use crate::Op;
-use crate::operand::Operand;
+use crate::Operand;
 
 /// The arguments of `copy_rows_batch`.
 #[derive(Clone, crate::Args)]

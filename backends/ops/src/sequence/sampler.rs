@@ -6,7 +6,7 @@
 //! against, from the step's hidden states a few rows at a time.
 
 use crate::Op;
-use crate::operand::Operand;
+use crate::Operand;
 
 /// The arguments of `logprobs`.
 #[derive(Clone, ops::Args)]

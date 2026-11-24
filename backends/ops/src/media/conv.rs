@@ -17,7 +17,7 @@
 //! `[out, in, taps…]` as a checkpoint stores it, in either order; the bias is contiguous.
 
 use crate::Op;
-use crate::operand::Operand;
+use crate::Operand;
 
 /// The precision a convolution's products of FP32 operands may be formed in: a model's
 /// declaration of the numerical result its stage is specified at, which every kernel of the

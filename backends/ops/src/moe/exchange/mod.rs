@@ -57,9 +57,9 @@ use tensor::DType;
 
 use crate::abi::{self, MESSAGE};
 use crate::compute::{self, Arg};
-use crate::generation::Generation;
+use crate::Generation;
 use crate::kernel::{Image, NativeCall};
-use crate::operand::Operand;
+use crate::Operand;
 use crate::{Error, LaunchGrid, Result};
 
 /// Which direction of the exchange one launch performs.

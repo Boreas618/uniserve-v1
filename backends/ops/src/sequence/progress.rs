@@ -15,7 +15,7 @@
 
 use crate::Op;
 use crate::kernel::{Argument, Listed};
-use crate::operand::Operand;
+use crate::Operand;
 
 /// A tensor a call reads when the caller lends one: it crosses as the tensor, or as the integer 0
 /// that names no handle, which the package's declaration of the operator reads back as an unbound

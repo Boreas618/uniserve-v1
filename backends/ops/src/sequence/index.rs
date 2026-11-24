@@ -52,7 +52,7 @@
 use evoserve::primitives::Indexing;
 
 use crate::Op;
-use crate::operand::Operand;
+use crate::Operand;
 
 crate::listed_enumerations!(Indexing);
 

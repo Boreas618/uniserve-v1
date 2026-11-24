@@ -22,7 +22,7 @@
 //! A conversion between one type and itself moves elements and is `copy_strided`'s.
 
 use crate::Op;
-use crate::operand::Operand;
+use crate::Operand;
 
 /// The arguments of one `cast`.
 #[derive(Clone, crate::Args)]

@@ -34,7 +34,7 @@ use tensor::DType;
 use crate::abi;
 use crate::allocator::ALIGNMENT;
 use crate::kernel::Packages;
-use crate::operand::Operand;
+use crate::Operand;
 use crate::{Error, Result, context};
 
 /// The bytes one pair's difference takes: two FP32 numbers, the largest difference and the

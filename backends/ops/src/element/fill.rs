@@ -17,7 +17,7 @@
 //! byte, so the bits of a zero are the zero byte.
 
 use crate::Op;
-use crate::operand::Operand;
+use crate::Operand;
 
 /// The arguments of one `fill`.
 #[derive(Clone, crate::Args)]

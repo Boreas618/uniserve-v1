@@ -19,7 +19,7 @@ use half::{bf16, f16};
 use tensor::DType;
 
 use crate::abi;
-use crate::error::{Error, Result};
+use crate::{Error, Result};
 
 /// `values` as the little-endian bytes of the floating-point type `dtype`, each rounded to nearest
 /// with ties to even.
