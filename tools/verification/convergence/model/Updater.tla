@@ -259,12 +259,15 @@ ClaimsCont(steps, cursor, err, finish, ticket, stopped, awaiting) ==
 
 \* `begin_claims`: the first claim of `steps` once nothing of `stopped` is awaited. No claim
 \* retires the storage of an epoch whose engines among `stopped` were not proven ended, nor
-\* releases its scopes; with no steps the sequence ends at once, as `Fin` states.
-\* Hazard `ReclaimUnproven`: the claims reclaim it all the same.
+\* releases its scopes: a claim of such an epoch keeps the scopes it would release with the
+\* ones it names, so a host where none of the epoch's other engines runs keeps the storage an
+\* unproven engine of it may still use. With no steps the sequence ends at once, as `Fin`
+\* states. Hazard `ReclaimUnproven`: the claims reclaim it all the same.
 BeginWith(w, steps, finish, stopped, Fin(_, _, _, _, _)) ==
     LET open == IF "ReclaimUnproven" \in Hazards THEN {} ELSE UnprovenEpochs(U(w), stopped)
         kept == [i \in DOMAIN steps |->
                    [steps[i] EXCEPT !.retire = @ \ open,
+                                    !.scopes = IF steps[i].epoch \in open THEN @ \cup steps[i].release ELSE @,
                                     !.release = IF steps[i].epoch \in open THEN {} ELSE @]]
     IN IF kept # << >>
        THEN ClaimAsk(SetCont(w, ClaimsCont(kept, 1, FALSE, finish, Ticket(w), stopped, {})), kept[1])
