@@ -356,7 +356,8 @@ pub trait Runner: Forward {
 
     /// A forward of the serving shape that computes with the model of the prepared shape, or the
     /// model a generation of other modules prepared in the serving shape
-    /// ([`Runner::prepare_model`]), over `graphs`: what an update's paired forward runs on a batch
+    /// ([`Runner::prepare_model`]), over graphs beside the runner's taken from `free` (made
+    /// anew when it holds none): what an update's paired forward runs on a batch
     /// the serving shape computed, so both sides' functions read the same inputs, each compared
     /// call taking its reference from the serving model. `None` while no other model is
     /// prepared.
@@ -364,8 +365,8 @@ pub trait Runner: Forward {
     /// # Errors
     ///
     /// What allocating the instance's own tensors fails with.
-    fn compared(&self, graphs: Graphs) -> Result<Option<Box<dyn Forward>>> {
-        let _ = graphs;
+    fn compared(&self, free: &mut Vec<Graphs>) -> Result<Option<Box<dyn Forward>>> {
+        let _ = free;
         Ok(None)
     }
 
@@ -376,7 +377,8 @@ pub trait Runner: Forward {
         None
     }
 
-    /// A forward of the serving shape that computes with the serving model, over `graphs`: the
+    /// A forward of the serving shape that computes with the serving model, over graphs beside
+    /// the runner's taken from `free` (made anew when it holds none): the
     /// reference side of an update's paired forward that runs a step whole on both sides
     /// ([`Graphs::agreement`]), beside the candidate [`Runner::compared`] gives. `None` for a
     /// runner whose step chooses no token.
@@ -384,13 +386,14 @@ pub trait Runner: Forward {
     /// # Errors
     ///
     /// What allocating the instance's own tensors fails with.
-    fn reference(&self, graphs: Graphs) -> Result<Option<Box<dyn Forward>>> {
-        let _ = graphs;
+    fn reference(&self, free: &mut Vec<Graphs>) -> Result<Option<Box<dyn Forward>>> {
+        let _ = free;
         Ok(None)
     }
 
     /// A forward of the serving shape that computes with the model of the shape a switch kept,
-    /// or the model a switch of models kept ([`Runner::switch_model`]), over `graphs`: the
+    /// or the model a switch of models kept ([`Runner::switch_model`]), over graphs beside the
+    /// runner's taken from `free` (made anew when it holds none): the
     /// reference side of a paired forward while a generation of another model is on trial,
     /// beside the candidate [`Runner::reference`] gives, the model that serves. `None` while no
     /// other model is kept.
@@ -398,8 +401,8 @@ pub trait Runner: Forward {
     /// # Errors
     ///
     /// What allocating the instance's own tensors fails with.
-    fn kept(&self, graphs: Graphs) -> Result<Option<Box<dyn Forward>>> {
-        let _ = graphs;
+    fn kept(&self, free: &mut Vec<Graphs>) -> Result<Option<Box<dyn Forward>>> {
+        let _ = free;
         Ok(None)
     }
 

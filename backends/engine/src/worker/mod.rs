@@ -797,6 +797,10 @@ impl Worker {
         let comparison_diffs = Arc::new(Mutex::new(Vec::new()));
         let paired = Arc::new(AtomicU64::new(0));
         let fault = Arc::new(Fault::default());
+        let free_lists = runners
+            .iter()
+            .map(|runner| thread::free_list(runner.graphs()))
+            .collect::<Result<Vec<_>>>()?;
 
         let state = Thread::new(
             device,
@@ -810,6 +814,7 @@ impl Worker {
             Arc::clone(&uncompared),
             Arc::clone(&comparison_diffs),
             Arc::clone(&paired),
+            free_lists,
             Arc::clone(&fault),
             tables,
             sequences,
