@@ -1,8 +1,7 @@
-//! Model family metadata and parallel partition values.
-//!
-//! All legacy per-modality capability traits (`VideoFamily`, `VideoCheckpoint`, `VideoModel`,
-//! and modality `Model` enums) are removed; every model runs uniformly through
-//! `engine::package::PackageModel`.
+//! What a deployment states to a model it builds: how the model is split across ranks
+//! ([`TextSplit`], [`SequenceSplit`]), which checkpoint expert each routed layer's slot holds
+//! ([`ExpertOrder`]) and the shape of its routed experts ([`ExpertShape`]), and the token history
+//! its layers read beside the embeddings ([`TokenHistory`]).
 
 use std::collections::BTreeMap;
 
