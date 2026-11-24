@@ -530,18 +530,39 @@ pub open spec fn spec_updater_start_generation(pre: SpecUpdater, post: SpecUpdat
 }
 
 /// Abstract updater transition for starting an epoch update.
+///
+/// An update whose plan has no target launch has no engine to serve its epoch: it is abandoned
+/// at preparation (`Updater.tla` `PrepareEpoch`), ending at once or awaiting its abandon's claims.
 pub open spec fn spec_updater_start_epoch(pre: SpecUpdater, post: SpecUpdater, number: u64, target_epoch: u64) -> bool {
     &&& spec_updater_inv(post)
     &&& pre.active.is_none()
-    &&& !post.trial_observing
-    &&& post.ended == pre.ended
-    &&& post.active.is_some()
-    &&& post.active.unwrap().number == number
-    &&& post.active.unwrap().is_epoch
-    &&& post.active.unwrap().target_epoch == target_epoch
-    &&& post.active.unwrap().stage == Stage::Preparing
-    &&& !post.active.unwrap().back
-    &&& post.records.contains_key(target_epoch)
+    &&& {
+        ||| {
+            &&& !post.trial_observing
+            &&& post.ended == pre.ended
+            &&& post.active.is_some()
+            &&& post.active.unwrap().number == number
+            &&& post.active.unwrap().is_epoch
+            &&& post.active.unwrap().target_epoch == target_epoch
+            &&& post.active.unwrap().stage == Stage::Preparing
+            &&& !post.active.unwrap().back
+            &&& post.records.contains_key(target_epoch)
+        }
+        ||| {
+            &&& post.ended == pre.ended
+            &&& post.active.is_some()
+            &&& post.active.unwrap().number == number
+            &&& post.active.unwrap().is_epoch
+            &&& post.active.unwrap().target_epoch == target_epoch
+            &&& post.active.unwrap().stage == Stage::Abandoned
+            &&& !post.active.unwrap().back
+        }
+        ||| {
+            &&& post.active.is_none()
+            &&& post.continuation == SpecContinuation::None
+            &&& post.ended == spec_ended_append(pre.ended, (number, Stage::Abandoned))
+        }
+    }
 }
 
 /// Whether `d`'s update in flight is a recovery ([`UpdateForm::Recovery`]).
@@ -2344,7 +2365,6 @@ pub(super) proof fn lemma_step_daemon_actions(pre: SpecState, post: SpecState)
     requires
         spec_inv(pre),
         spec_start_generation(pre, post)
-            || spec_start_epoch(pre, post)
             || spec_adopt(pre, post)
             || spec_prepare(pre, post)
             || spec_switch(pre, post)
@@ -2386,7 +2406,6 @@ pub(super) proof fn lemma_step_daemon_actions(pre: SpecState, post: SpecState)
     assert(spec_commit_decided(post) ==> post.commit_decided) by {
         if spec_commit_decided(post) && !post.commit_decided {
             if spec_start_generation(pre, post)
-                || spec_start_epoch(pre, post)
                 || spec_adopt(pre, post)
                 || spec_prepare(pre, post)
                 || spec_begin_trial(pre, post)
@@ -2394,6 +2413,45 @@ pub(super) proof fn lemma_step_daemon_actions(pre: SpecState, post: SpecState)
                 assert(post.daemon.ended == pre.daemon.ended);
                 assert(spec_commit_decided(pre));
                 assert(pre.commit_decided);
+            }
+        }
+    };
+    lemma_daemon_only_preserves_inv(pre, post);
+}
+
+/// An epoch update's start changes the daemon alone: it preserves `spec_inv`, whether the update
+/// prepares or, with no target launch, is abandoned at once.
+pub(super) proof fn lemma_step_start_epoch(pre: SpecState, post: SpecState)
+    requires
+        spec_inv(pre),
+        spec_start_epoch(pre, post),
+    ensures
+        spec_inv(post),
+{
+    let (number, target_epoch) = choose|number: u64, target_epoch: u64| {
+        &&& (pre.cur != 0 ==> number as nat != pre.cur)
+        &&& spec_updater_start_epoch(pre.daemon, post.daemon, number, target_epoch)
+        &&& spec_env_unchanged(pre, post)
+        &&& post.commit_decided == pre.commit_decided
+    };
+    assert(spec_env_unchanged(pre, post));
+    assert(spec_updater_inv(post.daemon));
+    assert(spec_current_committed(post)) by {
+        if post.cur != 0 && post.daemon.ended != pre.daemon.ended {
+            lemma_ended_append_preserves_not_failed(pre.daemon.ended, number, Stage::Abandoned, pre.cur);
+        }
+    };
+    assert(spec_commit_decided(post) ==> post.commit_decided) by {
+        if spec_commit_decided(post) {
+            if post.daemon.ended == pre.daemon.ended {
+                assert(spec_commit_decided(pre));
+            } else if exists|k: int| 0 <= k < post.daemon.ended.len()
+                && (#[trigger] post.daemon.ended[k]).1 == Stage::Committed
+            {
+                let k = choose|k: int| 0 <= k < post.daemon.ended.len()
+                    && (#[trigger] post.daemon.ended[k]).1 == Stage::Committed;
+                lemma_ended_append_committed(pre.daemon.ended, (number, Stage::Abandoned), k);
+                assert(spec_commit_decided(pre));
             }
         }
     };
@@ -3026,8 +3084,9 @@ pub proof fn lemma_spec_next_preserves_inv(pre: SpecState, post: SpecState)
     if post == pre {
     } else if spec_start_recovery(pre, post) || spec_recovery_step(pre, post) {
         lemma_step_recovery_actions(pre, post);
+    } else if spec_start_epoch(pre, post) {
+        lemma_step_start_epoch(pre, post);
     } else if spec_start_generation(pre, post)
-        || spec_start_epoch(pre, post)
         || spec_adopt(pre, post)
         || spec_prepare(pre, post)
         || spec_switch(pre, post)
