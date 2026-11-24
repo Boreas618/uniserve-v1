@@ -634,7 +634,7 @@ impl Deployment {
                 Vec::new()
             },
             seeds: Vec::new(),
-            buckets,
+            buckets: buckets.into(),
             max_model_len: 4096,
             bos_token_id: 1,
             encoders,
