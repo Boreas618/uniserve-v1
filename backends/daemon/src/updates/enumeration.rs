@@ -35,8 +35,8 @@ use evoserve_core::updater::WHOLE;
 
 const SERVING: u64 = 1;
 const TARGET: u64 = 2;
-const HOST: &str = "rank-0";
-const OTHER: &str = "rank-1";
+const HOST: &str = "host-0";
+const OTHER: &str = "host-1";
 const BUILD: &str = "2.0.0+target";
 const OTHER_BUILD: &str = "2.0.0+other";
 /// A trial no input reaches the end of: only a decision ends it.

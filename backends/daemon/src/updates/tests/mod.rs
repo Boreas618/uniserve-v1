@@ -38,8 +38,8 @@ const SPAWNED_PEER: u64 = 10;
 /// The build the fake engines greet with.
 const BUILD: &str = "2.0.0+target";
 
-const HOST: &str = "rank-0";
-const OTHER: &str = "rank-1";
+const HOST: &str = "host-0";
+const OTHER: &str = "host-1";
 
 /// A deployment whose engines and nodes are fakes: the updater under test,
 /// its epoch records and the fakes it commands.
@@ -1003,8 +1003,8 @@ fn a_release_grows_the_scheduler_node_of_each_target_world_with_an_engine_on_its
     let mut deployment = Deployment::new(Refusals::default());
     let world = proto::config::World {
         scheduler: SPAWNED,
-        channel: "rank-0:7000".to_owned(),
-        store: "rank-0:7001".to_owned(),
+        channel: "host-0:7000".to_owned(),
+        store: "host-0:7001".to_owned(),
         peers: 1,
         inherited: None,
     };
@@ -1018,7 +1018,7 @@ fn a_release_grows_the_scheduler_node_of_each_target_world_with_an_engine_on_its
     let update = deployment.epoch_over(1, nodes, switch, LONG);
     deployment.apply(update);
 
-    for host in [OTHER, HOST, "rank-9"] {
+    for host in [OTHER, HOST, "host-9"] {
         deployment.engines.report(PREVIOUS, shrunk(host));
         deployment.run();
     }
@@ -1132,8 +1132,8 @@ fn a_commit_grows_each_target_world_once_through_its_scheduler_node() {
     ];
     let world = proto::config::World {
         scheduler: SPAWNED,
-        channel: "rank-0:7000".to_owned(),
-        store: "rank-0:7001".to_owned(),
+        channel: "host-0:7000".to_owned(),
+        store: "host-0:7001".to_owned(),
         peers: 1,
         inherited: None,
     };

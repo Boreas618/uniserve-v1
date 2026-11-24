@@ -1621,7 +1621,7 @@ mod tests {
     fn a_launch_places_the_process_on_the_engine_hosts_devices() {
         let mut options = Config {
             model: Some("model".to_owned()),
-            hosts: vec!["rank-0".to_owned()],
+            hosts: vec!["host-0".to_owned()],
             tensor_parallel_size: std::num::NonZeroUsize::new(2).unwrap(),
             ..Default::default()
         };
@@ -1640,7 +1640,7 @@ mod tests {
             .try_into()
             .expect("one host, one process");
         assert_eq!(placed.devices, vec![6, 7]);
-        assert_eq!(placed.host, "rank-0");
+        assert_eq!(placed.host, "host-0");
         assert_eq!(placed.engine, 1);
         // A new epoch takes its first engine's number.
         assert_eq!(placed.epoch, 1);
@@ -1656,23 +1656,23 @@ mod tests {
     fn a_group_over_two_hosts_is_one_process_per_host() {
         let mut options = Config {
             model: Some("model".to_owned()),
-            hosts: vec!["rank-0".to_owned()],
+            hosts: vec!["host-0".to_owned()],
             tensor_parallel_size: std::num::NonZeroUsize::new(4).unwrap(),
             ..Default::default()
         };
-        options.device_config.worker_hosts = vec!["rank-1".to_owned()];
+        options.device_config.worker_hosts = vec!["host-1".to_owned()];
         let config = crate::config::engine_config(&options).expect("the configuration resolves");
         let hosts = world_hosts(&config).expect("the hosts of the group");
         assert_eq!(
             hosts,
             vec![
                 HostRanks {
-                    host: "rank-0".to_owned(),
+                    host: "host-0".to_owned(),
                     first: 0,
                     devices: vec![0, 1],
                 },
                 HostRanks {
-                    host: "rank-1".to_owned(),
+                    host: "host-1".to_owned(),
                     first: 2,
                     devices: vec![0, 1],
                 },
@@ -1704,15 +1704,15 @@ mod tests {
         }
     }
 
-    /// The launches of a deployment of the worker groups `groups`, whose hosts are `rank-0`, the
-    /// engine host, and `rank-1`: one engine per host, numbered 1 and 2, with each launch's host,
+    /// The launches of a deployment of the worker groups `groups`, whose hosts are `host-0`, the
+    /// engine host, and `host-1`: one engine per host, numbered 1 and 2, with each launch's host,
     /// first rank, devices, world size, whether it is the scheduler node, and epoch.
     fn two_host_launches(
         groups: Vec<proto::config::WorkerGroupConfig>,
     ) -> Vec<(String, u32, Vec<u32>, u32, bool, u64)> {
         let options = Config {
             model: Some("model".to_owned()),
-            hosts: vec!["rank-0".to_owned()],
+            hosts: vec!["host-0".to_owned()],
             ..Default::default()
         };
         let mut config =
@@ -1750,9 +1750,9 @@ mod tests {
         use proto::config::WorkerGroupRole::{Experts, Model};
 
         // Two groups, each with a replica on each host's four devices: the first group's ranks
-        // are 0-3 (`rank-0`) and 4-7 (`rank-1`), the second group's ranks 8-11 and 12-15.
+        // are 0-3 (`host-0`) and 4-7 (`host-1`), the second group's ranks 8-11 and 12-15.
         let spread = |id| {
-            let ranks: Vec<(&str, u32)> = ["rank-0", "rank-1"]
+            let ranks: Vec<(&str, u32)> = ["host-0", "host-1"]
                 .into_iter()
                 .flat_map(|host| (0..4).map(move |device| (host, device)))
                 .collect();
@@ -1761,21 +1761,21 @@ mod tests {
         assert_eq!(
             two_host_launches(vec![spread("first"), spread("second")]),
             vec![
-                ("rank-0".to_owned(), 0, vec![0, 1, 2, 3], 16, true, 1),
-                ("rank-1".to_owned(), 4, vec![0, 1, 2, 3], 16, false, 1),
+                ("host-0".to_owned(), 0, vec![0, 1, 2, 3], 16, true, 1),
+                ("host-1".to_owned(), 4, vec![0, 1, 2, 3], 16, false, 1),
             ]
         );
 
-        // A model group on `rank-0` (ranks 0 and 1) and its expert group on `rank-1` (ranks 2
+        // A model group on `host-0` (ranks 0 and 1) and its expert group on `host-1` (ranks 2
         // and 3).
         assert_eq!(
             two_host_launches(vec![
-                group("model", Model, &[("rank-0", 0), ("rank-0", 1)]),
-                group("experts", Experts, &[("rank-1", 0), ("rank-1", 1)]),
+                group("model", Model, &[("host-0", 0), ("host-0", 1)]),
+                group("experts", Experts, &[("host-1", 0), ("host-1", 1)]),
             ]),
             vec![
-                ("rank-0".to_owned(), 0, vec![0, 1], 4, true, 1),
-                ("rank-1".to_owned(), 2, vec![0, 1], 4, false, 1),
+                ("host-0".to_owned(), 0, vec![0, 1], 4, true, 1),
+                ("host-1".to_owned(), 2, vec![0, 1], 4, false, 1),
             ]
         );
     }
@@ -1789,14 +1789,14 @@ mod tests {
         let control = EngineControl::new(
             &directory.path().join("requests.sock"),
             service::Endpoint::unix(directory.path().join("processes.sock")).to_string(),
-            "rank-0".into(),
+            "host-0".into(),
             "model".into(),
         )
         .unwrap();
         let mut options = Config {
             model: Some("model".to_owned()),
             served_model_name: Some("model".to_owned()),
-            hosts: vec!["rank-0".to_owned()],
+            hosts: vec!["host-0".to_owned()],
             ..Default::default()
         };
         options.device_config.devices = vec![0];
@@ -1838,14 +1838,14 @@ mod tests {
         let control = EngineControl::new(
             &directory.path().join("requests.sock"),
             service::Endpoint::unix(directory.path().join("processes.sock")).to_string(),
-            "rank-0".into(),
+            "host-0".into(),
             "model".into(),
         )
         .unwrap();
         let mut options = Config {
             model: Some("model".to_owned()),
             served_model_name: Some("model".to_owned()),
-            hosts: vec!["rank-0".to_owned()],
+            hosts: vec!["host-0".to_owned()],
             data_parallel_size: std::num::NonZeroUsize::new(2).unwrap(),
             ..Default::default()
         };

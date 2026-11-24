@@ -1169,7 +1169,7 @@ fn a_node_that_refuses_host_storage_keeps_the_weights_on_its_gpus() {
     assert!(retentions[0].to_host);
     let status = deployment.status();
     assert_eq!(status["previous_epoch_kept"], "weights");
-    assert_eq!(status["host_refused"][0], "rank-0: the host holds no room");
+    assert_eq!(status["host_refused"][0], "host-0: the host holds no room");
     assert_eq!(status["moved_to_host_bytes"], 0);
     assert_eq!(deployment.engines.retentions().len(), 1);
 }
@@ -1254,7 +1254,7 @@ fn a_rollback_whose_target_stop_is_unproven_ends_once_the_target_is_revoked() {
     deployment.apply(update);
     assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Trial)));
     deployment.engines.refuse(Refusals {
-        stop: Some("rank-0: the processes of launch generations [9] did not end".to_owned()),
+        stop: Some("host-0: the processes of launch generations [9] did not end".to_owned()),
         ..Refusals::default()
     });
 
@@ -1368,7 +1368,7 @@ fn a_stop_without_proof_leaves_the_previous_epochs_storage_held() {
     deployment.apply(update);
     assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Trial)));
     deployment.engines.refuse(Refusals {
-        stop: Some("rank-0: the processes of launch generations [4] did not end".to_owned()),
+        stop: Some("host-0: the processes of launch generations [4] did not end".to_owned()),
         ..Refusals::default()
     });
 
@@ -1457,7 +1457,7 @@ fn a_commit_keeps_the_storage_an_unproven_engine_uses_where_no_bystander_runs() 
     )];
     let update = deployment.epoch_over(1, nodes, switch, LONG);
     deployment.engines.refuse(Refusals {
-        stop: Some("rank-0: the processes of launch generations [4] did not end".to_owned()),
+        stop: Some("host-0: the processes of launch generations [4] did not end".to_owned()),
         ..Refusals::default()
     });
     deployment.apply(update);
