@@ -248,6 +248,16 @@ The deployment's module is built by every engine process on its own host for its
 
 Some options configure one kind of model, by what the served model family serves: `max_num_batched_tokens`, `scheduler_config.chunked_prefill_size`, `speculative_config`, `moe_config`, `kv_events_config`, `chat_config` and `adapters` configure chat models (such as Qwen3, Qwen3.6, Qwen3.8 Flash Next and DeepSeek-V4.1); `lora`, `lora_dir`, `video_config` and `media_config` configure video generation (MiniMax-H3). Startup refuses such an option stated for a model of the other kind, naming the option and the served family.
 
+### Media component
+
+Every probe, decode, encode and mux of media runs in the media component, `evoserve-media`, a program each process that handles media starts as a child of its own (`backends/media`): a video deployment's engines encode and mux its videos there, and a request's image, audio or video inputs, of a chat model as of a video model, are probed and decoded there. It links an FFmpeg built with libx264, which makes it a work under the GPL-3.0-or-later, so it is a separate, optional component, installed apart from `evoserve` ([its README](../backends/media/README.md#the-media-component)): as its package (`uv pip install ./backends/media/package`, or `--extra media` of the repository's environment), which places `evoserve-media` in the environment's `bin/`, or as a Cargo build (`cargo build --release -p media --bin evoserve-media --features vendored`). A process finds it by the first of:
+
+1. `EVOSERVE_MEDIA_BIN`, the path of the executable named explicitly. A path named there that is not an executable file is an error; nothing else is searched.
+2. `evoserve-media` beside the running `evoserve` executable's own file, where an installation into the same environment, or a Cargo build into the same target directory, places it.
+3. `evoserve-media` in the directories of `PATH`, in order.
+
+A host that serves only text needs no media component. On a host where it is found nowhere, a video deployment's start, or an update to one, is refused with an error that begins `this host cannot serve a video deployment` and states that `evoserve-media` is not installed, where it was looked for, its license and how to install it; a request whose media input needs the component fails with the same error, and nothing stands in for it. The leader checks its own host when it prepares the deployment; every other node of a deployment of several needs the component too, and a call there fails with the same error. A component found is located again each time a process starts a child of it, so one installed while a process runs serves the process's next media call.
+
 ## Options
 
 Each option's destination follows what its value is used for: a value that builds the main process is **build config**; one that selects an implementation is a **module selection**; one that only steers a decision is a **package parameter**; what the daemon reads stays in the **host layer**. An option a section does not name separately has the destination stated under that section's heading; the sections whose options split state it per field below.
@@ -626,7 +636,7 @@ Condition media of video requests.
 | `probe_timeout` | `"30s"` | Time a demuxer may take to read one audio or video medium's streams |
 | `max_concurrent_probes` | The daemon's available parallelism | Media probed at once across requests |
 
-Reference videos are decoded through the FFmpeg libraries the `evoserve` executable links, with no external program.
+Media, reference videos among them, are probed and decoded by the [media component](#media-component), which a deployment that names `media_config` therefore needs on each of its hosts.
 
 ## Replicas
 

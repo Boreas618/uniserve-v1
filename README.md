@@ -38,7 +38,7 @@ Every core machine also carries:
 | OS / Arch | Linux on `x86_64` or `aarch64` |
 | GPU | NVIDIA Hopper or Blackwell (validated on H200, GB200, RTX PRO 6000 Blackwell) |
 | CUDA / NCCL / CUPTI | CUDA 13+, `libnccl.so.2` ≥ 2.30.4, `libcupti.so.13` ≥ 13.4.92 on the default loader path |
-| FFmpeg | FFmpeg 8.1 + `libx264` via `pkg-config` (or build from source with `--features media/vendored`) |
+| Media component (optional) | `evoserve-media`, for video generation and image, audio or video inputs: a package of its own under the GPL-3.0-or-later, whose build compiles FFmpeg 8.1.2 and libx264 from source (a C compiler, `make`, `nasm` on x86-64) ([backends/media/README.md](backends/media/README.md)) |
 | Build tools | `rustup` (toolchain and `wasm32-unknown-unknown` pinned by `rust-toolchain.toml`), `libclang` ≥ 18, `uv`, Python 3.12 (for kernel compilation and Python tests) |
 
 For multi-host RDMA KV transfers, see [docs/nixl.md](docs/nixl.md) and [docs/mooncake.md](docs/mooncake.md).
@@ -51,9 +51,12 @@ From the repository root:
 rustup toolchain install
 uv sync --locked --python /usr/bin/python3.12 --extra dev --extra test
 # Add --extra gpu for GPU/FastH3 Python dependencies
+# Add --extra media for the media component (video generation, media inputs)
 ```
 
-`uv run evoserve ...` builds and runs the `evoserve` binary in `.venv`. Native libraries (NVIDIA driver, NCCL, CUPTI, FFmpeg) are discovered through the standard loader and `pkg-config` paths; see [backends/media/README.md](backends/media/README.md) and [backends/compile/python/README.md](backends/compile/python/README.md) for details.
+`uv run evoserve ...` builds and runs the `evoserve` binary in `.venv`. Native libraries (NVIDIA driver, NCCL, CUPTI) are discovered through the standard loader paths; see [backends/compile/python/README.md](backends/compile/python/README.md) for the compile environment.
+
+EvoServe serves text without the media component. Video generation and requests with image, audio or video inputs need it: `evoserve-media`, a separate GPL-3.0-or-later package ([License](#license)) that `--extra media` builds and installs into the environment beside `evoserve` (or `uv pip install ./backends/media/package` into any environment). Without it, a video deployment's start is refused and a media input fails, each with an error naming the component and how to install it ([docs/configuration.md](docs/configuration.md#media-component)).
 
 ## Quickstart
 
@@ -85,7 +88,7 @@ To update a running deployment (options, schedules, models, or a new `evoserve` 
 
 ### Serve FastH3 video generation
 
-Published multi-GPU layouts live under `configs/minimax_h3/` (see [docs/minimax_h3/minimax_h3.md](docs/minimax_h3/minimax_h3.md) for deployment sizing, precision, and two-host setup):
+Video generation needs the media component installed ([Installation](#installation)). Published multi-GPU layouts live under `configs/minimax_h3/` (see [docs/minimax_h3/minimax_h3.md](docs/minimax_h3/minimax_h3.md) for deployment sizing, precision, and two-host setup):
 
 ```bash
 cp -r configs/minimax_h3/ulysses4 fasth3
@@ -186,4 +189,6 @@ docs/                   User and architecture documentation
 
 ## License
 
-EvoServe is licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)); [NOTICE](NOTICE) names the third-party code the source includes and its licenses. The source contains no FFmpeg or libx264 code. An `evoserve-media` executable linked against an FFmpeg built with libx264, which the `media/vendored` feature builds, is covered by the GNU GPL, version 3 or later ([backends/media/README.md](backends/media/README.md)).
+EvoServe is licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)); [NOTICE](NOTICE) names the third-party code the source includes and its licenses. The source contains no FFmpeg or libx264 code, and EvoServe's distribution (the `evoserve` package: `evoserve` and `evoserve-download`) contains no media component and links no FFmpeg or libx264 library.
+
+The media component, `evoserve-media`, is a separate, optional component. It links an FFmpeg configured with libx264 (`--enable-gpl --enable-version3 --enable-libx264`), so as a whole it is licensed under the GNU GPL, version 3 or later, while the EvoServe sources it is built from remain Apache-2.0. It is its own package, [`backends/media/package`](backends/media/package), with its own license texts and notice; a binary distribution of it is offered with its Corresponding Source, the source release that [`tools/release/media_source.sh`](tools/release/media_source.sh) makes (its sources, the vendored Rust crates, and the FFmpeg and libx264 source archives). Users may instead build it from source ([backends/media/README.md](backends/media/README.md)). `evoserve` starts it as a separate program when it is installed.

@@ -16,9 +16,12 @@ own license:
   is vLLM v0.34.0's tests/v1/kv_connector/nixl_integration/toy_proxy_server.py
   with one line changed, under the Apache License, Version 2.0.
 
-The source tree contains no FFmpeg or libx264 source. The `vendored` feature
-of `backends/media` downloads FFmpeg 8.1.2 and libx264 when it builds and
-configures FFmpeg with `--enable-gpl --enable-version3 --enable-libx264`, so
-an `evoserve-media` executable built with that feature, and the FFmpeg and
-libx264 libraries it loads, are covered by the GNU General Public License,
-version 3 or later, not by this product's license (backends/media/README.md).
+The source tree contains no FFmpeg or libx264 source, and this product's
+distribution contains no media component and links no FFmpeg or libx264
+library. The media component, `evoserve-media`, is a separate, optional
+component distributed as its own package (backends/media/package): it links
+an FFmpeg configured with `--enable-gpl --enable-version3 --enable-libx264`
+and libx264, so as a whole it is covered by the GNU General Public License,
+version 3 or later, not by this product's license; that package carries its
+own license texts, notice and Corresponding Source offer
+(backends/media/README.md).
