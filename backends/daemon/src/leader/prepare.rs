@@ -10,115 +10,35 @@
 //! resolution and read nothing remote, shared by the leader's start and update paths,
 //! independent of live replicas. The daemon itself links no Hugging Face Hub
 //! client, HTTP client, tokenizer, or model processor: checkpoint resolution
-//! and downloads run in the `evoserve-download` subprocess over a typed [`service::Connection`]
-//! socketpair, and model request/output processing runs in engine-hosted packages
+//! and downloads run in the `evoserve-download` helper process, spoken to through
+//! [`service::download`], and model request/output processing runs in engine-hosted packages
 //! (`packages/processors`).
 //!
-//! A resolution may download for a long time. The child reports every second that it is still
-//! resolving, so the daemon bounds its wait by the child's silence ([`DOWNLOAD_SILENCE`]) rather
-//! than by the transfer, and a wait that is cancelled or outlasts that silence ends the child
-//! (killed and reaped) before it reports the resolution failed. [`resolve_checkpoints`] runs the
+//! A resolution may download for a long time. The helper reports every second that it is still
+//! resolving, so the client bounds its wait by the helper's silence ([`download::SILENCE`])
+//! rather than by the transfer, and a wait that is cancelled or outlasts that silence ends the
+//! helper (killed and reaped) before it reports the resolution failed. [`resolve_checkpoints`] runs the
 //! downloads on the blocking pool for an async caller and cancels them when its future is
 //! dropped.
 
 use std::io;
-use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
-use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt as _;
+use std::os::fd::AsFd as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context as _, bail, ensure};
 use proto::checkpoint::{Locks, RootFile};
-use service::{Cancellation, Connection, Message};
+use service::Cancellation;
+use service::download::{self, Lookup};
 
 use crate::config::{Config, ModelKind, Stated};
 use crate::engine::client::{Stats, StatsSink};
 use crate::observation::record::{self, Recorder};
 use crate::updates::UpdateError;
 use crate::updates::observe::Observer;
-
-/// Command-line option naming `evoserve-download`'s inherited Unix socketpair descriptor.
-const DOWNLOAD_CHANNEL_OPTION: &str = "--channel";
-
-/// Upper bound on one download control frame (paths and file lists only).
-const DOWNLOAD_MESSAGE_BYTES: usize = 16 << 20;
-
-/// The longest the daemon waits without any frame from `evoserve-download`, which reports every
-/// second while it resolves (`download::protocol::HEARTBEAT`): a child this silent is wedged.
-const DOWNLOAD_SILENCE: Duration = Duration::from_secs(60);
-
-/// Typed request sent to `evoserve-download` over [`service::Connection`] (`service::msgpack`),
-/// matching `download::protocol::Request` without linking `download` (`hf-hub`) into `daemon`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-enum DownloadRequest {
-    ResolveCheckpoint {
-        locator: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        files: Option<Vec<String>>,
-        #[serde(default)]
-        cache_only: bool,
-        #[serde(default)]
-        pinned: bool,
-    },
-}
-
-/// Typed response received from `evoserve-download`, matching `download::protocol::Response`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-enum DownloadResponse {
-    Pong,
-    /// The child is still resolving the request.
-    Resolving,
-    Checkpoint {
-        directory: PathBuf,
-        #[serde(default)]
-        files: Vec<String>,
-        /// The locator locked at the commit the resolution read; `None` for a local directory.
-        #[serde(default)]
-        locked: Option<String>,
-    },
-    NotFound,
-    Error {
-        message: String,
-    },
-}
-
-impl Message for DownloadRequest {
-    const MAX_BYTES: usize = DOWNLOAD_MESSAGE_BYTES;
-
-    fn encode(&self) -> io::Result<Vec<u8>> {
-        service::msgpack::encode(self)
-    }
-
-    fn decode(payload: &[u8]) -> io::Result<Self> {
-        service::msgpack::decode(payload)
-    }
-}
-
-impl Message for DownloadResponse {
-    const MAX_BYTES: usize = DOWNLOAD_MESSAGE_BYTES;
-
-    fn encode(&self) -> io::Result<Vec<u8>> {
-        service::msgpack::encode(self)
-    }
-
-    fn decode(payload: &[u8]) -> io::Result<Self> {
-        service::msgpack::decode(payload)
-    }
-}
-
-/// How a locator is resolved.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Lookup {
-    /// Through the child's sources, fetching what the cache lacks.
-    Fetched,
-    /// As a pinned Hub release (`hf://<owner>/<name>@<revision>[/<folder>]`), fetching what the
-    /// cache lacks: the child refuses anything else, a local path included.
-    Pinned,
-}
 
 /// A checkpoint as its resolution found it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,182 +60,33 @@ impl Resolved {
     }
 }
 
-/// Supervised handle to a `evoserve-download` child process over a Unix socketpair, lifeline pipe,
-/// and `service::exit_reason` memory file.
-struct DownloadClient {
-    child: Child,
-    connection: Connection,
-    lifeline: Option<OwnedFd>,
-    reason: OwnedFd,
-    /// The longest a call waits without a frame from the child.
-    silence: Duration,
+/// Starts the `evoserve-download` helper beside the daemon's executable (or on `PATH`), which
+/// inherits the daemon's environment and so its Hub settings.
+fn spawn_download() -> anyhow::Result<download::Client> {
+    let executable = download_executable();
+    download::Client::spawn(Command::new(&executable)).with_context(|| {
+        format!(
+            "starting {} for checkpoint resolution",
+            executable.display()
+        )
+    })
 }
 
-impl DownloadClient {
-    fn spawn() -> anyhow::Result<Self> {
-        Self::spawn_at(&download_executable(), DOWNLOAD_SILENCE)
-    }
-
-    fn spawn_at(executable: &Path, silence: Duration) -> anyhow::Result<Self> {
-        let (ours, theirs) = UnixStream::pair().context("creating evoserve-download socketpair")?;
-        let (lifeline_read, lifeline_write) =
-            create_lifeline().context("creating evoserve-download lifeline pipe")?;
-        let reason = service::exit_reason::create()
-            .context("creating evoserve-download exit reason file")?;
-
-        let channel_fd = theirs.as_raw_fd();
-        let lifeline_fd = lifeline_read.as_raw_fd();
-
-        let mut command = Command::new(executable);
-        command
-            .arg(DOWNLOAD_CHANNEL_OPTION)
-            .arg(channel_fd.to_string())
-            .arg(proto::LIFELINE_OPTION)
-            .arg(lifeline_fd.to_string())
-            .args(service::logging::arguments())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
-        service::exit_reason::inherit(&mut command, &reason);
-
-        // SAFETY: runs between fork and exec and only calls async-signal-safe `fcntl` on
-        // descriptors held open in this parent across `spawn()`.
-        unsafe {
-            command.pre_exec(move || {
-                for fd in [channel_fd, lifeline_fd] {
-                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
-
-        let mut child = command.spawn().with_context(|| {
-            format!(
-                "spawning {} for checkpoint resolution",
-                executable.display()
-            )
-        })?;
-        drop(theirs);
-        drop(lifeline_read);
-
-        let connection = match Connection::new(ours) {
-            Ok(connection) => connection,
-            Err(error) => {
-                // The child never gets a channel: end it and reap it rather than leave a zombie.
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error).context("initializing evoserve-download connection");
-            }
-        };
-        Ok(Self {
-            child,
-            connection,
-            lifeline: Some(lifeline_write),
-            reason,
-            silence,
-        })
-    }
-
-    /// Resolves `locator` as `lookup` states, waiting while the child reports it is resolving
-    /// and at most [`Self::silence`] without a frame; `cancel` ends the wait early.
-    ///
-    /// A wait that is cancelled or outlasts the silence ends the child (killed and reaped)
-    /// before it fails, so the resolution has ended when it reports so.
-    fn resolve_checkpoint(
-        &mut self,
-        locator: &str,
-        lookup: Lookup,
-        cancel: Option<&Cancellation>,
-    ) -> anyhow::Result<Option<Resolved>> {
-        let request = DownloadRequest::ResolveCheckpoint {
-            locator: locator.to_owned(),
-            files: None,
-            cache_only: false,
-            pinned: lookup == Lookup::Pinned,
-        };
-        if let Err(error) = self.connection.deliver(&request) {
-            return Err(self.transport_error(locator, "sending request", error));
-        }
-        let mut deadline = Instant::now() + self.silence;
-        let response = loop {
-            match self.connection.try_recv::<DownloadResponse>() {
-                Ok(Some(DownloadResponse::Resolving)) => deadline = Instant::now() + self.silence,
-                Ok(Some(response)) => break response,
-                Ok(None) => {}
-                Err(error) => return Err(self.transport_error(locator, "reading response", error)),
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                self.end();
-                bail!(
-                    "evoserve-download sent nothing about `{locator}` for {:?}; it was ended",
-                    self.silence
-                );
-            }
-            let cancelled = match cancel {
-                Some(cancel) => self.connection.wait_or(cancel.as_fd(), remaining),
-                None => self.connection.wait(remaining).map(|()| false),
-            }
-            .map_err(|error| self.transport_error(locator, "reading response", error))?;
-            if cancelled {
-                self.end();
-                bail!("resolving checkpoint `{locator}` was cancelled");
-            }
-        };
-        match response {
-            DownloadResponse::Checkpoint {
-                directory, locked, ..
-            } => Ok(Some(Resolved { directory, locked })),
-            DownloadResponse::NotFound => Ok(None),
-            DownloadResponse::Error { message } => {
-                bail!("resolving checkpoint `{locator}` failed: {message}");
-            }
-            other => bail!("unexpected evoserve-download reply `{other:?}` for `{locator}`"),
-        }
-    }
-
-    /// Kills the child and reaps it: its exit is what proves its resolution ended.
-    fn end(&mut self) {
-        self.connection.shutdown();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-
-    fn transport_error(&mut self, locator: &str, action: &str, error: io::Error) -> anyhow::Error {
-        let status = self.child.try_wait().ok().flatten();
-        let reason = service::exit_reason::read(&self.reason);
-        let mut detail = format!("{action} to evoserve-download for `{locator}`: {error}");
-        if let Some(status) = status {
-            detail.push_str(&format!(" (child exited with {status})"));
-        }
-        if !reason.is_empty() {
-            detail.push_str(&format!(": {reason}"));
-        }
-        anyhow::anyhow!(detail)
-    }
-}
-
-impl Drop for DownloadClient {
-    fn drop(&mut self) {
-        self.connection.shutdown();
-        self.lifeline.take();
-        if matches!(self.child.try_wait(), Ok(None) | Err(_)) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
-
-fn create_lifeline() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut ends = [0; 2];
-    // SAFETY: `pipe2` initializes both pipe descriptors on success.
-    if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `pipe2` returned two newly owned descriptors.
-    Ok(unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) })
+/// Resolves `locator` through `client` as `lookup` states; `cancel` ends the resolution early,
+/// ending the helper.
+fn resolve_through_helper(
+    client: &mut download::Client,
+    locator: &str,
+    lookup: Lookup,
+    cancel: Option<&Cancellation>,
+) -> anyhow::Result<Option<Resolved>> {
+    let resolved = client
+        .resolve(locator, None, lookup, cancel.map(|cancel| cancel.as_fd()))
+        .with_context(|| format!("resolving checkpoint `{locator}`"))?;
+    Ok(resolved.map(|checkpoint| Resolved {
+        directory: checkpoint.directory,
+        locked: checkpoint.locked,
+    }))
 }
 
 fn download_executable() -> PathBuf {
@@ -421,7 +192,7 @@ impl Checkpoints {
 fn resolve_one(
     (stated, directory): (Option<&str>, Option<&Path>),
     lock: Option<&str>,
-    download: &mut Option<DownloadClient>,
+    download: &mut Option<download::Client>,
     cancel: Option<&Cancellation>,
 ) -> anyhow::Result<Option<Resolved>> {
     if let Some(directory) = directory {
@@ -451,10 +222,9 @@ fn resolve_one(
     };
     let client = match download {
         Some(client) => client,
-        None => download.insert(DownloadClient::spawn()?),
+        None => download.insert(spawn_download()?),
     };
-    let resolved = client
-        .resolve_checkpoint(locator, lookup, cancel)?
+    let resolved = resolve_through_helper(client, locator, lookup, cancel)?
         .with_context(|| format!("the checkpoint `{locator}` resolved to nothing"))?;
     Ok(Some(resolved))
 }
@@ -503,7 +273,7 @@ fn resolve_through(
     config: &Config,
     locks: &Locks,
     cancel: Option<&Cancellation>,
-    mut download: Option<DownloadClient>,
+    mut download: Option<download::Client>,
 ) -> anyhow::Result<Checkpoints> {
     let model = resolve_one(
         (config.model.as_deref(), config.model_dir.as_deref()),
@@ -532,10 +302,9 @@ fn resolve_through(
         Some(pin) => {
             let client = match &mut download {
                 Some(client) => client,
-                None => download.insert(DownloadClient::spawn()?),
+                None => download.insert(spawn_download()?),
             };
-            let resolved = client
-                .resolve_checkpoint(&pin, Lookup::Pinned, cancel)
+            let resolved = resolve_through_helper(client, &pin, Lookup::Pinned, cancel)
                 .with_context(|| {
                     format!(
                         "resolving pinned base release `{pin}` of {}",
@@ -558,7 +327,7 @@ fn resolve_through(
 
 /// How long a change's checkpoints may take to download before the change is refused. The
 /// download child reports that it is resolving every second while its transfer stalls, so the
-/// silence bound ([`DOWNLOAD_SILENCE`]) does not end a stalled transfer: this bound does, whatever
+/// silence bound ([`download::SILENCE`]) does not end a stalled transfer: this bound does, whatever
 /// the download's own timeouts miss. It holds no lock meanwhile ([`resolve_checkpoints`]), so it
 /// delays only the change that waits on it.
 pub(crate) const FETCH_DEADLINE: Duration = Duration::from_secs(4 * 3600);
@@ -586,7 +355,7 @@ async fn resolve_within(
     config: &Config,
     locks: &Locks,
     deadline: Duration,
-    download: Option<DownloadClient>,
+    download: Option<download::Client>,
 ) -> anyhow::Result<Checkpoints> {
     let (cancel, cancellation) =
         service::Cancel::new().context("creating the checkpoint resolution's cancellation")?;
@@ -811,6 +580,11 @@ pub(crate) fn deployment(config: &Config) -> Result<crate::epoch::Epoch, UpdateE
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::net::UnixStream;
+    use std::time::Instant;
+
+    use service::Connection;
+
     use super::*;
 
     #[test]
@@ -830,38 +604,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn download_messages_round_trip_over_service_connection() {
-        let (left, right) = UnixStream::pair().unwrap();
-        let mut client = Connection::new(left).unwrap();
-        let mut server = Connection::new(right).unwrap();
-
-        let request = DownloadRequest::ResolveCheckpoint {
-            locator: "Qwen/Qwen3-8B".to_owned(),
-            files: None,
-            cache_only: true,
-            pinned: false,
-        };
-        client.deliver(&request).unwrap();
-        assert_eq!(server.recv_next::<DownloadRequest>().unwrap(), request);
-
-        let reply = DownloadResponse::Checkpoint {
-            directory: PathBuf::from("/tmp/snapshot"),
-            files: vec!["config.json".to_owned()],
-            locked: Some("hf://Qwen/Qwen3-8B@0123456789012345678901234567890123456789".to_owned()),
-        };
-        server.deliver(&reply).unwrap();
-        assert_eq!(client.recv_next::<DownloadResponse>().unwrap(), reply);
-    }
-
     /// A download client over the resolution service `evoserve-download` runs
-    /// (`download::Service`), served on a thread of this test over a socketpair and reading the
+    /// (`::download::Service`), served on a thread of this test over a socketpair and reading the
     /// Hugging Face cache `hub` alone, offline; a `sleep` stands for the child process the client
     /// supervises.
-    fn resolving_in(hub: &Path) -> DownloadClient {
+    fn resolving_in(hub: &Path) -> download::Client {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let theirs = Connection::new(theirs).unwrap();
-        let settings = download::HubSettings {
+        let settings = ::download::HubSettings {
             cache: hub.to_path_buf(),
             fallback_caches: Vec::new(),
             endpoint: None,
@@ -876,18 +626,13 @@ mod tests {
                 .build()
                 .unwrap();
             // The service ends once the client closes its end.
-            download::Service::with_hub(settings)
+            ::download::Service::with_hub(settings)
                 .serve(theirs, None, &runtime)
                 .unwrap();
         });
 
-        DownloadClient {
-            child: Command::new("sleep").arg("600").spawn().unwrap(),
-            connection: Connection::new(ours).unwrap(),
-            lifeline: None,
-            reason: service::exit_reason::create().unwrap(),
-            silence: DOWNLOAD_SILENCE,
-        }
+        let child = Command::new("sleep").arg("600").spawn().unwrap();
+        download::Client::attach(child, Connection::new(ours).unwrap()).unwrap()
     }
 
     /// Publishes `files` as the snapshot of the repository `repository` (`<owner>/<name>`) at
@@ -1124,44 +869,23 @@ mod tests {
     /// A process another test forks while `script` is still open for writing holds it open until
     /// it execs, and an exec of `script` meanwhile fails with `ETXTBSY`; the spawn is tried
     /// again then.
-    fn spawn_stand_in(script: &Path, silence: Duration) -> DownloadClient {
+    fn spawn_stand_in(script: &Path) -> download::Client {
         for _ in 0..100 {
-            match DownloadClient::spawn_at(script, silence) {
+            match download::Client::spawn(Command::new(script)) {
                 Ok(client) => return client,
-                Err(error)
-                    if error
-                        .root_cause()
-                        .downcast_ref::<io::Error>()
-                        .is_some_and(|error| error.kind() == io::ErrorKind::ExecutableFileBusy) =>
-                {
+                Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                Err(error) => panic!("spawning the stand-in download child: {error:#}"),
+                Err(error) => panic!("spawning the stand-in download helper: {error}"),
             }
         }
-        panic!("the stand-in download child stayed busy");
+        panic!("the stand-in download helper stayed busy");
     }
 
     /// Whether the process `pid` names is gone, reaped included: a zombie still has its entry.
     fn reaped(pid_file: &Path) -> bool {
         let pid = std::fs::read_to_string(pid_file).unwrap();
         !Path::new("/proc").join(pid.trim()).exists()
-    }
-
-    /// A child that sends nothing ends the wait once its silence outlasts the bound, and the
-    /// child is ended and reaped before the resolution reports its failure.
-    #[test]
-    fn a_silent_download_child_is_ended_once_its_silence_outlasts_the_bound() {
-        let directory = tempfile::tempdir().unwrap();
-        let (script, pid) = silent_child(directory.path());
-        let mut client = spawn_stand_in(&script, Duration::from_millis(300));
-        let started = Instant::now();
-        let resolved = client.resolve_checkpoint("Org/Model", Lookup::Fetched, None);
-        let elapsed = started.elapsed();
-        assert!(resolved.is_err());
-        assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
-        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
-        assert!(reaped(&pid), "the silent child is reaped");
     }
 
     /// A fetch whose download child goes on resolving past the fetch's deadline (here: a child
@@ -1171,7 +895,7 @@ mod tests {
     async fn a_fetch_past_its_deadline_fails_and_ends_its_download_child() {
         let directory = tempfile::tempdir().unwrap();
         let (script, pid) = silent_child(directory.path());
-        let client = spawn_stand_in(&script, DOWNLOAD_SILENCE);
+        let client = spawn_stand_in(&script);
         let config = Config {
             model: Some("Org/Model".to_owned()),
             ..Config::default()
@@ -1195,25 +919,5 @@ mod tests {
             assert!(Instant::now() < deadline, "the child outlived its fetch");
             std::thread::sleep(Duration::from_millis(10));
         }
-    }
-
-    /// Cancelling a resolution ends its wait at once, and the child is ended and reaped first.
-    #[test]
-    fn a_cancelled_resolution_ends_its_download_child() {
-        let directory = tempfile::tempdir().unwrap();
-        let (script, pid) = silent_child(directory.path());
-        let mut client = spawn_stand_in(&script, DOWNLOAD_SILENCE);
-        let (cancel, cancellation) = service::Cancel::new().unwrap();
-        let cancelling = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
-            drop(cancel);
-        });
-        let started = Instant::now();
-        let resolved = client.resolve_checkpoint("Org/Model", Lookup::Fetched, Some(&cancellation));
-        let elapsed = started.elapsed();
-        cancelling.join().unwrap();
-        assert!(resolved.is_err());
-        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
-        assert!(reaped(&pid), "the cancelled child is reaped");
     }
 }

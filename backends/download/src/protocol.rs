@@ -1,114 +1,22 @@
-//! Typed subprocess IPC protocol for `evoserve-download`.
+//! The helper's side of the `evoserve-download` interface ([`service::download`]): the service
+//! that answers its requests, and the descriptors and lifeline the helper takes from its
+//! supervisor.
 //!
-//! The supervisor spawns `evoserve-download` over a dedicated Unix `socketpair` carrying
-//! MessagePack-encoded [`Request`] and [`Response`] frames on [`service::Connection`], paired with
-//! a lifeline pipe (`--lifeline`) and an exit-reason memory file (`service::exit_reason`).
-//!
-//! A resolution may download for a long time, so while it runs the child sends
-//! [`Response::Resolving`] every [`HEARTBEAT`]: a caller bounds its wait by the child's silence
-//! ([`SILENCE`]) rather than by the transfer's length, and a child silent that long is wedged and
-//! is ended (killed and reaped) before the call reports its failure. The child's own requests to
-//! the Hub are bounded by the timeouts of [`HubSettings`].
+//! While a request is resolved the service sends [`Response::Resolving`] every [`HEARTBEAT`], so
+//! its supervisor bounds its wait by the helper's silence rather than by the transfer. The
+//! helper's own requests to the Hub are bounded by the timeouts of
+//! [`HubSettings`](crate::HubSettings), which it reads from its environment.
 
 use std::io;
 use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
-use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt as _;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-use service::{Connection, Message};
+use service::Connection;
+use service::download::{Checkpoint, HEARTBEAT, Lookup, Request, Response};
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::hub::{HubAsset, HubSettings};
-use crate::source::{
-    CheckpointResolver, CheckpointSource as _, HubSource, LocalSource, ResolvedCheckpoint,
-};
-
-/// Command-line option naming the inherited Unix socketpair descriptor.
-pub const CHANNEL_OPTION: &str = "--channel";
-
-/// Command-line option naming the inherited lifeline pipe read-end descriptor.
-pub const LIFELINE_OPTION: &str = "--lifeline";
-
-/// Upper bound on one download control frame (paths and file lists only).
-const MAX_MESSAGE_BYTES: usize = 16 << 20;
-
-/// How often the child reports that a request is still being resolved.
-pub const HEARTBEAT: Duration = Duration::from_secs(1);
-
-/// The longest a caller waits without any frame from the child: many [`HEARTBEAT`]s, so a child
-/// this silent is wedged rather than slow.
-pub const SILENCE: Duration = Duration::from_secs(60);
-
-/// One typed request sent over [`service::Connection`] to `evoserve-download`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Request {
-    /// Health check verifying the child process is alive.
-    Ping,
-    /// Resolves a checkpoint locator (local path, Hugging Face Hub, or registered source).
-    ResolveCheckpoint {
-        locator: String,
-        #[serde(default)]
-        files: Option<Vec<String>>,
-        #[serde(default)]
-        settings: Option<HubSettings>,
-        #[serde(default)]
-        cache_only: bool,
-        /// The locator must pin a Hub revision (`hf://<owner>/<name>@<revision>[/<folder>]`,
-        /// [`HubAsset::parse_pin`]) and is resolved through the Hub alone: never a local path or
-        /// another source.
-        #[serde(default)]
-        pinned: bool,
-    },
-}
-
-/// One typed response sent over [`service::Connection`] by `evoserve-download`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Response {
-    Pong,
-    /// The request is still being resolved; sent every [`HEARTBEAT`] until its answer.
-    Resolving,
-    Checkpoint {
-        directory: PathBuf,
-        files: Vec<String>,
-        /// The locator locked at the commit the resolution read
-        /// ([`ResolvedCheckpoint::locked`]): what resolves to `directory` whatever the requested
-        /// locator's revision names later.
-        #[serde(default)]
-        locked: Option<String>,
-    },
-    NotFound,
-    Error {
-        message: String,
-    },
-}
-
-impl Message for Request {
-    const MAX_BYTES: usize = MAX_MESSAGE_BYTES;
-
-    fn encode(&self) -> io::Result<Vec<u8>> {
-        service::msgpack::encode(self)
-    }
-
-    fn decode(payload: &[u8]) -> io::Result<Self> {
-        service::msgpack::decode(payload)
-    }
-}
-
-impl Message for Response {
-    const MAX_BYTES: usize = MAX_MESSAGE_BYTES;
-
-    fn encode(&self) -> io::Result<Vec<u8>> {
-        service::msgpack::encode(self)
-    }
-
-    fn decode(payload: &[u8]) -> io::Result<Self> {
-        service::msgpack::decode(payload)
-    }
-}
+use crate::source::{CheckpointResolver, HubSource, LocalSource, ResolvedCheckpoint};
 
 /// Dispatcher executing [`Request`]s against a [`CheckpointResolver`] inside `evoserve-download`,
 /// and pinned requests against its Hugging Face Hub source.
@@ -159,71 +67,38 @@ impl Service {
     }
 
     async fn dispatch_inner(&self, request: Request) -> Result<Response> {
-        match request {
-            Request::Ping => Ok(Response::Pong),
+        let (locator, files, lookup) = match request {
+            Request::Ping => return Ok(Response::Pong),
             Request::ResolveCheckpoint {
                 locator,
                 files,
-                settings,
-                cache_only,
-                pinned: true,
-            } => {
+                lookup,
+            } => (locator, files, lookup),
+        };
+
+        let resolved = match lookup {
+            Lookup::Cached => self.resolver.resolve_cached(&locator)?,
+            Lookup::Fetched => Some(self.resolver.resolve(&locator, files.as_deref()).await?),
+            // A pinned release is resolved through the Hub alone, never as a local path or
+            // through another source.
+            Lookup::Pinned => {
                 let asset = HubAsset::parse_pin(&locator)?;
-                let source = match settings {
-                    Some(settings) => HubSource::with_settings(settings),
-                    None => self.hub.clone(),
-                };
-                let resolved = if cache_only {
-                    source.cached(&asset)?
-                } else {
-                    Some(source.fetch(&asset, files.as_deref()).await?)
-                };
-                Ok(match resolved {
-                    Some(ResolvedCheckpoint {
-                        directory,
-                        files,
-                        locked,
-                    }) => Response::Checkpoint {
-                        directory,
-                        files,
-                        locked,
-                    },
-                    None => Response::NotFound,
-                })
+                Some(self.hub.fetch(&asset, files.as_deref()).await?)
             }
-            Request::ResolveCheckpoint {
-                locator,
+        };
+
+        Ok(match resolved {
+            Some(ResolvedCheckpoint {
+                directory,
                 files,
-                settings,
-                cache_only,
-                pinned: false,
-            } => {
-                let resolved = match settings {
-                    Some(settings) => {
-                        let source = HubSource::with_settings(settings);
-                        if cache_only {
-                            source.resolve_cached(&locator)?
-                        } else {
-                            Some(source.resolve(&locator, files.as_deref()).await?)
-                        }
-                    }
-                    None if cache_only => self.resolver.resolve_cached(&locator)?,
-                    None => Some(self.resolver.resolve(&locator, files.as_deref()).await?),
-                };
-                Ok(match resolved {
-                    Some(ResolvedCheckpoint {
-                        directory,
-                        files,
-                        locked,
-                    }) => Response::Checkpoint {
-                        directory,
-                        files,
-                        locked,
-                    },
-                    None => Response::NotFound,
-                })
-            }
-        }
+                locked,
+            }) => Response::Checkpoint(Checkpoint {
+                directory,
+                files,
+                locked,
+            }),
+            None => Response::NotFound,
+        })
     }
 
     /// Serves requests on `connection` until the peer closes it or `stop` fires.
@@ -328,252 +203,11 @@ pub fn follow_lifeline(lifeline: OwnedFd) -> io::Result<()> {
         .map(drop)
 }
 
-/// Pipe pair used to couple a child process lifetime to its supervisor.
-struct Lifeline {
-    read: OwnedFd,
-    write: OwnedFd,
-}
-
-impl Lifeline {
-    fn new() -> io::Result<Self> {
-        let mut ends = [0; 2];
-        // SAFETY: `pipe2` initializes both elements of `ends` on success.
-        if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `pipe2` created two new descriptors owned exclusively by this struct.
-        Ok(unsafe {
-            Self {
-                read: OwnedFd::from_raw_fd(ends[0]),
-                write: OwnedFd::from_raw_fd(ends[1]),
-            }
-        })
-    }
-}
-
-/// Reusable handle to a supervised `evoserve-download` child process speaking typed MessagePack
-/// frames over a Unix socketpair.
-pub struct Client {
-    child: Child,
-    connection: Connection,
-    lifeline: Option<OwnedFd>,
-    reason: OwnedFd,
-}
-
-impl Client {
-    /// Spawns `executable` (`evoserve-download`) with a Unix socketpair, lifeline pipe, and
-    /// `service::exit_reason` memory file.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Protocol`] if the socketpair, lifeline, exit-reason file, or child
-    /// process cannot be created.
-    pub fn spawn(executable: &Path) -> Result<Self> {
-        let (ours, theirs) = UnixStream::pair()
-            .map_err(|error| Error::Protocol(format!("creating download socketpair: {error}")))?;
-        let lifeline = Lifeline::new()
-            .map_err(|error| Error::Protocol(format!("creating download lifeline: {error}")))?;
-        let reason = service::exit_reason::create().map_err(|error| {
-            Error::Protocol(format!("creating download exit reason file: {error}"))
-        })?;
-
-        let channel_fd = theirs.as_raw_fd();
-        let lifeline_fd = lifeline.read.as_raw_fd();
-
-        let mut command = Command::new(executable);
-        command
-            .arg(CHANNEL_OPTION)
-            .arg(channel_fd.to_string())
-            .arg(LIFELINE_OPTION)
-            .arg(lifeline_fd.to_string())
-            .args(service::logging::arguments())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
-        service::exit_reason::inherit(&mut command, &reason);
-
-        // SAFETY: runs between fork and exec and only calls async-signal-safe `fcntl` on
-        // descriptors kept alive in the parent across `spawn()`.
-        unsafe {
-            command.pre_exec(move || {
-                for fd in [channel_fd, lifeline_fd] {
-                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
-
-        let mut child = command.spawn().map_err(|error| {
-            Error::Protocol(format!("spawning {}: {error}", executable.display()))
-        })?;
-        drop(theirs);
-        drop(lifeline.read);
-
-        let connection = match Connection::new(ours) {
-            Ok(connection) => connection,
-            Err(error) => {
-                // The child never gets a channel: end it and reap it rather than leave a zombie.
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(Error::Protocol(format!(
-                    "wrapping download connection: {error}"
-                )));
-            }
-        };
-        Ok(Self {
-            child,
-            connection,
-            lifeline: Some(lifeline.write),
-            reason,
-        })
-    }
-
-    /// Process ID of the running `evoserve-download` child.
-    pub fn pid(&self) -> u32 {
-        self.child.id()
-    }
-
-    /// Exit reason recorded by the child process, if any.
-    pub fn exit_reason(&self) -> String {
-        service::exit_reason::read(&self.reason)
-    }
-
-    /// Sends one [`Request`] and waits for its [`Response`], skipping the child's
-    /// [`Response::Resolving`] reports.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Protocol`] on transport or codec failure, enriched with the child's
-    /// `service::exit_reason` when available, and when the child sends nothing for [`SILENCE`]:
-    /// it is then killed and reaped first, so the call has ended when it reports so.
-    pub fn call(&mut self, request: &Request) -> Result<Response> {
-        if let Err(error) = self.connection.deliver(request) {
-            return Err(self.transport_error("sending request", error));
-        }
-        let mut deadline = Instant::now() + SILENCE;
-        loop {
-            match self.connection.try_recv::<Response>() {
-                Ok(Some(Response::Resolving)) => deadline = Instant::now() + SILENCE,
-                Ok(Some(response)) => return Ok(response),
-                Ok(None) => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        self.end();
-                        return Err(Error::Protocol(format!(
-                            "evoserve-download sent nothing for {SILENCE:?}; it was ended"
-                        )));
-                    }
-                    if let Err(error) = self.connection.wait(remaining) {
-                        return Err(self.transport_error("receiving response", error));
-                    }
-                }
-                Err(error) => return Err(self.transport_error("receiving response", error)),
-            }
-        }
-    }
-
-    /// Kills the child and reaps it: its exit is what proves its request ended.
-    fn end(&mut self) {
-        self.connection.shutdown();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-
-    /// Sends a health-check ping and verifies the child responds with [`Response::Pong`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Protocol`] if the child does not reply with [`Response::Pong`].
-    pub fn ping(&mut self) -> Result<()> {
-        match self.call(&Request::Ping)? {
-            Response::Pong => Ok(()),
-            Response::Error { message } => Err(Error::Protocol(message)),
-            other => Err(Error::Protocol(format!("unexpected ping reply: {other:?}"))),
-        }
-    }
-
-    /// Resolves `locator` through the child process's checkpoint sources.
-    ///
-    /// Returns `Ok(None)` when `cache_only` is `true` and the checkpoint is not cached locally.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Protocol`] on transport errors or when the child reports an error.
-    pub fn resolve_checkpoint(
-        &mut self,
-        locator: &str,
-        files: Option<Vec<String>>,
-        settings: Option<HubSettings>,
-        cache_only: bool,
-    ) -> Result<Option<ResolvedCheckpoint>> {
-        match self.call(&Request::ResolveCheckpoint {
-            locator: locator.to_owned(),
-            files,
-            settings,
-            cache_only,
-            pinned: false,
-        })? {
-            Response::Checkpoint {
-                directory,
-                files,
-                locked,
-            } => Ok(Some(ResolvedCheckpoint {
-                directory,
-                files,
-                locked,
-            })),
-            Response::NotFound => Ok(None),
-            Response::Error { message } => Err(Error::Protocol(message)),
-            other => Err(Error::Protocol(format!(
-                "unexpected checkpoint reply: {other:?}"
-            ))),
-        }
-    }
-
-    /// Gracefully closes the channel and waits for the child process to exit cleanly.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Protocol`] if waiting on the child fails.
-    pub fn close(mut self) -> Result<ExitStatus> {
-        self.connection.shutdown();
-        let status = self
-            .child
-            .wait()
-            .map_err(|error| Error::Protocol(format!("waiting for download child: {error}")))?;
-        self.lifeline.take();
-        Ok(status)
-    }
-
-    fn transport_error(&mut self, action: &str, error: io::Error) -> Error {
-        let status = self.child.try_wait().ok().flatten();
-        let reason = self.exit_reason();
-        let mut detail = format!("{action} on download channel: {error}");
-        if let Some(status) = status {
-            detail.push_str(&format!(" (child exited with {status})"));
-        }
-        if !reason.is_empty() {
-            detail.push_str(&format!(": {reason}"));
-        }
-        Error::Protocol(detail)
-    }
-}
-
-impl Drop for Client {
-    fn drop(&mut self) {
-        self.connection.shutdown();
-        self.lifeline.take();
-        if matches!(self.child.try_wait(), Ok(None) | Err(_)) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
+
     use super::*;
 
     #[tokio::test]
@@ -586,27 +220,23 @@ mod tests {
             .dispatch(Request::ResolveCheckpoint {
                 locator: dir.path().display().to_string(),
                 files: None,
-                settings: None,
-                cache_only: false,
-                pinned: false,
+                lookup: Lookup::Fetched,
             })
             .await;
         assert_eq!(
             resp,
-            Response::Checkpoint {
+            Response::Checkpoint(Checkpoint {
                 directory: dir.path().to_path_buf(),
                 files: Vec::new(),
                 locked: None,
-            }
+            })
         );
 
         let resp = service
             .dispatch(Request::ResolveCheckpoint {
                 locator: "bad/../asset".to_owned(),
                 files: None,
-                settings: None,
-                cache_only: false,
-                pinned: false,
+                lookup: Lookup::Fetched,
             })
             .await;
         assert!(matches!(resp, Response::Error { .. }));
@@ -615,9 +245,7 @@ mod tests {
             .dispatch(Request::ResolveCheckpoint {
                 locator: "s3://unregistered-bucket/model".to_owned(),
                 files: None,
-                settings: None,
-                cache_only: false,
-                pinned: false,
+                lookup: Lookup::Fetched,
             })
             .await;
         assert!(matches!(resp, Response::Error { .. }));
@@ -639,9 +267,7 @@ mod tests {
                 .dispatch(Request::ResolveCheckpoint {
                     locator: locator.clone(),
                     files: None,
-                    settings: None,
-                    cache_only: true,
-                    pinned: true,
+                    lookup: Lookup::Pinned,
                 })
                 .await;
             assert!(matches!(resp, Response::Error { .. }), "{locator}: {resp:?}");
@@ -660,15 +286,13 @@ mod tests {
         folder
     }
 
-    /// The service's answer to resolving `locator` from the cache alone, `pinned` or not.
-    async fn resolved(service: &Service, locator: &str, pinned: bool) -> Response {
+    /// The service's answer to resolving `locator` as `lookup` states.
+    async fn resolved(service: &Service, locator: &str, lookup: Lookup) -> Response {
         service
             .dispatch(Request::ResolveCheckpoint {
                 locator: locator.to_owned(),
                 files: None,
-                settings: None,
-                cache_only: true,
-                pinned,
+                lookup,
             })
             .await
     }
@@ -701,27 +325,27 @@ mod tests {
 
         let locked = format!("hf://Org/Model@{first}/sub");
         assert_eq!(
-            resolved(&service, "Org/Model/sub", false).await,
-            Response::Checkpoint {
+            resolved(&service, "Org/Model/sub", Lookup::Cached).await,
+            Response::Checkpoint(Checkpoint {
                 directory: read.clone(),
                 files: Vec::new(),
                 locked: Some(locked.clone()),
-            }
+            })
         );
 
         let second = "2222222222222222222222222222222222222222";
         let moved = snapshot_of(&fallback, second);
         assert!(matches!(
-            resolved(&service, "Org/Model/sub", false).await,
-            Response::Checkpoint { directory, .. } if directory == moved
+            resolved(&service, "Org/Model/sub", Lookup::Cached).await,
+            Response::Checkpoint(Checkpoint { directory, .. }) if directory == moved
         ));
         assert_eq!(
-            resolved(&service, &locked, true).await,
-            Response::Checkpoint {
+            resolved(&service, &locked, Lookup::Pinned).await,
+            Response::Checkpoint(Checkpoint {
                 directory: read,
                 files: Vec::new(),
                 locked: Some(locked.clone()),
-            }
+            })
         );
     }
 
@@ -785,9 +409,7 @@ mod tests {
             .deliver(&Request::ResolveCheckpoint {
                 locator: "org/model".to_owned(),
                 files: None,
-                settings: None,
-                cache_only: false,
-                pinned: false,
+                lookup: Lookup::Fetched,
             })
             .unwrap();
         let mut reports = 0;
@@ -799,11 +421,11 @@ mod tests {
         };
         assert_eq!(
             answer,
-            Response::Checkpoint {
+            Response::Checkpoint(Checkpoint {
                 directory,
                 files: Vec::new(),
                 locked: None,
-            }
+            })
         );
         assert_eq!(reports, 2, "one report per heartbeat while it resolved");
 
@@ -833,18 +455,16 @@ mod tests {
             .deliver(&Request::ResolveCheckpoint {
                 locator: dir.path().display().to_string(),
                 files: None,
-                settings: None,
-                cache_only: true,
-                pinned: false,
+                lookup: Lookup::Cached,
             })
             .unwrap();
         assert_eq!(
             client_conn.recv_next::<Response>().unwrap(),
-            Response::Checkpoint {
+            Response::Checkpoint(Checkpoint {
                 directory: dir.path().to_path_buf(),
                 files: Vec::new(),
                 locked: None,
-            }
+            })
         );
 
         client_conn.shutdown();

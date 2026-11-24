@@ -1,34 +1,27 @@
-//! End-to-end subprocess integration tests for `evoserve-download` over `service::Connection`
-//! (`socketpair` + MessagePack + lifeline + `service::exit_reason`).
+//! The `evoserve-download` helper spoken to through [`service::download::Client`], the client its
+//! supervisor (the daemon) uses: one helper serves every call of a client over its socketpair,
+//! states why it ended in its exit reason, and ends when its lifeline closes.
 
 #![cfg(test)]
 
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use download::{Client, HubSettings, Request, Response};
+use service::download::{Client, LIFELINE_OPTION, Lookup, Request, Response};
 
 fn download_bin() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_evoserve-download"))
 }
 
+/// One helper resolves a local directory, a cached Hub snapshot, and a cache miss, refuses an
+/// unpinned locator as a pinned release, and closes with status 0. Its Hub settings are its
+/// environment, as the daemon's helper inherits the daemon's.
 #[test]
-fn subprocess_reuses_single_child_across_local_and_cached_hub_requests() {
-    let mut client = Client::spawn(download_bin()).expect("spawn evoserve-download");
-    let pid = client.pid();
-    client.ping().expect("ping");
-
-    let local = tempfile::tempdir().unwrap();
-    let resolved_local = client
-        .resolve_checkpoint(&local.path().display().to_string(), None, None, false)
-        .expect("resolve local")
-        .expect("local directory found");
-    assert_eq!(resolved_local.directory, local.path());
-
-    // Pre-populate a Hugging Face Hub cache directory and verify cache-only + offline resolution
-    // roundtrips over the same long-lived socketpair child.
+fn one_helper_serves_every_lookup_of_its_client_and_closes_cleanly() {
+    // A Hub cache holding one snapshot of `Org/Model`, with a `weights` folder.
     let cache = tempfile::tempdir().unwrap();
     let sha = "abcdef0123456789abcdef0123456789abcdef01";
     let repo_dir = cache.path().join("models--Org--Model");
@@ -37,91 +30,44 @@ fn subprocess_reuses_single_child_across_local_and_cached_hub_requests() {
     std::fs::create_dir_all(&snapshot_dir).unwrap();
     std::fs::write(repo_dir.join("refs").join("main"), format!("{sha}\n")).unwrap();
 
-    let settings = HubSettings {
-        cache: cache.path().to_path_buf(),
-        fallback_caches: Vec::new(),
-        endpoint: None,
-        token: None,
-        offline: true,
-        timeout: Duration::from_secs(10),
-        listing_timeout: Duration::from_secs(10),
-    };
+    let mut command = Command::new(download_bin());
+    command
+        .env("HF_HUB_CACHE", cache.path())
+        .env("HF_HUB_OFFLINE", "1");
+    let mut client = Client::spawn(command).expect("spawn evoserve-download");
+    let pid = client.pid();
+    client.ping().expect("ping");
+
+    let local = tempfile::tempdir().unwrap();
+    let resolved_local = client
+        .resolve(
+            &local.path().display().to_string(),
+            None,
+            Lookup::Fetched,
+            None,
+        )
+        .expect("resolve local")
+        .expect("local directory found");
+    assert_eq!(resolved_local.directory, local.path());
+
     let cached = client
-        .resolve_checkpoint("Org/Model/weights", None, Some(settings.clone()), true)
+        .resolve("Org/Model/weights", None, Lookup::Cached, None)
         .expect("cache-only hub resolve")
         .expect("cached snapshot exists");
     assert_eq!(cached.directory, snapshot_dir);
 
     let missing = client
-        .resolve_checkpoint("Org/Missing", None, Some(settings), true)
+        .resolve("Org/Missing", None, Lookup::Cached, None)
         .expect("cache-only miss");
     assert!(missing.is_none());
 
-    // Same child PID served every call, and closes cleanly with status 0.
+    let unpinned = client.resolve("Org/Model", None, Lookup::Pinned, None);
+    assert!(unpinned.is_err(), "{unpinned:?}");
+
+    // The same helper served every call, and closes cleanly.
     assert_eq!(client.pid(), pid);
-    let resp = client.call(&Request::Ping).expect("second ping");
-    assert_eq!(resp, Response::Pong);
+    assert_eq!(client.call(&Request::Ping, None).unwrap(), Response::Pong);
     let status = client.close().expect("graceful close");
-    assert!(status.success(), "expected exit 0, got {status}");
-}
-
-#[test]
-fn subprocess_accepts_daemon_minimal_msgpack_request_shape() {
-    // Mirrors `daemon::leader::prepare::DownloadRequest`, which omits `files` and `settings`.
-    #[derive(serde::Serialize)]
-    enum DaemonDownloadRequest {
-        ResolveCheckpoint { locator: String, cache_only: bool },
-    }
-
-    impl service::Message for DaemonDownloadRequest {
-        fn encode(&self) -> std::io::Result<Vec<u8>> {
-            service::msgpack::encode(self)
-        }
-
-        fn decode(_payload: &[u8]) -> std::io::Result<Self> {
-            unreachable!("send-only wire test")
-        }
-    }
-
-    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-    let channel_fd = theirs.as_raw_fd();
-    let mut command = Command::new(download_bin());
-    command
-        .arg("--channel")
-        .arg(channel_fd.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    // SAFETY: only async-signal-safe `fcntl` runs between fork and exec.
-    unsafe {
-        use std::os::unix::process::CommandExt as _;
-        command.pre_exec(move || {
-            if libc::fcntl(channel_fd, libc::F_SETFD, 0) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut child = command.spawn().expect("spawn evoserve-download");
-    drop(theirs);
-
-    let mut conn = service::Connection::new(ours).unwrap();
-    let local = tempfile::tempdir().unwrap();
-    conn.deliver(&DaemonDownloadRequest::ResolveCheckpoint {
-        locator: local.path().display().to_string(),
-        cache_only: true,
-    })
-    .unwrap();
-    assert_eq!(
-        conn.recv_next::<Response>().unwrap(),
-        Response::Checkpoint {
-            directory: local.path().to_path_buf(),
-            files: Vec::new(),
-            locked: None,
-        }
-    );
-    conn.shutdown();
-    let status = child.wait().expect("wait");
     assert!(status.success(), "expected exit 0, got {status}");
 }
 
@@ -148,10 +94,6 @@ fn subprocess_records_exit_reason_on_bad_startup_arguments() {
 
 #[test]
 fn subprocess_exits_when_lifeline_write_end_closes() {
-    use std::os::fd::{FromRawFd as _, OwnedFd};
-    use std::os::unix::net::UnixStream;
-    use std::os::unix::process::CommandExt as _;
-
     let (_ours, theirs) = UnixStream::pair().unwrap();
     let mut ends = [0; 2];
     // SAFETY: `pipe2` initializes both pipe descriptors.
@@ -161,28 +103,16 @@ fn subprocess_exits_when_lifeline_write_end_closes() {
     let (read_end, write_end) =
         unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
 
-    let channel_fd = theirs.as_raw_fd();
-    let lifeline_fd = read_end.as_raw_fd();
     let mut command = Command::new(download_bin());
     command
-        .arg("--channel")
-        .arg(channel_fd.to_string())
-        .arg(download::protocol::LIFELINE_OPTION)
-        .arg(lifeline_fd.to_string())
+        .arg(service::download::CHANNEL_OPTION)
+        .arg(theirs.as_raw_fd().to_string())
+        .arg(LIFELINE_OPTION)
+        .arg(read_end.as_raw_fd().to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // SAFETY: only async-signal-safe `fcntl` runs in `pre_exec`.
-    unsafe {
-        command.pre_exec(move || {
-            for fd in [channel_fd, lifeline_fd] {
-                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            Ok(())
-        });
-    }
+    service::inherit(&mut command, [theirs.as_fd(), read_end.as_fd()]);
 
     let mut child = command.spawn().expect("spawn child");
     drop(theirs);

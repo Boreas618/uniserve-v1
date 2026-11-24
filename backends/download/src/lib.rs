@@ -11,7 +11,7 @@ pub mod source;
 
 pub use error::{Error, Result};
 pub use hub::{Hub, HubAsset, HubSettings, Snapshot};
-pub use protocol::{Client, Request, Response, Service};
+pub use protocol::Service;
 pub use source::{
     CheckpointResolver, CheckpointSource, HubSource, LocalSource, ResolvedCheckpoint,
 };

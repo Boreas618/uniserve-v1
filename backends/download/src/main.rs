@@ -1,7 +1,7 @@
 //! `evoserve-download`: dedicated subprocess backend for checkpoint resolution and downloads.
 //!
 //! Communicates with its supervisor over an inherited Unix `socketpair` (`--channel FD`) carrying
-//! MessagePack-encoded [`download::Request`] and [`download::Response`] frames via
+//! MessagePack-encoded [`service::download::Request`] and [`service::download::Response`] frames via
 //! [`service::Connection`], supervised by a lifeline pipe (`--lifeline FD`) and
 //! [`service::exit_reason`].
 
