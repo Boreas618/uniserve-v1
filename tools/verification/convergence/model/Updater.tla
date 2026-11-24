@@ -924,11 +924,13 @@ ClaimPrepared(w) ==
 
 SpawnAsk(w, launch) == Ask(w, [k |-> "spawn", ticket |-> Ticket(w), launch |-> launch])
 
+\* An epoch update with no target launches has no engine to serve its epoch: it is refused at
+\* preparation (abandoned at once), so no route ever names an epoch nothing started.
 PrepareEpoch(w) ==
     LET u == U(w)
     IN IF u.launches # << >>
        THEN SpawnAsk(SetCont(w, [NoCont EXCEPT !.k = "spawns", !.next = 1, !.ticket = Ticket(w)]), u.launches[1].launch)
-       ELSE ClaimPrepared(w)
+       ELSE Abandon(w)
 
 \* The update `input` describes, as the apply constructed it, at its first phase.
 NewUpdate(input, d) ==
