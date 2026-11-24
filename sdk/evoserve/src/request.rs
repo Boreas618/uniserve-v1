@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 
 use crate::base::{self, RequestField};
+use crate::processor::Messages;
 use crate::time::Instant;
 
 /// A group: one data-parallel copy of the model's ranks.
@@ -15,12 +16,8 @@ pub type GroupId = usize;
 /// operation on the record of a background request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Action {
-    /// A chat completion request in OpenAI's schema.
-    Chat(Vec<u8>),
-    /// A text completion request in OpenAI's schema (`/v1/completions`): a prompt of text or of
-    /// token identifiers, which the base computes as it computes a chat request's rendered
-    /// prompt.
-    Completion(Vec<u8>),
+    /// A generation of text: prompts, and how their choices are sampled ([`Generate`]).
+    Generate(Box<Generate>),
     /// A video request, of its media type.
     Video { content_type: String, body: Vec<u8> },
     /// The record of a background request.
@@ -84,6 +81,204 @@ impl Forward {
     pub fn positions(&self) -> u32 {
         self.positions
     }
+}
+
+// NAME-PENDING: `Generate`, `Prompt`, `SamplingParams`, `TokenBound`, `Truncation`,
+// `TruncationSide`.
+/// A new generation, as a handler's `accept` states it ([`Request::generate`]): what to compute
+/// for which prompts, in the base's own terms, whatever protocol the handler speaks.
+///
+/// The handler translates its protocol's request into this; the base owns everything that needs
+/// the model or the deployment: it renders a conversation with the model's processor, tokenizes
+/// text, checks every prompt against the model's context and vocabulary, resolves the generation
+/// length, validates the sampling parameters against what the workers compute, and admits the
+/// request's resources. A request the base refuses is answered through the handler's `respond`
+/// with [`Output::Failed`](crate::handler::Output::Failed), whose `param` names the field of this
+/// type that the base refused (`prompt`, `messages`, `max_tokens`, `min_tokens`, `logprobs`,
+/// `prompt_logprobs`, `truncate_prompt_tokens`, `bad_words`, or none).
+///
+/// Each prompt is computed [`SamplingParams::n`] times: choice `prompt · n + sample`, each choice
+/// a generation request of its own, every sample of a prompt the same prompt tokens and cache
+/// policy.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Generate {
+    /// The prompts, at least one.
+    pub prompts: Vec<Prompt>,
+    /// How each choice is sampled, bounded and detokenized.
+    pub params: SamplingParams,
+    /// Whether each choice's output begins with its prompt's text
+    /// ([`Output::Prompt`](crate::handler::Output::Prompt)'s `echo`), as a completion's `echo`
+    /// asks.
+    pub echo: bool,
+    /// Whether the outputs list the prompt's token identifiers (`Output::Prompt::token_ids`);
+    /// an echo of a prompt whose tokens are listed carries no text.
+    pub return_token_ids: bool,
+    /// Whether a listed token is named `token_id:<id>` rather than by its text.
+    pub return_tokens_as_token_ids: bool,
+    /// The scheduling priority; lower is served first.
+    pub priority: i32,
+    /// The salt of the request's prefix-cache partition: requests of one salt share cached
+    /// prefixes (and image encodings) only with each other. `None` for the shared partition.
+    pub cache_salt: Option<String>,
+    /// Whether the request reads cached prefixes; `None` for the deployment's policy. A request
+    /// that scores its prompt (`prompt_logprobs`) reads none either way.
+    pub cache_read: Option<bool>,
+    /// Whether the request writes its prefixes to the cache; `None` for the deployment's policy.
+    pub cache_write: Option<bool>,
+}
+
+impl Generate {
+    /// A generation of `prompts` under `params`, of default priority and cache policy, echoing
+    /// nothing and naming listed tokens by their text.
+    pub fn new(prompts: Vec<Prompt>, params: SamplingParams) -> Self {
+        Self {
+            prompts,
+            params,
+            echo: false,
+            return_token_ids: false,
+            return_tokens_as_token_ids: false,
+            priority: 0,
+            cache_salt: None,
+            cache_read: None,
+            cache_write: None,
+        }
+    }
+}
+
+/// One prompt of a generation, in each form the base computes, as vLLM's `PromptType` takes one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Prompt {
+    /// A conversation, which the processor of the checkpoint's architecture renders into the
+    /// prompt (`Processor::render`) and whose completion it parses into a message
+    /// (`Processor::parse`): reasoning, content and calls of the conversation's `tools`.
+    Chat(Messages),
+    /// Text the checkpoint's tokenizer encodes without a template, with the tokenizer's special
+    /// tokens when `add_special_tokens` (vLLM's `TextPrompt`).
+    Text {
+        text: String,
+        add_special_tokens: bool,
+    },
+    /// Token identifiers, computed as they are (vLLM's `TokensPrompt`); each must name a token of
+    /// the model's vocabulary.
+    Tokens(Vec<u32>),
+}
+
+/// How the choices of a generation are sampled, bounded and detokenized, as vLLM's
+/// `SamplingParams` states it. [`Default`] is vLLM's defaults: one sample, the room the context
+/// leaves, temperature 1 and every filter and penalty off.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SamplingParams {
+    /// Samples of each prompt, at least 1.
+    pub n: u32,
+    /// The most tokens each choice generates.
+    pub max_tokens: TokenBound,
+    /// Tokens each choice generates before an end-of-sequence token may end it; at most the
+    /// resolved `max_tokens`.
+    pub min_tokens: u32,
+    /// Softmax temperature; zero chooses the most likely token.
+    pub temperature: f32,
+    /// Nucleus threshold.
+    pub top_p: f32,
+    /// Candidates kept; 0 keeps every candidate.
+    pub top_k: u32,
+    /// Minimum probability relative to the most likely token.
+    pub min_p: f32,
+    /// Typical-sampling mass.
+    pub typical_p: f32,
+    /// Multiplicative repetition penalty; 1 for none.
+    pub repetition_penalty: f32,
+    /// Additive frequency penalty; 0 for none.
+    pub frequency_penalty: f32,
+    /// Additive presence penalty; 0 for none.
+    pub presence_penalty: f32,
+    /// The seed of the first sample of each prompt; sample `j` of a prompt draws with
+    /// `seed + j`. `None` draws a seed for each sample.
+    pub seed: Option<u64>,
+    /// Whether a sampled end-of-sequence token leaves the choice running.
+    pub ignore_eos: bool,
+    /// Bias added to each named token's logit, as `(token, bias)` pairs.
+    pub logit_bias: Vec<(u32, f32)>,
+    /// Words no choice may complete, as text the checkpoint's tokenizer encodes (both as stated
+    /// and after a space).
+    pub bad_words: Vec<String>,
+    /// Words no choice may complete, as token identifiers.
+    pub bad_words_ids: Vec<Vec<u32>>,
+    /// The only tokens a choice may sample; `None` allows every token.
+    pub allowed_token_ids: Option<Vec<u32>>,
+    /// Candidates listed beside each generated token (0: the sampled token's alone); `None`
+    /// lists none, and `u32::MAX` asks for every candidate of the vocabulary. The base refuses a
+    /// count above the candidates its workers compute.
+    pub logprobs: Option<u32>,
+    /// Candidates listed beside each prompt token, as [`Self::logprobs`] counts them; `None`
+    /// scores no prompt token.
+    pub prompt_logprobs: Option<u32>,
+    /// Whether detokenized text leaves out special tokens.
+    pub skip_special_tokens: bool,
+    /// How many tokens of each text or token prompt are computed, cut from
+    /// [`Self::truncation_side`]; `None` computes every token. A conversation is computed whole.
+    pub truncate_prompt_tokens: Option<Truncation>,
+    /// The side a prompt is cut from; `None` for the side the checkpoint's tokenizer states
+    /// (`tokenizer_config.json`), else the right.
+    pub truncation_side: Option<TruncationSide>,
+}
+
+impl Default for SamplingParams {
+    fn default() -> Self {
+        Self {
+            n: 1,
+            max_tokens: TokenBound::Room { cap: None },
+            min_tokens: 0,
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.0,
+            typical_p: 1.0,
+            repetition_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            seed: None,
+            ignore_eos: false,
+            logit_bias: Vec::new(),
+            bad_words: Vec::new(),
+            bad_words_ids: Vec::new(),
+            allowed_token_ids: None,
+            logprobs: None,
+            prompt_logprobs: None,
+            skip_special_tokens: true,
+            truncate_prompt_tokens: None,
+            truncation_side: None,
+        }
+    }
+}
+
+/// The most tokens a choice generates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TokenBound {
+    /// Exactly this bound, which the prompt and it must fit the model's context: the base
+    /// refuses a request whose completion cannot fit, as OpenAI and vLLM refuse it.
+    Stated(u32),
+    /// The room the context leaves after the prompt, at most `cap` when one is stated (a
+    /// default such as a checkpoint's `max_new_tokens`, which the room cuts rather than
+    /// refuses).
+    Room { cap: Option<u32> },
+}
+
+/// How many of a prompt's tokens are computed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Truncation {
+    /// At most this many; the base refuses a count above the model's context.
+    Tokens(u32),
+    /// The longest prompt that leaves the context one token of room.
+    Context,
+}
+
+/// The side a prompt is cut from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TruncationSide {
+    /// Keep the last tokens.
+    Left,
+    /// Keep the first tokens.
+    Right,
 }
 
 /// The identifier of a request.
@@ -338,19 +533,11 @@ impl Request {
         }
     }
 
-    /// A new request, as a handler's `accept` returns it: `body` is a chat completion request in
-    /// OpenAI's schema (`messages`, `max_tokens`, the sampling fields, `logprobs`), which the
-    /// base parses into the request's record and computes as any chat request.
-    pub fn chat(body: Vec<u8>) -> Self {
-        Self::asking(Action::Chat(body))
-    }
-
-    /// A new text completion, as a handler's `accept` returns it: `body` is a completion request
-    /// in OpenAI's schema (`prompt` as text or token identifiers, `max_tokens`, the sampling
-    /// fields, `logprobs`, `echo`), which the base parses into the request's record without a
-    /// chat template and computes as any chat request.
-    pub fn completion(body: Vec<u8>) -> Self {
-        Self::asking(Action::Completion(body))
+    /// A new generation of text, as a handler's `accept` returns it: the handler states its
+    /// protocol's request in the base's typed terms ([`Generate`]), and the base renders,
+    /// tokenizes, checks, admits and computes it, each choice a request of its own.
+    pub fn generate(generate: Generate) -> Self {
+        Self::asking(Action::Generate(Box::new(generate)))
     }
 
     /// A new video generation: `body` is a video request (`model`, `prompt`, `size`, `seconds`,
@@ -456,14 +643,11 @@ impl Request {
     /// and extra fields kept.
     #[must_use]
     pub fn accepted(mut self) -> Self {
-        if let Some(
-            Action::Chat(body)
-            | Action::Completion(body)
-            | Action::Video { body, .. }
-            | Action::Subscribe { head: body, .. },
-        ) = &mut self.action
-        {
-            body.clear();
+        match &mut self.action {
+            Some(Action::Video { body, .. } | Action::Subscribe { head: body, .. }) => body.clear(),
+            // The prompts are the base's once it lowered them; the response reads the rest.
+            Some(Action::Generate(generate)) => generate.prompts.clear(),
+            _ => {}
         }
         self
     }

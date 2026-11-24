@@ -366,25 +366,28 @@ mod tests {
     #[test]
     fn http_api_streams_chat_completion_as_chunked_sse() {
         let handler = HttpApi::new();
-        let req = Request::chat(Vec::new())
-            .streamed()
-            .with_extra(ROUTE_EXTRA, "chat")
-            .with_extra(
-                "openai.chat",
-                json!({
-                    "id": "chatcmpl-1",
-                    "model": "qwen3",
-                    "created": 100,
-                    "include_usage": false,
-                    "logprobs": false,
-                    "top_logprobs": 0,
-                    "prompt_logprobs": false,
-                    "include_reasoning": true,
-                    "return_token_ids": false,
-                    "return_tokens_as_token_ids": false
-                })
-                .to_string(),
-            );
+        let req = Request::generate(evoserve::request::Generate::new(
+            Vec::new(),
+            evoserve::request::SamplingParams::default(),
+        ))
+        .streamed()
+        .with_extra(ROUTE_EXTRA, "chat")
+        .with_extra(
+            "openai.chat",
+            json!({
+                "id": "chatcmpl-1",
+                "model": "qwen3",
+                "created": 100,
+                "include_usage": false,
+                "logprobs": false,
+                "top_logprobs": 0,
+                "prompt_logprobs": false,
+                "include_reasoning": true,
+                "return_token_ids": false,
+                "return_tokens_as_token_ids": false
+            })
+            .to_string(),
+        );
         let head = handler.respond(&req, &[]);
         assert!(!head.finished);
         let head_str = std::str::from_utf8(&head.bytes).unwrap();

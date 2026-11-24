@@ -6,12 +6,10 @@
 //!   (`openai::ChatCompletions`), with every request decoded greedily whatever its sampling
 //!   fields state.
 
-use openai::ChatCompletions;
 use evoserve::handler::{Failure, Handler, Output, http};
-use evoserve::request::Request;
-
-/// The model name the endpoint's requests state, the deployment's `served_model_name`.
-const MODEL: &str = "qwen3-handler";
+use evoserve::processor::Messages;
+use evoserve::request::{Generate, Prompt, Request, SamplingParams, TokenBound};
+use openai::ChatCompletions;
 
 /// The tokens a completion generates at most.
 const MAX_TOKENS: u32 = 32;
@@ -49,18 +47,24 @@ impl Handler for Echo {
             )));
         }
 
-        // One user message, answered greedily without the model's reasoning.
-        let body = serde_json::json!({
-            "model": MODEL,
+        // One user message, answered greedily without the model's reasoning: a generation in
+        // the base's own terms, which the model's processor renders and the base computes.
+        let conversation = serde_json::json!({
             "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": MAX_TOKENS,
-            "temperature": 0,
             "chat_template_kwargs": {"enable_thinking": false},
         });
-        Ok(Some((
-            consumed,
-            Request::chat(body.to_string().into_bytes()).streamed(),
-        )))
+        let params = SamplingParams {
+            max_tokens: TokenBound::Stated(MAX_TOKENS),
+            temperature: 0.0,
+            ..SamplingParams::default()
+        };
+        let generate = Generate::new(
+            vec![Prompt::Chat(Messages::new(
+                conversation.to_string().into_bytes(),
+            ))],
+            params,
+        );
+        Ok(Some((consumed, Request::generate(generate).streamed())))
     }
 
     fn respond(&self, request: &Request, outputs: &[Output]) -> evoserve::handler::Response {

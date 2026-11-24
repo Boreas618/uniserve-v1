@@ -21,7 +21,7 @@ use evoserve::controller::Controller;
 use evoserve::handler::{Handler, Output};
 use evoserve::options::Options;
 use evoserve::probe::{Function, Probe, Span};
-use evoserve::request::{Action, Request};
+use evoserve::request::{Action, Generate, Prompt, Request, SamplingParams, TokenBound};
 use evoserve::time::Duration;
 
 pub use plane::{Incoming, decode_request_frame, encode_ack, encode_two_part, parse_two_part};
@@ -86,27 +86,40 @@ impl Handler for DynamoHandler {
             }
         };
 
-        // A Dynamo token request is a completion of its token identifiers, with its stop
-        // conditions and sampling options as a completion names them; the control block stays
-        // with it so `respond` can frame the Dynamo response stream.
+        // A Dynamo token request is a generation of its token identifiers, with its stop
+        // conditions and sampling options as the base's sampling parameters; the control block
+        // stays with it so `respond` can frame the Dynamo response stream. An unstated bound
+        // takes the room the context leaves.
         let stops = &req_doc.stop_conditions;
         let sampling = &req_doc.sampling_options;
-        let completion = json!({
-            "prompt": req_doc.token_ids,
-            "max_tokens": stops.max_tokens,
-            "min_tokens": stops.min_tokens,
-            "stop_token_ids": stops.stop_token_ids,
-            "ignore_eos": stops.ignore_eos.unwrap_or(false),
-            "temperature": sampling.temperature,
-            "top_p": sampling.top_p,
-            "top_k": sampling.top_k,
-            "min_p": sampling.min_p,
-            "seed": sampling.seed,
-            "presence_penalty": sampling.presence_penalty,
-            "frequency_penalty": sampling.frequency_penalty,
-            "repetition_penalty": sampling.repetition_penalty,
-            "stream": true,
-        });
+        let defaults = SamplingParams::default();
+        let params = SamplingParams {
+            max_tokens: stops
+                .max_tokens
+                .map_or(TokenBound::Room { cap: None }, TokenBound::Stated),
+            min_tokens: stops.min_tokens.unwrap_or(0),
+            ignore_eos: stops.ignore_eos.unwrap_or(false),
+            temperature: sampling.temperature.unwrap_or(defaults.temperature),
+            top_p: sampling.top_p.unwrap_or(defaults.top_p),
+            // Dynamo's -1, as vLLM's, keeps every candidate.
+            top_k: sampling
+                .top_k
+                .map_or(0, |count| u32::try_from(count).unwrap_or(0)),
+            min_p: sampling.min_p.unwrap_or(defaults.min_p),
+            // A seed is an integer of 64 bits, its sign reinterpreted.
+            seed: sampling.seed.map(|seed| seed as u64),
+            presence_penalty: sampling
+                .presence_penalty
+                .unwrap_or(defaults.presence_penalty),
+            frequency_penalty: sampling
+                .frequency_penalty
+                .unwrap_or(defaults.frequency_penalty),
+            repetition_penalty: sampling
+                .repetition_penalty
+                .unwrap_or(defaults.repetition_penalty),
+            ..defaults
+        };
+        let generate = Generate::new(vec![Prompt::Tokens(req_doc.token_ids.clone())], params);
         let meta = json!({
             "path": frame.path,
             "control_id": control.id,
@@ -116,7 +129,7 @@ impl Handler for DynamoHandler {
                 "info": control.connection_info.info,
             }
         });
-        let req = Request::completion(completion.to_string().into_bytes())
+        let req = Request::generate(generate)
             .streamed()
             .with_extra(CONTROL_EXTRA, meta.to_string());
         Ok(Some((consumed, req)))
@@ -374,12 +387,11 @@ mod tests {
         let (consumed, req) = DynamoHandler.accept(&wire).unwrap().unwrap();
         assert_eq!(consumed, wire.len());
         assert!(req.is_streamed());
-        let Some(Action::Completion(body)) = req.action() else {
-            panic!("expected Action::Completion");
+        let Some(Action::Generate(generate)) = req.action() else {
+            panic!("expected Action::Generate");
         };
-        let lowered: Value = serde_json::from_slice(body).unwrap();
-        assert_eq!(lowered["prompt"], json!([1, 2, 3]));
-        assert_eq!(lowered["max_tokens"], json!(8));
+        assert_eq!(generate.prompts, vec![Prompt::Tokens(vec![1, 2, 3])]);
+        assert_eq!(generate.params.max_tokens, TokenBound::Stated(8));
 
         // Initial respond emits 4-byte zero ACK.
         let ack = DynamoHandler.respond(&req, &[]);

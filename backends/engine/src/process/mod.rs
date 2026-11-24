@@ -1490,29 +1490,19 @@ impl MainProcess {
                                 },
                             )));
                         }
-                        // A chat request renders its messages into one choice and a
-                        // completion tokenizes its prompts into one choice per prompt and
-                        // sample; every choice lowers into a generation request of its own,
-                        // which the rest of this path routes, submits and formats alike. The
-                        // daemon's engine client names each request as it submits it.
+                        // A generation renders a conversation or tokenizes a text into each
+                        // prompt's tokens, and computes each prompt once per sample; every
+                        // choice lowers into a generation request of its own, which the rest of
+                        // this path routes, submits and formats alike. The daemon's engine
+                        // client names each request as it submits it.
                         let lowered = match request.action() {
-                            Some(evoserve::request::Action::Chat(body)) => chat
-                                .lower_request(
-                                    &modules,
-                                    body,
-                                    RequestId(0),
-                                    limits.as_ref(),
-                                    fallback_max_logprobs,
-                                )
-                                .map(|lowered| vec![lowered]),
-                            Some(evoserve::request::Action::Completion(body)) => chat
-                                .lower_completion(
-                                    &modules,
-                                    body,
-                                    RequestId(0),
-                                    limits.as_ref(),
-                                    fallback_max_logprobs,
-                                ),
+                            Some(evoserve::request::Action::Generate(generate)) => chat.lower(
+                                &modules,
+                                generate,
+                                RequestId(0),
+                                limits.as_ref(),
+                                fallback_max_logprobs,
+                            ),
                             _ => Err(evoserve::handler::Failure {
                                 status: 501,
                                 code: "unsupported_action".to_owned(),
@@ -1544,9 +1534,9 @@ impl MainProcess {
                         };
 
                         let streamed = request.is_streamed();
-                        // Strip the raw HTTP body immediately after lowering so neither the
-                        // initial SSE head nor subsequent `FormatEvents` IPC calls copy or
-                        // serialize large prompts through msgpack or wasm linear memory.
+                        // Strip the prompts immediately after lowering so neither the initial
+                        // SSE head nor subsequent `FormatEvents` IPC calls copy or serialize
+                        // large prompts through msgpack or wasm linear memory.
                         let mut request = request.accepted();
                         let initial = if streamed {
                             let head = host

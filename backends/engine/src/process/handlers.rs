@@ -1613,11 +1613,13 @@ mod tests {
                 assert_eq!(consumed, frame.len());
                 assert_eq!(key, "/dynamo");
                 assert!(request.is_streamed());
-                let Some(Action::Completion(body)) = request.action() else {
-                    panic!("expected Action::Completion from DynamoHandler");
+                let Some(Action::Generate(generate)) = request.action() else {
+                    panic!("expected Action::Generate from DynamoHandler");
                 };
-                let doc: serde_json::Value = serde_json::from_slice(body).unwrap();
-                assert_eq!(doc["prompt"], serde_json::json!([10, 20, 30]));
+                assert_eq!(
+                    generate.prompts,
+                    vec![evoserve::request::Prompt::Tokens(vec![10, 20, 30])]
+                );
             }
             other => panic!("expected Compute from Dynamo frame, got {other:?}"),
         }
@@ -1684,7 +1686,7 @@ mod tests {
         match host.accept_with(&frame, &public_policy).unwrap() {
             AcceptedFrame::Compute { key, request, .. } => {
                 assert_eq!(key, "/dynamo");
-                assert!(matches!(request.action(), Some(Action::Completion(_))));
+                assert!(matches!(request.action(), Some(Action::Generate(_))));
             }
             other => panic!("expected the authenticated frame to compute, got {other:?}"),
         }

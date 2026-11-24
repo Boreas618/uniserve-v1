@@ -3,6 +3,8 @@
 
 use std::collections::BTreeSet;
 
+use evoserve::request::TokenBound;
+
 use super::*;
 
 const MODEL: &str = "qwen3-test";
@@ -566,22 +568,22 @@ fn stop_strings_across_steps_end_each_choice_before_them() {
 fn an_unstated_max_tokens_is_openais_default() {
     let max_tokens = |body: &Value| {
         let request = accept(body);
-        let Some(evoserve::request::Action::Completion(payload)) = request.action() else {
-            panic!("a completion request");
+        let Some(evoserve::request::Action::Generate(generate)) = request.action() else {
+            panic!("a generation");
         };
-        serde_json::from_slice::<Value>(payload).expect("a JSON body")["max_tokens"].clone()
+        generate.params.max_tokens
     };
 
     assert_eq!(
         max_tokens(&json!({"model": MODEL, "prompt": "hi"})),
-        json!(16)
+        TokenBound::Stated(16)
     );
     assert_eq!(
         max_tokens(&json!({"model": MODEL, "prompt": "hi", "max_tokens": null})),
-        Value::Null
+        TokenBound::Room { cap: None }
     );
     assert_eq!(
         max_tokens(&json!({"model": MODEL, "prompt": "hi", "max_tokens": 4})),
-        json!(4)
+        TokenBound::Stated(4)
     );
 }

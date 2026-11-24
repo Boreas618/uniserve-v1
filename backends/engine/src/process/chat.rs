@@ -18,6 +18,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use evoserve::handler::{Echo, Failure, Logprob, Output, Stop, Usage};
+use evoserve::processor::{Completion, Messages, Prompt};
+use evoserve::request::{Generate, Prompt as RequestPrompt, TokenBound, Truncation};
 use indexmap::IndexMap;
 use proto::request::{
     CachePolicy, Event, FinishReason, GenerationLimits, GenerationRequest, ImageEncoder,
@@ -25,10 +28,8 @@ use proto::request::{
     SamplingParams, StopReason, TokenLogprob, wire,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use tokenizers::{AddedToken, Tokenizer};
-use evoserve::handler::{Echo, Failure, Logprob, Output, Stop, Usage};
-use evoserve::processor::{Completion, Messages, Prompt};
 
 use crate::package::processor::{Modules, Processors};
 
@@ -458,221 +459,88 @@ impl ChatEngine {
         }
     }
 
-    /// Parses an OpenAI `/v1/chat/completions` JSON payload into a validated
-    /// [`LoweredChatRequest`].
-    pub(super) fn lower_request(
-        &self,
-        modules: &Modules,
-        body: &[u8],
-        request_id: RequestId,
-        limits: Option<&GenerationLimits>,
-        fallback_max_logprobs: u32,
-    ) -> Result<LoweredChatRequest, Failure> {
-        let parsed: ChatBody = serde_json::from_slice(body).map_err(|err| {
-            invalid_request(None, format!("invalid chat completion request JSON: {err}"))
-        })?;
-
-        let stream = parsed.fields.stream.unwrap_or(false);
-        let max_logprobs = limits.map_or(fallback_max_logprobs, |l| l.max_logprobs);
-
-        // Validate `tool_choice` and compute callable tools.
-        let tools = resolve_callable_tools(&parsed)?;
-
-        // Validate `max_tokens` / `max_completion_tokens`.
-        if parsed.max_tokens.is_some() && parsed.max_completion_tokens.is_some() {
-            return Err(invalid_request(
-                Some("max_completion_tokens"),
-                "cannot specify both `max_tokens` and `max_completion_tokens`",
-            ));
-        }
-        let bound = match (parsed.max_completion_tokens, parsed.max_tokens) {
-            (Some(tokens), _) => TokenBound::Stated {
-                tokens,
-                param: "max_completion_tokens",
-            },
-            (None, Some(tokens)) => TokenBound::Stated {
-                tokens,
-                param: "max_tokens",
-            },
-            (None, None) => TokenBound::Default(parsed.max_new_tokens.filter(|&tokens| tokens > 0)),
-        };
-        if let TokenBound::Stated { tokens: 0, param } = bound {
-            return Err(invalid_request(
-                Some(param),
-                "max_tokens must be at least 1",
-            ));
-        }
-
-        // Generated logprobs: `top_logprobs` names the candidate count, and `logprobs` alone
-        // lists the sampled token.
-        let generated = match (parsed.logprobs, parsed.top_logprobs) {
-            (_, Some(count)) => Some((count, "top_logprobs")),
-            (true, None) => Some((0, "top_logprobs")),
-            (false, None) => None,
-        };
-        let sampling = self.lower_sampling(
-            &parsed.fields,
-            generated,
-            parsed.prompt_logprobs,
-            None,
-            stream,
-            max_logprobs,
-        )?;
-        let cache = cache_policy(&parsed.fields, &sampling);
-
-        // Render the conversation through the model's processor and tokenize it.
-        let (prompt_token_ids, multimodal_inputs, reasoning) =
-            self.build_prompt(modules, &parsed, tools.as_deref(), cache.isolation_key)?;
-
-        let image_tokens: u32 = multimodal_inputs
-            .images
-            .iter()
-            .flat_map(|img| &img.encoders)
-            .filter_map(|enc| enc.num_cache_tokens)
-            .sum();
-        let prompt_len = u32::try_from(prompt_token_ids.len())
-            .unwrap_or(u32::MAX)
-            .saturating_add(image_tokens);
-        let max_und_tokens =
-            resolve_max_tokens(bound, self.max_model_len, prompt_len, "messages")? as usize;
-
-        self.lower(
-            Lowering {
-                request_id,
-                prompt_token_ids,
-                multimodal_inputs,
-                sampling,
-                max_und_tokens,
-                cache,
-                tools,
-                reasoning,
-                modules: modules.clone(),
-                message: true,
-                echo: None,
-            },
-            &parsed.fields,
-            limits,
-        )
-    }
-
-    /// Parses an OpenAI `/v1/completions` JSON payload into a validated [`LoweredChatRequest`],
-    /// as vLLM's completion endpoint reads it: a prompt of text, which the checkpoint's tokenizer
-    /// encodes without a chat template, or of token identifiers, which the request computes as
-    /// they are; the sampling fields a chat request takes; `max_tokens` (refused past the room
-    /// the context leaves, that room when the request leaves it out or states `null`);
-    /// `logprobs` as the count of candidates listed beside each sampled token; and `echo`, which
-    /// prepends the prompt to the response.
+    /// The choices of the generation `generate` asks for, each a validated generation request
+    /// with what its response is formatted from ([`LoweredChatRequest`]): every prompt rendered
+    /// (a conversation, by the processor of the generation `modules`) and tokenized, cut as the
+    /// request asks, checked against the model's context and vocabulary, and computed
+    /// `params.n` times, choice `prompt · n + sample`. Every sample of a prompt has the same
+    /// prompt tokens and cache policy, so the samples after the first find the prompt in the
+    /// prefix cache as any request of its prefix does.
     ///
-    /// A request of `P` prompts (a list of texts or of token lists) and `n` samples lowers into
-    /// its `P · n` choices, in index order, `prompt * n + sample`.
-    pub(super) fn lower_completion(
+    /// # Errors
+    ///
+    /// The refusal of a request whose prompt does not fit the model, whose bound or sampling
+    /// the workers cannot compute, or whose resources the deployment does not have, its `param`
+    /// naming the field of [`Generate`] it concerns.
+    pub(super) fn lower(
         &self,
         modules: &Modules,
-        body: &[u8],
+        generate: &Generate,
         request_id: RequestId,
         limits: Option<&GenerationLimits>,
         fallback_max_logprobs: u32,
     ) -> Result<Vec<LoweredChatRequest>, Failure> {
-        let parsed: CompletionBody = serde_json::from_slice(body).map_err(|err| {
-            invalid_request(None, format!("invalid completion request JSON: {err}"))
-        })?;
-
-        let stream = parsed.fields.stream.unwrap_or(false);
+        let params = &generate.params;
+        if generate.prompts.is_empty() {
+            return Err(invalid_request(
+                Some("prompt"),
+                "a generation states at least one prompt",
+            ));
+        }
+        if params.n == 0 {
+            return Err(invalid_request(Some("n"), "n must be at least 1"));
+        }
         let max_logprobs = limits.map_or(fallback_max_logprobs, |l| l.max_logprobs);
-        let echo = parsed.echo.unwrap_or(false);
-        parsed.refuse_unserved(stream)?;
+        let sampling = self.lower_sampling(params, max_logprobs)?;
+        let cache = cache_policy(generate, &sampling);
 
-        // A stated `max_tokens` must fit the context with the prompt; left out or `null`, the
-        // completion takes the room the context leaves (the protocol's own default, OpenAI's 16,
-        // is the handler's to state). 0 only for an echo of the prompt alone, which computes one
-        // token and responds with none of it.
-        let max_tokens = match parsed.max_tokens {
-            None => None,
-            Some(count) if count < 0 => {
-                return Err(invalid_request(
-                    Some("max_tokens"),
-                    format!("max_tokens must be at least 1, got {count}."),
-                ));
-            }
-            Some(count) => Some(u32::try_from(count).unwrap_or(u32::MAX)),
-        };
-        if max_tokens == Some(0) && !echo {
-            return Err(invalid_request(
-                Some("max_tokens"),
-                "max_tokens must be at least 1, got 0.",
-            ));
-        }
+        let mut choices =
+            Vec::with_capacity(generate.prompts.len().saturating_mul(params.n as usize));
+        for prompt in &generate.prompts {
+            let tokens = self.prompt_tokens(modules, prompt, generate, cache.isolation_key)?;
 
-        // `logprobs` lists that many candidates beside each sampled token; an echo scores the
-        // prompt's positions with as many, unless `prompt_logprobs` names its own count.
-        if let Some(count) = parsed.logprobs
-            && count < -1
-        {
-            return Err(invalid_request(
-                Some("logprobs"),
-                "`logprobs` must be a positive value or -1.",
-            ));
-        }
-        let generated = parsed.logprobs.map(|count| (count, "logprobs"));
-        let echoed_scores = parsed
-            .logprobs
-            .filter(|_| echo && parsed.prompt_logprobs.is_none())
-            .map(|count| parse_logprob_count(count, "logprobs", max_logprobs))
-            .transpose()?;
-        let sampling = self.lower_sampling(
-            &parsed.fields,
-            generated,
-            parsed.prompt_logprobs.map(BoolOrInt::Int),
-            echoed_scores,
-            stream,
-            max_logprobs,
-        )?;
-        let cache = cache_policy(&parsed.fields, &sampling);
+            // An image takes the rows its encoder fills, which count toward the context.
+            let image_tokens: u32 = tokens
+                .multimodal_inputs
+                .images
+                .iter()
+                .flat_map(|image| &image.encoders)
+                .filter_map(|encoder| encoder.num_cache_tokens)
+                .sum();
+            let prompt_len = u32::try_from(tokens.token_ids.len())
+                .unwrap_or(u32::MAX)
+                .saturating_add(image_tokens);
+            let max_und_tokens = resolve_max_tokens(
+                params.max_tokens,
+                self.max_model_len,
+                prompt_len,
+                tokens.param,
+            )? as usize;
 
-        // Each prompt is computed `n` times, choice `prompt * n + sample`, every sample of a
-        // prompt its own request of the same prompt tokens and cache policy, so the samples
-        // after the first find the prompt in the prefix cache as any request of its prefix does.
-        let samples = parsed.samples()?;
-        let prompts = parsed.prompts()?;
-        let mut choices = Vec::with_capacity(prompts.len().saturating_mul(samples as usize));
-        for prompt in prompts {
-            let (prompt_token_ids, echo) = self.completion_prompt(prompt, &parsed, echo)?;
-            let prompt_len = u32::try_from(prompt_token_ids.len()).unwrap_or(u32::MAX);
-            let bound = match max_tokens {
-                Some(tokens) => TokenBound::Stated {
-                    tokens: tokens.max(1),
-                    param: "max_tokens",
-                },
-                None => TokenBound::Default(None),
-            };
-            let max_und_tokens =
-                resolve_max_tokens(bound, self.max_model_len, prompt_len, "prompt")? as usize;
-
-            for sample in 0..samples {
+            for sample in 0..params.n {
                 // A stated seed seeds sample `j` with `seed + j`, as vLLM seeds the samples of
                 // one prompt; each sample of a request that states none draws its own.
                 let mut sampling = sampling.clone();
                 if sample > 0 {
-                    sampling.seed =
-                        Some(parsed.fields.seed.map_or_else(next_random_seed, |seed| {
-                            (seed as u64).wrapping_add(u64::from(sample))
-                        }));
+                    sampling.seed = Some(params.seed.map_or_else(next_random_seed, |seed| {
+                        seed.wrapping_add(u64::from(sample))
+                    }));
                 }
-                let mut lowered = self.lower(
+                let mut lowered = self.lower_choice(
                     Lowering {
                         request_id,
-                        prompt_token_ids: prompt_token_ids.clone(),
-                        multimodal_inputs: MultimodalInputs::default(),
+                        prompt_token_ids: tokens.token_ids.clone(),
+                        multimodal_inputs: tokens.multimodal_inputs.clone(),
                         sampling,
                         max_und_tokens,
                         cache: cache.clone(),
-                        tools: None,
-                        reasoning: false,
+                        tools: tokens.tools.clone(),
+                        reasoning: tokens.reasoning,
                         modules: modules.clone(),
-                        message: false,
-                        echo: echo.clone(),
+                        message: tokens.message,
+                        echo: tokens.echo.clone(),
                     },
-                    &parsed.fields,
+                    generate,
                     limits,
                 )?;
                 lowered.counts_prompt = sample == 0;
@@ -682,34 +550,53 @@ impl ChatEngine {
         Ok(choices)
     }
 
-    /// The prompt tokens of one prompt of a completion `parsed`: a text tokenized (with the
-    /// tokenizer's special tokens unless `add_special_tokens` is false) or token identifiers
-    /// within the vocabulary, truncated to `truncate_prompt_tokens`; and, when the request
-    /// echoes its prompt, the text its response prepends.
-    fn completion_prompt(
+    /// The tokens of one prompt of `generate`: a conversation rendered by the processor of the
+    /// generation `modules` with its image blocks spliced in, or a text tokenized (with the
+    /// tokenizer's special tokens when the prompt asks) or token identifiers within the
+    /// vocabulary, cut to `truncate_prompt_tokens`; and, when the generation echoes its prompt,
+    /// the text its response prepends.
+    fn prompt_tokens(
         &self,
-        prompt: PromptInput<'_>,
-        parsed: &CompletionBody,
-        echo: bool,
-    ) -> Result<(Vec<u32>, Option<String>), Failure> {
-        let (prompt_token_ids, text) = match prompt {
-            PromptInput::Text(text) => {
+        modules: &Modules,
+        prompt: &RequestPrompt,
+        generate: &Generate,
+        isolation_key: Option<u64>,
+    ) -> Result<PromptTokens, Failure> {
+        let params = &generate.params;
+        let (token_ids, text) = match prompt {
+            RequestPrompt::Chat(messages) => {
+                let (token_ids, multimodal_inputs, reasoning) =
+                    self.build_prompt(modules, messages, isolation_key)?;
+                return Ok(PromptTokens {
+                    token_ids,
+                    multimodal_inputs,
+                    reasoning,
+                    tools: conversation_tools(messages)?,
+                    message: true,
+                    echo: None,
+                    param: "messages",
+                });
+            }
+            RequestPrompt::Text {
+                text,
+                add_special_tokens,
+            } => {
                 let tokenizer = self.require_tokenizer()?;
                 let ids = tokenizer
-                    .encode(text, parsed.add_special_tokens.unwrap_or(true))
+                    .encode(text, *add_special_tokens)
                     .map_err(|err| invalid_request(Some("prompt"), err))?;
-                (ids, Some(text))
+                (ids, Some(text.as_str()))
             }
-            PromptInput::Tokens(ids) => (self.vocabulary_ids(ids, "prompt")?, None),
+            RequestPrompt::Tokens(ids) => (self.vocabulary_ids(ids, "prompt")?, None),
         };
-        let prompt_token_ids = truncate_prompt(
-            prompt_token_ids,
-            parsed.truncate_prompt_tokens,
-            parsed.truncation_side.as_deref(),
+        let token_ids = truncate_prompt(
+            token_ids,
+            params.truncate_prompt_tokens,
+            params.truncation_side,
             self.truncation_side,
             self.max_model_len,
         )?;
-        if prompt_token_ids.is_empty() {
+        if token_ids.is_empty() {
             return Err(invalid_request(
                 Some("prompt"),
                 "Either prompt or prompt_embeds must be provided and non-empty.",
@@ -719,26 +606,31 @@ impl ChatEngine {
         // The text an echo prepends: the stated text, or the tokens decoded as vLLM detokenizes
         // a token prompt (special tokens kept); empty when the response lists token identifiers
         // in its place (`return_token_ids`).
-        let echo = echo.then(|| {
-            if parsed.fields.return_token_ids.unwrap_or(false) {
+        let echo = generate.echo.then(|| {
+            if generate.return_token_ids {
                 String::new()
             } else {
-                text.map_or_else(
-                    || self.decode_tokens(&prompt_token_ids, false),
-                    str::to_owned,
-                )
+                text.map_or_else(|| self.decode_tokens(&token_ids, false), str::to_owned)
             }
         });
-        Ok((prompt_token_ids, echo))
+        Ok(PromptTokens {
+            token_ids,
+            multimodal_inputs: MultimodalInputs::default(),
+            reasoning: false,
+            tools: None,
+            message: false,
+            echo,
+            param: "prompt",
+        })
     }
 
-    /// The generation request of a prompt both endpoints computed, with what its response is
-    /// formatted from: the stop tokens and strings, the checkpoint's further EOS tokens, the
-    /// request's scheduling and cache policy, and the validation every request passes.
-    fn lower(
+    /// The generation request of one choice of `generate`, with what its response is formatted
+    /// from, and the validation every request passes: its bound, its features against what the
+    /// deployment serves, and its resources.
+    fn lower_choice(
         &self,
         lowering: Lowering,
-        fields: &SamplingFields,
+        generate: &Generate,
         limits: Option<&GenerationLimits>,
     ) -> Result<LoweredChatRequest, Failure> {
         let Lowering {
@@ -775,7 +667,7 @@ impl ChatEngine {
             multimodal_inputs,
             sampling,
             max_und_tokens,
-            priority: fields.priority.unwrap_or(0),
+            priority: generate.priority,
             cache,
             generated_token_ids: Vec::new(),
             adapter: 0,
@@ -803,16 +695,16 @@ impl ChatEngine {
 
         Ok(LoweredChatRequest {
             generation,
-            skip_special_tokens: fields.skip_special_tokens.unwrap_or(true),
+            skip_special_tokens: generate.params.skip_special_tokens,
             return_logprobs,
             return_prompt_logprobs,
-            return_token_ids: fields.return_token_ids.unwrap_or(false),
+            return_token_ids: generate.return_token_ids,
             tools,
             reasoning,
             modules,
             message,
             echo,
-            tokens_by_id: fields.return_tokens_as_token_ids.unwrap_or(false),
+            tokens_by_id: generate.return_tokens_as_token_ids,
             counts_prompt: true,
         })
     }
@@ -820,18 +712,18 @@ impl ChatEngine {
     /// `ids` as prompt tokens, refused when one lies outside the vocabulary: above both the
     /// tokenizer's largest identifier and the model's embedding rows, as vLLM bounds them. A
     /// checkpoint that states neither bounds nothing.
-    fn vocabulary_ids(&self, ids: &[i64], param: &str) -> Result<Vec<u32>, Failure> {
-        let out_of_vocabulary =
-            |id: i64| invalid_request(Some(param), format!("Token id {id} is out of vocabulary"));
-        ids.iter()
-            .map(|&id| {
-                let token = u32::try_from(id).map_err(|_| out_of_vocabulary(id))?;
-                match self.max_token_id {
-                    Some(max) if token > max => Err(out_of_vocabulary(id)),
-                    _ => Ok(token),
-                }
-            })
-            .collect()
+    fn vocabulary_ids(&self, ids: &[u32], param: &str) -> Result<Vec<u32>, Failure> {
+        match (
+            self.max_token_id,
+            ids.iter()
+                .find(|&&id| self.max_token_id.is_some_and(|max| id > max)),
+        ) {
+            (Some(_), Some(id)) => Err(invalid_request(
+                Some(param),
+                format!("Token id {id} is out of vocabulary"),
+            )),
+            _ => Ok(ids.to_vec()),
+        }
     }
 
     /// Decodes a token sequence into text using the loaded tokenizer, falling back to UTF-8 lossy
@@ -991,108 +883,44 @@ impl ChatEngine {
         })
     }
 
-    /// The sampling parameters of a request's `fields`, its generated logprobs (`generated`, the
-    /// candidate count and the field that states it), its prompt logprobs (`prompt`, as the
-    /// request states them, else `echoed`, the count an echo scores its prompt with), validated
-    /// against the candidates the workers compute (`max_logprobs`).
+    /// The sampling parameters the workers compute of `params`, its logprob counts validated
+    /// against the candidates the workers compute (`max_logprobs`) and its `bad_words`
+    /// tokenized.
     fn lower_sampling(
         &self,
-        fields: &SamplingFields,
-        generated: Option<(i32, &'static str)>,
-        prompt: Option<BoolOrInt>,
-        echoed: Option<u32>,
-        stream: bool,
+        params: &evoserve::request::SamplingParams,
         max_logprobs: u32,
     ) -> Result<SamplingParams, Failure> {
-        // Parse `logit_bias` decimal token-ID keys.
-        let mut logit_bias = Vec::new();
-        if let Some(map) = &fields.logit_bias {
-            for (key, &value) in map {
-                let token_id = key.parse::<u32>().map_err(|_| {
-                    invalid_request(
-                        Some("logit_bias"),
-                        format!(
-                            "Invalid key in 'logit_bias': '{key}' is not a valid token ID. \
-                             Token IDs must be non-negative integers."
-                        ),
-                    )
-                })?;
-                logit_bias.push((token_id, value));
-            }
-            logit_bias.sort_by_key(|(id, _)| *id);
-        }
-
-        // Validate and resolve generated logprobs.
-        let (return_logprobs, n_logprobs) = match generated {
-            Some((count, parameter)) => {
-                let n = parse_logprob_count(count, parameter, max_logprobs)?;
-                if n > max_logprobs {
-                    return Err(invalid_request(
-                        Some(parameter),
-                        format!(
-                            "requested {parameter} of {n}, which is greater than max allowed: \
-                             {max_logprobs}"
-                        ),
-                    ));
-                }
-                (true, n)
-            }
-            None => (false, 0),
-        };
-
-        // Validate and resolve prompt logprobs (`bool` or `i32`).
-        let (return_prompt_logprobs, n_prompt_logprobs) = match prompt {
-            None => echoed.map_or((false, 0), |count| (true, count)),
-            Some(BoolOrInt::Bool(false)) => (false, 0),
-            Some(BoolOrInt::Bool(true)) => {
-                if stream {
-                    return Err(invalid_request(
-                        Some("prompt_logprobs"),
-                        "prompt_logprobs are not available when stream=true.",
-                    ));
-                }
-                (true, 0)
-            }
-            Some(BoolOrInt::Int(count)) => {
-                if count < -1 {
-                    return Err(invalid_request(
-                        Some("prompt_logprobs"),
-                        "prompt_logprobs must be a non-negative value or -1.",
-                    ));
-                }
-                if stream && (count > 0 || count == -1) {
-                    return Err(invalid_request(
-                        Some("prompt_logprobs"),
-                        "prompt_logprobs are not available when stream=true.",
-                    ));
-                }
-                if stream {
-                    // Streamed `prompt_logprobs: 0` is accepted and dropped (matches vLLM).
-                    (false, 0)
-                } else {
-                    let n = parse_logprob_count(count, "prompt_logprobs", max_logprobs)?;
-                    (true, n)
-                }
-            }
-        };
-        if return_prompt_logprobs && n_prompt_logprobs > max_logprobs {
-            return Err(invalid_request(
-                Some("prompt_logprobs"),
+        // A count above the candidates the workers compute is refused; `u32::MAX` asks for
+        // every candidate of the vocabulary.
+        let candidates = |count: Option<u32>, param: &str| match count {
+            None => Ok((false, 0)),
+            Some(u32::MAX) => Err(invalid_request(
+                Some(param),
                 format!(
-                    "requested prompt_logprobs of {n_prompt_logprobs}, which is greater than max \
-                     allowed: {max_logprobs}"
+                    "{param} of -1 asks for every candidate of the vocabulary; this deployment \
+                     computes at most {max_logprobs} candidates of a position"
                 ),
-            ));
-        }
+            )),
+            Some(count) if count > max_logprobs => Err(invalid_request(
+                Some(param),
+                format!(
+                    "requested {param} of {count}, which is greater than max allowed: \
+                     {max_logprobs}"
+                ),
+            )),
+            Some(count) => Ok((true, count)),
+        };
+        let (return_logprobs, n_logprobs) = candidates(params.logprobs, "logprobs")?;
+        let (return_prompt_logprobs, n_prompt_logprobs) =
+            candidates(params.prompt_logprobs, "prompt_logprobs")?;
 
         // Collect `bad_words_ids` directly and tokenize any string `bad_words`.
-        let mut bad_words_ids = fields.bad_words_ids.clone().unwrap_or_default();
-        if let Some(words) = &fields.bad_words
-            && !words.is_empty()
-        {
+        let mut bad_words_ids = params.bad_words_ids.clone();
+        if !params.bad_words.is_empty() {
             let tokenizer = self.require_tokenizer()?;
-            let mut extra = Vec::with_capacity(words.len() * 2);
-            for word in words {
+            let mut extra = Vec::with_capacity(params.bad_words.len() * 2);
+            for word in &params.bad_words {
                 let direct = tokenizer
                     .encode(word, false)
                     .map_err(|err| invalid_request(Some("bad_words"), err))?;
@@ -1108,39 +936,25 @@ impl ChatEngine {
             bad_words_ids.extend(extra);
         }
 
-        let seed = fields
-            .seed
-            .map_or_else(next_random_seed, |seed| seed as u64);
-        let top_k = match fields.top_k {
-            None => 0,
-            Some(-1) => 0,
-            Some(count) => u32::try_from(count).map_err(|_| {
-                invalid_request(
-                    Some("top_k"),
-                    format!("top_k must be -1 (disable), or at least 1, got {count}."),
-                )
-            })?,
-        };
-
         let sampling = SamplingParams {
-            temperature: fields.temperature.unwrap_or(1.0),
-            top_k,
-            top_p: fields.top_p.unwrap_or(1.0),
-            min_p: fields.min_p.unwrap_or(0.0),
-            typical_p: fields.typical_p.unwrap_or(1.0),
-            repetition_penalty: fields.repetition_penalty.unwrap_or(1.0),
-            frequency_penalty: fields.frequency_penalty.unwrap_or(0.0),
-            presence_penalty: fields.presence_penalty.unwrap_or(0.0),
-            seed: Some(seed),
-            ignore_eos: fields.ignore_eos,
-            min_tokens: fields.min_tokens.unwrap_or(0) as usize,
-            logit_bias,
+            temperature: params.temperature,
+            top_k: params.top_k,
+            top_p: params.top_p,
+            min_p: params.min_p,
+            typical_p: params.typical_p,
+            repetition_penalty: params.repetition_penalty,
+            frequency_penalty: params.frequency_penalty,
+            presence_penalty: params.presence_penalty,
+            seed: Some(params.seed.unwrap_or_else(next_random_seed)),
+            ignore_eos: params.ignore_eos,
+            min_tokens: params.min_tokens as usize,
+            logit_bias: params.logit_bias.clone(),
             return_logprobs,
             n_logprobs,
             return_prompt_logprobs,
             n_prompt_logprobs,
             bad_words_ids,
-            allowed_token_ids: fields.allowed_token_ids.clone(),
+            allowed_token_ids: params.allowed_token_ids.clone(),
             ..SamplingParams::default()
         };
 
@@ -1150,10 +964,9 @@ impl ChatEngine {
         Ok(sampling)
     }
 
-    /// The prompt of the chat request `parsed`, which the processor of the generation `modules`
-    /// renders: its tokens, the image blocks spliced at each image input's placeholder, and
-    /// whether the completion begins inside the message's reasoning. `tools` are the callable
-    /// tools, as a JSON array.
+    /// The prompt of the conversation `messages`, which the processor of the generation
+    /// `modules` renders: its tokens, the image blocks spliced at each image input's placeholder,
+    /// and whether the completion begins inside the message's reasoning.
     ///
     /// An image's block takes the rows the processor sized it to and advances the positions of
     /// the text after it by the processor's stated advance; it carries the container the client
@@ -1162,22 +975,9 @@ impl ChatEngine {
     fn build_prompt(
         &self,
         modules: &Modules,
-        parsed: &ChatBody,
-        tools: Option<&str>,
+        messages: &Messages,
         isolation_key: Option<u64>,
     ) -> Result<(Vec<u32>, MultimodalInputs, bool), Failure> {
-        // A chat request is a conversation, which the processor renders; a prompt that takes no
-        // template is a completion's (`/v1/completions`).
-        let messages = parsed
-            .messages
-            .as_ref()
-            .ok_or_else(|| invalid_request(Some("messages"), "request must specify `messages`"))?;
-        if messages.is_empty() {
-            return Err(invalid_request(
-                Some("messages"),
-                "chat request must contain at least one message",
-            ));
-        }
         let tokenizer = self.require_tokenizer()?;
 
         let Prompt {
@@ -1186,7 +986,7 @@ impl ChatEngine {
             reasoning,
         } = self
             .processors
-            .render(modules, &conversation(parsed, messages, tools)?)
+            .render(modules, messages)
             .map_err(|error| invalid_request(None, error))?
             .map_err(|refusal| invalid_request(refusal.param.as_deref(), refusal.message))?;
 
@@ -2192,42 +1992,12 @@ fn read_vocab_size(config_text: &str) -> Option<u32> {
         .and_then(|size| u32::try_from(size).ok())
 }
 
-fn parse_logprob_count(
-    value: i32,
-    parameter: &'static str,
-    max_logprobs: u32,
-) -> Result<u32, Failure> {
-    u32::try_from(value).map_err(|_| {
-        let message = if value == -1 {
-            format!(
-                "{parameter} of -1 asks for every candidate of the vocabulary; this deployment \
-                 computes at most {max_logprobs} candidates of a position"
-            )
-        } else {
-            format!("{parameter} must be a non-negative value or -1")
-        };
-        invalid_request(Some(parameter), message)
-    })
-}
-
-/// How many tokens a request asks to generate at most.
-#[derive(Clone, Copy, Debug)]
-enum TokenBound<'a> {
-    /// The client stated `tokens` in the field `param`: the prompt and they must fit the
-    /// context, as OpenAI and vLLM refuse a request whose completion cannot.
-    Stated { tokens: u32, param: &'a str },
-    /// The client stated none, and the protocol's default bound is `tokens` (the checkpoint's
-    /// `max_new_tokens`), or none: the completion takes the room the context leaves, at most
-    /// the default.
-    Default(Option<u32>),
-}
-
 /// The tokens a request may generate under `bound`, given the room `max_model_len` leaves
 /// after its `prompt_len` prompt tokens. A prompt that leaves no room is refused naming its
 /// prompt field `prompt_param`, and a stated bound past the room is refused naming its field:
 /// nothing is cut short without the client asking.
 fn resolve_max_tokens(
-    bound: TokenBound<'_>,
+    bound: TokenBound,
     max_model_len: u32,
     prompt_len: u32,
     prompt_param: &str,
@@ -2245,107 +2015,32 @@ fn resolve_max_tokens(
         })?;
 
     match bound {
-        TokenBound::Stated { tokens, param } if tokens > room => Err(invalid_request(
-            Some(param),
+        TokenBound::Stated(tokens) if tokens > room => Err(invalid_request(
+            Some("max_tokens"),
             format!(
-                "'{param}' is too large: {tokens}. This model's maximum context length is \
+                "'max_tokens' is too large: {tokens}. This model's maximum context length is \
                  {max_model_len} tokens and your request has {prompt_len} input tokens \
                  ({tokens} > {max_model_len} - {prompt_len})."
             ),
         )),
-        TokenBound::Stated { tokens, .. } => Ok(tokens),
-        TokenBound::Default(tokens) => Ok(tokens.map_or(room, |tokens| tokens.min(room))),
+        TokenBound::Stated(tokens) => Ok(tokens),
+        TokenBound::Room { cap } => Ok(cap.map_or(room, |cap| cap.min(room))),
     }
 }
 
-/// The tools the model of the chat request `parsed` may call, as the JSON array the request
-/// states them in: none when `tool_choice` is `none` or the request states none. A choice that
-/// needs constrained decoding is refused.
-fn resolve_callable_tools(parsed: &ChatBody) -> Result<Option<String>, Failure> {
-    let choice = match &parsed.tool_choice {
-        Some(RawToolChoice::Mode(mode)) => match mode.as_str() {
-            "auto" => Some(ToolChoiceMode::Auto),
-            "none" => Some(ToolChoiceMode::None),
-            "required" => {
-                return Err(invalid_request(
-                    Some("tool_choice"),
-                    "tool_choice `required` is not served: it needs constrained decoding, which \
-                     this server does not provide. Use `auto` or `none`.",
-                ));
-            }
-            other => {
-                return Err(invalid_request(
-                    Some("tool_choice"),
-                    format!("invalid `tool_choice` {other:?}"),
-                ));
-            }
-        },
-        Some(RawToolChoice::Named { kind, function }) => {
-            if kind != "function" {
-                return Err(invalid_request(
-                    Some("tool_choice"),
-                    format!("invalid `tool_choice` type {kind:?}"),
-                ));
-            }
-            return Err(invalid_request(
-                Some("tool_choice"),
-                format!(
-                    "tool_choice the function `{}` is not served: it needs constrained decoding, \
-                     which this server does not provide. Use `auto` or `none`.",
-                    function.name
-                ),
-            ));
-        }
-        None => None,
-    };
-
-    if matches!(choice, Some(ToolChoiceMode::None)) {
-        return Ok(None);
-    }
-
-    let tools = parsed
-        .tools
-        .as_ref()
-        .filter(|list| !list.is_empty())
-        .map(|list| Value::Array(list.clone()).to_string());
-
-    if matches!(choice, Some(ToolChoiceMode::Auto)) && tools.is_none() {
-        return Err(invalid_request(
-            Some("tool_choice"),
-            "`tool_choice` requires non-empty `tools`",
-        ));
-    }
-
-    Ok(tools)
-}
-
-#[derive(Clone, Copy)]
-enum ToolChoiceMode {
-    Auto,
-    None,
-}
-
-/// The conversation of the chat request `parsed` as its processor renders it: its `messages` as
-/// the client sent them, the callable `tools`, its template arguments and reasoning effort, and
-/// how the prompt ends.
-fn conversation(
-    parsed: &ChatBody,
-    messages: &[Value],
-    tools: Option<&str>,
-) -> Result<Messages, Failure> {
-    let mut document = serde_json::json!({
-        "messages": messages,
-        "chat_template_kwargs": parsed.chat_template_kwargs,
-        "reasoning_effort": parsed.reasoning_effort,
-        "add_generation_prompt": parsed.add_generation_prompt,
-        "continue_final_message": parsed.continue_final_message,
-    });
-    if let Some(tools) = tools {
-        let tools: Value = serde_json::from_str(tools)
-            .map_err(|error| invalid_request(Some("tools"), error.to_string()))?;
-        document["tools"] = tools;
-    }
-    Ok(Messages::new(document.to_string().into_bytes()))
+/// The tools the model may call in the conversation `messages`, as the JSON array it states
+/// them in (`tools`); `None` when it states none, and the processor parses no call.
+fn conversation_tools(messages: &Messages) -> Result<Option<String>, Failure> {
+    let conversation: Value = serde_json::from_slice(messages.json()).map_err(|error| {
+        invalid_request(
+            Some("messages"),
+            format!("the conversation is not JSON: {error}"),
+        )
+    })?;
+    Ok(conversation
+        .get("tools")
+        .filter(|tools| tools.as_array().is_some_and(|list| !list.is_empty()))
+        .map(Value::to_string))
 }
 
 /// Registers tokens declared in `tokenizer_config.json` (`added_tokens_decoder`, named special
@@ -2478,266 +2173,28 @@ const TOKENIZER_CONFIG: &str = "tokenizer_config.json";
 /// The generation defaults a checkpoint may publish.
 const GENERATION_CONFIG: &str = "generation_config.json";
 
-// ---------------------------------------------------------------------------
-// OpenAI `/v1/chat/completions` JSON wire schema
-// ---------------------------------------------------------------------------
-
 fn default_true() -> bool {
     true
 }
 
-/// The fields chat and completion requests share: sampling, how the response names and lists
-/// tokens, and how the request is scheduled and cached.
-#[derive(Debug, Deserialize)]
-struct SamplingFields {
-    temperature: Option<f32>,
-    top_p: Option<f32>,
-    /// Candidates sampling keeps; -1 and 0 keep every candidate, as vLLM reads them.
-    top_k: Option<i32>,
-    min_p: Option<f32>,
-    typical_p: Option<f32>,
-    seed: Option<i64>,
-    #[serde(default)]
-    ignore_eos: bool,
-    min_tokens: Option<u32>,
-    presence_penalty: Option<f32>,
-    frequency_penalty: Option<f32>,
-    repetition_penalty: Option<f32>,
-    logit_bias: Option<HashMap<String, f32>>,
-    bad_words: Option<Vec<String>>,
-    bad_words_ids: Option<Vec<Vec<u32>>>,
-    allowed_token_ids: Option<Vec<u32>>,
-    skip_special_tokens: Option<bool>,
-    return_token_ids: Option<bool>,
-    return_tokens_as_token_ids: Option<bool>,
-    priority: Option<i32>,
-    cache_salt: Option<String>,
-    cache: Option<CacheOverride>,
-    stream: Option<bool>,
+/// The tokens of one prompt of a generation, with what its choices are formatted from
+/// ([`ChatEngine::prompt_tokens`]).
+struct PromptTokens {
+    token_ids: Vec<u32>,
+    multimodal_inputs: MultimodalInputs,
+    /// Whether the completion begins inside the message's reasoning.
+    reasoning: bool,
+    /// The tools the model may call, as a JSON array; `None` when it may call none.
+    tools: Option<String>,
+    /// Whether the completion is parsed into a chat message.
+    message: bool,
+    /// The text an echo of the prompt prepends.
+    echo: Option<String>,
+    /// The field of the generation a refusal of the prompt's length names.
+    param: &'static str,
 }
 
-#[derive(Debug, Deserialize)]
-struct ChatBody {
-    /// The conversation as the client sent it, which the model's processor reads.
-    messages: Option<Vec<Value>>,
-    max_tokens: Option<u32>,
-    max_completion_tokens: Option<u32>,
-    /// The bound the protocol handler states for a request whose client states neither
-    /// `max_tokens` nor `max_completion_tokens`: the checkpoint's `generation_config.json`
-    /// `max_new_tokens`, which caps the room the context leaves rather than ask for it.
-    max_new_tokens: Option<u32>,
-    #[serde(default)]
-    logprobs: bool,
-    top_logprobs: Option<i32>,
-    prompt_logprobs: Option<BoolOrInt>,
-    /// The tools as the client sent them, which the model's processor reads.
-    tools: Option<Vec<Value>>,
-    tool_choice: Option<RawToolChoice>,
-    chat_template_kwargs: Option<Map<String, Value>>,
-    reasoning_effort: Option<String>,
-    add_generation_prompt: Option<bool>,
-    continue_final_message: Option<bool>,
-    #[serde(flatten)]
-    fields: SamplingFields,
-}
-
-// ---------------------------------------------------------------------------
-// OpenAI `/v1/completions` JSON wire schema
-// ---------------------------------------------------------------------------
-
-/// A completion request's fields, as vLLM's `CompletionRequest` names them.
-#[derive(Debug, Deserialize)]
-struct CompletionBody {
-    prompt: Option<RawPrompt>,
-    echo: Option<bool>,
-    /// `None` when the request leaves the field out or states `null`: the protocol's default
-    /// (OpenAI's 16) is stated by the handler that accepted the request.
-    max_tokens: Option<i64>,
-    n: Option<i64>,
-    logprobs: Option<i32>,
-    prompt_logprobs: Option<i32>,
-    stream_options: Option<StreamOptions>,
-    suffix: Option<String>,
-    add_special_tokens: Option<bool>,
-    truncate_prompt_tokens: Option<i64>,
-    truncation_side: Option<String>,
-    #[serde(default)]
-    use_beam_search: bool,
-    prompt_embeds: Option<Value>,
-    response_format: Option<Value>,
-    structured_outputs: Option<Value>,
-    logprob_token_ids: Option<Value>,
-    #[serde(flatten)]
-    fields: SamplingFields,
-}
-
-/// A completion's `prompt`, in each form vLLM takes: text, token identifiers, or a list of
-/// either.
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum RawPrompt {
-    Text(String),
-    Tokens(Vec<i64>),
-    Texts(Vec<String>),
-    TokenLists(Vec<Vec<i64>>),
-}
-
-/// One prompt of a completion request.
-enum PromptInput<'a> {
-    Text(&'a str),
-    Tokens(&'a [i64]),
-}
-
-impl PromptInput<'_> {
-    fn is_empty(&self) -> bool {
-        match self {
-            Self::Text(text) => text.is_empty(),
-            Self::Tokens(ids) => ids.is_empty(),
-        }
-    }
-}
-
-/// The most prompts a completion request lists, vLLM's `VLLM_MAX_COMPLETION_PROMPTS` default.
-const MAX_COMPLETION_PROMPTS: usize = 1024;
-
-/// A completion's `stream_options`: whether a usage chunk ends the stream (read by the endpoint
-/// that writes it), and usage in every chunk.
-#[derive(Debug, Deserialize)]
-struct StreamOptions {
-    include_usage: Option<bool>,
-    continuous_usage_stats: Option<bool>,
-}
-
-impl CompletionBody {
-    /// The request's prompts: its text or token identifiers, or each of a list, at most
-    /// [`MAX_COMPLETION_PROMPTS`] of them.
-    ///
-    /// # Errors
-    ///
-    /// A request that states no prompt, an empty prompt, or more prompts than the limit.
-    fn prompts(&self) -> Result<Vec<PromptInput<'_>>, Failure> {
-        let missing = || {
-            invalid_request(
-                Some("prompt"),
-                "Either prompt or prompt_embeds must be provided and non-empty.",
-            )
-        };
-        let prompts: Vec<PromptInput<'_>> = match self.prompt.as_ref().ok_or_else(missing)? {
-            RawPrompt::Text(text) => vec![PromptInput::Text(text)],
-            RawPrompt::Tokens(ids) => vec![PromptInput::Tokens(ids)],
-            RawPrompt::Texts(texts) => texts.iter().map(|text| PromptInput::Text(text)).collect(),
-            RawPrompt::TokenLists(lists) => {
-                lists.iter().map(|ids| PromptInput::Tokens(ids)).collect()
-            }
-        };
-        if prompts.is_empty() || prompts.iter().any(PromptInput::is_empty) {
-            return Err(missing());
-        }
-        if prompts.len() > MAX_COMPLETION_PROMPTS {
-            return Err(invalid_request(
-                Some("prompt"),
-                format!(
-                    "prompt list length {} exceeds the maximum allowed count of \
-                     {MAX_COMPLETION_PROMPTS}.",
-                    prompts.len()
-                ),
-            ));
-        }
-        Ok(prompts)
-    }
-
-    /// The samples each prompt is computed for (`n`, 1 when the request states none).
-    fn samples(&self) -> Result<u32, Failure> {
-        match self.n {
-            None => Ok(1),
-            Some(n) if n >= 1 => u32::try_from(n)
-                .map_err(|_| invalid_request(Some("n"), format!("n of {n} is too large"))),
-            Some(n) => Err(invalid_request(
-                Some("n"),
-                format!("n must be at least 1, got {n}."),
-            )),
-        }
-    }
-
-    /// Refuses what a completion asks for that this server does not compute: beam search, a suffix (no served family renders fill-in-the-middle prompts),
-    /// embeddings as the prompt, constrained decoding, logprobs of named tokens, and usage in
-    /// every streamed chunk; and `stream_options` without `stream`, as vLLM refuses it.
-    fn refuse_unserved(&self, stream: bool) -> Result<(), Failure> {
-        // An empty `stream_options` states nothing, as vLLM reads it.
-        let stated = self.stream_options.as_ref().is_some_and(|options| {
-            options.include_usage.is_some() || options.continuous_usage_stats.is_some()
-        });
-        if stated && !stream {
-            return Err(invalid_request(
-                Some("stream_options"),
-                "Stream options can only be defined when `stream=True`.",
-            ));
-        }
-        let unserved = |param: &str, message: &str| Err(invalid_request(Some(param), message));
-        if self.use_beam_search {
-            return unserved("use_beam_search", "beam search is not served");
-        }
-        if self.suffix.is_some() {
-            return unserved(
-                "suffix",
-                "suffix is only supported for models with FIM completion rendering",
-            );
-        }
-        if self
-            .prompt_embeds
-            .as_ref()
-            .is_some_and(|value| !value.is_null())
-        {
-            return unserved("prompt_embeds", "prompt_embeds is not served");
-        }
-        let text_format = self.response_format.as_ref().is_none_or(|format| {
-            format.is_null() || format.get("type").and_then(Value::as_str) == Some("text")
-        });
-        if !text_format
-            || self
-                .structured_outputs
-                .as_ref()
-                .is_some_and(|value| !value.is_null())
-        {
-            return unserved(
-                "response_format",
-                "structured outputs need constrained decoding, which this server does not \
-                 provide",
-            );
-        }
-        if self
-            .logprob_token_ids
-            .as_ref()
-            .is_some_and(|value| !value.is_null())
-        {
-            return unserved("logprob_token_ids", "logprob_token_ids is not served");
-        }
-        if self
-            .stream_options
-            .as_ref()
-            .and_then(|options| options.continuous_usage_stats)
-            == Some(true)
-        {
-            return unserved(
-                "stream_options",
-                "continuous_usage_stats is not served: usage is stated once, after the last \
-                 chunk",
-            );
-        }
-        if let Some(side) = self.truncation_side.as_deref()
-            && side != "left"
-            && side != "right"
-        {
-            return unserved(
-                "truncation_side",
-                "`truncation_side` must be either 'left' or 'right'.",
-            );
-        }
-        Ok(())
-    }
-}
-
-/// What the endpoints share of a lowered request, before its generation request is built
+/// What the choices of a generation share of a lowered request, before its generation request is built
 /// ([`ChatEngine::lower`]).
 struct Lowering {
     request_id: RequestId,
@@ -2756,47 +2213,37 @@ struct Lowering {
     echo: Option<String>,
 }
 
-/// The cache policy `fields` state (`cache_salt` and the `cache` overrides). Prompt logprobs
-/// require scoring every prompt token, which a prefix-cache read skips.
-fn cache_policy(fields: &SamplingFields, sampling: &SamplingParams) -> CachePolicy {
+/// The cache policy `generate` states (`cache_salt`, `cache_read` and `cache_write`). Prompt
+/// logprobs require scoring every prompt token, which a prefix-cache read skips.
+fn cache_policy(generate: &Generate, sampling: &SamplingParams) -> CachePolicy {
     let mut cache = CachePolicy {
-        isolation_key: storage::key::isolation(fields.cache_salt.as_deref(), None),
+        isolation_key: storage::key::isolation(generate.cache_salt.as_deref(), None),
         ..CachePolicy::default()
     };
-    if let Some(cache_override) = &fields.cache {
-        if let Some(read) = cache_override.read {
-            cache.read = read;
-        }
-        if let Some(write) = cache_override.write {
-            cache.write = write;
-        }
+    if let Some(read) = generate.cache_read {
+        cache.read = read;
+    }
+    if let Some(write) = generate.cache_write {
+        cache.write = write;
     }
     cache.read &= !sampling.prompt_logprobs_requested();
     cache
 }
 
-/// `ids` cut to `truncate_prompt_tokens` tokens (`-1`: the longest prompt `max_model_len`
+/// `ids` cut to `truncation` tokens (`Truncation::Context`: the longest prompt `max_model_len`
 /// leaves a token of room after), keeping the first ones, or the last ones from the left side
-/// (`truncation_side`, else the tokenizer's `truncation_side`), as vLLM truncates a prompt.
+/// (`side`, else the tokenizer's `truncation_side`), as vLLM truncates a prompt.
 fn truncate_prompt(
     mut ids: Vec<u32>,
-    truncate: Option<i64>,
-    side: Option<&str>,
+    truncation: Option<Truncation>,
+    side: Option<evoserve::request::TruncationSide>,
     tokenizer_side: Option<TruncationSide>,
     max_model_len: u32,
 ) -> Result<Vec<u32>, Failure> {
-    let Some(limit) = truncate else {
-        return Ok(ids);
-    };
-    let limit = match limit {
-        -1 => max_model_len.saturating_sub(1) as usize,
-        limit if limit < -1 => {
-            return Err(invalid_request(
-                Some("truncate_prompt_tokens"),
-                "truncate_prompt_tokens must be -1 or non-negative",
-            ));
-        }
-        limit if limit > i64::from(max_model_len) => {
+    let limit = match truncation {
+        None => return Ok(ids),
+        Some(Truncation::Context) => max_model_len.saturating_sub(1) as usize,
+        Some(Truncation::Tokens(limit)) if limit > max_model_len => {
             return Err(invalid_request(
                 Some("truncate_prompt_tokens"),
                 format!(
@@ -2805,13 +2252,13 @@ fn truncate_prompt(
                 ),
             ));
         }
-        limit => usize::try_from(limit).unwrap_or(usize::MAX),
+        Some(Truncation::Tokens(limit)) => limit as usize,
     };
     if limit >= ids.len() {
         return Ok(ids);
     }
     let left = match side {
-        Some(side) => side == "left",
+        Some(side) => side == evoserve::request::TruncationSide::Left,
         None => tokenizer_side == Some(TruncationSide::Left),
     };
     if left {
@@ -2828,35 +2275,6 @@ fn truncate_prompt(
 enum TruncationSide {
     Left,
     Right,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(untagged)]
-enum BoolOrInt {
-    Bool(bool),
-    Int(i32),
-}
-
-#[derive(Debug, Deserialize)]
-struct CacheOverride {
-    read: Option<bool>,
-    write: Option<bool>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum RawToolChoice {
-    Mode(String),
-    Named {
-        #[serde(rename = "type")]
-        kind: String,
-        function: NamedToolFunction,
-    },
-}
-
-#[derive(Debug, Deserialize)]
-struct NamedToolFunction {
-    name: String,
 }
 
 #[cfg(test)]
@@ -3125,13 +2543,7 @@ mod tests {
             if let Some((name, tokens)) = field {
                 body[name] = json!(tokens);
             }
-            engine.lower_request(
-                &modules(),
-                body.to_string().as_bytes(),
-                RequestId(1),
-                None,
-                20,
-            )
+            lower_chat(&engine, body.to_string().as_bytes(), RequestId(1), None, 20)
         };
 
         // The fixture's context is 1024 positions.
@@ -3146,8 +2558,10 @@ mod tests {
             let refused = lower(Some((name, room + 1)))
                 .err()
                 .expect("a bound past the room is refused");
+            // The engine names the bound by the generation's field, whichever of the protocol's
+            // two names the client stated it by.
             assert_eq!(refused.status, 400);
-            assert_eq!(refused.param.as_deref(), Some(name), "{refused:?}");
+            assert_eq!(refused.param.as_deref(), Some("max_tokens"), "{refused:?}");
         }
 
         let capped = |tokens| {
@@ -3167,18 +2581,17 @@ mod tests {
 
         // Unset temperature defaults to 1.0 (OpenAI/vLLM default), max_tokens fills context.
         let default_req = json!({
-            "model": "qwen3",
+            "model": "qwen3-test",
             "messages": [{"role": "user", "content": "hi"}]
         });
-        let lowered = engine
-            .lower_request(
-                &modules(),
-                &default_req.to_string().into_bytes(),
-                RequestId(1),
-                None,
-                20,
-            )
-            .expect("lower default request");
+        let lowered = lower_chat(
+            &engine,
+            &default_req.to_string().into_bytes(),
+            RequestId(1),
+            None,
+            20,
+        )
+        .expect("lower default request");
         assert_eq!(lowered.generation.sampling.temperature, 1.0);
         assert_eq!(lowered.generation.sampling.top_p, 1.0);
         assert_eq!(lowered.generation.sampling.top_k, 0);
@@ -3194,7 +2607,7 @@ mod tests {
 
         // Explicit full sampling parameters, logprobs, prompt_logprobs, cache_salt.
         let full_req = json!({
-            "model": "qwen3",
+            "model": "qwen3-test",
             "messages": [{"role": "user", "content": "hi"}],
             "max_completion_tokens": 32,
             "temperature": 0.0,
@@ -3218,15 +2631,14 @@ mod tests {
             "priority": -3,
             "cache_salt": "tenant-a"
         });
-        let lowered = engine
-            .lower_request(
-                &modules(),
-                &full_req.to_string().into_bytes(),
-                RequestId(2),
-                None,
-                20,
-            )
-            .expect("lower full request");
+        let lowered = lower_chat(
+            &engine,
+            &full_req.to_string().into_bytes(),
+            RequestId(2),
+            None,
+            20,
+        )
+        .expect("lower full request");
         let s = &lowered.generation.sampling;
         assert_eq!(s.temperature, 0.0);
         assert_eq!(s.top_p, 0.9);
@@ -3261,10 +2673,15 @@ mod tests {
             json!({"messages": [{"role": "user", "content": "hi"}], "logit_bias": {"abc": 1.0}}),
             json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1, "max_completion_tokens": 2}),
         ] {
-            let err = engine
-                .lower_request(&modules(), &bad.to_string().into_bytes(), RequestId(3), None, 20)
-                .err()
-                .expect("invalid request should fail");
+            let err = lower_chat(
+                &engine,
+                &bad.to_string().into_bytes(),
+                RequestId(3),
+                None,
+                20,
+            )
+            .err()
+            .expect("invalid request should fail");
             assert_eq!(err.status, 400, "{bad} -> {err:?}");
             assert_eq!(err.code, "invalid_request_error");
         }
@@ -3311,12 +2728,13 @@ mod tests {
         else {
             panic!("expected Compute frame");
         };
-        let Some(evoserve::request::Action::Chat(merged_body)) = request.action() else {
-            panic!("expected Action::Chat");
+        let Some(evoserve::request::Action::Generate(generate)) = request.action() else {
+            panic!("expected Action::Generate");
         };
         let lowered = engine
-            .lower_request(&modules(), merged_body, RequestId(1), None, 20)
-            .unwrap();
+            .lower(&modules(), generate, RequestId(1), None, 20)
+            .unwrap()
+            .remove(0);
         assert_eq!(lowered.generation.sampling.temperature, 0.6);
         assert_eq!(lowered.generation.sampling.top_p, 0.95);
         assert_eq!(lowered.generation.sampling.top_k, 20);
@@ -3347,9 +2765,14 @@ mod tests {
             "max_completion_tokens": 16,
             "chat_template_kwargs": {"enable_thinking": false}
         });
-        let r1 = engine
-            .lower_request(&modules(), &req.to_string().into_bytes(), RequestId(1), None, 20)
-            .expect("lower vision request");
+        let r1 = lower_chat(
+            &engine,
+            &req.to_string().into_bytes(),
+            RequestId(1),
+            None,
+            20,
+        )
+        .expect("lower vision request");
         assert_eq!(r1.generation.multimodal_inputs.images.len(), 1);
         let image = &r1.generation.multimodal_inputs.images[0];
         assert_eq!(image.num_positions, 21);
@@ -3368,9 +2791,14 @@ mod tests {
         assert!(!r1.generation.prompt_token_ids.contains(&pad_id));
 
         // Sending the identical image again yields the exact same content digest for cache reuse.
-        let r2 = engine
-            .lower_request(&modules(), &req.to_string().into_bytes(), RequestId(2), None, 20)
-            .expect("lower second vision request");
+        let r2 = lower_chat(
+            &engine,
+            &req.to_string().into_bytes(),
+            RequestId(2),
+            None,
+            20,
+        )
+        .expect("lower second vision request");
         assert_eq!(
             r1.generation.multimodal_inputs.images[0].digest,
             r2.generation.multimodal_inputs.images[0].digest
@@ -3506,45 +2934,42 @@ mod tests {
             "max_tokens": 8,
             "temperature": 0.0
         });
-        let lowered = engine
-            .lower_completion(
-                &modules(),
-                &direct.to_string().into_bytes(),
-                RequestId(1),
-                None,
-                20,
-            )
-            .expect("a token prompt works without tokenizer.json");
+        let lowered = lower_completions(
+            &engine,
+            &direct.to_string().into_bytes(),
+            RequestId(1),
+            None,
+            20,
+        )
+        .expect("a token prompt works without tokenizer.json");
         assert_eq!(lowered[0].generation.prompt_token_ids, vec![1, 2, 3]);
         assert_eq!(lowered[0].generation.max_und_tokens, 8);
 
         // A text prompt and a conversation need the tokenizer.
         let text = json!({"prompt": "hi"});
-        let err = engine
-            .lower_completion(
-                &modules(),
-                &text.to_string().into_bytes(),
-                RequestId(2),
-                None,
-                20,
-            )
-            .err()
-            .expect("a text prompt fails cleanly when tokenizer.json is absent");
+        let err = lower_completions(
+            &engine,
+            &text.to_string().into_bytes(),
+            RequestId(2),
+            None,
+            20,
+        )
+        .err()
+        .expect("a text prompt fails cleanly when tokenizer.json is absent");
         assert_eq!(err.status, 400);
 
         let msgs = json!({
             "messages": [{"role": "user", "content": "hi"}]
         });
-        let err = engine
-            .lower_request(
-                &modules(),
-                &msgs.to_string().into_bytes(),
-                RequestId(2),
-                None,
-                20,
-            )
-            .err()
-            .expect("messages fails cleanly when tokenizer.json is absent");
+        let err = lower_chat(
+            &engine,
+            &msgs.to_string().into_bytes(),
+            RequestId(2),
+            None,
+            20,
+        )
+        .err()
+        .expect("messages fails cleanly when tokenizer.json is absent");
         assert_eq!(err.status, 400);
         assert_eq!(err.code, "invalid_request_error");
     }
@@ -3607,9 +3032,7 @@ mod tests {
         };
         assert_eq!(key, "/v1/chat/completions");
 
-        let lowered = engine
-            .lower_request(&modules(), body.as_bytes(), RequestId(1), None, 20)
-            .unwrap();
+        let lowered = lower_chat(&engine, body.as_bytes(), RequestId(1), None, 20).unwrap();
         let prompt_ids = &lowered.generation.prompt_token_ids;
         let gen_ids = tok.encode("hello world", false).unwrap();
 
@@ -3785,8 +3208,7 @@ mod tests {
         else {
             panic!("expected Compute frame");
         };
-        let lowered = engine
-            .lower_completion(&modules(), body.as_bytes(), RequestId(7), None, 20)
+        let lowered = lower_completions(&engine, body.as_bytes(), RequestId(7), None, 20)
             .unwrap()
             .remove(0);
         let mut session = ChatFormatSession::new(key, request, &lowered, 7, 1_000);
@@ -3840,6 +3262,116 @@ mod tests {
     }
 
     /// A handler host over the tree's built-in packages, serving `qwen3-test`.
+    /// A generation a handler states in the base's typed terms, with no protocol schema, lowers
+    /// into its `prompts · n` choices: a token prompt computed as it is, a text tokenized
+    /// without a template, each sample seeded `seed + j`; the engine refuses what the model or
+    /// the workers cannot compute, naming the field of `Generate` it refused.
+    #[test]
+    fn a_typed_generation_lowers_without_a_protocol_schema() {
+        use evoserve::request::SamplingParams as Params;
+
+        let dir = fixture_checkpoint(false, None);
+        let engine = engine(dir.path(), 64);
+        let tok = engine.tokenizer.as_ref().unwrap();
+        let params = Params {
+            n: 2,
+            max_tokens: TokenBound::Stated(4),
+            seed: Some(7),
+            logprobs: Some(2),
+            ..Params::default()
+        };
+        let generate = Generate::new(
+            vec![
+                RequestPrompt::Tokens(vec![5, 6, 7]),
+                RequestPrompt::Text {
+                    text: "hello world".to_owned(),
+                    add_special_tokens: false,
+                },
+            ],
+            params.clone(),
+        );
+
+        let choices = engine
+            .lower(&modules(), &generate, RequestId(1), None, 20)
+            .unwrap();
+        assert_eq!(choices.len(), 4);
+        assert_eq!(choices[0].generation.prompt_token_ids, vec![5, 6, 7]);
+        assert_eq!(
+            choices[2].generation.prompt_token_ids,
+            tok.encode("hello world", false).unwrap()
+        );
+        let seeds: Vec<_> = choices
+            .iter()
+            .map(|choice| choice.generation.sampling.seed)
+            .collect();
+        assert_eq!(seeds, vec![Some(7), Some(8), Some(7), Some(8)]);
+        assert!(
+            choices
+                .iter()
+                .all(|choice| choice.generation.max_und_tokens == 4)
+        );
+        assert!(
+            choices
+                .iter()
+                .all(|choice| choice.generation.sampling.n_logprobs == 2)
+        );
+        assert_eq!(
+            choices
+                .iter()
+                .map(|choice| choice.counts_prompt)
+                .collect::<Vec<_>>(),
+            vec![true, false, true, false]
+        );
+
+        let refused = |params: Params, prompt: RequestPrompt| {
+            engine
+                .lower(
+                    &modules(),
+                    &Generate::new(vec![prompt], params),
+                    RequestId(2),
+                    None,
+                    20,
+                )
+                .err()
+                .expect("a refusal")
+        };
+        let tokens = RequestPrompt::Tokens(vec![5, 6, 7]);
+        let past_room = refused(
+            Params {
+                max_tokens: TokenBound::Stated(62),
+                ..params.clone()
+            },
+            tokens.clone(),
+        );
+        assert_eq!(past_room.param.as_deref(), Some("max_tokens"));
+        let room = engine
+            .lower(
+                &modules(),
+                &Generate::new(
+                    vec![tokens.clone()],
+                    Params {
+                        max_tokens: TokenBound::Room { cap: Some(100) },
+                        ..params.clone()
+                    },
+                ),
+                RequestId(3),
+                None,
+                20,
+            )
+            .unwrap();
+        assert_eq!(room[0].generation.max_und_tokens, 61);
+        let past_candidates = refused(
+            Params {
+                logprobs: Some(21),
+                ..params.clone()
+            },
+            tokens,
+        );
+        assert_eq!(past_candidates.param.as_deref(), Some("logprobs"));
+        let past_vocabulary = refused(params, RequestPrompt::Tokens(vec![u32::MAX - 1]));
+        assert_eq!(past_vocabulary.param.as_deref(), Some("prompt"));
+    }
+
     fn openai_host() -> super::super::handlers::HandlerHost {
         super::super::handlers::HandlerHost::new(
             registry::tree_builtins().expect("the built-in packages build"),
@@ -3877,12 +3409,92 @@ mod tests {
         engine: &ChatEngine,
         body: &Value,
     ) -> Result<Vec<LoweredChatRequest>, Failure> {
-        engine.lower_completion(
-            &modules(),
-            body.to_string().as_bytes(),
-            RequestId(1),
-            None,
-            20,
+        lower_completions(engine, body.to_string().as_bytes(), RequestId(1), None, 20)
+    }
+
+    /// `body` posted to `path` through the built-in OpenAI handler: the request it accepted, or
+    /// the failure its refusal states (its status and error document).
+    fn accept_openai(path: &str, body: &[u8]) -> Result<evoserve::request::Request, Failure> {
+        use super::super::handlers::{AcceptedFrame, HandlerHost};
+
+        thread_local! {
+            static HOST: std::cell::RefCell<HandlerHost> = std::cell::RefCell::new(openai_host());
+        }
+        let mut wire = format!(
+            "POST {path} HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        wire.extend_from_slice(body);
+
+        match HOST.with(|host| host.borrow_mut().accept(&wire).unwrap()) {
+            AcceptedFrame::Compute { request, .. } => Ok(request),
+            AcceptedFrame::Reply { bytes, .. } | AcceptedFrame::Close { bytes, .. } => {
+                let text = String::from_utf8_lossy(&bytes);
+                let status = text[9..12].parse().expect("a status line");
+                let error = json_document(&bytes)["error"].clone();
+                Err(Failure {
+                    status,
+                    code: error["code"].as_str().unwrap_or_default().to_owned(),
+                    message: error["message"].as_str().unwrap_or_default().to_owned(),
+                    param: error["param"].as_str().map(str::to_owned),
+                })
+            }
+            other => panic!("expected the handler to accept or refuse {path}, got {other:?}"),
+        }
+    }
+
+    /// The choices `engine` lowers `body`, posted to `path` through the built-in OpenAI
+    /// handler, into: the handler's refusal, the engine's, or the lowered choices.
+    fn lower_posted(
+        engine: &ChatEngine,
+        path: &str,
+        body: &[u8],
+        request_id: RequestId,
+        limits: Option<&GenerationLimits>,
+        max_logprobs: u32,
+    ) -> Result<Vec<LoweredChatRequest>, Failure> {
+        let request = accept_openai(path, body)?;
+        let Some(evoserve::request::Action::Generate(generate)) = request.action() else {
+            panic!("expected Action::Generate from {path}");
+        };
+        engine.lower(&modules(), generate, request_id, limits, max_logprobs)
+    }
+
+    /// The choice `engine` lowers the chat completion request `body` into.
+    fn lower_chat(
+        engine: &ChatEngine,
+        body: &[u8],
+        request_id: RequestId,
+        limits: Option<&GenerationLimits>,
+        max_logprobs: u32,
+    ) -> Result<LoweredChatRequest, Failure> {
+        lower_posted(
+            engine,
+            "/v1/chat/completions",
+            body,
+            request_id,
+            limits,
+            max_logprobs,
+        )
+        .map(|mut choices| choices.remove(0))
+    }
+
+    /// The choices `engine` lowers the completion request `body` into.
+    fn lower_completions(
+        engine: &ChatEngine,
+        body: &[u8],
+        request_id: RequestId,
+        limits: Option<&GenerationLimits>,
+        max_logprobs: u32,
+    ) -> Result<Vec<LoweredChatRequest>, Failure> {
+        lower_posted(
+            engine,
+            "/v1/completions",
+            body,
+            request_id,
+            limits,
+            max_logprobs,
         )
     }
 
@@ -3986,11 +3598,12 @@ mod tests {
         let engine = engine(dir.path(), 0);
         let tok = engine.tokenizer.as_ref().unwrap();
 
+        // A request that leaves `max_tokens` out takes OpenAI's default of 16.
         let text = lower_completion(&engine, &json!({"prompt": "hello world"})).unwrap();
         assert_eq!(text.len(), 1);
         let prompt = tok.encode("hello world", true).unwrap();
         assert_eq!(text[0].generation.prompt_token_ids, prompt);
-        assert_eq!(text[0].generation.max_und_tokens, 1024 - prompt.len());
+        assert_eq!(text[0].generation.max_und_tokens, 16);
         assert!(!text[0].message);
 
         let ids = lower_completion(
@@ -4193,9 +3806,7 @@ mod tests {
         else {
             panic!("expected a Compute frame for /v1/chat/completions");
         };
-        let lowered = engine
-            .lower_request(&modules(), body.as_bytes(), RequestId(1), None, 20)
-            .unwrap();
+        let lowered = lower_chat(&engine, body.as_bytes(), RequestId(1), None, 20).unwrap();
         let prompt = lowered.generation.prompt_token_ids.len();
         let session = ChatFormatSession::new(key, request, &lowered, 1, 1_000);
         let mut encoded = service::msgpack::encode(&session).unwrap();
@@ -4384,9 +3995,7 @@ mod tests {
         else {
             panic!("expected Compute frame");
         };
-        let lowered = engine
-            .lower_request(&modules(), body.as_bytes(), RequestId(1), None, 20)
-            .unwrap();
+        let lowered = lower_chat(&engine, body.as_bytes(), RequestId(1), None, 20).unwrap();
         let mut session = ChatFormatSession::new(key, request, &lowered, 1, 1_000);
         session.modules = None;
         session.bind_default_modules(&modules());

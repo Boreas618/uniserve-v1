@@ -2,9 +2,10 @@
 //! events or responded as one document.
 //!
 //! `accept` reads what the response needs of the request (its model, `echo`, `logprobs`, the
-//! response fields it asks for) and states the request to the base as it came, in OpenAI's
-//! completion schema: the base tokenizes a text prompt without a chat template, takes a prompt of
-//! token identifiers as it is, and computes it as any chat request. `respond` writes the outputs:
+//! response fields it asks for) and translates OpenAI's completion schema into the base's typed
+//! generation ([`Generate`](evoserve::request::Generate)): the base tokenizes a text prompt
+//! without a chat template, takes a prompt of token identifiers as it is, and computes it as any
+//! chat request. `respond` writes the outputs:
 //! each step's as one `text_completion` chunk, or every output at once as one `text_completion`
 //! document.
 //!
@@ -34,6 +35,7 @@ use evoserve::handler::{
 use evoserve::request::Request;
 
 use crate::error::{document, failure, refusal};
+use crate::generate;
 use crate::response::{
     CompletionUsage, DONE, UNLIKELY_LOGPROB, continuing, event, failed, kept, now_nanos,
     response_id, stop_reason, stream_head, wire,
@@ -224,8 +226,8 @@ impl Completions {
         }
 
         let stop = StopCriteria::parse(&body)?;
-        let defaulted = state_completion_max_tokens(&mut body);
-        let merged = merge_generation_defaults(&mut body, generation_defaults, false) || defaulted;
+        state_completion_max_tokens(&mut body);
+        merge_generation_defaults(&mut body, generation_defaults, false);
 
         // vLLM names a completion by the `x-request-id` header, else by the `request_id` its
         // body states.
@@ -239,12 +241,8 @@ impl Completions {
         let incremental = stream || stop.is_active();
         let fields = Fields::of(&body, id, created, stream, stop);
 
-        let payload = if merged {
-            serde_json::to_vec(&body).unwrap_or_else(|_| http.body().to_vec())
-        } else {
-            http.body().to_vec()
-        };
-        let request = Request::completion(payload)
+        let generate = generate::completion(&body).map_err(|refused| failure(&refused))?;
+        let request = Request::generate(generate)
             .with_extra(FIELDS, serde_json::to_string(&fields).unwrap_or_default());
         Ok(if incremental {
             request.streamed()
