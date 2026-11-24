@@ -45,7 +45,6 @@ use crate::limits::elements;
 use crate::limits::{CALL_CPU, CALL_DEADLINE, CALL_GRACE, CHILD_ADDRESS_SPACE, CHILD_PROCESSES};
 #[cfg(feature = "ffmpeg")]
 use crate::mux::Container;
-#[cfg(feature = "ffmpeg")]
 use crate::probe;
 #[cfg(feature = "ffmpeg")]
 use crate::read;
@@ -70,45 +69,6 @@ pub struct ImageFactsInfo {
     pub format: String,
     pub width: u32,
     pub height: u32,
-}
-
-/// Probed video stream metadata returned across the subprocess boundary.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct VideoStreamInfo {
-    pub codec: String,
-    pub pixel_format: String,
-    pub width: u32,
-    pub height: u32,
-    pub sample_aspect: Option<(u32, u32)>,
-    pub frame_rate: Option<(u32, u32)>,
-    pub rotation: Option<f64>,
-    pub frames: u64,
-}
-
-/// Probed audio stream metadata returned across the subprocess boundary.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AudioStreamInfo {
-    pub codec: String,
-    pub rate: u32,
-    pub channels: u32,
-    pub bit_rate: Option<u64>,
-    pub duration_us: Option<u64>,
-}
-
-/// Probed container summary returned across the subprocess boundary.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ContainerInfo {
-    pub format_name: String,
-    pub video: Option<VideoStreamInfo>,
-    pub audio: Option<AudioStreamInfo>,
-}
-
-/// Decoded audio track extent returned across the subprocess boundary.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AudioTrackInfo {
-    pub rate: u32,
-    pub channels: usize,
-    pub samples: usize,
 }
 
 /// Preserved error classification returned across the subprocess boundary.
@@ -222,8 +182,8 @@ pub enum Response {
     Ok,
     Offset { next: i64 },
     ImageFacts(ImageFactsInfo),
-    Container(ContainerInfo),
-    AudioTrack(AudioTrackInfo),
+    Container(probe::Container),
+    AudioTrack(probe::DecodedTrack),
     Media { bytes: u64 },
     Error { kind: ErrorKind, message: String },
 }
@@ -440,44 +400,13 @@ impl Service {
                 let refs: Vec<&str> = formats.iter().map(String::as_str).collect();
                 let timeout = Duration::from_millis(timeout_ms).min(CALL_DEADLINE);
                 let container = probe::probe_container(slice, &refs, timeout)?;
-                Ok((
-                    Response::Container(ContainerInfo {
-                        format_name: container.format_name,
-                        video: container.video.map(|video| VideoStreamInfo {
-                            codec: video.codec,
-                            pixel_format: video.pixel_format,
-                            width: video.width,
-                            height: video.height,
-                            sample_aspect: video.sample_aspect,
-                            frame_rate: video.frame_rate,
-                            rotation: video.rotation,
-                            frames: video.frames,
-                        }),
-                        audio: container.audio.map(|audio| AudioStreamInfo {
-                            codec: audio.codec,
-                            rate: audio.rate,
-                            channels: audio.channels,
-                            bit_rate: audio.bit_rate,
-                            duration_us: audio
-                                .duration
-                                .and_then(|duration| u64::try_from(duration.as_micros()).ok()),
-                        }),
-                    }),
-                    Vec::new(),
-                ))
+                Ok((Response::Container(container), Vec::new()))
             }
             Request::DecodedTrack { bytes } => {
                 let mapped = map_optional_payload(bytes, descriptors)?;
                 let slice = mapped.as_ref().map_or(&[][..], |media| media.bytes());
                 let track = probe::decoded_track(slice)?;
-                Ok((
-                    Response::AudioTrack(AudioTrackInfo {
-                        rate: track.rate,
-                        channels: track.channels,
-                        samples: track.samples,
-                    }),
-                    Vec::new(),
-                ))
+                Ok((Response::AudioTrack(track), Vec::new()))
             }
             Request::EncodeVideoUnit {
                 bytes,
@@ -1117,7 +1046,7 @@ impl Client {
         data: &[u8],
         formats: &[&str],
         timeout: Duration,
-    ) -> Result<ContainerInfo> {
+    ) -> Result<probe::Container> {
         let fd = (!data.is_empty())
             .then(|| seal_to_memfd(data))
             .transpose()?;
@@ -1131,7 +1060,7 @@ impl Client {
         media: &MappedMedia,
         formats: &[&str],
         timeout: Duration,
-    ) -> Result<ContainerInfo> {
+    ) -> Result<probe::Container> {
         let fd = media
             .descriptor()
             .ok_or_else(|| Error::invalid("mapped media missing descriptor"))?;
@@ -1144,7 +1073,7 @@ impl Client {
         fds: &[BorrowedFd<'_>],
         formats: &[&str],
         timeout: Duration,
-    ) -> Result<ContainerInfo> {
+    ) -> Result<probe::Container> {
         let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
         expect_container(self.call(
             &Request::ProbeContainer {
@@ -1157,7 +1086,7 @@ impl Client {
     }
 
     /// Probes the decoded extent of an audio container via `memfd`.
-    pub fn decoded_track(&mut self, data: &[u8]) -> Result<AudioTrackInfo> {
+    pub fn decoded_track(&mut self, data: &[u8]) -> Result<probe::DecodedTrack> {
         let fd = (!data.is_empty())
             .then(|| seal_to_memfd(data))
             .transpose()?;
@@ -1166,14 +1095,14 @@ impl Client {
     }
 
     /// Probes the decoded audio extent of an already-mapped [`MappedMedia`] without copying.
-    pub fn decoded_track_media(&mut self, media: &MappedMedia) -> Result<AudioTrackInfo> {
+    pub fn decoded_track_media(&mut self, media: &MappedMedia) -> Result<probe::DecodedTrack> {
         let fd = media
             .descriptor()
             .ok_or_else(|| Error::invalid("mapped media missing descriptor"))?;
         self.decoded_track_raw(media.bytes().len() as u64, &[fd])
     }
 
-    fn decoded_track_raw(&mut self, bytes: u64, fds: &[BorrowedFd<'_>]) -> Result<AudioTrackInfo> {
+    fn decoded_track_raw(&mut self, bytes: u64, fds: &[BorrowedFd<'_>]) -> Result<probe::DecodedTrack> {
         expect_audio_track(self.call(&Request::DecodedTrack { bytes }, fds)?)
     }
 
@@ -1705,7 +1634,7 @@ impl SupervisedClient {
         data: &[u8],
         formats: &[&str],
         timeout: Duration,
-    ) -> Result<ContainerInfo> {
+    ) -> Result<probe::Container> {
         let fd = (!data.is_empty())
             .then(|| seal_to_memfd(data))
             .transpose()?;
@@ -1724,7 +1653,7 @@ impl SupervisedClient {
     }
 
     /// Probes the decoded extent of an audio container via `memfd`.
-    pub fn decoded_track(&self, data: &[u8]) -> Result<AudioTrackInfo> {
+    pub fn decoded_track(&self, data: &[u8]) -> Result<probe::DecodedTrack> {
         let fd = (!data.is_empty())
             .then(|| seal_to_memfd(data))
             .transpose()?;
@@ -2130,7 +2059,7 @@ fn expect_image_facts(reply: (Response, Vec<OwnedFd>)) -> Result<ImageFactsInfo>
     }
 }
 
-fn expect_container(reply: (Response, Vec<OwnedFd>)) -> Result<ContainerInfo> {
+fn expect_container(reply: (Response, Vec<OwnedFd>)) -> Result<probe::Container> {
     match reply {
         (Response::Container(container), out_fds) => {
             ensure_no_descriptors(&out_fds)?;
@@ -2143,7 +2072,7 @@ fn expect_container(reply: (Response, Vec<OwnedFd>)) -> Result<ContainerInfo> {
     }
 }
 
-fn expect_audio_track(reply: (Response, Vec<OwnedFd>)) -> Result<AudioTrackInfo> {
+fn expect_audio_track(reply: (Response, Vec<OwnedFd>)) -> Result<probe::DecodedTrack> {
     match reply {
         (Response::AudioTrack(track), out_fds) => {
             ensure_no_descriptors(&out_fds)?;

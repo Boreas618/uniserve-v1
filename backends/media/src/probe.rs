@@ -148,7 +148,7 @@ fn image_header(encoded: &[u8]) -> Result<ImageFacts> {
 }
 
 /// An audio or video file's demuxer and streams.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Container {
     /// The demuxer's names, as FFmpeg states them (`mov,mp4,m4a,3gp,3g2,mj2`).
     pub format_name: String,
@@ -168,7 +168,7 @@ impl Container {
 }
 
 /// A video stream, as its container declares it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct VideoStream {
     /// The codec, as FFmpeg names it (`h264`, `hevc`).
     pub codec: String,
@@ -247,7 +247,7 @@ impl VideoStream {
 }
 
 /// An audio stream, as its container declares it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AudioStream {
     /// The codec, as FFmpeg names it (`aac`, `mp3`).
     pub codec: String,
@@ -304,32 +304,12 @@ pub fn probe_container(encoded: &[u8], formats: &[&str], timeout: Duration) -> R
     }
     #[cfg(not(feature = "ffmpeg"))]
     {
-        let info = crate::subprocess::shared_client().probe_container(encoded, formats, timeout)?;
-        Ok(Container {
-            format_name: info.format_name,
-            video: info.video.map(|video| VideoStream {
-                codec: video.codec,
-                pixel_format: video.pixel_format,
-                width: video.width,
-                height: video.height,
-                sample_aspect: video.sample_aspect,
-                frame_rate: video.frame_rate,
-                rotation: video.rotation,
-                frames: video.frames,
-            }),
-            audio: info.audio.map(|audio| AudioStream {
-                codec: audio.codec,
-                rate: audio.rate,
-                channels: audio.channels,
-                bit_rate: audio.bit_rate,
-                duration: audio.duration_us.map(Duration::from_micros),
-            }),
-        })
+        crate::subprocess::shared_client().probe_container(encoded, formats, timeout)
     }
 }
 
 /// An audio track as [`crate::read::read_audio`] decodes it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DecodedTrack {
     /// The rate the track decodes at: its stream's declared rate.
     pub rate: u32,
@@ -362,12 +342,7 @@ pub fn decoded_track(encoded: &[u8]) -> Result<DecodedTrack> {
     }
     #[cfg(not(feature = "ffmpeg"))]
     {
-        let info = crate::subprocess::shared_client().decoded_track(encoded)?;
-        Ok(DecodedTrack {
-            rate: info.rate,
-            channels: info.channels,
-            samples: info.samples,
-        })
+        crate::subprocess::shared_client().decoded_track(encoded)
     }
 }
 
