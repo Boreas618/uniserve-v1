@@ -138,9 +138,9 @@ struct Shared {
 /// made for its connector, and run the server's tasks until the server closes the connection.
 pub fn run(channel: service::Connection, settings: &Settings) -> Result<(), Error> {
     let hostname = crate::host_name()?;
-    // Mooncake Store's C API is opened and validated by its SONAME (including ABI layout,
-    // required C symbols, and ELF DT_SONAME) through the shared `crate::dlopen` loader before any
-    // store exists; the binding's environment-variable lookup is never asked.
+    // Mooncake Store's C API is opened by its soname, checked to be the object of that name and
+    // to export every entry point the binding calls (`crate::dlopen`) before any store exists;
+    // the binding's environment-variable lookup is never asked.
     crate::dlopen::load_mooncake_store().map_err(|error| {
         Error::Settings(format!(
             "Mooncake Store's C API ({}, release {}) cannot be loaded from the loader's default \
