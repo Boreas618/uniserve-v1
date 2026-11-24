@@ -1,4 +1,4 @@
-"""The Triton compile driver: a kernel and its constants to a cubin and metadata.
+"""The Triton compile driver: a kernel to its cubin and metadata.
 
 The compile cache compiles a Triton source by handing its request to
 :func:`build`, and keeps what it writes into the request's output directory:

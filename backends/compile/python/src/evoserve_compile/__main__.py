@@ -34,7 +34,6 @@ from collections.abc import Callable
 from evoserve_compile import cute_dsl, fetch, toolchain, triton
 from evoserve_compile.request import Request
 
-
 #: How each source kind is compiled.
 DRIVERS: dict[str, Callable[[Request], None]] = {
     "triton": triton.build,
