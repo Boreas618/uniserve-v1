@@ -8,6 +8,7 @@
 //! OpenAI, SQL, Dynamo, KV events, OTLP, Prometheus, Processors) executes outside the daemon in
 //! wasm packages (`packages/*`).
 
+mod clock;
 pub mod config;
 pub mod connections;
 pub mod engine;

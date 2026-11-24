@@ -432,7 +432,7 @@ impl Trial {
             baselines,
             recorder: None,
             began,
-            began_ns: super::controllers::unix_nanos(),
+            began_ns: crate::clock::now_unix_nanos(),
             counts,
             published: began,
             published_counts: counts,

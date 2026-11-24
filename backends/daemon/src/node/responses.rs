@@ -15,6 +15,7 @@ use tracing::warn;
 use super::bridge::{InFlightGuard, http_error_response};
 use super::choices::{ChoiceHandoff, Choices};
 use super::handoff::StreamHandoff;
+use crate::clock;
 use crate::connections::ConnectionManager;
 use crate::leader::Leader;
 use crate::observation::record::{self, Recorder};
@@ -260,12 +261,6 @@ pub(super) struct Response {
     pub(super) conns: Arc<ConnectionManager>,
     pub(super) pause: PauseRx,
     pub(super) registration: ActiveStreamGuard,
-}
-
-fn now_unix_ns() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
 /// How many times one formatting is attempted again after the serving engines changed under it.
@@ -723,7 +718,7 @@ pub(super) async fn drive_compute_request(
             let op = crate::engine::client::EngineOp::FormatEvents {
                 session,
                 events: vec![wire::TimedEvent {
-                    at_ns: now_unix_ns(),
+                    at_ns: clock::now_unix_nanos(),
                     event: Some(ev),
                     choice: 0,
                 }],
@@ -961,11 +956,7 @@ async fn run_compute_loop(
         };
         Some(StreamHandoff {
             conn_id,
-            arrival: arrived
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |since| {
-                    u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
-                }),
+            arrival: clock::unix_nanos(arrived),
             replica: first.replica,
             engine_request: first.engine_request,
             consumed: first.consumed,
@@ -1033,7 +1024,7 @@ async fn run_compute_loop(
                         }
                     };
                     match next {
-                        Some((choice, ev)) => (choice, now_unix_ns(), ev),
+                        Some((choice, ev)) => (choice, clock::now_unix_nanos(), ev),
                         None => return,
                     }
                 }
@@ -1049,7 +1040,7 @@ async fn run_compute_loop(
             while !terminal && batch.len() < MAX_COALESCED_EVENTS {
                 if let Some(next_ev) = choices.try_recv(choice) {
                     terminal = next_ev.is_terminal();
-                    batch.push((now_unix_ns(), next_ev));
+                    batch.push((clock::now_unix_nanos(), next_ev));
                 } else {
                     break;
                 }
@@ -1059,7 +1050,7 @@ async fn run_compute_loop(
             if return_logprobs && let Some((_, Event::TextToken { id, .. })) = batch.last() {
                 let id = *id;
                 if let Some(next_ev) = choices.recv_from(choice).await {
-                    let next_ns = now_unix_ns();
+                    let next_ns = clock::now_unix_nanos();
                     if matches!(&next_ev, Event::TokenLogprobs { id: lid, .. } if *lid == id) {
                         batch.push((next_ns, next_ev));
                     } else {
@@ -1146,7 +1137,7 @@ async fn run_compute_loop(
                         ..
                     }
             );
-            collected.push(timed(choice, now_unix_ns(), ev));
+            collected.push(timed(choice, clock::now_unix_nanos(), ev));
             if failed {
                 // The response fails with its choice: the others end with it.
                 choices.finish("error");

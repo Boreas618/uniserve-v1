@@ -293,7 +293,9 @@ async fn respond(stream: UnixStream, service: Arc<dyn CommandService>) {
                         if let Some(phase) = phase && last != Some(phase) {
                             last = Some(phase);
                             if phase == proto::admin::Phase::Switching && switched.is_none() {
-                                switched = Some((std::time::Instant::now(), now_nanos()));
+                                let at = i64::try_from(crate::clock::now_unix_nanos())
+                                    .unwrap_or(i64::MAX);
+                                switched = Some((std::time::Instant::now(), at));
                             }
                             let report = Report::Phase { phase: phase_name(phase) };
                             let _ = write(&mut writer, &report).await;
@@ -321,14 +323,6 @@ async fn respond(stream: UnixStream, service: Arc<dyn CommandService>) {
         }
     };
     let _ = write(&mut writer, &ended).await;
-}
-
-fn now_nanos() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::SystemTime::UNIX_EPOCH)
-        .map_or(0, |since| {
-            i64::try_from(since.as_nanos()).unwrap_or(i64::MAX)
-        })
 }
 
 fn phase_name(phase: proto::admin::Phase) -> String {
