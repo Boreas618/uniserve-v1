@@ -421,7 +421,7 @@ pub(crate) fn failure_to_core(failure: Failure) -> core::Failure {
         FailureKind::StaleModules => core::FailureKind::StaleModules,
         FailureKind::ProcessExit => core::FailureKind::ProcessExit,
         FailureKind::Decision => core::FailureKind::Decision,
-        FailureKind::Threshold(_) | FailureKind::Deadline => core::FailureKind::Threshold,
+        FailureKind::Deadline => core::FailureKind::Threshold,
         FailureKind::Fault(_)
         | FailureKind::Stalled
         | FailureKind::NonFiniteLogits
@@ -444,7 +444,9 @@ pub(crate) fn failure_from_core(failure: core::Failure) -> Failure {
             core::FailureKind::StaleModules => FailureKind::StaleModules,
             core::FailureKind::ProcessExit => FailureKind::ProcessExit,
             core::FailureKind::Decision => FailureKind::Decision,
-            core::FailureKind::Threshold => FailureKind::Threshold(proto::admin::Threshold::Metrics),
+            // The daemon states a trial's thresholds through its controllers' decisions
+            // (`Decision`): the deadline is the one failure it gives the updater as a threshold.
+            core::FailureKind::Threshold => FailureKind::Deadline,
             core::FailureKind::Fault => FailureKind::Fault(proto::process::FaultKind::Unspecified),
         });
     Failure::new(kind, failure.reason)

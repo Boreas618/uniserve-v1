@@ -88,7 +88,7 @@ pub mod process {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, METRICS);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, TRIAL_SERIES);
 
 /// The version of the engine interface whose records name no engine package: a daemon starts
 /// every engine from its own image, so an epoch's module set, its launch and the configuration it
@@ -192,6 +192,18 @@ pub const UPDATE_TAGS: u32 = 27;
 /// The window's oldest version is [`FETCH`]: no release serves an engine of an earlier one, so
 /// the store's rows never cross whole within a request (`HandleBytes::events_json`, reserved).
 pub const METRICS: u32 = 29;
+
+// NAME-PENDING: `TRIAL_SERIES`.
+/// The version of the engine interface in which an update's trial thresholds and comparison
+/// tolerance are the `trial` controller package's own parameters (`packages/controllers/trial`):
+/// the leader daemon publishes a trial's readings as the deployment's series
+/// (`evoserve::controller::TRIAL_*`, handed over as [`SERIES`] states), `TuneControllers` lends
+/// no series of its own (its field 5 reserved), and `Tune` carries no comparison tolerance (its
+/// field 28 reserved). An engine whose connection agreed on an earlier version reads its trial's
+/// thresholds from controller options the daemon no longer states and its readings from a field
+/// the daemon no longer sends: its trial controller judges a trial by a lost target alone, and a
+/// preparation's comparison by its default tolerance.
+pub const TRIAL_SERIES: u32 = 30;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the

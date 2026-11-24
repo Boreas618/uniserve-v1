@@ -8,7 +8,8 @@ The protocol is artifacts/cases/iteration/protocol.md.
   for Model, `speculation` for Schedule, `graph-runner` for Runner, `accept`
   and `f16-weights` for Kernel) plus the `latency` and `agreement` probes,
   context 65,536 tokens on one GB200 (`cuda:0`), `update_config.trial = "90s"`,
-  and `update_config.rollback.metrics.departed_tokens_total = 0`;
+  and the `trial` controller registered with the metric bound
+  `departed_tokens_total = 0`;
 - `variants/`: the three operator wrong changes applied at hours 1, 2 and 3:
   - `wrong-a-accept/accept.py`: returns `agreed + 1` accepted tokens;
   - `wrong-b-trap/mtp.rs`: drafter's `forward` traps on its first call with an
@@ -17,10 +18,10 @@ The protocol is artifacts/cases/iteration/protocol.md.
     every draft token is accepted without matching the target's choice.
 
 Path dependencies into the base tree (`sdk/evoserve`, `packages/latency`,
-`packages/agreement`, `packages/qwen3-vl`) are written as absolute paths into
-`<tree>` (default: the repository root containing this script) so `serve.sh`
-can copy `evoserve-qwen36/` into a fresh git checkout per run without breaking
-dependencies.
+`packages/agreement`, `packages/controllers/trial`, `packages/qwen3-vl`) are
+written as absolute paths into `<tree>` (default: the repository root
+containing this script) so `serve.sh` can copy `evoserve-qwen36/` into a fresh
+git checkout per run without breaking dependencies.
 """
 
 from __future__ import annotations
@@ -129,6 +130,7 @@ def write_deployment(tree: Path) -> Path:
             'f16-weights = { path = "f16-weights" }',
             f'latency = {{ path = "{tree}/packages/latency" }}',
             f'agreement = {{ path = "{tree}/packages/agreement" }}',
+            f'trial = {{ path = "{tree}/packages/controllers/trial" }}',
             "",
             "[package.metadata.evoserve]",
             f'model_dir = "{MODELS_DIR / "Qwen3.6-35B-A3B"}"',
@@ -147,9 +149,6 @@ def write_deployment(tree: Path) -> Path:
             "",
             "[package.metadata.evoserve.update_config]",
             'trial = "90s"',
-            "",
-            "[package.metadata.evoserve.update_config.rollback.metrics]",
-            "departed_tokens_total = 0",
             "",
             "[package.metadata.evoserve.storage_config]",
             'buffer_pool_trace = "/var/tmp/cases-iteration/trace"',
@@ -179,6 +178,14 @@ def write_deployment(tree: Path) -> Path:
             "    accept::register();",
             "    latency::register();",
             "    agreement::register();",
+            "    // An update rolls back at the first token it departs on.",
+            "    trial::register(trial::Thresholds {",
+            "        metrics: [",
+            '            ("departed_tokens_total".to_owned(), 0.0),',
+            "        ]",
+            "        .into(),",
+            "        ..trial::Thresholds::default()",
+            "    });",
             "}",
             "",
         ]

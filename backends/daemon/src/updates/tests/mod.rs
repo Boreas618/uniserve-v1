@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use proto::admin::{EpochState, Failure, FailureKind, Phase, PreviousEpoch, RollbackConfig};
+use proto::admin::{EpochState, Failure, FailureKind, Phase, PreviousEpoch};
 use proto::process::{self, command};
 use proto::report::SchedulerStats;
 use testkit::process::Refusals;

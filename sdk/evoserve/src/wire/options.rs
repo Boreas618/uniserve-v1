@@ -16,8 +16,8 @@ pub struct Options {
     pub chunked_prefill_size: u32,
     pub tensor_parallel_size: u32,
     pub data_parallel_size: u32,
-    /// Additional named deployment options exposed to controllers (such as update trial
-    /// thresholds and comparison tolerances).
+    /// Additional named deployment options exposed to controllers (such as an update's step
+    /// options and the side of a trial a call judges).
     #[serde(default)]
     pub extra: BTreeMap<String, String>,
 }

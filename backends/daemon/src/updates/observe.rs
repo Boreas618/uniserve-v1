@@ -11,12 +11,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use proto::admin::{Rates, ReplicaReading, RollbackConfig, TrialReport};
+use proto::admin::{Rates, ReplicaReading, TrialReport};
 use proto::report::SchedulerStats;
-use proto::request::wire::SeriesSnapshot;
 use tokio::sync::watch;
 
-use crate::observation::Stats;
+use crate::observation::record::Recorder;
 
 /// One statistics report of one scheduler of one epoch: the interval's host-observed batch
 /// time, batches and query tokens.
@@ -30,6 +29,25 @@ pub(crate) struct Sample {
     pub(crate) batch_us: u64,
     pub(crate) batches: u64,
     pub(crate) tokens: u64,
+}
+
+impl Sample {
+    /// The report's own rates: its average step and, when its interval is known and not empty,
+    /// its throughput over that interval; `None` for a report of no batch.
+    pub(crate) fn rates(&self) -> Option<Rates> {
+        if self.batches == 0 {
+            return None;
+        }
+        let tokens_per_second = self
+            .since
+            .map(|since| self.at.saturating_duration_since(since))
+            .filter(|interval| !interval.is_zero())
+            .map(|interval| self.tokens as f64 / interval.as_secs_f64());
+        Some(Rates {
+            step_us: self.batch_us as f64 / self.batches as f64,
+            tokens_per_second,
+        })
+    }
 }
 
 /// The schedulers' statistics of every epoch of one replica, kept for the longest span a reader
@@ -118,14 +136,6 @@ impl Observer {
         service::lock(&self.free).get(&scheduler).copied()
     }
 
-    /// `epoch`'s rates over the `window` before now, from `since` on; `None` without a batch in
-    /// it.
-    pub(crate) fn rates(&self, epoch: u64, since: Instant, window: Duration) -> Option<Rates> {
-        let now = Instant::now();
-        let from = since.max(now.checked_sub(window).unwrap_or(since));
-        self.rates_between(epoch, from, now)
-    }
-
     /// `epoch`'s rates over the reports it made in `[from, until)`; `None` without a batch among
     /// them. The throughput is the tokens of the reports whose interval is known over the span
     /// those intervals cover: from the earliest interval's start to the latest report.
@@ -181,13 +191,11 @@ fn nanoseconds(span: Duration) -> u64 {
 }
 
 /// The span an observer keeps for a deployment whose updates `options` configure: the longest a
-/// reader reads back from a report's arrival. A trial's baseline is the `rollback.window` before
-/// the switch began, read once the switch's drain ended; the transfers' control reads its
-/// `baseline` before the preparation began.
+/// reader reads back from a report's arrival. A trial's baseline is the `baseline` before the
+/// switch began, read once the switch's drain ended; the transfers' control reads its `baseline`
+/// before the preparation began.
 pub(crate) fn span(options: &crate::config::UpdateConfig) -> Duration {
-    let trial =
-        options.rollback.window.unwrap_or_default() + Duration::from_secs_f64(options.drain_s);
-    trial.max(options.baseline)
+    options.baseline + Duration::from_secs_f64(options.drain_s)
 }
 
 /// Waits for the next record of any of `records`; never when there is none to wait on, or once
@@ -214,16 +222,17 @@ pub(crate) struct Baseline {
 }
 
 impl Baseline {
-    /// Captures `previous`'s baseline over `window` up to `switch`, when the switch began.
+    /// Captures `previous`'s rates over the `span` up to `switch`, when the switch began (the
+    /// deployment's `update_config.baseline`).
     pub(crate) fn new(
         observer: Arc<Observer>,
         epoch: u64,
         previous: Option<u64>,
-        window: Option<Duration>,
+        span: Duration,
         switch: Instant,
     ) -> Self {
-        let baseline = window.zip(previous).and_then(|(window, previous)| {
-            let from = switch.checked_sub(window).unwrap_or(switch);
+        let baseline = previous.and_then(|previous| {
+            let from = switch.checked_sub(span).unwrap_or(switch);
             observer.rates_between(previous, from, switch)
         });
         Self {
@@ -240,7 +249,8 @@ struct Reading {
     rates: Vec<Option<Rates>>,
 }
 
-/// Snapshot handed by the daemon to the engine's wasm `ControllerHost` (`TuneControllers`).
+/// What the controllers judging an update on trial are called with (`TuneControllers`): the
+/// trial's readings themselves reach them as the deployment's series ([`Trial::sample`]).
 pub(crate) struct TrialSample {
     /// The options the controllers read: the target's, which `options` encodes.
     pub(crate) read: evoserve::options::Options,
@@ -248,49 +258,17 @@ pub(crate) struct TrialSample {
     pub(crate) trial: Vec<u8>,
     pub(crate) kept: Vec<u8>,
     pub(crate) now_ns: u64,
-    pub(crate) series: Vec<SeriesSnapshot>,
 }
 
-/// Builds the deployment [`evoserve::options::Options`] passed to controllers, encoding
-/// `rollback` threshold parameters into `Options::extra`.
+/// Builds the deployment [`evoserve::options::Options`] passed to controllers from `config`, with
+/// the update's step options and, when the call judges one side of a trial, that `side` as
+/// extra options.
 pub(crate) fn controller_options(
     config: &crate::config::Config,
-    rollback: &RollbackConfig,
     side: Option<&str>,
 ) -> evoserve::options::Options {
     let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
     let mut extra = BTreeMap::new();
-    extra.insert(
-        "worker_config.compare_tolerance".to_owned(),
-        config.worker_config.compare_tolerance.to_string(),
-    );
-    if let Some(rate) = rollback.failure_rate {
-        extra.insert("rollback.failure_rate".to_owned(), rate.to_string());
-    }
-    if let Some(regression) = rollback.step_time_regression {
-        extra.insert(
-            "rollback.step_time_regression".to_owned(),
-            regression.to_string(),
-        );
-    }
-    if let Some(regression) = rollback.throughput_regression {
-        extra.insert(
-            "rollback.throughput_regression".to_owned(),
-            regression.to_string(),
-        );
-    }
-    if let Some(window) = rollback.window {
-        extra.insert(
-            "rollback.window_ns".to_owned(),
-            window.as_nanos().to_string(),
-        );
-    }
-    for (name, bound) in &rollback.metrics {
-        extra.insert(format!("rollback.metric.{name}"), bound.to_string());
-    }
-    if rollback.target_lost == proto::admin::TargetLost::Relaunch {
-        extra.insert("rollback.target_lost".to_owned(), "relaunch".to_owned());
-    }
     // The step options of an update, which a controller's answer during an epoch update's trial
     // steers it by (`crate::updates::steer`), and which otherwise change as any option does.
     let update = &config.update_config;
@@ -340,9 +318,8 @@ pub(crate) fn controller_options(
 ///
 /// An answer the configuration cannot state, naming the option: a count of `0` of an option
 /// that must be stated (`max_running_requests`, the parallel sizes), or a change of an extra
-/// option other than `worker_config.compare_tolerance` and the update's step options
-/// (`update_config.share`, `previous_epoch`, `in_flight`, `drain_s`), which reads the rollback
-/// thresholds and the trial's side.
+/// option other than the update's step options (`update_config.share`, `previous_epoch`,
+/// `in_flight`, `drain_s`), such as the trial's side.
 pub(crate) fn tuned_config(
     config: &crate::config::Config,
     read: &evoserve::options::Options,
@@ -391,8 +368,8 @@ pub(crate) fn tuned_config(
             .map_err(|error| format!("`{key}` of `{value}`: {error}"))
     };
 
-    // The extra options are read-only views of the configuration but for the comparison
-    // tolerance and the update's step options, which the configuration states.
+    // The extra options are read-only views of the configuration but for the update's step
+    // options, which the configuration states.
     let keys: std::collections::BTreeSet<&String> =
         read.extra.keys().chain(proposed.extra.keys()).collect();
     for key in keys {
@@ -401,11 +378,6 @@ pub(crate) fn tuned_config(
             continue;
         }
         match (key.as_str(), value) {
-            ("worker_config.compare_tolerance", Some(value)) => {
-                next.worker_config.compare_tolerance = value
-                    .parse()
-                    .map_err(|error| format!("`{key}` of `{value}`: {error}"))?;
-            }
             ("update_config.share", Some(value)) => {
                 next.update_config.share = number(key, value)?;
             }
@@ -424,37 +396,46 @@ pub(crate) fn tuned_config(
     Ok(next)
 }
 
-/// Neutral observation state of an active update trial: records baselines and builds
-/// [`TrialSample`] snapshots for the `trial` controller and [`TrialReport`] status views.
+/// The measurement of an active update trial: the kept side's baselines, and the trial's
+/// readings, which it publishes as the deployment's series for the controllers that judge the
+/// trial (`evoserve::controller::TRIAL_*`) and states in the update's status ([`TrialReport`]).
+/// It decides nothing: the thresholds are the judging controller's own.
 pub(crate) struct Trial {
-    thresholds: RollbackConfig,
     baselines: Vec<Baseline>,
-    stats: Option<Stats>,
+    /// The deployment's writer of its series, which the trial's readings are published to.
+    recorder: Option<Recorder>,
     began: Instant,
     /// When the trial began, in nanoseconds since the UNIX epoch: the controllers' clock.
     began_ns: u64,
+    /// The requests that had ended, and failed, when the trial began.
     counts: (u64, u64),
+    /// Up to when the trial's readings are published: the reports that arrived before it and
+    /// the requests counted by [`Self::published_counts`].
+    published: Instant,
+    published_counts: (u64, u64),
     target_options: evoserve::options::Options,
     kept_options: evoserve::options::Options,
     reading: Option<Reading>,
 }
 
 impl Trial {
-    /// Starts neutral observation tracking for an update trial.
+    /// Starts the measurement of an update's trial over `baselines`, the requests having ended
+    /// and failed `counts` so far.
     pub(crate) fn begin(
-        thresholds: RollbackConfig,
         baselines: Vec<Baseline>,
         counts: (u64, u64),
         target_options: evoserve::options::Options,
         kept_options: evoserve::options::Options,
     ) -> Self {
+        let began = Instant::now();
         Self {
-            thresholds,
             baselines,
-            stats: None,
-            began: Instant::now(),
+            recorder: None,
+            began,
             began_ns: super::controllers::unix_nanos(),
             counts,
+            published: began,
+            published_counts: counts,
             target_options,
             kept_options,
             reading: None,
@@ -470,84 +451,55 @@ impl Trial {
             .collect()
     }
 
-    /// Attaches the deployment's observation time-series store for metric sampling.
-    pub(crate) fn over(mut self, stats: Stats) -> Self {
-        self.stats = Some(stats);
+    /// Publishes the trial's readings through `recorder`, the deployment's writer of its series.
+    pub(crate) fn over(mut self, recorder: Recorder) -> Self {
+        self.recorder = Some(recorder);
         self
     }
 
-    /// Samples current trial rates, request counts, and metric series into a [`TrialSample`]
-    /// for the `trial` controller without making any threshold verdict.
+    /// Publishes the trial's readings since its previous sample, the requests having ended and
+    /// failed `counts` so far, and returns what the controllers that judge it are called with.
+    ///
+    /// Each report a scheduler of the target made since is published as one observation of its
+    /// step and throughput beside its replica's baseline; the requests that ended since, and
+    /// failed, are added to the trial's counters.
     pub(crate) fn sample(&mut self, counts: (u64, u64)) -> Option<TrialSample> {
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(self.began);
-        let window = self.thresholds.window;
-        let rates: Vec<Option<Rates>> = self
+
+        if let Some(recorder) = &self.recorder {
+            recorder.trial_requests(
+                counts.0.saturating_sub(self.published_counts.0),
+                counts.1.saturating_sub(self.published_counts.1),
+            );
+            for (index, replica) in self.baselines.iter().enumerate() {
+                let index = u32::try_from(index).unwrap_or(u32::MAX);
+                replica
+                    .observer
+                    .samples(replica.epoch, self.published, now, |sample| {
+                        if let Some(rates) = sample.rates() {
+                            recorder.trial_report(index, rates, replica.baseline);
+                        }
+                    });
+            }
+        }
+        self.published = now;
+        self.published_counts = counts;
+
+        // The status states each replica's rates over the trial so far.
+        let rates = self
             .baselines
             .iter()
             .map(|replica| {
-                window.and_then(|window| replica.observer.rates(replica.epoch, self.began, window))
+                replica
+                    .observer
+                    .rates_between(replica.epoch, self.began, now)
             })
             .collect();
         let requests = (
             counts.0.saturating_sub(self.counts.0),
             counts.1.saturating_sub(self.counts.1),
         );
-
-        let mut series = Vec::new();
-        let push_scalar = |out: &mut Vec<SeriesSnapshot>, name: &str, value: f64| {
-            out.push(SeriesSnapshot {
-                name: name.to_owned(),
-                quantile_p50: value,
-                quantile_p99: value,
-                rate: value,
-                sum: value,
-                max: value,
-                count: 1,
-            });
-        };
-        push_scalar(&mut series, "trial.requests_ended", requests.0 as f64);
-        push_scalar(&mut series, "trial.requests_failed", requests.1 as f64);
-
-        // Expose worst-case replica ratio relative to its baseline so multi-replica trials judge
-        // every replica conservatively through the single controller series interface.
-        let mut step_pair: Option<(f64, f64)> = None;
-        let mut tps_pair: Option<(f64, f64)> = None;
-        for (replica, current) in self.baselines.iter().zip(&rates) {
-            let (Some(base), Some(cur)) = (replica.baseline, current) else {
-                continue;
-            };
-            if base.step_us > 0.0 {
-                let ratio = cur.step_us / base.step_us;
-                if step_pair.is_none_or(|(b, c)| ratio > c / b) {
-                    step_pair = Some((base.step_us, cur.step_us));
-                }
-            }
-            if let (Some(base_tps), Some(cur_tps)) = (base.tokens_per_second, cur.tokens_per_second)
-                && base_tps > 0.0
-            {
-                let ratio = cur_tps / base_tps;
-                if tps_pair.is_none_or(|(b, c)| ratio < c / b) {
-                    tps_pair = Some((base_tps, cur_tps));
-                }
-            }
-        }
-        if let Some((base, cur)) = step_pair {
-            push_scalar(&mut series, "trial.step_us.kept", base);
-            push_scalar(&mut series, "trial.step_us", cur);
-        }
-        if let Some((base, cur)) = tps_pair {
-            push_scalar(&mut series, "trial.tokens_per_second.kept", base);
-            push_scalar(&mut series, "trial.tokens_per_second", cur);
-        }
-        if let Some(stats) = &self.stats {
-            for name in self.thresholds.metrics.keys() {
-                if let Some(added) = stats.series(name).window(elapsed).sum() {
-                    push_scalar(&mut series, name, added);
-                }
-            }
-        }
-
         self.reading = Some(Reading { requests, rates });
 
         let options = evoserve::abi::encode(&self.target_options).ok()?;
@@ -564,7 +516,6 @@ impl Trial {
             trial,
             kept,
             now_ns: self.began_ns.saturating_add(nanoseconds(elapsed)),
-            series,
         })
     }
 
@@ -588,7 +539,6 @@ impl Trial {
             })
             .collect();
         TrialReport {
-            thresholds: self.thresholds.clone(),
             seconds: self.began.elapsed().as_secs_f64(),
             requests_ended,
             requests_failed,
@@ -641,21 +591,21 @@ mod tests {
         let since = Instant::now();
         observer.record(1, 0, &stats(1_000, 10, 500));
         let first = observer
-            .rates(1, since, Duration::from_secs(60))
+            .rates_between(1, since, Instant::now())
             .expect("epoch 1 ran batches");
         assert_eq!(first.tokens_per_second, None, "{first:?}");
 
         observer.record(1, 0, &stats(3_000, 10, 500));
         observer.record(2, 0, &stats(90_000, 1, 1));
         let rates = observer
-            .rates(1, since, Duration::from_secs(60))
+            .rates_between(1, since, Instant::now())
             .expect("epoch 1 ran batches");
         assert!((rates.step_us - 200.0).abs() < 1e-9, "{rates:?}");
         assert!(
             rates.tokens_per_second.is_some_and(|rate| rate > 0.0),
             "{rates:?}"
         );
-        assert!(observer.rates(3, since, Duration::from_secs(60)).is_none());
+        assert!(observer.rates_between(3, since, Instant::now()).is_none());
     }
 
     /// Every record changes what a reader waits on, whichever observer of several it reads.
@@ -675,14 +625,73 @@ mod tests {
         assert_eq!(*records[0].borrow_and_update(), 1);
     }
 
+    /// A trial publishes each report its target's schedulers made since its previous sample as
+    /// one observation of its step and throughput beside the kept side's baseline of the same
+    /// replica, and the requests that ended and failed on trial as counters, once each: a
+    /// report made before the trial began, or of another epoch, is not the trial's.
+    #[test]
+    fn a_trial_publishes_its_targets_reports_beside_the_kept_baseline() {
+        use evoserve::controller::{
+            TRIAL_KEPT_STEP_SECONDS, TRIAL_KEPT_TOKENS_PER_SECOND, TRIAL_REQUESTS_ENDED,
+            TRIAL_REQUESTS_FAILED, TRIAL_STEP_SECONDS, TRIAL_TOKENS_PER_SECOND,
+        };
+
+        let observer = Arc::new(Observer::new(Duration::from_secs(60)));
+        // The kept epoch 1 served before the switch: 2 ms a step.
+        observer.record(1, 0, &stats(20_000, 10, 500));
+        observer.record(1, 0, &stats(20_000, 10, 500));
+        let switch = Instant::now();
+        let baseline = Baseline::new(
+            Arc::clone(&observer),
+            2,
+            Some(1),
+            Duration::from_secs(60),
+            switch,
+        );
+        let kept = baseline.baseline.expect("the kept epoch ran batches");
+        assert!((kept.step_us - 2_000.0).abs() < 1e-9, "{kept:?}");
+
+        // The target, epoch 2, reported once before the trial began.
+        observer.record(2, 0, &stats(30_000, 10, 500));
+        let recorder = crate::test_support::recorder();
+        let options = controller_options(&crate::config::Config::default(), None);
+        let mut trial =
+            Trial::begin(vec![baseline], (10, 1), options.clone(), options).over(recorder.clone());
+
+        // On trial: two reports of the target at 3 ms a step, one of the kept epoch.
+        observer.record(2, 0, &stats(30_000, 10, 500));
+        observer.record(1, 0, &stats(90_000, 10, 500));
+        observer.record(2, 0, &stats(30_000, 10, 500));
+        trial.sample((14, 2)).expect("the options encode");
+        // A sample with no report since publishes no step again.
+        trial.sample((15, 2)).expect("the options encode");
+
+        let series = recorder.store().stats();
+        let read = |name: &str| series.series(name).window(Duration::from_secs(60));
+        assert_eq!(read(TRIAL_STEP_SECONDS).count(), Some(2.0));
+        let step = read(TRIAL_STEP_SECONDS).sum().unwrap() / 2.0;
+        assert!((step - 0.003).abs() < 1e-12, "{step}");
+        assert_eq!(read(TRIAL_KEPT_STEP_SECONDS).count(), Some(2.0));
+        let baseline = read(TRIAL_KEPT_STEP_SECONDS).sum().unwrap() / 2.0;
+        assert!((baseline - 0.002).abs() < 1e-12, "{baseline}");
+        assert_eq!(read(TRIAL_TOKENS_PER_SECOND).count(), Some(2.0));
+        assert_eq!(read(TRIAL_KEPT_TOKENS_PER_SECOND).count(), Some(2.0));
+        assert_eq!(read(TRIAL_REQUESTS_ENDED).sum(), Some(5.0));
+        assert_eq!(read(TRIAL_REQUESTS_FAILED).sum(), Some(1.0));
+
+        let report = trial.report();
+        assert_eq!((report.requests_ended, report.requests_failed), (5, 1));
+        let rates = report.replicas[0].rates.expect("the target ran batches");
+        assert!((rates.step_us - 3_000.0).abs() < 1e-9, "{rates:?}");
+    }
+
     /// A controller's answer submits the serving configuration with the options the controller
     /// changed from those it read at their new values, and every other option at the serving
     /// configuration's, also one a revision applied since the controller read it.
     #[test]
     fn a_controllers_answer_changes_only_the_options_it_changed() {
         let read_config = crate::config::Config::default();
-        let rollback = RollbackConfig::default();
-        let read = controller_options(&read_config, &rollback, None);
+        let read = controller_options(&read_config, None);
 
         // A revision applied since the controller read the options changed the running bound.
         let mut serving = read_config.clone();
@@ -691,10 +700,9 @@ mod tests {
         let mut proposed = read.clone();
         proposed.chunked_prefill_size = 512;
         proposed.max_num_batched_tokens = 4096;
-        proposed.extra.insert(
-            "worker_config.compare_tolerance".to_owned(),
-            "0.03".to_owned(),
-        );
+        proposed
+            .extra
+            .insert("update_config.drain_s".to_owned(), "2.5".to_owned());
         let next = tuned_config(&serving, &read, &proposed).unwrap();
 
         assert_eq!(
@@ -702,7 +710,7 @@ mod tests {
             std::num::NonZeroUsize::new(512)
         );
         assert_eq!(next.max_num_batched_tokens, std::num::NonZeroUsize::new(4096));
-        assert!((next.worker_config.compare_tolerance - 0.03).abs() < f32::EPSILON);
+        assert!((next.update_config.drain_s - 2.5).abs() < f64::EPSILON);
         assert_eq!(next.max_running_requests.get(), 64);
         assert_eq!(next.tensor_parallel_size, serving.tensor_parallel_size);
         assert_eq!(next.model, serving.model);
@@ -716,7 +724,7 @@ mod tests {
     #[test]
     fn a_controllers_answer_the_configuration_cannot_state_is_refused() {
         let config = crate::config::Config::default();
-        let read = controller_options(&config, &RollbackConfig::default(), None);
+        let read = controller_options(&config, None);
 
         let mut none_running = read.clone();
         none_running.max_running_requests = 0;

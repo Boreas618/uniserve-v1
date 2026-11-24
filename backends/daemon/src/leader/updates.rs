@@ -1706,19 +1706,17 @@ impl Replica {
                 }
                 Some(Phase::Trial) if !began => {
                     let epoch = self.hold.client().map(|client| client.epoch());
-                    let target_opts = controller_options(&config, &options.rollback, None);
-                    let kept_opts =
-                        controller_options(&kept_config, &options.rollback, Some("kept"));
+                    let target_opts = controller_options(&config, None);
+                    let kept_opts = controller_options(&kept_config, Some("kept"));
                     let began_trial = updater.begin_trial(|switch| {
                         Trial::begin(
-                            options.rollback.clone(),
                             epoch
                                 .map(|epoch| {
                                     Baseline::new(
                                         Arc::clone(&self.observer),
                                         epoch,
                                         Some(epoch),
-                                        options.rollback.window,
+                                        options.baseline,
                                         switch,
                                     )
                                 })
@@ -1728,7 +1726,7 @@ impl Replica {
                             target_opts,
                             kept_opts,
                         )
-                        .over(self.recorder.store().stats())
+                        .over(self.recorder.clone())
                     });
                     began = began_trial;
                 }
@@ -2121,9 +2119,8 @@ impl Replicas {
                 let judged = || observers.iter().take(previous.len());
                 // Both sides name the update, whose events (a target `lost` on its way to the
                 // trial or on it) the trial controller reads by its number.
-                let mut target_opts = controller_options(&config, &options.rollback, None);
-                let mut kept_opts =
-                    controller_options(&config_before, &options.rollback, Some("kept"));
+                let mut target_opts = controller_options(&config, None);
+                let mut kept_opts = controller_options(&config_before, Some("kept"));
                 for opts in [&mut target_opts, &mut kept_opts] {
                     opts.extra
                         .insert("trial.update".to_owned(), number.to_string());
@@ -2135,19 +2132,13 @@ impl Replicas {
                                 Arc::clone(observer),
                                 epoch,
                                 previous_epoch,
-                                options.rollback.window,
+                                options.baseline,
                                 switch,
                             )
                         })
                         .collect();
-                    Trial::begin(
-                        options.rollback.clone(),
-                        baselines,
-                        request_counts(),
-                        target_opts,
-                        kept_opts,
-                    )
-                    .over(recorder.store().stats())
+                    Trial::begin(baselines, request_counts(), target_opts, kept_opts)
+                        .over(recorder.clone())
                 });
                 began = began_trial;
             }
@@ -2547,7 +2538,6 @@ mod tests {
                     std::num::NonZeroU64::new(25_000_000).unwrap();
             }),
             changed(&|target| target.kv_cache_config.lease = Duration::from_secs(90)),
-            changed(&|target| target.worker_config.compare_tolerance = 0.05),
         ] {
             assert_eq!(
                 Effects::of(&engine_step).heaviest(),

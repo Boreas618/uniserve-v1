@@ -1155,9 +1155,8 @@ pub(super) fn device_bytes(devices: &[wire::DeviceBytes]) -> Result<BTreeMap<[u8
 /// path either side's module registers a kernel at. A path the new module registers is computed
 /// by its kernel and compared with what the serving side computes the call with (the serving
 /// module's kernel covering the call, else the base's); a path only the serving module registers
-/// is computed by the base's kernel on the new side and compared with the serving module's. The
-/// second value is the deployment's tolerance of their difference
-/// (`worker_config.compare_tolerance`).
+/// is computed by the base's kernel on the new side and compared with the serving module's; the
+/// deployment's `trial` controller judges their difference.
 ///
 /// # Errors
 ///

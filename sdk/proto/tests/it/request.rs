@@ -272,7 +272,6 @@ fn step_values_come_back_from_their_command() {
         report_period: Duration::from_millis(250),
         watchdog_timeout: Duration::from_secs(90),
         compare_timeout: Duration::from_secs(120),
-        compare_tolerance: 1e-3,
         nvtx_ranges: true,
         kv_events: proto::config::KvEventsConfig {
             endpoint: Some("tcp://*:5557".to_owned()),
@@ -302,7 +301,6 @@ fn step_values_come_back_from_their_command() {
         report_period: Duration::from_secs(1),
         watchdog_timeout: Duration::from_secs(150),
         compare_timeout: Duration::from_secs(300),
-        compare_tolerance: proto::config::DEFAULT_COMPARE_TOLERANCE,
         nvtx_ranges: false,
         kv_events: Default::default(),
         starvation_timeout: proto::config::DEFAULT_STARVATION_TIMEOUT,

@@ -571,6 +571,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "deployment-trial-relaunch"
+version = "2.0.0"
+dependencies = [
+ "evoserve",
+ "trial",
+]
+
+[[package]]
 name = "deranged"
 version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1720,6 +1728,13 @@ name = "tinyvec_macros"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
+
+[[package]]
+name = "trial"
+version = "2.0.0"
+dependencies = [
+ "evoserve",
+]
 
 [[package]]
 name = "typenum"

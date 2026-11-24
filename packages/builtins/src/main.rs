@@ -22,5 +22,7 @@ fn main() {
     dynamo::register();
     step_probes::register();
     request_probes::register();
-    trial::register();
+    // The update trial controller with no threshold but a lost target and the comparison
+    // tolerance: a deployment states its own by registering `trial` again in its `main`.
+    trial::register(trial::Thresholds::default());
 }

@@ -81,10 +81,10 @@ pub(crate) struct ControllerContext {
     /// The call's instant on the base's clock (nanoseconds since the UNIX epoch), at which the
     /// controllers called periodically are due ([`Asked::Due`]).
     pub(crate) now_ns: u64,
-    /// The readings the call lends of the update it judges (`TuneControllers::series`), each the
-    /// daemon's reading over the span it judges: a controller reading one of these names reads
-    /// it whatever window it asks, and every other name of the deployment's series
-    /// (`crate::stats::store`) over the window it asks.
+    /// The readings the call lends of the preparation it judges (the paired forwards'
+    /// `comparison.max_relative_diff`): a controller reading one of these names reads it whatever
+    /// window it asks, and every other name of the deployment's series (`crate::stats::store`),
+    /// a trial's readings among them, over the window it asks.
     pub(crate) series: BTreeMap<String, SeriesReadings>,
     /// The lifecycle events the call lends (`controller::events()`), oldest first.
     pub(crate) events: Vec<Event>,
@@ -335,19 +335,10 @@ impl ControllerHost {
     }
 }
 
-/// Builds the deployment [`Options`] exposed to controllers from an engine config and optional
-/// rollback/comparison thresholds.
-pub(crate) fn engine_options(
-    config: &proto::config::EngineConfig,
-    compare_tolerance: Option<f32>,
-) -> Options {
+/// Builds the deployment [`Options`] exposed to controllers from an engine config: the
+/// thresholds they judge an update by are their own parameters.
+pub(crate) fn engine_options(config: &proto::config::EngineConfig) -> Options {
     let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
-    let mut extra = BTreeMap::new();
-    let tol = compare_tolerance.unwrap_or(config.worker.compare_tolerance);
-    extra.insert(
-        "worker_config.compare_tolerance".to_owned(),
-        tol.to_string(),
-    );
     Options {
         model: config.model.model.clone(),
         max_model_len: config.model.max_model_len,
@@ -363,7 +354,7 @@ pub(crate) fn engine_options(
             .map_or(u32::MAX, |size| count(size.get())),
         tensor_parallel_size: count(config.parallel.tensor_parallel_size.get()),
         data_parallel_size: count(config.parallel.data_parallel_size.get()),
-        extra,
+        extra: BTreeMap::new(),
     }
 }
 
@@ -426,6 +417,17 @@ mod tests {
         }
     }
 
+    /// The lifecycle event of the update's target engine lost at `at_ns`: what the built-in
+    /// `trial` controller's default thresholds roll a trial back on.
+    fn target_lost(at_ns: u64) -> Event {
+        Event {
+            at: Instant::from_nanos(at_ns),
+            source: "update".to_owned(),
+            kind: "lost".to_owned(),
+            labels: [("side".to_owned(), "target".to_owned())].into(),
+        }
+    }
+
     /// The lifecycle event of an engine of replica `replica` entering `state` at `at_ns`.
     fn engine_event(at_ns: u64, replica: u32, state: &str) -> Event {
         Event {
@@ -466,12 +468,9 @@ mod tests {
         let builtins = registry::tree_builtins().expect("build builtins wasm");
         let mut host = ControllerHost::open(builtins, None).expect("open controller host");
         let kept = sample_options(&[("trial.side", "kept")]);
-        let target = sample_options(&[
-            ("worker_config.compare_tolerance", "0.016"),
-            ("rollback.failure_rate", "0.2"),
-        ]);
+        let target = sample_options(&[]);
 
-        // Preparing phase: within tolerance passes, above tolerance returns kept.
+        // Preparing phase: within the default tolerance passes, above it returns kept.
         let diff = "comparison.max_relative_diff";
         let pass = host.tune(
             &target,
@@ -492,16 +491,14 @@ mod tests {
         );
         assert_eq!(abandon.keeping(&kept), Some("trial"));
 
-        // Trial phase: failure rate above 0.2 returns kept.
-        let failing = [
-            ("trial.requests_ended", 10.0),
-            ("trial.requests_failed", 3.0),
-        ];
-        let rollback = host.tune(
-            &target,
-            judging(&kept, TrialPhase::Trial, 2_000_000_000, &failing),
-            Asked::Every,
-        );
+        // Trial phase: a trial goes on until its target is lost, which returns kept.
+        let trial = judging(&kept, TrialPhase::Trial, 2_000_000_000, &[]);
+        let going = host.tune(&target, trial.clone(), Asked::Every);
+        assert_eq!(going.keeping(&kept), None);
+
+        let mut lost = trial;
+        lost.events = vec![target_lost(1_000_000_000)];
+        let rollback = host.tune(&target, lost, Asked::Every);
         assert_eq!(rollback.keeping(&kept), Some("trial"));
     }
 
@@ -515,31 +512,22 @@ mod tests {
         let mut host =
             ControllerHost::open(builtins, Some(deployment())).expect("open controller host");
         let kept = sample_options(&[("trial.side", "kept")]);
-        let failing = [
-            ("trial.requests_ended", 10.0),
-            ("trial.requests_failed", 3.0),
-        ];
+        let lost = |now_ns: u64| {
+            let mut context = judging(&kept, TrialPhase::Trial, now_ns, &[]);
+            context.events = vec![target_lost(1_000_000_000)];
+            context
+        };
 
-        let trapping = sample_options(&[
-            ("rollback.failure_rate", "0.2"),
-            ("registry_deployment.traps", "yes"),
-        ]);
-        let judged = host.tune(
-            &trapping,
-            judging(&kept, TrialPhase::Trial, 2_000_000_000, &failing),
-            Asked::Every,
-        );
+        let trapping = sample_options(&[("registry_deployment.traps", "yes")]);
+        let judged = host.tune(&trapping, lost(2_000_000_000), Asked::Every);
         assert!(!asked(&judged).contains(&"stepping"), "{judged:?}");
         assert_eq!(judged.keeping(&kept), Some("trial"));
 
-        let target = sample_options(&[("rollback.failure_rate", "0.2")]);
-        let judged = host.tune(
-            &target,
-            judging(&kept, TrialPhase::Trial, 3_000_000_000, &failing),
-            Asked::Every,
-        );
+        let target = sample_options(&[]);
+        let judged = host.tune(&target, lost(3_000_000_000), Asked::Every);
+        // `stepping` asks for one more running request, and one more per event lent.
         let mut stepped = target.clone();
-        stepped.max_running_requests += 1;
+        stepped.max_running_requests += 2;
         assert!(
             judged.answers.contains(&Answer {
                 controller: "stepping".to_owned(),

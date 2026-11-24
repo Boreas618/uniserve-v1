@@ -129,7 +129,7 @@ pub enum EngineOp {
         failure: Option<wire::JobFailure>,
     },
     /// Evaluates registered wasm `Controller` packages with current options, optional active
-    /// update trial context, time-series snapshot and lifecycle events: with a trial or events
+    /// update trial context and lifecycle events: with a trial or events
     /// every controller (an update's judgment, an event every controller observes), otherwise
     /// the controllers whose period has elapsed at `now_ns` (nanoseconds since the UNIX epoch).
     /// An engine of a version before `CONTROLLER_EVENTS` is lent no events.
@@ -137,7 +137,6 @@ pub enum EngineOp {
         options: Vec<u8>,
         trial: Option<Vec<u8>>,
         now_ns: u64,
-        series: Vec<wire::SeriesSnapshot>,
         events: Vec<wire::ControllerEvent>,
     },
     /// Hands the engine the buckets of the deployment's time series (`wire::Series`, its `id`
@@ -1170,10 +1169,9 @@ impl EngineClient {
                 options,
                 trial,
                 now_ns,
-                series,
                 events,
             } => {
-                self.tune_controllers_op(options, trial, now_ns, series, events)
+                self.tune_controllers_op(options, trial, now_ns, events)
                     .await
             }
         }
@@ -1479,7 +1477,6 @@ impl EngineClient {
         options: Vec<u8>,
         trial: Option<Vec<u8>>,
         now_ns: u64,
-        series: Vec<wire::SeriesSnapshot>,
         events: Vec<wire::ControllerEvent>,
     ) -> Result<EngineReply, String> {
         let events = if self
@@ -1497,7 +1494,6 @@ impl EngineClient {
                     options,
                     trial,
                     now_ns,
-                    series,
                     events,
                 })
             })

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-use proto::admin::ManagedProcess;
+use proto::admin::{ManagedProcess, Rates};
 use proto::report::{DomainSchedulerStats, ForwardStats, Sample, SchedulerStats};
 use proto::request::wire::DeviceMemory;
 use proto::request::{Event, FinishReason};
@@ -576,6 +576,57 @@ impl Recorder {
             self.revision(),
             refusals as f64,
         );
+    }
+
+    /// Adds the requests that ended on an update's trial since its previous reading, and those
+    /// of them that failed, to the trial's counters (`evoserve::controller::TRIAL_REQUESTS_ENDED`,
+    /// `TRIAL_REQUESTS_FAILED`), which the trial controller reads over the trial.
+    pub(crate) fn trial_requests(&self, ended: u64, failed: u64) {
+        let revision = self.revision();
+        let labels = Labels::new();
+        self.add(
+            evoserve::controller::TRIAL_REQUESTS_ENDED,
+            &labels,
+            revision,
+            ended as f64,
+        );
+        self.add(
+            evoserve::controller::TRIAL_REQUESTS_FAILED,
+            &labels,
+            revision,
+            failed as f64,
+        );
+    }
+
+    /// Records one statistics report of a scheduler of an update's target on trial, serving
+    /// replica `replica`: its average step and, when its interval is known, its throughput
+    /// (`evoserve::controller::TRIAL_STEP_SECONDS`, `TRIAL_TOKENS_PER_SECOND`), each observed
+    /// beside the replica's `kept` rates before the switch when it has them
+    /// (`TRIAL_KEPT_STEP_SECONDS`, `TRIAL_KEPT_TOKENS_PER_SECOND`), so that any window of the
+    /// series pairs the target's readings with the baselines of the same replicas.
+    pub(crate) fn trial_report(&self, replica: u32, target: Rates, kept: Option<Rates>) {
+        use evoserve::controller::{
+            TRIAL_KEPT_STEP_SECONDS, TRIAL_KEPT_TOKENS_PER_SECOND, TRIAL_STEP_SECONDS,
+            TRIAL_TOKENS_PER_SECOND,
+        };
+
+        let revision = self.revision();
+        let labels: Labels = [("replica".to_owned(), replica.to_string())].into();
+        let store = &self.inner.store;
+        let observe = |name: &str, value: f64| {
+            written(name, store.observe(name, &labels, revision, value));
+        };
+
+        observe(TRIAL_STEP_SECONDS, target.step_us * 1e-6);
+        if let Some(kept) = kept {
+            observe(TRIAL_KEPT_STEP_SECONDS, kept.step_us * 1e-6);
+        }
+        if let Some(throughput) = target.tokens_per_second {
+            observe(TRIAL_TOKENS_PER_SECOND, throughput);
+            if let Some(kept) = kept.and_then(|kept| kept.tokens_per_second) {
+                observe(TRIAL_KEPT_TOKENS_PER_SECOND, kept);
+            }
+        }
     }
 
     pub(crate) fn memory(&self, replica: u32, devices: &[DeviceMemory]) {

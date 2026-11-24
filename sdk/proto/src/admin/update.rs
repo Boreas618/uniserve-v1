@@ -1,11 +1,8 @@
 //! An update as its `log` events of source `update` report it: its phase, its form, what its
 //! trial read and why it did not stand, and the update options it reports with it.
 
-use std::time::Duration;
-
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::config::values;
 use crate::process::FaultKind;
 
 /// Where an update is.
@@ -154,54 +151,12 @@ pub struct UpdateReport {
     /// What an epoch update reports beyond this.
     #[serde(flatten)]
     pub epoch_form: Option<EpochSwitchReport>,
-    /// What the trial's thresholds read.
+    /// What the trial read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial: Option<TrialReport>,
     /// The serving epoch's steps against their baseline while the target prepares.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfers: Option<StepTime>,
-}
-
-/// The thresholds past which a trial rolls back by itself
-/// (`update_config.rollback`). None has a default: each is measured on the
-/// target workload before it is set.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct RollbackConfig {
-    /// The share of the requests that end during the trial, in `(0, 1]`,
-    /// past which it rolls back when they failed.
-    pub failure_rate: Option<f64>,
-    /// How much longer than the previous epoch's before its promotion the
-    /// new epoch's average step may take, as a fraction (`0.2` for 20%).
-    pub step_time_regression: Option<f64>,
-    /// How much lower than the previous epoch's before its promotion the
-    /// new epoch's token throughput may fall, as a fraction.
-    pub throughput_regression: Option<f64>,
-    /// The span the step time and throughput are averaged over, before the
-    /// promotion and during the trial; required with either regression.
-    #[serde(with = "values::optional_duration")]
-    pub window: Option<Duration>,
-    /// Thresholds on any metric of the deployment's time series, by the metric's name: the most
-    /// its series may add up over the trial (a counter's increase, a histogram's sum of
-    /// observations, a gauge's sum of readings), past which the trial rolls back. A probe's
-    /// metric judges an update this way: `departed_tokens_total = 0` rolls back the first
-    /// chosen token the `agreement` probe finds the update departing from the code it replaces.
-    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub metrics: std::collections::BTreeMap<String, f64>,
-    /// What a target main process lost on trial does to the trial, which the updater starts
-    /// again in its place in either case.
-    pub target_lost: TargetLost,
-}
-
-/// What a target main process lost on trial does to the trial (`update_config.rollback`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TargetLost {
-    /// The trial rolls back.
-    #[default]
-    Rollback,
-    /// The trial goes on with the process started again in its place.
-    Relaunch,
 }
 
 /// Average step time and throughput of one epoch over a span.
@@ -214,11 +169,10 @@ pub struct Rates {
     pub tokens_per_second: Option<f64>,
 }
 
-/// What a trial's thresholds read, as the update's report states it.
+/// What a trial read, as the update's report states it: the readings the base publishes as the
+/// deployment's series for the controller that judges the trial (`evoserve::controller::TRIAL_*`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrialReport {
-    /// The thresholds the trial is read against.
-    pub thresholds: RollbackConfig,
     /// How long the trial has run.
     pub seconds: f64,
     /// The requests that ended on trial, and those of them that failed.
@@ -235,7 +189,7 @@ pub struct ReplicaReading {
     pub epoch: u64,
     /// What serving reported before the switch.
     pub baseline: Option<Rates>,
-    /// The replica's rates over the window up to the latest reading.
+    /// The replica's rates over the trial up to the latest reading.
     pub rates: Option<Rates>,
 }
 
@@ -279,34 +233,6 @@ pub struct Unavailable {
     pub at: f64,
 }
 
-/// A threshold of a trial (`update_config.rollback`) that its reading passed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Threshold {
-    /// The share of the trial's requests that failed (`failure_rate`).
-    FailureRate,
-    /// The new epoch's average step against the previous one's
-    /// (`step_time_regression`).
-    StepTimeRegression,
-    /// The new epoch's token throughput against the previous one's
-    /// (`throughput_regression`).
-    ThroughputRegression,
-    /// What a metric of the deployment's time series added up over the trial, against its bound
-    /// (`metrics`); the failure's reason names the metric.
-    Metrics,
-}
-
-impl Threshold {
-    /// The threshold's option name under `update_config.rollback`.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::FailureRate => "failure_rate",
-            Self::StepTimeRegression => "step_time_regression",
-            Self::ThroughputRegression => "throughput_regression",
-            Self::Metrics => "metrics",
-        }
-    }
-}
-
 /// What made an engine fail or an update not stand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureKind {
@@ -332,8 +258,6 @@ pub enum FailureKind {
     BuildMismatch,
     /// A switched engine executes modules other than the update prepared.
     StaleModules,
-    /// A threshold of the trial passed.
-    Threshold(Threshold),
     /// The trial was not committed by its deadline.
     Deadline,
     /// The submitter's or the operator's decision.
@@ -343,7 +267,7 @@ pub enum FailureKind {
 impl FailureKind {
     /// Every kind, each of which has a name of its own: what reading a kind by its name
     /// searches.
-    const ALL: [Self; 29] = [
+    const ALL: [Self; 25] = [
         Self::Fault(FaultKind::Device),
         Self::Fault(FaultKind::Weights),
         Self::Fault(FaultKind::ProcessExit),
@@ -367,10 +291,6 @@ impl FailureKind {
         Self::ClaimFailed,
         Self::BuildMismatch,
         Self::StaleModules,
-        Self::Threshold(Threshold::FailureRate),
-        Self::Threshold(Threshold::StepTimeRegression),
-        Self::Threshold(Threshold::ThroughputRegression),
-        Self::Threshold(Threshold::Metrics),
         Self::Deadline,
         Self::Decision,
     ];
@@ -405,7 +325,6 @@ impl FailureKind {
             Self::ClaimFailed => "claim_failed",
             Self::BuildMismatch => "build_mismatch",
             Self::StaleModules => "stale_modules",
-            Self::Threshold(threshold) => threshold.name(),
             Self::Deadline => "deadline",
             Self::Decision => "decision",
         }

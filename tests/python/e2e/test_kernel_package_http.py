@@ -87,9 +87,9 @@ MAX_TOKENS = 256
 UPDATES = {"update_config": {"trial": "15s"}}
 
 #: The relative difference a changed function may show against the one it
-#: replaces, stated by the deployment (`worker_config.compare_tolerance`) and
-#: judged by the trial controller: the documented default, 1.6e-2, the
-#: tolerance `torch.testing.assert_close` holds BF16 results to.
+#: replaces, which the built-in trial controller judges by
+#: (`compare_tolerance`): its documented default, 1.6e-2, the tolerance
+#: `torch.testing.assert_close` holds BF16 results to.
 TOLERANCE = 1.6e-2
 
 #: The engine's line for one compared call of a changed function, as its log
@@ -184,7 +184,6 @@ def deployment() -> dict[str, Any]:
         "served_model_name": NAME,
         "max_model_len": 4096,
         "max_running_requests": 16,
-        "worker_config": {"compare_tolerance": TOLERANCE},
         **UPDATES,
     }
 

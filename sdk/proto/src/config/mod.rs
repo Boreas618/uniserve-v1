@@ -19,9 +19,9 @@ pub use block::{
 };
 pub use device::{
     CompileConfig, CudaGraphConfig, DEFAULT_BESIDE_ROWS, DEFAULT_COMPARE_TIMEOUT,
-    DEFAULT_COMPARE_TOLERANCE, DEFAULT_COPY_BUDGET, DEFAULT_HOST_QUEUE_DEPTH, DEFAULT_JOIN_TIMEOUT,
-    DEFAULT_QUEUE_DEPTH, DEFAULT_REPORT_PERIOD, DEFAULT_WATCHDOG_TIMEOUT, DeviceConfig, DeviceKind,
-    GraphOptions, Kernels, MoeConfig, Package, PeakMemory, RankDevice, WorkerConfig, positive,
+    DEFAULT_COPY_BUDGET, DEFAULT_HOST_QUEUE_DEPTH, DEFAULT_JOIN_TIMEOUT, DEFAULT_QUEUE_DEPTH,
+    DEFAULT_REPORT_PERIOD, DEFAULT_WATCHDOG_TIMEOUT, DeviceConfig, DeviceKind, GraphOptions,
+    Kernels, MoeConfig, Package, PeakMemory, RankDevice, WorkerConfig, positive,
 };
 pub use engine::{
     BuildPart, DEFAULT_MAX_BATCH, DEFAULT_MAX_NUM_BATCHED_TOKENS, DEFAULT_MAX_RUNNING_REQUESTS,

@@ -9,8 +9,9 @@
 //! - at each lifecycle event the observation store records (an update entering a phase, a
 //!   replica's engine changing its serving state, an engine process starting or ending, a
 //!   revision ending), lending each event to every controller once (`controller::events()`);
-//! - while an update is on trial, at each report of the trial's schedulers, with the trial's
-//!   readings as series and the kept side's options (`controller::trial()`).
+//! - while an update is on trial, at each report of the trial's schedulers, once the trial's
+//!   readings are published as the deployment's series (`evoserve::controller::TRIAL_*`), with
+//!   the kept side's options (`controller::trial()`).
 //!
 //! An answer equal to the kept side's options rolls the update on trial back; any other answer
 //! that differs from the options the controller read is a [`Proposal`], which the node submits as
@@ -172,14 +173,13 @@ pub(crate) async fn run(
                     options: sample.options,
                     trial: Some(sample.trial),
                     now_ns: sample.now_ns,
-                    series: sample.series,
                     events,
                 },
                 Some((number, sample.kept)),
             ),
             None => {
                 let config = leader.serving_config();
-                let read = controller_options(&config, &config.update_config.rollback, None);
+                let read = controller_options(&config, None);
                 let options = match evoserve::abi::encode(&read) {
                     Ok(options) => options,
                     Err(error) => {
@@ -192,7 +192,6 @@ pub(crate) async fn run(
                     options,
                     trial: None,
                     now_ns: unix_nanos(),
-                    series: Vec::new(),
                     events,
                 };
                 (read, op, None)

@@ -537,13 +537,6 @@ pub struct WorkerConfig {
     #[serde(with = "values::duration")]
     #[reload(step)]
     pub compare_timeout: Duration,
-    /// The largest difference an update's changed function may show against the function it
-    /// replaces when the two compute the same inputs: each written
-    /// tensor's `max |candidate - reference|` over its largest `|reference|`. An update with a
-    /// call beyond it is refused while it prepares. A change governs the next preparation
-    /// ([`Tuning`]).
-    #[reload(step)]
-    pub compare_tolerance: f32,
     /// Keep a standby beside every worker group: it maps the group's
     /// retained weights and cache, captures its graphs and parks, and
     /// replaces the group when it fails instead of a relaunch. A group whose
@@ -602,7 +595,6 @@ impl Default for WorkerConfig {
             watchdog_timeout: DEFAULT_WATCHDOG_TIMEOUT,
             join_timeout: DEFAULT_JOIN_TIMEOUT,
             compare_timeout: DEFAULT_COMPARE_TIMEOUT,
-            compare_tolerance: DEFAULT_COMPARE_TOLERANCE,
             standby: false,
             standby_storage: StandbyStorage::Auto,
             report_period: DEFAULT_REPORT_PERIOD,
@@ -638,12 +630,6 @@ pub const DEFAULT_HOST_QUEUE_DEPTH: usize = 4;
 /// longest video, a prefill of the longest prompt) and below what an operator waits before
 /// replacing a stuck group by hand.
 pub const DEFAULT_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(150);
-
-/// The difference an update's changed function may show against the one it replaces when a
-/// deployment states none (`worker_config.compare_tolerance`): 1.6e-2, the relative tolerance
-/// `torch.testing.assert_close` holds BF16 results to, here relative to the tensor's largest
-/// magnitude, which two correct implementations' roundings in BF16 stay within.
-pub const DEFAULT_COMPARE_TOLERANCE: f32 = 1.6e-2;
 
 /// How long a generation update's shadow pass waits for a step of the running requests, when the
 /// deployment states no bound (`worker_config.compare_timeout`): five minutes, long enough for an
