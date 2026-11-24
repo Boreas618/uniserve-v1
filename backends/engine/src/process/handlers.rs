@@ -401,8 +401,13 @@ pub struct RequestPolicy {
     /// Optional Bearer token required on `/v1/*` endpoints and on every Dynamo request-plane
     /// frame (`server_config.api_key`).
     pub api_key: Option<String>,
-    /// Maximum permitted HTTP request body size in bytes (`0` disables the body size cap).
+    /// Maximum permitted HTTP request body size in bytes of every route but the video
+    /// submissions (`server_config.max_request_body`; `0` disables the body size cap).
     pub max_request_body: usize,
+    /// Maximum permitted HTTP request body size in bytes of the video submissions
+    /// (`proto::config::video_body_bytes`: `max_request_body` plus the base64 size of
+    /// `media_config.max_request_bytes`; `0` disables the cap).
+    pub max_video_body: usize,
     /// Maximum permitted HTTP request header block size in bytes (`0` uses 64 KiB default).
     pub max_request_head: usize,
 }
@@ -411,6 +416,22 @@ impl RequestPolicy {
     /// The bearer token frames must carry on this listener, when the deployment states one.
     fn required_key(&self) -> Option<&str> {
         self.api_key.as_deref().filter(|key| !key.is_empty())
+    }
+
+    /// The largest body the request whose head is `head` may carry (`0`: no cap): a video
+    /// submission (`POST /v1/videos`, `POST /v1/videos/sync`) carries its condition media inline
+    /// as base64 and takes [`Self::max_video_body`]; every other route takes
+    /// [`Self::max_request_body`].
+    fn body_limit(&self, head: &str) -> usize {
+        let mut line = head.split("\r\n").next().unwrap_or_default().split(' ');
+        let method = line.next().unwrap_or_default();
+        let target = line.next().unwrap_or_default();
+        let path = target.split_once('?').map_or(target, |(path, _)| path);
+        if method == "POST" && matches!(path, "/v1/videos" | "/v1/videos/sync") {
+            self.max_video_body
+        } else {
+            self.max_request_body
+        }
     }
 }
 
@@ -421,6 +442,7 @@ impl Default for RequestPolicy {
             is_admin: true,
             api_key: None,
             max_request_body: 0,
+            max_video_body: 0,
             max_request_head: 0,
         }
     }
@@ -869,41 +891,27 @@ impl HandlerHost {
                 });
             }
         };
-        if policy.max_request_body > 0 {
-            if let Some(len) = declared_length
-                && len > policy.max_request_body
-            {
-                return Ok(AcceptedFrame::Close {
-                    consumed: 0,
-                    bytes: http_error_response(
-                        413,
-                        "payload_too_large",
-                        &format!(
-                            "Request body exceeds maximum size of {} bytes",
-                            policy.max_request_body
-                        ),
-                        true,
-                    ),
-                });
+        // The route's limit holds the declared length, the chunked framing's bytes as they
+        // arrive, and the decoded body: a request past it is refused before its handler reads
+        // it, and the daemon's buffer, which holds the largest route's request, never refuses
+        // first.
+        let body_limit = policy.body_limit(head_str);
+        let too_large = || AcceptedFrame::Close {
+            consumed: 0,
+            bytes: http_error_response(
+                413,
+                "payload_too_large",
+                &format!("Request body exceeds maximum size of {body_limit} bytes"),
+                true,
+            ),
+        };
+        if body_limit > 0 {
+            if declared_length.is_some_and(|len| len > body_limit) {
+                return Ok(too_large());
             }
             let raw_body_len = bytes.len().saturating_sub(head_len + 4);
-            let chunked_cap = policy
-                .max_request_body
-                .saturating_add(policy.max_request_body / 8)
-                .saturating_add(4096);
-            if chunked && raw_body_len > chunked_cap {
-                return Ok(AcceptedFrame::Close {
-                    consumed: 0,
-                    bytes: http_error_response(
-                        413,
-                        "payload_too_large",
-                        &format!(
-                            "Request body exceeds maximum size of {} bytes",
-                            policy.max_request_body
-                        ),
-                        true,
-                    ),
-                });
+            if chunked && raw_body_len > proto::config::chunked_body_bytes(body_limit) {
+                return Ok(too_large());
             }
         }
 
@@ -917,19 +925,8 @@ impl HandlerHost {
                 });
             }
         };
-        if policy.max_request_body > 0 && req.body().len() > policy.max_request_body {
-            return Ok(AcceptedFrame::Close {
-                consumed: 0,
-                bytes: http_error_response(
-                    413,
-                    "payload_too_large",
-                    &format!(
-                        "Request body exceeds maximum size of {} bytes",
-                        policy.max_request_body
-                    ),
-                    true,
-                ),
-            });
+        if body_limit > 0 && req.body().len() > body_limit {
+            return Ok(too_large());
         }
 
         let client_close = req.header("connection").is_some_and(|value| {
@@ -1312,12 +1309,14 @@ mod tests {
             is_admin: false,
             api_key: Some("top-secret".to_owned()),
             max_request_body: 128,
+            max_video_body: 4096,
             max_request_head: 1024,
         };
         let admin_policy = RequestPolicy {
             is_admin: true,
             api_key: Some("top-secret".to_owned()),
             max_request_body: 128,
+            max_video_body: 4096,
             max_request_head: 1024,
         };
 
@@ -1457,6 +1456,59 @@ mod tests {
             }
             other => panic!("expected Close(413) for oversized Content-Length, got {other:?}"),
         }
+
+        // 5. A video submission takes the media allowance above `max_request_body`: a body past
+        //    the general limit and within the video limit reaches its handler, declared, chunked
+        //    or whole, while a body past the video limit is refused.
+        let is_too_large = |frame: &AcceptedFrame| {
+            matches!(frame, AcceptedFrame::Close { bytes, .. }
+                if String::from_utf8_lossy(bytes).starts_with("HTTP/1.1 413 "))
+        };
+        let prompt = "a".repeat(1000);
+        let video_body = format!(r#"{{"model":"qwen3-test","prompt":"{prompt}"}}"#);
+        for path in ["/v1/videos", "/v1/videos/sync"] {
+            let head = format!(
+                "POST {path} HTTP/1.1\r\nAuthorization: Bearer top-secret\r\n\
+                 Content-Length: {}\r\n\r\n",
+                video_body.len()
+            );
+            let declared = host.accept_with(head.as_bytes(), &public_policy).unwrap();
+            assert!(
+                matches!(declared, AcceptedFrame::NeedMore),
+                "{path}: expected NeedMore for a declared body within the video limit, got \
+                 {declared:?}"
+            );
+            let whole = format!("{head}{video_body}");
+            let frame = host.accept_with(whole.as_bytes(), &public_policy).unwrap();
+            assert!(!is_too_large(&frame), "{path}: {frame:?}");
+
+            let chunked = format!(
+                "POST {path} HTTP/1.1\r\nAuthorization: Bearer top-secret\r\n\
+                 Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{video_body}\r\n0\r\n\r\n",
+                video_body.len()
+            );
+            let frame = host
+                .accept_with(chunked.as_bytes(), &public_policy)
+                .unwrap();
+            assert!(!is_too_large(&frame), "{path}: {frame:?}");
+
+            let past = format!(
+                "POST {path} HTTP/1.1\r\nAuthorization: Bearer top-secret\r\n\
+                 Content-Length: 4097\r\n\r\n"
+            );
+            let frame = host.accept_with(past.as_bytes(), &public_policy).unwrap();
+            assert!(is_too_large(&frame), "{path}: {frame:?}");
+        }
+        // The same body on another route, or as a video retrieval, takes the general limit.
+        for line in ["POST /v1/chat/completions", "GET /v1/videos/sync"] {
+            let other = format!(
+                "{line} HTTP/1.1\r\nAuthorization: Bearer top-secret\r\n\
+                 Content-Length: {}\r\n\r\n{video_body}",
+                video_body.len()
+            );
+            let frame = host.accept_with(other.as_bytes(), &public_policy).unwrap();
+            assert!(is_too_large(&frame), "{line}: {frame:?}");
+        }
     }
 
     #[test]
@@ -1592,6 +1644,7 @@ mod tests {
             is_admin: false,
             api_key: Some("top-secret".to_owned()),
             max_request_body: 1 << 20,
+            max_video_body: 1 << 20,
             max_request_head: 1024,
         };
 

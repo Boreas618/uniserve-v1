@@ -757,6 +757,11 @@ impl Replica {
         service::lock(&self.config).server_config.clone()
     }
 
+    /// The replica's condition media policy (`media_config`).
+    pub(crate) fn media_config(&self) -> crate::config::MediaConfig {
+        service::lock(&self.config).media_config.clone()
+    }
+
     /// Replaces the replica's configuration snapshot.
     pub(crate) fn set_config(&self, config: Config) {
         *service::lock(&self.config) = config;

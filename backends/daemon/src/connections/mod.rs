@@ -2031,6 +2031,79 @@ mod tests {
         shutdown.cancel();
     }
 
+    /// The unread buffer, sized by the route policy (`proto::config::request_buffer_bytes`),
+    /// holds a video submission's body past `max_request_body` for its handler, which reads it
+    /// whole; a request past the largest route's limit is refused with 413 before any handler.
+    #[tokio::test]
+    async fn the_buffer_holds_the_video_routes_media_allowance() {
+        let server = proto::config::ServerConfig {
+            max_request_head: 64,
+            max_request_body: 128,
+            ..proto::config::ServerConfig::default()
+        };
+        let media = proto::config::MediaConfig {
+            max_request_bytes: Some(300),
+            ..proto::config::MediaConfig::default()
+        };
+        let ceiling = proto::config::request_buffer_bytes(&server, &media);
+        let body = "x".repeat(500);
+        let request = format!(
+            "POST /v1/videos/sync HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        assert!(request.len() > server.max_request_body + server.max_request_head);
+        assert!(request.len() < ceiling);
+
+        // The consumer answers once the whole declared body is unread, as the engine's framing
+        // does; until then it needs more.
+        let whole = request.len();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&seen);
+        let shutdown = CancellationToken::new();
+        let manager = ConnectionManager::new(ceiling);
+        manager.set_consumer(Consumer::Sync(Arc::new(move |_id, _generation, bytes| {
+            observed.fetch_max(bytes.len(), Ordering::SeqCst);
+            if bytes.len() < whole {
+                return ByteDecision::NeedMore;
+            }
+            ByteDecision::Commit {
+                consumed: whole,
+                response: b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+                    .to_vec(),
+                close_after: true,
+            }
+        })));
+        let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
+        manager
+            .accept_stream(Either::Right(server_sock), shutdown.clone())
+            .unwrap();
+        // The body arrives in fragments, so the buffer grows past the general limit first.
+        for piece in request.as_bytes().chunks(100) {
+            client_sock.write_all(piece).await.unwrap();
+            client_sock.flush().await.unwrap();
+        }
+        let text = String::from_utf8(read_all(&mut client_sock).await).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+        assert_eq!(seen.load(Ordering::SeqCst), whole);
+
+        // Past the ceiling, the daemon refuses before a handler decides.
+        let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
+        manager
+            .accept_stream(Either::Right(server_sock), shutdown.clone())
+            .unwrap();
+        let past = "x".repeat(ceiling);
+        client_sock
+            .write_all(format!("POST /v1/videos/sync HTTP/1.1\r\n\r\n{past}").as_bytes())
+            .await
+            .unwrap();
+        let text = String::from_utf8(read_all(&mut client_sock).await).unwrap();
+        assert!(
+            text.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
+            "{text}"
+        );
+        shutdown.cancel();
+    }
+
     #[tokio::test]
     async fn exec_handoff_with_only_closed_connections_does_not_reuse_closed_conn_ids() {
         let shutdown = CancellationToken::new();
