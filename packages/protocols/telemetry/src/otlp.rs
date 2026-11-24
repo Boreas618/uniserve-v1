@@ -3,75 +3,68 @@
 
 use std::collections::BTreeMap;
 
+use evoserve::time::Duration;
+use evoserve::{Error, Result};
+
 use crate::{EventRecord, HistogramPoint, Instrument, MetricPoint};
 
-/// OTLP exporter configuration.
+/// Where and how often the deployment pushes its series and events to an OTLP collector.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OtlpConfig {
-    /// TCP `host:port` of the collector.
+    /// The collector's `host:port`, an entry of the deployment's `server_config.egress`.
     pub address: String,
-    /// HTTP `Host` header value.
-    pub host: String,
-    /// Deployment name attached to `evoserve.deployment`.
+    /// The deployment's name, the resource attribute `evoserve.deployment`.
     pub deployment: String,
-    /// Export interval in nanoseconds.
+    /// The time between two pushes, in nanoseconds.
     pub period_ns: u64,
+    /// How long one push waits for the collector's answer.
+    pub timeout: Duration,
 }
 
 impl OtlpConfig {
-    /// Default OTLP push interval (10 seconds).
-    pub const DEFAULT_PERIOD_NS: u64 = 10_000_000_000;
+    /// The OTLP/HTTP port of the specification, used where an endpoint states none.
+    pub const DEFAULT_PORT: u16 = 4318;
 
-    /// Parses an OTLP HTTP endpoint (`http://host:port[/...]`, `https://...`, or `host:port`)
-    /// into an [`OtlpConfig`]. Returns `None` if `endpoint` is empty or has no host.
+    /// The configuration of a collector at `endpoint` (`http://host[:port][/...]` or
+    /// `host[:port]`, the port 4318 where it states none), pushing every `period_ns`.
+    ///
+    /// # Errors
+    ///
+    /// An empty endpoint, one with no host, and an `https://` endpoint: the push is plain HTTP,
+    /// so a collector that asks for TLS is refused rather than sent the series in the clear.
     pub fn parse_endpoint(
         endpoint: &str,
         deployment: impl Into<String>,
         period_ns: u64,
-    ) -> Option<Self> {
+    ) -> Result<Self> {
         let trimmed = endpoint.trim();
-        if trimmed.is_empty() {
-            return None;
+        if trimmed.starts_with("https://") {
+            return Err(Error::new(format!(
+                "the OTLP push is plain HTTP; {trimmed} asks for TLS"
+            )));
         }
-        let without_scheme = trimmed
+        let authority = trimmed
             .strip_prefix("http://")
-            .or_else(|| trimmed.strip_prefix("https://"))
-            .unwrap_or(trimmed);
-        let authority = without_scheme
+            .unwrap_or(trimmed)
             .split('/')
             .next()
             .unwrap_or_default()
             .trim();
         if authority.is_empty() {
-            return None;
+            return Err(Error::new(format!(
+                "the OTLP endpoint `{endpoint}` names no collector"
+            )));
         }
-        let address = if authority.contains(':') {
-            authority.to_owned()
-        } else {
-            format!("{authority}:4318")
+        let address = match authority.contains(':') {
+            true => authority.to_owned(),
+            false => format!("{authority}:{}", Self::DEFAULT_PORT),
         };
-        Some(Self {
-            host: authority.to_owned(),
+        Ok(Self {
             address,
             deployment: deployment.into(),
             period_ns: period_ns.max(1),
+            timeout: Duration::from_secs(5),
         })
-    }
-
-    /// Reads OTLP configuration from deployment options (`telemetry.otlp.endpoint`,
-    /// `telemetry.otlp.deployment`, `telemetry.otlp.period_ms`). Returns `None` when no collector
-    /// endpoint is configured.
-    pub fn from_options(options: &evoserve::options::Options) -> Option<Self> {
-        let endpoint = options.extra("telemetry.otlp.endpoint")?;
-        let deployment = options
-            .extra("telemetry.otlp.deployment")
-            .unwrap_or("default");
-        let period_ns = options
-            .extra("telemetry.otlp.period_ms")
-            .and_then(|value| value.parse::<u64>().ok())
-            .map(|ms| ms.saturating_mul(1_000_000))
-            .unwrap_or(Self::DEFAULT_PERIOD_NS);
-        Self::parse_endpoint(endpoint, deployment, period_ns)
     }
 }
 
@@ -111,17 +104,6 @@ impl ExportCursor {
             self.after_event_id = self.after_event_id.max(max_id);
         }
     }
-}
-
-/// Builds an HTTP/1.1 `POST <path>` request carrying `protobuf` with `application/x-protobuf`.
-pub fn http_post_protobuf(host: &str, path: &str, protobuf: &[u8]) -> Vec<u8> {
-    let mut out = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        protobuf.len()
-    )
-    .into_bytes();
-    out.extend_from_slice(protobuf);
-    out
 }
 
 /// Encodes `points` into an OTLP `ExportMetricsServiceRequest` protobuf message.

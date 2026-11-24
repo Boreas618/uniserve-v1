@@ -11,5 +11,8 @@ serde.workspace = true
 serde_json.workspace = true
 evoserve.workspace = true
 
+[dev-dependencies]
+evoserve-testing.workspace = true
+
 [lints]
 workspace = true
