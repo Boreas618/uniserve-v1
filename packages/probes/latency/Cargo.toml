@@ -8,6 +8,8 @@ description = "Three probes of the request path: time to first token and inter-t
 
 [dependencies]
 evoserve.workspace = true
+request-probes.workspace = true
+step-probes.workspace = true
 
 [lints]
 workspace = true

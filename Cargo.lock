@@ -2687,6 +2687,8 @@ name = "latency"
 version = "2.0.0"
 dependencies = [
  "evoserve",
+ "request-probes",
+ "step-probes",
 ]
 
 [[package]]
