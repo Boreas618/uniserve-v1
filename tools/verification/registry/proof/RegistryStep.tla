@@ -16,7 +16,7 @@ LEMMA Stutter ==
   ASSUME IndInv, UNCHANGED vars
   PROVE  IndInv'
   BY DEF IndInv, TypeOK, RegInv, StepInv, HandleInv,
-         R2_ExclusiveWriter, R1_ReachValid, R2_WriteAccess, R2_NoAlias, IsRemoved, vars
+         R1_ExtentWithin, R2_ExclusiveWriter, R1_ReachValid, R2_WriteAccess, R2_NoAlias, IsRemoved, vars
 
 (***************************************************************************)
 (* Step and call actions.                                                  *)
@@ -33,7 +33,7 @@ LEMMA StepBeginStep ==
     BY DEF IndInv, TypeOK, RegInv, StepInv, BeginStep, regVars
   <1>4. HandleInv'
     BY DEF IndInv, HandleInv, BeginStep, handleVars,
-           R2_ExclusiveWriter, R1_ReachValid, R2_WriteAccess, R2_NoAlias
+           R1_ExtentWithin, R2_ExclusiveWriter, R1_ReachValid, R2_WriteAccess, R2_NoAlias
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4 DEF IndInv
 
@@ -48,7 +48,7 @@ LEMMA StepEndStep ==
     BY DEF IndInv, StepInv, EndStep
   <1>4. HandleInv'
     BY DEF IndInv, HandleInv, EndStep, NoReach,
-           R2_ExclusiveWriter, R1_ReachValid, R2_WriteAccess, R2_NoAlias
+           R1_ExtentWithin, R2_ExclusiveWriter, R1_ReachValid, R2_WriteAccess, R2_NoAlias
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4 DEF IndInv
 
@@ -90,7 +90,7 @@ LEMMA StepInvoke ==
       BY <1>4, <1>5, <2>1, <2>2 DEF IndInv, TypeOK, StepInv, IsRemoved
   <1>9. HandleInv'
     BY DEF IndInv, TypeOK, HandleInv, Invoke, handleVars,
-           R2_ExclusiveWriter, R1_ReachValid, R2_WriteAccess, R2_NoAlias
+           R1_ExtentWithin, R2_ExclusiveWriter, R1_ReachValid, R2_WriteAccess, R2_NoAlias
   <1> QED
     BY <1>6, <1>7, <1>8, <1>9 DEF IndInv
 
@@ -111,12 +111,12 @@ LEMMA StepEndCall ==
   <1>4. HandleInv'
     <2>1. \A j \in Instances, h \in Handles :
             htable'[j][h].present =>
-              /\ htable'[j][h].hold = htable'[j][h].origin
-              /\ (htable'[j][h].hold = "Lent" => inCall'[j])
+              /\ htable'[j][h].term = htable'[j][h].origin
+              /\ (htable'[j][h].term = "Call" => inCall'[j])
               /\ (htable'[j][h].obj \in SharedObjs => htable'[j][h].access = "Read")
       BY DEF IndInv, TypeOK, HandleInv, EndCall, NoEntry
-    <2>2. R2_ExclusiveWriter'
-      BY DEF IndInv, TypeOK, HandleInv, EndCall, NoEntry, R2_ExclusiveWriter
+    <2>2. R2_ExclusiveWriter' /\ R1_ExtentWithin'
+      BY DEF IndInv, TypeOK, HandleInv, EndCall, NoEntry, R2_ExclusiveWriter, R1_ExtentWithin
     <2>3. R1_ReachValid' /\ R2_WriteAccess' /\ R2_NoAlias'
       BY DEF EndCall, NoReach, R1_ReachValid, R2_WriteAccess, R2_NoAlias
     <2> QED
@@ -128,12 +128,19 @@ LEMMA StepEndCall ==
 (* Handle table actions.                                                   *)
 (***************************************************************************)
 
+LEMMA WithinTrans ==
+  ASSUME NEW a \in Nat \X Nat, NEW b \in Nat \X Nat, NEW c \in Nat \X Nat,
+         Within(a, b), Within(b, c)
+  PROVE  Within(a, c)
+  BY DEF Within
+
 LEMMA StepLend ==
-  ASSUME IndInv, NEW i \in Instances, NEW h \in Handles, NEW o \in Objects, NEW acc \in AccessSet,
-         Lend(i, h, o, acc)
+  ASSUME IndInv, NEW i \in Instances, NEW h \in Handles, NEW o \in Objects, NEW ext \in Extents,
+         NEW acc \in AccessSet, NEW t \in Terms,
+         Lend(i, h, o, ext, acc, t)
   PROVE  IndInv'
-  <1>1. MakeEntry(o, ObjIface[o], acc, "Lent", "Lent") \in SlotValues
-    BY Assumptions DEF Sizes, MakeEntry, SlotValues, LiveEntries, AccessSet, HoldSet
+  <1>1. MakeEntry(o, ObjIface[o], ext, acc, t, t) \in SlotValues
+    BY Assumptions DEF Sizes, MakeEntry, SlotValues, LiveEntries, AccessSet, Terms
   <1>2. TypeOK'
     BY <1>1 DEF IndInv, TypeOK, Lend, regVars, stepVars
   <1>3. RegInv' /\ StepInv'
@@ -141,73 +148,64 @@ LEMMA StepLend ==
   <1>4. HandleInv'
     <2>1. \A j \in Instances, hh \in Handles :
             htable'[j][hh].present =>
-              /\ htable'[j][hh].hold = htable'[j][hh].origin
-              /\ (htable'[j][hh].hold = "Lent" => inCall'[j])
+              /\ htable'[j][hh].term = htable'[j][hh].origin
+              /\ (htable'[j][hh].term = "Call" => inCall'[j])
               /\ (htable'[j][hh].obj \in SharedObjs => htable'[j][hh].access = "Read")
       BY <1>1 DEF IndInv, TypeOK, HandleInv, Lend, MakeEntry, AccessSet, stepVars
     <2>2. R2_ExclusiveWriter'
       BY <1>1 DEF IndInv, TypeOK, HandleInv, Lend, MakeEntry, OtherHoldsWrite, R2_ExclusiveWriter
-    <2>3. R1_ReachValid' /\ R2_WriteAccess' /\ R2_NoAlias'
+    <2>3. R1_ExtentWithin'
+      BY <1>1 DEF IndInv, TypeOK, HandleInv, Lend, MakeEntry, R1_ExtentWithin
+    <2>4. R1_ReachValid' /\ R2_WriteAccess' /\ R2_NoAlias'
       BY DEF IndInv, HandleInv, Lend, R1_ReachValid, R2_WriteAccess, R2_NoAlias
     <2> QED
-      BY <2>1, <2>2, <2>3 DEF HandleInv
-  <1> QED
-    BY <1>2, <1>3, <1>4 DEF IndInv
-
-LEMMA StepAdopt ==
-  ASSUME IndInv, NEW i \in Instances, NEW h \in Handles, NEW o \in Objects, NEW acc \in AccessSet,
-         Adopt(i, h, o, acc)
-  PROVE  IndInv'
-  <1>1. MakeEntry(o, ObjIface[o], acc, "Owned", "Owned") \in SlotValues
-    BY Assumptions DEF Sizes, MakeEntry, SlotValues, LiveEntries, AccessSet, HoldSet
-  <1>2. TypeOK'
-    BY <1>1 DEF IndInv, TypeOK, Adopt, regVars, stepVars
-  <1>3. RegInv' /\ StepInv'
-    BY DEF IndInv, RegInv, StepInv, Adopt, regVars, stepVars, IsRemoved
-  <1>4. HandleInv'
-    <2>1. \A j \in Instances, hh \in Handles :
-            htable'[j][hh].present =>
-              /\ htable'[j][hh].hold = htable'[j][hh].origin
-              /\ (htable'[j][hh].hold = "Lent" => inCall'[j])
-              /\ (htable'[j][hh].obj \in SharedObjs => htable'[j][hh].access = "Read")
-      BY <1>1 DEF IndInv, TypeOK, HandleInv, Adopt, MakeEntry, AccessSet, stepVars
-    <2>2. R2_ExclusiveWriter'
-      BY <1>1 DEF IndInv, TypeOK, HandleInv, Adopt, MakeEntry, OtherHoldsWrite, R2_ExclusiveWriter
-    <2>3. R1_ReachValid' /\ R2_WriteAccess' /\ R2_NoAlias'
-      BY DEF IndInv, HandleInv, Adopt, R1_ReachValid, R2_WriteAccess, R2_NoAlias
-    <2> QED
-      BY <2>1, <2>2, <2>3 DEF HandleInv
+      BY <2>1, <2>2, <2>3, <2>4 DEF HandleInv
   <1> QED
     BY <1>2, <1>3, <1>4 DEF IndInv
 
 LEMMA StepDerive ==
   ASSUME IndInv, NEW i \in Instances, NEW src \in Handles, NEW hNew \in Handles,
-         Derive(i, src, hNew)
+         NEW ext \in Extents, NEW acc \in AccessSet,
+         Derive(i, src, hNew, ext, acc)
   PROVE  IndInv'
   <1> DEFINE e == htable[i][src]
+             new == MakeEntry(e.obj, e.iface, ext, acc, e.term, e.origin)
   <1>1. e \in LiveEntries
     BY DEF IndInv, TypeOK, Derive, SlotValues, NoEntry
-  <1>2. MakeEntry(e.obj, e.iface, e.access, e.hold, e.origin) \in SlotValues
+  <1>2. new \in SlotValues
     BY <1>1 DEF MakeEntry, SlotValues, LiveEntries
-  <1>3. TypeOK'
-    BY <1>2 DEF IndInv, TypeOK, Derive, regVars, stepVars
-  <1>4. RegInv' /\ StepInv'
+  <1>3. htable' = [htable EXCEPT ![i][hNew] = new]
+        /\ AccessAllows(e.access, acc) /\ Within(ext, e.ext)
+    BY DEF Derive
+  <1>4. TypeOK'
+    BY <1>2, <1>3 DEF IndInv, TypeOK, Derive, regVars, stepVars
+  <1>5. RegInv' /\ StepInv'
     BY DEF IndInv, RegInv, StepInv, Derive, regVars, stepVars, IsRemoved
-  <1>5. HandleInv'
+  <1>6. Within(ext, ObjExtent[e.obj])
+    <2>1. Within(e.ext, ObjExtent[e.obj])
+      BY DEF IndInv, HandleInv, R1_ExtentWithin, Derive
+    <2>2. ext \in Nat \X Nat /\ e.ext \in Nat \X Nat /\ ObjExtent[e.obj] \in Nat \X Nat
+      BY <1>1, Assumptions DEF Sizes, LiveEntries
+    <2> QED
+      BY <1>3, <2>1, <2>2, WithinTrans
+  <1>7. HandleInv'
     <2>1. \A j \in Instances, hh \in Handles :
             htable'[j][hh].present =>
-              /\ htable'[j][hh].hold = htable'[j][hh].origin
-              /\ (htable'[j][hh].hold = "Lent" => inCall'[j])
+              /\ htable'[j][hh].term = htable'[j][hh].origin
+              /\ (htable'[j][hh].term = "Call" => inCall'[j])
               /\ (htable'[j][hh].obj \in SharedObjs => htable'[j][hh].access = "Read")
-      BY <1>1, <1>2 DEF IndInv, TypeOK, HandleInv, Derive, MakeEntry, stepVars
+      BY <1>1, <1>3 DEF IndInv, TypeOK, HandleInv, Derive, MakeEntry, AccessAllows, AccessSet, stepVars
     <2>2. R2_ExclusiveWriter'
-      BY <1>1, <1>2 DEF IndInv, TypeOK, HandleInv, Derive, MakeEntry, R2_ExclusiveWriter
-    <2>3. R1_ReachValid' /\ R2_WriteAccess' /\ R2_NoAlias'
+      BY <1>1, <1>3 DEF IndInv, TypeOK, HandleInv, Derive, MakeEntry, AccessAllows, AccessSet,
+                        R2_ExclusiveWriter
+    <2>3. R1_ExtentWithin'
+      BY <1>1, <1>3, <1>6 DEF IndInv, TypeOK, HandleInv, MakeEntry, R1_ExtentWithin
+    <2>4. R1_ReachValid' /\ R2_WriteAccess' /\ R2_NoAlias'
       BY DEF IndInv, HandleInv, Derive, R1_ReachValid, R2_WriteAccess, R2_NoAlias
     <2> QED
-      BY <2>1, <2>2, <2>3 DEF HandleInv
+      BY <2>1, <2>2, <2>3, <2>4 DEF HandleInv
   <1> QED
-    BY <1>3, <1>4, <1>5 DEF IndInv
+    BY <1>4, <1>5, <1>7 DEF IndInv
 
 LEMMA StepDowngrade ==
   ASSUME IndInv, NEW i \in Instances, NEW h \in Handles, Downgrade(i, h)
@@ -215,7 +213,7 @@ LEMMA StepDowngrade ==
   <1> DEFINE e == htable[i][h]
   <1>1. e \in LiveEntries
     BY DEF IndInv, TypeOK, Downgrade, SlotValues, NoEntry
-  <1>2. MakeEntry(e.obj, e.iface, "Read", e.hold, e.origin) \in SlotValues
+  <1>2. MakeEntry(e.obj, e.iface, e.ext, "Read", e.term, e.origin) \in SlotValues
     BY <1>1 DEF MakeEntry, SlotValues, LiveEntries, AccessSet
   <1>3. TypeOK'
     BY <1>2 DEF IndInv, TypeOK, Downgrade, regVars, stepVars
@@ -224,12 +222,13 @@ LEMMA StepDowngrade ==
   <1>5. HandleInv'
     <2>1. \A j \in Instances, hh \in Handles :
             htable'[j][hh].present =>
-              /\ htable'[j][hh].hold = htable'[j][hh].origin
-              /\ (htable'[j][hh].hold = "Lent" => inCall'[j])
+              /\ htable'[j][hh].term = htable'[j][hh].origin
+              /\ (htable'[j][hh].term = "Call" => inCall'[j])
               /\ (htable'[j][hh].obj \in SharedObjs => htable'[j][hh].access = "Read")
       BY <1>1, <1>2 DEF IndInv, TypeOK, HandleInv, Downgrade, MakeEntry, stepVars
-    <2>2. R2_ExclusiveWriter'
-      BY <1>1, <1>2 DEF IndInv, TypeOK, HandleInv, Downgrade, MakeEntry, R2_ExclusiveWriter
+    <2>2. R2_ExclusiveWriter' /\ R1_ExtentWithin'
+      BY <1>1, <1>2 DEF IndInv, TypeOK, HandleInv, Downgrade, MakeEntry, R2_ExclusiveWriter,
+                        R1_ExtentWithin
     <2>3. R1_ReachValid' /\ R2_WriteAccess' /\ R2_NoAlias'
       BY DEF IndInv, HandleInv, Downgrade, R1_ReachValid, R2_WriteAccess, R2_NoAlias
     <2> QED
@@ -246,7 +245,7 @@ LEMMA StepRelease ==
     BY DEF IndInv, RegInv, StepInv, Release, regVars, stepVars, IsRemoved
   <1>3. HandleInv'
     BY DEF IndInv, TypeOK, HandleInv, Release, NoEntry, stepVars,
-           R2_ExclusiveWriter, R1_ReachValid, R2_WriteAccess, R2_NoAlias
+           R1_ExtentWithin, R2_ExclusiveWriter, R1_ReachValid, R2_WriteAccess, R2_NoAlias
   <1> QED
     BY <1>1, <1>2, <1>3 DEF IndInv
 
@@ -264,7 +263,8 @@ LEMMA StepBaseCall1 ==
   <1>4. R2_NoAlias'
     BY DEF BaseCall1, R2_NoAlias
   <1>5. HandleInv'
-    BY <1>2, <1>3, <1>4 DEF IndInv, HandleInv, BaseCall1, stepVars, R2_ExclusiveWriter
+    BY <1>2, <1>3, <1>4 DEF IndInv, HandleInv, BaseCall1, stepVars, R2_ExclusiveWriter,
+           R1_ExtentWithin
   <1> QED
     BY <1>1, <1>5 DEF IndInv
 
@@ -283,7 +283,8 @@ LEMMA StepBaseCall2 ==
   <1>4. R2_NoAlias'
     BY DEF BaseCall2, R2_NoAlias
   <1>5. HandleInv'
-    BY <1>2, <1>3, <1>4 DEF IndInv, HandleInv, BaseCall2, stepVars, R2_ExclusiveWriter
+    BY <1>2, <1>3, <1>4 DEF IndInv, HandleInv, BaseCall2, stepVars, R2_ExclusiveWriter,
+           R1_ExtentWithin
   <1> QED
     BY <1>1, <1>5 DEF IndInv
 
@@ -300,7 +301,7 @@ LEMMA StepPrepare ==
     BY DEF IndInv, TypeOK, RegInv, Prepare
   <1>3. StepInv' /\ HandleInv'
     BY DEF IndInv, StepInv, HandleInv, Prepare, stepVars, handleVars, IsRemoved,
-           R2_ExclusiveWriter, R1_ReachValid, R2_WriteAccess, R2_NoAlias
+           R1_ExtentWithin, R2_ExclusiveWriter, R1_ReachValid, R2_WriteAccess, R2_NoAlias
   <1> QED
     BY <1>1, <1>2, <1>3 DEF IndInv
 
@@ -315,7 +316,7 @@ LEMMA StepRegister ==
     BY DEF IndInv, TypeOK, RegInv, Register
   <1>4. StepInv' /\ HandleInv'
     BY DEF IndInv, StepInv, HandleInv, Register, stepVars, handleVars, IsRemoved,
-           R2_ExclusiveWriter, R1_ReachValid, R2_WriteAccess, R2_NoAlias
+           R1_ExtentWithin, R2_ExclusiveWriter, R1_ReachValid, R2_WriteAccess, R2_NoAlias
   <1> QED
     BY <1>2, <1>3, <1>4 DEF IndInv
 
@@ -330,7 +331,7 @@ LEMMA StepAbortPrepare ==
     BY DEF IndInv, RegInv, StepInv, AbortPrepare, stepVars, IsRemoved
   <1>4. HandleInv'
     BY DEF IndInv, HandleInv, AbortPrepare, stepVars, handleVars,
-           R2_ExclusiveWriter, R1_ReachValid, R2_WriteAccess, R2_NoAlias
+           R1_ExtentWithin, R2_ExclusiveWriter, R1_ReachValid, R2_WriteAccess, R2_NoAlias
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4 DEF IndInv
 
@@ -345,7 +346,7 @@ LEMMA StepSwitch ==
     BY DEF IndInv, StepInv, Switch, stepVars, IsRemoved
   <1>4. HandleInv'
     BY DEF IndInv, HandleInv, Switch, stepVars, handleVars,
-           R2_ExclusiveWriter, R1_ReachValid, R2_WriteAccess, R2_NoAlias
+           R1_ExtentWithin, R2_ExclusiveWriter, R1_ReachValid, R2_WriteAccess, R2_NoAlias
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4 DEF IndInv
 
@@ -363,7 +364,7 @@ LEMMA StepCommit ==
     BY DEF IndInv, StepInv, Commit, stepVars, IsRemoved
   <1>4. HandleInv'
     BY DEF IndInv, HandleInv, Commit, stepVars, handleVars,
-           R2_ExclusiveWriter, R1_ReachValid, R2_WriteAccess, R2_NoAlias
+           R1_ExtentWithin, R2_ExclusiveWriter, R1_ReachValid, R2_WriteAccess, R2_NoAlias
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4 DEF IndInv
 
@@ -381,7 +382,7 @@ LEMMA StepRollback ==
     BY DEF IndInv, StepInv, Rollback, stepVars, IsRemoved
   <1>4. HandleInv'
     BY DEF IndInv, HandleInv, Rollback, stepVars, handleVars,
-           R2_ExclusiveWriter, R1_ReachValid, R2_WriteAccess, R2_NoAlias
+           R1_ExtentWithin, R2_ExclusiveWriter, R1_ReachValid, R2_WriteAccess, R2_NoAlias
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4 DEF IndInv
 
@@ -448,7 +449,7 @@ LEMMA StepUnregister ==
       BY DEF Unregister, stepVars, handleVars
     <2> QED
       BY <2>1 DEF IndInv, HandleInv,
-                   R2_ExclusiveWriter, R1_ReachValid, R2_WriteAccess, R2_NoAlias
+                   R1_ExtentWithin, R2_ExclusiveWriter, R1_ReachValid, R2_WriteAccess, R2_NoAlias
   <1> QED
     BY <1>5, <1>6, <1>7, <1>8 DEF IndInv
 
@@ -462,7 +463,7 @@ THEOREM Step == IndInv /\ [Next]_vars => IndInv'
   <1>1. CASE StepActions
     BY <1>1, StepBeginStep, StepEndStep, StepInvoke, StepInvokeStale, StepEndCall DEF StepActions
   <1>2. CASE HandleActions
-    BY <1>2, StepLend, StepAdopt, StepDerive, StepDowngrade, StepRelease,
+    BY <1>2, StepLend, StepDerive, StepDowngrade, StepRelease,
        StepBaseCall1, StepBaseCall2 DEF HandleActions
   <1>3. CASE RegistryActions
     BY <1>3, StepPrepare, StepRegister, StepAbortPrepare, StepSwitch,
@@ -549,7 +550,7 @@ LEMMA OtherActionsKeepRemoved ==
                 regVars, UnregisterAction
   <1>3. CASE HandleActions
     <2>1. removedEntries' = removedEntries
-      BY <1>3 DEF HandleActions, Lend, Adopt, Derive, Downgrade, Release,
+      BY <1>3 DEF HandleActions, Lend, Derive, Downgrade, Release,
                   BaseCall1, BaseCall2, regVars
     <2> QED
       BY <2>1 DEF UnregisterAction

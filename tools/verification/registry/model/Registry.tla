@@ -4,8 +4,9 @@
 (* (docs/architecture.md, Model packages).                                 *)
 (*                                                                         *)
 (* Models three coupled responsibilities under an arbitrary environment:   *)
-(* 1. Per-instance handle tables (`lend`, `adopt`, `derive`, `downgrade`,  *)
-(*    `check`/`borrow` via `BaseCall`, `release`, `end_call`).             *)
+(* 1. Per-instance handle tables (`lend` with an extent, access and term, *)
+(*    `derive` of a view within its source's extent and access,            *)
+(*    `downgrade`, `check`/`borrow` via `BaseCall`, `release`, `end_call`). *)
 (* 2. Hierarchical path registration (`register` while preparing, longest- *)
 (*    prefix `resolve`, stack-popping `unregister` falling back to covered *)
 (*    registrations).                                                      *)
@@ -14,6 +15,11 @@
 (*                                                                         *)
 (* Hazards switched on by name in `Hazards` disable individual guards to   *)
 (* verify that every guard is needed for R1-R5.                            *)
+(*                                                                         *)
+(* Not modelled: the reborrowing of an argument to another instance's call *)
+(* (`reborrow`/`inherit`, `nest`/`unnest`), `take`, `rebind`,              *)
+(* `replace_object`, and the slot generations that tell a stale handle     *)
+(* from one that never named anything (both are refused).                  *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -23,6 +29,8 @@ CONSTANTS
     SharedObjs,  \* subset of Objects that are read-only (weights, shared blocks)
     Interfaces,  \* interface names
     ObjIface,    \* [Objects -> Interfaces]: each object's interface
+    Extents,     \* byte ranges <<offset, length>> a handle may name (`Extent`)
+    ObjExtent,   \* [Objects -> Extents]: the bytes each object has
     Handles,     \* non-zero handle names
     Paths,       \* hierarchical path keys
     Depth,       \* [Paths -> Nat]: path depth (strictly increasing along Covers)
@@ -38,24 +46,30 @@ CONSTANTS
 NONE == "none"
 
 AccessSet == {"Read", "Write"}
-HoldSet == {"Lent", "Owned"}
+\* The terms the base lends a module instance a handle for (`Term`, the ledger's): until the call
+\* in progress returns, or until the instance releases it or ends. The table accepts the ledger's
+\* other terms, which no base lends to a module instance.
+Terms == {"Call", "Mount"}
 UpdatePhases == {"idle", "preparing", "trial"}
 
 \* A registration entry in a sealed registry is uniquely identified by (regId, path, stackIdx).
 RegEntry(r, p, idx) == <<r, p, idx>>
 NoTarget == <<NONE, NONE, 0>>
 
-\* A handle-table entry records the object, interface, access right, hold kind,
-\* and ghost `origin` (whether the handle ultimately came from `lend` or `adopt`).
-MakeEntry(o, iface, acc, hld, orig) ==
-    [present |-> TRUE, obj |-> o, iface |-> iface, access |-> acc, hold |-> hld, origin |-> orig]
+\* A handle-table entry (`Entry` of `core/src/handles.rs`) records the object, interface, the
+\* bytes of the object the handle names (`ext`), access right, term, and ghost `origin` (the term
+\* of the `lend` the handle ultimately came from, through any chain of `derive`).
+MakeEntry(o, iface, ext, acc, t, orig) ==
+    [present |-> TRUE, obj |-> o, iface |-> iface, ext |-> ext, access |-> acc,
+     term |-> t, origin |-> orig]
 
 NoEntry ==
-    [present |-> FALSE, obj |-> NONE, iface |-> NONE, access |-> "Read", hold |-> "Lent", origin |-> "Lent"]
+    [present |-> FALSE, obj |-> NONE, iface |-> NONE, ext |-> <<0, 0>>, access |-> "Read",
+     term |-> "Call", origin |-> "Call"]
 
 LiveEntries ==
-    [present : {TRUE}, obj : Objects, iface : Interfaces,
-     access : AccessSet, hold : HoldSet, origin : HoldSet]
+    [present : {TRUE}, obj : Objects, iface : Interfaces, ext : Extents,
+     access : AccessSet, term : Terms, origin : Terms]
 
 SlotValues == LiveEntries \cup {NoEntry}
 
@@ -66,6 +80,10 @@ NoReach ==
      active |-> FALSE]
 
 AccessAllows(held, req) == (req = "Read") \/ (held = "Write")
+
+\* The extent `e` lies within `outer`: it starts no earlier and ends no later
+\* (`Extent::spec_subset_of`).
+Within(e, outer) == outer[1] <= e[1] /\ e[1] + e[2] <= outer[1] + outer[2]
 
 (***************************************************************************)
 (* Path resolution (isomorphic to core/src/registry.rs).                   *)
@@ -211,48 +229,48 @@ EndCall(i) ==
        THEN UNCHANGED htable
        ELSE htable' = [htable EXCEPT ![i] =
                 [h \in Handles |->
-                    IF htable[i][h].present /\ htable[i][h].hold = "Lent"
+                    IF htable[i][h].present /\ htable[i][h].term = "Call"
                     THEN NoEntry
                     ELSE htable[i][h]]]
     /\ lastReach' = NoReach
-    /\ lastEvent' = IF \E h \in Handles : htable[i][h].present /\ htable[i][h].hold = "Lent"
+    /\ lastEvent' = IF \E h \in Handles : htable[i][h].present /\ htable[i][h].term = "Call"
                     THEN "EndCallCleaned"
                     ELSE NONE
     /\ UNCHANGED <<regVars, stepActive, stepReg, stepCallRegs, stepDispatches>>
 
 (***************************************************************************)
-(* Handle table actions (isomorphic to Handles<T>).                        *)
+(* Handle table actions (`Handles<T>` of core/src/handles.rs).             *)
 (***************************************************************************)
 
-Lend(i, h, o, acc) ==
+\* `Handles::lend(interface, object, extent, access, term)`: the base lends the instance the bytes
+\* `ext` of object `o` with `acc` until term `t` ends. The base lends only bytes the object has,
+\* writes no shared read-only object, and lends no object for writing that another instance
+\* reaches for writing; the table records what it is given.
+Lend(i, h, o, ext, acc, t) ==
     /\ inCall[i]
     /\ ~htable[i][h].present
+    /\ Within(ext, ObjExtent[o])
     /\ acc = "Write" => o \notin SharedObjs
     /\ acc = "Write" => (~OtherHoldsWrite(i, o) \/ "DoubleWriteLend" \in Hazards)
-    /\ htable' = [htable EXCEPT ![i][h] = MakeEntry(o, ObjIface[o], acc, "Lent", "Lent")]
+    /\ htable' = [htable EXCEPT ![i][h] = MakeEntry(o, ObjIface[o], ext, acc, t, t)]
     /\ lastEvent' = NONE
     /\ UNCHANGED <<regVars, stepVars, lastReach>>
 
-Adopt(i, h, o, acc) ==
-    /\ inCall[i]
-    /\ ~htable[i][h].present
-    /\ acc = "Write" => o \notin SharedObjs
-    /\ acc = "Write" => (~OtherHoldsWrite(i, o) \/ "DoubleWriteLend" \in Hazards)
-    /\ htable' = [htable EXCEPT ![i][h] = MakeEntry(o, ObjIface[o], acc, "Owned", "Owned")]
-    /\ lastEvent' = NONE
-    /\ UNCHANGED <<regVars, stepVars, lastReach>>
-
-Derive(i, src, hNew) ==
+\* `Handles::derive(source, object, extent, access)`: a view of the source's object, its bytes
+\* `ext` within the source's and its access no more than the source's, with the source's
+\* interface and term (seL4's capability derivation).
+Derive(i, src, hNew, ext, acc) ==
     /\ inCall[i]
     /\ htable[i][src].present
     /\ ~htable[i][hNew].present
     /\ LET e == htable[i][src]
-           newAcc == IF "DeriveEscalate" \in Hazards THEN "Write" ELSE e.access
-           newHold == IF "DeriveOwned" \in Hazards THEN "Owned" ELSE e.hold
+           newTerm == IF "DeriveOwned" \in Hazards THEN "Mount" ELSE e.term
        IN
+       /\ (AccessAllows(e.access, acc) \/ "DeriveEscalate" \in Hazards)
+       /\ (Within(ext, e.ext) \/ "DeriveOutOfRange" \in Hazards)
        /\ htable' = [htable EXCEPT ![i][hNew] =
-                MakeEntry(e.obj, e.iface, newAcc, newHold, e.origin)]
-       /\ lastEvent' = IF e.hold = "Lent" THEN "DeriveLent" ELSE NONE
+                MakeEntry(e.obj, e.iface, ext, acc, newTerm, e.origin)]
+       /\ lastEvent' = IF e.term = "Call" THEN "DeriveLent" ELSE NONE
        /\ UNCHANGED <<regVars, stepVars, lastReach>>
 
 Downgrade(i, h) ==
@@ -260,14 +278,16 @@ Downgrade(i, h) ==
     /\ htable[i][h].present
     /\ LET e == htable[i][h] IN
        /\ htable' = [htable EXCEPT ![i][h] =
-                MakeEntry(e.obj, e.iface, "Read", e.hold, e.origin)]
+                MakeEntry(e.obj, e.iface, e.ext, "Read", e.term, e.origin)]
        /\ lastEvent' = IF e.access = "Write" THEN "Downgrade" ELSE NONE
        /\ UNCHANGED <<regVars, stepVars, lastReach>>
 
+\* `Handles::release`: the instance gives back a handle it holds until it ends; a handle lent
+\* for a call stays until the call returns.
 Release(i, h) ==
     /\ inCall[i]
     /\ htable[i][h].present
-    /\ htable[i][h].hold = "Owned"
+    /\ htable[i][h].term = "Mount"
     /\ htable' = [htable EXCEPT ![i][h] = NoEntry]
     /\ lastEvent' = "Release"
     /\ UNCHANGED <<regVars, stepVars, lastReach>>
@@ -393,9 +413,11 @@ StepActions ==
     \/ \E i \in Instances : EndCall(i)
 
 HandleActions ==
-    \/ \E i \in Instances, h \in Handles, o \in Objects, acc \in AccessSet :
-            Lend(i, h, o, acc) \/ Adopt(i, h, o, acc)
-    \/ \E i \in Instances, src \in Handles, hNew \in Handles : Derive(i, src, hNew)
+    \/ \E i \in Instances, h \in Handles, o \in Objects, ext \in Extents, acc \in AccessSet,
+          t \in Terms :
+            Lend(i, h, o, ext, acc, t)
+    \/ \E i \in Instances, src \in Handles, hNew \in Handles, ext \in Extents, acc \in AccessSet :
+            Derive(i, src, hNew, ext, acc)
     \/ \E i \in Instances, h \in Handles : Downgrade(i, h) \/ Release(i, h)
     \/ \E i \in Instances, iface \in Interfaces, h1 \in Handles, a1 \in AccessSet :
             BaseCall1(i, iface, h1, a1)

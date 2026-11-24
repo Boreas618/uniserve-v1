@@ -19,6 +19,7 @@ hazards="
 MC_Handles NoEndCallClean R1
 MC_Handles DeriveOwned R1
 MC_Handles SkipHandleCheck R1
+MC_Handles DeriveOutOfRange R1
 MC_Handles SkipAccessCheck R2
 MC_Handles SkipAliasCheck R2
 MC_Handles DoubleWriteLend R2

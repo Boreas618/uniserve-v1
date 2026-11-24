@@ -94,7 +94,9 @@ def format_view(cfg, st):
                         "present": bool(st["htable"][inst][str(h)]["present"]),
                         "obj": st["htable"][inst][str(h)]["obj"],
                         "iface": st["htable"][inst][str(h)]["iface"],
+                        "ext": tuple(st["htable"][inst][str(h)]["ext"]),
                         "access": st["htable"][inst][str(h)]["access"],
+                        "term": st["htable"][inst][str(h)]["term"],
                     },
                 )
                 for h in handles
@@ -153,31 +155,31 @@ def step_action(rec, view):
     if act == "EndCall":
         base.update({"act": "EndCall", "i": args["i"]})
         return base
-    if act in ("Lend", "Adopt"):
+    if act == "Lend":
         base.update(
             {
-                "act": act,
+                "act": "Lend",
                 "i": args["i"],
                 "h": args["h"],
                 "o": args["o"],
+                "ext": tuple(args["ext"]),
                 "acc": args["acc"],
+                "t": args["t"],
             }
         )
         return base
     if act == "Derive":
-        if refused:
-            base.update(
-                {"act": "DeriveRefused", "i": args["i"], "src": args["src"]}
-            )
-        else:
-            base.update(
-                {
-                    "act": "Derive",
-                    "i": args["i"],
-                    "src": args["src"],
-                    "hNew": args["h_new"],
-                }
-            )
+        base.update(
+            {
+                "act": "DeriveRefused" if refused else "Derive",
+                "i": args["i"],
+                "src": args["src"],
+                "ext": tuple(args["ext"]),
+                "acc": args["acc"],
+            }
+        )
+        if not refused:
+            base["hNew"] = args["h_new"]
         return base
     if act in ("Downgrade", "Release"):
         base.update(
@@ -246,6 +248,7 @@ def build_module(cfg, start, steps):
     init_table = Fn((p, tuple(cfg["init_table"].get(p, []))) for p in paths)
     base_table = Fn((p, tuple(cfg["base_table"].get(p, []))) for p in paths)
     obj_iface = Fn((o, cfg["obj_iface"][o]) for o in objects)
+    obj_extent = Fn((o, tuple(cfg["obj_extent"][o])) for o in objects)
 
     defs = {
         "TInstances": tla(frozenset(cfg["instances"])),
@@ -253,6 +256,8 @@ def build_module(cfg, start, steps):
         "TSharedObjs": tla(frozenset(cfg["shared_objs"])),
         "TInterfaces": tla(frozenset(cfg["interfaces"])),
         "TObjIface": obj_iface.tla(),
+        "TExtents": tla(frozenset(tuple(e) for e in cfg["extents"])),
+        "TObjExtent": obj_extent.tla(),
         "THandles": tla(frozenset(cfg["handles"])),
         "TPaths": tla(frozenset(paths)),
         "TDepth": depth.tla(),
@@ -287,6 +292,8 @@ def build_module(cfg, start, steps):
         ("SharedObjs", "TSharedObjs"),
         ("Interfaces", "TInterfaces"),
         ("ObjIface", "TObjIface"),
+        ("Extents", "TExtents"),
+        ("ObjExtent", "TObjExtent"),
         ("Handles", "THandles"),
         ("Paths", "TPaths"),
         ("Depth", "TDepth"),

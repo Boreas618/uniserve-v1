@@ -18,25 +18,30 @@ TypeOK ==
     /\ inCall \in [Instances -> BOOLEAN]
     /\ htable \in [Instances -> [Handles -> SlotValues]]
 
-\* R1: Lent handles (and any view derived from a lent handle) exist only while the call is active,
-\* and every handle that reached the backend was live, matched the interface, and had a valid hold.
+\* R1: Handles lent for a call (and any view derived from one) exist only while the call is
+\* active, every handle names only bytes its object has, and every handle that reached the
+\* backend was live, matched the interface, and was within its term.
 R1_LentBound ==
     \A i \in Instances, h \in Handles :
         htable[i][h].present =>
-            /\ (htable[i][h].hold = "Lent" => inCall[i])
-            /\ (htable[i][h].origin = "Lent" => inCall[i])
+            /\ (htable[i][h].term = "Call" => inCall[i])
+            /\ (htable[i][h].origin = "Call" => inCall[i])
+
+R1_ExtentWithin ==
+    \A i \in Instances, h \in Handles :
+        htable[i][h].present => Within(htable[i][h].ext, ObjExtent[htable[i][h].obj])
 
 R1_ReachValid ==
     lastReach.present =>
         /\ lastReach.e1.present
         /\ lastReach.e1.iface = lastReach.iface
-        /\ (lastReach.e1.hold = "Owned" \/ lastReach.active)
+        /\ (lastReach.e1.term = "Mount" \/ lastReach.active)
         /\ (lastReach.twoArg =>
                 /\ lastReach.e2.present
                 /\ lastReach.e2.iface = lastReach.iface
-                /\ (lastReach.e2.hold = "Owned" \/ lastReach.active))
+                /\ (lastReach.e2.term = "Mount" \/ lastReach.active))
 
-R1 == R1_LentBound /\ R1_ReachValid
+R1 == R1_LentBound /\ R1_ExtentWithin /\ R1_ReachValid
 
 \* R2: Write access only through Access::Write (never on SharedObjs), exclusive across
 \* instances/calls, and non-aliased within a single call.

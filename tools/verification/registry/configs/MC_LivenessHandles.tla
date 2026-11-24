@@ -8,6 +8,9 @@ MCObjects == {o1, o2}
 MCSharedObjs == {o1}
 MCInterfaces == {IF1, IF2}
 MCObjIface == [o \in MCObjects |-> IF o = o1 THEN IF1 ELSE IF2]
+\* Two bytes: o1 has both, o2 only the first; a view may name either byte of o1.
+MCExtents == {<<0, 2>>, <<0, 1>>, <<1, 1>>}
+MCObjExtent == [o \in MCObjects |-> IF o = o1 THEN <<0, 2>> ELSE <<0, 1>>]
 MCHandles == {h1, h2}
 MCPaths == {"op"}
 MCDepth == [p \in MCPaths |-> 1]

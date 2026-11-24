@@ -12,6 +12,8 @@ Sizes ==
     /\ IsFiniteSet(Paths)
     /\ SharedObjs \subseteq Objects
     /\ ObjIface \in [Objects -> Interfaces]
+    /\ Extents \subseteq Nat \X Nat
+    /\ ObjExtent \in [Objects -> Extents]
     /\ Depth \in [Paths -> Nat]
     /\ Covers \in [Paths -> SUBSET Paths]
     /\ \A p \in Paths : p \in Covers[p]
@@ -56,9 +58,10 @@ StepInv ==
 HandleInv ==
     /\ \A i \in Instances, h \in Handles :
            htable[i][h].present =>
-               /\ htable[i][h].hold = htable[i][h].origin
-               /\ (htable[i][h].hold = "Lent" => inCall[i])
+               /\ htable[i][h].term = htable[i][h].origin
+               /\ (htable[i][h].term = "Call" => inCall[i])
                /\ (htable[i][h].obj \in SharedObjs => htable[i][h].access = "Read")
+    /\ R1_ExtentWithin
     /\ R2_ExclusiveWriter
     /\ R1_ReachValid
     /\ R2_WriteAccess

@@ -21,10 +21,14 @@ CONSTANTS
 
 VARIABLE k      \* index of the next action in `Run` (1 .. RunLength + 1)
 
+\* What a handle names, as `Handles::info` and `Handles::check` report it (the ghost `origin` is
+\* not observable).
 HandleView(e) ==
     IF e.present
-    THEN [present |-> TRUE, obj |-> e.obj, iface |-> e.iface, access |-> e.access]
-    ELSE [present |-> FALSE, obj |-> NONE, iface |-> NONE, access |-> "Read"]
+    THEN [present |-> TRUE, obj |-> e.obj, iface |-> e.iface, ext |-> e.ext,
+          access |-> e.access, term |-> e.term]
+    ELSE [present |-> FALSE, obj |-> NONE, iface |-> NONE, ext |-> <<0, 0>>,
+          access |-> "Read", term |-> "Call"]
 
 View ==
     [regTable |-> regTable,
@@ -53,12 +57,11 @@ Act(m) ==
       [] m.act = "Invoke" -> Invoke(m.i, m.k)
       [] m.act = "InvokeRefused" -> ~ENABLED Invoke(m.i, m.k) /\ Same
       [] m.act = "EndCall" -> EndCall(m.i)
-      [] m.act = "Lend" -> Lend(m.i, m.h, m.o, m.acc)
-      [] m.act = "Adopt" -> Adopt(m.i, m.h, m.o, m.acc)
-      [] m.act = "Derive" -> Derive(m.i, m.src, m.hNew)
+      [] m.act = "Lend" -> Lend(m.i, m.h, m.o, m.ext, m.acc, m.t)
+      [] m.act = "Derive" -> Derive(m.i, m.src, m.hNew, m.ext, m.acc)
       [] m.act = "DeriveRefused" ->
             (IF m.src \notin Handles THEN TRUE
-             ELSE \A hNew \in Handles : ~ENABLED Derive(m.i, m.src, hNew)) /\ Same
+             ELSE \A hNew \in Handles : ~ENABLED Derive(m.i, m.src, hNew, m.ext, m.acc)) /\ Same
       [] m.act = "Downgrade" -> Downgrade(m.i, m.h)
       [] m.act = "DowngradeRefused" ->
             (IF m.h \notin Handles THEN TRUE ELSE ~ENABLED Downgrade(m.i, m.h)) /\ Same
