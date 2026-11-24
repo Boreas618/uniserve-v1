@@ -10,11 +10,35 @@ Native FFmpeg linking is gated behind the `ffmpeg` Cargo feature (OFF by default
 
 - **default (no `ffmpeg` feature)**: the library compiles with zero FFmpeg C libraries and zero pkg-config probing. Host resampling (`resample::*`) runs in-process; FFmpeg-backed calls, and image probing (`probe::probe_image`) and reading (`read::read_image`), whose decoders parse a client's bytes, delegate to a lazily spawned, supervised `evoserve-media` child process (`subprocess::SupervisedClient`), where a decoder's fault ends only the child. Main serving binaries (`evoserve`, `engine`, `eval`) therefore link zero FFmpeg libraries and require no FFmpeg run-path build script.
 - **the `ffmpeg` feature** (required by the standalone `evoserve-media` binary and FFmpeg tests): `build.rs` finds FFmpeg 8.1 through **pkg-config** (a distribution package, or a prefix whose `lib/pkgconfig` is in `PKG_CONFIG_PATH`), compiles `src/ffi/shim.c`, and embeds the library directories directly into `evoserve-media`'s run path.
-- **the `vendored` feature** (implies `ffmpeg`): `build.rs` fetches the pinned FFmpeg 8.1.2 release and libx264 (each archive verified by its SHA-256), configures and builds them as shared libraries into its output directory, and links `evoserve-media` against that installation. It needs `curl`, `tar` with `xz`, `make` and a C compiler on the build host, and `nasm` on x86-64; it builds for the host only, and its parallelism is the jobs Cargo grants the build. Select it with `--features media/vendored`.
+- **the `vendored` feature** (implies `ffmpeg`): `build.rs` builds the FFmpeg 8.1.2 release and libx264 from the source archives `sources.toml` pins (each verified by its SHA-256), configures and builds them as shared libraries into its output directory, and links `evoserve-media` against that installation. It takes each archive from `archives/` beside `sources.toml` when that directory holds it (the component's source release does) and otherwise fetches it with `curl`. It needs `tar` with `xz`, `make` and a C compiler on the build host, and `nasm` on x86-64; it builds for the host only, and its parallelism is the jobs Cargo grants the build. Select it with `--features media/vendored`.
 
-### License of the linked libraries
+`EVOSERVE_MEDIA_RUNPATH`, when set for a build with the `ffmpeg` feature, is the run path the build embeds in place of the FFmpeg library directories; the component's package links `evoserve-media` with `$ORIGIN/../lib/evoserve-media`, where it installs the libraries. A vendored build records the prefix of the installation it linked in `prefix` of its build script's output directory.
 
-The crate's source is Apache-2.0, like the rest of EvoServe, and contains no FFmpeg or libx264 code. The output video encoder is libx264, which is licensed under the GNU GPL, version 2 or later; an FFmpeg that calls it is configured with `--enable-gpl`, and the `vendored` recipe also passes `--enable-version3`, so the FFmpeg it builds is licensed under the GPL, version 3 or later. An `evoserve-media` executable linked against such an FFmpeg, whether the vendored one or a system FFmpeg built with libx264, forms a combined work covered by the GPL, version 3 or later. Distributing that executable or those libraries carries the GPL's obligations, including the complete corresponding source of the executable, FFmpeg and libx264. The `evoserve` executable links no FFmpeg library and reaches the codecs only through the `evoserve-media` child process.
+## The media component
+
+`evoserve-media` with the FFmpeg and libx264 it links is EvoServe's media component, a separate, optional component: EvoServe's own distribution (the repository's root project, `evoserve` and `evoserve-download`) contains none of it, the default build of the serving executables links no FFmpeg, and a host that serves only text needs none of it. Video generation, and every request with an image, audio or video input, needs it: `evoserve` finds it by `EVOSERVE_MEDIA_BIN`, else beside its own executable, else on `PATH` (`service::program::MEDIA`), refuses a video deployment's start on a host where it is found nowhere, and fails a media call there, each time with an error that names the component and how to install it ([configuration](../../docs/configuration.md#media-component)).
+
+Install it as its package, [`package/`](package), which builds `evoserve-media` with the `vendored` feature and installs it into the environment's `bin/`, beside an `evoserve` installed there, with the FFmpeg and libx264 libraries in `lib/evoserve-media/`:
+
+```bash
+uv pip install ./backends/media/package       # into the active environment
+uv sync --locked --extra dev --extra test --extra media   # the repository's environment
+```
+
+A development build builds it on its own, from the repository root, with the vendored FFmpeg or with a system FFmpeg 8.1 built with libx264 that pkg-config finds:
+
+```bash
+cargo build --release -p media --bin evoserve-media --features vendored
+cargo build --release -p media --bin evoserve-media --features ffmpeg
+```
+
+`target/release/evoserve-media` then lies beside the `target/release/evoserve` a `cargo build --release -p evoserve-cli` builds, where `evoserve` finds it; any other `evoserve` finds it through `EVOSERVE_MEDIA_BIN=$PWD/target/release/evoserve-media`. Build it in a Cargo invocation of its own: Cargo unifies a package's features across one build, so a build that also builds `evoserve` with `--features media/vendored` (as the workspace's lint and test runs do) links FFmpeg into that `evoserve`, which serves development and tests and is never distributed.
+
+### License
+
+The crate's source is Apache-2.0, like the rest of EvoServe, and contains no FFmpeg or libx264 code. The output video encoder is libx264, which is licensed under the GNU GPL, version 2 or later; an FFmpeg that calls it is configured with `--enable-gpl`, and the `vendored` recipe also passes `--enable-version3`, so the FFmpeg it builds is licensed under the GPL, version 3 or later. An `evoserve-media` executable linked against such an FFmpeg, whether the vendored one or a system FFmpeg built with libx264, forms a combined work covered by the GPL, version 3 or later. The `evoserve` executable links no FFmpeg library and reaches the codecs only through the `evoserve-media` child process.
+
+The component's package is therefore licensed `GPL-3.0-or-later`. It carries the GPL, version 3 (`COPYING`), the GPL, version 2 under which libx264 is offered (`COPYING.GPLv2`), EvoServe's Apache License (`LICENSE`) for the sources it is built from, a notice of the works it combines (`NOTICE`), and the statement of its Corresponding Source (`CORRESPONDING-SOURCE`). A binary distribution of the package is conveyed under GPLv3 section 6(d): whoever offers it offers its source release beside it, at no further charge. `tools/release/media_source.sh [REVISION] [OUT_DIR]` makes that release, `evoserve-media-VERSION-source.tar.gz`: the media crate and the crates it depends on by path, with the workspace's manifest, lockfile, toolchain file and Cargo configuration, every Rust crate the build uses vendored, and the FFmpeg and libx264 source archives in `archives/`; the package builds from it with no network access but the Rust toolchain's installation. `tools/release/media_check.sh` builds and installs the package from that release and checks the installation. Building the component from source for one's own use carries no distribution obligation.
 
 ## Subprocess backend (`evoserve-media`)
 

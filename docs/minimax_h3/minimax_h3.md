@@ -5,7 +5,7 @@ EvoServe serves the MiniMax-H3 video-and-audio models: the base MiniMax-H3 check
 ## Requirements
 
 - Linux, CUDA 13, Python 3.12, a stable Rust toolchain, and NVIDIA Hopper or Blackwell GPUs. Four local GPUs are the standard setup. FastH3 is validated on H200, GB200 and RTX PRO 6000 Blackwell Server Edition; the base checkpoint and OmniRef on four GB200. OmniRef's 128-row sparse-attention tiles have kernels on data-center Blackwell (SM100), Hopper (SM90) and SM120 GPUs, and the server refuses OmniRef on any other GPU at startup.
-- FFmpeg 8.1 with libx264 for keyframe and reference requests: the server probes condition media and the worker decodes reference videos through the FFmpeg libraries the executables link ([the media crate](../../backends/media/README.md) states how a host provides them).
+- The media component, `evoserve-media`, on every host of the deployment: the engines encode and mux every response's video and audio in it, and probe condition media and decode reference videos there. It is a separate, optional component under the GPL-3.0-or-later, which links the FFmpeg 8.1.2 and libx264 its build compiles from source; without it, a video deployment's start is refused with an error naming it ([Media component](../configuration.md#media-component)).
 - Shared memory and page-locked host storage for the deployment's processes: no locked-memory limit (`ulimit -l unlimited`), and in a container a shared-memory size that holds them, such as Docker's `--shm-size=4g --ulimit memlock=-1` for a four-GPU deployment.
 
 ## Install
@@ -14,12 +14,13 @@ With uv and rustup installed from the host's packages or their releases, run fro
 
 ```bash
 apt-get update
-apt-get install -y build-essential python3.12-dev pkg-config cmake git curl ca-certificates
+apt-get install -y build-essential python3.12-dev pkg-config cmake git curl ca-certificates nasm
 
 rustup toolchain install
+uv sync --locked --python /usr/bin/python3.12 --extra media
 ```
 
-`rustup toolchain install` installs the Rust release `rust-toolchain.toml` pins. `uv run evoserve serve PACKAGE` from the repository root builds the `evoserve` executable the first time and serves the package. Every kernel an engine's profile runs name compiles through the compile cache while the engine prepares, before its first serving step, for the host's GPU model, unless a root of the cache already holds it (`compile_config`, [Configuration](../configuration.md#compile_config)): the compile environment of the repository, which the engine's start creates with uv, locks its compilers (Triton, the CuTe DSL, FlashInfer and FlashAttention-4, [its README](../../backends/compile/python/README.md)), and the CUDA toolkit is the one NVIDIA's packages register with pkg-config.
+`rustup toolchain install` installs the Rust release `rust-toolchain.toml` pins. `uv sync --extra media` installs `evoserve` and the media component (`backends/media/package`, whose build compiles FFmpeg and libx264 from their pinned sources and needs `nasm` on x86-64) into the repository's environment, where `evoserve` finds `evoserve-media` beside itself; on a host with another installation of `evoserve`, install the component into the same environment (`uv pip install ./backends/media/package`) or name it with `EVOSERVE_MEDIA_BIN`. `uv run evoserve serve PACKAGE` from the repository root builds the `evoserve` executable the first time and serves the package. Every kernel an engine's profile runs name compiles through the compile cache while the engine prepares, before its first serving step, for the host's GPU model, unless a root of the cache already holds it (`compile_config`, [Configuration](../configuration.md#compile_config)): the compile environment of the repository, which the engine's start creates with uv, locks its compilers (Triton, the CuTe DSL, FlashInfer and FlashAttention-4, [its README](../../backends/compile/python/README.md)), and the CUDA toolkit is the one NVIDIA's packages register with pkg-config.
 
 ## Checkpoints
 
