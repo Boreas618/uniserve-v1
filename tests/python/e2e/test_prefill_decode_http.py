@@ -232,8 +232,11 @@ def test_a_prefill_replica_hands_requests_off_to_a_decode_replica_on_one_host(
         decoded = _decoded(server.base_url)
         failed = _failed_imports(server, len(PROMPTS))
 
+    # A failed import leaves its request to compute its prompt on the decode
+    # replica, whose tokens then differ: the imports are checked first, so a
+    # failure names its cause.
+    assert failed == 0, "an import failed"
     assert decoded == reference
-    assert failed == 0
 
 
 def test_a_prefill_replica_hands_requests_off_to_a_decode_replica_across_hosts(
@@ -262,8 +265,11 @@ def test_a_prefill_replica_hands_requests_off_to_a_decode_replica_across_hosts(
         decoded = _decoded(server.base_url)
         failed = _failed_imports(server, len(PROMPTS))
 
+    # A failed import leaves its request to compute its prompt on the decode
+    # replica, whose tokens then differ: the imports are checked first, so a
+    # failure names its cause.
+    assert failed == 0, "an import failed"
     assert decoded == reference
-    assert failed == 0
 
 
 def test_requests_transfer_through_schedule_changes_and_an_epoch_change(
@@ -310,9 +316,9 @@ def test_requests_transfer_through_schedule_changes_and_an_epoch_change(
         failed = admin.counter(server, FAILED_IMPORTS)
 
     assert responded, "no round of the prompts was responded to"
+    assert failed == 0, "an import failed"
     for decoded in responded:
         assert decoded == reference
-    assert failed == 0
 
 
 # The hybrid case's model and the prompts its handoffs carry: prompts of
