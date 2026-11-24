@@ -426,7 +426,7 @@ fn completion_ids_follow_header_then_body_then_generated() {
                 7,
             )
             .unwrap();
-        Fields::read(&request).id
+        Fields::read(&request).unwrap().id
     };
 
     let header = vec![("x-request-id".to_owned(), "req-1".to_owned())];
