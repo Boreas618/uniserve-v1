@@ -321,7 +321,7 @@ fn assert_rank_profiles(
 ) {
     let routes = model
         .experts()
-        .map(|shape| (model.hidden() as usize, model.dtype(), shape));
+        .map(|shape| (model.dtype(), shape));
 
     // A step lends no sampling record: the model's `sample` takes each row's largest logit.
     for (decode, rows, tokens) in [(true, 8_usize, 8_usize), (false, 2, 512)] {
@@ -426,15 +426,16 @@ const SEQUENCE_SPLITS: [&str; 4] = [
     "sequence split of 4 exchanging projections",
 ];
 
-/// The rows of an expert group's exchange over `ranks` ranks for a model of `hidden` columns in
-/// `dtype` routing `top` experts a token, as execution lends them to a bucket of `tokens` tokens
-/// (`runner::step::experts::Regions::exchange`): each rank may send every token.
+/// The rows of an expert group's exchange over `ranks` ranks for a model in `dtype` routing
+/// `routed` (its experts, `top` of them a token, each token's row `hidden` wide), as execution
+/// lends them to a bucket of `tokens` tokens (`runner::step::experts::Regions::exchange`): each
+/// rank may send every token.
 fn exchange(
     ranks: u32,
-    (hidden, dtype, routed): (usize, DType, nn::family::ExpertShape),
+    (dtype, routed): (DType, nn::family::ExpertShape),
     tokens: usize,
 ) -> ExpertExchange {
-    let top = routed.top as usize;
+    let (top, hidden) = (routed.top as usize, routed.hidden as usize);
     let rank_rows = tokens as u32;
     let rows = ranks as usize * tokens;
 
@@ -687,7 +688,8 @@ fn the_f16_weights_package_profiles_qwen36() {
 /// The Qwen3.8 Flash Next package profiles on one rank: its contexts hold the attention layers'
 /// keys and values with their index keys, and an overwritten state of the gated delta layers,
 /// the indexer's ring and the PLE convolution's window; its forward reads the ids before each
-/// entry.
+/// entry. Each rank of an expert group of two exchanges its routed tokens' hidden states, one
+/// row of the hidden width a token, although its forward returns the hyper-connected streams.
 #[test]
 #[ignore = "reads the Hugging Face release RadixArk/Qwen3.8-Flash-Next-NVFP4 and builds a package \
             for wasm32"]
@@ -700,6 +702,17 @@ fn the_qwen4_exp_package_profiles_its_buckets() {
     assert!(context::pages(&model.contexts()).is_some_and(|(.., keys)| keys.is_some()));
     assert!(model.token_history().is_some());
     assert_rank_profiles("Qwen3.8 Flash Next", &model, &[], None);
+
+    for rank in 0..2 {
+        let split = expert_rank(2, rank);
+        let ranked = self::model(QWEN3_8_FLASH_NEXT_NVFP4, Some("qwen4-exp"), &split);
+        assert_rank_profiles(
+            &format!("Qwen3.8 Flash Next, expert rank {rank} of 2"),
+            &ranked,
+            &[split.experts],
+            Some(2),
+        );
+    }
 }
 
 /// A rank that serves the vision tower beside the whole model.

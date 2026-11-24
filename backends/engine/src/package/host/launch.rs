@@ -1908,7 +1908,7 @@ impl InterfaceBackend for DeviceBackend {
                 reply(host.compile_module(handles, source))
             }
             4 => {
-                let (block, _experts, _top, _intermediate): (&str, u32, u32, u32) =
+                let (block, _experts, _top, _intermediate, _hidden): (&str, u32, u32, u32, u32) =
                     decode_borrowed(input)?;
                 ok_reply(&host.routed(block))
             }

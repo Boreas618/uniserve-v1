@@ -586,17 +586,6 @@ impl ShapeHost {
         handle
     }
 
-    fn route(&mut self, experts: Option<u32>, top: Option<u32>, intermediate: Option<u32>) {
-        let routed = self.routed.get_or_insert(ExpertShape {
-            experts: 0,
-            intermediate: 0,
-            top: 0,
-        });
-        routed.experts = experts.unwrap_or(routed.experts);
-        routed.top = top.unwrap_or(routed.top);
-        routed.intermediate = intermediate.unwrap_or(routed.intermediate);
-    }
-
     fn lend_context(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
@@ -784,11 +773,12 @@ impl ShapeHost {
         Ok(self.adopt_read(handles, read, Some(selected_key(parts))))
     }
 
-    fn routed(&mut self, block: &str, experts: u32, top: u32, intermediate: u32) -> Vec<u32> {
+    /// Records routed block `block` and the model's routed shape, the last block's.
+    fn routed(&mut self, block: &str, shape: ExpertShape) -> Vec<u32> {
         if !block.is_empty() {
-            self.routed_blocks.insert(block.to_owned(), experts);
+            self.routed_blocks.insert(block.to_owned(), shape.experts);
         }
-        self.route(Some(experts), Some(top), Some(intermediate));
+        self.routed = Some(shape);
         self.order.get(block).cloned().unwrap_or_default()
     }
 
@@ -1231,9 +1221,15 @@ impl InterfaceBackend for ShapeDeviceBackend {
                 ok_reply(&handle)
             }
             4 => {
-                let (block, experts, top, intermediate): (&str, u32, u32, u32) =
+                let (block, experts, top, intermediate, hidden): (&str, u32, u32, u32, u32) =
                     decode_borrowed(input)?;
-                ok_reply(&host.routed(block, experts, top, intermediate))
+                let shape = ExpertShape {
+                    experts,
+                    intermediate,
+                    top,
+                    hidden,
+                };
+                ok_reply(&host.routed(block, shape))
             }
             5 => ok_reply(&()),
             6 => reply(crate::modules::kernels::properties()),

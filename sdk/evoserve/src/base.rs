@@ -513,8 +513,16 @@ pub fn context_pages(present: u32, layer: usize, name: &str) -> Result<(Vec<u32>
 }
 
 /// Declares routed block `block` and returns the experts its slots hold, in slot order
-/// ([`DeviceObject::routed`]).
-pub fn routed(block: &str, experts: usize, top: usize, intermediate: usize) -> Result<Vec<u32>> {
+/// ([`DeviceObject::routed`]): `experts` experts, `top` taken by each token, each `intermediate`
+/// columns wide on this rank, routing token rows `hidden` elements wide (the width an expert
+/// exchange moves, which need not be the width of the model's forward output).
+pub fn routed(
+    block: &str,
+    experts: usize,
+    top: usize,
+    intermediate: usize,
+    hidden: usize,
+) -> Result<Vec<u32>> {
     let count = |value: usize| {
         u32::try_from(value).map_err(|_| Error::new(format!("{block}: {value} is no 32-bit count")))
     };
@@ -523,6 +531,7 @@ pub fn routed(block: &str, experts: usize, top: usize, intermediate: usize) -> R
         count(experts)?,
         count(top)?,
         count(intermediate)?,
+        count(hidden)?,
     )
 }
 

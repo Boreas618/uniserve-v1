@@ -298,7 +298,9 @@ impl ModelRunner {
             ranks: self.member.expert_parallel + self.member.attention_ranks,
             rank: self.member.union_rank,
             experts: experts.experts,
-            hidden: model.hidden(),
+            // The rows the exchange moves are the routed tokens' hidden states, which a model
+            // that returns several streams of them states apart from its forward's output.
+            hidden: experts.hidden,
             max_tokens: u32::try_from(self.exchange_capacity())
                 .context("more rows per rank than the exchange addresses")?,
             top: experts.top,

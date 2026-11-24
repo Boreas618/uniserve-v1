@@ -222,6 +222,9 @@ fn sparse_moe(
         top: config.num_experts_per_tok,
         // The router's weights are the softmax over the selected logits.
         renormalize: true,
+        // The block routes one row of the hidden width a token, read through the layer's
+        // hyper-connection: not the forward's streams, which are `hc_count` times as wide.
+        hidden: config.hidden_size,
         block,
     };
     let columns = width.range(intermediate);

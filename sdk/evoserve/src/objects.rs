@@ -106,11 +106,17 @@ pub trait DeviceObject: Send {
     fn tensor_host(&mut self, shape: &[u64], dtype: u32, bytes: &[u8]) -> Result<u32>;
     fn compile_module(&mut self, source: &[u8]) -> Result<u32>;
     /// Declares the routed block `block` (`experts` experts, `top` taken by each token, each
-    /// `intermediate` columns wide on this rank) and returns the experts its slots hold on this
-    /// rank's window, in slot order: the deployment's expert order of the block, or none for
-    /// the checkpoint's own.
-    fn routed(&mut self, block: &str, experts: u32, top: u32, intermediate: u32)
-    -> Result<Vec<u32>>;
+    /// `intermediate` columns wide on this rank, over token rows `hidden` elements wide) and
+    /// returns the experts its slots hold on this rank's window, in slot order: the
+    /// deployment's expert order of the block, or none for the checkpoint's own.
+    fn routed(
+        &mut self,
+        block: &str,
+        experts: u32,
+        top: u32,
+        intermediate: u32,
+        hidden: u32,
+    ) -> Result<Vec<u32>>;
     fn wait(&mut self, axis: u32, work: u32) -> Result<()>;
     /// The properties of the rank's GPU (`compute::Properties`), the same under the meta device
     /// as under the GPU itself.
