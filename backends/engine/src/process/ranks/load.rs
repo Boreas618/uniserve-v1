@@ -1055,21 +1055,27 @@ fn load_rank(
             store
                 .finish()
                 .context("recording shadow rank's open-time writable tables")?;
-            // Minimal local probe KV capacity for the shadow's buckets (no GPU quota division).
+            // Minimal local probe KV capacity for the shadow's buckets and active slots (no GPU
+            // quota division). Reserves enough pages per active probe slot to hold chunked
+            // multi-page prefill plus multi-step autoregressive decode (`2 * max_probe_tokens + 32`).
+            let active_slots = (model_runner.slots() as u32).saturating_sub(1).max(1);
             let max_probe_tokens = model_runner
                 .buckets()
                 .iter()
                 .map(|b| b.tokens)
                 .max()
                 .unwrap_or(1);
-            let pages_needed = (max_probe_tokens + 1)
+            let pages_per_slot = (max_probe_tokens.saturating_mul(2).saturating_add(32))
                 .div_ceil(model_runner.page_tokens())
                 .max(2);
-            let attn_units = (layout.attention_groups() as u32).saturating_mul(pages_needed);
+            let attn_units = (layout.attention_groups() as u32)
+                .saturating_mul(pages_per_slot)
+                .saturating_mul(active_slots);
             let drafts = model_runner.engine_config().speculative.num_draft_tokens;
             let state_units = layout
                 .state_units()
-                .saturating_mul(crate::batch::cache::state_blocks(drafts));
+                .saturating_mul(crate::batch::cache::state_blocks(drafts))
+                .saturating_mul(active_slots);
             let units = (1 + attn_units + state_units).max(least);
             return Ok(LoadedRank {
                 model_runner,

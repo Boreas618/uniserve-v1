@@ -227,26 +227,60 @@ impl StepRunner {
 }
 
 impl StepRunner {
-    /// Resets and initializes probe request slot 1 on device ahead of a deterministic shadow step.
-    pub(crate) fn start_probe_slot(
+    /// Resets and initializes the requested probe slots on device ahead of a deterministic shadow
+    /// probe sequence.
+    pub(crate) fn start_probe_slots(
         &mut self,
         columns: &crate::batch::Columns,
+        slots: &[u32],
         decode: bool,
     ) -> Result<()> {
         self.slots.reset()?;
         self.slots.begin()?;
-        let new = crate::batch::NewSlot {
-            slot: 1,
-            history: Vec::new(),
-            bias: Vec::new(),
-            allowed: None,
-            context: Vec::new(),
-        };
-        self.slots.start(columns, &[new], decode)
+        let new: Vec<crate::batch::NewSlot> = slots
+            .iter()
+            .map(|&slot| crate::batch::NewSlot {
+                slot,
+                history: Vec::new(),
+                bias: Vec::new(),
+                allowed: None,
+                context: Vec::new(),
+            })
+            .collect();
+        self.slots.start(columns, &new, decode)
     }
 
-    /// Fills `block` with deterministic active-slot probe inputs for `bucket` (`slot = 1`),
-    /// exercising real token embeddings, RoPE, KV cache reads/writes, MoE/attention, and logits.
+    /// Overwrites `Slots::future()[slot - 1, 0]` on device so a candidate multi-step shadow probe
+    /// continues on the exact baseline token trajectory after a near-tie greedy flip without
+    /// masking KV-cache or numerical divergence.
+    pub(crate) fn set_probe_future(&self, slot: u32, token: u32) -> Result<()> {
+        let Some(own) = slot.checked_sub(1) else {
+            return Err(Error::Invalid("probe slot 0 is reserved".into()));
+        };
+        let future = self.slots.future();
+        let rows = future.dims().first().copied().unwrap_or(0);
+        if (own as usize) >= rows {
+            return Err(Error::Invalid(format!(
+                "probe slot {slot} exceeds future table rows ({rows})"
+            )));
+        }
+        let op = ops::operand(future)?;
+        let stride = future.stride().first().copied().unwrap_or(1);
+        let dst = op.ptr.address() + (own as u64) * (stride as u64) * 4;
+        let bytes = token.to_ne_bytes();
+        if let Some(stream) = self.stream.as_ref() {
+            // SAFETY: `bytes` stays alive until `stream.synchronize()` returns, and `dst` lies
+            // inside `self.slots.future()` (`[slots + 1, width]` U32 on `stream`'s device).
+            unsafe {
+                platform::memcpy_async(dst, bytes.as_ptr() as u64, 4, stream)?;
+            }
+            stream.synchronize()?;
+        }
+        Ok(())
+    }
+
+    /// Fills `block` with deterministic active-slot probe inputs for `bucket`, exercising real
+    /// token embeddings, RoPE, KV cache reads/writes, MoE/attention, and logits.
     pub(crate) fn probe_inputs(
         &self,
         bucket: &Bucket,
@@ -353,7 +387,7 @@ impl StepRunner {
         graphs.adopt_profiles(profiles);
         let mut runner = self.remodeled(model, graphs)?;
         // `remodeled` builds a capture-only instance with `slots.shared()` (`device: None`) and
-        // `stream: None`. A shadow candidate runner executes `start_probe_slot` (resetting counts,
+        // `stream: None`. A shadow candidate runner executes `start_probe_slots` (resetting counts,
         // token-history context for Engram models, and commit progress on GPU) and may replace the
         // baseline runner on `Commit`, so it must preserve writable device `Slots` and `stream`.
         runner.slots = self.slots.with_rows(self.slots.rows())?;
