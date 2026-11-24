@@ -49,6 +49,16 @@ pub struct Arrival {
     turn: usize,
 }
 
+/// A running request with tokens pending, as a step reads it: its pick, the position of the group
+/// that holds it among the step's groups, its pending tokens and whether it decodes (it has
+/// generated a token) rather than computes its prompt.
+struct Running<'s> {
+    pick: Pick<'s, Request>,
+    index: usize,
+    pending: u32,
+    decodes: bool,
+}
+
 /// What a step has left: tokens and requests.
 struct Left {
     tokens: u32,
@@ -86,24 +96,29 @@ impl Schedule for Arrival {
         };
 
         // Decodes first, then the prompts already under way; a running request computes on the
-        // batch of the group that holds it.
+        // batch of the group that holds it. Each request's fields are read from the base once.
         let (running, waiting) = requests.partition(|request| request.group().is_some());
-        let mut running: Vec<(Pick<'s, Request>, Request, usize)> = running
+        let mut running: Vec<Running<'s>> = running
             .split()
             .into_iter()
-            .filter(|(_, request)| request.pending() > 0)
             .filter_map(|(pick, request)| {
                 let held = request.group()?;
+                let pending = request.pending();
+                if pending == 0 {
+                    return None;
+                }
                 let index = groups.iter().position(|group| group.id() == held)?;
-                Some((pick, request, index))
+                let decodes = request.generated() > 0;
+                Some(Running {
+                    pick,
+                    index,
+                    pending,
+                    decodes,
+                })
             })
             .collect();
-        let decodes_waiting = running
-            .iter()
-            .any(|(_, request, _)| request.generated() > 0);
-        let prompts_waiting = running
-            .iter()
-            .any(|(_, request, _)| request.generated() == 0);
+        let decodes_waiting = running.iter().any(|running| running.decodes);
+        let prompts_waiting = running.iter().any(|running| !running.decodes);
         // A step that has both computes one of them, the two in turn.
         let (decodes, most) = match (decodes_waiting, prompts_waiting) {
             (true, true) => {
@@ -118,10 +133,10 @@ impl Schedule for Arrival {
             (false, _) => (false, chunk.get()),
             (true, false) => (true, u32::MAX),
         };
-        running.retain(|(_, request, _)| (request.generated() > 0) == decodes);
-        for (pick, request, index) in running {
-            if let Some(tokens) = left.take(request.pending().min(most)) {
-                batches[index].push(pick, tokens);
+        running.retain(|running| running.decodes == decodes);
+        for running in running {
+            if let Some(tokens) = left.take(running.pending.min(most)) {
+                batches[running.index].push(running.pick, tokens);
             }
         }
 
