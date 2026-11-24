@@ -1512,6 +1512,21 @@ impl Thread {
             .collect();
         self.readiness.begin(number, order, fresh);
 
+        // The serving generation's working set: every bucket a runner replayed. Their graphs of
+        // the generation are instantiated on the capture thread, before they serve.
+        let working_set: BTreeMap<Key, u64> = self
+            .runners
+            .iter()
+            .enumerate()
+            .flat_map(|(index, runner)| {
+                runner
+                    .graphs()
+                    .working_set()
+                    .into_iter()
+                    .map(move |(bucket, bytes)| ((index, bucket), bytes))
+            })
+            .collect();
+
         self.capturer.submit(Work {
             kernels,
             serving,
@@ -1520,6 +1535,7 @@ impl Thread {
             instances,
             extra_capturers,
             recapture,
+            working_set,
             cancelled,
         })
     }

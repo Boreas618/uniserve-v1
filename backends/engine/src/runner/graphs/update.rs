@@ -249,6 +249,25 @@ impl RetargetPlan {
 }
 
 impl Graph {
+    /// Instantiates the graph's executable on `device`, off the thread that replays it: a graph
+    /// captured beside serving for a bucket that serves is then replayed after the switch with
+    /// its launch alone. `bytes` is the device memory the instantiation of the bucket's serving
+    /// graph took ([`Costs::bytes`]), which this graph of the same bucket states in its place;
+    /// zero has the instantiation measured ([`Graphs::replay`]). A graph that holds no
+    /// executable has nothing to instantiate, and a renewal declared later instantiates it
+    /// again at its next replay.
+    ///
+    /// # Errors
+    ///
+    /// When the device refuses the instantiation; the graph then stays uninstantiated.
+    pub(crate) fn instantiate(&mut self, device: platform::DeviceId, bytes: u64) -> Result<()> {
+        let Some(executable) = self.executable.as_mut() else {
+            return Ok(());
+        };
+        self.costs.bytes = bytes;
+        Graphs::refresh_executable(device, executable, &mut self.costs)
+    }
+
     /// What the capture of this graph cost.
     pub fn costs(&self) -> Costs {
         self.costs

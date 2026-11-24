@@ -88,6 +88,12 @@ pub(crate) struct Work {
     /// Whether every bucket is captured again, whatever its examination finds: CUPTI samples
     /// the generation's graphs otherwise than the serving ones.
     pub(crate) recapture: bool,
+    /// The buckets the serving generation replayed (its working set, Denning 1968), each with
+    /// the device bytes its serving graph's instantiation took: a graph captured for one of them
+    /// beside serving is instantiated here, on the capture thread, stating those bytes, so that
+    /// the serving thread's first replay of it after the switch only launches it. Any other
+    /// bucket's graph is instantiated at its first replay, if one ever comes.
+    pub(crate) working_set: BTreeMap<Key, u64>,
     /// Set once the generation was rolled back: the thread examines no further bucket of it.
     pub(crate) cancelled: Arc<AtomicBool>,
 }
@@ -574,9 +580,24 @@ fn capture_bucket(
     // The capture runs the forward once, on this thread: the crossings of the module boundary it
     // makes are its forward's (none for a model of the base's built-in packages).
     registry::take_crossings();
-    let graph = capture.graphs().capture(capture, bucket, &work.kernels)?;
+    let mut graph = capture.graphs().capture(capture, bucket, &work.kernels)?;
     let crossings = registry::take_crossings();
-    // The graph is instantiated at its first replay, whose costs are its own (`Graphs::replay`).
+    // A graph of a bucket the serving generation replays is instantiated here, beside serving,
+    // so the switch replays it with its launch alone: neither `cuGraphInstantiate` nor a driver
+    // call that waits for the driver's resource lock runs on the serving thread at the switch.
+    // The device bytes it takes are those its serving graph's instantiation took, stated with no
+    // driver call. Any other graph is instantiated at its first replay, whose costs are its own
+    // (`Graphs::replay`).
+    let began = Instant::now();
+    let replayed = work.working_set.get(&(runner, bucket.clone())).copied();
+    let instantiated = match (work.serving.is_some(), device, replayed) {
+        (true, Some(device), Some(bytes)) => {
+            graph.instantiate(device, bytes)?;
+            true
+        }
+        _ => false,
+    };
+    let instantiate_ms = began.elapsed().as_secs_f64() * 1e3;
     let costs = graph.costs();
     tracing::info!(
         device = ?device,
@@ -590,6 +611,8 @@ fn capture_bucket(
         segments = costs.segments,
         kernel_nodes = costs.kernel_nodes,
         crossings,
+        instantiated,
+        instantiate_ms,
         "a bucket was captured beside the serving graphs"
     );
     Ok(Some(graph))
