@@ -3,7 +3,7 @@ use storage::key::{Digest, encoder_output};
 
 use crate::scheduler::kv::Step;
 use crate::scheduler::kv::tables::{commit, fit_chunk, kept_for, restored, run, state_position};
-use crate::scheduler::types::span;
+use crate::scheduler::types::{migratable, span};
 
 /// With `kv_events_config` stated, the scheduler records the pages its queue pair commits
 /// and learns evicted in its pure in-memory KV event log (zero ZMQ/tokio on the scheduler
@@ -189,6 +189,72 @@ fn a_tail_left_with_a_decode_in_flight_ends_where_its_resubmission_looks_it_up()
         after: Vec::new(),
     };
     assert_eq!(session.stamped(), [commit]);
+}
+
+/// A request that leaves by a drain sends its `Migratable` only once the commit of its tail
+/// completed: the commit reaches the buffer pool after its group's stamp, and the daemon admits
+/// the request on the engine that serves next as it reads the terminal, whose lookup finds the
+/// tail only once it is committed.
+#[test]
+fn a_drained_request_leaves_once_its_tail_is_committed() {
+    let mut session = serving(&[full(4)], KvCacheConfig::default());
+    let (output, outputs) = crossbeam_channel::unbounded();
+    session.scheduler.output = output;
+    let id = session.request(1, (1..=10).collect());
+    let request = session.row_mut(id);
+    request.status = RequestStatus::Running;
+    request.num_computed_tokens = 10;
+    request.token_ids.push(11);
+    request.blocks[0] = Blocks {
+        first: 0,
+        shared: 2,
+        end: 3,
+        asked: 3,
+    };
+    let left = |outputs: &crossbeam_channel::Receiver<Output>| {
+        outputs
+            .try_iter()
+            .flat_map(|output| match output {
+                Output::Events(events) => events,
+                _ => Vec::new(),
+            })
+            .filter(|(of, event)| *of == id && matches!(event, Event::Migratable { .. }))
+            .count()
+    };
+
+    session
+        .scheduler
+        .finish(id, migratable(proto::request::MigrationCause::Drain));
+    let [commit @ runtime::Request::Commit { .. }, _] = &session.stamped()[..] else {
+        panic!("the tail's `Commit` and the `Detach` are passed to group A");
+    };
+    assert_eq!(
+        left(&outputs),
+        0,
+        "the request left before its tail was committed"
+    );
+
+    // Group A stamps the commit, and the buffer pool commits it.
+    let mut commit = commit.clone();
+    if let runtime::Request::Commit { after, .. } = &mut commit {
+        after.push((A, 1));
+    }
+    session.scheduler.stamped(vec![commit]);
+    session.scheduler.post().unwrap();
+    let mut record = Vec::new();
+    assert!(session.pool.next_request(&mut record).unwrap());
+    let (number, _) = runtime::Request::decode(&record).unwrap();
+    record.clear();
+    Completion::Committed.encode(number, &mut record);
+    assert!(session.pool.complete(&record).unwrap());
+    while let Some((number, owner, request, completion)) =
+        session.scheduler.next_completion().unwrap()
+    {
+        session
+            .scheduler
+            .responded(number, owner, request, completion);
+    }
+    assert_eq!(left(&outputs), 1);
 }
 
 /// A migratable request's tail is committed as it leaves, and its response arrives after the

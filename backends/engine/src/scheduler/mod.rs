@@ -222,6 +222,13 @@ pub struct Scheduler {
     /// as one `Output::Events` once it ends; `None` outside `update`, where each event leaves as
     /// it happens. Every other output leaves after the events produced before it.
     outbox: Option<Vec<(RequestId, Event)>>,
+    /// The `Migratable` terminals of requests that left with tail commits still on their way to
+    /// the buffer pool, each with how many of them have not completed, and the request each of
+    /// those commits, by owner and key, belongs to ([`Scheduler::release`]). A terminal is sent
+    /// once its last commit completed: the daemon then admits the request on the target, whose
+    /// lookup finds every block the request committed.
+    migrations: HashMap<RequestId, (Event, usize)>,
+    migration_commits: HashMap<(OwnerId, Key), RequestId>,
     stats: SchedulerStats,
     /// When `stats` started counting: the scheduler's start, then its last `Output::Stats`.
     published: Instant,
@@ -416,6 +423,8 @@ impl Scheduler {
             executor,
             output,
             outbox: None,
+            migrations: HashMap::new(),
+            migration_commits: HashMap::new(),
             stats: stats::empty(),
             published: Instant::now(),
             generations,
@@ -1159,6 +1168,18 @@ impl Scheduler {
         for id in lost {
             self.send(id, types::migratable(MigrationCause::Loss));
         }
+
+        // A migration whose tail commits had not completed leaves too: nothing completes them
+        // any more, and its request continues from what the buffer pool holds.
+        let held: Vec<(RequestId, Event)> = self
+            .migrations
+            .drain()
+            .map(|(id, (event, _))| (id, event))
+            .collect();
+        self.migration_commits.clear();
+        for (id, event) in held {
+            self.send(id, event);
+        }
     }
 
     /// `Shutdown`: every request the scheduler holds ends, aborted, at once
@@ -1279,18 +1300,44 @@ impl Scheduler {
 
         // `free` reads the terminal, which commits a migratable request's tails, so the blocks
         // are given up before it is sent.
-        if idle {
-            self.free(id);
-        }
+        let committing = if idle { self.free(id) } else { Vec::new() };
         if let Some(event) = self
             .requests
             .get_mut(&id)
             .and_then(|request| request.terminal.take())
         {
-            self.send(id, event);
+            // A migratable request's tail commits reach the buffer pool through its workers'
+            // stamps, after this step; the target admits the request as soon as the daemon reads
+            // its terminal, and looks its blocks up there. The terminal therefore waits for the
+            // commits' completions (`migration_committed`), so that lookup finds them.
+            if committing.is_empty() {
+                self.send(id, event);
+            } else {
+                self.migrations.insert(id, (event, committing.len()));
+                for commit in committing {
+                    self.migration_commits.insert(commit, id);
+                }
+            }
         }
         if idle {
             self.forget(id);
+        }
+    }
+
+    /// Counts the completion of the commit of `key` by `owner`; when it is the last a held
+    /// migration waits for, sends that migration's terminal ([`Scheduler::release`]).
+    pub(super) fn migration_committed(&mut self, owner: OwnerId, key: Key) {
+        let Some(id) = self.migration_commits.remove(&(owner, key)) else {
+            return;
+        };
+        let Some((_, left)) = self.migrations.get_mut(&id) else {
+            return;
+        };
+        *left = left.saturating_sub(1);
+        if *left == 0
+            && let Some((event, _)) = self.migrations.remove(&id)
+        {
+            self.send(id, event);
         }
     }
 
@@ -1299,16 +1346,19 @@ impl Scheduler {
     /// block under its tail key first (§4.3); then the pins `cache` counts for it, and each
     /// owner's `Detach`, which every worker whose device block tables hold the owner's entries
     /// stamps (§3.1). A `Detach` the buffer pool takes while a `Commit` waits for its stamps does
-    /// not cancel the commit.
-    pub(super) fn free(&mut self, id: RequestId) {
+    /// not cancel the commit. Returns the owner and key of each tail commit submitted.
+    pub(super) fn free(&mut self, id: RequestId) -> Vec<(OwnerId, Key)> {
         let migrates = self
             .requests
             .get(&id)
             .is_some_and(|request| matches!(request.terminal, Some(Event::Migratable { .. })));
-        if migrates {
-            self.commit_tails(id);
-        }
+        let committing = if migrates {
+            self.commit_tails(id)
+        } else {
+            Vec::new()
+        };
         self.detach(id);
+        committing
     }
 
     /// Gives up the pins `cache` counts for request `id` and submits each of its owners'

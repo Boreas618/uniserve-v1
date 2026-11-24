@@ -412,8 +412,13 @@ impl Scheduler {
                     id.0
                 ))
             })?;
-            // What it states of the cache holds whether or not the completion is dropped.
+            // What it states of the cache holds whether or not the completion is dropped; and a
+            // commit a migration waits for has been applied, whatever its completion, since the
+            // owner it acts for is detached by then.
             self.learn(&request, &completion);
+            if let runtime::Request::Commit { owner, key, .. } = &request {
+                self.migration_committed(*owner, *key);
+            }
             // The capacity words read with the response of a request that gives units back may not
             // show what it gave.
             if Self::gives_back(&request) {
@@ -1346,15 +1351,21 @@ impl Scheduler {
     }
 
     /// Submits the `Commit`s of what request `id` holds and its continuation reads as it leaves
-    /// as migratable ([`Kv::commit_tails`]).
-    pub(super) fn commit_tails(&mut self, id: RequestId) {
+    /// as migratable ([`Kv::commit_tails`]), and returns each commit's owner and key: the
+    /// migration's terminal waits for their completions ([`Scheduler::release`]).
+    pub(super) fn commit_tails(&mut self, id: RequestId) -> Vec<(OwnerId, Key)> {
         let Some(request) = self.requests.get_mut(&id) else {
-            return;
+            return Vec::new();
         };
         let commits = self.kv.commit_tails(request, &self.groups, &self.config);
+        let mut submitted = Vec::with_capacity(commits.len());
         for commit in commits {
+            if let runtime::Request::Commit { owner, key, .. } = &commit {
+                submitted.push((*owner, *key));
+            }
             self.submit(commit);
         }
+        submitted
     }
 
     /// Submits the `Commit` of the encoder output the call in `batch`'s row `row` computed for
