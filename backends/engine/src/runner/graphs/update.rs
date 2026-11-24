@@ -253,14 +253,18 @@ impl Graph {
     /// captured beside serving for a bucket that serves is then replayed after the switch with
     /// its launch alone. `bytes` is the device memory the instantiation of the bucket's serving
     /// graph took ([`Costs::bytes`]), which this graph of the same bucket states in its place;
-    /// zero has the instantiation measured ([`Graphs::replay`]). A graph that holds no
+    /// `None` has the instantiation measured ([`Graphs::replay`]). A graph that holds no
     /// executable has nothing to instantiate, and a renewal declared later instantiates it
     /// again at its next replay.
     ///
     /// # Errors
     ///
     /// When the device refuses the instantiation; the graph then stays uninstantiated.
-    pub(crate) fn instantiate(&mut self, device: platform::DeviceId, bytes: u64) -> Result<()> {
+    pub(crate) fn instantiate(
+        &mut self,
+        device: platform::DeviceId,
+        bytes: Option<u64>,
+    ) -> Result<()> {
         let Some(executable) = self.executable.as_mut() else {
             return Ok(());
         };
@@ -862,7 +866,7 @@ impl Graphs {
             let served = served(&state.graphs, serving, bucket).map(|(newest, _)| newest);
             let captured = buckets.is_none_or(|buckets| buckets.contains(bucket));
             if served == Some(*generation) && captured {
-                graphs += graph.costs.bytes;
+                graphs += graph.costs.bytes.unwrap_or(0);
                 any = true;
             }
         }
@@ -895,7 +899,7 @@ impl Graphs {
                     })
                 })
             })
-            .map(|(_, graph)| graph.costs.bytes)
+            .map(|(_, graph)| graph.costs.bytes.unwrap_or(0))
             .sum()
     }
 
@@ -924,9 +928,9 @@ impl Graphs {
             }
             match retargeted_pairs(bucket, graph, next, replaced)? {
                 Some(pairs) if pairs.is_empty() => {}
-                Some(_) => graphs += graph.costs.bytes,
+                Some(_) => graphs += graph.costs.bytes.unwrap_or(0),
                 None => {
-                    graphs += graph.costs.bytes;
+                    graphs += graph.costs.bytes.unwrap_or(0);
                     captures = true;
                 }
             }
@@ -939,10 +943,10 @@ impl Graphs {
     }
 
     /// The device bytes one graph of these graphs' instantiations takes, at the mean of the
-    /// serving graphs' that were instantiated, at their first replay (`Costs::bytes`): what a
-    /// generation that captures the buckets of another shape of the runner counts for each of
-    /// them beside the serving graphs until it commits. Zero for graphs that hold no device, no
-    /// graph or none replayed yet.
+    /// serving graphs' whose instantiation was measured (`Costs::bytes`): what a generation that
+    /// captures the buckets of another shape of the runner counts for each of them beside the
+    /// serving graphs until it commits. Zero for graphs that hold no device, no graph or none
+    /// measured yet.
     pub(crate) fn graph_bytes(&self) -> u64 {
         let state = self.state.borrow();
         let serving = state.serving.number();
@@ -950,12 +954,11 @@ impl Graphs {
         let (mut bytes, mut graphs) = (0_u64, 0_u64);
         for ((bucket, generation), graph) in &state.graphs {
             let served = served(&state.graphs, serving, bucket).map(|(newest, _)| newest);
-            let instantiated = graph
-                .executable
-                .as_ref()
-                .is_some_and(|executable| executable.renewed().is_some());
-            if served == Some(*generation) && instantiated {
-                bytes += graph.costs.bytes;
+            // A graph whose bytes no instantiation measured yet states none to average.
+            if served == Some(*generation)
+                && let Some(measured) = graph.costs.bytes
+            {
+                bytes += measured;
                 graphs += 1;
             }
         }
