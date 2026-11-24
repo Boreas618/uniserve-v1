@@ -146,6 +146,12 @@ impl Leader {
         self.replicas()[0].server_config()
     }
 
+    /// The deployment's condition media policy (`media_config`), whose request total sizes the
+    /// video submissions' body allowance.
+    pub(crate) fn media_config(&self) -> crate::config::MediaConfig {
+        self.replicas()[0].media_config()
+    }
+
     /// The engine control bound to the deployment's first replica, if any.
     pub(crate) fn control(&self) -> Option<Arc<EngineControl>> {
         self.replicas()

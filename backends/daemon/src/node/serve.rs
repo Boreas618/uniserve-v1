@@ -437,11 +437,10 @@ pub async fn serve(
     ready.report(service::State::Listening);
     crate::package::copy::keep(&package).context("keeping the source of the package's module")?;
 
-    let max_buffer_bytes = package
-        .config
-        .server_config
-        .max_request_body
-        .saturating_add(package.config.server_config.max_request_head);
+    let max_buffer_bytes = proto::config::request_buffer_bytes(
+        &package.config.server_config,
+        &package.config.media_config,
+    );
     let connections = ConnectionManager::new(max_buffer_bytes);
     let start = Start {
         options: package.config.clone(),
@@ -1184,12 +1183,13 @@ impl Node {
         // over `EngineOp::HandleBytes` + `Leader::submit_routed` + `EngineOp::FormatEvents` so the
         // daemon never parses HTTP or executes package code while preserving live streaming,
         // multi-replica routing, prefill/decode handoff, and transparent epoch migration.
-        self.connections.set_max_buffer_bytes(
-            config
-                .server_config
-                .max_request_body
-                .saturating_add(config.server_config.max_request_head),
-        );
+        // The unread buffer holds the largest request any route takes (a video submission's
+        // media allowance included); the engine's HTTP framing holds each route to its own limit.
+        self.connections
+            .set_max_buffer_bytes(proto::config::request_buffer_bytes(
+                &config.server_config,
+                &config.media_config,
+            ));
         let in_flight = Arc::new(InFlightTracker::default());
         // The bridge handles the connections' bytes from the next engine generation on, which
         // refuses whatever the node's own consumer decided meanwhile (`service_unavailable`).
@@ -1225,11 +1225,10 @@ impl Node {
                             == Some(crate::connections::ADMIN_LISTENER);
                         let server_cfg = bridge_leader.server_config();
                         if let Some(conns) = conns_opt.as_ref() {
-                            conns.set_max_buffer_bytes(
-                                server_cfg
-                                    .max_request_body
-                                    .saturating_add(server_cfg.max_request_head),
-                            );
+                            conns.set_max_buffer_bytes(proto::config::request_buffer_bytes(
+                                &server_cfg,
+                                &bridge_leader.media_config(),
+                            ));
                         }
                         let target_path = request_path_prefix(&bytes);
                         let is_admin_route = is_admin && target_path.is_some_and(is_admin_target);

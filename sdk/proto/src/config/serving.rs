@@ -6,6 +6,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::device::nonzero;
+use super::media::MediaConfig;
 use super::values;
 use crate::request::PrefixCacheDtype;
 
@@ -19,6 +20,48 @@ pub const REQUEST_HEAD_BYTES: usize = 64 << 10;
 /// (`server_config.max_request_body`), in bytes: room for a chat request that carries its
 /// images inline as base64 data URIs.
 pub const REQUEST_BODY_BYTES: usize = 64 << 20;
+
+/// The largest body a video submission (`POST /v1/videos`, `POST /v1/videos/sync`) may carry, in
+/// bytes: `max_request_body`, which holds the request's own fields, plus the base64 encoding (four
+/// bytes per three) of the `media.max_request_bytes` of media a request may carry in `data:`
+/// URIs; `max_request_body` alone when the media table states no request total. A
+/// `max_request_body` of 0 bounds no body, of any route.
+///
+/// Every layer that bounds a request's bytes derives its limit from this one route policy: the
+/// engine's HTTP framing refuses a body past its route's limit, and the daemon's unread buffer
+/// holds the largest request any route takes ([`request_buffer_bytes`]).
+pub fn video_body_bytes(max_request_body: usize, media: &MediaConfig) -> usize {
+    if max_request_body == 0 {
+        return 0;
+    }
+    let encoded = media.max_request_bytes.map_or(0, |total| {
+        usize::try_from(total.div_ceil(3).saturating_mul(4)).unwrap_or(usize::MAX)
+    });
+    max_request_body.saturating_add(encoded)
+}
+
+/// The most bytes a chunked body of at most `body` decoded bytes spans on the wire: the body,
+/// each chunk's size line and delimiters (bounded at an eighth of the body, which chunks of 64
+/// bytes or more stay within), and the last chunk's line. A body of 0 bytes (no cap) spans no
+/// bound.
+pub fn chunked_body_bytes(body: usize) -> usize {
+    if body == 0 {
+        return 0;
+    }
+    body.saturating_add(body / 8).saturating_add(4096)
+}
+
+/// The most unread bytes the daemon buffers for one request on a connection: the head, the
+/// largest route's body as a chunked body spans it ([`video_body_bytes`],
+/// [`chunked_body_bytes`]) and a trailer section as large as a head. The engine's HTTP framing
+/// enforces each route's own limit within it; 0 (no body cap) buffers without bound.
+pub fn request_buffer_bytes(server: &ServerConfig, media: &MediaConfig) -> usize {
+    let body = chunked_body_bytes(video_body_bytes(server.max_request_body, media));
+    if body == 0 {
+        return 0;
+    }
+    body.saturating_add(server.max_request_head.saturating_mul(2))
+}
 
 /// How long a server-sent-events response waits for its next event before a comment keeps its
 /// connection alive, when the deployment states none (`server_config.stream_keep_alive`): below
@@ -99,8 +142,8 @@ pub struct ServerConfig {
     #[serde(with = "values::byte_count")]
     pub max_request_head: usize,
     /// Largest request body of every route but the video submissions, which
-    /// take what `media_config.max_request_bytes` of base64 media needs and
-    /// never less; a larger body is responded to with 413.
+    /// take what `media_config.max_request_bytes` of base64 media needs on top
+    /// of it ([`video_body_bytes`]); a larger body is responded to with 413.
     #[serde(with = "values::byte_count")]
     pub max_request_body: usize,
     /// Time a server-sent-events response waits for its next event before a
@@ -623,6 +666,49 @@ impl Default for MigrationConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A video submission takes `max_request_body` plus the base64 size of the media total, a
+    /// deployment without a media total takes `max_request_body`, and the daemon's buffer holds
+    /// the video route's chunked body between a head and a trailer section.
+    #[test]
+    fn the_video_route_takes_the_base64_media_allowance_above_the_request_body() {
+        let server = ServerConfig {
+            max_request_head: 1 << 10,
+            max_request_body: 1 << 20,
+            ..ServerConfig::default()
+        };
+        let media = MediaConfig {
+            max_request_bytes: Some(3 << 20),
+            ..MediaConfig::default()
+        };
+        assert_eq!(
+            video_body_bytes(server.max_request_body, &media),
+            (1 << 20) + (4 << 20)
+        );
+
+        let unbounded_media = MediaConfig {
+            max_request_bytes: None,
+            ..MediaConfig::default()
+        };
+        assert_eq!(
+            video_body_bytes(server.max_request_body, &unbounded_media),
+            1 << 20
+        );
+
+        let video = (1 << 20) + (4 << 20);
+        assert_eq!(
+            request_buffer_bytes(&server, &media),
+            video + video / 8 + 4096 + (2 << 10)
+        );
+
+        // No body cap stays no cap at every layer.
+        assert_eq!(video_body_bytes(0, &media), 0);
+        let uncapped = ServerConfig {
+            max_request_body: 0,
+            ..server
+        };
+        assert_eq!(request_buffer_bytes(&uncapped, &media), 0);
+    }
 
     /// A speculating configuration of `drafts` drafts under `method`, stating `length`.
     fn speculative(

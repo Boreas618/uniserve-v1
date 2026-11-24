@@ -1328,10 +1328,17 @@ impl MainProcess {
                     fetch,
                     generation_config: chat.generation_config().to_vec(),
                 };
+                // One route policy bounds request bodies: the daemon states the general limit,
+                // and a video submission takes the deployment's media allowance above it.
+                let max_request_body = usize::try_from(req.max_request_body).unwrap_or(0);
                 let policy = handlers::RequestPolicy {
                     is_admin: req.is_admin,
                     api_key: req.api_key,
-                    max_request_body: usize::try_from(req.max_request_body).unwrap_or(0),
+                    max_request_body,
+                    max_video_body: proto::config::video_body_bytes(
+                        max_request_body,
+                        &engine_config.media,
+                    ),
                     max_request_head: usize::try_from(req.max_request_head).unwrap_or(0),
                 };
                 let mut pooled_host: Option<PooledHandler<'_>> = None;
