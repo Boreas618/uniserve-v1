@@ -107,6 +107,9 @@ impl Machine for Contexts {
             Input::Replace { decls } => spec_replace(pre, post, decls_view(decls)),
             Input::MoveGroup { request, group } => spec_move(pre, post, request, group),
             Input::Forget { request } => spec_forget(pre, post, request),
+            Input::Store { group, block } => spec_store(pre, post, group, block),
+            Input::Load { group, block, digest } => spec_load(pre, post, group, block, digest),
+            Input::Demote { block } => spec_demote(pre, post, block),
         }
     }
 
@@ -131,6 +134,9 @@ impl Machine for Contexts {
             Input::Replace { decls } => self.replace(decls),
             Input::MoveGroup { request, group } => self.move_group(request, group),
             Input::Forget { request } => self.forget(request),
+            Input::Store { group, block } => self.store(group, block),
+            Input::Load { group, block, digest } => self.load(group, block, digest),
+            Input::Demote { block } => self.demote(block),
         }
     }
 
@@ -226,6 +232,11 @@ impl Contexts {
             Some(map) => map.iter().map(|(k, v)| (*k, v)).collect(),
             None => Vec::new(),
         }
+    }
+
+    /// The blocks the host tier holds, by digest.
+    pub fn tier_blocks(&self) -> Vec<(crate::key::Key, &Shared)> {
+        self.tier.iter().map(|(k, v)| (*k, v)).collect()
     }
 
     /// Number of steps currently in flight for `request` (`0` if out of range).

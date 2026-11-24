@@ -10,6 +10,7 @@
 (*     Spec => HandoffKeeps    (C7)                                        *)
 (*     Spec => FaultKeeps      (C8)                                        *)
 (*     Spec => Recorded        (C11)                                       *)
+(*     Spec => []TierKeyed     (C16, with IndInv as Inv)                   *)
 (***************************************************************************)
 EXTENDS ContextStep1, ContextStep2, ContextStep3
 
@@ -38,9 +39,75 @@ LEMMA Stutter ==
   <1> QED
     BY <1>2, <1>3, <1>4, RInvIndInvPrime
 
-THEOREM Step == IndInv /\ [Next]_vars => IndInv'
-  <1> SUFFICES ASSUME IndInv, [Next]_vars PROVE IndInv'
-    OBVIOUS
+(* The invariant with the host tier's: TierKeyed (C16).                   *)
+Inv == IndInv /\ TierKeyed
+
+(* Every action of the layer but the tier's keeps the tier and only grows  *)
+(* the committed prefixes, so TierKeyed holds after it.                    *)
+LEMMA CommitTier ==
+  ASSUME NEW r \in Requests, Commit(r)
+  PROVE  tier' = tier
+  BY ONLY Commit(r), Zenon DEF Commit
+
+LEMMA LayerTier ==
+  ASSUME IndInv, TierKeyed, [Next]_vars,
+         ~\E s \in shared : Store(s[1], s[2]) \/ Demote(s[1], s[2]),
+         ~\E g \in Groups, t \in tier : Load(g, t[1])
+  PROVE  TierKeyed'
+  <1>0. UNCHANGED <<tier, ever>> => TierKeyed'
+    BY TierKept
+  <1>1a. CASE \E r \in Requests : Admit(r)
+    BY <1>0, <1>1a DEF Admit
+  <1>1b. CASE \E r \in Requests : Pick(r)
+    BY <1>0, <1>1b DEF Pick
+  <1>1c. CASE \E r \in Requests : Placed(r)
+    BY <1>0, <1>1c DEF Placed
+  <1>1d. CASE \E r \in Requests : Forward(r)
+    BY <1>0, <1>1d DEF Forward
+  <1>1e. CASE \E r \in Requests : Discard(r)
+    BY <1>0, <1>1e DEF Discard
+  <1>1f. CASE \E r \in Requests : Withdraw(r)
+    BY <1>0, <1>1f DEF Withdraw
+  <1>1g. CASE \E r \in Requests : Short(r)
+    BY <1>0, <1>1g DEF Short
+  <1>1h. CASE \E r \in Requests : Preempt(r)
+    BY <1>0, <1>1h DEF Preempt
+  <1>1i. CASE \E r \in Requests : Forget(r)
+    BY <1>0, <1>1i DEF Forget
+  <1>1j. CASE \E r \in Requests : AddRequest(r)
+    BY <1>0, <1>1j DEF AddRequest
+  <1>2. CASE \E r \in Requests : Commit(r)
+    <2>1. PICK r \in Requests : Commit(r)
+      BY <1>2
+    <2>2. tier' = tier /\ ever \subseteq ever'
+      BY <2>1, CommitTier, CommitAction
+    <2> QED
+      BY <2>2, TierKept
+  <1>3. CASE \E r \in Requests, g2 \in Groups : Move(r, g2)
+    BY <1>0, <1>3 DEF Move
+  <1>4. CASE \E s \in shared : Reclaim(s[1], s[2])
+    BY <1>0, <1>4 DEF Reclaim
+  <1>5. CASE \E g \in Groups, key \in pubs : Learned(g, key)
+    BY <1>0, <1>5 DEF Learned
+  <1>6. CASE Replace
+    BY <1>0, <1>6 DEF Replace
+  <1>7. CASE \E g \in Groups : Fault(g)
+    BY <1>0, <1>7 DEF Fault
+  <1>8. CASE \E r \in Requests : AdmitHit(r)
+    BY <1>8, NoAdmitHit
+  <1>9. CASE UNCHANGED vars
+    BY <1>0, <1>9 DEF vars
+  <1> QED
+    BY <1>1a, <1>1b, <1>1c, <1>1d, <1>1e, <1>1f, <1>1g, <1>1h, <1>1i, <1>1j,
+       <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9 DEF Next
+
+(* The steps of the layer's own actions keep IndInv.                       *)
+LEMMA LayerStep ==
+  ASSUME IndInv, [Next]_vars,
+         ~\E s \in shared : Store(s[1], s[2]) \/ Demote(s[1], s[2]),
+         ~\E g \in Groups, t \in tier : Load(g, t[1]),
+         ~\E r \in Requests : AdmitHit(r)
+  PROVE  IndInv'
   <1>1. CASE \E r \in Requests : Admit(r)
     BY <1>1, StepAdmit
   <1>2. CASE \E r \in Requests : Pick(r)
@@ -79,13 +146,42 @@ THEOREM Step == IndInv /\ [Next]_vars => IndInv'
     BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12,
        <1>13, <1>14, <1>15, <1>16, <1>17 DEF Next
 
-THEOREM Invariant == Spec => []IndInv
-  <1>1. Init => IndInv
-    BY InitInv
-  <1>2. IndInv /\ [Next]_vars => IndInv'
+THEOREM Step == Inv /\ [Next]_vars => Inv'
+  <1> SUFFICES ASSUME IndInv, TierKeyed, [Next]_vars PROVE IndInv' /\ TierKeyed'
+    BY DEF Inv
+  <1>T1. CASE \E s \in shared : Store(s[1], s[2]) \/ Demote(s[1], s[2])
+    BY <1>T1, StepStore, StepDemote
+  <1>T2. CASE \E g \in Groups, t \in tier : Load(g, t[1])
+    BY <1>T2, StepLoad
+  <1>T3. CASE /\ ~(\E s \in shared : Store(s[1], s[2]) \/ Demote(s[1], s[2]))
+              /\ ~(\E g \in Groups, t \in tier : Load(g, t[1]))
+    <2>0. TierKeyed'
+      BY <1>T3, LayerTier
+    <2>1. IndInv'
+      <3>1. CASE \E r \in Requests : AdmitHit(r)
+        BY <3>1, NoAdmitHit
+      <3>2. CASE ~\E r \in Requests : AdmitHit(r)
+        BY <1>T3, <3>2, LayerStep
+      <3> QED
+        BY <3>1, <3>2
+    <2> QED
+      BY <2>0, <2>1
+  <1> QED
+    BY <1>T1, <1>T2, <1>T3
+
+THEOREM Tiered == Spec => []Inv
+  <1>1. Init => Inv
+    BY InitInv DEF Init, Inv, TierKeyed
+  <1>2. Inv /\ [Next]_vars => Inv'
     BY Step
   <1> QED
     BY <1>1, <1>2, PTL DEF Spec
+
+THEOREM Invariant == Spec => []IndInv
+  BY Tiered, PTL DEF Inv
+
+THEOREM TierSafe == Spec => []TierKeyed
+  BY Tiered, PTL DEF Inv
 
 THEOREM Safe == Spec => []Safety
   <1>1. IndInv => Safety
@@ -156,9 +252,15 @@ LEMMA NextHandoff == IndInv /\ [Next]_vars => [HandoffStep]_vars
     BY <1>0, <1>7 DEF Fault, Replace
   <1>8. CASE UNCHANGED vars
     BY <1>8
+  <1>9. CASE \E s \in shared : Store(s[1], s[2]) \/ Demote(s[1], s[2])
+    BY <1>0, <1>9 DEF Store, Demote
+  <1>10. CASE \E g \in Groups, t \in tier : Load(g, t[1])
+    BY <1>0, <1>10 DEF Load
+  <1>11. CASE \E r \in Requests : AdmitHit(r)
+    BY <1>11, NoAdmitHit
   <1> QED
     BY <1>1a, <1>1b, <1>1c, <1>1d, <1>1e, <1>1f, <1>1g, <1>1h, <1>1i,
-       <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8 DEF Next
+       <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11 DEF Next
 
 THEOREM HandoffSafe == Spec => HandoffKeeps
   <1>1. [][Next]_vars /\ []IndInv => [][HandoffStep]_vars
@@ -227,9 +329,15 @@ LEMMA NextFault == IndInv /\ [Next]_vars => [FaultStep]_vars
       BY <2>0, <2>1 DEF Fault
   <1>8. CASE UNCHANGED vars
     BY <1>8
+  <1>9. CASE \E s \in shared : Store(s[1], s[2]) \/ Demote(s[1], s[2])
+    BY <1>0, <1>9 DEF Store, Demote
+  <1>10. CASE \E g \in Groups, t \in tier : Load(g, t[1])
+    BY <1>0, <1>10 DEF Load
+  <1>11. CASE \E r \in Requests : AdmitHit(r)
+    BY <1>11, NoAdmitHit
   <1> QED
     BY <1>1a, <1>1b, <1>1c, <1>1d, <1>1e, <1>1f, <1>1g, <1>1h, <1>1i, <1>1j,
-       <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8 DEF Next
+       <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11 DEF Next
 
 THEOREM FaultSafe == Spec => FaultKeeps
   <1>1. [][Next]_vars /\ []IndInv => [][FaultStep]_vars
@@ -401,9 +509,21 @@ LEMMA NextRecorded == IndInv /\ [Next]_vars => [RecordedStep]_vars
       BY <1>0, <2>1, RecUnchangedRecorded
   <1>9. CASE UNCHANGED vars
     BY <1>9
+  <1>10. CASE \E s \in shared : Store(s[1], s[2]) \/ Demote(s[1], s[2])
+    <2>1. UNCHANGED rec
+      BY <1>10 DEF Store, Demote
+    <2> QED
+      BY <1>0, <2>1, RecUnchangedRecorded
+  <1>11. CASE \E g \in Groups, t \in tier : Load(g, t[1])
+    <2>1. UNCHANGED rec
+      BY <1>11 DEF Load
+    <2> QED
+      BY <1>0, <2>1, RecUnchangedRecorded
+  <1>12. CASE \E r \in Requests : AdmitHit(r)
+    BY <1>12, NoAdmitHit
   <1> QED
     BY <1>1a, <1>1b, <1>1c, <1>1d, <1>1e, <1>1f, <1>1g, <1>1h, <1>1i,
-       <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9 DEF Next
+       <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
 
 THEOREM RecordedSafe == Spec => Recorded
   <1>1. [][Next]_vars /\ []IndInv => [][RecordedStep]_vars

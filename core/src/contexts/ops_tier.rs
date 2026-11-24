@@ -1,0 +1,696 @@
+//! The host tier: `Store`, `Load` and `Demote` (`Contexts.tla` `Store`, `Load`, `Demote`), and
+//! the query of the tier blocks a waiting request would map once they are loaded.
+//!
+//! The tier holds copies of shared blocks whose store completed, under the digests the layer
+//! itself published them under, with their ghost contents. A block of the tier counts in a group
+//! only once the pool loaded it there and the layer took `Load`: admission looks prefixes up in
+//! the group's shared blocks alone (`Start`), so a load that never completed is never counted as
+//! computed (E1 B6), and a request starts from the deepest position every context reaches there
+//! (E1 B24).
+
+use vstd::prelude::*;
+
+use crate::collections::DenseMap;
+use crate::key::Key;
+
+use super::keys::{block_digest, snap_digest};
+#[cfg(verus_keep_ghost)]
+use super::ops_basic::{lemma_learned_preserves, lemma_reclaim_preserves};
+#[cfg(verus_keep_ghost)]
+use super::safety::*;
+#[cfg(verus_keep_ghost)]
+use super::spec::*;
+use super::types::*;
+
+verus! {
+
+/// An input that changes nothing but the tier, to one that is keyed, keeps the invariant.
+proof fn lemma_tier_frame(pre: Contexts, post: Contexts)
+    requires
+        pre.state_wf(),
+        spec_same_dims(pre, post),
+        post.ver == pre.ver,
+        post.ever@ == pre.ever@,
+        spec_shared_same(pre, post),
+        post.reqs@ == pre.reqs@,
+        tier_wf(post.tier),
+        tier_inv(post.tier.map_view(), post.ever@, post.block_size as nat),
+    ensures
+        post.state_wf(),
+        spec_recorded(pre, post),
+        spec_handoff_keeps(pre, post),
+{
+    lemma_shared_same_views(pre, post);
+    lemma_shared_inv_same(pre, post);
+    assert(post.config_wf());
+    assert(post.req_inv());
+    assert(post.step_inv()) by {
+        reveal(Contexts::step_inv);
+    };
+    assert(post.content_inv()) by {
+        reveal(Contexts::content_inv);
+    };
+    assert(post.retained_inv()) by {
+        reveal(Contexts::retained_inv);
+    };
+    assert(post.snap_inv()) by {
+        reveal(Contexts::snap_inv);
+    };
+    assert forall|rr: int| 0 <= rr < pre.reqs@.len() && rr < post.reqs@.len()
+        && (#[trigger] pre.reqs@[rr]).state != RequestState::Free
+        && post.reqs@[rr].state != RequestState::Free implies {
+        &&& post.reqs@[rr].rec@.len() >= pre.reqs@[rr].rec@.len()
+        &&& post.reqs@[rr].rec@.subrange(0, pre.reqs@[rr].rec@.len() as int) =~= pre.reqs@[rr].rec@
+    } by {};
+}
+
+/// The tier with the copy of a keyed shared block of a committed prefix is keyed.
+proof fn lemma_tier_insert(pre: Contexts, g: int, x: Key)
+    requires
+        pre.state_wf(),
+        pre.has(g, x),
+    ensures
+        tier_inv(pre.tier.map_view().insert(x, tier_copy(pre.entry(g, x))), pre.ever@, pre.block_size as nat),
+{
+    reveal(tier_inv);
+    let t = pre.tier.map_view().insert(x, tier_copy(pre.entry(g, x)));
+    let b = pre.block_size as nat;
+    assert forall|d: Key| #[trigger] t.contains_key(d) implies {
+        let e = t[d];
+        &&& e.val@.len() == b as int
+        &&& e.val@ =~= key_content(e.spec_key(), b)
+        &&& (e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot) ==> pre.ever@.contains(e.tokens@)
+    } by {
+        if d == x {
+            assert(tier_copy(pre.entry(g, x)).spec_key() == pre.entry(g, x).spec_key());
+        } else {
+            assert(pre.tier.map_view().contains_key(d));
+        }
+    };
+}
+
+/// `Store` preserves the invariant, C7 and C11: the tier gains the copy of a keyed block.
+proof fn lemma_store_preserves(pre: Contexts, post: Contexts, group: usize, block: usize)
+    requires
+        pre.state_wf(),
+        tier_wf(post.tier),
+        spec_store(pre, post, group, block),
+    ensures
+        post.state_wf(),
+        spec_recorded(pre, post),
+        spec_handoff_keeps(pre, post),
+{
+    reveal(spec_store);
+    let x = choose|x: Key| #[trigger] pre.has(group as int, x) && pre.entry(group as int, x).id == Some(block) && {
+        &&& !pre.tier.map_view().contains_key(x)
+        &&& post.tier.map_view() == pre.tier.map_view().insert(x, tier_copy(pre.entry(group as int, x)))
+    };
+    lemma_tier_insert(pre, group as int, x);
+    lemma_tier_frame(pre, post);
+}
+
+/// `Load` is `Learned` of the tier's block under its own key: the group gains a block that
+/// holds the content its key names, of a prefix already committed.
+proof fn lemma_load_learned(pre: Contexts, post: Contexts, group: usize, block: usize, digest: Key)
+    requires
+        pre.state_wf(),
+        spec_load(pre, post, group, block, digest),
+    ensures
+        spec_learned(pre, post, group, block, pre.tier.map_view()[digest].spec_key(), digest),
+{
+    reveal(spec_load);
+    reveal(spec_learned);
+    reveal(tier_inv);
+    let e = pre.tier.map_view()[digest];
+    let key = e.spec_key();
+    let g = group as int;
+    assert(post.entry(g, digest) == loaded_copy(e, block));
+    if key.form != KeyForm::Content {
+        assert(pre.ever@.contains(key.tokens));
+        assert(pre.ever@.insert(key.tokens) =~= pre.ever@);
+    }
+    assert forall|x: Key| #[trigger] post.has(g, x) <==> (pre.has(g, x) || x == digest) by {};
+    assert forall|x: Key| pre.has(g, x) implies #[trigger] post.entry(g, x) == pre.entry(g, x) by {
+        assert(x != digest);
+    };
+}
+
+/// `Load` preserves the invariant, C7 and C11.
+proof fn lemma_load_preserves(pre: Contexts, post: Contexts, group: usize, block: usize, digest: Key)
+    requires
+        pre.state_wf(),
+        spec_load(pre, post, group, block, digest),
+    ensures
+        post.state_wf(),
+        spec_recorded(pre, post),
+        spec_handoff_keeps(pre, post),
+{
+    lemma_load_learned(pre, post, group, block, digest);
+    reveal(spec_load);
+    reveal(spec_learned);
+    lemma_learned_preserves(pre, post, group, block, pre.tier.map_view()[digest].spec_key(), digest);
+}
+
+/// `Demote` preserves the invariant, C7 and C11: it is `Reclaim` of the block, the tier keeping
+/// its copy.
+proof fn lemma_demote_preserves(pre: Contexts, post: Contexts, block: usize)
+    requires
+        pre.state_wf(),
+        tier_wf(post.tier),
+        spec_demote(pre, post, block),
+    ensures
+        post.state_wf(),
+        spec_recorded(pre, post),
+        spec_handoff_keeps(pre, post),
+{
+    reveal(spec_demote);
+    let (g, x) = choose|g: int, x: Key| #[trigger] pre.has(g, x) && pre.entry(g, x).id == Some(block) && {
+        &&& forall|rr: int| 0 <= rr < pre.reqs@.len() && pre.reqs@[rr].group as int == g ==> !#[trigger] pre.holds(rr, x)
+        &&& spec_shared_same_except(pre, post, g)
+        &&& post.shared@[g].map_view() == pre.shared@[g].map_view().remove(x)
+        &&& post.tier.map_view() == if pre.tier.map_view().contains_key(x) {
+                pre.tier.map_view()
+            } else {
+                pre.tier.map_view().insert(x, tier_copy(pre.entry(g, x)))
+            }
+    };
+
+    // The state with the block reclaimed and the tier as it was.
+    let mid = Contexts { tier: pre.tier, ..post };
+    assert(spec_reclaim(pre, mid, block)) by {
+        reveal(spec_reclaim);
+        assert(mid.shared@ == post.shared@);
+        assert forall|gg: int| 0 <= gg < pre.shared@.len() && gg != g implies
+            #[trigger] spec_group_same(pre, mid, gg)
+        by {
+            assert(spec_group_same(pre, post, gg));
+        };
+        assert(spec_same_config(pre, mid));
+        assert(pre.has(g, x) && pre.entry(g, x).id == Some(block));
+    };
+    lemma_reclaim_preserves(pre, mid, block);
+
+    if !pre.tier.map_view().contains_key(x) {
+        lemma_tier_insert(pre, g, x);
+    }
+    assert(tier_inv(post.tier.map_view(), post.ever@, post.block_size as nat));
+    lemma_tier_frame(mid, post);
+    assert(spec_recorded(pre, post)) by {
+        assert forall|rr: int| 0 <= rr < pre.reqs@.len() && rr < post.reqs@.len()
+            && (#[trigger] pre.reqs@[rr]).state != RequestState::Free
+            && post.reqs@[rr].state != RequestState::Free implies {
+            &&& post.reqs@[rr].rec@.len() >= pre.reqs@[rr].rec@.len()
+            &&& post.reqs@[rr].rec@.subrange(0, pre.reqs@[rr].rec@.len() as int) =~= pre.reqs@[rr].rec@
+        } by {};
+    };
+}
+
+impl Contexts {
+    /// `Input::Store`.
+    pub(crate) fn store(&mut self, group: usize, block: usize)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_store(*old(self), *final(self), group, block) || spec_stutter(*old(self), *final(self)),
+    {
+        proof {
+            reveal(tier_wf);
+        }
+        let (g, idx) = match self.find_block(block) {
+            Some(found) => found,
+            None => {
+                self.emit(Output::Rejected { reason: "store: unknown block" });
+                return;
+            },
+        };
+        if g != group {
+            self.emit(Output::Rejected { reason: "store: block of another group" });
+            return;
+        }
+        let digest = *self.shared[g].key_at(idx);
+        if self.tier.contains_key(&digest) {
+            self.emit(Output::Rejected { reason: "store: tier holds the digest" });
+            return;
+        }
+
+        // The tier's copy carries the block's key and content; it names no pool identity.
+        let e = self.shared[g].val_at(idx);
+        let copy = Shared { ver: e.ver, ctx: e.ctx, form: e.form, id: None, tokens: e.tokens, val: e.val };
+        proof {
+            self.shared@[g as int].lemma_map_view_at(idx as int);
+            assert(copy == tier_copy(old(self).entry(g as int, digest)));
+        }
+        let _ = self.tier.insert(digest, copy);
+
+        proof {
+            reveal(spec_store);
+            assert(spec_store(*old(self), *self, group, block));
+            lemma_store_preserves(*old(self), *self, group, block);
+        }
+        let ghost mid = *self;
+        self.emit(Output::Stored { group, block, digest });
+        proof {
+            lemma_stutter_keeps(*old(self), mid, *self);
+            reveal(spec_store);
+        }
+    }
+
+    /// `Input::Load`.
+    pub(crate) fn load(&mut self, group: usize, block: usize, digest: Key)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_load(*old(self), *final(self), group, block, digest) || spec_stutter(*old(self), *final(self)),
+    {
+        proof {
+            reveal(tier_wf);
+        }
+        if group >= self.shared.len() {
+            self.emit(Output::Rejected { reason: "load: unknown group" });
+            return;
+        }
+        // The buffer pool's identities name one block each.
+        if self.find_block(block).is_some() {
+            self.emit(Output::Rejected { reason: "load: block already known" });
+            return;
+        }
+        if self.shared[group].contains_key(&digest) {
+            self.emit(Output::Rejected { reason: "load: group knows the digest" });
+            return;
+        }
+        let entry = match self.tier.get(&digest) {
+            Some(e) => {
+                // A block of another declaration is never looked up again.
+                if e.ver == 0 || e.ver > self.ver || e.ctx >= self.decls.len() {
+                    self.emit(Output::Rejected { reason: "load: block of another declaration" });
+                    return;
+                }
+                Shared { ver: e.ver, ctx: e.ctx, form: e.form, id: Some(block), tokens: e.tokens, val: e.val }
+            },
+            None => {
+                self.emit(Output::Rejected { reason: "load: tier lacks the digest" });
+                return;
+            },
+        };
+        proof {
+            assert(entry == loaded_copy(old(self).tier.map_view()[digest], block));
+        }
+
+        let mut map = DenseMap::new();
+        self.shared.set_and_swap(group, &mut map);
+        let _ = map.insert(digest, entry);
+        self.shared.set_and_swap(group, &mut map);
+
+        proof {
+            reveal(spec_load);
+            let g = group as int;
+            assert forall|gg: int| 0 <= gg < self.shared@.len() implies (#[trigger] self.shared@[gg]).wf() by {
+                if gg != g {
+                    assert(self.shared@[gg] == old(self).shared@[gg]);
+                }
+            };
+            assert forall|gg: int| 0 <= gg < old(self).shared@.len() && gg != g implies
+                #[trigger] spec_group_same(*old(self), *self, gg)
+            by {
+                assert(self.shared@[gg] == old(self).shared@[gg]);
+            };
+            assert(spec_load(*old(self), *self, group, block, digest));
+            lemma_load_preserves(*old(self), *self, group, block, digest);
+        }
+        let ghost mid = *self;
+        self.emit(Output::Loaded { group, block, digest });
+        proof {
+            lemma_stutter_keeps(*old(self), mid, *self);
+            reveal(spec_load);
+        }
+    }
+
+    /// `Input::Demote`.
+    pub(crate) fn demote(&mut self, block: usize)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_demote(*old(self), *final(self), block) || spec_stutter(*old(self), *final(self)),
+    {
+        proof {
+            reveal(tier_wf);
+        }
+        let (g, idx) = match self.find_block(block) {
+            Some(found) => found,
+            None => {
+                self.emit(Output::Rejected { reason: "demote: unknown block" });
+                return;
+            },
+        };
+        let digest = *self.shared[g].key_at(idx);
+        if self.group_holds(g, &digest) {
+            self.emit(Output::Rejected { reason: "demote: block held" });
+            return;
+        }
+
+        // The tier keeps the block's copy, unless it holds the digest already.
+        if !self.tier.contains_key(&digest) {
+            let e = self.shared[g].val_at(idx);
+            let copy = Shared { ver: e.ver, ctx: e.ctx, form: e.form, id: None, tokens: e.tokens, val: e.val };
+            proof {
+                self.shared@[g as int].lemma_map_view_at(idx as int);
+                assert(copy == tier_copy(old(self).entry(g as int, digest)));
+            }
+            let _ = self.tier.insert(digest, copy);
+        }
+
+        let mut map = DenseMap::new();
+        self.shared.set_and_swap(g, &mut map);
+        let _ = map.remove_at(idx);
+        self.shared.set_and_swap(g, &mut map);
+
+        proof {
+            reveal(spec_demote);
+            let gi = g as int;
+            assert forall|gg: int| 0 <= gg < self.shared@.len() implies (#[trigger] self.shared@[gg]).wf() by {
+                if gg != gi {
+                    assert(self.shared@[gg] == old(self).shared@[gg]);
+                }
+            };
+            assert forall|gg: int| 0 <= gg < old(self).shared@.len() && gg != gi implies
+                #[trigger] spec_group_same(*old(self), *self, gg)
+            by {
+                assert(self.shared@[gg] == old(self).shared@[gg]);
+            };
+            assert(old(self).has(gi, digest));
+            assert(spec_demote(*old(self), *self, block));
+            lemma_demote_preserves(*old(self), *self, block);
+        }
+        let ghost mid = *self;
+        self.emit(Output::Demoted { group: g, block, digest });
+        proof {
+            lemma_stutter_keeps(*old(self), mid, *self);
+            reveal(spec_demote);
+        }
+    }
+}
+
+impl Contexts {
+    /// Whether the host tier holds a block under `digest`.
+    pub(crate) fn tier_holds(&self, digest: &Key) -> (res: bool)
+        requires
+            self.wf(),
+        ensures
+            res <==> self.tier.dom_spec().contains(*digest),
+    {
+        proof {
+            reveal(tier_wf);
+        }
+        self.tier.contains_key(digest)
+    }
+
+    /// The digest of request `r`'s own key for block `k` of appended context `c`, or for the
+    /// snapshot at depth `k * B` of overwritten context `c` (what admission looks up); `None`
+    /// for a request not registered or a block past its record.
+    pub(crate) fn own_digest(&self, r: usize, c: usize, k: usize) -> (res: Option<Key>)
+        requires
+            self.wf(),
+    {
+        if r >= self.reqs.len() || c >= self.decls.len() {
+            return None;
+        }
+        let req = &self.reqs[r];
+        if matches!(req.state, RequestState::Free) {
+            return None;
+        }
+        let b = self.block_size;
+        let len = req.rec.len();
+        let decl = &self.decls[c];
+        proof {
+            assert(self.reqs@[r as int] == *req);
+            assert(spec_chain_ok(*req, b as nat));
+        }
+        match decl.kind {
+            Kind::Append => {
+                let end = match k.checked_add(1) {
+                    Some(e) => e,
+                    None => return None,
+                };
+                let end = match end.checked_mul(b) {
+                    Some(e) => e,
+                    None => return None,
+                };
+                let end = match end.checked_add(decl.after) {
+                    Some(e) => e,
+                    None => return None,
+                };
+                if end > len {
+                    return None;
+                }
+                Some(block_digest(
+                    self.ver,
+                    c,
+                    decl.by_content,
+                    decl.after,
+                    Ghost(req.salt@),
+                    req.rec.as_slice(),
+                    req.inputs.as_slice(),
+                    &req.chain,
+                    k,
+                    b,
+                ))
+            },
+            Kind::Overwrite => {
+                let d = match k.checked_mul(b) {
+                    Some(d) => d,
+                    None => return None,
+                };
+                if d > len {
+                    return None;
+                }
+                Some(snap_digest(self.ver, c, Ghost(req.salt@), req.rec.as_slice(), req.inputs.as_slice(), &req.chain, d, b))
+            },
+        }
+    }
+}
+
+impl Contexts {
+    /// Whether depth `depth` reaches past the latest missing block `missing` of an appended
+    /// context of window `window`, in blocks of `b` positions: the window no longer reads it.
+    fn passes(missing: Option<usize>, depth: usize, window: usize, b: usize) -> bool {
+        match missing {
+            None => true,
+            Some(m) => {
+                if window == 0 || m == usize::MAX {
+                    return false;
+                }
+                let end = match (m + 1).checked_mul(b) {
+                    Some(end) => end,
+                    None => return false,
+                };
+                end <= depth && window <= depth - end
+            },
+        }
+    }
+
+    /// The digests of the blocks and snapshots of waiting request `request`'s own keys that its
+    /// group lacks and the host tier holds, through the deepest block-aligned depth every
+    /// context reaches in the group's shared blocks and the tier together; empty when that depth
+    /// is no deeper than the one the group alone gives (`Start`), or the request does not wait.
+    /// Once the pool loaded them all (`Input::Load`), admission starts at that depth; loads of
+    /// only some of them count nothing deeper than every context reaches.
+    pub fn tier_hits(&self, request: usize) -> (hits: Vec<Key>)
+        requires
+            self.wf(),
+    {
+        proof {
+            reveal(tier_wf);
+            assert(self.tier.wf());
+        }
+        let mut hits: Vec<Key> = Vec::new();
+        if request >= self.reqs.len() || self.tier.len() == 0 {
+            return hits;
+        }
+        if !matches!(self.reqs[request].state, RequestState::Waiting) {
+            return hits;
+        }
+        let b = self.block_size;
+        let len = self.reqs[request].rec.len();
+        let group = self.reqs[request].group;
+        if len == 0 || b == 0 || group >= self.shared.len() {
+            return hits;
+        }
+        let depths = (len - 1) / b + 1;
+
+        // `with[j]` / `alone[j]`: every context scanned reaches depth `j * b` with the tier, or
+        // in the group alone.
+        let mut with: Vec<bool> = Vec::new();
+        let mut alone: Vec<bool> = Vec::new();
+        while with.len() < depths
+            invariant
+                with@.len() == alone@.len(),
+                with@.len() <= depths,
+            decreases depths - with@.len(),
+        {
+            with.push(true);
+            alone.push(true);
+        }
+
+        let nc = self.decls.len();
+        let mut c: usize = 0;
+        while c < nc
+            invariant
+                self.wf(),
+                self.tier.wf(),
+                nc == self.decls@.len(),
+                depths >= 1,
+                b >= 1,
+                with@.len() == depths,
+                alone@.len() == depths,
+                (group as int) < self.shared@.len(),
+            decreases nc - c,
+        {
+            let window = self.decls[c].window;
+            if matches!(self.decls[c].kind, Kind::Append) {
+                // The latest block missing each way: a depth is reached unless its window
+                // still reads it (an earlier one it does not read either).
+                let mut missing_with: Option<usize> = None;
+                let mut missing_alone: Option<usize> = None;
+                let mut k: usize = 0;
+                while k + 1 < depths
+                    invariant
+                        self.wf(),
+                        self.tier.wf(),
+                self.tier.wf(),
+                        k < depths,
+                        b >= 1,
+                        with@.len() == depths,
+                        alone@.len() == depths,
+                        (group as int) < self.shared@.len(),
+                        (c as int) < self.decls@.len(),
+                    decreases depths - k,
+                {
+                    let x = match self.own_digest(request, c, k) {
+                        Some(x) => x,
+                        None => break,
+                    };
+                    let known = self.shared[group].contains_key(&x);
+                    if !known {
+                        missing_alone = Some(k);
+                        if !self.tier.contains_key(&x) {
+                            missing_with = Some(k);
+                        }
+                    }
+                    if let Some(depth) = (k + 1).checked_mul(b) {
+                        if !Self::passes(missing_with, depth, window, b) {
+                            with.set(k + 1, false);
+                        }
+                        if !Self::passes(missing_alone, depth, window, b) {
+                            alone.set(k + 1, false);
+                        }
+                    }
+                    k = k + 1;
+                }
+            } else {
+                let mut j: usize = 1;
+                while j < depths
+                    invariant
+                        self.wf(),
+                        self.tier.wf(),
+                self.tier.wf(),
+                        with@.len() == depths,
+                        alone@.len() == depths,
+                        (group as int) < self.shared@.len(),
+                    decreases depths - j,
+                {
+                    match self.own_digest(request, c, j) {
+                        Some(x) => {
+                            if !self.shared[group].contains_key(&x) {
+                                alone.set(j, false);
+                                if !self.tier.contains_key(&x) {
+                                    with.set(j, false);
+                                }
+                            }
+                        },
+                        None => {
+                            with.set(j, false);
+                            alone.set(j, false);
+                        },
+                    }
+                    j = j + 1;
+                }
+            }
+            c = c + 1;
+        }
+
+        // The deepest depth each way (every context reaches depth 0).
+        let mut target: usize = depths - 1;
+        while target > 0 && !with[target]
+            invariant
+                target < depths,
+                with@.len() == depths,
+            decreases target,
+        {
+            target = target - 1;
+        }
+        let mut start: usize = depths - 1;
+        while start > 0 && !alone[start]
+            invariant
+                start < depths,
+                alone@.len() == depths,
+            decreases start,
+        {
+            start = start - 1;
+        }
+        if target <= start {
+            return hits;
+        }
+        let depth = match target.checked_mul(b) {
+            Some(depth) => depth,
+            None => return hits,
+        };
+
+        // What depth `target * b` reads that the group lacks: each appended context's blocks
+        // through it its window still reads, and each overwritten context's snapshot at it.
+        let mut c: usize = 0;
+        while c < nc
+            invariant
+                self.wf(),
+                self.tier.wf(),
+                nc == self.decls@.len(),
+                (group as int) < self.shared@.len(),
+            decreases nc - c,
+        {
+            let window = self.decls[c].window;
+            if matches!(self.decls[c].kind, Kind::Append) {
+                let mut k: usize = 0;
+                while k < target
+                    invariant
+                        self.wf(),
+                        self.tier.wf(),
+                self.tier.wf(),
+                        (group as int) < self.shared@.len(),
+                    decreases target - k,
+                {
+                    if Self::passes(Some(k), depth, window, b) {
+                        k = k + 1;
+                        continue;
+                    }
+                    if let Some(x) = self.own_digest(request, c, k) {
+                        if !self.shared[group].contains_key(&x) && self.tier.contains_key(&x) {
+                            hits.push(x);
+                        }
+                    }
+                    k = k + 1;
+                }
+            } else if let Some(x) = self.own_digest(request, c, target) {
+                if !self.shared[group].contains_key(&x) && self.tier.contains_key(&x) {
+                    hits.push(x);
+                }
+            }
+            c = c + 1;
+        }
+        hits
+    }
+}
+
+} // verus!
+

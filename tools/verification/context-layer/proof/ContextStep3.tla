@@ -1451,4 +1451,193 @@ THEOREM StepFault ==
   <1> QED
     BY <1>8, <1>9, <1>10, RInvIndInvPrime
 
+-----------------------------------------------------------------------------
+(* The host tier: Store, Load and Demote change the catalogue and the tier *)
+(* alone; Load and Store read the tier's TierKeyed (C16).                  *)
+
+(* A block the tier holds under a key holds what the key names.            *)
+LEMMA TierValKeyed ==
+  ASSUME TierKeyed, NEW key, InTier(key)
+  PROVE  TierVal(key) = KeyContent(key)
+         /\ (key[3] \in {"prefix", "snapshot"} => key[4] \in ever)
+  <1>1. PICK t \in tier : t[1] = key
+    BY DEF InTier
+  <1>2. (CHOOSE u \in tier : u[1] = key) \in tier /\ (CHOOSE u \in tier : u[1] = key)[1] = key
+    BY <1>1
+  <1> QED
+    BY <1>2 DEF TierVal, TierKeyed
+
+(* A shared block a group knows is keyed and, of a prefix or snapshot,      *)
+(* published.                                                              *)
+LEMMA FoundKeyed ==
+  ASSUME CatalogInv, NEW g, NEW key, Found(g, key)
+  PROVE  ValOf(g, key) = KeyContent(key)
+         /\ (key[3] \in {"prefix", "snapshot"} => key[4] \in ever)
+  <1>1. ValOf(g, key) = KeyContent(key)
+    BY ValOfKeyed DEF CatalogInv
+  <1>2. PICK s \in shared : s[1] = g /\ s[2] = key
+    BY DEF Found, Lookup
+  <1> QED
+    BY <1>1, <1>2 DEF CatalogInv, Published
+
+(* A step that changes neither a request's variables, nor the catalogue,   *)
+(* the version, the counters or the histories keeps IndInv.                *)
+LEMMA CatalogKept ==
+  ASSUME IndInv,
+         UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, shared, ver,
+                     faults, moves, preempts, forgets, ever, pubs>>
+  PROVE  IndInv'
+  <1>1. TypeInv' /\ CatalogInv'
+    BY DEF IndInv, TypeInv, CatalogInv, Keyed, Published
+  <1>2. \A x \in Requests, c \in Contexts, k \in Indices :
+          IsRef(tab[x][c][k]) => Known(shared', grp[x], KeyOf(tab[x][c][k]))
+    <2> SUFFICES ASSUME NEW x \in Requests, NEW c \in Contexts, NEW k \in Indices,
+                        IsRef(tab[x][c][k])
+                 PROVE  Known(shared', grp[x], KeyOf(tab[x][c][k]))
+      OBVIOUS
+    <2>1. RInv(x)
+      BY IndInvRInv
+    <2> QED
+      BY <2>1 DEF RInv, IsoI, Found, Lookup, Known
+  <1>3. \A x \in Requests : RInv(x)'
+    BY <1>2, AllFrame
+  <1> QED
+    BY <1>1, <1>3, RInvIndInvPrime
+
+(* Store: the pool's copy of a shared block to the tier completed.         *)
+THEOREM StepStore ==
+  ASSUME IndInv, TierKeyed, NEW g, NEW key, Store(g, key)
+  PROVE  IndInv' /\ TierKeyed'
+  <1>1. /\ Found(g, key)
+        /\ tier' = tier \cup {<<key, ValOf(g, key)>>}
+        /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, shared, ver,
+                       faults, moves, preempts, forgets, ever, pubs>>
+    BY DEF Store
+  <1>2. IndInv'
+    BY <1>1, CatalogKept
+  <1>3. ValOf(g, key) = KeyContent(key) /\ (key[3] \in {"prefix", "snapshot"} => key[4] \in ever)
+    BY <1>1, FoundKeyed DEF IndInv
+  <1>4. TierKeyed'
+    BY <1>1, <1>3 DEF TierKeyed
+  <1> QED
+    BY <1>2, <1>4
+
+(* Load: a block of the tier is loaded into a group and stated there.      *)
+THEOREM StepLoad ==
+  ASSUME IndInv, TierKeyed, NEW g, NEW key, Load(g, key)
+  PROVE  IndInv' /\ TierKeyed'
+  <1>0. TypeInv /\ CatalogInv
+    BY DEF IndInv
+  <1>1. /\ InTier(key)
+        /\ shared' = shared \cup {<<g, key, TierVal(key)>>}
+        /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver,
+                       faults, moves, preempts, forgets, ever, pubs, tier>>
+    BY DEF Load
+  <1>T. TierVal(key) = KeyContent(key) /\ (key[3] \in {"prefix", "snapshot"} => key[4] \in ever)
+    BY <1>1, TierValKeyed
+  <1>2. TypeInv'
+    BY <1>0, <1>1 DEF TypeInv
+  <1>3. CatalogInv'
+    <2>1. Keyed'
+      BY <1>0, <1>1, <1>T DEF CatalogInv, Keyed
+    <2>2. Published'
+      BY <1>0, <1>1, <1>T DEF CatalogInv, Published
+    <2>3. \A k2 \in pubs' : k2[3] \in {"prefix", "snapshot"} => k2[4] \in ever'
+      BY <1>0, <1>1 DEF CatalogInv
+    <2> QED
+      BY <2>1, <2>2, <2>3 DEF CatalogInv
+  <1>4. \A x \in Requests, c \in Contexts, k \in Indices :
+          IsRef(tab[x][c][k]) => Known(shared', grp[x], KeyOf(tab[x][c][k]))
+    <2> SUFFICES ASSUME NEW x \in Requests, NEW c \in Contexts, NEW k \in Indices,
+                        IsRef(tab[x][c][k])
+                 PROVE  Known(shared', grp[x], KeyOf(tab[x][c][k]))
+      OBVIOUS
+    <2>1. RInv(x)
+      BY IndInvRInv
+    <2>2. Found(grp[x], KeyOf(tab[x][c][k]))
+      BY <2>1 DEF RInv, IsoI
+    <2> QED
+      BY <1>1, <2>2 DEF Found, Lookup, Known
+  <1>5. \A x \in Requests : RInv(x)'
+    BY <1>1, <1>4, AllFrame
+  <1>6. TierKeyed'
+    BY <1>1 DEF TierKeyed
+  <1> QED
+    BY <1>2, <1>3, <1>5, <1>6, RInvIndInvPrime
+
+(* Demote: a shared block no request of its group holds leaves the group,  *)
+(* its copy kept in the tier.                                              *)
+THEOREM StepDemote ==
+  ASSUME IndInv, TierKeyed, NEW g, NEW key, Demote(g, key)
+  PROVE  IndInv' /\ TierKeyed'
+  <1>0. TypeInv /\ CatalogInv
+    BY DEF IndInv
+  <1>1. /\ Found(g, key) /\ HoldersOf(g, key) = {}
+        /\ shared' = shared \ Lookup(g, key)
+        /\ tier' = IF InTier(key) THEN tier ELSE tier \cup {<<key, ValOf(g, key)>>}
+        /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver,
+                       faults, moves, preempts, forgets, ever, pubs>>
+    BY DEF Demote
+  <1>2. TypeInv'
+    BY <1>0, <1>1 DEF TypeInv
+  <1>3. CatalogInv'
+    <2>1. shared' \subseteq shared
+      BY <1>1
+    <2> QED
+      BY <1>0, <1>1, <2>1 DEF CatalogInv, Keyed, Published
+  <1>4. \A x \in Requests, c \in Contexts, k \in Indices :
+          IsRef(tab[x][c][k]) => Known(shared', grp[x], KeyOf(tab[x][c][k]))
+    <2> SUFFICES ASSUME NEW x \in Requests, NEW c \in Contexts, NEW k \in Indices,
+                        IsRef(tab[x][c][k])
+                 PROVE  Known(shared', grp[x], KeyOf(tab[x][c][k]))
+      OBVIOUS
+    <2> DEFINE y == tab[x][c][k]
+               kx == KeyOf(y)
+    <2>1. Found(grp[x], kx)
+      <3>1. RInv(x)
+        BY IndInvRInv
+      <3> QED
+        BY <3>1 DEF RInv, IsoI
+    <2>2. PICK s \in shared : s[1] = grp[x] /\ s[2] = kx
+      BY <2>1 DEF Found, Lookup
+    <2>3. ~(grp[x] = g /\ kx = key)
+      <3> SUFFICES ASSUME grp[x] = g, kx = key PROVE FALSE
+        OBVIOUS
+      <3>1. y \in Cell
+        BY <1>0, ReqTypes
+      <3>2. y = Ref(key)
+        BY <3>1, RefOfCell
+      <3>3. Holds(x, key)
+        BY <3>2 DEF Holds
+      <3>4. x \in HoldersOf(g, key)
+        BY <3>3 DEF HoldersOf
+      <3> QED
+        BY <1>1, <3>4
+    <2>4. s \notin Lookup(g, key)
+      BY <2>2, <2>3 DEF Lookup
+    <2> QED
+      BY <1>1, <2>2, <2>4 DEF Known
+  <1>5. \A x \in Requests : RInv(x)'
+    BY <1>1, <1>4, AllFrame
+  <1>6. TierKeyed'
+    <2>1. ValOf(g, key) = KeyContent(key) /\ (key[3] \in {"prefix", "snapshot"} => key[4] \in ever)
+      BY <1>0, <1>1, FoundKeyed
+    <2> QED
+      BY <1>1, <2>1 DEF TierKeyed
+  <1> QED
+    BY <1>2, <1>3, <1>5, <1>6, RInvIndInvPrime
+
+(* Under the design no hazard's admission runs.                            *)
+LEMMA NoAdmitHit ==
+  ASSUME NEW r, AdmitHit(r)
+  PROVE  FALSE
+  BY DEF AdmitHit, Design
+
+(* A step that keeps the tier and only grows the committed prefixes keeps  *)
+(* TierKeyed.                                                              *)
+LEMMA TierKept ==
+  ASSUME TierKeyed, tier' = tier, ever \subseteq ever'
+  PROVE  TierKeyed'
+  BY DEF TierKeyed
+
 =============================================================================

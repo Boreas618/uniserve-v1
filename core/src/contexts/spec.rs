@@ -12,6 +12,8 @@ use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
+use crate::collections::DenseMap;
+#[cfg(verus_keep_ghost)]
 use crate::key::Key;
 
 #[cfg(verus_keep_ghost)]
@@ -772,6 +774,7 @@ impl Contexts {
         &&& (self.num_indices as int) * b <= usize::MAX as int
         &&& (self.num_indices as int) * b >= (self.max_len as int) + (self.max_ahead as int)
         &&& self.ver >= 1
+        &&& tier_wf(self.tier)
         &&& self.shared@.len() >= 1
         &&& forall|g: int| 0 <= g < self.shared@.len() ==> (#[trigger] self.shared@[g]).wf()
         &&& forall|c: int| 0 <= c < self.decls@.len() ==> self.decl_ok(#[trigger] self.decls@[c])
@@ -981,6 +984,7 @@ impl Contexts {
     pub open(crate) spec fn state_wf(&self) -> bool {
         &&& self.config_wf()
         &&& self.shared_inv()
+        &&& tier_inv(self.tier.map_view(), self.ever@, self.block_size as nat)
         &&& self.req_inv()
         &&& self.step_inv()
         &&& self.content_inv()
@@ -1197,6 +1201,12 @@ impl Contexts {
 
 /// Static configuration equality between pre- and post-states.
 pub open(crate) spec fn spec_same_config(pre: Contexts, post: Contexts) -> bool {
+    &&& spec_same_dims(pre, post)
+    &&& post.tier == pre.tier
+}
+
+/// The configuration and the groups are unchanged; the tier may change (`Store`, `Demote`).
+pub open(crate) spec fn spec_same_dims(pre: Contexts, post: Contexts) -> bool {
     &&& post.block_size == pre.block_size
     &&& post.max_len == pre.max_len
     &&& post.max_bound == pre.max_bound
@@ -1909,6 +1919,95 @@ pub open(crate) spec fn spec_reclaim(pre: Contexts, post: Contexts, block: usize
     }
 }
 
+/// The host tier's map is well formed. Opaque, so that the map's hash-table facts stay out of
+/// every proof that does not touch the tier.
+#[verifier::opaque]
+pub open(crate) spec fn tier_wf(tier: DenseMap<Key, Shared>) -> bool {
+    tier.wf()
+}
+
+/// C16 (`TierKeyed`) over the blocks the host tier holds: each holds what its key names, and a
+/// prefix or snapshot key there names a prefix some request committed. A free function of the
+/// tier, the committed prefixes and the block size, so that an input that changes none of them
+/// keeps it by congruence.
+#[verifier::opaque]
+pub open(crate) spec fn tier_inv(tier: Map<Key, Shared>, ever: Set<Seq<Token>>, b: nat) -> bool {
+    forall|d: Key| #[trigger] tier.contains_key(d) ==> {
+        let e = tier[d];
+        &&& e.val@.len() == b as int
+        &&& e.val@ =~= key_content(e.spec_key(), b)
+        &&& (e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot) ==> ever.contains(e.tokens@)
+    }
+}
+
+/// The tier's copy of shared block `e`: its key and content, no pool identity.
+pub open(crate) spec fn tier_copy(e: Shared) -> Shared {
+    Shared { ver: e.ver, ctx: e.ctx, form: e.form, id: None, tokens: e.tokens, val: e.val }
+}
+
+/// Group `g`'s copy of the tier's block `e`, under the pool's identity `block`.
+pub open(crate) spec fn loaded_copy(e: Shared, block: usize) -> Shared {
+    Shared { ver: e.ver, ctx: e.ctx, form: e.form, id: Some(block), tokens: e.tokens, val: e.val }
+}
+
+/// `Contexts.tla` `Store(g, key)`: the pool's copy of shared block `block` of `group` to the
+/// tier completed; the tier, which did not hold its digest, holds it from now on.
+#[verifier::opaque]
+pub open(crate) spec fn spec_store(pre: Contexts, post: Contexts, group: usize, block: usize) -> bool {
+    let g = group as int;
+    &&& spec_same_dims(pre, post)
+    &&& post.ver == pre.ver
+    &&& post.ever@ == pre.ever@
+    &&& spec_shared_same(pre, post)
+    &&& post.reqs@ == pre.reqs@
+    &&& exists|x: Key| #[trigger] pre.has(g, x) && pre.entry(g, x).id == Some(block) && {
+        &&& !pre.tier.map_view().contains_key(x)
+        &&& post.tier.map_view() == pre.tier.map_view().insert(x, tier_copy(pre.entry(g, x)))
+    }
+}
+
+/// `Contexts.tla` `Load(g, key)`: the pool loaded the tier's block under `digest` into `group`
+/// as block `block`; the group, which did not know the digest, knows it with the tier's content.
+/// The block is of a version and a context the layer declared (a tier block of another
+/// declaration is never looked up).
+#[verifier::opaque]
+pub open(crate) spec fn spec_load(pre: Contexts, post: Contexts, group: usize, block: usize, digest: Key) -> bool {
+    let g = group as int;
+    let e = pre.tier.map_view()[digest];
+    &&& spec_same_config(pre, post)
+    &&& post.ver == pre.ver
+    &&& post.ever@ == pre.ever@
+    &&& post.reqs@ == pre.reqs@
+    &&& g < pre.shared@.len()
+    &&& pre.tier.map_view().contains_key(digest)
+    &&& 1 <= e.ver <= pre.ver
+    &&& e.ctx < pre.decls@.len()
+    &&& !pre.has(g, digest)
+    &&& forall|gg: int, x: Key| #[trigger] pre.has(gg, x) ==> pre.entry(gg, x).id != Some(block)
+    &&& spec_shared_same_except(pre, post, g)
+    &&& post.shared@[g].map_view() == pre.shared@[g].map_view().insert(digest, loaded_copy(e, block))
+}
+
+/// `Contexts.tla` `Demote(g, key)`: unheld shared block `block` leaves its group, the tier
+/// keeping its copy (or already holding the digest).
+#[verifier::opaque]
+pub open(crate) spec fn spec_demote(pre: Contexts, post: Contexts, block: usize) -> bool {
+    &&& spec_same_dims(pre, post)
+    &&& post.ver == pre.ver
+    &&& post.ever@ == pre.ever@
+    &&& post.reqs@ == pre.reqs@
+    &&& exists|g: int, x: Key| #[trigger] pre.has(g, x) && pre.entry(g, x).id == Some(block) && {
+        &&& forall|rr: int| 0 <= rr < pre.reqs@.len() && pre.reqs@[rr].group as int == g ==> !#[trigger] pre.holds(rr, x)
+        &&& spec_shared_same_except(pre, post, g)
+        &&& post.shared@[g].map_view() == pre.shared@[g].map_view().remove(x)
+        &&& post.tier.map_view() == if pre.tier.map_view().contains_key(x) {
+                pre.tier.map_view()
+            } else {
+                pre.tier.map_view().insert(x, tier_copy(pre.entry(g, x)))
+            }
+    }
+}
+
 /// `Contexts.tla` `Learned(g, key)`: the pool states it holds shared block `block` of `group`
 /// under `key`. A block the layer knows by that digest is given the pool's identity; another
 /// is added, its preimage taken as committed by its publisher.
@@ -2022,6 +2121,7 @@ pub open(crate) spec fn spec_replace(pre: Contexts, post: Contexts, decls: Optio
     &&& post.max_in_flight == pre.max_in_flight
     &&& post.max_ahead == pre.max_ahead
     &&& post.num_indices == pre.num_indices
+    &&& post.tier == pre.tier
     &&& post.shared@.len() == pre.shared@.len()
     &&& forall|g: int| 0 <= g < post.shared@.len() ==> (#[trigger] post.shared@[g]).wf()
     &&& post.decls@ == nd

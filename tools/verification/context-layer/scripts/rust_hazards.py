@@ -455,6 +455,39 @@ HAZARDS: tuple[Hazard, ...] = (
         workload="tenants",
     ),
     Hazard(
+        name="LoadUncompleted",
+        prop="Coherent|Isolated",
+        # A block of the host tier counts in a group only once its load completed: admission
+        # looks prefixes up in the group's shared blocks alone.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_admit.rs",
+                old="        let known = self.shared[req.group].contains_key(&x);",
+                new="        let known = self.shared[req.group].contains_key(&x) || self.tier.contains_key(&x);",
+            ),
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_admit.rs",
+                old="                let known = self.shared[group].contains_key(&x);",
+                new="                let known = self.shared[group].contains_key(&x) || self.tier.contains_key(&x);",
+            ),
+        ),
+        workload="tier",
+    ),
+    Hazard(
+        name="TierPartial",
+        prop="Isolated|Coherent|Retained",
+        # Admission starts from the deepest depth every context reaches, the overwritten ones'
+        # snapshots included: a host hit on the appended blocks alone restores no state.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_admit.rs",
+                old="                self.narrow_overwritten(r, c, depths, &mut ok);",
+                new="                let _ = depths;",
+            ),
+        ),
+        workload="tier",
+    ),
+    Hazard(
         name="WindowLate",
         prop="Windowed",
         # A commit drops the blocks its window passed.
@@ -975,6 +1008,33 @@ fn tenants() -> Run {
     run
 }
 
+/// A hybrid request publishes its first block and the snapshot there and ends; the pool names
+/// both and demotes them to the host tier. A request of the same first block is admitted before
+/// any load, and another once only the appended block was loaded back: neither reaches depth 2
+/// in the group for every context, so both start at 0.
+fn tier() -> Run {
+    let mut run = Run::new("tier", vec![kv(), gdn()], 1);
+    let r0 = run.add(0, &[A, B, A]);
+    let r1 = run.add(0, &[A, B, B]);
+    let r2 = run.add(0, &[A, B, B]);
+    run.admit(r0);
+    let outs = run.step(r0, 2, &[], &[1]);
+    let keys = published(&outs);
+    for (i, key) in keys.iter().enumerate() {
+        run.take(Input::Learned { group: 0, block: 7 + i, key: key.clone() });
+    }
+    run.take(Input::Discard { request: r0 });
+    for i in 0..keys.len() {
+        run.take(Input::Demote { block: 7 + i });
+    }
+    run.admit(r1);
+    if let Some(key) = keys.iter().find(|k| k.form == KeyForm::Prefix) {
+        run.take(Input::Load { group: 0, block: 20, digest: key.digest });
+    }
+    run.admit(r2);
+    run
+}
+
 fn main() {
     let workloads: Vec<(&str, fn() -> Run)> = vec![
         ("commit", commit),
@@ -992,6 +1052,7 @@ fn main() {
         ("forget", forget),
         ("ahead", ahead),
         ("tenants", tenants),
+        ("tier", tier),
     ];
     let wanted: Vec<String> = std::env::args().skip(1).collect();
     for w in &wanted {

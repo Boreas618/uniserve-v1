@@ -357,7 +357,7 @@ proof fn lemma_end_preserves(pre: Contexts, post: Contexts, r: int)
 
 /// `Learned` preserves the invariant, C7 and C11: the group gains (or names) a block that holds
 /// the content its key names, under an identity no other block has.
-proof fn lemma_learned_preserves(pre: Contexts, post: Contexts, group: usize, block: usize, key: SpecKey, digest: Key)
+pub(crate) proof fn lemma_learned_preserves(pre: Contexts, post: Contexts, group: usize, block: usize, key: SpecKey, digest: Key)
     requires
         pre.state_wf(),
         spec_learned(pre, post, group, block, key, digest),
@@ -425,6 +425,7 @@ proof fn lemma_learned_preserves(pre: Contexts, post: Contexts, group: usize, bl
         }
     };
     assert(post.shared_inv());
+    lemma_tier_ever(pre.tier.map_view(), pre.ever@, post.ever@, b);
 
     lemma_holders_kept(pre, post);
     lemma_idle_frame(pre, post);
@@ -439,7 +440,7 @@ proof fn lemma_learned_preserves(pre: Contexts, post: Contexts, group: usize, bl
 
 /// `Reclaim` preserves the invariant, C7 and C11: the dropped block is one no request of its
 /// group holds.
-proof fn lemma_reclaim_preserves(pre: Contexts, post: Contexts, block: usize)
+pub(crate) proof fn lemma_reclaim_preserves(pre: Contexts, post: Contexts, block: usize)
     requires
         pre.state_wf(),
         spec_reclaim(pre, post, block),
@@ -668,6 +669,7 @@ impl Contexts {
             num_indices,
             decls,
             shared,
+            tier: DenseMap::new(),
             reqs: Vec::new(),
             ver: 1,
             ever: Ghost(Set::empty()),
@@ -678,6 +680,8 @@ impl Contexts {
             reveal(Contexts::content_inv);
             reveal(Contexts::retained_inv);
             reveal(Contexts::snap_inv);
+            reveal(tier_inv);
+            reveal(tier_wf);
             assert forall|c: int| 0 <= c < res.decls@.len() implies res.decl_ok(#[trigger] res.decls@[c]) by {
                 assert(res.decls@[c] == decls@[c]);
             };
@@ -701,6 +705,7 @@ impl Contexts {
                 old(self).block_size as nat,
             ),
         ensures
+            final(self).tier == old(self).tier,
             final(self).block_size == old(self).block_size,
             final(self).max_len == old(self).max_len,
             final(self).max_bound == old(self).max_bound,
@@ -904,7 +909,7 @@ impl Contexts {
 
     /// The group and the catalogue index of the shared block the buffer pool names `block`, if
     /// the layer knows one.
-    fn find_block(&self, block: usize) -> (res: Option<(usize, usize)>)
+    pub(crate) fn find_block(&self, block: usize) -> (res: Option<(usize, usize)>)
         requires
             self.config_wf(),
         ensures
@@ -1039,7 +1044,7 @@ impl Contexts {
     /// Whether some running request of group `g` holds the shared block under `digest`. A
     /// request that is not running holds no cell, and an appended context holds shared blocks
     /// only through its committed positions (`req_inv`), so only those cells are read.
-    fn group_holds(&self, g: usize, digest: &Key) -> (res: bool)
+    pub(crate) fn group_holds(&self, g: usize, digest: &Key) -> (res: bool)
         requires
             self.state_wf(),
         ensures

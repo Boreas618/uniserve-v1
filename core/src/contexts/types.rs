@@ -292,6 +292,16 @@ pub enum Input {
     MoveGroup { request: usize, group: usize },
     /// A `Done` request's slot becomes reusable.
     Forget { request: usize },
+    /// The buffer pool's copy of shared block `block` (its identity) of `group` to the host tier
+    /// completed: the tier holds the block under its digest from now on.
+    Store { group: usize, block: usize },
+    /// The buffer pool loaded the tier's block under `digest` into `group`, under the identity
+    /// `block`: the group knows it from now on, with the content the tier holds. Refused unless
+    /// the tier holds `digest`, the group does not know it, and no block has the identity.
+    Load { group: usize, block: usize, digest: Key },
+    /// Evict unheld shared block `block` (the buffer pool's identity of it) to the host tier: it
+    /// leaves its group, and the tier keeps its copy.
+    Demote { block: usize },
 }
 
 /// Every action [`Contexts`] asks of the buffer pool and the runner. The serving machine turns
@@ -369,6 +379,12 @@ pub enum Output {
     },
     /// The slot of ended request `request` is reusable.
     Forgotten { request: usize },
+    /// The tier holds shared block `block` of `group` under `digest`.
+    Stored { group: usize, block: usize, digest: Key },
+    /// Group `group` knows the tier's block under `digest` as block `block`.
+    Loaded { group: usize, block: usize, digest: Key },
+    /// Unheld shared block `block` of `group` under `digest` left the group; the tier holds it.
+    Demoted { group: usize, block: usize, digest: Key },
     /// Input could not run in the current state (no state changed).
     Rejected { reason: &'static str },
 }
@@ -385,6 +401,11 @@ pub struct Contexts {
     pub(crate) decls: Vec<ContextDecl>,
     /// Per group, the shared blocks the layer knows, by digest.
     pub(crate) shared: Vec<DenseMap<Key, Shared>>,
+    /// The blocks the host tier holds (`Contexts.tla` `tier`), by digest: copies of shared
+    /// blocks whose store completed (`Input::Store`, `Input::Demote`), with their ghost
+    /// content. A block of the tier counts in a group only once the pool loaded it there
+    /// (`Input::Load`); the entries name no pool identity (`id` is `None`).
+    pub(crate) tier: DenseMap<Key, Shared>,
     pub(crate) reqs: Vec<Request>,
     pub(crate) ver: usize,
     /// Ghost history of every token prefix some request committed (`Contexts.tla` `ever`).
@@ -775,6 +796,13 @@ impl Clone for Input {
                 group: *group,
             },
             Self::Forget { request } => Self::Forget { request: *request },
+            Self::Store { group, block } => Self::Store { group: *group, block: *block },
+            Self::Load { group, block, digest } => Self::Load {
+                group: *group,
+                block: *block,
+                digest: *digest,
+            },
+            Self::Demote { block } => Self::Demote { block: *block },
         }
     }
 }
@@ -790,6 +818,7 @@ impl Clone for Contexts {
             num_indices: self.num_indices,
             decls: self.decls.clone(),
             shared: self.shared.clone(),
+            tier: self.tier.clone(),
             reqs: self.reqs.clone(),
             ver: self.ver,
             ever: self.ever,
@@ -809,6 +838,7 @@ impl core::fmt::Debug for Contexts {
             .field("num_indices", &self.num_indices)
             .field("decls", &self.decls)
             .field("shared", &self.shared)
+            .field("tier", &self.tier)
             .field("reqs", &self.reqs)
             .field("ver", &self.ver)
             .field("outputs", &self.outputs)
@@ -826,6 +856,7 @@ impl PartialEq for Contexts {
             && self.num_indices == other.num_indices
             && self.decls == other.decls
             && self.shared == other.shared
+            && self.tier == other.tier
             && self.reqs == other.reqs
             && self.ver == other.ver
             && self.outputs == other.outputs
@@ -942,6 +973,21 @@ impl Clone for Output {
                 copied: copied.clone(),
             },
             Self::Forgotten { request } => Self::Forgotten { request: *request },
+            Self::Stored { group, block, digest } => Self::Stored {
+                group: *group,
+                block: *block,
+                digest: *digest,
+            },
+            Self::Loaded { group, block, digest } => Self::Loaded {
+                group: *group,
+                block: *block,
+                digest: *digest,
+            },
+            Self::Demoted { group, block, digest } => Self::Demoted {
+                group: *group,
+                block: *block,
+                digest: *digest,
+            },
             Self::Rejected { reason } => Self::Rejected { reason },
         }
     }

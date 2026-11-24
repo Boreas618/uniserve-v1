@@ -37,7 +37,7 @@ import tool_paths  # noqa: E402  (the verification tools' shared discovery)
 # and the postcondition that the whole run is a behaviour of the model.
 INVARIANTS = (
     "TypeOK Coherent Retained Keyed Snapshotted Isolated Placement Reserved "
-    "Published Released Filled Windowed SaltIsolated"
+    "Published Released Filled Windowed SaltIsolated TierKeyed"
 )
 PROPERTIES = "HandoffKeeps FaultKeeps Recorded"
 
@@ -164,6 +164,7 @@ def view(cfg, st):
             (grp_name(e["g"]), model_key(e["key"], ctx_names))
             for e in st["shared"]
         ),
+        "tier": frozenset(model_key(k, ctx_names) for k in st["tier"]),
         "ver": int(st["ver"]),
         "faults": int(st["faults"]),
         "moves": int(st["moves"]),
@@ -243,6 +244,7 @@ def build_module(cfg, lines):
         "TMaxMoves": bound("moves"),
         "TMaxPreempts": bound("preempts"),
         "TMaxForgets": bound("forgets"),
+        "TMaxTier": str(max(len(rec["state"]["tier"]) for rec in lines) + 1),
         "THazards": "{}",
         "TStart": tla(view(cfg, lines[0]["state"])),
         "TRunLength": str(len(steps)),
@@ -271,7 +273,8 @@ def build_module(cfg, lines):
         for c in (
             "Requests Prompt Salt Vocab B MaxLen MaxBound MaxInFlight Contexts "
             "Kind Window ByContent Ahead After Groups Home MaxVersions "
-            "MaxFaults MaxMoves MaxPreempts MaxForgets Hazards RunLength"
+            "MaxFaults MaxMoves MaxPreempts MaxForgets MaxTier Hazards "
+            "RunLength"
         ).split()
     ]
     constants += [

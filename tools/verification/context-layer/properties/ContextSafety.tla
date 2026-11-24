@@ -39,6 +39,9 @@
 (*   C15 SaltIsolated a shared block a request holds is named under its    *)
 (*                  own isolation key: requests of different isolation     *)
 (*                  keys share no block                                    *)
+(*   C16 TierKeyed  a block the host tier holds holds what its key names,  *)
+(*                  and a prefix or snapshot key there names tokens some    *)
+(*                  request committed                                      *)
 (***************************************************************************)
 EXTENDS Contexts
 
@@ -155,6 +158,14 @@ Windowed ==
 SaltIsolated ==
     \A r \in Requests, c \in Contexts, k \in Indices :
         IsRef(tab[r][c][k]) => SaltOf(KeyOf(tab[r][c][k])) = Salt[r]
+
+\* The host tier holds what its keys name: each copy is of a shared block,
+\* whose content its key names, so a block loaded from the tier into a group
+\* is keyed there too.
+TierKeyed ==
+    \A t \in tier :
+        /\ t[2] = KeyContent(t[1])
+        /\ t[1][3] \in {"prefix", "snapshot"} => t[1][4] \in ever
 
 HandoffKeeps ==
     [][\A r \in Requests :
