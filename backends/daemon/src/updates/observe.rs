@@ -291,6 +291,24 @@ pub(crate) fn controller_options(
     if rollback.target_lost == proto::admin::TargetLost::Relaunch {
         extra.insert("rollback.target_lost".to_owned(), "relaunch".to_owned());
     }
+    // The step options of an update, which a controller's answer during an epoch update's trial
+    // steers it by (`crate::updates::steer`), and which otherwise change as any option does.
+    let update = &config.update_config;
+    let named = |value: serde_json::Value| value.as_str().map(str::to_owned);
+    if let Some(keeps) = serde_json::to_value(update.previous_epoch)
+        .ok()
+        .and_then(named)
+    {
+        extra.insert("update_config.previous_epoch".to_owned(), keeps);
+    }
+    if let Some(in_flight) = serde_json::to_value(update.in_flight).ok().and_then(named) {
+        extra.insert("update_config.in_flight".to_owned(), in_flight);
+    }
+    extra.insert(
+        "update_config.drain_s".to_owned(),
+        update.drain_s.to_string(),
+    );
+    extra.insert("update_config.share".to_owned(), update.share.to_string());
     if let Some(side) = side {
         extra.insert("trial.side".to_owned(), side.to_owned());
     }
@@ -322,8 +340,9 @@ pub(crate) fn controller_options(
 ///
 /// An answer the configuration cannot state, naming the option: a count of `0` of an option
 /// that must be stated (`max_running_requests`, the parallel sizes), or a change of an extra
-/// option other than `worker_config.compare_tolerance`, which reads the rollback thresholds
-/// and the trial's side.
+/// option other than `worker_config.compare_tolerance` and the update's step options
+/// (`update_config.share`, `previous_epoch`, `in_flight`, `drain_s`), which reads the rollback
+/// thresholds and the trial's side.
 pub(crate) fn tuned_config(
     config: &crate::config::Config,
     read: &evoserve::options::Options,
@@ -362,8 +381,18 @@ pub(crate) fn tuned_config(
         next.data_parallel_size = stated("data_parallel_size", proposed.data_parallel_size)?;
     }
 
+    fn named<T: serde::de::DeserializeOwned>(key: &str, value: &str) -> Result<T, String> {
+        serde_json::from_value(serde_json::Value::String(value.to_owned()))
+            .map_err(|error| format!("`{key}` of `{value}`: {error}"))
+    }
+    let number = |key: &str, value: &str| {
+        value
+            .parse::<f64>()
+            .map_err(|error| format!("`{key}` of `{value}`: {error}"))
+    };
+
     // The extra options are read-only views of the configuration but for the comparison
-    // tolerance, which the configuration states.
+    // tolerance and the update's step options, which the configuration states.
     let keys: std::collections::BTreeSet<&String> =
         read.extra.keys().chain(proposed.extra.keys()).collect();
     for key in keys {
@@ -376,6 +405,18 @@ pub(crate) fn tuned_config(
                 next.worker_config.compare_tolerance = value
                     .parse()
                     .map_err(|error| format!("`{key}` of `{value}`: {error}"))?;
+            }
+            ("update_config.share", Some(value)) => {
+                next.update_config.share = number(key, value)?;
+            }
+            ("update_config.drain_s", Some(value)) => {
+                next.update_config.drain_s = number(key, value)?;
+            }
+            ("update_config.previous_epoch", Some(value)) => {
+                next.update_config.previous_epoch = named(key, value)?;
+            }
+            ("update_config.in_flight", Some(value)) => {
+                next.update_config.in_flight = named(key, value)?;
             }
             _ => return Err(format!("`{key}` is not an option a controller sets")),
         }

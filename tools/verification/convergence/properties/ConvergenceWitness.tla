@@ -49,6 +49,10 @@ NoHeldStorage ==
         /\ \E h \in DOMAIN pages : \E k \in DOMAIN pages[h] : Info[l].epoch \in pages[h][k].owners
 \* An epoch update's trial runs with the previous epoch serving a part of the new requests.
 NoPartTrial == ~(d.active /\ d.u.form = "epoch" /\ d.u.phase = "trial" /\ d.u.share # Whole)
+\* A request runs on a replica's previous epoch while the replica routes to its target: a part
+\* share split the replica's new requests between the two sides.
+NoSplitRequest == ~\E q \in Requests : req[q].st = "running" /\ req[q].epoch # route[req[q].replica]
+                                       /\ d.active /\ Part(d.u)
 \* A target lost on trial serves again, started in its place.
 NoRelaunchedTarget == ~\E l \in DOMAIN Relaunch : Info[l].kind = "target" /\ eng[Relaunch[l]].life = "serving"
 \* An update commits after a target lost on its trial was started again.

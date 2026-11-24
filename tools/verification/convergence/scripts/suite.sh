@@ -73,7 +73,7 @@ MC_Replicas NoCommit NoRoleSwitch NoBystanderAfterCommit
 MC_Program NoCommit NoRollback NoAbandon NoDeclinedCommit
 MC_Recovery NoCommit NoAbandon NoPartialRecovery NoRecoveredRequest NoRetained NoHeldStorage
 MC_Unproven NoCommit NoHeldStorage
-MC_Steer NoCommit NoRollback NoPartTrial NoRelaunchedTarget NoCommitAfterLoss
+MC_Steer NoCommit NoRollback NoPartTrial NoRelaunchedTarget NoCommitAfterLoss NoSplitRequest
 MC_UnprovenTarget NoRollback NoRevokedRollback
 MC_GenerationTwice NoRollback NoRunRolledElsewhere
 MC_GenerationQuiet NoSecondCommit

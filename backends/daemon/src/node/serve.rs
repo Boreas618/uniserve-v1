@@ -36,6 +36,7 @@ use crate::supervision::{Daemon, Starting};
 use crate::updates::change::Convergence;
 use crate::updates::controllers::{self, Proposal};
 use crate::updates::observe::tuned_config;
+use crate::updates::steer;
 use crate::updates::{Updater, spawn_advancer};
 
 /// The submitter a revision records for the package a node started with.
@@ -1891,7 +1892,14 @@ impl Node {
                     None => return,
                 },
             };
-            if leader.update_in_flight() {
+            if let Some((number, _)) = leader.updater().in_flight() {
+                // During an update, an answer that changes the update's own step options alone
+                // steers it; any other is not submitted.
+                if let Some(package) = self.update_tuned(number, &proposal).await
+                    && let Ok(Some(_)) = self.steer_update(&package, &proposal.controller).await
+                {
+                    continue;
+                }
                 info!(
                     controller = proposal.controller,
                     "a controller's options are not submitted while an update is in flight"
@@ -1901,6 +1909,16 @@ impl Node {
             self.submit_tuned(&proposal.controller, &proposal.read, &proposal.proposed)
                 .await;
         }
+    }
+
+    /// The package of update `number`'s revision with the options a controller's `proposal`
+    /// changed ([`tuned_config`]), or `None` when it cannot be stated: what the proposal steers the
+    /// update in flight to, if it changes the update's step options alone.
+    async fn update_tuned(&self, number: u64, proposal: &Proposal) -> Option<Package> {
+        let revisions = Arc::clone(&self.revisions);
+        let (updating, _) = revised(move || revisions.load(number)).await.ok()?;
+        let config = tuned_config(&updating.config, &proposal.read, &proposal.proposed).ok()?;
+        crate::package::with_config(&updating, config).ok()
     }
 
     /// Submits the options `proposed` a controller named `controller` returned when called with
@@ -1966,6 +1984,11 @@ impl Node {
         )
         .await
         .map_err(ChangeError::state)?;
+        // A package that steers the epoch update in flight is an input of that update: it takes
+        // no turn of its own, which the update's change holds until the update ended.
+        if let Some(record) = Box::pin(self.steer(&package, submitter)).await? {
+            return Ok(record);
+        }
         let _turn = self.applying.lock().await;
         let live = self.live().ok_or_else(|| {
             ChangeError::new("the deployment does not serve: no change applies until it does")
@@ -2010,6 +2033,88 @@ impl Node {
             .await?
         };
         Box::pin(self.converge(&live, (number, began), package, force, submission)).await
+    }
+
+    /// Steers the epoch update in flight with `package` when it is the update's package but for
+    /// the update's step options ([`steer::steering`]), and follows the update to its end: the
+    /// record of the update's revision once its change recorded how it ended. `None` when no
+    /// update is in flight, when the one in flight committed (a change waits for it to end), or
+    /// when `package` is a change of its own, which then takes its turn.
+    ///
+    /// # Errors
+    ///
+    /// When the update in flight is no epoch update that may still be steered (a generation's,
+    /// or one that turned back), or its revision cannot be read.
+    async fn steer(
+        &self,
+        package: &Package,
+        submitter: &str,
+    ) -> Result<Option<Record>, ChangeError> {
+        let Some(number) = self.steer_update(package, submitter).await? else {
+            return Ok(None);
+        };
+        let Some(live) = self.live() else {
+            return Err(ChangeError::new("the deployment stopped serving"));
+        };
+        // The update's change records how it ended while it holds the deployment's turn: once the
+        // update ended, the turn's release means its revision's record is written.
+        let leader = &live.leader;
+        let mut phases = leader.update_watch();
+        while leader
+            .update_phase(number)
+            .is_some_and(|phase| !phase.ended())
+        {
+            if phases.changed().await.is_err() {
+                break;
+            }
+        }
+        let _turn = self.applying.lock().await;
+        let revisions = Arc::clone(&self.revisions);
+        revised(move || revisions.record(number)).await.map(Some)
+    }
+
+    /// Steers the epoch update in flight with `package` ([`Self::steer`]) without following it:
+    /// the update's number once steered, `None` when `package` steers no update in flight.
+    async fn steer_update(
+        &self,
+        package: &Package,
+        submitter: &str,
+    ) -> Result<Option<u64>, ChangeError> {
+        let Some(live) = self.live() else {
+            return Ok(None);
+        };
+        let leader = Arc::clone(&live.leader);
+        let Some((number, phase)) = leader.updater().in_flight() else {
+            return Ok(None);
+        };
+        if phase.ended() || phase == Phase::Committed {
+            return Ok(None);
+        }
+        let revisions = Arc::clone(&self.revisions);
+        let updating = match revised(move || revisions.load(number)).await {
+            Ok((updating, _)) => updating,
+            // An update no revision started (a recovery) is steered by none.
+            Err(_) => return Ok(None),
+        };
+        let Some(options) = steer::steering(&updating, package) else {
+            return Ok(None);
+        };
+        if leader.steer_update(&options) != Some(number) {
+            return Err(ChangeError::new(format!(
+                "update {number} is in flight and takes no step options: only an epoch update \
+                 that has not turned back is steered"
+            )));
+        }
+        info!(
+            update = number,
+            submitter,
+            share = options.share,
+            previous_epoch = ?options.previous_epoch,
+            in_flight = ?options.in_flight,
+            drain_s = options.drain_s,
+            "the update in flight was steered"
+        );
+        Ok(Some(number))
     }
 
     /// Converges the deployment to revision `number`, begun at `began`, of `package`, and records

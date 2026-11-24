@@ -232,3 +232,47 @@ fn a_standby_exists_only_where_the_deployment_reserved_one_and_the_epoch_serves(
     assert!(!keeps_standby(true, EngineState::Stopped, true));
     assert!(!keeps_standby(true, EngineState::Serving, false));
 }
+
+/// While an epoch update's targets take a part share of the new requests, each new request goes
+/// to one side, the targets taking exactly their share of every run of requests, the schedule
+/// deciding within the side; a whole share sends every one to the targets.
+#[tokio::test]
+async fn a_part_share_sends_its_share_of_new_requests_to_the_target_replicas() {
+    // The schedule the scripted engines stand for routes every request to the last scheduler it
+    // is lent: replica 1 of the two unless the request's side offers replica 0 alone.
+    let (c0, _e0) = scripted_client(2, eos_script);
+    let (c1, _e1) = scripted_client(1, eos_script);
+    let engine = leader_over("sim-model".into(), vec![Arc::new(c0), Arc::new(c1)]);
+    let replicas = engine.replicas();
+    let (target, previous) = (Arc::clone(&replicas[0]), Arc::clone(&replicas[1]));
+    engine
+        .replicas
+        .begin_split(vec![previous], vec![Arc::clone(&target)]);
+
+    let mut routed_to = Vec::new();
+    engine
+        .epochs
+        .announce_route(2, evoserve_core::updater::WHOLE / 4);
+    for _ in 0..8 {
+        let (mut stream, (replica, _)) = engine.submit(text_request()).await.expect("submit");
+        assert!(finishes(&mut stream).await);
+        routed_to.push(replica);
+    }
+    assert_eq!(routed_to, [1, 1, 1, 0, 1, 1, 1, 0]);
+
+    engine
+        .epochs
+        .announce_route(2, evoserve_core::updater::WHOLE);
+    for _ in 0..3 {
+        let (mut stream, (replica, _)) = engine.submit(text_request()).await.expect("submit");
+        assert!(finishes(&mut stream).await);
+        assert_eq!(replica, 0);
+    }
+
+    // With no split, the schedule is lent every serving replica again.
+    engine.replicas.end_split();
+    let (mut stream, (replica, _)) = engine.submit(text_request()).await.expect("submit");
+    assert!(finishes(&mut stream).await);
+    assert_eq!(replica, 1);
+    engine.shutdown().await.expect("shutdown replicas");
+}

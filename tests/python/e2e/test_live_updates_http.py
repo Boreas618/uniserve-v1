@@ -1375,6 +1375,139 @@ def test_a_fault_on_trial_returns_to_the_previous_epoch_under_a_request(
         )
 
 
+#: The trial of the part-share case: long enough for the case to split new
+#: requests, lose the target and see it serve again, and steer the share whole
+#: before the trial ends and commits.
+SHARE_TRIAL = "240s"
+
+#: The requests the part-share case counts on each side of the split.
+SPLIT_REQUESTS = 8
+
+
+def _target_engine(server: Server, epoch: int) -> dict[str, Any] | None:
+    """The main process of epoch `epoch` that serves, if one does."""
+    serving = [
+        process
+        for process in admin.processes(server, group="engine")
+        if process.get("epoch") == epoch and process.get("state") == "serving"
+    ]
+    assert len(serving) <= 1, serving
+    return serving[0] if serving else None
+
+
+def test_a_part_share_splits_new_requests_and_its_lost_target_serves_again(
+    deployments: Deployments,
+):
+    """An epoch update whose target takes half of the new requests at first.
+
+    The target serves as a replica of its own beside the replica it
+    replaces, and the new requests alternate between the two. The trial
+    controller reads the loss of the target's main process: with
+    ``rollback.target_lost = "relaunch"`` it lets the trial go on with the
+    target started again in its place, which serves its share again. A
+    command that changes the share alone steers the update in flight rather
+    than starting another: every new request then goes to the target, the
+    previous epoch drains, and both commands end with the update's revision
+    once the trial commits.
+    """
+    name = "qwen3-live-share"
+    options = merged(
+        OPTIONS,
+        {
+            "update_config": {
+                "previous_epoch": "parked",
+                "trial": SHARE_TRIAL,
+                "share": 0.5,
+                "rollback": {"target_lost": "relaunch"},
+            }
+        },
+    )
+    with _serve(deployments, name, options=options) as server:
+        revision = updates.epoch_change(1)
+        response = _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32)
+
+        def sides(after: int) -> dict[str, int]:
+            """The requests that ended after `after`, by the replica that
+            served them (each replica of one scheduler).
+            """  # noqa: D205
+            served: dict[str, int] = {}
+            for event in admin.events(server, "request", after=after):
+                replica = event.labels["replica"]
+                served[replica] = served.get(replica, 0) + 1
+            return served
+
+        applying = admin.now(server)
+        with admin.changing(server, revision) as applied:
+            trial = admin.wait_for_log(
+                server, "update", after=applying, phase="trial"
+            )
+            assert trial.fields["change"] == "epoch", trial.fields
+            target_epoch = int(trial.fields["epoch"])
+
+            # Half of the new requests go to the target replica, beside the
+            # one it replaces, which serves the rest in the previous epoch.
+            asked = admin.now(server)
+            for _ in range(SPLIT_REQUESTS):
+                answer = _ask(server.base_url, name, RECOVERY_PROMPT, 32)
+                assert answer == response
+            split = sides(asked)
+            print("split:", split)
+            assert sorted(split.values()) == [
+                SPLIT_REQUESTS // 2,
+                SPLIT_REQUESTS // 2,
+            ], split
+
+            # The target is lost on trial: the trial goes on, the target
+            # started again in its place, and it takes its share again.
+            lost_at = admin.now(server)
+            target = _target_engine(server, target_epoch)
+            assert target is not None, "no main process serves the target"
+            updates.terminate(target["pid"])
+            lost = admin.wait_for_log(
+                server, "update", after=lost_at, event="lost"
+            )
+            print("lost:", lost.fields)
+
+            def relaunched() -> bool:
+                serving = _target_engine(server, target_epoch)
+                return serving is not None and serving["pid"] != target["pid"]
+
+            server.wait_until(
+                relaunched, ADMITTED_S, "the lost target did not serve again"
+            )
+            asked = admin.now(server)
+            for _ in range(SPLIT_REQUESTS):
+                answer = _ask(server.base_url, name, RECOVERY_PROMPT, 32)
+                assert answer == response
+            again = sides(asked)
+            print("split after the relaunch:", again)
+            assert sorted(again.values()) == [
+                SPLIT_REQUESTS // 2,
+                SPLIT_REQUESTS // 2,
+            ], again
+            phase = admin.wait_for_log(
+                server, "update", after=applying, phase=("trial", "rolled_back")
+            )
+            assert phase.fields["phase"] == "trial", phase.fields
+
+            # A command that changes the share alone steers the update: every
+            # new request goes to the target from then on.
+            steered = admin.change(
+                server, merged(revision, {"update_config": {"share": 1.0}})
+            )
+        started = admin.revision(applied.result())
+        assert admin.revision(steered)["revision"] == started["revision"], (
+            steered.output
+        )
+        asked = admin.now(server)
+        for _ in range(SPLIT_REQUESTS // 2):
+            assert _ask(server.base_url, name, RECOVERY_PROMPT, 32) == response
+        whole = sides(asked)
+        print("after the commit:", whole)
+        assert list(whole.values()) == [SPLIT_REQUESTS // 2], whole
+        assert admin.replica(server).epoch == target_epoch
+
+
 def test_a_request_that_ends_at_once_leaves_its_blocks_in_the_host_tier(
     deployments: Deployments,
 ):

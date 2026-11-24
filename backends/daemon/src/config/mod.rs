@@ -527,6 +527,13 @@ pub struct UpdateConfig {
     /// engine promoted before it, after which it ends the ones still running
     /// as migratable: it bounds the time two epochs share each GPU.
     pub drain_s: f64,
+    /// The fraction of the new requests of the replicas an epoch update moves that its targets
+    /// take while the previous epoch serves the rest beside them, in `[0, 1]`: `1` routes every
+    /// new request to the targets once they serve, and the previous epoch drains; below it the
+    /// previous epoch serves on into the trial, until a steer of the update makes the share
+    /// whole or the update commits (`evoserve_core::updater::EpochPlan::share`). A generation's
+    /// update moves every request at once and refuses a share below `1`.
+    pub share: f64,
     /// A directory the leader's daemon records its trace of convergence in: every input its
     /// updater and the deployment's revisions act on, with what it sent and the state it left,
     /// one file per daemon process (`crate::updates::trace`), which
@@ -561,6 +568,7 @@ impl Default for UpdateConfig {
             baseline: BASELINE,
             baseline_batches: BASELINE_BATCHES,
             drain_s: DRAIN_S,
+            share: 1.0,
             trace: None,
         }
     }
@@ -766,6 +774,11 @@ pub fn validate(config: &Config, stated: &Stated) -> anyhow::Result<()> {
     anyhow::ensure!(
         drain.is_finite() && drain >= 0.0,
         "invalid `update_config.drain_s`: {drain} must be a number of seconds, zero or more"
+    );
+    let share = config.update_config.share;
+    anyhow::ensure!(
+        (0.0..=1.0).contains(&share),
+        "invalid `update_config.share`: {share} must be in [0, 1]"
     );
     let rollback = &config.update_config.rollback;
     if let Some(rate) = rollback.failure_rate {
