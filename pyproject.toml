@@ -28,6 +28,10 @@ requires-python = ">=3.12,<3.13"
 dependencies = []
 
 [project.optional-dependencies]
+# The media component (`backends/media/package`), a distribution of its own
+# under the GPL-3.0-or-later, which video generation and media inputs need: an
+# environment that serves media installs it beside `evoserve`.
+media = ["evoserve-media"]
 test = [
     "httpx",
     "pytest>=8.1",
@@ -63,6 +67,7 @@ gpu = [
 [tool.uv.sources]
 evoserve-testing = { workspace = true }
 evoserve-kernels = { workspace = true }
+evoserve-media = { path = "backends/media/package" }
 
 # The Python packages the repository holds, locked with the root project. The
 # compile cache's environment is a project of its own with its own lock, which
@@ -129,8 +134,12 @@ packages = []
 # - `evoserve`: `serve` (node daemon), `stats` (probe series), `storage-server`,
 #   and hidden `engine` worker processes. Links zero FFmpeg and zero `hf-hub`.
 # - `evoserve-download`: dedicated checkpoint resolution and download subprocess.
-# - `evoserve-media`: dedicated FFmpeg codec/probe/mux/read subprocess (`optional`
-#   so pure-text installations on hosts without FFmpeg 8.1 still succeed).
+#
+# The media component, the `evoserve-media` process that runs every FFmpeg call,
+# is not part of this distribution: it links an FFmpeg built with libx264 and is
+# licensed under the GPL-3.0-or-later, so it is its own package
+# (`backends/media/package`), which a host that serves media installs beside
+# these executables.
 #
 # They are binaries rather than Python extension modules, and serving runs them,
 # so they build with Cargo's release profile even for an editable install, where
@@ -143,13 +152,6 @@ debug = false
 [[tool.setuptools-rust.bins]]
 target = "evoserve-download"
 path = "backends/download/Cargo.toml"
-debug = false
-
-[[tool.setuptools-rust.bins]]
-target = "evoserve-media"
-path = "backends/media/Cargo.toml"
-features = ["ffmpeg"]
-optional = true
 debug = false
 
 # The tests import no module by its position in the tree: the shared helpers

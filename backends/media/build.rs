@@ -51,6 +51,12 @@ mod native {
         "PKG_CONFIG_SYSROOT_DIR",
     ];
 
+    /// The variable naming the run path the build embeds in place of the FFmpeg library
+    /// directories: an installation of the media component, whose libraries lie at a fixed place
+    /// relative to its executable, links it with `$ORIGIN/../lib/evoserve-media`
+    /// (`backends/media/package/setup.py`).
+    const RUN_PATH_VARIABLE: &str = "EVOSERVE_MEDIA_RUNPATH";
+
     /// What pkg-config reports of the FFmpeg installation the build links.
     struct Installation {
         /// Directories of the headers, in the order pkg-config states them.
@@ -68,10 +74,16 @@ mod native {
             println!("cargo::rerun-if-env-changed={variable}");
         }
 
+        println!("cargo::rerun-if-env-changed={RUN_PATH_VARIABLE}");
+
         if std::env::var_os("CARGO_FEATURE_VENDORED").is_some() {
             let out =
                 PathBuf::from(std::env::var_os("OUT_DIR").ok_or("Cargo did not set OUT_DIR")?);
             let prefix = super::vendored::install(&out)?;
+            // The installation linked, for the media component's package, which installs its
+            // libraries beside the executable (`backends/media/package/setup.py`).
+            std::fs::write(out.join("prefix"), prefix.as_os_str().as_encoded_bytes())
+                .map_err(|error| format!("recording the FFmpeg installation: {error}"))?;
             // The installation's own pkg-config files describe it, and the search is limited to
             // them, so an FFmpeg of the system cannot stand in for the one just built.
             //
@@ -101,9 +113,15 @@ mod native {
         }
 
         // Embed the FFmpeg library directories into the run path of `evoserve-media` and this
-        // crate's own FFmpeg tests so they run without external `LD_LIBRARY_PATH`.
-        for path in &installation.link_paths {
-            println!("cargo::rustc-link-arg=-Wl,-rpath,{}", path.display());
+        // crate's own FFmpeg tests so they run without external `LD_LIBRARY_PATH`, unless the
+        // build names the run path of an installation instead.
+        match std::env::var(RUN_PATH_VARIABLE) {
+            Ok(run_path) => println!("cargo::rustc-link-arg=-Wl,-rpath,{run_path}"),
+            Err(_) => {
+                for path in &installation.link_paths {
+                    println!("cargo::rustc-link-arg=-Wl,-rpath,{}", path.display());
+                }
+            }
         }
         Ok(())
     }
@@ -164,8 +182,9 @@ mod native {
 /// last install step: an interrupted build, or an installation of another recipe, is never taken
 /// for this one.
 ///
-/// Each archive is fetched once into the output directory with `curl` and verified before it is
-/// unpacked. Both projects are configured and built with their own build systems (`configure`,
+/// The archives are pinned in `sources.toml`. Each archive is taken from the crate's `archives`
+/// directory when it holds it (the media component's source release does), and otherwise fetched
+/// once into the output directory with `curl`; either is verified before it is unpacked. Both projects are configured and built with their own build systems (`configure`,
 /// `make`), which take their parallelism from Cargo's jobserver (`CARGO_MAKEFLAGS`), so the build
 /// uses no more jobs than Cargo was given. The host tools this needs are `curl`, `tar` with `xz`,
 /// `make` and a C compiler, and `nasm` on x86-64, where both projects assemble their kernels with
@@ -187,34 +206,46 @@ mod vendored {
 
     use super::Result;
 
-    /// A source archive the recipe builds from.
+    /// A source archive the recipe builds from, as `sources.toml` pins it.
     struct Source {
         /// The archive's URL.
-        url: &'static str,
+        url: String,
         /// The archive's SHA-256, in hexadecimal.
-        sha256: &'static str,
+        sha256: String,
         /// The file the archive is stored as.
-        file: &'static str,
+        file: String,
         /// The directory the archive unpacks to.
-        directory: &'static str,
+        directory: String,
     }
 
-    /// libx264 at upstream commit `0480cb05`, the source of the encoder's build 165 (`libx264.so.165`),
-    /// as VideoLAN's repository archives that commit.
-    const X264: Source = Source {
-        url: "https://code.videolan.org/videolan/x264/-/archive/0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee/x264-0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee.tar.gz",
-        sha256: "d0967a1348c85dfde363bb52610403be898171493100561efa0dd05d5fd1ae50",
-        file: "x264-0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee.tar.gz",
-        directory: "x264-0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee",
-    };
-
-    /// The FFmpeg 8.1.2 release.
-    const FFMPEG: Source = Source {
-        url: "https://ffmpeg.org/releases/ffmpeg-8.1.2.tar.xz",
-        sha256: "464beb5e7bf0c311e68b45ae2f04e9cc2af88851abb4082231742a74d97b524c",
-        file: "ffmpeg-8.1.2.tar.xz",
-        directory: "ffmpeg-8.1.2",
-    };
+    /// The pinned archives, libx264's and FFmpeg's, read from `sources.toml` of the crate in
+    /// `manifest`.
+    fn sources(manifest: &Path) -> Result<[Source; 2]> {
+        let path = manifest.join("sources.toml");
+        println!("cargo::rerun-if-changed={}", path.display());
+        let text = fs::read_to_string(&path)
+            .map_err(|error| format!("reading {}: {error}", path.display()))?;
+        let table: toml::Table = text
+            .parse()
+            .map_err(|error| format!("parsing {}: {error}", path.display()))?;
+        let source = |name: &str| -> Result<Source> {
+            let field = |key: &str| -> Result<String> {
+                table
+                    .get(name)
+                    .and_then(|source| source.get(key))
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("{} states no `{name}.{key}`", path.display()).into())
+            };
+            Ok(Source {
+                url: field("url")?,
+                sha256: field("sha256")?,
+                file: field("file")?,
+                directory: field("directory")?,
+            })
+        };
+        Ok([source("x264")?, source("ffmpeg")?])
+    }
 
     /// The name of the completion record in a finished prefix.
     const RECORD: &str = "recipe.sha256";
@@ -266,9 +297,9 @@ mod vendored {
         }
 
         /// The recipe's digest in hexadecimal, which names the prefix.
-        fn digest(&self) -> String {
+        fn digest(&self, sources: &[Source; 2]) -> String {
             let mut hasher = Sha256::new();
-            for source in [&X264, &FFMPEG] {
+            for source in sources {
                 hasher.update(source.sha256.as_bytes());
                 hasher.update([0]);
             }
@@ -302,10 +333,18 @@ mod vendored {
             .into());
         }
 
+        let manifest = PathBuf::from(
+            std::env::var_os("CARGO_MANIFEST_DIR").ok_or("Cargo did not set CARGO_MANIFEST_DIR")?,
+        );
+        let sources = sources(&manifest)?;
+        let [x264_source, ffmpeg_source] = &sources;
+        let archives = manifest.join("archives");
+        println!("cargo::rerun-if-changed={}", archives.display());
+
         let compiler = cc::Build::new().get_compiler().path().to_owned();
         let run_path = out.join("run-path.rsp");
         let recipe = Recipe::new(compiler, &run_path);
-        let digest = recipe.digest();
+        let digest = recipe.digest(&sources);
         let prefix = out.join(format!("ffmpeg-{}", &digest[..16]));
         if fs::read_to_string(prefix.join(RECORD)).is_ok_and(|record| record == digest) {
             return Ok(prefix);
@@ -316,32 +355,32 @@ mod vendored {
         }
 
         let downloads = out.join("downloads");
-        let sources = out.join("sources");
+        let trees = out.join("sources");
         fs::create_dir_all(&downloads)
             .map_err(|error| format!("creating the source archive directory: {error}"))?;
-        if sources.exists() {
-            fs::remove_dir_all(&sources)
+        if trees.exists() {
+            fs::remove_dir_all(&trees)
                 .map_err(|error| format!("removing the previous source trees: {error}"))?;
         }
-        fs::create_dir_all(&sources)
+        fs::create_dir_all(&trees)
             .map_err(|error| format!("creating the source tree directory: {error}"))?;
-        for source in [&X264, &FFMPEG] {
-            let archive = fetch(source, &downloads)?;
+        for source in &sources {
+            let archive = obtain(source, &archives, &downloads)?;
             run(
                 Command::new("tar")
                     .arg("--extract")
                     .arg("--file")
                     .arg(&archive)
                     .arg("--directory")
-                    .arg(&sources),
-                source.file,
+                    .arg(&trees),
+                &source.file,
             )?;
         }
 
         fs::write(&run_path, RUN_PATH)
             .map_err(|error| format!("writing the FFmpeg libraries' linker options: {error}"))?;
         let prefix_argument = format!("--prefix={}", prefix.display());
-        let x264 = sources.join(X264.directory);
+        let x264 = trees.join(&x264_source.directory);
         run(
             Command::new(x264.join("configure"))
                 .current_dir(&x264)
@@ -353,7 +392,7 @@ mod vendored {
         make(&x264, "building libx264")?;
 
         // FFmpeg's configure finds libx264 through the pkg-config file libx264 just installed.
-        let ffmpeg = sources.join(FFMPEG.directory);
+        let ffmpeg = trees.join(&ffmpeg_source.directory);
         run(
             Command::new(ffmpeg.join("configure"))
                 .current_dir(&ffmpeg)
@@ -366,16 +405,36 @@ mod vendored {
         )?;
         make(&ffmpeg, "building FFmpeg")?;
 
-        fs::remove_dir_all(&sources)
+        fs::remove_dir_all(&trees)
             .map_err(|error| format!("removing the built source trees: {error}"))?;
         fs::write(prefix.join(RECORD), &digest)
             .map_err(|error| format!("recording the finished FFmpeg installation: {error}"))?;
         Ok(prefix)
     }
 
-    /// The verified archive of `source` in `downloads`, fetched unless a verified copy is there.
-    fn fetch(source: &Source, downloads: &Path) -> Result<PathBuf> {
-        let archive = downloads.join(source.file);
+    /// The verified archive of `source`: the one in `archives` when that directory holds it, and
+    /// otherwise the one in `downloads`, fetched unless a verified copy is there.
+    ///
+    /// # Errors
+    ///
+    /// An archive in `archives` that does not match its pin is an error, not a reason to fetch
+    /// another: that directory is the source release's own copy.
+    fn obtain(source: &Source, archives: &Path, downloads: &Path) -> Result<PathBuf> {
+        let held = archives.join(&source.file);
+        if held.exists() {
+            let found = sha256(&held)?;
+            if found != source.sha256 {
+                return Err(format!(
+                    "{} has SHA-256 {found}, not the pinned {}",
+                    held.display(),
+                    source.sha256
+                )
+                .into());
+            }
+            return Ok(held);
+        }
+
+        let archive = downloads.join(&source.file);
         if archive.exists() && sha256(&archive)? == source.sha256 {
             return Ok(archive);
         }
@@ -390,8 +449,8 @@ mod vendored {
                     "--output",
                 ])
                 .arg(&partial)
-                .arg(source.url),
-            source.url,
+                .arg(&source.url),
+            &source.url,
         )?;
         let found = sha256(&partial)?;
         if found != source.sha256 {
