@@ -44,3 +44,23 @@ jobs:
       - run: .venv/bin/python -m ruff check tests
       - run: .venv/bin/python -m ruff format --check tests
       - run: .venv/bin/python -m pytest -m "unit and not gpu"
+
+  # The source release installed as a user receives it: the tracked files of the revision,
+  # unpacked apart from the checkout, installed into a fresh environment, its executables run and
+  # its license metadata read with the source removed (`tools/release/install_check.sh`). The
+  # optional `evoserve-media` needs FFmpeg 8.1 with libx264, which the runner lacks, so this
+  # installation holds the other executables.
+  install:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v6
+      # bindgen loads libclang to generate the NVTX and NIXL bindings.
+      - run: sudo apt-get update && sudo apt-get install -y libclang-18-dev
+      # The release build shares the cached target directory of the checkout.
+      - run: tools/release/install_check.sh HEAD "$RUNNER_TEMP/install"
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          PYTHON: "3.12"

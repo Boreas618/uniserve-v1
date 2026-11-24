@@ -184,4 +184,4 @@ docs/                   User and architecture documentation
 
 ## License
 
-Apache-2.0.
+EvoServe is licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)); [NOTICE](NOTICE) names the third-party code the source includes and its licenses. The source contains no FFmpeg or libx264 code. An `evoserve-media` executable linked against an FFmpeg built with libx264, which the `media/vendored` feature builds, is covered by the GNU GPL, version 3 or later ([backends/media/README.md](backends/media/README.md)).
