@@ -126,7 +126,7 @@ impl FrameNorm {
                 bias: &self.bias,
                 groups: config.groups,
                 eps: config.eps,
-                spatial: "1,1,1,1",
+                spatial: [1; 4],
                 front: CAUSAL_FRONT,
                 padding: config.padding(),
                 out,
@@ -167,8 +167,8 @@ struct DownBlock {
 }
 
 /// The causal padding of `x`: `front` frames, and `spatial` rows and columns
-/// (`"top,bottom,left,right"`).
-fn causal_pad(x: &Tensor, spatial: &str, front: usize, mode: usize) -> Result<Tensor> {
+/// (`[top, bottom, left, right]`).
+fn causal_pad(x: &Tensor, spatial: [usize; 4], front: usize, mode: usize) -> Result<Tensor> {
     made(|out| {
         call::<CausalPad>(CausalPadArgs {
             x,
@@ -260,7 +260,7 @@ impl VideoEncoder {
     /// The moments of one tile of pixels, `[1, 3, frames, rows, columns]`.
     fn moments(&self, pixels: &Tensor) -> Result<Tensor> {
         let config = &self.config;
-        let padded = causal_pad(pixels, "1,1,1,1", CAUSAL_FRONT, config.padding())?;
+        let padded = causal_pad(pixels, [1; 4], CAUSAL_FRONT, config.padding())?;
         let mut hidden = self.conv_in.forward(&padded)?;
         drop(padded);
 
@@ -272,7 +272,7 @@ impl VideoEncoder {
                 let edge = block.edge;
                 let padded = causal_pad(
                     &hidden,
-                    &format!("0,{edge},0,{edge}"),
+                    [0, edge, 0, edge],
                     CAUSAL_FRONT,
                     config.padding(),
                 )?;

@@ -350,17 +350,6 @@ pub(crate) fn axis_stitch_table(ranges: &[(usize, usize)], total: usize) -> Vec<
     table
 }
 
-/// Parses `"top,bottom,left,right"` spatial padding as documented by `minimax-h3`'s encoder.
-fn parse_spatial_padding(spatial: &str) -> Result<(usize, usize, usize, usize)> {
-    let pads = parse_extents(spatial)?;
-    Ok((
-        pads.first().copied().unwrap_or(0),
-        pads.get(1).copied().unwrap_or(0),
-        pads.get(2).copied().unwrap_or(0),
-        pads.get(3).copied().unwrap_or(0),
-    ))
-}
-
 /// Computes the `(row_stride, head_stride)` pair of a 3D `[tokens, heads, head_dim]` tensor.
 fn attention_strides(tensor: &Tensor) -> Result<(usize, usize)> {
     let strides = tensor.strides();
@@ -861,7 +850,14 @@ struct BuiltinRotaryFactors;
 impl Kernel<RotaryFactors> for BuiltinRotaryFactors {
     fn launch(&self, a: RotaryFactorsArgs<'_>) -> Result<()> {
         const BLOCK: usize = 256;
-        let sections = parse_extents(a.sections).unwrap_or_default();
+        // The rotation's axes, each its width of the rotated channels: none for one axis, and at
+        // most the four the sectioned program indexes.
+        let sections = parse_extents(a.sections)?;
+        if sections.len() > 4 {
+            return Err(Error::new(format!(
+                "rotary_factors rotates at most four axes, not the sections {sections:?}"
+            )));
+        }
         let axes = sections.len().max(1);
         let tokens = numel(&a.positions.shape()) / axes;
         let pairs = a.inv_freq.len();
@@ -2207,7 +2203,7 @@ impl Kernel<CausalPad> for BuiltinCausalPad {
                 "causal_pad expects 5D input, got {in_shape:?}"
             )));
         }
-        let (top, bottom, left, right) = parse_spatial_padding(a.spatial)?;
+        let [top, bottom, left, right] = a.spatial;
         let (batch, channels, in_frames, height, width) = (
             in_shape[0],
             in_shape[1],
@@ -2306,7 +2302,7 @@ impl Kernel<FrameNormPad> for BuiltinFrameNormPad {
                 "frame_norm_pad expects 5D input, got {in_shape:?}"
             )));
         }
-        let (top, bottom, left, right) = parse_spatial_padding(a.spatial)?;
+        let [top, bottom, left, right] = a.spatial;
         let (batch, channels, frames, height, width) = (
             in_shape[0],
             in_shape[1],

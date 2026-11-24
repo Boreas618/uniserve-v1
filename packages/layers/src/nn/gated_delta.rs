@@ -56,8 +56,8 @@ impl GatedDeltaConfig {
 
 /// A gated delta network on one rank.
 pub struct GatedDeltaNet {
-    /// Fused `[in_proj_qkv | in_proj_z | in_proj_b | in_proj_a]` projection: collapses 4 GEMMs
-    /// into 1 per linear-attention layer (-90 GEMMs/step on Qwen3.6).
+    /// Fused `[in_proj_qkv | in_proj_z | in_proj_b | in_proj_a]` projection: one GEMM per
+    /// layer in place of four.
     in_proj: Linear,
     channels: usize,
     value_width: usize,
