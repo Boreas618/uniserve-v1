@@ -20,10 +20,10 @@ Each node runs two processes from the single `evoserve` binary:
 
 ## Formal Verification
 
-The shipped source files in `core/src/` are verified directly in place under Verus with zero `assume`, `admit`, `external_body`, `unsafe`, or `serde`, and zero duplicate model copies ([tools/verification/README.md](tools/verification/README.md)):
+The shipped source files in `core/src/` are verified directly in place under Verus with zero `assume`, `admit`, `external_body`, `unsafe`, or `serde`, and zero duplicate model copies. One command verifies the whole crate; [tools/verification/README.md](tools/verification/README.md) publishes its count for a stated revision and Verus release, and what each model's proof covers:
 
 ```bash
-VERUS_THREADS=16 tools/verification/scripts/verus_core.sh   # 2,856 verified, 0 errors
+VERUS_THREADS=16 tools/verification/scripts/verus_core.sh
 ```
 
 Every core machine also carries:
