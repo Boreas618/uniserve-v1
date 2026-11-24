@@ -393,97 +393,16 @@ impl VsaAttention {
         rows.reshape(&[rows.len(), self.tiles.heads, self.tiles.head_dim])
     }
 
+    /// The sparse attention of `query`, `key` and `value` (`[rows, heads · head_dim]`): each
+    /// query tile attends its selected tiles' rows finely (`fine`, `[rows, heads · head_dim]`)
+    /// and every tile's mean coarsely (`compressed`).
+    ///
+    /// A rank of a sequence split over `ranks` ranks holds the query, key and value rows of its
+    /// own tiles, from tile `first` of the whole sequence; the keys, values and their pooled
+    /// tiles are all-gathered over the mesh's gather axis before the selection. `(0, 1)` is a
+    /// whole sequence on one rank, which gathers nothing. `sizes`, `segments` and `keep` describe
+    /// the whole sequence's tiles.
     pub fn attend(
-        &self,
-        (query, key, value): (Tensor, Tensor, Tensor),
-        (cos, sin): (&Tensor, &Tensor),
-        (sizes, segments, keep): (&Tensor, &Tensor, &Tensor),
-        max_keys: usize,
-    ) -> Result<(Tensor, Tensor)> {
-        let Tiles { rows, rotated, .. } = self.tiles;
-        let max_tiles = max_keys / rows;
-        let dtype = abi::dtype_code(self.output) as usize;
-
-        let mut query = self.headed(&query)?;
-        let mut key = self.headed(&key)?;
-        let mut value = self.headed(&value)?;
-        let pooled = made(|pooled| {
-            call::<VsaPrepareTiles>(VsaPrepareTilesArgs {
-                query: &mut query,
-                key: &mut key,
-                value: &mut value,
-                query_gain: &self.query_gain,
-                key_gain: &self.key_gain,
-                cos,
-                sin,
-                sizes,
-                tile_rows: rows,
-                rotated,
-                eps: self.eps,
-                pooled,
-            })
-        })?;
-        let mean = |index: usize| -> Result<Tensor> {
-            let shape = pooled.shape();
-            pooled.narrow(0, index, 1)?.reshape(&shape[1..])
-        };
-
-        let scores = made(|out| {
-            call::<VsaScores>(VsaScoresArgs {
-                pooled_query: &mean(0)?,
-                pooled_key: &mean(1)?,
-                out,
-            })
-        })?;
-        let mut indices = Tensor::unbound();
-        let mut counts = Tensor::unbound();
-        call::<VsaSelectTiles>(VsaSelectTilesArgs {
-            scores: &scores,
-            sizes,
-            segments,
-            keep,
-            query_offset: 0,
-            indices: &mut indices,
-            counts: &mut counts,
-        })?;
-
-        let mut fine = made(|out| {
-            call::<SparseAttention>(SparseAttentionArgs {
-                query: &query,
-                key: &key,
-                value: &value,
-                indices: &indices,
-                counts: &counts,
-                sizes,
-                tile_rows: rows,
-                max_keys,
-                dtype,
-                out,
-            })
-        })?;
-        drop((query, key, indices, counts));
-
-        call::<VsaZeroPadding>(VsaZeroPaddingArgs {
-            values: &mut fine,
-            sizes,
-            tile_rows: rows,
-        })?;
-        let compressed = made(|out| {
-            call::<VsaCompressPooled>(VsaCompressPooledArgs {
-                scores: &scores,
-                values: &mean(2)?,
-                sizes,
-                max_tiles,
-                dtype,
-                out,
-            })
-        })?;
-        drop(value);
-
-        Ok((fine.flatten_from(1)?, compressed))
-    }
-
-    pub fn attend_gathered(
         &self,
         (query, key, value): (Tensor, Tensor, Tensor),
         (cos, sin): (&Tensor, &Tensor),
@@ -494,8 +413,12 @@ impl VsaAttention {
         let Tiles { rows, rotated, .. } = self.tiles;
         let max_tiles = max_keys / rows;
         let dtype = abi::dtype_code(self.output) as usize;
-        let own = query.len() / rows;
-        let own_sizes = sizes.narrow(0, first, own)?;
+        // The sizes of this rank's own tiles: on a split sequence, its slice of the whole's.
+        let split_sizes = match ranks {
+            1 => None,
+            _ => Some(sizes.narrow(0, first, query.len() / rows)?),
+        };
+        let own_sizes = split_sizes.as_ref().unwrap_or(sizes);
 
         let mut query = self.headed(&query)?;
         let mut key = self.headed(&key)?;
@@ -509,7 +432,7 @@ impl VsaAttention {
                 key_gain: &self.key_gain,
                 cos,
                 sin,
-                sizes: &own_sizes,
+                sizes: own_sizes,
                 tile_rows: rows,
                 rotated,
                 eps: self.eps,
@@ -521,16 +444,26 @@ impl VsaAttention {
             pooled.narrow(0, index, 1)?.reshape(&shape[1..])
         };
 
-        let gathered = |part: &Tensor| -> Result<Tensor> {
-            let mut whole = part.shape();
-            whole[0] *= ranks;
-            let mut gathered = Tensor::temporary(&whole, part.dtype());
-            collective::all_gather(Axis::Gather, part, &mut gathered)?;
-            Ok(gathered)
+        // The whole sequence's keys, values and pooled tiles: this rank's own on one rank, every
+        // rank's in rank order otherwise.
+        let (keys, values, pooled_keys, pooled_values) = match ranks {
+            1 => (key, value, mean(1)?, mean(2)?),
+            _ => {
+                let gathered = |part: &Tensor| -> Result<Tensor> {
+                    let mut whole = part.shape();
+                    whole[0] *= ranks;
+                    let mut gathered = Tensor::temporary(&whole, part.dtype());
+                    collective::all_gather(Axis::Gather, part, &mut gathered)?;
+                    Ok(gathered)
+                };
+                (
+                    gathered(&key)?,
+                    gathered(&value)?,
+                    gathered(&mean(1)?)?,
+                    gathered(&mean(2)?)?,
+                )
+            }
         };
-        let (keys, values) = (gathered(&key)?, gathered(&value)?);
-        let (pooled_keys, pooled_values) = (gathered(&mean(1)?)?, gathered(&mean(2)?)?);
-        drop((key, value));
 
         let scores = made(|out| {
             call::<VsaScores>(VsaScoresArgs {
@@ -569,7 +502,7 @@ impl VsaAttention {
 
         call::<VsaZeroPadding>(VsaZeroPaddingArgs {
             values: &mut fine,
-            sizes: &own_sizes,
+            sizes: own_sizes,
             tile_rows: rows,
         })?;
         let compressed = made(|out| {
