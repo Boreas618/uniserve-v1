@@ -468,8 +468,7 @@ CONNECTIONS_REPLAY = shared_tlc_drive.ReplaySpec(
         ("MC_Recovery", 30, 40),
         ("MC_MultiRecovery", 30, 40),
     ),
-    core_modules=("collections", "decision", "handles", "fault", "machine", "connections"),
-    core_dirs=("handles", "ledger"),
+    roots=("connections",),
     driver_rs=CONNECTIONS_DRIVER_RS,
 )
 

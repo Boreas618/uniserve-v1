@@ -929,8 +929,8 @@ class ReplaySpec:
     name: str
     model_dir: str
     configs: tuple[tuple[str, int, int], ...]  # (config, num_traces, depth)
-    core_modules: tuple[str, ...]
-    core_dirs: tuple[str, ...]
+    # The top-level modules of `core/src/` the driver exercises (`rust_hazards.copy_core_subset`).
+    roots: tuple[str, ...]
     driver_rs: str
 
 
@@ -943,8 +943,7 @@ REPLAY_MODELS: dict[str, ReplaySpec] = {
             ("MC_Hierarchy", 25, 35),
             ("MC_Combined", 30, 40),
         ),
-        core_modules=("fault", "handles", "registry"),
-        core_dirs=(),
+        roots=("registry",),
         driver_rs=REGISTRY_DRIVER_RS,
     ),
     "requests": ReplaySpec(
@@ -955,8 +954,7 @@ REPLAY_MODELS: dict[str, ReplaySpec] = {
             ("MC_Loss", 30, 40),
             ("MC_MultiReq", 30, 40),
         ),
-        core_modules=("collections", "handles", "fault", "machine", "requests"),
-        core_dirs=(),
+        roots=("requests",),
         driver_rs=REQUESTS_DRIVER_RS,
     ),
 }
@@ -970,14 +968,7 @@ def compile_driver(
     deps, vstd_rlib, builtin_rlib, macros_so = deps_tuple
     rustc = _tool_paths.find_rustc()
     src_dir = tmp_path / "src"
-    dummy_model = rust_hazards.ModelSpec(
-        name=spec.name,
-        core_modules=spec.core_modules,
-        core_dirs=spec.core_dirs,
-        harness_rs="",
-        hazards=(),
-    )
-    rust_hazards.copy_core_subset(dummy_model, src_dir)
+    rust_hazards.copy_core_subset(spec.roots, src_dir, spec.driver_rs)
     core_rlib = tmp_path / "libevoserve_core.rlib"
     res_lib = subprocess.run(
         [

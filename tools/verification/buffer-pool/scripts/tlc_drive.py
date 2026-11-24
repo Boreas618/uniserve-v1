@@ -3753,14 +3753,7 @@ def compile_driver(
     deps, vstd_rlib, builtin_rlib, macros_so = deps_tuple
     rustc = _tool_paths.find_rustc()
     src_dir = tmp_path / "src"
-    dummy_model = shared_hazards.ModelSpec(
-        name="buffer-pool",
-        core_modules=("collections", "handles", "fault", "key", "sha256", "storage", "machine"),
-        core_dirs=("buffer_pool",),
-        harness_rs="",
-        hazards=(),
-    )
-    shared_hazards.copy_core_subset(dummy_model, src_dir)
+    shared_hazards.copy_core_subset(("buffer_pool",), src_dir, BUFFER_POOL_DRIVER_RS)
     core_rlib = tmp_path / "libevoserve_core.rlib"
     res_lib = subprocess.run(
         [

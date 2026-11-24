@@ -567,8 +567,7 @@ fn main() {
 
 CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
     name="connections",
-    core_modules=("collections", "decision", "handles", "fault", "machine", "connections"),
-    core_dirs=("handles", "ledger"),
+    roots=("connections",),
     harness_rs=CONNECTIONS_HARNESS_RS,
     hazards=(
         shared_rust_hazards.HazardSpec(

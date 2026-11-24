@@ -62,7 +62,6 @@ REPO = VERIF_DIR.parents[1]
 sys.path.insert(0, str(VERIF_DIR))
 import rust_hazards as shared_hazards  # noqa: E402
 
-CORE_MODULES = ("collections", "handles", "fault", "machine", "scheduler")
 VERUS_BIN = _tool_paths.find_verus()
 
 # Sibling engine-level guards documented alongside `core/src/scheduler.rs`.
@@ -466,8 +465,7 @@ fn main() {
 
 RUNTIME_MODEL = shared_hazards.ModelSpec(
     name="scheduler",
-    core_modules=CORE_MODULES,
-    core_dirs=(),
+    roots=("scheduler",),
     harness_rs=SCHEDULER_EXECUTOR_HARNESS_RS,
     hazards=(
         shared_hazards.HazardSpec(
@@ -644,7 +642,7 @@ def run_verus_law_case(
     with tempfile.TemporaryDirectory(prefix=f"verus-haz-{haz.name}-") as tmp:
         tmp_path = Path(tmp)
         src_dir = tmp_path / "src"
-        shared_hazards.copy_core_subset(RUNTIME_MODEL, src_dir)
+        shared_hazards.copy_core_subset(RUNTIME_MODEL.roots, src_dir, RUNTIME_MODEL.harness_rs)
         if mutated:
             try:
                 shared_hazards.apply_mutations(src_dir, haz.mutations)

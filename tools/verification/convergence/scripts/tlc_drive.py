@@ -461,8 +461,7 @@ def compile_driver(
         name="convergence",
         model_dir="tools/verification/convergence",
         configs=(),
-        core_modules=("collections", "machine"),
-        core_dirs=("updater",),
+        roots=("updater",),
         driver_rs=driver_source(),
     )
     return shared_drive.compile_driver(spec, deps_tuple, work)
