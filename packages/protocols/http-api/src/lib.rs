@@ -1,269 +1,88 @@
-//! Byte-stream HTTP/1.1 API package.
+//! The root HTTP/1.1 handler of the built-in packages: `GET /health`, `GET /version`, and the
+//! `404 route_not_found` of every path no other handler covers.
 //!
-//! Replaces `crates/daemon/src/http/` (`axum`, `hyper`, `tower`, `httparse`) with a pure-Rust
-//! wasm32 [`Handler`](evoserve::handler::Handler) over raw connection bytes:
-//! - `GET /health`
-//! - `GET /version`
-//! - `GET /metrics` -> [`telemetry::Prometheus`]
-//! - `GET|POST /admin/query` -> [`sql_query::SqlQuery`]
-//! - `POST /v1/chat/completions` -> [`openai::ChatCompletions`]
-//! - `GET /v1/models` -> [`openai::Models`]
-//! - `/v1/videos*` -> [`openai::Videos`]
-//! - `GET /v1/capabilities` -> [`openai::Capabilities`]
+//! It is registered at `/`, the least specific path, so every handler registered at a longer path
+//! (`openai`'s `/v1/*`, `telemetry`'s `/metrics`, `sql-query`'s `/admin/query`, a deployment's
+//! own) serves its paths first. The engine authenticates and admits a request, and keeps the admin
+//! paths to the admin listener, before any handler reads it.
 
-use openai::{Capabilities, ChatCompletions, Models, Videos};
-use serde_json::json;
-use sql_query::SqlQuery;
-use telemetry::Prometheus;
 use evoserve::handler::{Failure, Handler, Output, http};
 use evoserve::request::{Action, Request};
+use serde_json::json;
 
-/// Extra field tagging which sub-handler owns a computed request during `respond`.
-const ROUTE_EXTRA: &str = "http_api.route";
+/// The root HTTP/1.1 handler.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HttpApi;
 
-/// Top-level byte-stream HTTP/1.1 router package.
-#[derive(Clone, Debug, Default)]
-pub struct HttpApi {
-    api_key: Option<String>,
-    allow_admin: bool,
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&lhs, &rhs) in a.iter().zip(b.iter()) {
-        diff |= lhs ^ rhs;
-    }
-    diff == 0
-}
-
-fn is_http_token(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric()
-        || matches!(
-            byte,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
-}
-
-fn validate_request_line(line: &[u8]) -> Result<(), String> {
-    let text = std::str::from_utf8(line)
-        .map_err(|error| format!("HTTP request line is not UTF-8: {error}"))?;
-    let mut parts = text.split(' ');
-    let method = parts
-        .next()
-        .filter(|part| !part.is_empty() && part.bytes().all(is_http_token))
-        .ok_or_else(|| "invalid HTTP method".to_owned())?;
-    let target = parts
-        .next()
-        .filter(|part| !part.is_empty() && !part.bytes().any(|b| b.is_ascii_control()))
-        .ok_or_else(|| "invalid HTTP request target".to_owned())?;
-    let version = parts
-        .next()
-        .ok_or_else(|| "missing HTTP version".to_owned())?;
-    if parts.next().is_some() || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
-        return Err(format!("unsupported HTTP version {version:?}"));
-    }
-    let _ = (method, target);
-    Ok(())
-}
-
-fn bad_request(message: &str) -> http::Response {
+/// The OpenAI-shaped error document of status `status`, as every built-in HTTP handler answers.
+fn failure(status: u16, code: &str, message: String) -> http::Response {
     openai::failure(&Failure {
-        status: 400,
-        code: "bad_request".to_owned(),
-        message: message.to_owned(),
+        status,
+        code: code.to_owned(),
+        message,
         param: None,
     })
-    .header("connection", "close")
 }
 
-impl HttpApi {
-    /// Creates an unauthenticated HTTP/1.1 API handler (public listener defaults: `/admin/*` disabled).
-    pub fn new() -> Self {
-        Self {
-            api_key: None,
-            allow_admin: false,
-        }
+/// A `200` JSON response of `body`, to a `GET` alone.
+fn get(request: &http::Request, body: serde_json::Value) -> http::Response {
+    match request.method() {
+        "GET" => http::Response::new(200)
+            .header("content-type", "application/json")
+            .body(body.to_string().into_bytes()),
+        method => failure(
+            405,
+            "method_not_allowed",
+            format!("{method} {} is not served", request.path_only()),
+        ),
     }
-
-    /// Requires `Authorization: Bearer <key>` on `/v1/*` endpoints.
-    pub fn with_api_key(api_key: impl Into<String>) -> Self {
-        Self {
-            api_key: Some(api_key.into()),
-            allow_admin: false,
-        }
-    }
-
-    /// Enables or disables `/admin/*` routes on this router instance.
-    #[must_use]
-    pub fn with_admin(mut self, allow_admin: bool) -> Self {
-        self.allow_admin = allow_admin;
-        self
-    }
-
-    fn authorized(&self, req: &http::Request) -> bool {
-        let Some(expected) = &self.api_key else {
-            return true;
-        };
-        if !req.path_only().starts_with("/v1/") {
-            return true;
-        }
-        req.header("authorization")
-            .and_then(|v| {
-                v.strip_prefix("Bearer ")
-                    .or_else(|| v.strip_prefix("bearer "))
-            })
-            .is_some_and(|token| constant_time_eq(token.as_bytes(), expected.as_bytes()))
-    }
-
-    /// Routes one parsed HTTP/1.1 request to either a compute [`Request`] or direct wire reply.
-    pub fn route(&self, req: &http::Request, raw_bytes: &[u8]) -> evoserve::Result<Request> {
-        if !self.authorized(req) {
-            let resp = openai::failure(&Failure {
-                status: 401,
-                code: "invalid_api_key".to_owned(),
-                message: "Incorrect or missing API key".to_owned(),
-                param: None,
-            });
-            return Ok(Request::reply(resp.to_http1_bytes()));
-        }
-
-        let path = req.path_only();
-        match path {
-            "/health" => {
-                if req.method() != "GET" {
-                    return Ok(Request::reply(method_not_allowed(req).to_http1_bytes()));
-                }
-                let resp = http::Response::new(200)
-                    .header("content-type", "application/json")
-                    .body(json!({"status": "ok"}).to_string().into_bytes());
-                Ok(Request::reply(resp.to_http1_bytes()))
-            }
-            "/version" => {
-                if req.method() != "GET" {
-                    return Ok(Request::reply(method_not_allowed(req).to_http1_bytes()));
-                }
-                let resp = http::Response::new(200)
-                    .header("content-type", "application/json")
-                    .body(
-                        json!({"version": env!("CARGO_PKG_VERSION")})
-                            .to_string()
-                            .into_bytes(),
-                    );
-                Ok(Request::reply(resp.to_http1_bytes()))
-            }
-            "/metrics" => match Prometheus.accept(raw_bytes)? {
-                Some((_, request)) => Ok(request),
-                None => Ok(Request::reply(
-                    bad_request("incomplete /metrics request").to_http1_bytes(),
-                )),
-            },
-            "/admin/query" if self.allow_admin => match SqlQuery.accept(raw_bytes)? {
-                Some((_, request)) => Ok(request),
-                None => Ok(Request::reply(
-                    bad_request("incomplete /admin/query request").to_http1_bytes(),
-                )),
-            },
-            "/v1/chat/completions" => match ChatCompletions.accept_http(req) {
-                Ok(request) => Ok(request.with_extra(ROUTE_EXTRA, "chat")),
-                Err(resp) => Ok(Request::reply(resp.to_http1_bytes())),
-            },
-            "/v1/models" => Ok(Request::reply(Models.accept_http(req).to_http1_bytes())),
-            "/v1/capabilities" => Ok(Request::reply(
-                Capabilities.accept_http(req).to_http1_bytes(),
-            )),
-            p if p == "/v1/videos" || p.starts_with("/v1/videos/") => match Videos.accept_http(req)
-            {
-                Ok(request) => Ok(request.with_extra(ROUTE_EXTRA, "videos")),
-                Err(resp) => Ok(Request::reply(resp.to_http1_bytes())),
-            },
-            _ => {
-                let resp = openai::failure(&Failure {
-                    status: 404,
-                    code: "route_not_found".to_owned(),
-                    message: format!("no route serves {} {path}", req.method()),
-                    param: None,
-                });
-                Ok(Request::reply(resp.to_http1_bytes()))
-            }
-        }
-    }
-}
-
-fn method_not_allowed(req: &http::Request) -> http::Response {
-    openai::failure(&Failure {
-        status: 405,
-        code: "method_not_allowed".to_owned(),
-        message: format!("{} {} is not served", req.method(), req.path_only()),
-        param: None,
-    })
 }
 
 impl Handler for HttpApi {
     fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
-        if let Some(nl) = bytes.iter().position(|&b| b == b'\n') {
-            if nl == 0 || bytes[nl - 1] != b'\r' {
-                return Ok(Some((
-                    bytes.len(),
-                    Request::reply(bad_request("malformed HTTP request line").to_http1_bytes()),
-                )));
-            }
-            if let Err(msg) = validate_request_line(&bytes[..nl - 1]) {
-                return Ok(Some((
-                    bytes.len(),
-                    Request::reply(bad_request(&msg).to_http1_bytes()),
-                )));
-            }
-        }
-        let parsed = match http::parse_request(bytes) {
-            Ok(Some(pair)) => pair,
+        let (consumed, request) = match http::parse_request(bytes) {
+            Ok(Some(parsed)) => parsed,
             Ok(None) => return Ok(None),
+            // A malformed request leaves no frame boundary to resume from: the connection closes.
             Err(error) => {
+                let response =
+                    failure(400, "bad_request", error.to_string()).header("connection", "close");
                 return Ok(Some((
                     bytes.len(),
-                    Request::reply(bad_request(&error.to_string()).to_http1_bytes()),
+                    Request::reply(response.to_http1_bytes()),
                 )));
             }
         };
-        let (consumed, req) = parsed;
-        let routed = self.route(&req, &bytes[..consumed])?;
-        Ok(Some((consumed, routed)))
+
+        let path = request.path_only();
+        let response = match path {
+            "/health" => get(&request, json!({"status": "ok"})),
+            "/version" => get(&request, json!({"version": env!("CARGO_PKG_VERSION")})),
+            _ => failure(
+                404,
+                "route_not_found",
+                format!("no route serves {} {path}", request.method()),
+            ),
+        };
+        Ok(Some((consumed, Request::reply(response.to_http1_bytes()))))
     }
 
-    fn respond(&self, request: &Request, outputs: &[Output]) -> evoserve::handler::Response {
-        if let Some(Action::Reply(bytes)) = request.action() {
-            return evoserve::handler::Response::finished(bytes.clone());
-        }
-        match request.extra(ROUTE_EXTRA).as_deref() {
-            Some("videos") => Videos.respond(request, outputs),
-            _ => ChatCompletions.respond(request, outputs),
+    /// Every request this handler accepts is a reply it wrote whole.
+    fn respond(&self, request: &Request, _outputs: &[Output]) -> evoserve::handler::Response {
+        match request.action() {
+            Some(Action::Reply(bytes)) => evoserve::handler::Response::finished(bytes.clone()),
+            _ => evoserve::handler::Response::finished(Vec::new()),
         }
     }
 }
 
-/// Registers the root byte-stream HTTP/1.1 API router.
+/// Registers the root handler at `/`.
 pub fn register() {
-    evoserve::register::handler("/", HttpApi::new());
+    evoserve::register::handler("/", HttpApi);
 }
 
 #[cfg(test)]
 mod tests {
-    use evoserve::handler::Usage;
     use evoserve_core::connections::{Connections, Input, Output as ConnOutput, recorded};
     use evoserve_core::machine::{Machine as _, drain};
 
@@ -274,7 +93,7 @@ mod tests {
     /// preservation, engine loss + stale generation rejection + restart, and HTTP/1.1 wire output.
     #[test]
     fn http_api_over_connections_survives_fragmentation_exec_and_engine_loss() {
-        let handler = HttpApi::with_api_key("secret");
+        let handler = HttpApi;
         let mut conns = Connections::new([1]);
         conns.take(Input::Take { listener: 1 });
         conns.take(recorded::accept(1, 1));
@@ -294,10 +113,10 @@ mod tests {
         conns.take(recorded::need_more(1, conns.engine_gen()));
         assert_eq!(conns.rx_off(1), 0);
 
-        // Fragment 2 completes `/health` AND pipelines an unauthorized `/v1/models` request.
+        // Fragment 2 completes `/health` AND pipelines a request of a path no handler serves.
         conns.take(Input::Read {
             connection: 1,
-            bytes: b"lth HTTP/1.1\r\nHost: localhost\r\n\r\nGET /v1/models HTTP/1.1\r\n\r\n"
+            bytes: b"lth HTTP/1.1\r\nHost: localhost\r\n\r\nGET /v1/unknown HTTP/1.1\r\n\r\n"
                 .to_vec(),
         });
 
@@ -344,7 +163,7 @@ mod tests {
         assert!(resp1_text.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(resp1_text.contains("\"status\":\"ok\""));
 
-        // Second pipelined request (`/v1/models` without Bearer token) gets 401.
+        // The second pipelined request is not found.
         let avail2 = conns.unread(1).len();
         conns.take(Input::AcceptStart {
             connection: 1,
@@ -357,75 +176,15 @@ mod tests {
         assert!(
             std::str::from_utf8(&resp2.bytes)
                 .unwrap()
-                .starts_with("HTTP/1.1 401 Unauthorized\r\n")
+                .starts_with("HTTP/1.1 404 Not Found\r\n")
         );
         assert!(conns.unread(1).is_empty());
         assert!(conns.invariants_hold());
     }
 
     #[test]
-    fn http_api_streams_chat_completion_as_chunked_sse() {
-        let handler = HttpApi::new();
-        let req = Request::generate(evoserve::request::Generate::new(
-            Vec::new(),
-            evoserve::request::SamplingParams::default(),
-        ))
-        .streamed()
-        .with_extra(ROUTE_EXTRA, "chat")
-        .with_extra(
-            "openai.chat",
-            json!({
-                "id": "chatcmpl-1",
-                "model": "qwen3",
-                "created": 100,
-                "include_usage": false,
-                "logprobs": false,
-                "top_logprobs": 0,
-                "prompt_logprobs": false,
-                "include_reasoning": true,
-                "return_token_ids": false,
-                "return_tokens_as_token_ids": false
-            })
-            .to_string(),
-        );
-        let head = handler.respond(&req, &[]);
-        assert!(!head.finished);
-        let head_str = std::str::from_utf8(&head.bytes).unwrap();
-        assert!(head_str.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(head_str.contains("text/event-stream"));
-        assert!(head_str.contains("transfer-encoding: chunked"));
-
-        let chunk = handler.respond(
-            &req,
-            &[
-                Output::Text("hello".to_owned()),
-                Output::Finished {
-                    reason: "stop".to_owned(),
-                    stop: None,
-                    tool_calls: 0,
-                    usage: Usage {
-                        prompt_tokens: 2,
-                        completion_tokens: 1,
-                        cached_tokens: 0,
-                    },
-                },
-                Output::Done(Usage {
-                    prompt_tokens: 2,
-                    completion_tokens: 1,
-                    cached_tokens: 0,
-                }),
-            ],
-        );
-        assert!(chunk.finished);
-        let chunk_str = std::str::from_utf8(&chunk.bytes).unwrap();
-        assert!(chunk_str.contains("\"content\":\"hello\""));
-        assert!(chunk_str.contains("data: [DONE]\n\n"));
-        assert!(chunk_str.ends_with("0\r\n\r\n"));
-    }
-
-    #[test]
-    fn malformed_http_returns_400_with_connection_close_and_admin_query_is_isolated() {
-        let public = HttpApi::new();
+    fn malformed_http_returns_400_with_connection_close_and_other_methods_405() {
+        let public = HttpApi;
         for bad in [
             b"GARBAGE\r\n".as_slice(),
             b"GARBAGE\r\n\r\n".as_slice(),
@@ -450,15 +209,15 @@ mod tests {
             );
         }
 
-        // Public `HttpApi::new()` refuses `/admin/query` with 404.
-        let sql_req = b"POST /admin/query HTTP/1.1\r\nContent-Length: 8\r\n\r\nSELECT 1";
-        let (_, req) = public.accept(sql_req).unwrap().unwrap();
+        // `/health` and `/version` serve `GET` alone.
+        let post = b"POST /health HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
+        let (_, req) = public.accept(post).unwrap().unwrap();
         let resp = public.respond(&req, &[]);
         assert!(resp.finished);
         let text = String::from_utf8(resp.bytes).unwrap();
         assert!(
-            text.starts_with("HTTP/1.1 404 Not Found\r\n"),
-            "public HttpApi must not expose /admin/query:\n{text}"
+            text.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+            "POST /health is not served:\n{text}"
         );
     }
 }

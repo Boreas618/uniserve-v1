@@ -2216,10 +2216,7 @@ dependencies = [
  "evoserve",
  "evoserve-core",
  "openai",
- "serde",
  "serde_json",
- "sql-query",
- "telemetry",
 ]
 
 [[package]]
