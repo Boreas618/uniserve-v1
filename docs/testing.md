@@ -16,6 +16,7 @@ The plugin's options:
 | `--evoserve PATH` | the environment's `evoserve` | The executable every EvoServe process of the run starts from: a wrapper that runs `evoserve` under a tool, such as the sanitizer suite's |
 | `--serve-config FILE` | none | A TOML file of options every test deployment's package states over its own, in its `[package.metadata.evoserve]` |
 | `--time-scale` | `1` | The factor every wait of an end-to-end case is stretched by |
+| `--compile-cache DIR` | none | A directory on this host's own storage whose compile roots the run's sessions share ([Shared compile roots](#shared-compile-roots)); each deployment compiles into its own when unset |
 | `--peer-host` | none | The second host of a two-host case, as an ssh destination, which runs the run's executable at the same path ([Two hosts](#two-hosts)) |
 | `--mooncake-master HOST:PORT` | none | A running Mooncake master, the remote store of the cases that keep host blocks in one; they are skipped without it |
 | `--etcd HOST:PORT` | none | A running etcd's client endpoint (its JSON gateway serves there too), the discovery store the Dynamo cases register their worker in; they are skipped without it |
@@ -65,6 +66,10 @@ A two-host case runs on this host and a second one when `--peer-host` names the 
 ### The installation
 
 `tools/release/install_check.sh [REVISION] [WORK_DIR]` checks the supported installation ([configuration](configuration.md#sysroot)) on a host's CPU, as CI runs it: it installs the revision's source release (its `git archive`) into a fresh environment with `uv pip install`, removes the unpacked source, and requires the installed executables to run, `evoserve sysroot` to name the sysroot installed beside the executable, the README's video quickstart package to resolve to the sysroot's packages, and the distribution's license metadata. `test_installation_http.py` serves the README's chat quickstart on a GPU from the installation the check leaves, of the checkout's `HEAD`. The installation builds the executables in release mode, in the run's `CARGO_TARGET_DIR` when it names one, and its compile environment is created inside it on the first kernel compile, so run the module with a `--basetemp` on a host-local disk.
+
+### Shared compile roots
+
+Every session of a run (one pytest process, or one xdist worker) has a cache directory of its own (`XDG_CACHE_HOME`), and the compile cache seals the modules of a writable root under the sealing key of the cache directory whose engines publish them: a module another key sealed does not verify there, and is compiled again and replaced ([`compile_config`](configuration.md#compile_config)). Sessions that state one `compile_config.writable_root` (through `--serve-config`, say) therefore replace each other's modules, and every engine start, an epoch's target and a relaunch among them, compiles what the other sessions replaced, which lengthens it by minutes. With `--compile-cache DIR` each session's deployments publish into a writable root of the session's own under `DIR`, named by the host and the process, and read every other session's root there as a read-only root, whose modules are read by their content, so the sessions compile each module once between them and replace none. A case that states compile roots of its own keeps them, and so does a run whose `--serve-config` states `compile_config`. `DIR` lies on the host's own storage: a two-host case's second host serves the same package, and so the same paths, on its own.
 
 ### Under compute-sanitizer
 
