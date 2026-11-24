@@ -146,14 +146,3 @@ pub struct CacheGroup {
     /// Elements stored per KV head (`1` for overwritten byte blocks).
     pub head_dim: u32,
 }
-
-impl CacheGroup {
-    /// Whether two groups share policy, page shape, and logical head shape.
-    pub fn same_page_shape(&self, other: &Self) -> bool {
-        self.policy == other.policy
-            && self.block_size == other.block_size
-            && self.units_per_page == other.units_per_page
-            && self.total_kv_heads == other.total_kv_heads
-            && self.head_dim == other.head_dim
-    }
-}

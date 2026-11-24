@@ -443,21 +443,6 @@ pub fn hold_tree(directory: &Path, exclusive: bool) -> io::Result<File> {
     Ok(file)
 }
 
-/// Unseals the tree `directory` so its writer can add to it and seal it again
-/// ([`seal_tree`]): its manifest removed and its directories writable by their owner. The
-/// caller holds the tree exclusively ([`hold_tree`]).
-///
-/// # Errors
-///
-/// When a permission cannot be changed or the manifest removed.
-pub fn unseal(directory: &Path) -> io::Result<()> {
-    writable(directory)?;
-    match std::fs::remove_file(directory.join(MANIFEST)) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
-    }
-}
-
 /// Makes every directory of the tree `directory` writable by its owner.
 fn writable(directory: &Path) -> io::Result<()> {
     std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
