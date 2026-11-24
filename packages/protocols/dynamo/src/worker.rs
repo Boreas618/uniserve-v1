@@ -19,14 +19,18 @@
 //!   `v1/<namespace>/planner/`. An aggregated deployment takes the decode workers as its
 //!   replicas (`data_parallel_size`). The worker proposes the change as the deployment's next
 //!   options, and once the options that serve state it, the worker acknowledges the decision
-//!   (`scaled_decision_id`). A decision for prefill workers is not one an aggregated worker
-//!   applies: it is logged and left unacknowledged.
+//!   (`scaled_decision_id`). The base calls the worker at every lifecycle event, and an update
+//!   the deployment refuses (more replicas than its devices hold) records several, so the
+//!   worker proposes one decision's options again only a period after it last proposed them: a
+//!   refused decision stays unacknowledged and is tried once a period, not at every event. A
+//!   decision for prefill workers is not one an aggregated worker applies: it is logged and left
+//!   unacknowledged.
 
 use evoserve::abi::Level;
 use evoserve::base;
 use evoserve::controller::{self, Controller};
 use evoserve::options::Options;
-use evoserve::time::Duration;
+use evoserve::time::{Duration, Instant};
 use evoserve::{Error, Result};
 use serde_json::{Map, Value};
 
@@ -104,6 +108,16 @@ struct Lease {
     instance: u64,
 }
 
+/// The planner's decision the worker took up and has not seen served.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Applying {
+    /// The decision's id.
+    decision: i64,
+    /// When the worker last proposed the decision's options; `None` for a decision it does not
+    /// apply (prefill workers), which it logged once.
+    proposed: Option<Instant>,
+}
+
 /// The deployment's Dynamo worker.
 pub struct Worker {
     settings: Settings,
@@ -111,8 +125,8 @@ pub struct Worker {
     lease: Option<Lease>,
     /// Whether the node is coming down: the worker is retired and registers nothing more.
     retired: bool,
-    /// The planner's decision being applied, by id, with the replicas it asks for.
-    applying: Option<(i64, u32)>,
+    /// The planner's decision being applied.
+    applying: Option<Applying>,
 }
 
 impl Worker {
@@ -212,8 +226,10 @@ impl Worker {
             context_length: options.max_model_len,
             block_size: self.settings.block_size,
             total_blocks: None,
-            max_num_seqs: u64::from(options.max_running_requests),
-            max_num_batched_tokens: Some(u64::from(options.max_num_batched_tokens)),
+            // The options read an unset count as 0: the card states no bound then, rather than
+            // a bound of none.
+            max_num_seqs: stated(options.max_running_requests),
+            max_num_batched_tokens: stated(options.max_num_batched_tokens),
             ranks: options.data_parallel_size,
             bootstrap: None,
             files: self.settings.files.clone(),
@@ -324,7 +340,10 @@ impl Worker {
             return Ok(None);
         }
         if prefill > 0 {
-            if self.applying.is_none_or(|(id, _)| id != decision) {
+            if self
+                .applying
+                .is_none_or(|applying| applying.decision != decision)
+            {
                 Self::log(
                     Level::Warn,
                     &format!(
@@ -332,7 +351,10 @@ impl Worker {
                          aggregated worker applies decode workers alone"
                     ),
                 );
-                self.applying = Some((decision, options.data_parallel_size));
+                self.applying = Some(Applying {
+                    decision,
+                    proposed: None,
+                });
             }
             return Ok(None);
         }
@@ -362,12 +384,41 @@ impl Worker {
             return Ok(None);
         }
 
-        self.applying = Some((decision, replicas));
+        // A decision proposed before and still not served was refused or is still being applied:
+        // it is proposed again a period after the last proposal.
+        let now = Instant::now();
+        if let Some(Applying {
+            decision: applying,
+            proposed: Some(proposed),
+        }) = self.applying
+            && applying == decision
+        {
+            if now - proposed < self.period() {
+                return Ok(None);
+            }
+            Self::log(
+                Level::Warn,
+                &format!(
+                    "planner decision {decision}: the deployment serves {} replicas, not {replicas}; \
+                     proposing them again",
+                    options.data_parallel_size
+                ),
+            );
+        }
+        self.applying = Some(Applying {
+            decision,
+            proposed: Some(now),
+        });
         Ok(Some(Options {
             data_parallel_size: replicas,
             ..options.clone()
         }))
     }
+}
+
+/// `count` as a bound the card states: `None` for 0, which the options read for an unset count.
+fn stated(count: u32) -> Option<u64> {
+    (count > 0).then_some(u64::from(count))
 }
 
 impl Controller for Worker {
