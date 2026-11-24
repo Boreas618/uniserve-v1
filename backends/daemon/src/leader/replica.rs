@@ -284,7 +284,7 @@ struct Split {
 
 impl Split {
     /// Whether the next new request goes to the targets, when they take `share` thousandths.
-    fn to_targets(&mut self, share: u32) -> bool {
+    fn next_to_targets(&mut self, share: u32) -> bool {
         let whole = evoserve_core::updater::WHOLE;
         self.credit = self.credit.saturating_add(share.min(whole));
         if self.credit >= whole {
@@ -424,7 +424,7 @@ impl Replicas {
         let Some(split) = split.as_mut() else {
             return serving;
         };
-        let (side, other) = if split.to_targets(self.epochs.routed_share()) {
+        let (side, other) = if split.next_to_targets(self.epochs.routed_share()) {
             (&split.targets, &split.previous)
         } else {
             (&split.previous, &split.targets)
