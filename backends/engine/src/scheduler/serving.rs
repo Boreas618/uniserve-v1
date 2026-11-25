@@ -1362,6 +1362,7 @@ impl Scheduler {
     /// Ends request `id`, a prerequisite of whose step the pool refused, with an error: the
     /// machine ends it as cancelled, and the terminal reports the refusal.
     fn refuse(&mut self, id: RequestId, message: String) {
+        tracing::warn!(request = id.0, %message, "a request's prerequisite was refused: it ends");
         if let Some(entry) = self.cache.get_mut(&id) {
             entry.terminal.get_or_insert(Event::Error { message });
         }
@@ -1691,6 +1692,16 @@ impl Scheduler {
                             batch.id.0
                         )));
                     }
+                    // A failed call ends its request: the engine's log states why, as the
+                    // client's terminal does.
+                    tracing::warn!(
+                        request = id.0,
+                        batch = batch.id.0,
+                        function = %batch.function,
+                        code = ?call.error_code,
+                        message = call.error_message.as_deref().unwrap_or(""),
+                        "a call failed: its request ends"
+                    );
                     if call.error_code == Some(ErrorCode::NumericalFault) {
                         faulted.push(*id);
                     }
