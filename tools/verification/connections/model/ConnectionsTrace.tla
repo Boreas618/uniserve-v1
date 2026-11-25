@@ -5,10 +5,10 @@
 (* state.                                                                  *)
 (*                                                                         *)
 (* Multi-byte `Read` and `Respond` inputs expand to per-byte `SocketRead`  *)
-(* and `HandlerRespond` steps; pipelined partial `AcceptCommit` (`consumed *)
-(* < flight.len`) refines cleanly to `AcceptNeedMore`, `AcceptStart(c,     *)
-(* consumed)`, and `AcceptCommit(c)`; every refused input (`Output::Fault`) *)
-(* is checked as `Same` with the corresponding model action disabled.      *)
+(* and `HandlerRespond` steps; an `AcceptCommit` of `consumed` bytes is    *)
+(* `AcceptCommit(c, consumed)`; the handler's frame (`peeked`) is what the *)
+(* run's calls handed it; every refused input (`Output::Fault`) is checked *)
+(* as `Same` with the corresponding model action disabled.                 *)
 (***************************************************************************)
 EXTENDS Connections, ConnectionsSafety, Sequences, TLC
 
@@ -35,8 +35,10 @@ View ==
      engineGen |-> engineGen,
      lossCount |-> lossCount,
      acceptFlight |-> acceptFlight,
+     peekOff |-> peekOff,
      delivered |-> delivered,
-     written |-> written]
+     written |-> written,
+     peeked |-> peeked]
 
 TraceInit == Init /\ k = 1 /\ View = Start
 
@@ -76,15 +78,14 @@ Act(m) ==
       [] m.act = "AcceptNeedMoreRefused" ->
             (IF m.c \notin Conns \/ m.gen # engineGen THEN TRUE
              ELSE ~ENABLED AcceptNeedMore(m.c)) /\ Same
-      [] m.act = "AcceptCommit" -> AcceptCommit(m.c)
+      [] m.act = "AcceptCommit" -> AcceptCommit(m.c, m.consumed)
       [] m.act = "AcceptCommitRefused" ->
             (IF m.c \notin Conns
                 \/ m.gen # engineGen
                 \/ m.consumed <= 0
-                \/ ~acceptFlight[m.c].active
-                \/ m.consumed > acceptFlight[m.c].len
+                \/ m.consumed > MaxIn
              THEN TRUE
-             ELSE ~ENABLED AcceptCommit(m.c)) /\ Same
+             ELSE ~ENABLED AcceptCommit(m.c, m.consumed)) /\ Same
       [] m.act = "HandlerRespond" -> HandlerRespond(m.c, m.b)
       [] m.act = "RespondRefused" ->
             (IF m.c \notin Conns \/ m.gen # engineGen THEN TRUE

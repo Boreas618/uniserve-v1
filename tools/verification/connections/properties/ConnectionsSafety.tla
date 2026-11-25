@@ -10,6 +10,9 @@
 (*   connection, and every already-received or queued byte.                *)
 (* - C4: an exec holds every connection the backend took from a backlog    *)
 (*   or dialed: no take or dial is outstanding across it.                  *)
+(* - C5: the bytes a handler holds of its frame are exactly the unread     *)
+(*   prefix (no byte handed twice, none skipped) and every call hands it   *)
+(*   at least one byte it has not peeked.                                  *)
 (***************************************************************************)
 EXTENDS Connections
 
@@ -29,8 +32,10 @@ TypeOK ==
     /\ engineGen \in Nat
     /\ lossCount \in Nat
     /\ acceptFlight \in [Conns -> FlightRecs]
+    /\ peekOff \in [Conns -> Nat]
     /\ delivered \in [Conns -> Seq(Bytes)]
     /\ written \in [Conns -> Seq(Bytes)]
+    /\ peeked \in [Conns -> Seq(Bytes)]
 
 \* C1 (safety): delivered bytes are the exact prefix of rxBuf of length rxOff.
 C1_InboundOrder ==
@@ -54,7 +59,23 @@ C3_ListenersKept == listeners = Listeners
 \* of the handover, and no dial's outcome is left for an image that did not ask for it.
 C4_HandoverHoldsTaken == execing => (~intakeOpen /\ taking = 0 /\ dialing = 0)
 
+\* C5 (state): the frame a handler holds is exactly the unread bytes from the committed offset,
+\* so the segment a call hands continues it, and the machine counts as peeked no byte the
+\* handler does not hold.
+C5_PeekedPrefix ==
+    \A c \in Conns :
+        /\ peekOff[c] <= Len(peeked[c])
+        /\ rxOff[c] + Len(peeked[c]) <= Len(rxBuf[c])
+        /\ \A i \in 1..Len(peeked[c]) : peeked[c][i] = rxBuf[c][rxOff[c] + i]
+
+\* C5 (state): a call in flight offers more bytes than its handler peeked, so it hands at least
+\* one byte new to it: a request that arrives in many small reads costs one call per new segment,
+\* never a call over bytes the handler already answered NeedMore for.
+C5_NewBytes ==
+    \A c \in Conns : acceptFlight[c].active => peekOff[c] < acceptFlight[c].len
+
 Safety == C1_InboundOrder /\ C2_OutboundOrder /\ C3_ListenersKept /\ C4_HandoverHoldsTaken
+          /\ C5_PeekedPrefix /\ C5_NewBytes
 
 \* Prefix relation over sequences.
 IsPrefix(s, t) ==

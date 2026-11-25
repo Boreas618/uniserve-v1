@@ -12,48 +12,53 @@ USE Assumptions DEF Design
 LEMMA Stutter ==
   ASSUME IndInv, UNCHANGED vars
   PROVE  IndInv'
-  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv, vars
+  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
+         C5_PeekedPrefix, C5_NewBytes, PeekInv, vars
 
 LEMMA StepTake ==
   ASSUME IndInv, NEW l \in Listeners, Take(l)
   PROVE  IndInv'
   BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept,
-         C4_HandoverHoldsTaken, FlightInv, Take, engineVars
+         C4_HandoverHoldsTaken, FlightInv, C5_PeekedPrefix, C5_NewBytes, PeekInv, Take, engineVars
 
 LEMMA StepUntake ==
   ASSUME IndInv, NEW l \in Listeners, Untake(l)
   PROVE  IndInv'
   BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept,
-         C4_HandoverHoldsTaken, FlightInv, Untake, engineVars
+         C4_HandoverHoldsTaken, FlightInv, C5_PeekedPrefix, C5_NewBytes, PeekInv, Untake, engineVars
 
 LEMMA StepIntake ==
   ASSUME IndInv, StopIntake \/ ResumeIntake
   PROVE  IndInv'
   BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept,
-         C4_HandoverHoldsTaken, FlightInv, StopIntake, ResumeIntake, engineVars
+         C4_HandoverHoldsTaken, FlightInv, C5_PeekedPrefix, C5_NewBytes, PeekInv, StopIntake, ResumeIntake, engineVars
 
 LEMMA StepAccept ==
   ASSUME IndInv, NEW l \in Listeners, NEW c \in Conns, Accept(l, c)
   PROVE  IndInv'
   BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
+         C5_PeekedPrefix, C5_NewBytes, PeekInv,
          Accept, ConnStates, engineVars
 
 LEMMA StepConnect ==
   ASSUME IndInv, Connect
   PROVE  IndInv'
   BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
+         C5_PeekedPrefix, C5_NewBytes, PeekInv,
          Connect, engineVars
 
 LEMMA StepEstablish ==
   ASSUME IndInv, NEW c \in Conns, Establish(c)
   PROVE  IndInv'
   BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
+         C5_PeekedPrefix, C5_NewBytes, PeekInv,
          Establish, ConnStates, engineVars
 
 LEMMA StepDialFailed ==
   ASSUME IndInv, DialFailed
   PROVE  IndInv'
   BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
+         C5_PeekedPrefix, C5_NewBytes, PeekInv,
          DialFailed, engineVars
 
 LEMMA StepSocketRead ==
@@ -97,36 +102,115 @@ LEMMA StepSocketRead ==
       BY <2>2, <2>3
   <1>9. C4_HandoverHoldsTaken'
     BY DEF IndInv, C4_HandoverHoldsTaken, SocketRead, engineVars, daemonVars
+  <1>6. C5_PeekedPrefix'
+    <2> SUFFICES ASSUME NEW d \in Conns
+                 PROVE  /\ peekOff'[d] <= Len(peeked'[d])
+                        /\ rxOff'[d] + Len(peeked'[d]) <= Len(rxBuf'[d])
+                        /\ \A i \in 1..Len(peeked'[d]) : peeked'[d][i] = rxBuf'[d][rxOff'[d] + i]
+      BY DEF C5_PeekedPrefix
+    <2>1. CASE d = c
+      <3>1. /\ rxOff[c] \in Nat /\ peeked[c] \in Seq(Bytes)
+            /\ rxOff[c] + Len(peeked[c]) <= Len(rxBuf[c])
+            /\ \A i \in 1..Len(peeked[c]) : peeked[c][i] = rxBuf[c][rxOff[c] + i]
+        BY DEF IndInv, TypeOK, C5_PeekedPrefix
+      <3>2. \A i \in 1..Len(rxBuf[c]) : Append(rxBuf[c], b)[i] = rxBuf[c][i]
+        BY AppendProperties DEF IndInv, TypeOK
+      <3> QED
+        BY <1>1, <2>1, <3>1, <3>2 DEF IndInv, TypeOK, C5_PeekedPrefix, SocketRead, engineVars
+    <2>2. CASE d # c
+      BY <2>2 DEF IndInv, TypeOK, C5_PeekedPrefix, SocketRead, engineVars
+    <2> QED
+      BY <2>1, <2>2
+  <1>7. C5_NewBytes' /\ PeekInv'
+    BY DEF IndInv, C5_NewBytes, PeekInv, SocketRead, engineVars
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5, <1>9 DEF IndInv
+    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>9 DEF IndInv
 
 LEMMA StepAcceptStart ==
   ASSUME IndInv, NEW c \in Conns, NEW n \in 1..MaxIn, AcceptStart(c, n)
   PROVE  IndInv'
+  <1> DEFINE p == peekOff[c]
+             off == rxOff[c]
+             frame == SubSeq(peeked[c], 1, p) \o SubSeq(rxBuf[c], off + p + 1, off + n)
+  <1>0. /\ p \in Nat /\ off \in Nat /\ n \in Nat
+        /\ rxBuf[c] \in Seq(Bytes) /\ peeked[c] \in Seq(Bytes)
+        /\ p <= Len(peeked[c]) /\ p < n /\ off + n <= Len(rxBuf[c])
+        /\ \A i \in 1..Len(peeked[c]) : peeked[c][i] = rxBuf[c][off + i]
+    BY DEF IndInv, TypeOK, C5_PeekedPrefix, AcceptStart
   <1>1. MakeFlight(engineGen, rxOff[c], n) \in FlightRecs
     BY DEF IndInv, TypeOK, MakeFlight, FlightRecs
+  <1>5. /\ frame \in Seq(Bytes) /\ Len(frame) = n
+        /\ \A i \in 1..n : frame[i] = rxBuf[c][off + i]
+    BY <1>0, PeekSegment
+  <1>6. /\ Kept(c) = p
+        /\ peeked' = [peeked EXCEPT ![c] = frame]
+        /\ acceptFlight' = [acceptFlight EXCEPT ![c] = MakeFlight(engineGen, rxOff[c], n)]
+        /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execing, execCount, intakeOpen,
+                       taking, dialing, engineAlive, engineGen, lossCount, peekOff, delivered, written>>
+    BY <1>0 DEF AcceptStart, Kept, daemonVars
   <1>2. TypeOK'
-    BY <1>1 DEF IndInv, TypeOK, AcceptStart, daemonVars
+    BY <1>1, <1>5, <1>6 DEF IndInv, TypeOK
   <1>3. C1_InboundOrder' /\ C2_OutboundOrder' /\ C3_ListenersKept'
-    BY DEF IndInv, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, AcceptStart, daemonVars
+    BY <1>6 DEF IndInv, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept
   <1>4. FlightInv'
-    BY DEF IndInv, TypeOK, FlightInv, AcceptStart, MakeFlight, daemonVars
+    BY <1>6 DEF IndInv, TypeOK, FlightInv, AcceptStart, MakeFlight, daemonVars
+  <1>7. C5_PeekedPrefix'
+    <2> SUFFICES ASSUME NEW d \in Conns
+                 PROVE  /\ peekOff'[d] <= Len(peeked'[d])
+                        /\ rxOff'[d] + Len(peeked'[d]) <= Len(rxBuf'[d])
+                        /\ \A i \in 1..Len(peeked'[d]) : peeked'[d][i] = rxBuf'[d][rxOff'[d] + i]
+      BY DEF C5_PeekedPrefix
+    <2>1. CASE d = c
+      BY <1>0, <1>5, <1>6, <2>1 DEF IndInv, TypeOK
+    <2>2. CASE d # c
+      BY <1>6, <2>2 DEF IndInv, TypeOK, C5_PeekedPrefix
+    <2> QED
+      BY <2>1, <2>2
+  <1>8. C5_NewBytes' /\ PeekInv'
+    BY <1>0, <1>5, <1>6 DEF IndInv, TypeOK, C5_NewBytes, PeekInv, MakeFlight
   <1>9. C4_HandoverHoldsTaken'
-    BY DEF IndInv, C4_HandoverHoldsTaken, AcceptStart, engineVars, daemonVars
+    BY <1>6 DEF IndInv, C4_HandoverHoldsTaken
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>9 DEF IndInv
+    BY <1>2, <1>3, <1>4, <1>7, <1>8, <1>9 DEF IndInv
 
 LEMMA StepAcceptNeedMore ==
   ASSUME IndInv, NEW c \in Conns, AcceptNeedMore(c)
   PROVE  IndInv'
-  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
-         AcceptNeedMore, NoFlight, FlightRecs, daemonVars
+  <1>1. /\ peekOff' = [peekOff EXCEPT ![c] = acceptFlight[c].len]
+        /\ acceptFlight' = [acceptFlight EXCEPT ![c] = NoFlight]
+        /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execing, execCount, intakeOpen,
+                       taking, dialing, engineAlive, engineGen, lossCount, delivered, written, peeked>>
+    BY DEF AcceptNeedMore, daemonVars
+  <1>2. acceptFlight[c].len \in Nat /\ Len(peeked[c]) = acceptFlight[c].len
+    BY DEF AcceptNeedMore, IndInv, TypeOK, FlightRecs, PeekInv
+  <1>3. TypeOK'
+    BY <1>1, <1>2 DEF IndInv, TypeOK, NoFlight, FlightRecs
+  <1>4. C1_InboundOrder' /\ C2_OutboundOrder' /\ C3_ListenersKept' /\ C4_HandoverHoldsTaken'
+    BY <1>1 DEF IndInv, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken
+  <1>7. FlightInv'
+    BY <1>1 DEF IndInv, TypeOK, FlightInv, NoFlight, FlightRecs
+  <1>5. C5_PeekedPrefix'
+    <2> SUFFICES ASSUME NEW d \in Conns
+                 PROVE  /\ peekOff'[d] <= Len(peeked'[d])
+                        /\ rxOff'[d] + Len(peeked'[d]) <= Len(rxBuf'[d])
+                        /\ \A i \in 1..Len(peeked'[d]) : peeked'[d][i] = rxBuf'[d][rxOff'[d] + i]
+      BY DEF C5_PeekedPrefix
+    <2>1. CASE d = c
+      BY <1>1, <1>2, <2>1 DEF IndInv, TypeOK, C5_PeekedPrefix
+    <2>2. CASE d # c
+      BY <1>1, <2>2 DEF IndInv, TypeOK, C5_PeekedPrefix
+    <2> QED
+      BY <2>1, <2>2
+  <1>6. C5_NewBytes' /\ PeekInv'
+    BY <1>1 DEF IndInv, TypeOK, C5_NewBytes, PeekInv, NoFlight
+  <1> QED
+    BY <1>3, <1>4, <1>5, <1>6, <1>7 DEF IndInv
 
 LEMMA StepAcceptCommit ==
-  ASSUME IndInv, NEW c \in Conns, AcceptCommit(c)
+  ASSUME IndInv, NEW c \in Conns, NEW k \in 1..MaxIn, AcceptCommit(c, k)
   PROVE  IndInv'
   <1> DEFINE off == acceptFlight[c].off
-             n == acceptFlight[c].len
+             n == k
              chunk == SubSeq(rxBuf[c], off + 1, off + n)
              newDel == delivered[c] \o chunk
   <1>1. off = rxOff[c] /\ off \in Nat /\ n \in Nat /\ off + n <= Len(rxBuf[c])
@@ -145,9 +229,18 @@ LEMMA StepAcceptCommit ==
          /\ rxOff' = [rxOff EXCEPT ![c] = off + n]
          /\ delivered' = [delivered EXCEPT ![c] = newDel]
          /\ acceptFlight' = [acceptFlight EXCEPT ![c] = NoFlight]
+         /\ peekOff' = [peekOff EXCEPT ![c] = 0]
+         /\ peeked' = [peeked EXCEPT ![c] = <<>>]
     BY DEF AcceptCommit
   <1>3. TypeOK'
-    BY <1>1, <1>2, <1>8, <1>10 DEF IndInv, TypeOK, NoFlight, FlightRecs
+    <2>1. rxOff' \in [Conns -> Nat] /\ delivered' \in [Conns -> Seq(Bytes)]
+      BY <1>1, <1>2, <1>10 DEF IndInv, TypeOK
+    <2>2. acceptFlight' \in [Conns -> FlightRecs]
+      BY <1>10 DEF IndInv, TypeOK, NoFlight, FlightRecs
+    <2>3. peekOff' \in [Conns -> Nat] /\ peeked' \in [Conns -> Seq(Bytes)]
+      BY <1>10 DEF IndInv, TypeOK
+    <2> QED
+      BY <1>8, <1>10, <2>1, <2>2, <2>3 DEF IndInv, TypeOK
   <1>4. C1_InboundOrder'
     <2> SUFFICES ASSUME NEW d \in Conns
                  PROVE  /\ rxOff'[d] <= Len(rxBuf'[d])
@@ -163,11 +256,25 @@ LEMMA StepAcceptCommit ==
   <1>5. C2_OutboundOrder' /\ C3_ListenersKept'
     BY DEF IndInv, C2_OutboundOrder, C3_ListenersKept, AcceptCommit
   <1>6. FlightInv'
-    BY DEF IndInv, TypeOK, FlightInv, AcceptCommit, NoFlight
+    BY <1>10 DEF IndInv, TypeOK, FlightInv, NoFlight
+  <1>7. C5_PeekedPrefix'
+    <2> SUFFICES ASSUME NEW d \in Conns
+                 PROVE  /\ peekOff'[d] <= Len(peeked'[d])
+                        /\ rxOff'[d] + Len(peeked'[d]) <= Len(rxBuf'[d])
+                        /\ \A i \in 1..Len(peeked'[d]) : peeked'[d][i] = rxBuf'[d][rxOff'[d] + i]
+      BY DEF C5_PeekedPrefix
+    <2>1. CASE d = c
+      BY <1>1, <1>10, <2>1 DEF IndInv, TypeOK
+    <2>2. CASE d # c
+      BY <1>10, <2>2 DEF IndInv, TypeOK, C5_PeekedPrefix
+    <2> QED
+      BY <2>1, <2>2
+  <1>11. C5_NewBytes' /\ PeekInv'
+    BY <1>10 DEF IndInv, TypeOK, C5_NewBytes, PeekInv, NoFlight
   <1>9. C4_HandoverHoldsTaken'
     BY DEF IndInv, C4_HandoverHoldsTaken, AcceptCommit, engineVars, daemonVars
   <1> QED
-    BY <1>3, <1>4, <1>5, <1>6, <1>9 DEF IndInv
+    BY <1>3, <1>4, <1>5, <1>6, <1>7, <1>9, <1>11 DEF IndInv
 
 LEMMA StepHandlerRespond ==
   ASSUME IndInv, NEW c \in Conns, NEW b \in Bytes, HandlerRespond(c, b)
@@ -193,8 +300,10 @@ LEMMA StepHandlerRespond ==
       BY <2>1, <2>2
   <1>9. C4_HandoverHoldsTaken'
     BY DEF IndInv, C4_HandoverHoldsTaken, HandlerRespond, engineVars, daemonVars
+  <1>5. C5_PeekedPrefix' /\ C5_NewBytes' /\ PeekInv'
+    BY DEF IndInv, C5_PeekedPrefix, C5_NewBytes, PeekInv, HandlerRespond, engineVars
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>9 DEF IndInv
+    BY <1>2, <1>3, <1>4, <1>5, <1>9 DEF IndInv
 
 LEMMA StepSocketWrite ==
   ASSUME IndInv, NEW c \in Conns, NEW k \in 1..MaxOut, SocketWrite(c, k)
@@ -225,49 +334,116 @@ LEMMA StepSocketWrite ==
       BY <2>1, <2>2
   <1>9. C4_HandoverHoldsTaken'
     BY DEF IndInv, C4_HandoverHoldsTaken, SocketWrite, engineVars, daemonVars
+  <1>6. C5_PeekedPrefix' /\ C5_NewBytes' /\ PeekInv'
+    BY DEF IndInv, C5_PeekedPrefix, C5_NewBytes, PeekInv, SocketWrite, engineVars
   <1> QED
-    BY <1>3, <1>4, <1>5, <1>9 DEF IndInv
+    BY <1>3, <1>4, <1>5, <1>6, <1>9 DEF IndInv
 
 LEMMA StepWriteError ==
   ASSUME IndInv, NEW c \in Conns, WriteError(c)
   PROVE  IndInv'
-  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
-         WriteError, ConnStates, NoFlight, FlightRecs
+  <1>1. /\ cstate' = [cstate EXCEPT ![c] = "closed"]
+        /\ acceptFlight' = [acceptFlight EXCEPT ![c] = NoFlight]
+        /\ peekOff' = [peekOff EXCEPT ![c] = 0]
+        /\ peeked' = [peeked EXCEPT ![c] = <<>>]
+        /\ UNCHANGED <<listeners, rxBuf, rxOff, txBuf, txOff, execing, execCount, intakeOpen, taking,
+                       dialing, engineAlive, engineGen, lossCount, delivered, written>>
+    BY DEF WriteError
+  <1>5. TypeOK'
+    BY <1>1 DEF IndInv, TypeOK, ConnStates, NoFlight, FlightRecs
+  <1>6. C1_InboundOrder' /\ C2_OutboundOrder' /\ C3_ListenersKept' /\ C4_HandoverHoldsTaken'
+    BY <1>1 DEF IndInv, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken
+  <1>7. FlightInv'
+    BY <1>1 DEF IndInv, TypeOK, FlightInv, NoFlight, FlightRecs
+  <1>2. TypeOK' /\ C1_InboundOrder' /\ C2_OutboundOrder' /\ C3_ListenersKept'
+        /\ C4_HandoverHoldsTaken' /\ FlightInv'
+    BY <1>5, <1>6, <1>7
+  <1>3. C5_PeekedPrefix'
+    <2> SUFFICES ASSUME NEW d \in Conns
+                 PROVE  /\ peekOff'[d] <= Len(peeked'[d])
+                        /\ rxOff'[d] + Len(peeked'[d]) <= Len(rxBuf'[d])
+                        /\ \A i \in 1..Len(peeked'[d]) : peeked'[d][i] = rxBuf'[d][rxOff'[d] + i]
+      BY DEF C5_PeekedPrefix
+    <2>1. CASE d = c
+      BY <1>1, <2>1 DEF IndInv, TypeOK, C1_InboundOrder
+    <2>2. CASE d # c
+      BY <1>1, <2>2 DEF IndInv, TypeOK, C5_PeekedPrefix
+    <2> QED
+      BY <2>1, <2>2
+  <1>4. C5_NewBytes' /\ PeekInv'
+    BY <1>1 DEF IndInv, TypeOK, C5_NewBytes, PeekInv, NoFlight
+  <1> QED
+    BY <1>2, <1>3, <1>4 DEF IndInv
 
 LEMMA StepCloseConn ==
   ASSUME IndInv, NEW c \in Conns, CloseConn(c)
   PROVE  IndInv'
-  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
-         CloseConn, ConnStates, NoFlight, FlightRecs
+  <1>1. /\ cstate' = [cstate EXCEPT ![c] = "closed"]
+        /\ acceptFlight' = [acceptFlight EXCEPT ![c] = NoFlight]
+        /\ peekOff' = [peekOff EXCEPT ![c] = 0]
+        /\ peeked' = [peeked EXCEPT ![c] = <<>>]
+        /\ UNCHANGED <<listeners, rxBuf, rxOff, txBuf, txOff, execing, execCount, intakeOpen, taking,
+                       dialing, engineAlive, engineGen, lossCount, delivered, written>>
+    BY DEF CloseConn
+  <1>5. TypeOK'
+    BY <1>1 DEF IndInv, TypeOK, ConnStates, NoFlight, FlightRecs
+  <1>6. C1_InboundOrder' /\ C2_OutboundOrder' /\ C3_ListenersKept' /\ C4_HandoverHoldsTaken'
+    BY <1>1 DEF IndInv, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken
+  <1>7. FlightInv'
+    BY <1>1 DEF IndInv, TypeOK, FlightInv, NoFlight, FlightRecs
+  <1>2. TypeOK' /\ C1_InboundOrder' /\ C2_OutboundOrder' /\ C3_ListenersKept'
+        /\ C4_HandoverHoldsTaken' /\ FlightInv'
+    BY <1>5, <1>6, <1>7
+  <1>3. C5_PeekedPrefix'
+    <2> SUFFICES ASSUME NEW d \in Conns
+                 PROVE  /\ peekOff'[d] <= Len(peeked'[d])
+                        /\ rxOff'[d] + Len(peeked'[d]) <= Len(rxBuf'[d])
+                        /\ \A i \in 1..Len(peeked'[d]) : peeked'[d][i] = rxBuf'[d][rxOff'[d] + i]
+      BY DEF C5_PeekedPrefix
+    <2>1. CASE d = c
+      BY <1>1, <2>1 DEF IndInv, TypeOK, C1_InboundOrder
+    <2>2. CASE d # c
+      BY <1>1, <2>2 DEF IndInv, TypeOK, C5_PeekedPrefix
+    <2> QED
+      BY <2>1, <2>2
+  <1>4. C5_NewBytes' /\ PeekInv'
+    BY <1>1 DEF IndInv, TypeOK, C5_NewBytes, PeekInv, NoFlight
+  <1> QED
+    BY <1>2, <1>3, <1>4 DEF IndInv
 
 LEMMA StepDaemonExecStart ==
   ASSUME IndInv, DaemonExecStart
   PROVE  IndInv'
   BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
+         C5_PeekedPrefix, C5_NewBytes, PeekInv,
          DaemonExecStart, engineVars
 
 LEMMA StepDaemonExecFinish ==
   ASSUME IndInv, DaemonExecFinish
   PROVE  IndInv'
   BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
+         C5_PeekedPrefix, C5_NewBytes, PeekInv,
          DaemonExecFinish, engineVars
 
 LEMMA StepDaemonExecCancel ==
   ASSUME IndInv, DaemonExecCancel
   PROVE  IndInv'
   BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
+         C5_PeekedPrefix, C5_NewBytes, PeekInv,
          DaemonExecCancel, engineVars
 
 LEMMA StepLoseEngine ==
   ASSUME IndInv, LoseEngine
   PROVE  IndInv'
   BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
+         C5_PeekedPrefix, C5_NewBytes, PeekInv,
          LoseEngine, daemonVars, NoFlight, FlightRecs
 
 LEMMA StepRestartEngine ==
   ASSUME IndInv, RestartEngine
   PROVE  IndInv'
   BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
+         C5_PeekedPrefix, C5_NewBytes, PeekInv,
          RestartEngine, daemonVars
 
 LEMMA StepHazardStale ==
@@ -288,7 +464,7 @@ THEOREM Step == IndInv /\ [Next]_vars => IndInv'
     BY <1>4, StepAcceptStart
   <1>5. CASE \E c \in Conns : AcceptNeedMore(c)
     BY <1>5, StepAcceptNeedMore
-  <1>6. CASE \E c \in Conns : AcceptCommit(c)
+  <1>6. CASE \E c \in Conns, k \in 1..MaxIn : AcceptCommit(c, k)
     BY <1>6, StepAcceptCommit
   <1>7. CASE \E c \in Conns, b \in Bytes : HandlerRespond(c, b)
     BY <1>7, StepHandlerRespond
@@ -343,8 +519,8 @@ LEMMA NextSurvival ==
     BY <1>4, PrefixSelf DEF IndInv, TypeOK, AcceptStart, daemonVars, SurvivalAction
   <1>5. CASE \E c \in Conns : AcceptNeedMore(c)
     BY <1>5, PrefixSelf DEF IndInv, TypeOK, AcceptNeedMore, daemonVars, SurvivalAction
-  <1>6. CASE \E c \in Conns : AcceptCommit(c)
-    <2> PICK c \in Conns : AcceptCommit(c)
+  <1>6. CASE \E c \in Conns, k \in 1..MaxIn : AcceptCommit(c, k)
+    <2> PICK c \in Conns, k \in 1..MaxIn : AcceptCommit(c, k)
       BY <1>6
     <2>1. execing' = execing /\ engineAlive' = engineAlive /\ rxBuf' = rxBuf /\ txBuf' = txBuf
       BY DEF AcceptCommit

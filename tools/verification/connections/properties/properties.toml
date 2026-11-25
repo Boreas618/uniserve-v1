@@ -7,7 +7,8 @@ name = "Ordered exactly-once inbound delivery"
 kind = "safety+liveness"
 statement = """Every byte read on a connection is delivered to Handler::accept in order \
 at most once (safety: C1_InboundOrder), and under fairness every received byte on an open \
-connection is eventually delivered unless the connection closes (liveness: C1_Delivered)."""
+connection eventually reaches the handler, delivered or peeked by a handler that awaits more \
+bytes, unless the connection closes (liveness: C1_Delivered)."""
 formulas = ["C1_InboundOrder", "C1_Delivered"]
 violated_by = ["SkipReadByte", "DuplicateConsume", "ResetRxOffOnLoss", "StaleAcceptCommit"]
 status = "proved_safety_checked_liveness"
@@ -41,6 +42,23 @@ daemon exec finishes and a lost engine restarts (C3_ExecFinishes, C3_EngineRecov
 formulas = ["C3_ListenersKept", "C3_Survival", "C3_ExecFinishes", "C3_EngineRecovers"]
 violated_by = ["DropConnOnExec", "DropBufOnExec", "ResetTxOffOnExec", "DropBufOnLoss", "ResetRxOffOnLoss"]
 status = "proved_safety_checked_liveness"
+assumes = ["Design", "Sizes"]
+proof = "proof/ConnectionsStep.tla"
+configurations = ["MC_Stream", "MC_Recovery", "MC_MultiRecovery", "MC_LivenessStream"]
+
+[[property]]
+id = "C5"
+file = "ConnectionsSafety.tla"
+name = "Each unread byte handed once per frame"
+kind = "safety"
+statement = """A handler that answers NeedMore keeps the bytes it peeked (peekOff), and the next \
+call offers more bytes than it peeked and hands only the segment past them: the frame a handler \
+holds is exactly the unread bytes from rxOff, the machine counts as peeked no byte the handler \
+does not hold (C5_PeekedPrefix), and every call hands at least one byte new to the handler \
+(C5_NewBytes)."""
+formulas = ["C5_PeekedPrefix", "C5_NewBytes"]
+violated_by = ["ResendPeeked", "EmptyPeek", "KeepPeekOffOnCommit", "KeepPeekOffOnLoss"]
+status = "proved"
 assumes = ["Design", "Sizes"]
 proof = "proof/ConnectionsStep.tla"
 configurations = ["MC_Stream", "MC_Recovery", "MC_MultiRecovery", "MC_LivenessStream"]

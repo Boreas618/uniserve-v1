@@ -1357,6 +1357,10 @@ struct ConnectionsDriver {
     machine: Connections,
     obs_delivered: BTreeMap<ConnId, Vec<u8>>,
     obs_written: BTreeMap<ConnId, Vec<u8>>,
+    /// What each connection's handler holds of its frame: a call's handler keeps the first
+    /// `peek_off` bytes it holds and appends the call's segment; a commit, a close and the
+    /// engine's loss drop them (`peeked` in `Connections.tla`).
+    obs_peeked: BTreeMap<ConnId, Vec<u8>>,
     closed_final: BTreeMap<ConnId, (Vec<u8>, usize, Vec<u8>, usize)>,
     lines: Vec<Json>,
     seq: usize,
@@ -1370,6 +1374,7 @@ impl ConnectionsDriver {
             machine,
             obs_delivered: BTreeMap::new(),
             obs_written: BTreeMap::new(),
+            obs_peeked: BTreeMap::new(),
             closed_final: BTreeMap::new(),
             lines: Vec::new(),
             seq: 0,
@@ -1406,8 +1411,10 @@ impl ConnectionsDriver {
         let mut tx_buf = Vec::new();
         let mut tx_off = Vec::new();
         let mut accept_flight = Vec::new();
+        let mut peek_off = Vec::new();
         let mut delivered = Vec::new();
         let mut written = Vec::new();
+        let mut peeked = Vec::new();
 
         for &c in &self.conns {
             let k = c.to_string();
@@ -1451,8 +1458,11 @@ impl ConnectionsDriver {
                 ]),
             };
             accept_flight.push((k.clone(), fl));
+            peek_off.push((k.clone(), Json::usize(self.machine.peek_off(c))));
             delivered.push((k.clone(), bytes_arr(del)));
-            written.push((k, bytes_arr(wr)));
+            written.push((k.clone(), bytes_arr(wr)));
+            let held = self.obs_peeked.get(&c).map(Vec::as_slice).unwrap_or(&[]);
+            peeked.push((k, bytes_arr(held)));
         }
 
         Json::obj(vec![
@@ -1480,24 +1490,20 @@ impl ConnectionsDriver {
             ("engine_gen", Json::Uint(self.machine.engine_gen())),
             ("loss_count", Json::Uint(self.machine.loss_count())),
             ("accept_flight", Json::Obj(accept_flight)),
+            ("peek_off", Json::Obj(peek_off)),
             ("delivered", Json::Obj(delivered)),
             ("written", Json::Obj(written)),
+            ("peeked", Json::Obj(peeked)),
         ])
     }
 
     fn apply(&mut self, input: ConnInput) -> Vec<ConnOutput> {
-        let pre_flight_len = match &input {
-            ConnInput::AcceptCommit(commit) => self
-                .machine
-                .accept_flight(commit.connection())
-                .map_or(0, |f| f.len),
-            _ => 0,
-        };
         let closing = match &input {
             ConnInput::Close { connection } => Some(*connection),
             ConnInput::WriteError(failed) => Some(failed.connection()),
             _ => None,
         };
+        let lost = matches!(input, ConnInput::LoseEngine);
         let closing_snap = closing
             .filter(|connection| self.machine.state(*connection) == ConnState::Open)
             .map(|connection| {
@@ -1568,7 +1574,6 @@ impl ConnectionsDriver {
                     ("c", Json::Uint(commit.connection())),
                     ("gen", Json::Uint(commit.generation())),
                     ("consumed", Json::usize(commit.consumed())),
-                    ("flight_len", Json::usize(pre_flight_len)),
                 ]),
             ),
             ConnInput::Respond {
@@ -1612,12 +1617,28 @@ impl ConnectionsDriver {
         let outputs = drain(&mut self.machine);
         assert!(self.machine.invariants_hold());
         let refused = outputs.iter().any(|o| matches!(o, ConnOutput::Fault(_)));
+        if !refused {
+            match &closing {
+                Some(connection) => {
+                    self.obs_peeked.remove(connection);
+                }
+                None if lost => self.obs_peeked.clear(),
+                None => {}
+            }
+        }
         for out in &outputs {
             match out {
+                ConnOutput::Call(call) => {
+                    // The handler keeps the first `peek_off` bytes it holds, then the segment.
+                    let held = self.obs_peeked.entry(call.connection()).or_default();
+                    held.truncate(call.peek_off());
+                    held.extend_from_slice(call.bytes());
+                }
                 ConnOutput::Delivered(delivered) => {
                     let entry = self.obs_delivered.entry(delivered.connection()).or_default();
                     assert_eq!(delivered.offset(), entry.len());
                     entry.extend_from_slice(delivered.bytes());
+                    self.obs_peeked.remove(&delivered.connection());
                 }
                 ConnOutput::Flushed {
                     connection,
@@ -1650,7 +1671,11 @@ impl ConnectionsDriver {
         outputs
     }
 
+    /// An exec through `snapshot` and `restore`, which `Connections.tla` states as
+    /// `DaemonExecFinish`: taken at a boundary where no handler peeked a frame, since the next
+    /// image's machine starts every frame afresh (the next image's handlers hold none of them).
     fn exec_with_snapshot_restore(&mut self) {
+        assert!(self.conns.iter().all(|&c| self.machine.peek_off(c) == 0));
         let stopped = self.apply(ConnInput::StopIntake);
         assert!(stopped.is_empty());
         let mut out = self.apply(ConnInput::DaemonExecStart);
@@ -2022,6 +2047,80 @@ fn export_connections_traces() {
     };
     write_jsonl("connections", "pos_multi_conn_interleaved", &multi_trace);
 
+    // Positive 4: a request that arrives in reads of one byte, each call handing the handler only
+    // the segment past what it peeked (C5); a call over the peeked bytes refused; reads that
+    // coalesce while the handler peeks; a lost engine's frame handed whole to the next
+    // generation; a pipelined partial commit that ends the peek; and a close that drops it.
+    let small_reads_trace = {
+        let mut drv = ConnectionsDriver::new("pos_small_reads", vec![1], vec![1, 2]);
+        drv.apply(ConnInput::Take { listener: 1 });
+        drv.apply(recorded::accept(1, 1));
+        for (at, byte) in b"GET".iter().enumerate() {
+            drv.apply(ConnInput::Read {
+                connection: 1,
+                bytes: vec![*byte],
+            });
+            drv.apply(ConnInput::AcceptStart {
+                connection: 1,
+                len: at + 1,
+            });
+            drv.apply(recorded::need_more(1, 0));
+        }
+        assert!(matches!(
+            drv.apply(ConnInput::AcceptStart {
+                connection: 1,
+                len: 3
+            })
+            .as_slice(),
+            [ConnOutput::Fault(_)]
+        ));
+        drv.apply(ConnInput::Read {
+            connection: 1,
+            bytes: b" /".to_vec(),
+        });
+        drv.apply(ConnInput::Read {
+            connection: 1,
+            bytes: b"\n".to_vec(),
+        });
+        drv.apply(ConnInput::AcceptStart {
+            connection: 1,
+            len: 6,
+        });
+        drv.apply(recorded::need_more(1, 0));
+        drv.apply(ConnInput::LoseEngine);
+        drv.apply(ConnInput::RestartEngine);
+        drv.apply(ConnInput::Read {
+            connection: 1,
+            bytes: b"G".to_vec(),
+        });
+        drv.apply(ConnInput::AcceptStart {
+            connection: 1,
+            len: 7,
+        });
+        drv.apply(recorded::commit(1, 1, 6));
+        drv.apply(ConnInput::AcceptStart {
+            connection: 1,
+            len: 1,
+        });
+        drv.apply(recorded::need_more(1, 1));
+
+        drv.apply(ConnInput::Take { listener: 1 });
+        drv.apply(recorded::accept(1, 2));
+        drv.apply(ConnInput::Read {
+            connection: 2,
+            bytes: b"P".to_vec(),
+        });
+        drv.apply(ConnInput::AcceptStart {
+            connection: 2,
+            len: 1,
+        });
+        drv.apply(recorded::need_more(2, 1));
+        drv.apply(ConnInput::Close { connection: 2 });
+        drv.apply(ConnInput::Close { connection: 1 });
+        drv.lines
+    };
+    write_jsonl("connections", "pos_small_reads", &small_reads_trace);
+
     // Negative 1: stale gen-0 AcceptCommit after LoseEngine+RestartEngine claimed accepted (C1).
     let mut neg1 = recovery_trace.clone();
     for rec in neg1.iter_mut().skip(1) {
@@ -2117,6 +2216,59 @@ fn export_connections_traces() {
             neg4,
             "neg_duplicate_consume",
             "AcceptCommit delivered bytes without advancing rx_off",
+        ),
+    );
+
+    // Negative 5: a call after `NeedMore` hands the bytes the handler peeked again, so the
+    // handler holds them twice (C5).
+    let mut neg5 = small_reads_trace.clone();
+    for rec in neg5.iter_mut().skip(1) {
+        let segment = rec.is_step("AcceptStart", false)
+            && matches!(
+                rec.get("state")
+                    .and_then(|s| s.get("peek_off"))
+                    .and_then(|p| p.get("1")),
+                Some(Json::Uint(2))
+            );
+        if segment {
+            if let Some(held) = rec
+                .get_mut("state")
+                .and_then(|s| s.get_mut("peeked"))
+                .and_then(|p| p.get_mut("1"))
+            {
+                *held = Json::Arr(b"GEGET".iter().map(|&b| Json::Uint(u64::from(b))).collect());
+            }
+            break;
+        }
+    }
+    write_jsonl(
+        "connections",
+        "neg_resend_peeked",
+        &mark_negative(
+            neg5,
+            "neg_resend_peeked",
+            "a call handed the bytes its handler peeked again",
+        ),
+    );
+
+    // Negative 6: a call over the bytes the handler already answered `NeedMore` for, which hands
+    // it nothing new, claimed accepted (C5).
+    let mut neg6 = small_reads_trace;
+    for rec in neg6.iter_mut().skip(1) {
+        if rec.is_step("AcceptStart", true) {
+            if let Some(r) = rec.get_mut("refused") {
+                *r = Json::Bool(false);
+            }
+            break;
+        }
+    }
+    write_jsonl(
+        "connections",
+        "neg_call_over_peeked",
+        &mark_negative(
+            neg6,
+            "neg_call_over_peeked",
+            "a call over bytes its handler already peeked was accepted",
         ),
     );
 

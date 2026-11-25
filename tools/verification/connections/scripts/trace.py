@@ -91,8 +91,10 @@ def format_view(conns, st):
         "acceptFlight": Fn(
             (c, flight_rec(st["accept_flight"][str(c)])) for c in conns
         ),
+        "peekOff": Fn((c, int(st["peek_off"][str(c)])) for c in conns),
         "delivered": Fn((c, tuple(st["delivered"][str(c)])) for c in conns),
         "written": Fn((c, tuple(st["written"][str(c)])) for c in conns),
+        "peeked": Fn((c, tuple(st["peeked"][str(c)])) for c in conns),
     }
 
 
@@ -159,18 +161,13 @@ def expand_step(rec, view):
                 }
             ]
         else:
-            consumed = int(args["consumed"])
-            flight_len = int(args.get("flight_len", consumed))
-            if consumed < flight_len:
-                # Pipelined partial consumption refines to:
-                # AcceptNeedMore -> AcceptStart(c, consumed) -> AcceptCommit(c).
-                acts = [
-                    {"act": "AcceptNeedMore", "c": args["c"]},
-                    {"act": "AcceptStart", "c": args["c"], "n": consumed},
-                    {"act": "AcceptCommit", "c": args["c"]},
-                ]
-            else:
-                acts = [{"act": "AcceptCommit", "c": args["c"]}]
+            acts = [
+                {
+                    "act": "AcceptCommit",
+                    "c": args["c"],
+                    "consumed": int(args["consumed"]),
+                }
+            ]
     elif act == "Respond":
         if refused:
             acts = [
