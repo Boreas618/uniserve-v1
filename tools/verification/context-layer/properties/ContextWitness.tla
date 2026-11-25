@@ -35,6 +35,15 @@ NoImported == "imported" \notin seen          \* a decode host imports positions
 NoImportCommit == "importCommit" \notin seen  \* an imported step commits, publishing what it filled
 NoImportLost == "importLost" \notin seen      \* an imported step is lost to a fault
 NoSkipped == "skipped" \notin seen            \* a request that skips reading the prefix cache starts at 0 where it would hit
+\* A step of a request with an overwritten context ran past a block boundary
+\* its kept positions do not reach (its drafts there were rejected): its
+\* commit, enabled now, crosses no boundary and takes no snapshot.
+NoDraftBoundary ==
+    ~\E r \in Requests :
+        /\ phase[r] = "running" /\ steps[r] # <<>> /\ Head(steps[r]).fwd
+        /\ Overwritten # {}
+        /\ (Head(steps[r]).top \div B) * B > Head(steps[r]).base
+        /\ (Head(steps[r]).m \div B) * B <= Head(steps[r]).base
 NoUnwritten == "unwritten" \notin seen        \* a request of `NoWrite` reaches its length holding a block it filled as its own
 
 =============================================================================

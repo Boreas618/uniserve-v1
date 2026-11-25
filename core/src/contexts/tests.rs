@@ -311,6 +311,55 @@ fn after_one_keys_cover_the_token_after_the_block() {
     assert_eq!(after_same.1.len(), 1);
 }
 
+/// The caller lists the overwritten contexts it snapshots on every commit: a step whose kept
+/// positions cross a block boundary takes their snapshots there, and one that crosses none (all
+/// its drafts past the boundary rejected, or a decode step inside a block) takes none and still
+/// commits.
+#[test]
+fn a_commit_that_crosses_no_boundary_takes_no_snapshot() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent()], 1);
+    let a = add(&mut m, 0, vec![1, 2, 3]);
+    admit_request(&mut m, a);
+    let snapshot = |landed: &Landed| landed.published.iter().any(|(c, _, _)| *c == 1);
+
+    // Positions 0..2 cross the boundary at 2: the snapshot there.
+    let top = pick(&mut m, a, 2);
+    place(&mut m, a, top);
+    forward(&mut m, a, Vec::new());
+    assert!(snapshot(&commit(&mut m, a, vec![1])));
+
+    // Bound 3 from position 2 computes through 5, past the boundary at 4, but both proposals are
+    // rejected: position 2 alone stands, no boundary is crossed, and nothing is snapshotted.
+    let top = pick(&mut m, a, 3);
+    assert_eq!(top, 5);
+    place(&mut m, a, top);
+    forward(&mut m, a, vec![9]);
+    let landed = commit(&mut m, a, vec![1]);
+    assert_eq!(landed.committed_pos, 3);
+    assert!(!snapshot(&landed));
+
+    // The next step stands through 4 and crosses the boundary there.
+    let top = pick(&mut m, a, 1);
+    place(&mut m, a, top);
+    forward(&mut m, a, vec![10]);
+    let landed = commit(&mut m, a, vec![1]);
+    assert_eq!(landed.committed_pos, 4);
+    assert!(snapshot(&landed));
+
+    // A context the caller lists must be overwritten.
+    let top = pick(&mut m, a, 1);
+    place(&mut m, a, top);
+    forward(&mut m, a, vec![11]);
+    let refused_kv = take(
+        &mut m,
+        Input::Commit {
+            request: a,
+            snapshots: vec![0],
+        },
+    );
+    assert!(refused(&refused_kv));
+}
+
 #[test]
 fn commit_keeps_only_the_positions_that_stood() {
     let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);

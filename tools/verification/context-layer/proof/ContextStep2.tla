@@ -73,7 +73,38 @@ CmSnaps(r, snaps) == {<<CmG(r), CmSnapKey(r, c), CmSnapVal(r, c)>> : c \in CmNew
 CmPubKeys(r) == {CmPubKey(r, x[1], x[2]) : x \in CmFresh(r)}
 CmSnapKeys(r, snaps) == {CmSnapKey(r, c) : c \in CmNewSnaps(r, snaps)}
 
-(* What Commit(r) does, over the operators above.                          *)
+(* The snapshots a commit takes of the contexts the base lists: those, at  *)
+(* the boundary its kept positions crossed; none when they crossed none.   *)
+CmTaken(r, listed) == IF CmBoundary(r) > 0 THEN listed ELSE {}
+
+(* What Commit(r) does, over the operators above, with the contexts the   *)
+(* base lists.                                                             *)
+LEMMA CommitListed ==
+  ASSUME NEW r \in Requests, Commit(r)
+  PROVE  /\ phase[r] = "running" /\ steps[r] # <<>> /\ CmS(r).fwd
+         /\ \E listed \in SUBSET Overwritten :
+               /\ r \notin NoWrite \/ "PublishNoWrite" \in Hazards \/ listed = {}
+               /\ shared' = shared \cup CmPubs(r) \cup CmSnaps(r, CmTaken(r, listed))
+               /\ pubs' = pubs \cup CmPubKeys(r) \cup CmSnapKeys(r, CmTaken(r, listed))
+               /\ tab' = [tab EXCEPT ![r] = IF CmDone(r) THEN Empty ELSE CmT(r, CmTaken(r, listed))]
+               /\ pval' = [pval EXCEPT ![r] = IF CmDone(r) THEN BlankTab ELSE CmPval(r, CmTaken(r, listed))]
+               /\ live' = [live EXCEPT ![r] = IF CmDone(r) THEN NoLive ELSE live[r]]
+               /\ lval' = [lval EXCEPT ![r] = IF CmDone(r) THEN NoVal ELSE lval[r]]
+         /\ phase' = [phase EXCEPT ![r] = IF CmDone(r) THEN "done" ELSE "running"]
+         /\ rec' = [rec EXCEPT ![r] = CmR2(r)]
+         /\ n' = [n EXCEPT ![r] = IF CmDone(r) THEN 0 ELSE CmKept(r)]
+         /\ steps' = [steps EXCEPT ![r] = IF CmDone(r) THEN <<>> ELSE CmRest(r)]
+         /\ ever' = ever \cup {Prefix(CmR2(r), i) : i \in 1 .. (CmM(r) + 1)}
+         /\ UNCHANGED <<grp, ver, faults, moves, preempts, forgets>>
+  BY ONLY Commit(r), Zenon
+     DEF Commit, CmS, CmRest, CmG, CmM, CmR2, CmKept, CmResv, CmWritten, CmPassed,
+         CmDropped, CmUnheld, CmFull, CmPubKey, CmDup, CmFresh, CmClear, CmReach,
+         CmBoundary, CmNewTab, CmDone, CmSnapKey, CmNewSnaps, CmT, CmPval, CmPubs,
+         CmSnapVal, CmSnaps, CmPubKeys, CmSnapKeys, CmTaken
+
+(* What Commit(r) does, over the operators above: the snapshots it takes  *)
+(* are of overwritten contexts, none when no boundary was crossed, and     *)
+(* none for a request of NoWrite.                                          *)
 LEMMA CommitAction ==
   ASSUME NEW r \in Requests, Commit(r)
   PROVE  /\ phase[r] = "running" /\ steps[r] # <<>> /\ CmS(r).fwd
@@ -92,11 +123,21 @@ LEMMA CommitAction ==
          /\ steps' = [steps EXCEPT ![r] = IF CmDone(r) THEN <<>> ELSE CmRest(r)]
          /\ ever' = ever \cup {Prefix(CmR2(r), i) : i \in 1 .. (CmM(r) + 1)}
          /\ UNCHANGED <<grp, ver, faults, moves, preempts, forgets>>
-  BY ONLY Commit(r), Zenon
-     DEF Commit, CmS, CmRest, CmG, CmM, CmR2, CmKept, CmResv, CmWritten, CmPassed,
-         CmDropped, CmUnheld, CmFull, CmPubKey, CmDup, CmFresh, CmClear, CmReach,
-         CmBoundary, CmNewTab, CmDone, CmSnapKey, CmNewSnaps, CmT, CmPval, CmPubs,
-         CmSnapVal, CmSnaps, CmPubKeys, CmSnapKeys
+  <1>1. PICK listed \in SUBSET Overwritten :
+           /\ r \notin NoWrite \/ "PublishNoWrite" \in Hazards \/ listed = {}
+           /\ shared' = shared \cup CmPubs(r) \cup CmSnaps(r, CmTaken(r, listed))
+           /\ pubs' = pubs \cup CmPubKeys(r) \cup CmSnapKeys(r, CmTaken(r, listed))
+           /\ tab' = [tab EXCEPT ![r] = IF CmDone(r) THEN Empty ELSE CmT(r, CmTaken(r, listed))]
+           /\ pval' = [pval EXCEPT ![r] = IF CmDone(r) THEN BlankTab ELSE CmPval(r, CmTaken(r, listed))]
+           /\ live' = [live EXCEPT ![r] = IF CmDone(r) THEN NoLive ELSE live[r]]
+           /\ lval' = [lval EXCEPT ![r] = IF CmDone(r) THEN NoVal ELSE lval[r]]
+    BY CommitListed
+  <1>2. /\ CmTaken(r, listed) \in SUBSET Overwritten
+        /\ CmBoundary(r) > 0 \/ CmTaken(r, listed) = {}
+        /\ r \notin NoWrite \/ "PublishNoWrite" \in Hazards \/ CmTaken(r, listed) = {}
+    BY <1>1 DEF CmTaken
+  <1> QED
+    BY <1>1, <1>2, CommitListed
 
 (* Under the design no hazard is on.                                       *)
 LEMMA CmDesign ==

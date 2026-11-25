@@ -965,7 +965,7 @@ impl Driver {
     /// `Committed` output, the keys of the cells it publishes, and whether a window dropped a
     /// cell. Recomputes TLA's `Commit` over the pre-state and checks the table it gives against
     /// the post-state's.
-    fn commit(&self, pre: &TState, post: &TState, r: usize, ctx: &str) -> (Vec<usize>, Output, Vec<(usize, usize, TKey)>, bool) {
+    fn commit(&self, pre: &TState, post: &TState, r: usize, ctx: &str) -> (Vec<usize>, Output, Vec<(usize, usize, TKey)>, bool, bool) {
         let b = self.b as i64;
         let nc = self.decls.len();
         let ni = self.ni();
@@ -1112,7 +1112,16 @@ impl Driver {
             mapped,
             released,
         };
-        (snaps, out, published, window)
+        // The contexts the driver lists: those TLA took at a crossed boundary; at none, every
+        // overwritten context, as the serving machine lists them on every commit (TLA's `listed`
+        // is any set there, its snapshots none), unless the request writes nothing.
+        let listed: Vec<usize> = if boundary == 0 && !self.no_writes[r] {
+            (0..nc).filter(|&c| !append(c)).collect()
+        } else {
+            snaps.clone()
+        };
+        let drafts = boundary == 0 && (s.top / self.b) * self.b > s.base && (0..nc).any(|c| !append(c));
+        (listed, out, published, window, drafts)
     }
 
     /// Replays one TLA step from `pre` to `post`.
@@ -1187,8 +1196,10 @@ impl Driver {
             }
             "Commit" => {
                 let (r, s) = (r.unwrap(), s.unwrap());
-                let (snapshots, want, keys, window) = self.commit(pre, post, r, ctx);
-                let snapped = !snapshots.is_empty();
+                let (snapshots, want, keys, window, drafts) = self.commit(pre, post, r, ctx);
+                let snapped = matches!(&want, Output::Committed { published, .. }
+                    if published.iter().any(|(c, _, _)| self.decls[*c].kind == Kind::Overwrite));
+                self.note("draftBoundary", drafts);
                 let s0 = &pre.steps[r][0];
                 self.note("rejected", s0.top > pre.rec[r].len() && s0.m < s0.top);
                 self.note("window", window);

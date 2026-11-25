@@ -17,7 +17,7 @@ use std::borrow::Cow;
 use engine::batch::cache::ContextPolicy;
 use engine::batch::philox::request_sampling_key;
 use engine::batch::{NewSlot, Row, StateCopy, StepMode};
-use proto::request::{GenerationRequest, SamplingParams};
+use proto::request::{FinishReason, GenerationRequest, SamplingParams};
 use storage::runtime::{Completion, Request};
 
 use crate::harness::{BLOCK, Deployment, Harness, prompt, token};
@@ -245,6 +245,12 @@ fn a_recurrent_state_is_restored_where_a_cached_prefix_ends() {
         .build();
     let first = harness.submit(token(1, 10, 3));
     harness.settle(100);
+    assert!(
+        harness.finished_with(first, FinishReason::MaxTokens),
+        "{:?}",
+        harness.events(first)
+    );
+    assert_eq!(harness.tokens(first).len(), 3);
 
     for batch in harness.batches_of(first) {
         assert!(batch.columns.state_copies.is_empty());
@@ -297,4 +303,25 @@ fn a_new_slot_starts_its_requests_history_bias_and_context() {
         assert_eq!(batch.columns.biased, [true]);
     }
     assert!(batches[1..].iter().all(|batch| batch.new_slots.is_empty()));
+}
+
+/// A model with a recurrent state decodes a request past its prompt to its length, every
+/// overwritten context snapshotted: a decode step inside a block crosses no boundary and takes no
+/// snapshot.
+#[test]
+fn a_recurrent_request_decodes_to_its_length() {
+    let mut harness = Deployment::tokens()
+        .cache(&[
+            (ContextPolicy::append(), BLOCK),
+            (ContextPolicy::overwrite(), BLOCK),
+        ])
+        .build();
+    let id = harness.submit(token(1, 10, 8));
+    harness.settle(200);
+    assert!(
+        harness.finished_with(id, FinishReason::MaxTokens),
+        "{:?}",
+        harness.events(id)
+    );
+    assert_eq!(harness.tokens(id).len(), 8);
 }
