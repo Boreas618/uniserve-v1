@@ -479,6 +479,13 @@ pub struct AdminConfig {
     /// and the port they join it at on the first host of `hosts`; bound only by a deployment
     /// of several nodes.
     pub join: u16,
+    /// The lease under which every other node runs the deployment's processes
+    /// (`crate::supervision::lease`): a node that has not had a heartbeat renewed for a third of
+    /// it ends them, and the leader takes the processes of a node it lost as ended once the
+    /// whole lease passed since it last heard the node. At least
+    /// [`crate::supervision::lease::MIN_NODE_LEASE`].
+    #[serde(with = "values::duration")]
+    pub node_lease: Duration,
 }
 
 impl Default for AdminConfig {
@@ -488,6 +495,7 @@ impl Default for AdminConfig {
             port: 0,
             uds: None,
             join: JOIN_PORT,
+            node_lease: crate::supervision::lease::DEFAULT_NODE_LEASE,
         }
     }
 }
@@ -847,6 +855,15 @@ pub fn validate(config: &Config, stated: &Stated) -> anyhow::Result<()> {
     // The daemon binds `admin_config`'s address, so an empty one fails
     // here rather than at the bind.
     let admin = &config.admin_config;
+    anyhow::ensure!(
+        admin.node_lease >= crate::supervision::lease::MIN_NODE_LEASE,
+        "`admin_config.node_lease` must be at least {:?}: a node ends its processes a third of the \
+         lease after its last renewed heartbeat and kills them {:?} later, which must leave a \
+         third of the lease before the leader takes them as ended; got {:?}",
+        crate::supervision::lease::MIN_NODE_LEASE,
+        crate::supervision::lease::MIN_NODE_LEASE / 3,
+        admin.node_lease
+    );
     match &admin.uds {
         Some(path) => anyhow::ensure!(
             !path.trim().is_empty(),

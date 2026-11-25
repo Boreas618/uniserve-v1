@@ -100,6 +100,11 @@ message Welcome {
   // The version of the engine interface the daemon serves the peer in: the newest both speak.
   // Unset, it is the hello's `oldest`, as a daemon of one version accepts it.
   uint32 version = 7;
+  // To a joining member that agreed on `LEASES` or later, the lease under which it runs the
+  // deployment's processes, in milliseconds (`admin_config.node_lease`): it sends a heartbeat
+  // every tenth of it, and once a third of it passed since it sent its last renewed heartbeat it
+  // ends every process it runs and serves no more. Zero to any other peer.
+  uint64 lease_ms = 8;
 }
 
 // Why the daemon refuses a peer's hello.
@@ -1010,7 +1015,16 @@ message ToMember {
     // A connection at the leader closed: the member ends the processes it asked for and, when it
     // was an engine's process link, the processes owned by that engine (`Released`).
     Released released = 2;
+    // The leader's renewal of the member's lease for the heartbeat it names (`Heartbeat`).
+    Renewal renewal = 3;
   }
+}
+
+// The leader renews a member's lease (`Welcome::lease_ms`) on each of its heartbeats: the member's
+// lease then runs until a third of the lease past the instant it sent that heartbeat.
+message Renewal {
+  // The heartbeat renewed, by the sequence number the member gave it.
+  uint64 sequence = 1;
 }
 
 // Whom a request is served for: the engine of a number, which owns the processes it starts and
@@ -1049,7 +1063,17 @@ message FromMember {
   oneof kind {
     Replied replied = 1;
     Exited exited = 2;
+    // The member is alive and asks for its lease to be renewed (`Renewal`).
+    Heartbeat heartbeat = 3;
   }
+}
+
+// A member's heartbeat, sent every tenth of its lease (`Welcome::lease_ms`). The leader takes the
+// instant it receives one as the last it heard of the member: once the member is lost, its
+// launches are taken as ended when the whole lease has passed since then.
+message Heartbeat {
+  // The heartbeat's sequence number, increasing from 1 over the member's connection.
+  uint64 sequence = 1;
 }
 
 // A member's reply to a forwarded request, for the asker the request named (`Forwarded`).

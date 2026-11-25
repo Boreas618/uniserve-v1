@@ -86,7 +86,7 @@ pub mod process {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, TRIAL_SERIES);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, LEASES);
 
 // NAME-PENDING: `FETCH`.
 /// The version of the engine interface in which the handler of an admin request reads the
@@ -177,6 +177,17 @@ pub const METRICS: u32 = 29;
 /// the daemon no longer sends: its trial controller judges a trial by a lost target alone, and a
 /// preparation's comparison by its default tolerance.
 pub const TRIAL_SERIES: u32 = 30;
+
+// NAME-PENDING: `LEASES`.
+/// The version of the engine interface in which a member daemon runs the deployment's processes
+/// under a lease the leader grants it (Gray and Cheriton's leases): the leader's welcome states the
+/// lease (`process::Welcome::lease_ms`), the member sends a heartbeat every tenth of it
+/// (`process::Heartbeat`), which the leader renews (`process::Renewal`), and a member a third of
+/// whose lease passed since it sent its last renewed heartbeat ends every process it runs. A
+/// lost member's launches are therefore ended once the whole lease has passed since the leader
+/// last heard it, and a stop of them is replied to as their end then. The launches of a member
+/// whose connection agreed on an earlier version stay in doubt for as long as the leader serves.
+pub const LEASES: u32 = 31;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the

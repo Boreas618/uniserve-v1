@@ -1022,6 +1022,7 @@ async fn restore(
         Some(processes.clone()),
         service,
         service_fds,
+        config.admin_config.node_lease,
     )
     .context("resuming the node's daemon service")?;
     info!(

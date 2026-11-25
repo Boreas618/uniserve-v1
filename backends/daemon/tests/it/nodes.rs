@@ -23,6 +23,11 @@ struct Deployment {
 
 impl Deployment {
     fn start() -> Self {
+        Self::under_lease(daemon::DEFAULT_NODE_LEASE)
+    }
+
+    /// The deployment whose member runs its processes under a lease of term `lease`.
+    fn under_lease(lease: std::time::Duration) -> Self {
         let directory = tempfile::tempdir().unwrap();
         // The leader's join listener, bound on a port the kernel picks; the member joins at the
         // endpoint it bound.
@@ -37,6 +42,7 @@ impl Deployment {
             dist_init_addr: Some(endpoint.clone()),
             socket: directory.path().join(format!("{host}.sock")),
             join_timeout: daemon::JOIN_TIMEOUT,
+            node_lease: lease,
             storage: storage::Settings::default(),
             image: env!("CARGO_BIN_EXE_stand-in-engine").into(),
         };
@@ -134,37 +140,162 @@ fn the_members_processes_end_with_the_leader() {
     assert!(!process.runs(), "a member's process outlived the leader");
 }
 
-/// A node whose daemon the leader lost takes the proof of its processes' end with it: its daemon
-/// may run on (a partition) or may have ended them, which the leader cannot tell, so a later stop
-/// of a launch that ran there is not replied to as proven. A launch on the leader's own node
-/// still stops with its proof.
+/// A node whose daemon the leader lost ends its processes under its lease: its daemon may run on
+/// (a partition) or may have ended them, which the leader cannot tell, until the lease the node
+/// held expired, a whole term past the leader's last hearing of it. A stop of a launch that ran
+/// there is replied to only then, naming the launch as ended. A launch on the leader's own node
+/// stops with its proof meanwhile.
 #[test]
-fn a_stop_of_a_launch_on_a_lost_node_proves_no_end() {
-    let mut deployment = Deployment::start();
+fn a_stop_of_a_launch_on_a_lost_node_proves_its_end_once_the_node_s_lease_expired() {
+    let lease = std::time::Duration::from_secs(3);
+    let mut deployment = Deployment::under_lease(lease);
     let mut engine = Engine::connect(&deployment.address);
-    engine.start(sleeper("member", "group", 1, 3));
+    let on_member = engine.start(sleeper("member", "group", 1, 3));
     let on_leader = engine.start(sleeper("leader", "other", 0, 4));
 
-    // The member's daemon goes; the leader learns of it as its connection fails, and fails what
-    // it would forward there from then on.
+    // The member's daemon goes, ending its processes; the leader learns of it as its connection
+    // fails, and fails what it would forward there from then on.
+    let lost = std::time::Instant::now();
     drop(deployment.member.take());
+    assert!(!on_member.runs());
     let refused = engine.request(request::Kind::Spawn(sleeper("member", "group", 1, 5)));
     assert!(
         !refused.error.is_empty(),
         "a spawn on the lost node started: {refused:?}"
     );
+    engine.stop("other");
+    assert!(!on_leader.runs());
 
+    // The leader last heard the member within a heartbeat (a tenth of the term) before it went.
     let stopped = engine.request(request::Kind::Stop(proto::process::Stop {
         group: "group".into(),
         generation: Some(3),
     }));
+    let waited = lost.elapsed();
+    assert_eq!(stopped.error, "", "{stopped:?}");
     assert!(
-        stopped.error.contains("whether they ended is unknown"),
-        "the stop of a launch on the lost node was replied to as proven: {stopped:?}"
+        matches!(&stopped.kind, Some(reply::Kind::Stopped(ended)) if ended.exited.contains(&3)),
+        "the stop does not name the lost node's launch as ended: {stopped:?}"
     );
+    assert!(
+        waited >= lease - lease / 10 - lease / 20,
+        "the stop was replied to {waited:?} after the node was lost, before its lease expired"
+    );
+}
 
-    engine.stop("other");
-    assert!(!on_leader.runs());
+/// A member whose leader renews none of its heartbeats ends every process it runs once a third
+/// of its lease passed since it sent the last heartbeat the leader renewed, and serves no more:
+/// a leader that cannot reach it (a partition) takes its launches as ended once the whole lease
+/// passed since it last heard it.
+#[test]
+fn a_member_whose_heartbeats_go_unrenewed_ends_its_processes() {
+    use proto::process::{
+        FromMember, Head, Owner, Renewal, ToMember, from_member, owner, to_member,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    // The leader is this test: it welcomes the member under a lease of 1.5 s, forwards it a
+    // spawn, renews its heartbeats for a while and then stops renewing them.
+    let leader = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let endpoint = leader.endpoint().clone();
+    let member = std::thread::spawn({
+        let options = DaemonOptions {
+            deployment: crate::support::DEPLOYMENT.to_owned(),
+            runtime: runtime(&directory.path().join("member")),
+            gpus: directory.path().join("member.gpus"),
+            nnodes: 2,
+            node_rank: 1,
+            host: "member".to_owned(),
+            dist_init_addr: Some(endpoint),
+            socket: directory.path().join("member.sock"),
+            join_timeout: daemon::JOIN_TIMEOUT,
+            node_lease: daemon::DEFAULT_NODE_LEASE,
+            storage: storage::Settings::default(),
+            image: env!("CARGO_BIN_EXE_stand-in-engine").into(),
+        };
+        move || Daemon::start(options, None).unwrap()
+    });
+    let mut connection = loop {
+        if let Some(connection) = leader.try_accept().unwrap() {
+            break connection;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let hello: proto::process::Hello = connection.recv_next().unwrap();
+    let version = proto::agree(hello.oldest, hello.newest, proto::ENGINE_INTERFACE).unwrap();
+    assert!(version >= proto::LEASES);
+    let lease = std::time::Duration::from_millis(1_500);
+    connection
+        .deliver(&proto::process::Welcome {
+            build: proto::BUILD.to_owned(),
+            version,
+            lease_ms: 1_500,
+            ..proto::process::Welcome::default()
+        })
+        .unwrap();
+    let member = member.join().unwrap();
+
+    connection
+        .deliver(&ToMember {
+            kind: Some(to_member::Kind::Forwarded(proto::process::Forwarded {
+                connection: None,
+                request: Some(proto::process::Request {
+                    id: 1,
+                    kind: Some(request::Kind::Spawn(sleeper("member", "group", 1, 0))),
+                }),
+                owner: Some(Owner {
+                    owner: Some(owner::Owner::Head(Head {})),
+                }),
+            })),
+        })
+        .unwrap();
+
+    // Renew every heartbeat for twice the lease, then none: the member is to end its process
+    // and stop no earlier than a third of the lease past the last renewed heartbeat's sending.
+    let renewing = std::time::Instant::now();
+    let mut process = None;
+    let mut last_renewed = None;
+    let mut beats = 0;
+    // The member closes its connection as it stops.
+    while let Ok(message) = connection.recv_next::<FromMember>() {
+        match message.kind {
+            Some(from_member::Kind::Replied(replied)) => {
+                if let Some(proto::process::Reply {
+                    kind: Some(reply::Kind::Spawned(spawned)),
+                    ..
+                }) = replied.reply
+                {
+                    process = Some(crate::support::Process::of(spawned.pid));
+                }
+            }
+            Some(from_member::Kind::Heartbeat(heartbeat)) => {
+                beats += 1;
+                if renewing.elapsed() < 2 * lease {
+                    connection
+                        .deliver(&ToMember {
+                            kind: Some(to_member::Kind::Renewal(Renewal {
+                                sequence: heartbeat.sequence,
+                            })),
+                        })
+                        .unwrap();
+                    last_renewed = Some(std::time::Instant::now());
+                }
+            }
+            _ => {}
+        }
+    }
+    let fenced = last_renewed.expect("a heartbeat was renewed").elapsed();
+    member.wait().unwrap();
+    let process = process.expect("the member started the process");
+    assert!(!process.runs(), "the member's process outlived its lease");
+    assert!(
+        beats >= 15,
+        "the member beat {beats} times in twice its lease and more"
+    );
+    assert!(
+        fenced >= lease / 3 - lease / 10 && fenced < lease,
+        "the member stopped {fenced:?} after its last renewal, outside a third of its lease"
+    );
 }
 
 #[test]
@@ -182,6 +313,7 @@ fn a_node_joins_a_running_deployment_and_the_next_engine_runs_processes_there() 
         dist_init_addr: Some(endpoint.clone()),
         socket: directory.path().join(format!("{host}.sock")),
         join_timeout: daemon::JOIN_TIMEOUT,
+        node_lease: daemon::DEFAULT_NODE_LEASE,
         storage: storage::Settings::default(),
         image: env!("CARGO_BIN_EXE_stand-in-engine").into(),
     };
