@@ -2518,6 +2518,30 @@ impl MainProcess {
         // longer compute alike with what serves.
         self.changes += 1;
         self.kept_program = None;
+        // What an earlier update left on this engine, its last command never having reached it,
+        // gives way to the newer update: a stale preparation is discarded as a rollback discards
+        // it, a trial is committed as a commit commits it (`lifecycle::superseded`).
+        match lifecycle::superseded(&mut self.update, self.updating, prepare.update) {
+            Some(lifecycle::Stale::Discard(stale)) => {
+                tracing::warn!(
+                    generation = stale,
+                    update = self.updating,
+                    next = prepare.update,
+                    "a newer update's prepare discards the generation an ended update left"
+                );
+                self.discard(stale);
+            }
+            Some(lifecycle::Stale::Commit) => {
+                tracing::warn!(
+                    generation = self.generation,
+                    update = self.updating,
+                    next = prepare.update,
+                    "a newer update's prepare commits the trial an ended update left"
+                );
+                self.commit(self.updating);
+            }
+            None => {}
+        }
         let generation = match lifecycle::prepare(self.lifecycle, &mut self.update, self.generation)
         {
             Ok(generation) => generation,

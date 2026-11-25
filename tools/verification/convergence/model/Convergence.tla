@@ -476,7 +476,12 @@ Receive(l) ==
        IN /\ cmds' = [cmds EXCEPT ![l] = Tail(@)]
           /\ IF ~Alive(l) THEN
                 UNCHANGED <<eng, reports, stream, graph, released, switching, pages>>
-             ELSE CASE m.k = "prepare" /\ e.life = "serving" /\ e.gst = "steady" ->
+             \* A prepare of a newer update than the one the engine last prepared for finds that
+             \* update ended (the daemon numbers its updates in increasing order and runs one at a
+             \* time): a generation it left preparing or prepared, whose rollback did not reach
+             \* the engine, is discarded as a rollback discards it, and the newer one prepares.
+             ELSE CASE m.k = "prepare" /\ e.life = "serving"
+                       /\ (e.gst = "steady" \/ (e.gst \in {"preparing", "prepared"} /\ m.n > e.update)) ->
                     \* The engine keeps the number of the update it prepares for, which every
                     \* report of the generation's preparation, switch and rollback echoes.
                     /\ eng' = [eng EXCEPT ![l].gst = "preparing", ![l].next = e.numbered + 1,
@@ -491,6 +496,17 @@ Receive(l) ==
                     ELSE /\ eng' = [eng EXCEPT ![l].gst = "trial"]
                          /\ Report(l, [k |-> "switched", g |-> m.g, n |-> m.n])
                          /\ UNCHANGED <<stream, graph, released, switching, pages>>
+               \* A prepare of a newer update that finds a generation on trial finds its update
+               \* committed (an update ends rolled back only once each node rolled back, exited,
+               \* or failed, and a node on trial its rollback did not reach is stopped first): the
+               \* trial is committed, as a commit commits it, and the newer update prepares.
+               [] m.k = "prepare" /\ e.life = "serving" /\ e.gst = "trial" /\ m.n > e.update ->
+                    /\ eng' = [eng EXCEPT ![l].gst = "preparing", ![l].gen = e.next,
+                                          ![l].next = e.numbered + 1, ![l].numbered = e.numbered + 1,
+                                          ![l].update = m.n]
+                    /\ IF IsHead(l) /\ "ReleaseAtSwitch" \notin Hazards
+                       THEN Job(l, [k |-> "release", g |-> e.gen]) ELSE UNCHANGED stream
+                    /\ UNCHANGED <<reports, graph, released, switching, pages>>
                [] m.k = "commit" /\ e.gst = "trial" ->
                     /\ eng' = [eng EXCEPT ![l].gst = "steady", ![l].gen = e.next, ![l].next = 0]
                     /\ IF IsHead(l) /\ "ReleaseAtSwitch" \notin Hazards

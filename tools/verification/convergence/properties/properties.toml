@@ -31,7 +31,7 @@ statement = """One batch runs one generation's graphs on every rank, on graphs t
 no batch runs a generation after a rollback of it, and no request computes on a rolled-back \
 target after the rollback ended; the earlier graphs are released only after the commit."""
 formulas = ["OneGeneration", "HeldGraphs", "NoNewAfterRollback", "ReleasedAfterCommit"]
-configurations = ["MC_Generation", "MC_GenerationWake", "MC_GenerationUndeliver", "MC_GenerationTwice", "MC_Program", "MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_ReplicasUnproven", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery"]
+configurations = ["MC_Generation", "MC_GenerationWake", "MC_GenerationUndeliver", "MC_GenerationTwice", "MC_GenerationTwiceUndeliver", "MC_Program", "MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_ReplicasUnproven", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery"]
 violated_by = ["PerRankSwitch", "RollbackPerRank", "UninstalledSwitch", "ReleaseAtSwitch", "EarlyRolledBack"]
 status = "checked"
 
@@ -59,6 +59,19 @@ reported serving, a previous engine serving again, or a replica's engine a recov
 formulas = ["RoutedStarted"]
 configurations = ["MC_Program", "MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_ReplicasUnproven", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery"]
 violated_by = ["ServeUnstarted"]
+status = "checked"
+
+[[property]]
+id = "C6"
+file = "ConvergenceSafety.tla"
+name = "An engine takes the next update"
+kind = "action"
+statement = """A serving engine that takes the prepare of an update newer than the one it last \
+prepared for begins preparing it, whatever an earlier update whose last command did not reach it \
+left preparing, prepared or on trial."""
+formulas = ["PrepareTaken"]
+configurations = ["MC_GenerationUndeliver", "MC_GenerationTwice", "MC_GenerationTwiceUndeliver", "MC_GenerationQuiet"]
+violated_by = []
 status = "checked"
 
 # The guarantees the data plane's model assumes of convergence
