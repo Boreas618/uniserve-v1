@@ -339,6 +339,11 @@ impl Layout {
         self.logits
     }
 
+    /// The rows a row column holds: the most rows of any bucket the layout holds.
+    pub(crate) const fn rows(&self) -> usize {
+        self.rows
+    }
+
     /// The bytes of the input block.
     pub(crate) const fn bytes(&self) -> u64 {
         self.bytes
@@ -410,6 +415,71 @@ impl Layout {
         block[start..start + source.len()].copy_from_slice(source);
         Ok(())
     }
+}
+
+/// Moves the step of `bucket` laid out in `block` from the slot rows of a runner of `slots`
+/// request slots onto the rows of a snapshot of slot state of `snapshot` slots
+/// (`Slots::snapshot`): row `r` of the bucket that continues a slot reads the snapshot's row `r`,
+/// and a row on no slot the snapshot's padding row, row `snapshot`. Every column that names a
+/// slot row is rewritten so: each row's slot row ([`Column::SlotRows`]), its `prepare_inputs` row
+/// ([`Column::Progress`]) and each logits row's sampling slot ([`Column::Slots`]). The page
+/// tables' rows ([`Column::TableRows`]) of a paired forward are its scratch set's and stay.
+///
+/// Returns, for each row on a slot, its slot row in the runner's tables and its row in the
+/// snapshot: the rows the snapshot copies ([`Slots::copy_rows`]).
+///
+/// # Errors
+///
+/// A block that holds no such step, a row past the snapshot's rows, or a logits row on a slot no
+/// row of the bucket continues.
+pub(crate) fn compact_slots(
+    layout: &Layout,
+    block: &mut [u8],
+    bucket: &Bucket,
+    (slots, snapshot): (u32, u32),
+) -> Result<Vec<(u32, u32)>> {
+    let rows = bucket.rows as usize;
+    if rows > snapshot as usize {
+        return Err(Error::Invalid(format!(
+            "a step of {rows} rows over a snapshot of slot state of {snapshot} rows"
+        )));
+    }
+
+    let mut moved = Vec::with_capacity(rows);
+    let mut row_of = std::collections::HashMap::with_capacity(rows);
+    let slot_rows = layout.slice_mut::<u32>(block, Column::SlotRows, rows)?;
+    for (row, slot) in slot_rows.iter_mut().enumerate() {
+        if *slot == slots {
+            *slot = snapshot;
+            continue;
+        }
+        moved.push((*slot, row as u32));
+        row_of.insert(*slot, row as u32);
+        *slot = row as u32;
+    }
+
+    let progress = layout.slice_mut::<u32>(block, Column::Progress, rows * PROGRESS_FIELDS)?;
+    for fields in progress.as_chunks_mut::<PROGRESS_FIELDS>().0 {
+        fields[0] = match fields[0] {
+            slot if slot == slots => snapshot,
+            slot => *row_of.get(&slot).ok_or_else(|| {
+                Error::Invariant(format!(
+                    "a row continues slot row {slot}, which no row holds"
+                ))
+            })?,
+        };
+    }
+
+    let logits = bucket.logits() as usize;
+    let sampler = layout.slice_mut::<u32>(block, Column::Slots, logits)?;
+    for slot in sampler.iter_mut().filter(|slot| **slot != NO_SLOT) {
+        *slot = *row_of.get(slot).ok_or_else(|| {
+            Error::Invariant(format!(
+                "a logits row samples on slot row {slot}, which no row of the step continues"
+            ))
+        })?;
+    }
+    Ok(moved)
 }
 
 /// The unsigned index a kernel reads for the scheduler's `value`: `value` itself, or `none` for
@@ -1532,6 +1602,40 @@ mod tests {
             .slice_mut::<u32>(block, column, count)
             .unwrap()
             .to_vec()
+    }
+
+    /// A detached paired forward's rows read a snapshot of slot state in the batch's row order:
+    /// row `r` on a slot reads the snapshot's row `r` wherever its slot's row lies in the
+    /// runner's tables, a row on no slot reads the snapshot's padding row, every column that
+    /// names a slot row says so, and each copied row is stated with its row in the runner's
+    /// tables.
+    #[test]
+    fn a_detached_forward_reads_its_rows_slot_state_from_the_snapshot_in_row_order() {
+        let bucket = Bucket::decode(4, false);
+        let layout = Layout::of([&bucket], (0, 0)).unwrap();
+        let mut block = vec![0xff; layout.bytes() as usize];
+        let mut columns = progress(&[1, 1, 1]);
+        // The rows continue slots 7, 2 and 5 of a runner of 8 slots.
+        columns.slots = vec![7, 2, 5];
+        fill(&layout, 8, 128, &columns, &bucket, &[], None, &mut block).unwrap();
+
+        let moved = compact_slots(&layout, &mut block, &bucket, (8, 4)).unwrap();
+
+        assert_eq!(moved, [(6, 0), (1, 1), (4, 2)]);
+        assert_eq!(read(&layout, &mut block, Column::SlotRows, 4), [0, 1, 2, 4]);
+        let laid = read(&layout, &mut block, Column::Progress, 4 * PROGRESS_FIELDS);
+        let slots: Vec<u32> = laid
+            .chunks_exact(PROGRESS_FIELDS)
+            .map(|row| row[0])
+            .collect();
+        assert_eq!(slots, [0, 1, 2, 4]);
+        assert_eq!(
+            read(&layout, &mut block, Column::Slots, 4),
+            [0, 1, 2, NO_SLOT]
+        );
+
+        // A step of more rows than the snapshot holds is refused.
+        assert!(compact_slots(&layout, &mut block, &bucket, (8, 2)).is_err());
     }
 
     /// A row of a paired forward that names no request slot owns no live block: it advances its

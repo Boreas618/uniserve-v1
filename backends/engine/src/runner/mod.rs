@@ -550,6 +550,61 @@ pub trait Runner: Forward {
         ))
     }
 
+    /// Makes what the runner's detached paired forwards compute with, apart from everything a
+    /// serving forward reads or writes, and returns their graphs ([`Graphs::detached`]): a
+    /// snapshot of slot state of a row per row of the largest bucket, an attention workspace
+    /// and content staging of their own, and the memory the copy of the rows' recurrent state
+    /// reads its frames from. Every rank calls it once, at the same point of its worker's
+    /// start, before the warm-up. `None` for a runner that computes no paired forward: one lent
+    /// no scratch page set, or a member of an expert union.
+    ///
+    /// # Errors
+    ///
+    /// What allocating the memory or making the graphs fails with.
+    fn detach(&mut self) -> Result<Option<Graphs>> {
+        Ok(None)
+    }
+
+    /// Takes the snapshot of shadow batch `batch` of the generation being prepared, whose
+    /// kernels are `kernels`, for a paired forward computed beside the serving steps
+    /// ([`Runner::detached`]): on the runner's stream, behind everything it was given and ahead
+    /// of the batch's own step, the rows' cached history is copied into the scratch set, each
+    /// state row's live recurrent state into its block of the set and each row's slot state
+    /// into the snapshot ([`Runner::detach`]); and the bytes of the input block of the paired
+    /// forward are written on the host, its rows reading the snapshot. What the forward reads
+    /// is thereby what the step finds, and nothing the serving steps write after it.
+    ///
+    /// # Errors
+    ///
+    /// The default refuses: a runner that states no scratch memory shadows nothing. A batch no
+    /// bucket holds, or a copy the driver refuses.
+    fn snapshot_shadow(
+        &mut self,
+        batch: &Batch,
+        tables: &BlockTables,
+        kernels: &Arc<ops::Generation>,
+    ) -> Result<Snapshot> {
+        let _ = (batch, tables, kernels);
+        Err(crate::error::Error::Unsupported(
+            "this runner takes no snapshot for a paired forward".to_owned(),
+        ))
+    }
+
+    /// The paired forward a snapshot of a shadow batch is computed by, over `graphs`, the
+    /// runner's detached graphs ([`Runner::detach`]): the serving shape computing with the model
+    /// of the generation being prepared (the serving one for a generation that keeps it), over
+    /// the snapshot's slot state, with the detached attention workspace and content staging.
+    ///
+    /// # Errors
+    ///
+    /// The default refuses; a runner that was not detached.
+    fn detached(&self, graphs: Graphs) -> Result<Detached> {
+        let _ = graphs;
+        Err(crate::error::Error::Unsupported(
+            "this runner computes no detached paired forward".to_owned(),
+        ))
+    }
+
     /// One step: prepare the inputs from `batch` and `tables`, run the bucket's graph, read the
     /// outputs. It returns once the device has completed the step.
     ///
@@ -725,6 +780,36 @@ impl Forward for HostForward {
     fn graphs(&self) -> &Graphs {
         &self.graphs
     }
+}
+
+/// A snapshot of a shadow batch ([`Runner::snapshot_shadow`]).
+pub enum Snapshot {
+    /// The batch pairs: the bucket its paired forward computes over, the bytes of that forward's
+    /// input block, and the event recorded on the runner's stream behind the snapshot's copies,
+    /// which the forward waits for on the device (`None` for graphs that hold no device).
+    Taken {
+        bucket: Bucket,
+        inputs: Vec<u8>,
+        taken: Option<platform::Event>,
+    },
+    /// The batch's first call's rows alone outgrow the scratch set: nothing was copied, and the
+    /// bucket's changed functions are uncompared for `reason`.
+    Unpaired { bucket: Bucket, reason: String },
+}
+
+/// The paired forward of a snapshot ([`Runner::detached`]), which a shadow thread computes.
+pub struct Detached {
+    /// The forward instance.
+    pub(crate) forward: Box<dyn Forward>,
+    /// For a generation of another model, that model and the serving one, which its compared
+    /// calls take their references from (`PackageModel::replaces`), stated on the thread that
+    /// computes them; `None` for a generation that keeps the serving model.
+    pub(crate) replaced: Option<(
+        Arc<crate::package::PackageModel>,
+        Arc<crate::package::PackageModel>,
+    )>,
+    /// The serving side's packages, whose `difference` kernel measures every pair.
+    pub(crate) judge: Arc<dyn ops::Packages>,
 }
 
 /// A rehearsal instance's own device storage when `graphs` rehearses, or the runner's shared

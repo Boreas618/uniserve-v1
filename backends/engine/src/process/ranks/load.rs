@@ -784,7 +784,10 @@ fn load_rank(
     model_runner: ModelRunner,
     host: HostGroup,
     union: Option<(HostGroup, Members)>,
-    (meets, step_barrier): (Vec<Option<Meet>>, Option<Arc<ops::collective::StepBarrier>>),
+    (meets, step_barrier): (
+        Vec<Option<Meetings>>,
+        Option<Arc<ops::collective::StepBarrier>>,
+    ),
     (backing, profilers, profile_role, mut room_guard): (
         Backing<'_>,
         usize,
@@ -1150,6 +1153,16 @@ fn load_rank(
         let staging = StepRunner::content_bytes(&meta_config, model.as_ref())?;
         regions.push(("content staging", staging));
     }
+    // A runner outside an expert union holds what its detached paired forwards compute with
+    // from its worker's start (`Runner::detach`), part of the rank's standing update room.
+    if union.is_none() {
+        let detached = StepRunner::detachment_bytes(
+            &meta_config,
+            model.as_ref(),
+            (crate::memory::pool::ATTENTION_WORKSPACE_BYTES, has_content),
+        )?;
+        regions.push(("detached paired forwards", detached));
+    }
     // Only a member of the expert union holds a transport.
     let transport = match &union {
         Some((.., multiprocessors)) => {
@@ -1364,13 +1377,19 @@ pub(super) fn join_hook(targets: Members, place: usize) -> JoinHook {
 /// states the split alone, which the runner's graphs take ([`Graphs::set_group`]).
 ///
 /// `meet` is how the group's ranks in this process meet before each collective launch outside a
-/// capture (`ops::Group::with_meet`, [`meetings`]); `None` for a group that does not meet.
+/// capture (`ops::Group::with_meet`, [`meetings`]), and how the ranks of the group apart from it
+/// meet; `None` for a group that does not meet.
+///
+/// The group is made with the group apart from it (`ops::Group::split_apart`): a communicator
+/// of the same members split from its own, through which the detached paired forwards of a
+/// generation update issue their collectives (`ops::Context::apart`). The split is collective,
+/// as the communicator's making is, and every rank makes it right after its communicator.
 pub(super) fn group_over(
     host: &HostGroup,
     device: DeviceId,
     collective: &Collective,
     communicates: bool,
-    meet: Option<Meet>,
+    meet: Option<Meetings>,
     step_barrier: Option<Arc<ops::collective::StepBarrier>>,
 ) -> Result<Option<Arc<ops::Group>>> {
     let communicator = communicator_over(host, device, collective, communicates)?;
@@ -1378,7 +1397,13 @@ pub(super) fn group_over(
     communicator
         .map(|communicator| {
             let mut group = ops::Group::new(communicator)?;
-            if let Some(meet) = meet {
+            let (serving, apart) = match meet {
+                Some((serving, apart)) => (Some(serving), Some(apart)),
+                None => (None, None),
+            };
+            let apart = group.split_apart(apart)?;
+            group = group.with_apart(apart);
+            if let Some(meet) = serving {
                 group = group.with_meet(meet);
             }
             if let Some(barrier) = step_barrier {
@@ -1423,10 +1448,16 @@ fn step_barriers(
     Ok(barriers)
 }
 
-/// Per rank of `model_runners`, this process's, in their order: the host meeting of each of its
-/// collective groups that meets, in the order of [`meeting_groups`], which the rank's group of
-/// that kind takes (`ops::Group::with_meet`). A meeting is a barrier of the group's ranks in this
-/// process, shared by them; a group with no other rank here meets no one (`None`).
+/// The host meetings of one collective group of a rank ([`meetings`]): its own, and the one of
+/// the group apart from it.
+type Meetings = (Meet, Meet);
+
+/// Per rank of `model_runners`, this process's, in their order: the host meetings of each of its
+/// collective groups that meets, in the order of [`meeting_groups`]: the one the rank's group of
+/// that kind takes (`ops::Group::with_meet`) and the one the group apart from it takes, which
+/// the shadow threads' detached paired forwards issue through (`ops::Group::split_apart`). A
+/// meeting is a barrier of the group's ranks in this process, shared by them; a group with no
+/// other rank here meets no one (`None`).
 ///
 /// A group meets when one of its ranks' threads can need the process while a peer's device
 /// waits in an eager collective launch (`ops::collective`): a pipeline's stages, whose thread
@@ -1435,13 +1466,13 @@ fn step_barriers(
 /// # Errors
 ///
 /// As [`meeting_groups`].
-fn meetings(model_runners: &[ModelRunner]) -> Result<Vec<Vec<Option<Meet>>>> {
+fn meetings(model_runners: &[ModelRunner]) -> Result<Vec<Vec<Option<Meetings>>>> {
     let groups = model_runners
         .iter()
         .map(meeting_groups)
         .collect::<Result<Vec<_>>>()?;
 
-    let mut meetings: Vec<Vec<Option<Meet>>> =
+    let mut meetings: Vec<Vec<Option<Meetings>>> =
         groups.iter().map(|own| vec![None; own.len()]).collect();
     for (index, own) in groups.iter().enumerate() {
         for (kind, group) in own.iter().enumerate() {
@@ -1456,13 +1487,16 @@ fn meetings(model_runners: &[ModelRunner]) -> Result<Vec<Vec<Option<Meet>>>> {
                 continue;
             }
 
-            let barrier = Arc::new(Barrier::new(local.len()));
-            let meet: Meet = Arc::new(move || {
-                barrier.wait();
-                Ok(())
-            });
+            let meeting = || -> Meet {
+                let barrier = Arc::new(Barrier::new(local.len()));
+                Arc::new(move || {
+                    barrier.wait();
+                    Ok(())
+                })
+            };
+            let (serving, apart) = (meeting(), meeting());
             for member in local {
-                meetings[member][kind] = Some(Arc::clone(&meet));
+                meetings[member][kind] = Some((Arc::clone(&serving), Arc::clone(&apart)));
             }
         }
     }

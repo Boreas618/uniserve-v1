@@ -38,7 +38,7 @@
 //! into shadow outputs carved from the runner's shadow region (`ops::comparison`), the reference into the
 //! real tensors. Each call is compared as soon as both sides ran it: its pairs are copied to
 //! page-locked host memory right behind the reference, before any later launch writes over the
-//! real tensors, and compared there (`Graphs::compare`). The region therefore holds one call's
+//! real tensors, and compared there (`Graphs::compare_detached`). The region therefore holds one call's
 //! shadow outputs at a time: the tensors the call writes (`ops::Args::written`), each from an
 //! `ops::allocator::ALIGNMENT` boundary.
 //!

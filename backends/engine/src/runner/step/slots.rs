@@ -436,6 +436,18 @@ impl Slots {
         })
     }
 
+    /// The bytes of device memory the tables take; zero for tables that hold no device.
+    pub(crate) fn bytes_held(&self) -> usize {
+        self.device
+            .as_ref()
+            .map_or(0, |device| device.storage.bytes())
+    }
+
+    /// The request slots the tables hold a row of: a snapshot's rows ([`Slots::snapshot`]).
+    pub(crate) const fn count(&self) -> u32 {
+        self.slots
+    }
+
     /// The count table, `[slots, vocabulary]` I32.
     pub(crate) const fn counts(&self) -> &Tensor {
         &self.tables.counts
@@ -484,6 +496,107 @@ impl Slots {
     /// `None` for a runner whose model reads no token ids.
     pub(crate) fn context(&self) -> Option<&Tensor> {
         self.context.as_ref().map(|(table, _)| table)
+    }
+
+    /// The slot state a detached paired forward reads in place of these tables: tables of one
+    /// slot per row of the runner's largest bucket (`rows`), each with its padding row, over
+    /// device memory of their own on the same stream, zeroed. A paired forward of a batch reads
+    /// its rows' slots at rows `0, 1, …` of the snapshot, in the batch's row order, which
+    /// [`Slots::copy_rows`] fills from these tables before the forward is handed off.
+    ///
+    /// The snapshot is part of the rank's standing update room: it is made when the worker
+    /// starts and held for as long as the runner (`docs/configuration.md`, `kv_cache_config`).
+    ///
+    /// # Errors
+    ///
+    /// The driver's refusal of the allocation or of the fill.
+    pub(crate) fn snapshot(&self) -> Result<Self> {
+        let stream = self.device.as_ref().map(|device| device.stream.clone());
+        let history = self.context.as_ref().map(|(_, history)| *history);
+
+        Self::new(
+            stream,
+            self.rows,
+            self.vocabulary,
+            self.rows,
+            self.width,
+            history,
+        )
+    }
+
+    /// Copies, on the runner's stream, the slot state a paired forward reads into `snapshot`
+    /// ([`Slots::snapshot`]): for each `(slot_row, row)` of `rows`, every table's row `slot_row`
+    /// into the snapshot's row `row`, and the head `bans` rows of the ban masks as they stand.
+    /// The copies follow what the stream was given before them and precede what it is given
+    /// after, so the snapshot holds the state the next step on the stream finds, whatever that
+    /// step writes.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a row past either value's tables or more ban rows than the
+    /// snapshot holds; the driver's refusal of the copies.
+    pub(crate) fn copy_rows(
+        &self,
+        snapshot: &Self,
+        rows: &[(u32, u32)],
+        bans: usize,
+    ) -> Result<()> {
+        let (Some(device), Some(into)) = (&self.device, &snapshot.device) else {
+            return Ok(());
+        };
+        if bans > snapshot.rows as usize
+            || rows
+                .iter()
+                .any(|&(slot, row)| slot >= self.slots || row >= snapshot.slots)
+        {
+            return Err(Error::Invalid(format!(
+                "a snapshot of {} rows and {bans} ban rows of slot state, for a snapshot of {} \
+                 slots",
+                rows.len(),
+                snapshot.slots
+            )));
+        }
+
+        let history = self.context.as_ref().map(|(_, history)| *history);
+        let extents = (
+            self.slots as usize,
+            self.vocabulary as usize,
+            self.rows as usize,
+            self.width as usize,
+        );
+        let mut batch = platform::CopyBatch::new(platform::SourceOrder::Stream);
+        for table in Table::iter() {
+            let (shape, dtype) = table.shape(extents, history);
+            let Some(&held) = shape.dims().first() else {
+                continue;
+            };
+            if held == 0 {
+                continue;
+            }
+            let element = if dtype == DType::U8 { 1 } else { 4 };
+            let row_bytes = shape.elem_count() / held * element;
+            let (from, to) = (device.address(table), into.address(table));
+
+            match table {
+                // The ban masks are the step's, by logits row: the head rows as they stand.
+                Table::Bans if bans > 0 => batch.push(to, from, bans * row_bytes),
+                Table::Bans => {}
+                _ => {
+                    for &(slot, row) in rows {
+                        batch.push(
+                            to + u64::from(row) * row_bytes as u64,
+                            from + u64::from(slot) * row_bytes as u64,
+                            row_bytes,
+                        );
+                    }
+                }
+            }
+        }
+
+        // SAFETY: every source is a row of this value's tables and every destination a row of
+        // the snapshot's, both bounded above; the sources are read in stream order.
+        unsafe { batch.submit(&device.stream) }?;
+        Ok(())
     }
 
     /// Begins a step's writes into a staging turn no copy in flight reads.
@@ -778,5 +891,104 @@ impl Slots {
         // caller addresses by a slot the table holds.
         unsafe { platform::memset_d32(destination, 0, words as usize, &device.stream) }?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use platform::DeviceId;
+
+    /// `bytes` bytes at `address` of the stream's device, once the stream passed what it was
+    /// given before.
+    fn read(stream: &Stream, address: u64, bytes: usize) -> Vec<u8> {
+        let host = PinnedBuffer::new(stream.device(), bytes).unwrap();
+        // SAFETY: the host buffer holds `bytes`, and the stream is waited for before it is read.
+        unsafe { platform::memcpy_async(host.address(), address, bytes, stream) }.unwrap();
+        stream.synchronize().unwrap();
+        // SAFETY: the copy into the buffer completed.
+        let held = unsafe { host.as_slice() };
+        held[..bytes].to_vec()
+    }
+
+    /// A snapshot holds, in the batch's row order, every table's rows the copies name as the
+    /// stream found them when the copies ran, the head ban rows as they stood, and a clear
+    /// padding row; nothing the stream writes into the runner's tables after the copies reaches
+    /// it. That is what a detached paired forward reads while the serving steps advance the
+    /// tables.
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn a_snapshot_holds_the_rows_the_step_found_and_none_of_the_later_writes() {
+        let stream = Stream::new(DeviceId(0)).unwrap();
+        let history = TokenHistory { width: 3, fill: 0 };
+        let (slots, vocabulary, rows, width) = (6, 40, 4, 2);
+        let live = Slots::new(
+            Some(stream.clone()),
+            slots,
+            vocabulary,
+            rows,
+            width,
+            Some(history),
+        )
+        .unwrap();
+        let device = live.device.as_ref().unwrap();
+        let (_, bytes) = offsets(&shapes(slots, vocabulary, rows, width, Some(history)));
+        let bytes = bytes as usize;
+
+        // Every byte of the runner's tables holds its own pattern before the copies, ...
+        let pattern: Vec<u8> = (0..bytes).map(|byte| (byte % 251) as u8 + 1).collect();
+        let staged = PinnedBuffer::new(stream.device(), bytes).unwrap();
+        // SAFETY: the staging holds `bytes`, copied before the stream reads it, and outlives the
+        // test's waits.
+        unsafe {
+            std::ptr::copy_nonoverlapping(pattern.as_ptr(), staged.as_ptr(), bytes);
+            platform::memcpy_async(device.storage.address(), staged.address(), bytes, &stream)
+                .unwrap();
+        }
+        let snapshot = live.snapshot().unwrap();
+        live.copy_rows(&snapshot, &[(4, 0), (1, 1), (5, 2)], 3)
+            .unwrap();
+        // ... and is overwritten right after them.
+        // SAFETY: the range is the tables' memory, which the value keeps.
+        unsafe { platform::memset_d8(device.storage.address(), 0, bytes, &stream) }.unwrap();
+        stream.synchronize().unwrap();
+
+        let into = snapshot.device.as_ref().unwrap();
+        let extents = |held: u32| {
+            (
+                held as usize,
+                vocabulary as usize,
+                rows as usize,
+                width as usize,
+            )
+        };
+        for table in Table::iter() {
+            let (shape, dtype) = table.shape(extents(slots), Some(history));
+            let (copied, _) = table.shape(extents(snapshot.count()), Some(history));
+            let element = if dtype == DType::U8 { 1 } else { 4 };
+            let row = shape.elem_count() / shape.dims()[0] * element;
+            let held = read(&stream, into.address(table), copied.elem_count() * element);
+            let source = |slot: usize| {
+                let start = device.offsets[table as usize] as usize + slot * row;
+                &pattern[start..start + row]
+            };
+
+            match table {
+                Table::Bans => assert_eq!(
+                    held[..3 * row],
+                    pattern[device.offsets[table as usize] as usize..][..3 * row]
+                ),
+                _ => {
+                    for (slot, at) in [(4, 0), (1, 1), (5, 2)] {
+                        assert_eq!(&held[at * row..(at + 1) * row], source(slot), "{table:?}");
+                    }
+                    // A table with a padding row holds it clear.
+                    if copied.dims()[0] > snapshot.count() as usize {
+                        let padding = snapshot.count() as usize * row;
+                        assert!(held[padding..padding + row].iter().all(|byte| *byte == 0));
+                    }
+                }
+            }
+        }
     }
 }

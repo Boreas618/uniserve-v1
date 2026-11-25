@@ -60,6 +60,13 @@
 //! answered with its output as any batch is, and a paired forward's refused comparison is
 //! surfaced only once the forward ended, so every rank makes the same launches either way.
 //!
+//! A rank takes a shadow batch's snapshot ahead of the batch's own step and computes its paired
+//! forward on its worker's shadow thread, beside the steps after it (`worker::shadow`): the
+//! shadow batch's submission completes once the forward ended, which each group's shadow waiter
+//! waits for apart from the group's waiter, so no output of a later batch waits behind it. A
+//! group's ranks compute one paired forward at a time over their scratch set and snapshot: no
+//! batch of a group is shadowed while one of its shadow batches is in flight.
+//!
 //! A scheduler with no running request hands the pass no batch, and one whose running requests
 //! form no progress batch while the pass is open hands it prompts alone: the control thread
 //! bounds the pass (`process::generation::shadow`) and at the bound closes it on the batches it
@@ -163,12 +170,27 @@ impl WorkerExecutor {
         };
         for &group in groups {
             let (waits, waiting) = crossbeam_channel::unbounded();
+            let (shadows, shadowing) = crossbeam_channel::unbounded();
             let inbox = inbox.clone();
-            let shadow = Arc::clone(&built.shadow);
+            let passed = Arc::clone(&built.shadow);
+
+            // A shadow batch's submission completes once its paired forward ended, beside the
+            // steps after it: its own thread waits for it, so no output of a later batch waits
+            // behind it.
+            let thread = std::thread::Builder::new()
+                .name(format!("group-{}-shadows", group.0))
+                .spawn(move || ended(group, &shadowing, &passed))
+                .map_err(|error| {
+                    Error::Executor(format!(
+                        "the shadow waiter of worker group {} did not start: {error}",
+                        group.0
+                    ))
+                })?;
+            built.threads.push(thread);
 
             let thread = std::thread::Builder::new()
                 .name(format!("group-{}", group.0))
-                .spawn(move || wait(group, &waiting, &inbox, &shadow))
+                .spawn(move || wait(group, &waiting, &inbox, &shadows))
                 .map_err(|error| {
                     Error::Executor(format!(
                         "the waiter of worker group {} did not start: {error}",
@@ -294,7 +316,12 @@ impl Drop for WorkerExecutor {
 /// they were passed and sends the scheduler what each returns ([`Wait`]), until its channel is
 /// closed and empty. A map or a stamp that failed is sent as `Message::Failed`, and the
 /// scheduler stops on it.
-fn wait(group: GroupId, waits: &Receiver<Wait>, inbox: &Sender<Message>, shadow: &Mutex<Shadow>) {
+fn wait(
+    group: GroupId,
+    waits: &Receiver<Wait>,
+    inbox: &Sender<Message>,
+    shadows: &Sender<(u64, crate::worker::Result<Submission>)>,
+) {
     // A scheduler that stopped reads nothing more: what it is sent then is dropped.
     for wait in waits {
         match wait {
@@ -313,15 +340,8 @@ fn wait(group: GroupId, waits: &Receiver<Wait>, inbox: &Sender<Message>, shadow:
             }
 
             Wait::Shadow(pass, submission) => {
-                let result = returned(submission)
-                    .map(|_| ())
-                    .map_err(|(failure, _)| failure);
-                if pass == TRIAL_PASS
-                    && let Err(failure) = &result
-                {
-                    tracing::warn!(group = group.0, %failure, "a trial's paired batch failed");
-                }
-                lock(shadow).ended(pass, result);
+                // The group's shadow waiter ends it; it closes once this waiter ended.
+                let _ = shadows.send((pass, submission));
             }
 
             Wait::Map(id, submission) => {
@@ -350,6 +370,27 @@ fn wait(group: GroupId, waits: &Receiver<Wait>, inbox: &Sender<Message>, shadow:
                 }
             },
         }
+    }
+}
+
+/// The shadow waiter of worker group `group`: waits for each shadow batch's submission in the
+/// order the group's waiter passes them, and tells the pass how it ended ([`Shadow::ended`]),
+/// until the waiter ended and the channel is empty.
+fn ended(
+    group: GroupId,
+    shadows: &Receiver<(u64, crate::worker::Result<Submission>)>,
+    shadow: &Mutex<Shadow>,
+) {
+    for (pass, submission) in shadows {
+        let result = returned(submission)
+            .map(|_| ())
+            .map_err(|(failure, _)| failure);
+        if pass == TRIAL_PASS
+            && let Err(failure) = &result
+        {
+            tracing::warn!(group = group.0, %failure, "a trial's paired batch failed");
+        }
+        lock(shadow).ended(group, pass, result);
     }
 }
 
@@ -420,6 +461,10 @@ pub struct Shadow {
     progresses: bool,
     /// The open pass's first failure.
     failure: Option<String>,
+    /// The groups a shadow batch of which is in flight, of a pass or a trial: their ranks
+    /// compute one paired forward at a time over their scratch set and snapshot
+    /// (`worker::shadow`), so no other batch of the group is shadowed until it ended.
+    busy: HashSet<GroupId>,
 }
 
 impl Shadow {
@@ -527,10 +572,11 @@ impl Shadow {
             let due = last
                 .get(&batch.group)
                 .is_none_or(|at| at.elapsed() >= TRIAL_PERIOD);
-            if !(judged && due && pairs) {
+            if !(judged && due && pairs) || self.busy.contains(&batch.group) {
                 return None;
             }
             last.insert(batch.group, Instant::now());
+            self.busy.insert(batch.group);
             return Some((TRIAL_PASS, batch.clone()));
         }
 
@@ -540,11 +586,13 @@ impl Shadow {
         // again: the pass waits for a batch of another shape.
         if !pairs
             || barren(&batch.shape)
+            || self.busy.contains(&batch.group)
             || !self.shadowed.insert((batch.group, batch.shape.clone()))
         {
             return None;
         }
 
+        self.busy.insert(batch.group);
         self.in_flight += 1;
         self.progressed |= batch.shape.mode.progress;
         let mut shadow = batch.clone();
@@ -552,11 +600,13 @@ impl Shadow {
         Some((self.passes, shadow))
     }
 
-    /// A shadow batch of pass `pass` ended with `result`. The pass closes and responds once none
+    /// A shadow batch of pass `pass` of `group` ended with `result`: the group may be shadowed
+    /// again. The pass closes and responds once none
     /// of its shadow batches is in flight and it has paired a progress batch, failed, or serves
     /// a scheduler that has never handed a progress batch ([`Shadow::open`]). A shadow batch of a
     /// pass that was ended or replaced changes nothing.
-    fn ended(&mut self, pass: u64, result: Result<(), String>) {
+    fn ended(&mut self, group: GroupId, pass: u64, result: Result<(), String>) {
+        self.busy.remove(&group);
         if self.pass.is_none() || pass != self.passes {
             return;
         }

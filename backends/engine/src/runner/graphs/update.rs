@@ -20,6 +20,35 @@ use super::load::Counters;
 use super::{Axes, Bucket, Copies, Costs, Graphs, Recorded, Table};
 use crate::error::{Error, Result};
 
+/// The rehearsal region of a runner's standing update room (`docs/configuration.md`): device
+/// memory as large as the runner's region, which a rehearsal of a bucket on the capture thread
+/// ([`Graphs::rehearse`]) and a detached paired forward on the shadow thread
+/// ([`Graphs::compare_detached`]) each compute in, its input tensors at its start and its
+/// allocations after them. Each takes the lease for its whole use and returns it only once the
+/// device passed what it issued there, so the two never compute in it at once.
+pub(crate) struct RehearsalRegion {
+    pub(super) memory: DeviceAllocation,
+    pub(super) lease: std::sync::Mutex<()>,
+}
+
+impl RehearsalRegion {
+    /// A region of `bytes` bytes of `device`'s memory.
+    pub(super) fn new(device: platform::DeviceId, bytes: usize) -> Result<Self> {
+        Ok(Self {
+            memory: DeviceAllocation::linear(device, bytes)?,
+            lease: std::sync::Mutex::new(()),
+        })
+    }
+
+    /// The region's memory as a device range.
+    pub(super) fn range(&self) -> DeviceRange {
+        DeviceRange::new(
+            platform::DevicePtr::from_address(self.memory.address()),
+            self.memory.len(),
+        )
+    }
+}
+
 /// The device side of a runner's graphs.
 pub(super) struct Cuda {
     pub(super) stream: Stream,
@@ -35,12 +64,12 @@ pub(super) struct Cuda {
     /// Recorded on the stream behind each replay and eager forward: what a reader of the
     /// outputs waits on.
     pub(super) done: Event,
-    /// The device memory rehearsals of these graphs' buckets run in, a region as large as the
-    /// runner's: made by the first [`Graphs::rehearsal`] of the graphs and shared by every
-    /// rehearsal's graphs made from them, which rehearse one at a time on the capture thread.
-    /// Held for as long as any of them, so no generation allocates or releases it beside the
-    /// serving graphs. `None` until the first rehearsal's graphs are made.
-    pub(super) rehearsal: RefCell<Option<Arc<DeviceAllocation>>>,
+    /// The device memory rehearsals of these graphs' buckets and the runner's detached paired
+    /// forwards run in, a region as large as the runner's: made by the first
+    /// [`Graphs::rehearsal`] or [`Graphs::detached`] of the graphs and shared by every graphs
+    /// made from them so. Held for as long as any of them, so no generation allocates or
+    /// releases it beside the serving graphs. `None` until the first such graphs are made.
+    pub(super) rehearsal: RefCell<Option<Arc<RehearsalRegion>>>,
     /// The runner's expert load, which the launching context lends its forwards, once it was
     /// given its routed layers ([`Graphs::set_expert_load`]).
     pub(super) load: RefCell<Option<Counters>>,
@@ -121,16 +150,16 @@ pub(super) enum Prepared {
     /// The bucket's inputs, in this slot of the input buffer, for the graph of the generation
     /// of this number (`None` for an eager forward), with the leading column bytes to copy.
     Inputs(Bucket, usize, Option<u64>, u64),
-    /// A paired forward of the bucket that its runner prepared no inputs for, with the reason:
-    /// it runs nothing, and the operator it was to compare is reported uncompared.
-    Unpaired(Bucket, String),
+    /// A paired forward of the bucket that its runner prepared no inputs for: it runs nothing
+    /// (`Graphs::agreement` judges no step of it).
+    Unpaired(Bucket),
 }
 
 impl Prepared {
     /// The bucket the step is of.
     pub(super) const fn bucket(&self) -> &Bucket {
         match self {
-            Self::Inputs(bucket, _, _, _) | Self::Unpaired(bucket, _) => bucket,
+            Self::Inputs(bucket, _, _, _) | Self::Unpaired(bucket) => bucket,
         }
     }
 }
@@ -601,7 +630,7 @@ impl Graphs {
     /// generation captures the runner's graphs for another shape of it (`Runner::reshape`): no
     /// bucket of these graphs is examined, since the shape's graphs are captured for graphs of
     /// their own ([`Graphs::over`]), and a paired forward of a bucket of these graphs compares
-    /// each function the generation changes with the serving one ([`Graphs::compare`]). The
+    /// each function the generation changes with the serving one ([`Graphs::compare_detached`]). The
     /// preparation ends with [`Graphs::rollback`] of `next`, at the switch to the shape as when
     /// the generation is given back. Beginning runs no forward.
     ///

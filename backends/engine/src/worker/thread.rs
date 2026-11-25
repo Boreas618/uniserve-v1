@@ -15,6 +15,7 @@ use storage::runtime::{Request, RequestId};
 use super::capture::{self, Capturer, Key, Readiness, Work};
 use super::completion::{Status, Waker, add_stamp};
 use super::queue::{Entry, Queue};
+use super::shadow::{Pairing, Shadows};
 use super::{
     COUNT_PERIOD, Change, Counters, Error, Fault, Job, MODEL_FORWARD, PassGate, PassGuard,
     Profiled, Reshape, Result, Sequences, Started, admitted, alone, empty, forwards,
@@ -60,6 +61,12 @@ pub(super) struct Thread {
     /// (`Runner::reference`), made when the worker starts and refilled as each forward ends
     /// (`Forward::into_graphs`), so a pair makes and destroys no stream or event on this thread.
     free_lists: Vec<Vec<crate::runner::graphs::Graphs>>,
+    /// The thread that computes the paired forwards of shadow batches beside the serving steps.
+    shadows: Shadows,
+    /// Each runner's detached graphs (`Runner::detach`), `None` for a runner that computes no
+    /// paired forward and while one of its paired forwards is in flight on the shadow thread,
+    /// which holds them until the forward's outcome returns them.
+    detached: Vec<Option<crate::runner::graphs::Graphs>>,
     /// The functions the generation being prepared changes ([`Reshape`]): what its paired
     /// forwards compare, when it changes the model.
     compared: Vec<String>,
@@ -110,6 +117,7 @@ impl Thread {
         comparison_diffs: Arc<Mutex<Vec<f64>>>,
         (paired, barren): (Arc<AtomicU64>, Arc<Mutex<HashSet<Shape>>>),
         free_lists: Vec<Vec<crate::runner::graphs::Graphs>>,
+        (shadows, detached): (Shadows, Vec<Option<crate::runner::graphs::Graphs>>),
         fault: Arc<Fault>,
         tables: BlockTables,
         sequences: Arc<Sequences>,
@@ -130,6 +138,8 @@ impl Thread {
             paired,
             barren,
             free_lists,
+            shadows,
+            detached,
             compared: Vec::new(),
             sticky: None,
             fault,
@@ -297,6 +307,9 @@ impl Thread {
             mut runners,
             groups,
             capturer,
+            shadows,
+            detached,
+            free_lists,
             sticky,
             ..
         } = self;
@@ -309,7 +322,11 @@ impl Thread {
             .collect();
 
         // The capture thread's instances hold groups beside the runners' and the graphs they
-        // captured; the runners hold the graphs that serve.
+        // captured; the shadow thread and the detached graphs hold the groups apart from them;
+        // the runners hold the graphs that serve.
+        drop(shadows);
+        drop(detached);
+        drop(free_lists);
         drop(capturer);
         drop(runners);
 
@@ -454,11 +471,44 @@ impl Thread {
                 }
                 Ok(done)
             }
-            Job::Shadow { batch, .. } => {
+            Job::Shadow { batch, sequence } => {
                 for gate in self.pending_passes.drain(..) {
                     gate.wait();
                 }
-                self.shadow(&batch)?;
+                // A paired forward the shadow thread computes leaves the batch's remainder to
+                // wait for it.
+                match self.shadow(&batch, sequence)? {
+                    Some(runner) => Ok(ControlFlow::Continue(Job::Paired {
+                        batch,
+                        sequence,
+                        runner,
+                        compared: false,
+                    })),
+                    None => Ok(done),
+                }
+            }
+            Job::Paired {
+                batch,
+                sequence,
+                runner,
+                compared: false,
+            } => {
+                // The snapshot's copies passed: nothing of the batch's requests is read any more.
+                self.end(sequence, true);
+                Ok(ControlFlow::Continue(Job::Paired {
+                    batch,
+                    sequence,
+                    runner,
+                    compared: true,
+                }))
+            }
+            Job::Paired {
+                batch,
+                sequence,
+                runner,
+                compared: true,
+            } => {
+                self.paired(&batch, sequence, runner)?;
                 Ok(done)
             }
             Job::Map {
@@ -958,18 +1008,20 @@ impl Thread {
     }
 
     /// The paired forward of the shadow batch `batch`: while a generation is prepared, every
-    /// call of a function it changed computed by both sides on the same inputs
-    /// (`Graphs::compare`), and the step computed whole by each side when a probe judges
-    /// `Model::forward`; while one is on trial, the step computed whole by the kept side and the
-    /// serving one for that probe (`Graphs::agreement`). The paired forwards are counted
-    /// ([`Worker::paired`]).
+    /// call of a function it changed computed by both sides on the same inputs, which the shadow
+    /// thread computes from the batch's snapshot (`Runner::snapshot_shadow`,
+    /// `Graphs::compare_detached`); and the step computed whole by each side when a probe judges
+    /// `Model::forward`, on this thread; while one is on trial, the step computed whole by the
+    /// kept side and the serving one for that probe (`Graphs::agreement`). Returns the runner
+    /// whose detached paired forward the shadow thread computes, whose outcome ends the batch
+    /// ([`Job::Paired`]); `None` when the batch ended here.
     ///
-    /// The shadow batch returns, and so ends with the group's `completed` passing it, only once
-    /// the device has passed everything its turn issued on the runner's stream, whichever
-    /// paired forwards ran or failed: its inputs and the history copies into its scratch pages
-    /// read the blocks of the batch's requests, which the buffer pool may hand to another owner
-    /// once `completed` covers the batch.
-    fn shadow(&mut self, batch: &Batch) -> Result<()> {
+    /// A batch that ends here returns only once the device has passed everything its turn
+    /// issued on the runner's stream, whichever paired forwards ran or failed: its inputs and
+    /// the history copies into its scratch pages read the blocks of the batch's requests, which
+    /// the buffer pool may hand to another owner once `completed` covers the batch. A detached
+    /// one's number ends once the snapshot's copies passed, which the shadow thread waits for.
+    fn shadow(&mut self, batch: &Batch, sequence: u64) -> Result<Option<usize>> {
         let index = self.runner_of(&batch.function)?;
         if !self.kernels.contains_key(&batch.kernels) {
             return Err(Error::Invariant(format!(
@@ -979,7 +1031,10 @@ impl Thread {
         }
         self.write_tables()?;
 
-        let paired = self.pair(batch, index);
+        let paired = self.pair(batch, index, sequence);
+        if matches!(paired, Ok(true)) {
+            return Ok(Some(index));
+        }
         // The runner's graphs issue on the stream the runner's page work does: what the stream
         // passed covers the inputs, the history copies and the paired forwards alike.
         let passed = match self.runners[index].graphs().stream() {
@@ -987,13 +1042,15 @@ impl Thread {
             None => Ok(()),
         };
         paired?;
-        passed
+        passed.map(|()| None)
     }
 
     /// The paired forwards of the shadow batch `batch`, whose function runner `index` serves
-    /// ([`Thread::shadow`]), over tables the turn wrote. Returns once they were issued and read,
-    /// without waiting for the device to pass the rest of what they issued.
-    fn pair(&mut self, batch: &Batch, index: usize) -> Result<()> {
+    /// ([`Thread::shadow`]), over tables the turn wrote: the probe's whole-step forwards, issued
+    /// and read here, and the comparison of the changed functions, whose snapshot is taken here
+    /// and handed to the shadow thread under the batch's number `sequence`. Returns whether it
+    /// was handed.
+    fn pair(&mut self, batch: &Batch, index: usize, sequence: u64) -> Result<bool> {
         // A shadow batch of the generation that serves is a trial's, judged against the
         // generation kept before it; any other is of the generation being prepared.
         let serving = self.serving()?;
@@ -1010,14 +1067,8 @@ impl Thread {
                 .map(|next| (Arc::clone(&serving), Arc::clone(next))),
         };
         let Some(kernels) = kernels else {
-            return Ok(());
+            return Ok(false);
         };
-        let runner = &mut self.runners[index];
-
-        // The inputs are prepared again for the paired forward, which issues them; a paired
-        // forward writes nothing a serving request reads, which the runner's shadow inputs
-        // state.
-        let bucket = runner.prepare_shadow_inputs(batch, &self.tables)?;
 
         // A probe of `Model::forward` judges the update by the tokens each side chooses over
         // the batch's inputs, the step computed whole by each: while the generation prepares,
@@ -1031,6 +1082,11 @@ impl Thread {
         // in place, so it is computed by the one paired forward that compares its calls, which
         // reads that state as the history left it.
         if crate::probes::attached(MODEL_FORWARD) {
+            let runner = &mut self.runners[index];
+            // The inputs are prepared again for the paired forward, which issues them; a paired
+            // forward writes nothing a serving request reads, which the runner's shadow inputs
+            // state.
+            let bucket = runner.prepare_shadow_inputs(batch, &self.tables)?;
             let free = &mut self.free_lists[index];
             let serving = runner.reference(free)?;
             let sides = match trial {
@@ -1051,7 +1107,8 @@ impl Thread {
                         .map(|tokens| (tokens, runner.candidates(outputs)))
                 };
                 let start = registry::clock::now();
-                let paired = graphs.agreement((reference, candidate), kernels, &bucket, &read)?;
+                let paired =
+                    graphs.agreement((reference, candidate), kernels.clone(), &bucket, &read)?;
                 if let Some((candidate, reference)) = paired {
                     // The agreement of the two sides' whole steps is the update's comparison
                     // only for a generation that changes no function: one that changes some is
@@ -1065,59 +1122,107 @@ impl Thread {
             for forward in [serving, sides.flatten()].into_iter().flatten() {
                 self.free_lists[index].extend(forward.into_graphs());
             }
-            // The comparison of the changed functions takes inputs of its own.
-            if !trial && !self.compared.is_empty() {
-                self.runners[index].prepare_shadow_inputs(batch, &self.tables)?;
-            }
         }
 
         // A trial compares no function, and a generation that changes none has nothing to.
         if trial || self.compared.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
 
         // A generation of another model compares the functions it changes through its prepared
         // model; one that keeps the serving model (such as a kernel-source-only update) compares
         // them through the serving model itself, launching each changed call under the prepared
-        // generation and then again under the kept generation (`ops::comparison::keep`).
-        let runner = &self.runners[index];
-        let free = &mut self.free_lists[index];
-        let forward = match runner.compared(free)? {
-            Some(forward) => forward,
-            None => match runner.reference(free)? {
-                Some(forward) => forward,
-                None => return Ok(()),
-            },
-        };
-        // Each pair is measured by the serving side's `difference` kernel.
-        let judge = runner.packages().ok_or_else(|| {
-            Error::Invariant("a runner of a compared forward computes with no packages".to_owned())
-        })?;
-        let compared = runner
-            .graphs()
-            .compare((&*forward, judge), &bucket, &self.compared);
-        self.free_lists[index].extend(forward.into_graphs());
-        let compared = compared?;
-
-        // Only a paired forward that compared a call of a changed function is a comparison of
-        // the update: one that reached none compared nothing, and the shape it shadowed, whose
-        // forward launches the same calls whatever the batch, is shadowed no more while the
-        // generation is prepared ([`Worker::barren`]).
-        if let Some((calls, largest)) = compared {
-            if calls > 0 {
-                self.paired.fetch_add(1, Ordering::Relaxed);
-                lock(&self.comparison_diffs).push(f64::from(largest));
-            } else {
-                lock(&self.barren).insert(batch.shape.clone());
+        // generation and then again under the kept generation (`ops::comparison::keep`). The
+        // snapshot is taken on the runner's stream ahead of the batch's step, and the shadow
+        // thread computes the forward over the runner's detached graphs.
+        let runner = &mut self.runners[index];
+        let snapshot = runner.snapshot_shadow(batch, &self.tables, &kernels.1)?;
+        let (bucket, inputs, taken) = match snapshot {
+            crate::runner::Snapshot::Taken {
+                bucket,
+                inputs,
+                taken,
+            } => (bucket, inputs, taken),
+            crate::runner::Snapshot::Unpaired { bucket, reason } => {
+                runner.graphs().record_unpaired(&bucket, &reason);
+                tracing::info!(
+                    device = ?self.device,
+                    runner = index,
+                    calls = 0,
+                    %bucket,
+                    generation = batch.kernels,
+                    %reason,
+                    "a shadow batch's paired forward computes none of its calls"
+                );
+                self.publish_uncompared();
+                return Ok(false);
             }
+        };
+        let comparison = runner.graphs().comparison().ok_or(Error::State(
+            "the runner's graphs were given no shadow region",
+        ))?;
+        let graphs = self
+            .detached
+            .get_mut(index)
+            .and_then(Option::take)
+            .ok_or_else(|| {
+                Error::Invariant(format!(
+                    "runner {index} computes no detached paired forward, or one is in flight"
+                ))
+            })?;
+        let detached = self.runners[index].detached(graphs)?;
+        self.shadows.submit(Pairing {
+            sequence,
+            detached,
+            comparison,
+            kernels,
+            bucket,
+            changed: self.compared.clone(),
+            inputs,
+            taken,
+        })?;
+        Ok(true)
+    }
+
+    /// Ends shadow batch `batch`, numbered `sequence`, whose paired forward runner `runner`'s
+    /// detached graphs computed on the shadow thread ([`Thread::shadow`]): the graphs return to
+    /// the runner, and the comparison is stated. Only a paired forward that compared a call of a
+    /// changed function is a comparison of the update ([`Worker::paired`]): one that reached
+    /// none compared nothing, and the shape it shadowed, whose forward launches the same calls
+    /// whatever the batch, is shadowed no more while the generation is prepared
+    /// ([`Worker::barren`]).
+    ///
+    /// # Errors
+    ///
+    /// The comparison's refusal or the forward's failure, which fails the shadow batch and so
+    /// its pass; an outcome that never came.
+    fn paired(&mut self, batch: &Batch, sequence: u64, runner: usize) -> Result<()> {
+        let outcome = self.shadows.take(sequence).ok_or_else(|| {
+            Error::Invariant(format!(
+                "shadow batch {} was resumed with no outcome of its paired forward",
+                batch.id.0
+            ))
+        })?;
+        // A commit that replaced the runner's shape meanwhile detached it anew: the graphs of
+        // the shape it replaced are released.
+        if let Some(slot) = self.detached.get_mut(runner)
+            && slot.is_none()
+        {
+            *slot = outcome.graphs;
         }
-        let (calls, largest) = compared.unwrap_or_default();
+        let (calls, largest) = outcome.compared?;
+
+        if calls > 0 {
+            self.paired.fetch_add(1, Ordering::Relaxed);
+            lock(&self.comparison_diffs).push(f64::from(largest));
+        } else {
+            lock(&self.barren).insert(batch.shape.clone());
+        }
         tracing::info!(
             device = ?self.device,
-            runner = index,
+            runner,
             calls,
             largest,
-            %bucket,
             generation = batch.kernels,
             "a paired forward compared the changed functions with the ones they replace"
         );
@@ -1731,7 +1836,16 @@ impl Thread {
         if reshaped {
             self.free_lists[index] = free_list(graphs)?;
         }
-        self.capturer.renew(index, instances)
+        self.capturer.renew(index, instances)?;
+        // The detached paired forwards of a shape the commit replaced lie over that shape's
+        // layout and region: later generations' compute over the committed shape's.
+        if reshaped {
+            let detached = self.runners[index].detach()?;
+            if let Some(slot) = self.detached.get_mut(index) {
+                *slot = detached;
+            }
+        }
+        Ok(())
     }
 
     /// Rolls generation `number` back on every runner: the capture thread examines no further

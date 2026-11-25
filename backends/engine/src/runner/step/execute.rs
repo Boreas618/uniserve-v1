@@ -510,7 +510,11 @@ impl Forward for StepRunner {
         // into which it copies the row's live block first, so no live block is written.
         let state = match paired {
             true => {
-                if let (Some(live), Some(scratch)) = (&self.state, &self.scratch_state) {
+                // A detached paired forward's rows found their state copied when the snapshot
+                // was taken (`Runner::snapshot_shadow`).
+                if let (Some(live), Some(scratch), false) =
+                    (&self.state, &self.scratch_state, self.detached)
+                {
                     ops::comparison::without_comparison(|| {
                         self.copy_paired_state((live, scratch), rows)
                     })?;
@@ -1252,22 +1256,8 @@ impl Runner for StepRunner {
         })?;
         let calls = scratch.calls(batch)?;
         if calls == 0 {
-            let rows = &batch.columns.rows;
-            let spans = columns::scratch_spans(rows, scratch.page_size, scratch.ahead)?;
-            let needed = rows
-                .calls
-                .first()
-                .and_then(|call| spans.get((call.rows.end as usize).checked_sub(1)?))
-                .map_or(0, |span| span.end);
             self.paired.set(false);
-            self.graphs.unpaired(
-                &bucket,
-                format!(
-                    "batch {}: its first call's rows' contexts take {needed} scratch pages of {} \
-                     tokens and the scratch page set holds {} for contexts",
-                    batch.id.0, scratch.page_size, scratch.pages,
-                ),
-            );
+            self.graphs.unpaired(&bucket);
             return Ok(bucket);
         }
         let prefix;
@@ -1325,6 +1315,238 @@ impl Runner for StepRunner {
         }
         self.paired.set(true);
         Ok(bucket)
+    }
+
+    fn detach(&mut self) -> Result<Option<Graphs>> {
+        if self.union.is_some() || self.scratch.is_empty() {
+            return Ok(None);
+        }
+
+        let graphs = self.graphs.detached()?;
+        let slots = self.slots.snapshot()?;
+        let content = self
+            .content
+            .as_ref()
+            .map(|content| content.apart(&self.model, self.stream.as_ref()))
+            .transpose()?;
+
+        let (workspace, frames) = match &self.stream {
+            Some(stream) => {
+                let device = stream.device();
+                // The scratch set's groups share one workspace, the cache's.
+                let workspace = match self.scratch.first() {
+                    Some(blocks) => {
+                        let lent = &blocks.workspace;
+                        let bytes = lent.elem_count() * lent.dtype().size_in_bytes().unwrap_or(1);
+                        let storage = crate::memory::allocation::Storage::linear(device, bytes)?;
+                        // SAFETY: the range is the whole allocation, which the detachment keeps
+                        // for as long as the tensor over it is in use.
+                        unsafe { platform::memset_d8(storage.address(), 0, bytes, stream) }?;
+                        // SAFETY: as above; the tensor spans the allocation.
+                        let tensor =
+                            unsafe { storage.external(0, lent.shape().clone(), lent.dtype()) }?;
+                        Some((storage, tensor))
+                    }
+                    None => None,
+                };
+                let frames = match self.state {
+                    Some(_) => {
+                        let bytes = 2
+                            * self.layout.rows()
+                            * self.config.state_frames as usize
+                            * std::mem::size_of::<u32>();
+                        Some((
+                            crate::memory::allocation::Storage::linear(device, bytes)?,
+                            platform::PinnedBuffer::new(device, bytes)?,
+                        ))
+                    }
+                    None => None,
+                };
+                (workspace, frames)
+            }
+            None => (None, None),
+        };
+
+        // The detachment's device memory, part of the rank's standing update room.
+        let held = |storage: Option<&Arc<crate::memory::allocation::Storage>>| {
+            storage.map_or(0, |storage| storage.bytes())
+        };
+        tracing::info!(
+            snapshot = slots.bytes_held(),
+            workspace = held(workspace.as_ref().map(|(storage, _)| storage)),
+            content = content.as_ref().map_or(0, ContentState::bytes_held),
+            frames = held(frames.as_ref().map(|(storage, _)| storage)),
+            "a runner holds the memory of its detached paired forwards"
+        );
+        self.detachment = Some(super::Detachment {
+            slots,
+            workspace,
+            content,
+            frames,
+        });
+        Ok(Some(graphs))
+    }
+
+    fn snapshot_shadow(
+        &mut self,
+        batch: &Batch,
+        tables: &BlockTables,
+        kernels: &Arc<ops::Generation>,
+    ) -> Result<crate::runner::Snapshot> {
+        if self.union.is_some() {
+            return Err(Error::Unsupported(
+                "a paired forward of a member of an expert union would wait on its device for \
+                 exchange launches the other members do not make"
+                    .into(),
+            ));
+        }
+        let bucket = self.choose(batch)?;
+        if !batch.columns.vision.is_empty() {
+            return Err(Error::Unsupported(
+                "a paired forward of a prefill with image rows, whose feature buffer holds the \
+                 images of the batch served last"
+                    .into(),
+            ));
+        }
+        let scratch = self.scratch().ok_or_else(|| {
+            Error::Unsupported(
+                "the runner was lent no scratch page set to compute a paired forward over".into(),
+            )
+        })?;
+        if self.detachment.is_none() {
+            return Err(Error::State(
+                "the runner was not detached: it holds no snapshot for a paired forward",
+            ));
+        }
+
+        // The calls whose rows' contexts the set holds together, from the first on: a paired
+        // forward computes those calls over the bucket that serves the whole batch, the rows past
+        // them being the bucket's padding, so the changed functions are compared at the shapes
+        // the served step launches them at.
+        let calls = scratch.calls(batch)?;
+        if calls == 0 {
+            let rows = &batch.columns.rows;
+            let spans = columns::scratch_spans(rows, scratch.page_size, scratch.ahead)?;
+            let needed = rows
+                .calls
+                .first()
+                .and_then(|call| spans.get((call.rows.end as usize).checked_sub(1)?))
+                .map_or(0, |span| span.end);
+            return Ok(crate::runner::Snapshot::Unpaired {
+                bucket,
+                reason: format!(
+                    "batch {}: its first call's rows' contexts take {needed} scratch pages of {} \
+                     tokens and the scratch page set holds {} for contexts",
+                    batch.id.0, scratch.page_size, scratch.pages,
+                ),
+            });
+        }
+        let prefix;
+        let batch = match calls < batch.columns.calls() {
+            true => {
+                prefix = batch.prefix(calls);
+                &prefix
+            }
+            false => batch,
+        };
+
+        let rows = &batch.columns.rows;
+        let spans = columns::scratch_spans(rows, scratch.page_size, scratch.ahead)?;
+        let blocks = self.scratch_blocks(bucket.rows);
+        let mapping = columns::scratch_column(
+            &rows.cache_positions,
+            &rows.query_offsets,
+            bucket.tokens as usize,
+            &spans,
+            self.config.page_size,
+        )?;
+
+        // The paired forward's input block, on the host: the batch's columns over the scratch
+        // set, its state rows advancing their blocks of the set.
+        self.fill_inputs(batch, &bucket, tables, &mapping, Some(&spans))?;
+        if let Some(class) = self.config.state_class {
+            columns::scratch_state(
+                &self.layout,
+                tables,
+                (class, self.config.state_frames as usize),
+                &batch.columns,
+                (&bucket, &blocks),
+                &mut self.inputs,
+            )?;
+        }
+
+        // On the runner's stream, ahead of the batch's step: the rows' cached history into
+        // their scratch pages, ...
+        let first: Vec<u32> = spans.iter().map(|span| span.start).collect();
+        if let Some(hook) = self.page_work.as_mut() {
+            hook(PageWork::BeforeShadow(batch, &first))?;
+        }
+        // ... each state row's live block into its block of the set, ...
+        self.snapshot_state(&bucket, kernels)?;
+        // ... and each row's slot state into the snapshot, which the forward's rows read.
+        if let Some(detachment) = &self.detachment {
+            let moved = columns::compact_slots(
+                &self.layout,
+                &mut self.inputs,
+                &bucket,
+                (self.config.slots, detachment.slots.count()),
+            )?;
+            self.slots
+                .copy_rows(&detachment.slots, &moved, bucket.logits() as usize)?;
+        }
+        let taken = self.graphs.mark()?;
+
+        let active = self.layout.active_bytes(&bucket) as usize;
+        Ok(crate::runner::Snapshot::Taken {
+            inputs: self.inputs[..active.min(self.inputs.len())].to_vec(),
+            bucket,
+            taken,
+        })
+    }
+
+    fn detached(&self, graphs: Graphs) -> Result<crate::runner::Detached> {
+        let detachment = self.detachment.as_ref().ok_or(Error::State(
+            "the runner was not detached: it holds no snapshot for a paired forward",
+        ))?;
+        let prepared = match (&self.prepared, &self.next_model) {
+            (Some((_, prepared)), _) => Some(&prepared.model),
+            (None, Some((_, next))) => Some(&next.model),
+            (None, None) => None,
+        };
+        // A generation of another model computes with it, its compared calls taking their
+        // references from the serving model; one that keeps the model computes with it.
+        let (model, replaced) = match prepared {
+            Some(prepared) if !Arc::ptr_eq(prepared, &self.model) => (
+                Arc::clone(prepared),
+                Some((Arc::clone(prepared), Arc::clone(&self.model))),
+            ),
+            _ => (Arc::clone(&self.model), None),
+        };
+
+        let shape = super::Form {
+            model,
+            config: self.config.clone(),
+            graphs,
+            layout: self.layout.clone(),
+            slots: detachment.slots.shared(),
+            buckets: self.buckets.clone(),
+            policy: Arc::clone(&self.policy),
+            content: detachment.content.clone(),
+        };
+        let mut instance = self.instance(shape);
+        instance.paired.set(true);
+        instance.detached = true;
+        if let Some((_, workspace)) = &detachment.workspace {
+            for blocks in &mut instance.scratch {
+                blocks.workspace = workspace.clone();
+            }
+        }
+
+        Ok(crate::runner::Detached {
+            forward: Box::new(instance),
+            replaced,
+            judge: self.model.packages(),
+        })
     }
 
     /// Launches the step of `batch` without waiting for it, when the batch overlaps
