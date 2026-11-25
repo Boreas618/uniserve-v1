@@ -1265,6 +1265,18 @@ impl BufferPool {
         }
     }
 
+    /// Whether a block holds pages of an arena: a block of a context class.
+    pub(crate) fn block_paged(&self, id: BlockId) -> bool {
+        if id < self.blocks.len() {
+            match &self.blocks[id] {
+                Some(b) => b.paged.is_some(),
+                None => false,
+            }
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn block_units(&self, id: BlockId) -> u32 {
         if id < self.blocks.len() {
             match &self.blocks[id] {
@@ -4125,6 +4137,10 @@ impl BufferPool {
             Err(_) => return None,
         };
         let memory = self.lies_in(region, self.memory(client, group));
+        // A context class's pages lie in arenas that every arena of their memory's mapping
+        // addresses: a copy in another session's arena of the group's memory serves it as well
+        // (a prefix hit across epochs pins pages of the arena of the epoch that wrote them).
+        let paged = self.paged_class(client, class);
         let entry = self.cache_get(key)?;
         if entry.class != class {
             return None;
@@ -4137,7 +4153,12 @@ impl BufferPool {
             decreases entry.device@.len() - i,
         {
             let (bid, maker) = entry.device[i];
-            if self.block_region(bid) == region
+            let placed = if paged {
+                self.block_paged(bid)
+            } else {
+                self.block_region(bid) == region
+            };
+            if placed
                 && self.block_valid(bid).meets(memory)
                 && self.visible(maker, client)
             {
