@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::Location;
 
 #[test]
 fn a_copy_made_on_trial_is_visible_to_its_epoch_alone_until_the_update_is_committed() {
@@ -21,7 +22,7 @@ fn a_copy_made_on_trial_is_visible_to_its_epoch_alone_until_the_update_is_commit
             group: GroupId(0),
         },
     );
-    fixture.share_arena(trial);
+    fixture.lease(trial);
     fixture.submit(
         trial,
         Request::Grow {
@@ -84,7 +85,7 @@ fn a_state_names_each_owner_under_its_session_and_each_epoch_with_its_trial() {
             group: GroupId(0),
         },
     );
-    fixture.share_arena(trial);
+    fixture.lease(trial);
     fixture.submit(
         trial,
         Request::Grow {
@@ -224,7 +225,7 @@ fn what_a_rolled_back_epoch_made_is_evicted() {
             group: GroupId(0),
         },
     );
-    fixture.share_arena(trial);
+    fixture.lease(trial);
     fixture.submit(
         trial,
         Request::Grow {
@@ -611,6 +612,13 @@ fn processes_layout(groups: Vec<crate::storage::Group>) -> crate::storage::Open 
 /// The pool of [`processes`] whose class 0 is an appended context of one KV page a block in the
 /// "units" arena, which admission gives the serving scheduler's ledger.
 fn paged_processes(groups: Vec<crate::storage::Group>) -> BufferPool {
+    let mut pool = BufferPool::new((1_000, 1_000));
+    pool.admit(SERVING, &paged_layout(groups)).unwrap();
+    pool
+}
+
+/// The layout [`paged_processes`] admits.
+fn paged_layout(groups: Vec<crate::storage::Group>) -> crate::storage::Open {
     let mut layout = processes_layout(groups);
     layout.classes[0].context = Some(Context::Appended { positions: 1 });
     layout.classes[0].pages = vec![(PAGE, PAGE)];
@@ -618,9 +626,306 @@ fn paged_processes(groups: Vec<crate::storage::Group>) -> BufferPool {
     layout.regions[0].reserved = 0;
     layout.regions[0].units = 5;
     layout.regions[0].limit = 5;
-    let mut pool = BufferPool::new((1_000, 1_000));
-    pool.admit(SERVING, &layout).unwrap();
-    pool
+    layout
+}
+
+/// A fixture over [`paged_processes`] of one group, whose allocator gives out pages 1 to 4 of
+/// the "units" arena.
+fn paged_fixture() -> Fixture {
+    Fixture {
+        pool: paged_processes(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]),
+        number: 0,
+        pending: Vec::new(),
+        free_pages: [(u32::from(UNITS), (1..=4).map(|page| page * PAGE).collect())].into(),
+        groups: BTreeMap::new(),
+    }
+}
+
+/// Admits session `client` of epoch `epoch` with the layout of [`paged_fixture`]: it names the
+/// serving session's arena.
+fn admit_beside(fixture: &mut Fixture, client: u32, epoch: u64) -> Result<(), String> {
+    let mut layout = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
+    layout.epoch = epoch;
+    fixture.pool.admit(client, &layout).map(|_| ())
+}
+
+/// The `Grow` of group 0's next batch of session `client` that extends owner `owner`'s KV context
+/// through position `through`.
+fn grow_of(fixture: &Fixture, client: u32, owner: u64, through: u32) -> Request {
+    Request::Grow {
+        group: GroupId(0),
+        stamp: fixture.pool.group_completed(client, GroupId(0)).unwrap() + 1,
+        items: vec![(OwnerId(owner), vec![(KV, through)])],
+    }
+}
+
+/// The page numbers a `Place` states.
+fn placed(completion: Option<Completion>) -> Vec<u32> {
+    match completion {
+        Some(Completion::Place { blocks, .. }) => blocks
+            .iter()
+            .flat_map(|block| block.2.iter().map(unit_of))
+            .collect(),
+        other => panic!("grow responded {other:?}"),
+    }
+}
+
+/// A session that names an arena another session's queue pair holds the lease of is admitted and
+/// maps it: its steps' pages are placed by the lessee's allocator, and it resizes nothing. Once it
+/// takes the lease, as a standby, a target of the same layout or the previous epoch at a rollback
+/// does when it is promoted, its allocator answers every step of either session, and the previous
+/// lessee, which steps its running requests while it drains, resizes nothing; taking the lease
+/// back (a rollback) turns it round again.
+#[test]
+fn a_session_maps_an_arena_another_holds_and_answers_for_it_once_it_takes_the_lease() {
+    let mut fixture = paged_fixture();
+    fixture.attach(1, GroupId(0));
+    assert_eq!(fixture.allocate(1, 0, 1), [1]);
+
+    admit_beside(&mut fixture, 2, 2).unwrap();
+    let target = (2, 0);
+    let attach = Request::Attach {
+        owner: OwnerId(1),
+        group: GroupId(0),
+    };
+    let id = fixture.submit(target, attach);
+    assert!(matches!(
+        fixture.response(id),
+        Some(Completion::Attached { .. })
+    ));
+    let id = fixture.submit(target, grow_of(&fixture, 2, 1, 1));
+    assert_eq!(placed(fixture.response(id)), [2]);
+    let refused = Some(Completion::Refused {
+        cause: Cause::Class,
+    });
+    let resize = Request::Resize {
+        arena: u32::from(UNITS),
+        bytes: 5 * PAGE,
+    };
+    let id = fixture.submit(target, resize.clone());
+    assert_eq!(fixture.response(id), refused);
+
+    // The promotion: the target resizes the arena, and the serving owner's next page is placed
+    // by the target's allocator.
+    fixture.lease(target);
+    let id = fixture.submit(target, resize.clone());
+    assert_eq!(
+        fixture.response(id),
+        Some(Completion::Resized { bytes: 5 * PAGE })
+    );
+    assert_eq!(fixture.ask(resize.clone()), refused);
+    fixture.number += 1;
+    let step = RequestId(fixture.number);
+    fixture
+        .pool
+        .take(QUEUE, step, grow_of(&fixture, SERVING, 1, 2));
+    let Some(Output::Allocate(question)) = fixture.pool.next_asked() else {
+        panic!("the draining step asks the lessee's allocator")
+    };
+    assert_eq!(question.owner(), target);
+    crate::machine::Machine::take(&mut fixture.pool, question.answer(vec![Some(3 * PAGE)]));
+    assert_eq!(placed(fixture.response(step)), [3]);
+
+    // The rollback: the serving queue pair takes the lease back and resizes the arena again.
+    fixture.lease(QUEUE);
+    assert_eq!(
+        fixture.ask(resize),
+        Some(Completion::Resized { bytes: 5 * PAGE })
+    );
+}
+
+/// A lease that passes while the previous lessee's allocator is asked withdraws the question: the
+/// step that asked it ends short, the previous allocator's answer places nothing, and the next
+/// question goes to the new lessee's allocator with every place the arena holds.
+#[test]
+fn a_lease_withdraws_the_previous_lessee_s_question() {
+    let mut fixture = paged_fixture();
+    fixture.attach(1, GroupId(0));
+    assert_eq!(fixture.allocate(1, 0, 1), [1]);
+    admit_beside(&mut fixture, 2, 2).unwrap();
+    let target = (2, 0);
+
+    // The serving queue pair's step asks its allocator, which has not answered.
+    let step = RequestId(100);
+    fixture
+        .pool
+        .take(QUEUE, step, grow_of(&fixture, SERVING, 1, 2));
+    let Some(Output::Allocate(question)) = fixture.pool.next_asked() else {
+        panic!("the step asks the serving allocator")
+    };
+    assert_eq!(question.owner(), QUEUE);
+
+    let lease = RequestId(101);
+    fixture.pool.take(
+        target,
+        lease,
+        Request::Lease {
+            arena: u32::from(UNITS),
+        },
+    );
+    let completions = fixture.drain_completions();
+    assert!(
+        completions.contains(&(
+            QUEUE,
+            step,
+            Completion::Shortage {
+                owner: Some(OwnerId(1))
+            }
+        )),
+        "{completions:?}"
+    );
+    assert!(
+        completions.contains(&(target, lease, Completion::Done)),
+        "{completions:?}"
+    );
+
+    // The previous allocator answers late: the ledger refuses it, and the page stays free.
+    crate::machine::Machine::take(&mut fixture.pool, question.answer(vec![Some(2 * PAGE)]));
+    assert!(
+        matches!(fixture.pool.next_asked(), Some(Output::Refused { queue, count: 1 }) if queue == target)
+    );
+    assert!(fixture.pool.next_asked().is_none());
+    fixture.checked();
+
+    // The new lessee's first question states the place the arena holds.
+    let attach = Request::Attach {
+        owner: OwnerId(1),
+        group: GroupId(0),
+    };
+    fixture.pool.take(target, RequestId(102), attach);
+    fixture
+        .pool
+        .take(target, RequestId(103), grow_of(&fixture, 2, 1, 1));
+    let Some(Output::Allocate(question)) = fixture.pool.next_asked() else {
+        panic!("the step asks the new lessee's allocator")
+    };
+    assert_eq!(question.owner(), target);
+    assert_eq!(
+        question.held(),
+        Some(
+            &[Page {
+                arena: u32::from(UNITS),
+                offset: PAGE,
+                bytes: PAGE
+            }][..]
+        )
+    );
+}
+
+/// A page live when the lease passed, or placed for a step of another session since, is named by
+/// that session's tables, which the new lessee's moves do not repoint: the ledger refuses its
+/// move, and moves the lessee's own pages.
+#[test]
+fn the_lessee_moves_none_of_the_pages_another_session_s_tables_name() {
+    let mut fixture = paged_fixture();
+    fixture.attach(1, GroupId(0));
+    assert_eq!(fixture.allocate(1, 0, 1), [1]);
+    admit_beside(&mut fixture, 2, 2).unwrap();
+    let target = (2, 0);
+    fixture.lease(target);
+    let attach = Request::Attach {
+        owner: OwnerId(1),
+        group: GroupId(0),
+    };
+    fixture.submit(target, attach);
+    let id = fixture.submit(target, grow_of(&fixture, 2, 1, 1));
+    assert_eq!(placed(fixture.response(id)), [2]);
+    // The serving owner's draining step, placed by the target's allocator.
+    assert_eq!(fixture.allocate(1, 1, 1), [3]);
+
+    // A batch of the target's group ends: the ledger asks the target's allocator for its moves.
+    let page = |unit: u64| Page {
+        arena: u32::from(UNITS),
+        offset: unit * PAGE,
+        bytes: PAGE,
+    };
+    fixture.pool.advance(2, GroupId(0), 1);
+    let Some(Output::Migrate(question)) = fixture.pool.next_asked() else {
+        panic!("a batch's end asks the lessee for its moves")
+    };
+    assert_eq!(question.owner(), target);
+    let moves = vec![
+        (page(1), Location::Page(page(4))),
+        (page(2), Location::Page(page(4))),
+        (page(3), Location::Tier(0)),
+    ];
+    crate::machine::Machine::take(&mut fixture.pool, question.answer(moves));
+    let mut moved = Vec::new();
+    let mut refused = 0;
+    while let Some(output) = fixture.pool.next_asked() {
+        match output {
+            Output::Move(token) => moved.push((token.owner(), token.page())),
+            Output::Refused { count, .. } => refused += count,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!((moved, refused), (vec![(target, page(2))], 2));
+}
+
+/// The lease waits for the end of its lessee's session: a session admitted once the lessee's
+/// session closed (a relaunch, a standby's engine after the serving engine was lost) is granted
+/// it at its admission, and its steps place pages in what the closed session left.
+#[test]
+fn a_session_admitted_after_the_lessee_closed_is_granted_the_lease() {
+    let mut fixture = paged_fixture();
+    fixture.attach(1, GroupId(0));
+    assert_eq!(fixture.allocate(1, 0, 1), [1]);
+    assert_eq!(
+        fixture.commit(1, 0, 7, Vec::new()),
+        Some(Completion::Committed)
+    );
+    fixture.pool.close(SERVING);
+    fixture.checked();
+
+    admit_beside(&mut fixture, 3, 1).unwrap();
+    let relaunch = (3, 0);
+    let attach = Request::Attach {
+        owner: OwnerId(1),
+        group: GroupId(0),
+    };
+    fixture.submit(relaunch, attach);
+    let id = fixture.submit(relaunch, grow_of(&fixture, 3, 1, 1));
+    assert_eq!(placed(fixture.response(id)), [2]);
+}
+
+/// A lease covers a ledger whole: a scheduler whose arenas one ledger holds together with arenas
+/// no ledger holds is refused at its admission, and so is a lease the session cannot map.
+#[test]
+fn a_scheduler_whose_arenas_are_not_one_ledger_s_is_refused() {
+    let mut fixture = paged_fixture();
+    let mut layout = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
+    layout.epoch = 2;
+    // A second group of the scheduler takes its KV pages in an arena of its own.
+    let mut kv = layout.regions[0].clone();
+    kv.name = "units b".into();
+    layout.regions.push(kv);
+    let other = layout.regions.len() as u8 - 1;
+    layout
+        .groups
+        .push(stated(1, "process b", 2, vec![vec![other], vec![4]]));
+    layout.schedulers = vec![vec![GroupId(0), GroupId(1)]];
+    assert_eq!(
+        fixture.pool.admit(2, &layout).map(|_| ()),
+        Err("the arenas of a scheduler are not the arenas of one ledger".to_owned())
+    );
+
+    // A queue pair that holds the lease of a ledger of its own takes no other ledger's.
+    let mut own = paged_layout(vec![stated(0, "process b", 1, vec![vec![0], vec![4]])]);
+    own.epoch = 3;
+    own.regions[0].name = "units c".into();
+    fixture.pool.admit(3, &own).unwrap();
+    let id = fixture.submit(
+        (3, 0),
+        Request::Lease {
+            arena: u32::from(UNITS),
+        },
+    );
+    assert_eq!(
+        fixture.response(id),
+        Some(Completion::Refused {
+            cause: Cause::Class
+        })
+    );
 }
 
 /// A group of [`processes`]' layout.

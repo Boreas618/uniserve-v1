@@ -1461,10 +1461,73 @@ impl BufferPool {
         Ok(arenas)
     }
 
+    /// The ledger that holds the arenas of scheduler `s` of `open` (`arenas`, from
+    /// [`Self::arenas_of`]), if one does: `Err` unless no ledger holds any of them, or one ledger
+    /// holds all of them and no other arena. A scheduler whose arenas a ledger holds opens them
+    /// as that ledger's: it maps them, and places pages once it holds the ledger's lease.
+    fn ledger_of(
+        &self,
+        open: &Open,
+        arenas: &Vec<(u8, u16)>,
+        s: u16,
+    ) -> (res: Result<Option<usize>, String>)
+        requires
+            self.inv(),
+    {
+        let mut found: Option<usize> = None;
+        let mut fresh = false;
+        let mut count: usize = 0;
+        let mut a: usize = 0;
+        while a < arenas.len()
+            invariant
+                self.inv(),
+                0 <= a <= arenas@.len(),
+                match found {
+                    Some(idx) => idx < self.ledgers.keys_spec().len(),
+                    None => true,
+                },
+            decreases arenas@.len() - a,
+        {
+            if arenas[a].1 == s {
+                count = if count < usize::MAX { count + 1 } else { count };
+                let stated = arenas[a].0 as usize;
+                let held = if stated < open.regions.len() {
+                    match self.region_number(open.regions[stated].name.as_str()) {
+                        Some(num) => self.arena_ledger(num),
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                match held {
+                    None => fresh = true,
+                    Some(lidx) => match found {
+                        None => found = Some(lidx),
+                        Some(known) => if known != lidx {
+                            return Err("the arenas of a scheduler are held by two ledgers".to_owned());
+                        },
+                    },
+                }
+            }
+            a = a + 1;
+        }
+        match found {
+            None => Ok(None),
+            Some(lidx) => {
+                // A lease covers a ledger whole: the scheduler names every arena of the ledger
+                // and no arena beside them.
+                if fresh || self.ledgers.val_at(lidx).arenas().len() != count {
+                    return Err("the arenas of a scheduler are not the arenas of one ledger".to_owned());
+                }
+                Ok(Some(lidx))
+            },
+        }
+    }
+
     /// The layout's context classes state their pages: a class appended to grows by a positive
     /// number of positions a block, every page has bytes and an alignment, and the arena regions
-    /// are memory of a device or a host that no session's ledger holds and no class of a region
-    /// takes units of.
+    /// are memory of a device or a host that no class of a region takes units of, each
+    /// scheduler's held by no ledger or all by one ledger and no other arena ([`Self::ledger_of`]).
     fn contexts_fit(&self, open: &Open) -> (res: Result<(), String>)
         requires
             self.inv(),
@@ -1522,14 +1585,6 @@ impl BufferPool {
             if open.regions[stated].reserved != 0 {
                 return Err("an arena region reserves no units".to_owned());
             }
-            if let Some(num) = self.region_number(open.regions[stated].name.as_str()) {
-                if self.arena_ledger(num).is_some() {
-                    let mut msg = "arena region ".to_owned();
-                    msg.push_str(open.regions[stated].name.as_str());
-                    msg.push_str(" is held by another session's ledger");
-                    return Err(msg);
-                }
-            }
             let mut g: usize = 0;
             while g < open.groups.len()
                 invariant
@@ -1553,6 +1608,18 @@ impl BufferPool {
                 g = g + 1;
             }
             a = a + 1;
+        }
+        let mut s: usize = 0;
+        while s < open.schedulers.len() && s < 65536
+            invariant
+                self.inv(),
+                0 <= s,
+            decreases open.schedulers@.len() - s,
+        {
+            if let Err(msg) = self.ledger_of(open, &arenas, s as u16) {
+                return Err(msg);
+            }
+            s = s + 1;
         }
         Ok(())
     }
@@ -1596,8 +1663,23 @@ impl BufferPool {
                 }
                 a = a + 1;
             }
-            if owned.len() > 0 {
-                let queue = (client, s as u16);
+            let queue = (client, s as u16);
+            let held = if owned.len() > 0 && owned[0].0 <= 255 {
+                self.arena_ledger(owned[0].0 as u8)
+            } else {
+                None
+            };
+            if let Some(lidx) = held {
+                // The arenas are another ledger's: the queue pair maps them. It is granted the
+                // lease when the lessee's session closed (its end is the evidence the lease
+                // waited for); otherwise it takes the lease when it is promoted (`Lease`).
+                let name = *self.ledgers.key_at(lidx);
+                let lessee = self.ledgers.val_at(lidx).lessee();
+                if lessee.0 == client || self.sessions_find(lessee.0).is_none() {
+                    let effects = self.ledger_take(name, super::arena::Input::Lease { lessee: queue });
+                    self.apply(effects);
+                }
+            } else if owned.len() > 0 {
                 if let Some(ledger) = super::arena::Arenas::new(queue, &owned) {
                     let ghost before = self.ledgers.map_view();
                     let _ = self.ledgers.insert(queue, ledger);

@@ -13,12 +13,27 @@
 //!
 //! | Pool | Ledger of a queue pair |
 //! | --- | --- |
-//! | `Grow` | [`arena::Input::Step`]: one page set per item, the pages of the blocks the item's owner does not hold yet, placed whole or not at all |
+//! | `Grow` | [`arena::Input::Step`] to the ledger that holds the group's arenas, whichever session's queue pair asks: one page set per item, the pages of the blocks the item's owner does not hold yet, placed whole or not at all |
+//! | `Lease` | [`arena::Input::Lease`] to the ledger that holds the arena, once the session maps every arena of it ([`BufferPool::lease`]) |
 //! | an answer made by consuming [`Allocate`] or [`Migrate`], a move's end by consuming [`Move`] | the ledger's own [`arena::Allocate::answer`], [`arena::Migrate::answer`], [`arena::Move::finished`] |
 //! | the drop of a paged block's last reference ([`BufferPool::reclaim`]) | [`arena::Input::Release`] of its pages, its readers having ended |
 //! | `Advance` of any group | [`arena::Input::Advance`] to every ledger: a shared page's readers may be of another session |
-//! | `Instance` | [`arena::Input::Instance`] |
-//! | `Resize` | [`arena::Input::Resize`], with the arena region's units |
+//! | `Instance` | [`arena::Input::Instance`] to the ledger the queue pair holds the lease of |
+//! | `Resize` | [`arena::Input::Resize`], with the arena region's units, from the lessee alone |
+//!
+//! # One ledger per arena, leased to one queue pair
+//!
+//! An arena region has one ledger, whichever sessions name it: an epoch's standby, a target of
+//! its layout, its relaunch and the previous epoch at a rollback all name the serving epoch's
+//! arena. The ledger is made at the admission of the first session that names the arena, under
+//! its scheduler's queue pair, the name every page set placed there records ([`Paged::ledger`]).
+//! The ledger's lease is held by one queue pair at a time, the lessee: its allocator answers
+//! every question, learns every free place and names every move, and the pool sends those
+//! tokens to it. A session admitted while an open session's queue pair holds the lease maps the
+//! arena; it is granted the lease at its admission once the lessee's session closed, and takes
+//! it by `Lease` when it is promoted. Its steps are placed by the lessee's allocator meanwhile,
+//! and the ledger makes their blocks unmovable, as it makes every block live when a lease
+//! passes: only the tables of the lessee's workers are repointed at a move's end.
 //!
 //! The ledger's `Place` records the pages in their blocks and completes the `Grow` item with
 //! [`Completion::Place`]; `Repointed` repoints a block's record; `Shortage` gives up the set's
@@ -109,19 +124,30 @@ pub(crate) enum Effect {
 /// ([`Allocate::answer`]).
 #[derive(Debug, PartialEq, Eq)]
 // NAME-PENDING: `Allocate` (Linux mm `alloc_pages`; the allocator's `allocate`); `FaultQuestion` (L4 pager protocol).
-pub struct Allocate(arena::Allocate);
+pub struct Allocate {
+    /// The ledger that asked: its name in the pool.
+    ledger: QueueId,
+    question: arena::Allocate,
+}
 
 /// The question `migrate`, put to a queue pair's allocator. Answering it consumes it
 /// ([`Migrate::answer`]).
 #[derive(Debug, PartialEq, Eq)]
 // NAME-PENDING: `Migrate` (Linux mm/migrate.c `migrate_pages`); `Compact` (Linux mm/compaction.c).
-pub struct Migrate(arena::Migrate);
+pub struct Migrate {
+    /// The ledger that asked: its name in the pool.
+    ledger: QueueId,
+    question: arena::Migrate,
+}
 
 /// A copy of a page to `to`, then the repointing of the tables that name it; reporting its end
 /// consumes it ([`Move::finished`]).
 #[derive(Debug, PartialEq, Eq)]
 // NAME-PENDING: `Move`; `Migration` (Linux mm/migrate.c, `struct migration_target_control`).
 pub struct Move {
+    /// The ledger whose move it is: its name in the pool.
+    ledger: QueueId,
+    /// The lessee whose allocator named the move, whose workers carry it out.
     owner: QueueId,
     inner: arena::Move,
 }
@@ -132,21 +158,20 @@ pub struct Move {
 #[derive(Debug, PartialEq, Eq)]
 // NAME-PENDING: `Answer`; `Reply` (seL4 reply capability, `seL4_Reply`; L4 IPC reply, Liedtke 1995).
 pub struct Answer {
+    /// The ledger the answer is an input of.
+    ledger: QueueId,
+    /// The queue pair whose allocator answered, or whose workers ended the move.
     owner: QueueId,
     input: arena::Input,
     vacated: Vec<Page>,
-}
-
-impl Answer {
-    pub closed spec fn spec_owner(&self) -> QueueId {
-        self.owner
-    }
 }
 
 /// A context class as a `Grow` derives its demands: its number, how it grows, its page shapes
 /// `(bytes, alignment)`, and the arena region of the step's group.
 // NAME-PENDING: `Shape` (NumPy `ndarray.shape`); `KVCacheSpec` (vLLM v1).
 pub(crate) struct Shape {
+    /// The ledger that holds the arena region and leases it to the step's queue pair.
+    pub(crate) ledger: QueueId,
     pub(crate) class: u8,
     pub(crate) context: Context,
     pub(crate) pages: Vec<(u64, u64)>,
@@ -346,6 +371,9 @@ impl BufferPool {
         }
         ledger.take(input);
         let mut outputs = ledger.drain();
+        // Questions, free places and moves go to the lessee: its allocator answers and its
+        // workers repoint their tables; the answers come back to this ledger by its name.
+        let lessee = ledger.lessee();
         let _ = self.ledgers.insert(queue, ledger);
         proof {
             assert forall|q: QueueId| #[trigger] self.ledgers.dom_spec().contains(q) implies self.ledgers.map_view()[q].wf() by {
@@ -359,11 +387,11 @@ impl BufferPool {
             decreases outputs@.len(),
         {
             match outputs.remove(0) {
-                arena::Output::Allocate(q) => forward.push(Output::Allocate(Allocate(q))),
-                arena::Output::Migrate(q) => forward.push(Output::Migrate(Migrate(q))),
-                arena::Output::Move(m) => forward.push(Output::Move(Move { owner: queue, inner: m })),
-                arena::Output::Deallocate(d) => forward.push(Output::Freed { queue, pages: d.into_pages() }),
-                arena::Output::Refused(r) => forward.push(Output::Refused { queue, count: r.counted() }),
+                arena::Output::Allocate(q) => forward.push(Output::Allocate(Allocate { ledger: queue, question: q })),
+                arena::Output::Migrate(q) => forward.push(Output::Migrate(Migrate { ledger: queue, question: q })),
+                arena::Output::Move(m) => forward.push(Output::Move(Move { ledger: queue, owner: lessee, inner: m })),
+                arena::Output::Deallocate(d) => forward.push(Output::Freed { queue: lessee, pages: d.into_pages() }),
+                arena::Output::Refused(r) => forward.push(Output::Refused { queue: lessee, count: r.counted() }),
                 arena::Output::Place(pl) => {
                     let (set, pages) = pl.into_parts();
                     effects.push(Effect::Placed { set, pages });
@@ -817,24 +845,28 @@ impl BufferPool {
         self.reclaim(bid);
     }
 
-    /// The context classes of session `client` with the arena region of group `group` each:
-    /// `None` when a context class has no single region on the group, or its region is not an
-    /// arena of the queue pair's ledger.
+    /// The context classes of session `client` with the arena region of group `group` each, and
+    /// the ledger that holds those arenas: `None` when a context class has no single region on the
+    /// group, or no one ledger holds every one of their regions. Any session that names an arena
+    /// asks its ledger for pages; the ledger asks its lessee's allocator.
     fn shapes(&self, queue: QueueId, group: GroupId) -> (res: Option<Vec<Shape>>)
         requires
             self.inv(),
     {
         let client = queue.0;
-        let lidx = self.ledger_find(queue)?;
         let cidx = self.classes_find(client)?;
         let classes = &self.classes.val_at(cidx).0;
+        let mut held: Option<usize> = None;
         let mut out: Vec<Shape> = Vec::new();
         let mut c: usize = 0;
         while c < classes.len() && c < 256
             invariant
                 self.inv(),
                 0 <= c,
-                lidx < self.ledgers.keys_spec().len(),
+                match held {
+                    Some(lidx) => lidx < self.ledgers.keys_spec().len(),
+                    None => true,
+                },
             decreases classes@.len() - c,
         {
             if let Some(context) = classes[c].context {
@@ -842,10 +874,19 @@ impl BufferPool {
                     Ok(r) => r,
                     Err(_) => return None,
                 };
+                let lidx = match held {
+                    Some(lidx) => lidx,
+                    None => match self.arena_ledger(region) {
+                        Some(lidx) => lidx,
+                        None => return None,
+                    },
+                };
+                held = Some(lidx);
                 if !self.ledgers.val_at(lidx).holds_arena(region as u32) || classes[c].pages.len() == 0 {
                     return None;
                 }
-                out.push(Shape { class: c as u8, context, pages: copy_shapes(&classes[c].pages), region });
+                let ledger = *self.ledgers.key_at(lidx);
+                out.push(Shape { ledger, class: c as u8, context, pages: copy_shapes(&classes[c].pages), region });
             }
             c = c + 1;
         }
@@ -970,8 +1011,10 @@ impl BufferPool {
             }
             i = i + 1;
         }
-        if demands.len() > 0 {
-            let effects = self.ledger_take(queue, arena::Input::Step { stamp: (client, group, stamp), demands });
+        // Every shape's arena is the one ledger's (`shapes`), whichever session's queue pair asks.
+        if demands.len() > 0 && shapes.len() > 0 {
+            let step = arena::Input::Step { stamp: (client, group, stamp), demands };
+            let effects = self.ledger_take(shapes[0].ledger, step);
             self.apply(effects);
         }
         Ok(None)
@@ -1045,7 +1088,7 @@ impl BufferPool {
                     self.regions@.len() == old(self).regions@.len(),
                 decreases end - position,
             {
-                let paged = Paged { ledger: queue, arena: region, set, pages: Vec::new() };
+                let paged = Paged { ledger: shape.ledger, arena: region, set, pages: Vec::new() };
                 // The owner's table and the placement each hold the block.
                 let bid = self.alloc_paged_block(class, valid, paged);
                 if let Some(oidx) = self.owners_find(client, owner) {
@@ -1108,6 +1151,116 @@ impl BufferPool {
         None
     }
 
+    /// The ledger queue pair `queue` holds the lease of, if any.
+    pub(crate) fn lease_find(&self, queue: QueueId) -> (res: Option<usize>)
+        requires
+            self.inv(),
+        ensures
+            match res {
+                Some(idx) => idx < self.ledgers.keys_spec().len(),
+                None => true,
+            },
+    {
+        let mut i: usize = 0;
+        while i < self.ledgers.len()
+            invariant
+                self.inv(),
+                0 <= i,
+            decreases self.ledgers.keys_spec().len() - i,
+        {
+            let lessee = self.ledgers.val_at(i).lessee();
+            if lessee.0 == queue.0 && lessee.1 == queue.1 {
+                return Some(i);
+            }
+            i = i + 1;
+        }
+        None
+    }
+
+    /// Whether session `client` names arena region `region` as the region of a context class on
+    /// one of its groups: it maps the arena.
+    fn maps_arena(&self, client: ClientId, region: u8) -> bool
+        requires
+            self.inv(),
+    {
+        let cidx = match self.classes_find(client) {
+            Some(i) => i,
+            None => return false,
+        };
+        let classes = &self.classes.val_at(cidx).0;
+        let mut g: usize = 0;
+        while g < self.groups.len()
+            invariant
+                self.inv(),
+                0 <= g,
+            decreases self.groups.keys_spec().len() - g,
+        {
+            if self.groups.key_at(g).0 == client {
+                let group = self.groups.val_at(g);
+                let mut c: usize = 0;
+                while c < classes.len() && c < group.regions.len()
+                    invariant
+                        0 <= c,
+                    decreases classes@.len() - c,
+                {
+                    if classes[c].context.is_some() && group.regions[c].len() == 1 && group.regions[c][0] == region {
+                        return true;
+                    }
+                    c = c + 1;
+                }
+            }
+            g = g + 1;
+        }
+        false
+    }
+
+    /// `Lease`: queue pair `queue` takes the lease of the ledger that holds arena region `arena`,
+    /// as an engine does when it is promoted (a standby after the serving engine, a target at its
+    /// switch, the previous epoch at a rollback). Its session must map every arena of the ledger
+    /// and the queue pair hold the lease of no other ledger. The previous lessee's open question
+    /// and its waiting demands end short ([`arena::Input::Lease`]); its pages stay its blocks',
+    /// released as they were, and no block live now is moved from now on.
+    pub(crate) fn lease(&mut self, queue: QueueId, arena: u32) -> (res: Taken)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        if arena > 255 {
+            return Err(Cause::Class);
+        }
+        let lidx = match self.arena_ledger(arena as u8) {
+            Some(i) => i,
+            None => return Err(Cause::Class),
+        };
+        let ledger = *self.ledgers.key_at(lidx);
+        if let Some(other) = self.lease_find(queue) {
+            if other != lidx {
+                return Err(Cause::Class);
+            }
+        }
+        let arenas = self.ledgers.val_at(lidx).arenas();
+        let mut a: usize = 0;
+        while a < arenas.len()
+            invariant
+                self.inv(),
+                0 <= a,
+            decreases arenas@.len() - a,
+        {
+            let index = arenas[a].index();
+            if index > 255 || !self.maps_arena(queue.0, index as u8) {
+                return Err(Cause::Class);
+            }
+            a = a + 1;
+        }
+        let effects = self.ledger_take(ledger, arena::Input::Lease { lessee: queue });
+        self.apply(effects);
+        Ok(Some(Completion::Done))
+    }
+
     /// `Resize`: the quota of arena region `arena` changed to `bytes`, of its part bytes a unit.
     /// It grows as far as its memory space's quota holds; an arena of a ledger shrinks only once
     /// no page reaches past the new end, any other region gives up its free units past it. The
@@ -1132,26 +1285,29 @@ impl BufferPool {
         }
         let wanted = (bytes / part) as u32;
         let owner = self.arena_ledger(region);
+        let mut ledger = queue;
         if let Some(lidx) = owner {
-            if *self.ledgers.key_at(lidx) != queue {
+            let lessee = self.ledgers.val_at(lidx).lessee();
+            if lessee.0 != queue.0 || lessee.1 != queue.1 {
                 return Err(Cause::Class);
             }
+            ledger = *self.ledgers.key_at(lidx);
         }
         let now = self.regions[region as usize].units();
         if wanted > now {
             let _ = self.grow_region_from_quota(region, wanted - now);
             if owner.is_some() {
                 let grown = self.arena_bytes(region);
-                let effects = self.ledger_take(queue, arena::Input::Resize { arena, bytes: grown });
+                let effects = self.ledger_take(ledger, arena::Input::Resize { arena, bytes: grown });
                 self.apply(effects);
             }
         } else if wanted < now {
             let end = self.regions[region as usize].tail_of(wanted);
             match owner {
                 Some(_) => {
-                    let effects = self.ledger_take(queue, arena::Input::Resize { arena, bytes });
+                    let effects = self.ledger_take(ledger, arena::Input::Resize { arena, bytes });
                     self.apply(effects);
-                    let taken = match self.ledger_find(queue) {
+                    let taken = match self.ledger_find(ledger) {
                         Some(lidx) => self.ledgers.val_at(lidx).arena_bytes(arena),
                         None => None,
                     };
@@ -1229,7 +1385,7 @@ impl BufferPool {
                 0 <= b <= sources@.len(),
             decreases sources@.len() - b,
         {
-            let paged = Paged { ledger: queue, arena: shape.region, set, pages: Vec::new() };
+            let paged = Paged { ledger: shape.ledger, arena: shape.region, set, pages: Vec::new() };
             let bid = self.alloc_paged_block(class, valid, paged);
             // The caller holds the block with no ownership of its own: a copy's write.
             self.disown_block(bid);
@@ -1261,8 +1417,9 @@ impl BufferPool {
             listed.push((bid, class, at, shape.pages.len() as u32));
             b = b + 1;
         }
+        let ledger = shape.ledger;
         let _ = self.placing.insert(set as u64, Placing { queue, request, owner, blocks: listed, then });
-        let effects = self.ledger_take(queue, arena::Input::Step { stamp: (client, group, 0), demands });
+        let effects = self.ledger_take(ledger, arena::Input::Step { stamp: (client, group, 0), demands });
         Some((blocks, effects))
     }
 
@@ -1362,7 +1519,7 @@ impl BufferPool {
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
     {
-        let effects = self.ledger_take(answer.owner, answer.input);
+        let effects = self.ledger_take(answer.ledger, answer.input);
         self.apply(effects);
         if answer.vacated.len() > 0 {
             let mut freed: Vec<Output> = Vec::new();
@@ -1382,10 +1539,11 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
     {
-        if self.ledger_find(queue).is_none() {
-            return Err(Cause::Group);
-        }
-        let effects = self.ledger_take(queue, arena::Input::Instance);
+        let ledger = match self.lease_find(queue) {
+            Some(lidx) => *self.ledgers.key_at(lidx),
+            None => return Err(Cause::Group),
+        };
+        let effects = self.ledger_take(ledger, arena::Input::Instance);
         self.apply(effects);
         Ok(Some(Completion::Done))
     }
@@ -1496,9 +1654,11 @@ impl BufferPool {
             decreases self.ledgers.keys_spec().len() - q,
         {
             let queue = *self.ledgers.key_at(q);
+            // A ledger goes with its lessee's session, whichever session's admission made it.
+            let lessee = self.ledgers.val_at(q).lessee();
             let closed = match client {
-                Some(c) => queue.0 == c,
-                None => self.sessions_find(queue.0).is_none(),
+                Some(c) => lessee.0 == c,
+                None => self.sessions_find(lessee.0).is_none(),
             };
             if closed && self.ledgers.val_at(q).holds_nothing() {
                 queues.push(queue);
@@ -1526,23 +1686,23 @@ impl BufferPool {
 impl Allocate {
     /// The queue pair whose allocator is asked.
     pub fn owner(&self) -> QueueId {
-        self.0.owner()
+        self.question.owner()
     }
 
     /// The question's number, which the allocator's answer names.
     pub fn id(&self) -> u64 {
-        self.0.id()
+        self.question.id()
     }
 
     /// The pages asked, in order.
     pub fn demands(&self) -> &[arena::Demand] {
-        self.0.demands()
+        self.question.demands()
     }
 
     /// Every place the queue pair's arenas hold, for an allocator instance that answers its first
     /// question.
     pub fn held(&self) -> Option<&[Page]> {
-        self.0.held()
+        self.question.held()
     }
 
     /// The question as its queue-pair completion states it.
@@ -1559,8 +1719,9 @@ impl Allocate {
     pub fn answer(self, offsets: Vec<Option<u64>>) -> super::Input {
         let owner = self.owner();
         super::Input::Answer(Answer {
+            ledger: self.ledger,
             owner,
-            input: self.0.answer(offsets),
+            input: self.question.answer(offsets),
             vacated: Vec::new(),
         })
     }
@@ -1569,17 +1730,17 @@ impl Allocate {
 impl Migrate {
     /// The queue pair whose allocator is asked.
     pub fn owner(&self) -> QueueId {
-        self.0.owner()
+        self.question.owner()
     }
 
     /// The question's number, which the allocator's answer names.
     pub fn id(&self) -> u64 {
-        self.0.id()
+        self.question.id()
     }
 
     /// The pages `allocate` left without room; none when the allocator is asked at a step's end.
     pub fn unplaced(&self) -> &[arena::Demand] {
-        self.0.unplaced()
+        self.question.unplaced()
     }
 
     /// The question as its queue-pair completion states it.
@@ -1598,8 +1759,9 @@ impl Migrate {
         let owner = self.owner();
         let (copies, vacated) = composed(moves);
         super::Input::Answer(Answer {
+            ledger: self.ledger,
             owner,
-            input: self.0.answer(copies),
+            input: self.question.answer(copies),
             vacated,
         })
     }
@@ -1695,6 +1857,7 @@ impl Move {
             .map(|(group, sequence)| (owner.0, group, sequence))
             .collect();
         super::Input::Answer(Answer {
+            ledger: self.ledger,
             owner,
             input: self.inner.finished(ok, after),
             vacated: Vec::new(),
@@ -1708,17 +1871,21 @@ impl BufferPool {
     /// ([`BufferPool::resume`]).
     pub(crate) fn outstanding(&self) -> Vec<Output> {
         let mut outstanding = Vec::new();
-        for (_, ledger) in self.ledgers.iter() {
+        for (name, ledger) in self.ledgers.iter() {
             for output in ledger.outstanding() {
                 match output {
                     arena::Output::Allocate(question) => {
-                        outstanding.push(Output::Allocate(Allocate(question)));
+                        outstanding.push(Output::Allocate(Allocate { ledger: *name, question }));
                     }
                     arena::Output::Migrate(question) => {
-                        outstanding.push(Output::Migrate(Migrate(question)));
+                        outstanding.push(Output::Migrate(Migrate { ledger: *name, question }));
                     }
+                    // A move made before the lease passed is carried out by the workers of the
+                    // lessee that named it; the image keeps no mover, so a resumed token goes to
+                    // the lessee now.
                     arena::Output::Move(inner) => outstanding.push(Output::Move(Move {
-                        owner: ledger.owner(),
+                        ledger: *name,
+                        owner: ledger.lessee(),
                         inner,
                     })),
                     _ => {}

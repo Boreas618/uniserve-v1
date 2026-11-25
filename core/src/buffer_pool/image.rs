@@ -43,7 +43,7 @@ use super::{
 };
 
 /// The formats of the images this build reads, of which it writes the newest.
-pub const FORMATS: crate::storage::Versions = crate::storage::Versions::one(11);
+pub const FORMATS: crate::storage::Versions = crate::storage::Versions::one(12);
 
 verus! {
 

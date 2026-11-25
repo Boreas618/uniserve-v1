@@ -238,14 +238,13 @@ impl Fixture {
         self.free_pages.insert(u32::from(region), free);
     }
 
-    /// A ledger of queue pair `queue` over the serving session's KV arena, as an epoch of the
-    /// serving layout keeps blocks in the region the serving epoch's groups read. The fixture's
-    /// one allocator answers both ledgers from the arena's one free list, as one mapping's
-    /// allocator would; admission states each arena region in one ledger only.
-    fn share_arena(&mut self, queue: QueueId) {
-        let bytes = u64::from(self.pool.region_units(UNITS)) * PAGE;
-        let ledger = Arenas::new(queue, &vec![(u32::from(UNITS), Medium::Device, bytes)]).unwrap();
-        self.pool.ledgers.insert(queue, ledger);
+    /// Queue pair `queue`, of a session that names the serving session's KV arena, takes the
+    /// arena's lease, as an engine of the serving layout does when it is promoted: its steps place
+    /// the pages from now on, which the fixture's one allocator gives out of the arena's one free
+    /// list.
+    fn lease(&mut self, queue: QueueId) {
+        let id = self.submit(queue, Request::Lease { arena: u32::from(UNITS) });
+        assert_eq!(self.response(id), Some(Completion::Done));
     }
 
     /// Carries out what the ledgers asked and checks the pool's tables.
