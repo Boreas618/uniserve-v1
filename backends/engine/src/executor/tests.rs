@@ -32,6 +32,15 @@ pub(crate) const GROUP: GroupId = GroupId(3);
 const DEVICE: u8 = 0;
 const HOST: u8 = 1;
 
+/// The page of `units` units of 64 bytes from unit `first` of `region`.
+fn page((region, first, units): (u8, u32, u32)) -> runtime::Page {
+    runtime::Page {
+        arena: u32::from(region),
+        offset: u64::from(first) * 64,
+        bytes: u64::from(units) * 64,
+    }
+}
+
 /// The batch the runners fail.
 const FAILING: u64 = 13;
 
@@ -184,7 +193,7 @@ pub(crate) fn behaving(
                 vec![Box::new(runner)],
                 Arc::clone(&kernels),
                 // One unit of each region is 64 bytes: the tests move no bytes.
-                BlockTables::new(GROUP, &[DEVICE, HOST], &[(DEVICE, 64), (HOST, 64)]),
+                BlockTables::new(GROUP, &[(DEVICE, 64), (HOST, 64)], &[0; 2]),
                 Arc::clone(&sequences),
                 rank,
             );
@@ -398,21 +407,23 @@ fn a_stamped_request_returns_as_submit_with_the_last_batch_its_group_launched() 
         GROUP,
         2,
         runtime::RequestId(1),
-        attach,
+        Some(attach),
         Completion::Attached { slot: 2 },
     );
-    let allocate = Request::Allocate {
+    let grow = Request::Grow {
+        group: GROUP,
+        stamp: 1,
+        items: vec![(OwnerId(1), vec![(0, 2)])],
+    };
+    let place = Completion::Place {
         owner: OwnerId(1),
-        class: 0,
-        at: 0,
-        count: 2,
-        units: 0,
+        through: 2,
+        blocks: vec![
+            (0, 0, vec![page((DEVICE, 7, 1))]),
+            (0, 1, vec![page((DEVICE, 9, 1))]),
+        ],
     };
-    let allocated = Completion::Allocated {
-        runs: vec![(DEVICE, 7, 1), (DEVICE, 9, 1)],
-        evicted: Vec::new(),
-    };
-    groups.map(GROUP, 2, runtime::RequestId(2), allocate, allocated);
+    groups.map(GROUP, 2, runtime::RequestId(2), Some(grow), place);
 
     groups.submit(decode(1, 1));
     groups.stamp(GROUP, vec![release(Vec::new())]);
@@ -440,13 +451,12 @@ fn a_copy_s_finish_arrives_just_before_the_output_of_the_batch_that_ran_it() {
     let copy = Completion::Copy {
         group: GROUP,
         keys: vec![Key([4; 32])],
-        from: vec![(DEVICE, 7, 1)],
-        to: vec![(HOST, 3, 1)],
-        evicted: Vec::new(),
+        from: vec![page((DEVICE, 7, 1))],
+        to: vec![page((HOST, 3, 1))],
         encodings: None,
         parts: Vec::new(),
     };
-    groups.map(GROUP, 0, runtime::RequestId(10), store, copy);
+    groups.map(GROUP, 0, runtime::RequestId(10), Some(store), copy);
     groups.submit(decode(1, 1));
     groups.submit(decode(2, 1));
 
@@ -484,7 +494,7 @@ fn a_failed_map_reaches_the_scheduler_as_failed_in_its_place_among_the_groups_jo
         GROUP,
         2,
         runtime::RequestId(7),
-        attach,
+        Some(attach),
         Completion::Attached { slot: 5 },
     );
     groups.submit(decode(2, 1));

@@ -101,20 +101,22 @@ impl HostPart {
         })
     }
 
-    /// The host address of unit `unit`, the first of the part's bytes of a unit that a device copy
-    /// reads or writes.
+    /// The host address of the `bytes` from byte `offset` of the part, which a device copy reads
+    /// or writes.
     ///
     /// # Errors
     ///
-    /// When the unit lies outside the part.
-    pub(crate) fn address(&self, unit: u64) -> Result<u64> {
-        if unit >= u64::from(self.units) {
+    /// When the range lies outside the part.
+    pub(crate) fn range(&self, offset: u64, bytes: u64) -> Result<u64> {
+        let length = u64::from(self.units) * self.bytes;
+        if offset.checked_add(bytes).is_none_or(|end| end > length) {
             return Err(Error::Invalid(format!(
-                "unit {unit} lies outside the rank's part of host region {} of {} units",
-                self.region, self.units
+                "{bytes} bytes from byte {offset} lie outside the rank's part of host region {} \
+                 of {length} bytes",
+                self.region
             )));
         }
-        Ok(self.storage.address() + unit * self.bytes)
+        Ok(self.storage.address() + offset)
     }
 
     /// A part of `units` units of `bytes` each in a memfd of this process's own, mapped and

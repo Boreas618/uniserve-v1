@@ -95,10 +95,10 @@ pub(super) struct Thread {
     /// Gates for earlier subset-dispatched local jobs (such as `encode_image` on a sibling TP
     /// rank) that this worker passed; drained before entering any subsequent collective batch.
     pending_passes: Vec<PassGate>,
-    /// Last instant a device batch was active; deferred `ReadWrite -> ReadOnly` VMM downgrades
-    /// flush only after a sustained idle window or at a `Job::Control` barrier so brief
-    /// inter-batch gaps never trigger `ReadOnly -> ReadWrite` `settle()` bubbles.
-    last_active: Instant,
+    /// By the number of the batch they launched with, the `Moved` of the moves the rank carried
+    /// out, which return with that batch's end, stamped with it: the move's copy ran on the
+    /// batch's stream ahead of it.
+    moved: BTreeMap<u64, Vec<Request>>,
 }
 
 impl Thread {
@@ -152,7 +152,7 @@ impl Thread {
             launched: 0,
             open: BTreeSet::new(),
             pending_passes: Vec::new(),
-            last_active: Instant::now(),
+            moved: BTreeMap::new(),
         }
     }
 
@@ -263,24 +263,6 @@ impl Thread {
                         "a worker's job failed"
                     );
                     self.queue.complete(submission, Err(error));
-                }
-            }
-
-            // Flush deferred V1 `ReadWrite -> ReadOnly` VMM downgrades only once the worker has
-            // remained genuinely idle past a sustained window, so active traffic and back-to-back
-            // bursts never trigger mid-decode `settle()` + `cuMemSetAccess(ReadWrite)` stalls.
-            if !self.open.is_empty() || !self.queue.is_idle() {
-                self.last_active = Instant::now();
-            } else if self.sticky.is_none()
-                && self.last_active.elapsed() >= Duration::from_secs(300)
-            {
-                if let Err(error) = self.flush_readonly_protections() {
-                    tracing::warn!(
-                        device = ?self.device,
-                        %error,
-                        "flushing deferred V1 read-only segment protections failed"
-                    );
-                    self.check_sticky();
                 }
             }
         }
@@ -612,6 +594,11 @@ impl Thread {
             }
         }
 
+        if let Some(sequence) = sequence
+            && !is_alone
+        {
+            self.carry_moves(index, (sequence, batch.copy_budget));
+        }
         self.write_tables()?;
         let mut copies = if sequence.is_some() && !is_alone {
             self.start_copies(index, batch.copy_budget)
@@ -697,8 +684,9 @@ impl Thread {
             Err(error) => return Err(self.failed(error, Some(sequence), copies)),
         };
 
-        // The batch ended, and the copies with it.
-        let finished = self.finish(copies, sequence)?;
+        // The batch ended, and the copies and moves with it.
+        let mut finished = self.finish(copies, sequence)?;
+        finished.extend(self.moved.remove(&sequence).unwrap_or_default());
 
         // The runner states the step's device and host time; the wait in the queue is the
         // worker's to state.
@@ -803,7 +791,10 @@ impl Thread {
         sequence: Option<u64>,
         copies: Vec<(RequestId, bool)>,
     ) -> Error {
-        if copies.is_empty() {
+        let moved = sequence
+            .and_then(|sequence| self.moved.remove(&sequence))
+            .unwrap_or_default();
+        if copies.is_empty() && moved.is_empty() {
             return error;
         }
         if let Err(unsettled) = self.settle() {
@@ -820,16 +811,20 @@ impl Thread {
         // Applying a `Finish` that gives a copy up cannot be refused.
         let given_up = copies.into_iter().map(|(copy, _)| (copy, false)).collect();
         match self.finish(given_up, sequence.unwrap_or(self.launched)) {
-            Ok(finished) => Error::Copies {
-                error: Box::new(error),
-                finished,
-            },
+            Ok(mut finished) => {
+                // A move's copy ran on the batch's stream, which the device passed: its entries
+                // name the new place, and it is reported as carried out.
+                finished.extend(moved);
+                Error::Copies {
+                    error: Box::new(error),
+                    finished,
+                }
+            }
             Err(_) => error,
         }
     }
 
-    /// Hands every runner the tables' changes since they were last written and applies V1
-    /// read-only/read-write VMM protection transitions for published/private blocks.
+    /// Hands every runner the tables' changes since they were last written.
     ///
     /// The changes leave the tables only once every runner wrote them ([`BlockTables::written`]).
     /// A write that fails fails the job that called it, and the changes stay stated whole: the
@@ -839,54 +834,77 @@ impl Thread {
     ///
     /// # Errors
     ///
-    /// What a runner's protection update or table write fails with.
+    /// What a runner's table write fails with.
     fn write_tables(&mut self) -> Result<()> {
         let changes = self.tables.changes();
-        let mut protections = self.tables.protections().to_vec();
-        for change in &changes {
-            if change.reset
-                && let Some(run) = change.run
-            {
-                protections.push((run, true));
-            }
-        }
-        if changes.is_empty() && protections.is_empty() {
+        if changes.is_empty() {
             return Ok(());
         }
 
-        // `cuMemSetAccess` modifies GPU MMU page-table entries synchronously without stream
-        // ordering. Only `ReadOnly -> ReadWrite` upgrades must run before this batch launches,
-        // draining in-flight work first; `ReadWrite -> ReadOnly` downgrades are recorded in O(1)
-        // and flushed once the worker goes idle or settles at a control barrier, keeping active
-        // `queue_depth = 2` decode free of pipeline-drain bubbles.
-        let needs_writable = !protections.is_empty()
-            && self
-                .runners
-                .iter_mut()
-                .any(|runner| runner.needs_writable_protection(&protections));
-        if needs_writable {
-            self.settle()?;
-        }
-
         for runner in &mut self.runners {
-            if !protections.is_empty() {
-                runner.protect_blocks(&protections, false)?;
-            }
-            if !changes.is_empty() {
-                runner.write_tables(&changes)?;
-            }
+            runner.write_tables(&changes)?;
         }
         self.tables.written();
         Ok(())
     }
 
-    /// Flushes deferred V1 `ReadWrite -> ReadOnly` VMM protections across all runners when the
-    /// device is settled/idle.
-    fn flush_readonly_protections(&mut self) -> Result<()> {
-        for runner in &mut self.runners {
-            runner.flush_readonly_protections()?;
+    /// Carries out, with the batch numbered `sequence` that runner `index` runs next, the oldest
+    /// moves of pages the buffer pool asked for that the batch's copy budget `budget` admits
+    /// ([`BlockTables::start_moves`]): the runner whose memory holds
+    /// both places copies each page on its stream, behind every batch launched before and ahead
+    /// of this one, and the tables repoint every entry that names the page, which the table write
+    /// before this batch states. Each move's `Moved` returns with the batch's end, stamped with
+    /// it. A move whose copy no runner issues, or whose places the rank holds one of alone, is
+    /// reported not carried out, and its entries keep the page they name.
+    fn carry_moves(&mut self, index: usize, (sequence, budget): (u64, u64)) {
+        if !self.tables.has_moves() {
+            return;
         }
-        Ok(())
+        let group = self.tables.group();
+        let moves = self.tables.start_moves(budget);
+
+        // The copies of the moves whose places the rank's memory holds, on the runner that maps
+        // the arena they lie in.
+        let copied: Vec<(storage::runtime::Page, storage::runtime::Page)> = moves
+            .iter()
+            .filter(|moved| moved.copies)
+            .map(|moved| (moved.page, moved.to))
+            .collect();
+        let issued = match copied.first() {
+            None => true,
+            Some((page, to)) => {
+                let regions: BTreeSet<u8> = [page.arena, to.arena]
+                    .into_iter()
+                    .filter_map(|arena| u8::try_from(arena).ok())
+                    .collect();
+                let result = match self.copier(index, &regions) {
+                    Some(runner) => self.runners[runner].move_pages(&copied),
+                    None => Err(Error::Invalid(format!(
+                        "no runner of the rank maps arena {}, which a move names",
+                        page.arena
+                    ))),
+                };
+                if let Err(error) = &result {
+                    tracing::error!(
+                        device = ?self.device,
+                        %error,
+                        moves = copied.len(),
+                        "the moves of a batch were not issued and are reported not carried out"
+                    );
+                }
+                result.is_ok()
+            }
+        };
+
+        let mut moved = Vec::with_capacity(moves.len());
+        for page_move in &moves {
+            let ok = page_move.possible && (!page_move.copies || issued);
+            self.tables.moved(page_move, ok);
+            let mut request = BlockTables::moved_request(page_move, ok, Vec::new());
+            add_stamp(&mut request, group, sequence);
+            moved.push(request);
+        }
+        self.moved.entry(sequence).or_default().extend(moved);
     }
 
     /// Starts, for the batch runner `index` runs next, the oldest copies no batch has started
@@ -908,15 +926,16 @@ impl Thread {
         let mut given: BTreeMap<usize, Vec<BlockCopy>> = BTreeMap::new();
         for copy in copies {
             let request = copy.request;
-            if copy.runs.is_empty() {
+            if copy.pages.is_empty() {
                 routes.push((request, None, true));
                 continue;
             }
 
             let regions: BTreeSet<u8> = copy
-                .runs
+                .pages
                 .iter()
-                .flat_map(|(from, to)| [from.0, to.0])
+                .flat_map(|(from, to)| [from.arena, to.arena])
+                .filter_map(|arena| u8::try_from(arena).ok())
                 .collect();
             match self.copier(index, &regions) {
                 Some(runner) => {
@@ -934,29 +953,6 @@ impl Thread {
                     routes.push((request, None, false));
                 }
             }
-        }
-
-        // If any copy destination requires flipping a `ReadOnly` VMM segment back to `ReadWrite`,
-        // settle all in-flight pipelined batches and copies across the device first so
-        // `cuMemSetAccess` never invalidates TLBs under a concurrent kernel.
-        let dest_protections: Vec<(storage::runtime::Run, bool)> = given
-            .values()
-            .flat_map(|copies| copies.iter())
-            .flat_map(|copy| copy.runs.iter())
-            .map(|&(_, to)| (to, true))
-            .collect();
-        if !dest_protections.is_empty()
-            && self
-                .runners
-                .iter_mut()
-                .any(|runner| runner.needs_writable_protection(&dest_protections))
-            && let Err(error) = self.settle()
-        {
-            tracing::warn!(
-                device = ?self.device,
-                %error,
-                "settling in-flight work before copy V1 protection update failed"
-            );
         }
 
         // Each runner issues its copies in one call, in the order they were queued. Runners that

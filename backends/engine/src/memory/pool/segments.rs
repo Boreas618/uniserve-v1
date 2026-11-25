@@ -75,14 +75,6 @@ pub fn segmented_units(num_units: u32, plane_bytes: u64, granularity: u64) -> u3
     num_units / units * units
 }
 
-/// The fewest units of at least `num_units` that are whole segments ([`segment_layout`]).
-pub(crate) fn segmented_units_above(num_units: u32, plane_bytes: u64, granularity: u64) -> u32 {
-    let Some(units) = segment_units(plane_bytes, granularity) else {
-        return num_units;
-    };
-    num_units.div_ceil(units).saturating_mul(units).max(units)
-}
-
 /// The segments of a cache of `num_units` units that `epoch` creates whole: its units split
 /// into segments of [`segment_units`] each ([`segment_layout`]), numbered from zero. `None`
 /// when the cache does not split.
@@ -162,12 +154,9 @@ mod tests {
         let (plane, granularity) = (1 << 16, 1 << 21);
         assert_eq!(segment_units(plane, granularity), Some(32));
 
-        // Fitted to the storage, a cache rounds down by fewer units than a segment; fitted to a
-        // capacity, up by as few.
+        // Fitted to the storage, a cache rounds down by fewer units than a segment.
         assert_eq!(segmented_units(11_007, plane, granularity), 10_976);
         assert_eq!(segmented_units(11_008, plane, granularity), 11_008);
-        assert_eq!(segmented_units_above(10_977, plane, granularity), 11_008);
-        assert_eq!(segmented_units_above(7, plane, granularity), 32);
         assert_eq!(segment_layout(11_008, plane, granularity), Some((344, 32)));
 
         // Too few units for one segment, or a cache that is not whole segments, does not split.

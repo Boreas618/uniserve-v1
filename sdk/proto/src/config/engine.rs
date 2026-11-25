@@ -577,7 +577,6 @@ impl EngineConfig {
             host_queue_depth,
         } = worker;
         let KvCacheConfig {
-            max_tokens,
             arena_bytes,
             block_size,
             dtype,
@@ -617,7 +616,6 @@ impl EngineConfig {
             mem_fraction_static: *mem_fraction_static,
             load,
             kv_cache: KvCacheBuildPart {
-                max_tokens: *max_tokens,
                 arena_bytes: *arena_bytes,
                 block_size: *block_size,
                 dtype: *dtype,
@@ -681,7 +679,6 @@ impl EngineConfig {
 /// unchanged.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct KvCacheBuildPart<'a> {
-    pub max_tokens: Option<NonZeroU64>,
     pub arena_bytes: Option<NonZeroU64>,
     pub block_size: Option<NonZeroU32>,
     pub dtype: Option<PrefixCacheDtype>,

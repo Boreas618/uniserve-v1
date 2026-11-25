@@ -190,7 +190,7 @@ pub(crate) fn make_room(
                 *entry = entry.saturating_add(released_units.saturating_mul(*unit_bytes));
             }
 
-            let scheduler = epoch::scheduler_of(opened, number)?;
+            let scheduler = epoch::scheduler_of(open, opened, number)?;
             let kept = start.saturating_sub(stated.reserved);
             releases.push((index, number, scheduler, first, kept));
         }

@@ -592,6 +592,48 @@ pub unsafe fn external(
     borrowed(address, shape.into(), dtype, device)
 }
 
+/// The tensor of `shape` elements of `dtype` at `strides` elements apart from `address`, over
+/// memory the caller lends: a view of storage it owns whose elements are not contiguous, such as
+/// one field of every page of a device arena, whose pages lie at the stride of their alignment.
+///
+/// # Errors
+///
+/// As [`external`], and for `strides` of another rank than `shape`.
+///
+/// # Safety
+///
+/// As [`external`], for every element the strides address.
+pub unsafe fn external_strided(
+    address: u64,
+    shape: impl Into<Shape>,
+    strides: &[usize],
+    dtype: DType,
+    device: &Device,
+) -> Result<Tensor> {
+    let shape = shape.into();
+    if strides.len() != shape.rank() {
+        return Err(Error::Shape(format!(
+            "a view of {:?} elements at strides {strides:?}",
+            shape.dims()
+        )));
+    }
+    // The storage spans every element the view reaches: the last element's offset plus one.
+    let span = shape
+        .dims()
+        .iter()
+        .zip(strides)
+        .map(|(&extent, &stride)| extent.saturating_sub(1) * stride)
+        .sum::<usize>()
+        + usize::from(shape.elem_count() > 0);
+    let gpu = gpu(device, "a strided tensor over lent memory")?;
+    let storage = CudaStorage::borrowed(address, span, dtype, gpu)?;
+
+    Ok(Tensor::from_layout(
+        Storage::Backend(Box::new(storage)),
+        Layout::new(shape, strides.to_vec(), 0),
+    ))
+}
+
 /// The tensor `operand` views, over memory it borrows for the duration of a call: what the base
 /// lends a package's kernel for an operand of a call it computes ([`crate::Packages`]), with the
 /// operand's extents and strides, so a kernel reads a broadcast, a slice or a permutation as the

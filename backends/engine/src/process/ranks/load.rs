@@ -310,6 +310,10 @@ pub(crate) struct TextRank {
     /// served the GPU alone; from the rank's opening on, the region's numbering as the session
     /// holds it, which an earlier epoch of the layout may have stated ([`open_ranks`]).
     pub(crate) units: u32,
+    /// The bytes of one unit of the rank's arena, one rank's part of a unit of its region: the
+    /// device's segment ([`super::memory::ModelRunner::segment_granularity`]), or
+    /// [`META_UNIT`] on the meta device.
+    pub(crate) unit: u64,
     /// The units of `units` the rank's start creates segments for before its warm-up, which
     /// every rank of its host group agreed: the whole segments from the first that the GPU's
     /// quota held free at the division, beside the process measured before the warm-up. Once the
@@ -377,9 +381,10 @@ impl LoadedRank {
             Loaded::Text(text) => {
                 let min_units = {
                     let cache = service::lock(&text.cache);
-                    let layout = cache.layout();
-                    super::memory::fewest_units(layout)
-                        .saturating_add(self.model_runner.slot_state_units(layout))
+                    let (layout, unit) = (cache.layout(), cache.unit_bytes());
+                    let state = layout.state_bytes().div_ceil(unit.max(1));
+                    super::memory::fewest_units(layout, unit)
+                        .saturating_add(u32::try_from(state).unwrap_or(u32::MAX))
                 };
                 (Some(Arc::clone(&text.cache)), min_units)
             }
@@ -877,7 +882,7 @@ fn load_rank(
         Ok(((group, block_axes), loaded))
     })?;
     let layout = Arc::new(model_runner.cache_layout(meta.as_ref())?);
-    let least = fewest_units(&layout);
+    let least = fewest_units(&layout, META_UNIT);
     tracing::info!(
         rank = model_runner.rank(),
         elapsed_ms = elapsed_ms(),
@@ -1038,13 +1043,9 @@ fn load_rank(
             room,
         } => (storage, kernels, room),
         Backing::Meta { .. } => {
-            // The meta device allocates nothing, so each unit is one allocation granularity of it: its cache
-            // is the fewest units it serves with, each unit a segment.
-            let units = crate::memory::pool::segments::segmented_units_above(
-                least,
-                layout.plane_bytes,
-                layout.plane_bytes,
-            );
+            // The meta device allocates nothing, so each unit is one segment of it: its arena is
+            // the fewest units it serves with.
+            let units = least;
             return Ok(LoadedRank {
                 model_runner,
                 client: None,
@@ -1057,6 +1058,7 @@ fn load_rank(
                 loaded: Loaded::Text(Box::new(TextRank {
                     model: meta,
                     units,
+                    unit: META_UNIT,
                     first: units,
                     replaces: false,
                     peaks,
@@ -1139,14 +1141,7 @@ fn load_rank(
     // member as its package states it, the request slots and the cache's units; on a rank that
     // encodes images, also its vision runner's region, its region of encoder outputs and its
     // causal runner's feature buffer.
-    let (graph, scratch) = {
-        let meta = service::lock(&meta_cache);
-        model_runner.pools(
-            device,
-            (&meta_config, meta.layout(), meta.width()),
-            &[peaks],
-        )?
-    };
+    let (graph, scratch) = model_runner.pools(device, &[peaks])?;
     let mut regions = vec![("graph pool", graph), ("scratch pool", scratch)];
     if has_content {
         regions.push(("buffer pool", encoder_bytes(model.as_ref(), images)?));
@@ -1223,6 +1218,7 @@ fn load_rank(
         storage = %storage.socket,
         "the rank loaded its model and divided its device's quota"
     );
+    let unit = model_runner.segment_granularity(device)?;
     Ok(LoadedRank {
         model_runner,
         client: Some(client),
@@ -1235,6 +1231,7 @@ fn load_rank(
         loaded: Loaded::Text(Box::new(TextRank {
             model,
             units,
+            unit,
             first,
             replaces,
             peaks,
@@ -1312,11 +1309,15 @@ fn profile_instances(
     })
 }
 
-/// The meta owner of a text rank's cache over `layout`, at the fewest units the cache serves
+/// The bytes of one unit of an arena on the meta device, which allocates nothing: the largest
+/// alignment a page is read at, so every page of the layout lies whole in its units.
+pub(crate) const META_UNIT: u64 = crate::memory::pool::layout::MAX_ALIGN;
+
+/// The meta owner of a text rank's arena over `layout`, at the fewest units the arena serves
 /// with, and the config of its runner of `model` over it, as `model_runner` sizes them (steps
 /// 6-7): what the rank's profile run computes over, and what its statement reads until its
-/// opening. The owner holds the config's scratch page set over the meta device, which a runner
-/// over it is lent, so the profile run computes each bucket's paired forwards
+/// opening. The owner keeps the config's scratch pages over the meta device, which a runner over
+/// it is lent, so the profile run computes each bucket's paired forwards
 /// (`Forward::paired_forwards`) as the rank's shadow passes do.
 ///
 /// # Errors
@@ -1327,13 +1328,15 @@ fn meta_owners(
     model: &crate::package::PackageModel,
     layout: &Arc<CacheLayout>,
 ) -> Result<(StepConfig, Arc<Mutex<KvCacheMemory>>)> {
-    let least = fewest_units(layout);
-    let config = model_runner.causal_config(model, layout, least)?;
-    let mut cache =
-        KvCacheMemory::meta(model_runner.cache_config(Arc::clone(layout), least, None))?;
-    if config.scratch_pages > 0 {
-        cache.open_scratch(config.scratch_pages, None)?;
-    }
+    let least = fewest_units(layout, META_UNIT);
+    let config = model_runner.causal_config(model)?;
+    let step = StepRunner::step_counts(&config, !layout.fields.is_empty());
+    let cache = KvCacheMemory::meta(model_runner.cache_config(
+        Arc::clone(layout),
+        (least, META_UNIT),
+        None,
+        step,
+    ))?;
     Ok((config, Arc::new(Mutex::new(cache))))
 }
 

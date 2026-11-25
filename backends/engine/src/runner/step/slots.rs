@@ -53,11 +53,11 @@ use std::sync::Arc;
 use nn::family::TokenHistory;
 
 use crate::batch::{Columns, NewSlot};
+use evoserve::sampling::ban_words;
 use ops::allocator::ALIGNMENT;
 use platform::{Event, EventFlags, PinnedBuffer, Stream};
 use strum::{EnumCount, EnumIter, IntoEnumIterator as _};
 use tensor::{DType, Shape, Tensor};
-use evoserve::sampling::ban_words;
 
 use super::columns::slot_row;
 use crate::error::{Error, Result};

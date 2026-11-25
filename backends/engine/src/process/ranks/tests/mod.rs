@@ -95,12 +95,13 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     let server = StorageServer::start();
     let launch = launch();
 
-    // The rank's load to its division. A meta rank's cache holds the fewest units it serves
-    // with: the padding unit, which the region reserves, and one page of its one cache group.
+    // The rank's load to its division. A meta rank's arena holds the fewest units it serves
+    // with: one unit holds a block of every page of its one appended context, and the arena
+    // reserves none.
     let mut ranks = loaded(&launch);
     assert_eq!(ranks.len(), 1);
     let units = ranks[0].text().unwrap().units;
-    assert_eq!(units, 2);
+    assert_eq!(units, 1);
 
     // The session over the rank's layout: one scheduler of one group, whose KV region states its
     // numbering and no segment, and asks for no unit, since none of its memory exists yet.
@@ -149,25 +150,18 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     .unwrap();
     assert_eq!(spawned.len(), 1);
 
-    // The region grows into the granted segments: every unit past the padding unit.
+    // The arena grows into the granted segments: every unit's bytes of a rank's part.
     let pair = &mut pairs[0];
     let number = opened.regions[kv].0;
+    let bytes = u64::from(units) * open.regions[kv].part_bytes;
     let resize = Request::Resize {
-        region: number,
-        units: units - 1,
+        arena: u32::from(number),
+        bytes,
     };
     let resized = ask(pair, 1, &resize);
-    assert_eq!(
-        resized,
-        Completion::Resized {
-            units: units - 1,
-            evicted: Vec::new(),
-        }
-    );
+    assert_eq!(resized, Completion::Resized { bytes });
 
-    // An owner attached to the group and a block of class 0 allocated to it, both mapped into
-    // the group's block tables, whose regions are the ones the session numbered: unit 1, the one
-    // unit past the padding unit.
+    // An owner attached to the group, mapped into the group's tables.
     let attach = Request::Attach {
         owner: OwnerId(1),
         group: GroupId(0),
@@ -176,21 +170,7 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     let Completion::Attached { slot } = attached else {
         panic!("the owner is attached: {attached:?}");
     };
-    succeeded(workers.map(GroupId(0), slot, RequestId(2), attach, attached));
-
-    let allocate = Request::Allocate {
-        owner: OwnerId(1),
-        class: 0,
-        at: 0,
-        count: 1,
-        units: 0,
-    };
-    let allocated = ask(pair, 3, &allocate);
-    let Completion::Allocated { runs, .. } = &allocated else {
-        panic!("a block is allocated: {allocated:?}");
-    };
-    assert_eq!(*runs, vec![(number, 1, 1)]);
-    succeeded(workers.map(GroupId(0), slot, RequestId(3), allocate, allocated));
+    succeeded(workers.map(GroupId(0), slot, RequestId(2), Some(attach), attached));
 
     // What the group's ranks state of it: prefill and decode on every slot, over its one
     // full-attention cache group of 64-token pages.
@@ -232,7 +212,7 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     let mut next_client = engine_head(&server, 2, 2);
     let _next_pairs = next_client.open(next_open.clone()).unwrap();
     let next_opened = next_client.session().unwrap().1.clone();
-    assert_eq!(next_opened.regions[kv], (number, units - 1));
+    assert_eq!(next_opened.regions[kv], (number, units));
     assert_eq!(next_opened.segments[kv], *segments);
 
     let none = open_ranks(&mut successors, &next_open, &next_opened).unwrap();
@@ -276,7 +256,7 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     };
     assert_eq!(other_opened.limits[kv], units);
     assert_eq!(held.regions[kv].limit, units);
-    assert_eq!(other_opened.regions[kv], (number, units - 1));
+    assert_eq!(other_opened.regions[kv], (number, units));
     assert_eq!(other_opened.segments[kv], *segments);
 
     let none = open_ranks(&mut others, &held, &other_opened).unwrap();

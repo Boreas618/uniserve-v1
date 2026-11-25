@@ -239,9 +239,6 @@ pub const DEFAULT_HOST_RATIO: f64 = 2.0;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
 #[serde(default, deny_unknown_fields)]
 pub struct KvCacheConfig {
-    /// Capacity in tokens; sized from storage when unset.
-    #[reload(epoch)]
-    pub max_tokens: Option<NonZeroU64>,
     /// The bytes of each rank's device arena, which every context's pages lie in and the
     /// deployment's allocator places them in (`evoserve::allocator`); the device memory left once
     /// the weights, the kernels' workspaces and the graphs are in place when unset. The arena is
@@ -338,7 +335,6 @@ pub const DEFAULT_LEASE: Duration = Duration::from_secs(30);
 impl Default for KvCacheConfig {
     fn default() -> Self {
         Self {
-            max_tokens: None,
             arena_bytes: None,
             block_size: None,
             dtype: None,

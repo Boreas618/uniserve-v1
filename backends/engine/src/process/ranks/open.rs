@@ -169,7 +169,7 @@ fn open_rank(
     let layout = Arc::clone(service::lock(&rank.cache).layout());
     let units = match region {
         Some((units, _)) => units,
-        None => fewest_units(&layout),
+        None => fewest_units(&layout, rank.unit),
     };
     if region.is_some() && units != rank.units {
         tracing::info!(
@@ -180,7 +180,8 @@ fn open_rank(
         );
     }
     rank.units = units;
-    let config = model_runner.causal_config(rank.model.as_ref(), &layout, units)?;
+    let config = model_runner.causal_config(rank.model.as_ref())?;
+    let step = StepRunner::step_counts(&config, !layout.fields.is_empty());
     let inputs = StepRunner::input_bytes(&config, rank.model.as_ref())?;
     let member = match &rank.union {
         Some((group, targets, place, multiprocessors)) => model_runner.union_member(
@@ -211,18 +212,15 @@ fn open_rank(
     let creates_past = |table: &Segments| !standing_by && (!rank.replaces || table.is_empty());
     let (segments, created) = match region {
         Some((_, table)) => {
-            let granularity = match client {
-                Some(_) => model_runner.segment_granularity(device)?,
-                None => layout.plane_bytes,
-            };
             let held = if creates_past(table) { rank.first } else { 0 };
             let (segments, created) =
-                plane_segments(epoch, (units, held), layout.plane_bytes, granularity, table)?;
+                plane_segments(epoch, (units, held), rank.unit, rank.unit, table)?;
             (Some(segments), created)
         }
         None => (None, Segments::new()),
     };
-    let cache_config = model_runner.cache_config(Arc::clone(&layout), units, segments);
+    let cache_config =
+        model_runner.cache_config(Arc::clone(&layout), (units, rank.unit), segments, step);
     let meta_cache = KvCacheMemory::meta(cache_config.clone())?;
 
     let Some(client) = client.clone() else {
@@ -265,11 +263,7 @@ fn open_rank(
     // it reserves; the resident pool holds, on a rank that encodes content, its region of
     // content outputs.
     let peaks = [rank.peaks];
-    let (_, scratch) = model_runner.pools(
-        device,
-        (&config, &cache_config.layout, cache_config.width),
-        &peaks,
-    )?;
+    let (_, scratch) = model_runner.pools(device, &peaks)?;
     let outputs = if rank.has_content {
         encoder_bytes(rank.model.as_ref(), images)?
     } else {
@@ -295,19 +289,15 @@ fn open_rank(
     // Step 18: the cache, whose segments the rank maps or creates at the Storage Server.
     let stream =
         Stream::new(device).with_context(|| format!("creating device {}'s stream", device.0))?;
-    let mut cache = KvCacheMemory::open(cache_config, (device, &kv_peers), &*client, &stream)
-        .context("opening the rank's KV cache")?;
+    // The arena's step pages, the scratch pages of paired forwards among them, lie after its
+    // region's memory in the same view.
+    let cache = KvCacheMemory::open(cache_config, (device, &kv_peers, epoch), &*client, &stream)
+        .context("opening the rank's arena")?;
     tracing::info!(
         rank = model_runner.rank(),
         elapsed_ms = began.elapsed().as_millis() as u64,
-        "the rank mapped its KV cache's segments"
+        "the rank mapped its arena's segments"
     );
-
-    // Step 20: the scratch page set of paired forwards, the pages the rows of a batch share,
-    // from the scratch pool.
-    if config.scratch_pages > 0 {
-        cache.open_scratch(config.scratch_pages, Some((&mut pool, &stream)))?;
-    }
     let cache = Arc::new(Mutex::new(cache));
 
     // On a rank that encodes content, its media memory over its group's region of encoder
@@ -487,9 +477,14 @@ pub(crate) fn bind(
             }
             let host = rank_host(rank)?;
             let part = rank.model_runner.part();
-            let names: Vec<Option<String>> = host_regions
+            let names: Vec<Option<(String, u64)>> = host_regions
                 .iter()
-                .map(|region| region.map(|index| layout.regions[usize::from(index)].name.clone()))
+                .map(|region| {
+                    region.map(|index| {
+                        let held = &layout.regions[usize::from(index)];
+                        (held.name.clone(), held.part_bytes)
+                    })
+                })
                 .collect();
             let device = rank.device()?;
             Ok(Some((
@@ -511,16 +506,21 @@ pub(crate) fn bind(
                     let Some((client, cache, device, host, part, names)) = task else {
                         return Ok(Vec::new());
                     };
-                    let name_refs: Vec<Option<&str>> = names.iter().map(Option::as_deref).collect();
+                    let name_refs: Vec<Option<(&str, u64)>> = names
+                        .iter()
+                        .map(|named| named.as_ref().map(|(name, part)| (name.as_str(), *part)))
+                        .collect();
                     let stream = Stream::new(device).with_context(|| {
                         format!("creating device {}'s copy stream", device.0)
                     })?;
                     service::lock(&cache)
                         .map_host_parts(&client, (&name_refs, part), stream)
                         .context("mapping the rank's parts of the host KV regions")?;
-                    let mut mapped = Vec::new();
-                    for name in names.into_iter().flatten() {
-                        mapped.push((name, host.clone(), part, Vec::new(), None));
+                    let mut mapped: Vec<Place> = Vec::new();
+                    for (name, _) in names.into_iter().flatten() {
+                        if !mapped.iter().any(|(held, ..)| *held == name) {
+                            mapped.push((name, host.clone(), part, Vec::new(), None));
+                        }
                     }
                     Ok(mapped)
                 })
@@ -571,17 +571,12 @@ pub(crate) fn bind(
             continue;
         };
 
-        // The rank's part of its scheduler's KV units in its group's memory.
+        // The rank's part of its scheduler's arena in its group's memory. A page of it is bytes
+        // of the arena, which no unit layout reshards between replicas.
         let part = rank.model_runner.part();
         let region = layout.regions[usize::from(kv)].name.clone();
-        let (runs, unit) = {
-            let cache = service::lock(&text.cache);
-            (
-                unit_runs(&cache.info().plane_runs),
-                cache.layout().unit_layout(),
-            )
-        };
-        stated((region, group.memory.clone(), part, runs, Some(unit)))?;
+        let runs = unit_runs(service::lock(&text.cache).plane_runs());
+        stated((region, group.memory.clone(), part, runs, None))?;
 
         for entry in mapped_host {
             stated(entry)?;
@@ -617,7 +612,7 @@ fn set_regions(
     };
     let mut cache = service::lock(&rank.text()?.cache);
     cache.set_regions(CacheRegions {
-        units: number(kv)?,
+        arena: number(kv)?,
         host: numbered(host)?,
     })?;
     drop(cache);
@@ -634,7 +629,7 @@ fn set_regions(
 /// A text rank whose cache states no layout.
 fn whole_host_regions(rank: &LoadedRank, layout: &Open) -> Result<Vec<String>> {
     let Loaded::Text(text) = &rank.loaded;
-    let first = service::lock(&text.cache).layout().group_count();
+    let first = service::lock(&text.cache).layout().classes.len();
     let mut names: Vec<String> = Vec::new();
     for class in layout.classes.iter().skip(first) {
         if let Some((region, _)) = class.host {
@@ -678,16 +673,16 @@ fn stated_regions<'a>(
         .and_then(|regions| regions.first())
         .copied()
         .context("the session states no KV region of the rank's group")?;
-    let groups = service::lock(&rank.text()?.cache).layout().group_count();
-    let classes = layout.classes.iter().take(groups);
+    let held = service::lock(&rank.text()?.cache).layout().classes.len();
+    let classes = layout.classes.iter().take(held);
     let host = classes
         .map(|class| class.host.map(|(region, _)| region))
         .collect();
     Ok(Some((group, kv, host)))
 }
 
-/// Per cache group, the index of its host region in a session's layout, `None` where it has
-/// none.
+/// Per class of the arena, the index of its host region in a session's layout, `None` where it
+/// has none.
 type HostRegions = Vec<Option<u8>>;
 
 /// The session's statement of `rank`'s group.
@@ -762,8 +757,9 @@ fn session_group(rank: &LoadedRank, layout: &Open) -> Result<GroupId> {
 /// instead and maps none.
 ///
 /// A group's ranks report to its sequences in the order `Route` states: this process's
-/// workers of the group, then its peer links. The unit sizes the tables count a copy by are
-/// every region's of the session, so every rank of a group starts the same copies with a batch.
+/// workers of the group, then its peer links. Every rank of a group states the same pages of a
+/// copy, whose bytes the tables count, so every rank of a group starts the same copies with a
+/// batch.
 ///
 /// # Errors
 ///
@@ -775,12 +771,9 @@ pub(crate) fn spawn(
     registers: &dyn Fn(GroupId) -> Result<Vec<(QueuePair, usize)>>,
     remotes: Vec<(Vec<GroupId>, Arc<Remote>)>,
 ) -> Result<(Arc<Route>, Vec<Arc<Worker>>)> {
-    let unit_bytes: Vec<(u8, u64)> = opened
-        .regions
-        .iter()
-        .zip(&layout.regions)
-        .map(|((number, _), region)| (*number, region.unit_bytes))
-        .collect();
+    // The pages of one block of each class: a context class's shapes, and none stated for a
+    // class of units, whose block is a page on each rank that backs it.
+    let shapes: Vec<usize> = layout.classes.iter().map(|class| class.pages.len()).collect();
 
     // Each rank's group, and its place among the group's ranks of this process.
     let mut placed: Vec<(GroupId, usize)> = Vec::with_capacity(ranks.len());
@@ -841,7 +834,7 @@ pub(crate) fn spawn(
                 crate::runner::Forward::graphs(&runner).set_launch_barrier(Arc::clone(barrier));
             }
             let runners: Vec<Box<dyn Runner>> = vec![Box::new(runner)];
-            let tables = BlockTables::new(*id, &mapped, &unit_bytes).with_parts(&parts);
+            let tables = BlockTables::new(*id, &mapped, &shapes).with_parts(&parts);
             (tables, runners)
         };
         let group_sequences = sequences
@@ -929,9 +922,10 @@ fn host_part_bits(
     Ok(bits)
 }
 
-/// The regions a text rank of the session's group `group` maps, by the response's numbers: the
-/// group's slot rows, its regions of every class, and every host region a class copies to.
-fn text_regions(layout: &Open, opened: &Opened, group: Option<&Group>) -> Vec<u8> {
+/// The regions a text rank of the session's group `group` maps, by the response's numbers, each
+/// with the bytes of one rank's part of a unit of it: the group's slot rows, its regions of every
+/// class (its arena among them), and every host region a class copies to.
+fn text_regions(layout: &Open, opened: &Opened, group: Option<&Group>) -> Vec<(u8, u64)> {
     let Some(group) = group else {
         return Vec::new();
     };
@@ -944,10 +938,11 @@ fn text_regions(layout: &Open, opened: &Opened, group: Option<&Group>) -> Vec<u8
                 .filter_map(|class| class.host.map(|(region, _)| region)),
         )
         .filter_map(|index| {
+            let part = layout.regions.get(usize::from(index))?.part_bytes;
             opened
                 .regions
                 .get(usize::from(index))
-                .map(|(number, _)| *number)
+                .map(|(number, _)| (*number, part))
         })
         .collect()
 }

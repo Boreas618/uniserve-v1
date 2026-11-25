@@ -97,11 +97,12 @@ COUNT = chat.body(
 # A prompt of several blocks, whose blocks the serving epoch commits.
 CACHED_PROMPT = "Describe the sea in one sentence. " * 40
 # Options every deployment of the tests serves with: few captured graphs,
-# so that epochs start while the count streams, and a small KV cache.
+# so that epochs start while the count streams, and a small KV cache: 3 GiB
+# hold 32768 tokens of Qwen3-30B-A3B at 96 KiB each.
 OPTIONS: Config = {
     "model": CHECKPOINTS["qwen3"].model,
     "served_model_name": NAME,
-    "kv_cache_config": {"max_tokens": 32768},
+    "kv_cache_config": {"arena_bytes": 3 << 30},
     "chat_config": {"reasoning_parser": "none"},
     "cuda_graph_config": {
         "prefill_token_sizes": [512],
@@ -737,13 +738,13 @@ def test_a_resource_change_continues_requests_with_a_smaller_cache(
     changes = {
         "mem_fraction_static": 0.8,
         "device_config": {"queue_depth": 3},
-        "kv_cache_config": {"max_tokens": 32768, "host_gib": 8},
+        "kv_cache_config": {"arena_bytes": 3 << 30, "host_gib": 8},
     }
     # The cache also holds the executor's scratch units. Both capacities must
     # fit the full count beside those units throughout the target's
     # preparation.
     with _serve(
-        deployments, {"kv_cache_config": {"max_tokens": 65536}}, SHORT_TRIAL
+        deployments, {"kv_cache_config": {"arena_bytes": 6 << 30}}, SHORT_TRIAL
     ) as server:
         before = _executing(server)
         streaming = Streaming(server)
@@ -753,7 +754,7 @@ def test_a_resource_change_continues_requests_with_a_smaller_cache(
         configured = admin.current(server).config
         assert configured["mem_fraction_static"] == 0.8
         assert configured["device_config"]["queue_depth"] == 3
-        assert configured["kv_cache_config"]["max_tokens"] == 32768
+        assert configured["kv_cache_config"]["arena_bytes"] == 3 << 30
         assert configured["kv_cache_config"]["host_gib"] == 8
         for stream in streams:
             stream.join()

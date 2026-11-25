@@ -108,7 +108,7 @@ def test_a_group_over_two_hosts_promotes_its_standby_when_a_hosts_rank_is_lost(
             "device_config": {"worker_hosts": [peer_host.name]},
             # Few captured graphs, so that the standby epoch parks soon, and
             # a small KV cache.
-            "kv_cache_config": {"max_tokens": 32768},
+            "kv_cache_config": {"arena_bytes": 3 << 30},
             "chat_config": {"reasoning_parser": "none"},
             "cuda_graph_config": {
                 "prefill_token_sizes": [512],

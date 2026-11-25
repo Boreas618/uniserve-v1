@@ -1752,7 +1752,7 @@ def test_requests_that_outgrow_the_cache_in_decode_all_finish(
     """A cache that fills while its requests decode gives one of them up.
 
     Admission holds what a request's prompt takes and not what it generates, so
-    eight counts on a cache of 8192 tokens outgrow it as they decode. The one
+    eight counts on a cache of 8192 tokens (768 MiB of 96 KiB tokens) outgrow it as they decode. The one
     admitted last gives its units back and continues from the tokens it
     generated, so every count ends whole and none starves. A count alone that
     fills the whole cache ends at the length the cache holds, with the finish
@@ -1760,7 +1760,7 @@ def test_requests_that_outgrow_the_cache_in_decode_all_finish(
     """
     name = "qwen3-live-decode-growth"
     options = merged(
-        SIZED_OPTIONS, {"kv_cache_config": {"max_tokens": 8192, **tiers}}
+        SIZED_OPTIONS, {"kv_cache_config": {"arena_bytes": 768 << 20, **tiers}}
     )
     # About 3400 tokens each (a number of three digits, its comma and its
     # space are five tokens), so eight of them need more than three caches of

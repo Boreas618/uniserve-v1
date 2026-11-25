@@ -1083,9 +1083,6 @@ impl Batch {
             draws: source.draws[..cut_rows(source.draws.len())].to_vec(),
             page_size: source.page_size,
             max_kv_len: source.max_kv_len,
-            checkpoints: cut(&source.checkpoints, rows),
-            state_flags: source.state_flags[..cut_rows(source.state_flags.len())].to_vec(),
-            state_interval: source.state_interval,
             state_copies: source
                 .state_copies
                 .iter()

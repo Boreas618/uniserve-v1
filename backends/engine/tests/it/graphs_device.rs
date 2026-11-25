@@ -15,7 +15,7 @@
 use super::device;
 
 use engine::memory::pool::Blocks;
-use engine::runner::model::StateViews;
+use engine::memory::pool::View;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::sync::Arc;
@@ -117,25 +117,27 @@ impl Tiny {
     }
 }
 
-/// An appended context the test model attends over none of: one meta block of one layer.
+/// An appended context the test model attends over none of: one layer of one head of 8 F32
+/// elements, over an arena of no device.
 fn unread() -> Blocks {
-    let meta = |dims: &[usize], dtype| ops::meta_tensor(dims, dtype).expect("a meta tensor");
-    Blocks {
-        tables: meta(&[1, 1], DType::U32),
-        writable: meta(&[1, 1], DType::U32),
-        block_size: 1,
-        planes: [
-            meta(&[1, 1, 1, 1, 1], DType::F32),
-            meta(&[1, 1, 1, 1, 1], DType::F32),
-        ],
-        flags: [
-            meta(&[1, 1, 1, 1, 1], DType::U8),
-            meta(&[1, 1, 1, 1, 1], DType::U8),
-        ],
-        scales: None,
+    use engine::memory::context::{AttentionPlanes, ContextLayout, StateField};
+
+    let field = |name: &str| StateField {
+        name: name.to_owned(),
+        dtype: DType::F32,
+        dims: vec![1, 8],
+    };
+    let planes = AttentionPlanes {
+        layers: 1,
+        kv_heads: 1,
+        head_dim: 8,
         index_keys: None,
-        workspace: meta(&[1], DType::U8),
-    }
+    };
+    let keys = ContextLayout::appended_planes("kv", (0, 0), planes, vec![field("keys"), field("values")]);
+    let arena =
+        engine::memory::pool::meta_arena(&[keys], (16, DType::F32), (1, 1), Default::default())
+            .expect("an arena of no device");
+    arena.blocks(0).expect("its context")
 }
 
 impl Tiny {
@@ -147,7 +149,7 @@ impl Tiny {
         &self,
         batch: &TokenBatch,
         _pages: &Blocks,
-        _state: Option<&StateViews>,
+        _state: Option<&View>,
         _exchange: Option<&ExpertExchange>,
         hidden: &Tensor,
     ) -> nn::Result<Tensor> {
@@ -167,13 +169,12 @@ impl Tiny {
 
 /// The model's batch over five index columns of `rows` rows.
 fn token_batch(columns: [Tensor; 5], rows: usize, bound: u32) -> TokenBatch {
-    let [ids, positions, slot_mapping, seq_lens, query_offsets] = columns;
+    let [ids, positions, _, seq_lens, query_offsets] = columns;
 
     TokenBatch {
         token_ids: None,
         token_history: None,
         positions,
-        slot_mapping,
         seq_lens,
         queries: nn::spans(&query_offsets).expect("the rows' spans"),
         query_offsets,

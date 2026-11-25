@@ -57,8 +57,6 @@ pub const NO_PAGE: i64 = -1;
 pub struct TokenBatch {
     /// `[tokens]` I32 rotary positions.
     pub positions: Tensor,
-    /// `[tokens]` U32 cache slots; [`NO_SLOT`] writes nothing and initializes nothing.
-    pub slot_mapping: Tensor,
     /// `[rows]` U32 keys visible to each row's last query.
     pub seq_lens: Tensor,
     /// `[rows + 1]` U32: where each row's span of tokens begins, the batch's token count last. A
@@ -239,7 +237,6 @@ impl TokenBatch {
         let (rows, tokens) = (self.rows(), self.tokens());
         for (name, column, expected, dtype) in [
             ("positions", &self.positions, tokens, DType::I32),
-            ("slot_mapping", &self.slot_mapping, tokens, DType::U32),
             ("seq_lens", &self.seq_lens, rows, DType::U32),
             ("query_offsets", &self.query_offsets, rows + 1, DType::U32),
             ("queries", &self.queries, rows, DType::U32),
@@ -427,7 +424,6 @@ impl TokenBatch {
 
         Ok(Self {
             positions: self.positions.narrow(0, start, tokens)?,
-            slot_mapping: self.slot_mapping.narrow(0, start, tokens)?,
             seq_lens: self.seq_lens.narrow(0, first, count)?,
             query_offsets: offsets(&self.query_offsets)?,
             queries: self.queries.narrow(0, first, count)?,
@@ -736,7 +732,6 @@ mod tests {
     fn batch(rows: usize) -> TokenBatch {
         TokenBatch {
             positions: column(DType::I32, rows),
-            slot_mapping: column(DType::U32, rows),
             seq_lens: column(DType::U32, rows),
             query_offsets: column(DType::U32, rows + 1),
             queries: column(DType::U32, rows),
@@ -766,12 +761,12 @@ mod tests {
         // The consistent one passes, or the rest of this test proves nothing.
         batch(15).check().expect("a consistent batch");
 
-        // A slot short: the write would scatter 14 rows and address a fifteenth slot that is
-        // not there.
+        // A position short: the rotary embedding would read a fifteenth position that is not
+        // there.
         let mut short = batch(15);
-        short.slot_mapping = column(DType::U32, 14);
-        let error = short.check().expect_err("a slot mapping of another length");
-        assert!(format!("{error}").contains("slot_mapping"), "{error}");
+        short.positions = column(DType::I32, 14);
+        let error = short.check().expect_err("positions of another length");
+        assert!(format!("{error}").contains("positions"), "{error}");
 
         // An index column is unsigned: a signed one is another element type.
         let mut signed = batch(15);
@@ -808,14 +803,12 @@ mod tests {
         let mut strided = batch(4);
         strided.num_tokens = 12;
         strided.positions = column(DType::I32, 12);
-        strided.slot_mapping = column(DType::U32, 12);
         strided.logits_rows = column(DType::U32, 12);
         strided.check().expect("four rows of three tokens");
         assert_eq!(strided.span(), 3);
         let mut ragged = batch(4);
         ragged.num_tokens = 5;
         ragged.positions = column(DType::I32, 5);
-        ragged.slot_mapping = column(DType::U32, 5);
         assert!(ragged.check().is_err());
 
         // And an empty batch is not a batch.

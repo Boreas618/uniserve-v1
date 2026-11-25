@@ -251,9 +251,9 @@ pub(crate) fn grow(
 /// relaunch, which created none past the memory its lost predecessor left, creates here what its
 /// quota holds past it once its warm process has taken that predecessor's reservation over.
 ///
-/// `capacity` is the tokens a deployment states its cache holds (`kv_cache_config.max_tokens`)
-/// when a start creates its regions: such a region is created whole, and refused, naming the
-/// capacity and the warm processes of this process's ranks, when a rank's quota cannot hold what
+/// `arena` is the bytes a deployment states each rank's device arena takes
+/// (`kv_cache_config.arena_bytes`) when a start creates its regions: such a region is created
+/// whole, and refused, naming the stated bytes and the warm processes of this process's ranks, when a rank's quota cannot hold what
 /// it gave back even as the epochs it starts beside drain (`Room::elsewhere`); what those epochs
 /// hold now it grows into by `Grow` as they drain. `limit` caps the segments each region creates,
 /// a round of a grow's ([`grow`]); `None` creates every one that fits. Returns the segments the
@@ -261,20 +261,20 @@ pub(crate) fn grow(
 ///
 /// # Errors
 ///
-/// A stated capacity the quota cannot hold, a rank's failure or refusal, or the Storage
+/// A stated arena the quota cannot hold, a rank's failure or refusal, or the Storage
 /// Server's refusal of a grant.
 pub(crate) fn create_fitting(
     head: &mut StorageClient,
     binding: &WeightBinding,
-    capacity: Option<u64>,
+    arena: Option<u64>,
     limit: Option<u32>,
 ) -> Result<usize> {
     let regions = device_regions(head)?;
 
     let mut created = 0;
     for (index, number, name, groups) in regions {
-        if let Some(tokens) = capacity {
-            whole(binding, &groups, number, (&name, tokens))?;
+        if let Some(bytes) = arena {
+            whole(binding, &groups, number, (&name, bytes))?;
         }
         let fitting = binding.fitting_segments(&groups, number)?;
         let fitting = limit.map_or(fitting, |limit| fitting.min(limit));
@@ -336,7 +336,7 @@ pub(crate) fn ask_warm_room(
 /// region keeps the segments from the first that every rank of it, the peers' included, holds
 /// beside its warm process (`WeightBinding::warm_segments`); the head withdraws the rest from the
 /// region's space, the last first, and the ranks give them back, so each rank's warm process then
-/// fits its quota and is reserved (`WeightBinding::reserve_serving`). A stated capacity that gave
+/// fits its quota and is reserved (`WeightBinding::reserve_serving`). A stated arena that gave
 /// a segment back here is refused by name when the ranks create what fits ([`create_fitting`]).
 ///
 /// The session's regions hold no unit yet (the schedulers resize them once the engine is
@@ -377,22 +377,22 @@ pub(crate) fn keep_warm_segments(head: &mut StorageClient, binding: &WeightBindi
     Ok(())
 }
 
-/// Refuses a device region `name` (numbered `number`) of a deployment that states a capacity of
-/// `tokens` tokens whose ranks, those of the worker groups `groups`, cannot hold every segment
+/// Refuses a device region `name` (numbered `number`) of a deployment that states an arena of
+/// `bytes` bytes whose ranks, those of the worker groups `groups`, cannot hold every segment
 /// they gave back: what the deployment's quota
 /// of a rank's GPU and its device have room for, with what other epochs of the deployment hold
 /// there, which returns as they drain ([`create_fitting`]).
 ///
 /// # Errors
 ///
-/// The refusal, naming the capacity, the bytes the given-back segments take on the rank's GPU, its
+/// The refusal, naming the stated arena, the bytes the given-back segments take on the rank's GPU, its
 /// room, and the warm processes this process's ranks reserved; a rank's failure to state its
 /// segments or its room.
 fn whole(
     binding: &WeightBinding,
     groups: &[GroupId],
     number: u8,
-    (name, tokens): (&str, u64),
+    (name, stated): (&str, u64),
 ) -> Result<()> {
     // Every rank of a region holds the same segments; the units given back are the most any
     // rank's table leaves uncreated.
@@ -426,7 +426,7 @@ fn whole(
             .collect();
         let gpu: String = gpu.iter().map(|byte| format!("{byte:02x}")).collect();
         bail!(
-            "kv_cache_config.max_tokens = {tokens} does not fit beside the warm process: \
+            "kv_cache_config.arena_bytes = {stated} does not fit beside the warm process: \
              region {name} needs {needed} more bytes on GPU {gpu}, whose quota leaves {} and \
              whose device has {} free, with {} that other epochs hold; the warm processes of this \
              process's ranks hold {}",
@@ -511,7 +511,8 @@ pub(super) fn kv_regions(open: &Open) -> Vec<usize> {
         .groups
         .iter()
         .flat_map(|group| group.regions.iter().zip(&open.classes))
-        .filter(|(_, class)| class.units > 0)
+        // A context class's pages lie in the group's arena; a class of units, in its region.
+        .filter(|(_, class)| class.context.is_some() || class.units > 0)
         .flat_map(|(regions, _)| regions.iter().map(|&region| usize::from(region)))
         .filter(|&index| {
             open.regions
@@ -563,22 +564,43 @@ pub(super) fn groups_of(open: &Open, index: usize) -> Vec<GroupId> {
         .collect()
 }
 
+/// Every region a scheduler's queue pair uses, by the scheduler's position in the session's
+/// order and the region's number: the slot rows and the regions of every class of the groups the
+/// scheduler lists, each once.
+pub(super) fn scheduler_regions(open: &Open, opened: &Opened) -> Vec<(usize, u8)> {
+    let mut used = Vec::new();
+    for (scheduler, listed) in open.schedulers.iter().enumerate() {
+        for group in open
+            .groups
+            .iter()
+            .filter(|group| listed.contains(&group.id))
+        {
+            let indices =
+                std::iter::once(group.slots).chain(group.regions.iter().flatten().copied());
+            for index in indices {
+                let Some(&(number, _)) = opened.regions.get(usize::from(index)) else {
+                    continue;
+                };
+                if !used.contains(&(scheduler, number)) {
+                    used.push((scheduler, number));
+                }
+            }
+        }
+    }
+    used
+}
+
 /// The position, in the session's order of schedulers, of the scheduler whose queue pair uses the
 /// region the buffer pool numbers `number`: the one whose `Resize` changes it.
 ///
 /// # Errors
 ///
 /// When no scheduler's queue pair uses the region.
-pub(super) fn scheduler_of(opened: &Opened, number: u8) -> Result<usize> {
-    opened
-        .registers
-        .iter()
-        .position(|registers| {
-            registers
-                .capacity
-                .iter()
-                .any(|&(numbered, _)| numbered == number)
-        })
+pub(super) fn scheduler_of(open: &Open, opened: &Opened, number: u8) -> Result<usize> {
+    scheduler_regions(open, opened)
+        .into_iter()
+        .find(|&(_, used)| used == number)
+        .map(|(scheduler, _)| scheduler)
         .with_context(|| format!("no scheduler's queue pair uses region {number}"))
 }
 
@@ -677,8 +699,8 @@ pub(super) fn grant_held(
 /// The session asks for no unit of a region whose memory the ranks create once it is open, so
 /// this is how a promoted engine's regions ([`promote`]), and a woken engine's, reach the
 /// segments the head granted. A region an earlier epoch opened keeps that epoch's numbering and
-/// units at `Open`, so this is how the epoch's own statement of its device cache
-/// (`kv_cache_config.max_tokens`) and of its host tier (`kv_cache_config.host_gib`) takes effect
+/// units at `Open`, so this is how the epoch's own statement of its device arena
+/// (`kv_cache_config.arena_bytes`) and of its host tier (`kv_cache_config.host_gib`) takes effect
 /// on a region of the same layout, a shrink to fewer units and a
 /// grow back alike, once the epoch is promoted.
 ///
@@ -694,8 +716,8 @@ pub(super) fn grow_regions(
         let (open, opened) = session(&head)?;
 
         let mut targets = Vec::new();
-        for (scheduler, registers) in opened.registers.iter().enumerate() {
-            for &(number, _) in &registers.capacity {
+        for (scheduler, number) in scheduler_regions(open, opened) {
+            {
                 let Ok(index) = index_of(opened, number) else {
                     continue;
                 };

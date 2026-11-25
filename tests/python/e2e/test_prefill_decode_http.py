@@ -286,8 +286,8 @@ def test_requests_transfer_through_schedule_changes_and_an_epoch_change(
     """  # noqa: D205
     # The epoch change's target engines start beside the serving ones on the
     # same GPUs: a cache of a bounded size leaves them room, and changes no
-    # token.
-    bounded = {"kv_cache_config": {"max_tokens": 32768}}
+    # token. 3 GiB hold 32768 tokens of 96 KiB.
+    bounded = {"kv_cache_config": {"arena_bytes": 3 << 30}}
     with deployments.serve(
         merged(OPTIONS, _split(None), bounded),
         calibration=deployments.calibration(),

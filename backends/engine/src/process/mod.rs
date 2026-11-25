@@ -3909,7 +3909,6 @@ impl MainProcess {
         config.kv_cache.prefix_caching = tuning.prefix_caching;
         config.kv_cache.host_tier = tuning.host_tier;
         config.kv_cache.boundary_interval = tuning.boundary_interval;
-        config.kv_cache.state_interval = tuning.state_interval;
         config.kv_cache.prefetch_timeout_base = tuning.prefetch_timeout_base;
         config.kv_cache.prefetch_timeout_per_ki_token = tuning.prefetch_timeout_per_ki_token;
         config.kv_cache.lease = tuning.lease;

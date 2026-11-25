@@ -671,30 +671,24 @@ pub trait Runner: Forward {
         Ok(())
     }
 
-    /// Reports whether applying `transitions` requires upgrading at least one currently-`ReadOnly`
-    /// mapped segment back to `ReadWrite` (`cuMemSetAccess`), requiring the worker to settle
-    /// in-flight device batches before mutating GPU page tables.
-    fn needs_writable_protection(&mut self, transitions: &[(storage::runtime::Run, bool)]) -> bool {
-        let _ = transitions;
-        false
-    }
-
-    /// Applies V1 device memory protection transitions (`(run, writable)`) produced by
-    /// [`BlockTables::protections`]: read-write upgrades are applied immediately; when
-    /// `apply_readonly` is `false`, `ReadWrite -> ReadOnly` downgrades are deferred until
-    /// [`Runner::flush_readonly_protections`].
-    fn protect_blocks(
+    /// Copies each page of `moves` to its new place, `(from, to)`, both in memory the runner holds
+    /// ([`Runner::maps`]), on the runner's stream: behind every batch launched before and ahead of
+    /// the batch the worker runs next, which reads the tables repointed to the new places.
+    ///
+    /// # Errors
+    ///
+    /// When a copy cannot be issued; the worker then reports every move not carried out. The
+    /// default refuses every move: a runner that maps no arena is passed none.
+    fn move_pages(
         &mut self,
-        transitions: &[(storage::runtime::Run, bool)],
-        apply_readonly: bool,
+        moves: &[(storage::runtime::Page, storage::runtime::Page)],
     ) -> Result<()> {
-        let _ = (transitions, apply_readonly);
-        Ok(())
-    }
-
-    /// Applies deferred V1 `ReadWrite -> ReadOnly` downgrades at a settled/idle device boundary.
-    fn flush_readonly_protections(&mut self) -> Result<()> {
-        Ok(())
+        match moves.first() {
+            Some(_) => Err(crate::error::Error::Unsupported(
+                "this runner holds no arena to move pages in".into(),
+            )),
+            None => Ok(()),
+        }
     }
 
     /// Whether the runner's memory holds `region`, by the number the buffer pool's response to
@@ -864,20 +858,6 @@ pub(crate) fn refused(message: String) -> CallOutput {
         error_message: Some(message),
         ..performed()
     }
-}
-
-/// The bytes of one element of `dtype`.
-///
-/// # Errors
-///
-/// [`crate::error::Error::Invalid`] for an element type with no whole-byte layout.
-pub(crate) fn element_bytes(dtype: tensor::DType) -> Result<u64> {
-    ops::abi::bytes(dtype).ok_or_else(|| {
-        crate::error::Error::Invalid(format!(
-            "{} has no whole-byte element",
-            ops::abi::name(dtype)
-        ))
-    })
 }
 
 /// The address of `tensor`'s first element: a device address, or for a meta tensor the address

@@ -20,7 +20,6 @@ use engine::memory::tables::Change;
 use engine::memory::weights::WeightStore;
 use nn::{Checkpoint, DType, RetainedWeights, Shape, Tensor, WeightKey, WeightLoader};
 use platform::DeviceId;
-use proto::request::PrefixCacheDtype;
 use storage::{Claim, Claimant, Client, Role, Scope};
 use tensor::DeviceLocation;
 use testkit::StorageServer;
@@ -504,11 +503,15 @@ fn write_device(address: u64, bytes: &[u8], stream: &platform::Stream) {
 /// The KV caches a rank of each of two epochs opens over one region address the same cells:
 /// the second lays its planes out from the region's segment table, as the response to `Open`
 /// states it, and maps every storage the first created, the flags and the FP8 scales included.
-/// A flag and a scale one cache writes the other reads, and a unit the buffer pool gives the
-/// second epoch is reset where both read it, with nothing copied between them.
+/// Two epochs of one region address the same bytes of its arena: a page one writes through its
+/// view of a field the other reads through its own; and a page the buffer pool places anew has
+/// its written flag reset by the tables' write of the epoch it is placed for, before a batch
+/// reads it.
 #[test]
 #[ignore = "requires a GPU"]
-fn two_epochs_of_one_region_address_the_same_flags_and_scales() {
+fn two_epochs_of_one_region_address_the_same_pages() {
+    use engine::memory::context::{AttentionPlanes, ContextLayout, StateField};
+
     let device = DeviceId(0);
     let stream = platform::Stream::new(device).unwrap();
     let server = StorageServer::with_transfer_server(crate::helper());
@@ -526,28 +529,40 @@ fn two_epochs_of_one_region_address_the_same_flags_and_scales() {
     let target =
         StorageClient::connect_rank(&launch(&server, claim, next, false), GROUP, 0, 2).unwrap();
 
-    // An FP8 cache whose planes split into segments of multiples of the allocation granularity.
-    let layout = Arc::new(
-        CacheLayout::dense(64, 2, 2, 256, PrefixCacheDtype::Float8E4m3Fn)
-            .validated()
-            .unwrap(),
-    );
+    // An appended context of two layers of two heads of 256 BF16 elements in blocks of 64
+    // positions: a 128 KiB page a layer, aligned at its size.
+    let field = |name: &str| StateField {
+        name: name.to_owned(),
+        dtype: DType::BF16,
+        dims: vec![2, 256],
+    };
+    let planes = AttentionPlanes {
+        layers: 2,
+        kv_heads: 2,
+        head_dim: 256,
+        index_keys: None,
+    };
+    let keys = ContextLayout::appended_planes("kv", (0, 0), planes, vec![field("keys"), field("values")]);
+    let layout = Arc::new(CacheLayout::new(&[keys], 64, DType::BF16).unwrap());
     let granularity = platform::DeviceAllocation::granularity(device).unwrap() as u64;
-    let units = segments::segmented_units(512, layout.plane_bytes, granularity);
+    let units = 8;
     let config = |segments| KvCacheConfig {
         layout: Arc::clone(&layout),
         units,
+        unit_bytes: granularity,
         slots: 2,
         width: 4,
         segments,
         workspace_bytes: 1 << 20,
+        step: Default::default(),
     };
 
     // The serving epoch's rank creates the region's memory; the target's maps it from the
     // segment table the buffer pool keeps of it.
-    let made = segments::own(EPOCH, units, layout.plane_bytes, granularity);
-    assert!(made.is_some(), "the planes split");
-    let first = KvCacheMemory::open(config(made), (device, &[]), &*serving, &stream).unwrap();
+    let made = segments::own(EPOCH, units, granularity, granularity);
+    assert!(made.is_some(), "the arena splits");
+    let first =
+        KvCacheMemory::open(config(made), (device, &[], EPOCH), &*serving, &stream).unwrap();
     let mut unit = 0;
     let table: storage::runtime::Segments = first
         .segments()
@@ -568,48 +583,46 @@ fn two_epochs_of_one_region_address_the_same_flags_and_scales() {
         .collect();
     let mapped = segments::of_table(&table).unwrap();
     let mut second =
-        KvCacheMemory::open(config(Some(mapped)), (device, &[]), &*target, &stream).unwrap();
+        KvCacheMemory::open(config(Some(mapped)), (device, &[], next), &*target, &stream).unwrap();
 
-    // Both state the same storage and offset for every field of every unit.
-    let (runs, theirs) = (first.info().plane_runs, second.info().plane_runs);
-    assert!(runs.iter().any(|run| run.field.contains("initialized")));
-    assert!(runs.iter().any(|run| run.field.contains("scale")));
-    assert_eq!(runs, theirs);
-
-    // A flag and a scale of unit 6, written through the serving epoch's tensors, are what the
-    // target's tensors read.
-    let address = |cache: &KvCacheMemory| {
-        let none = ops::meta_tensor(&[1, 1], DType::U32).unwrap();
-        let blocks = cache.lend(0, none).unwrap();
-        let (key_initialized, _) = blocks.flags(1).unwrap();
-        let scale = blocks
-            .scales(1)
-            .unwrap()
-            .1
-            .expect("an FP8 cache states its scales");
-        let start = |tensor: &Tensor| ops::operand(tensor).unwrap().ptr.address();
-
-        // The cells of layer 1's column are `[units]`: a byte of flag, four of scale, per unit.
-        (start(&key_initialized) + 6, start(&scale) + 6 * 4)
+    // The values of page 5 (a page index at the alignment), written through the serving
+    // epoch's view of the field, are what the target's view reads.
+    const PAGE: u64 = 5;
+    let align = layout.appended().next().unwrap().1.align;
+    let at = |cache: &KvCacheMemory| {
+        let blocks = cache.blocks(0).unwrap();
+        let (values, written, _) = blocks.field(0, "values").unwrap();
+        let start = |tensor: &Tensor| engine_address(tensor);
+        (start(&values) + PAGE * align, start(&written) + PAGE)
     };
-    let ((flag, scale), (their_flag, their_scale)) = (address(&first), address(&second));
-    write_device(flag, &[1], &stream);
-    write_device(scale, &2.0_f32.to_le_bytes(), &stream);
-    assert_eq!(read_device(their_flag, 1, &stream), [1]);
-    assert_eq!(read_device(their_scale, 4, &stream), 2.0_f32.to_le_bytes());
+    let ((value, flag), (their_value, _)) = (at(&first), at(&second));
+    write_device(value, &[1, 2, 3, 4], &stream);
+    assert_eq!(read_device(their_value, 4, &stream), [1, 2, 3, 4]);
 
-    // The buffer pool gives unit 6 to a block of the target: its worker resets the unit, and
-    // the serving epoch's tensors read the reset cells.
-    let allocated = Change {
+    // The buffer pool places page 5 of both layers for a block of the target's: its write of the
+    // tables resets the page's written flag.
+    let (_, their_flag) = at(&second);
+    write_device(their_flag, &[1], &stream);
+    let page = |index: u64| storage::runtime::Page {
+        arena: 0,
+        offset: index * align,
+        bytes: align,
+    };
+    let placed = Change {
         slot: 1,
         class: 0,
         position: 0,
-        run: Some((0, 6, 1)),
+        pages: Some(vec![page(PAGE), page(PAGE + 1)]),
         reset: true,
         writable: true,
     };
-    second.apply(&[allocated], Some(&stream)).unwrap();
+    second.apply(&[placed], Some(&stream)).unwrap();
     stream.synchronize().unwrap();
-    assert_eq!(read_device(flag, 1, &stream), [0]);
-    assert_eq!(read_device(scale, 4, &stream), 1.0_f32.to_le_bytes());
+    assert_eq!(read_device(their_flag, 1, &stream), [0]);
+    let _ = flag;
+}
+
+/// The device address of `tensor`'s first element.
+fn engine_address(tensor: &Tensor) -> u64 {
+    ops::operand(tensor).unwrap().ptr.address()
 }

@@ -74,11 +74,12 @@ COUNT = chat.body(
 )
 
 #: Qwen3 under :data:`NAME` with few captured graphs, so that an engine
-#: starts again while the count streams, and a small KV cache.
+#: starts again while the count streams, and a small KV cache: 3 GiB hold
+#: 32768 tokens of 96 KiB.
 OPTIONS: dict[str, Any] = {
     "model": CHECKPOINTS["qwen3"].model,
     "served_model_name": NAME,
-    "kv_cache_config": {"max_tokens": 32768},
+    "kv_cache_config": {"arena_bytes": 3 << 30},
     "chat_config": {"reasoning_parser": "none"},
     "cuda_graph_config": {
         "prefill_token_sizes": [512],

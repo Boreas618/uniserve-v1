@@ -287,9 +287,9 @@ mod tests {
     fn a_report_takes_what_accumulated_since_the_last() {
         let ledger = Ledger::default();
         let started = Instant::now();
-        ledger.add(Operation::Check, 1, started);
-        ledger.add(Operation::Check, 2, started);
-        ledger.count(Operation::Progress);
+        ledger.add(Operation::Arrive, 1, started);
+        ledger.add(Operation::Arrive, 2, started);
+        ledger.add(Operation::Tick, 0, started);
 
         let samples = ledger.samples();
         let value = |name: &str, operation: &str| {
@@ -299,18 +299,12 @@ mod tests {
                 .map(|sample| sample.value)
         };
         assert_eq!(
-            value("evoserve_ledger_operations_total", "check"),
+            value("evoserve_ledger_operations_total", "arrive"),
             Some(2.0)
         );
-        assert_eq!(value("evoserve_ledger_inputs_total", "check"), Some(3.0));
-        assert_eq!(
-            value("evoserve_ledger_operations_total", "progress"),
-            Some(1.0)
-        );
-        assert_eq!(
-            value("evoserve_ledger_seconds_total", "progress"),
-            Some(0.0)
-        );
+        assert_eq!(value("evoserve_ledger_inputs_total", "arrive"), Some(3.0));
+        assert_eq!(value("evoserve_ledger_operations_total", "tick"), Some(1.0));
+        assert_eq!(value("evoserve_ledger_inputs_total", "tick"), Some(0.0));
         assert!(ledger.samples().iter().all(|sample| sample.value == 0.0));
     }
 }

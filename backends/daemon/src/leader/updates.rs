@@ -2602,7 +2602,7 @@ mod tests {
         };
         assert!(same(&|_| {}));
         assert!(same(
-            &|target| target.kv_cache.max_tokens = std::num::NonZeroU64::new(4096)
+            &|target| target.kv_cache.arena_bytes = std::num::NonZeroU64::new(1 << 30)
         ));
         assert!(same(
             &|target| target.kv_cache.host_tier = !target.kv_cache.host_tier

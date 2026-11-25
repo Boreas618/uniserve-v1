@@ -14,6 +14,12 @@
 
 use std::sync::{Arc, Mutex};
 
+use evoserve::checkpoint::Layout;
+use evoserve::interface::Interface;
+use evoserve::mesh::{Axis, DeviceMesh, Split};
+use evoserve::objects::{
+    CheckpointObject, DeviceObject, GraphObject, ModuleObject, RequestStoreObject, TensorObject,
+};
 use nn::TokenBatch;
 use registry::{
     Access, Argument, Fault, Handle, Handles, InterfaceBackend, Koid, ObjectEntry, Objects,
@@ -22,19 +28,12 @@ use registry::{
 };
 use service::lock;
 use tensor::{DType, Device, Shape, Tensor};
-use evoserve::checkpoint::Layout;
-use evoserve::interface::Interface;
-use evoserve::mesh::{Axis, DeviceMesh, Split};
-use evoserve::objects::{
-    CheckpointObject, DeviceObject, GraphObject, ModuleObject, RequestStoreObject, TensorObject,
-};
 
 use super::files::{holds, host_tensor, read_bytes_of};
 use super::{
     FIELD, Overwritten, PAGES, PlaneSnapshot, Slot, StoredRead, TensorHost, adopt_slot, code,
     contiguous_strides, derive_slot, dtype, is_cuda_device, lend_slot, record_field, slot_ref,
 };
-use crate::memory::context;
 
 fn axis_of(code: u32) -> Result<Axis, String> {
     Axis::of(code).ok_or_else(|| format!("no mesh axis has the code {code}"))
@@ -861,17 +860,18 @@ impl TensorHost {
     }
 
     /// Lends field `name` of layer `layer` of the appended context whose present half is
-    /// `present` for the step in progress (`evoserve::context::Pages`): the layer's entries of the
-    /// field over the pool's blocks (written in place), each block's scale when the pool keeps
-    /// the field in E4M3 and its written flag when the pool publishes it by block (handle zero
-    /// otherwise), the rows' block tables, lengths, span offsets and query counts, the slot each
-    /// token writes, the kernel workspace and the writable bits of the rows' tables; with the
-    /// positions one block holds and the step's span.
+    /// `present` for the step in progress (`evoserve::context::Pages`): the field of every page of
+    /// the arena's view the layer addresses (written in place), its pages at the stride of the
+    /// context's alignment, each page's scale when the arena keeps the field in E4M3 (handle zero
+    /// otherwise), the pages' written flags, the layer's page table of the rows, their lengths,
+    /// span offsets and query counts, the layer's slot of each token, the kernel workspace and
+    /// the writable bits of the rows' blocks; with the positions one block holds and the step's
+    /// span.
     ///
-    /// The field is the one the model declared under `name`: the pool keeps a context's first two
-    /// fields as its two planes and a third as its index keys (`memory::context::PageField`).
-    /// While a paired forward compares a generation's kernels, the rows of the index keys the
-    /// step's tokens may write are kept first, so the comparison can put them back.
+    /// The field is the one the model declared under `name`, whichever its place among the
+    /// context's fields. While a paired forward compares a generation's kernels, the rows of a
+    /// contiguous field the step's tokens may write are kept first, so the comparison can put
+    /// them back.
     fn context_pages(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
@@ -879,73 +879,44 @@ impl TensorHost {
         layer: u64,
         name: &str,
     ) -> Result<(Vec<u32>, Vec<u64>), String> {
-        let (batch, pages, page_fields) = self.pages(handles, present)?;
-        let field = page_fields
-            .iter()
-            .position(|field| field == name)
-            .and_then(context::PageField::of)
-            .ok_or_else(|| format!("the appended context keeps no field `{name}`"))?;
+        let (batch, pages, _) = self.pages(handles, present)?;
         let layer = layer as usize;
-        let lent = match field {
-            context::PageField::Plane(plane) => {
-                let planes = pages.planes(layer).map_err(|error| error.to_string())?;
-                let flags = pages.flags(layer).map_err(|error| error.to_string())?;
-                let scales = pages.scales(layer).map_err(|error| error.to_string())?;
-                let pick = |pair: (Tensor, Tensor)| match plane {
-                    0 => pair.0,
-                    _ => pair.1,
-                };
-                let scale = match plane {
-                    0 => scales.0,
-                    _ => scales.1,
-                };
-                (pick(planes), scale, Some(pick(flags)))
-            }
-            context::PageField::Index => {
-                let keys = pages
-                    .index_keys(layer)
-                    .map_err(|error| error.to_string())?
-                    .ok_or_else(|| format!("the pool keeps no index keys for `{name}`"))?;
-                (keys, None, None)
-            }
-        };
-        let blocks_of = |column: Tensor| -> Result<Tensor, String> {
-            let blocks = column.dims().first().copied().unwrap_or(0);
-            column.reshape(blocks).map_err(|error| error.to_string())
-        };
-        let scales = lent.1.map(blocks_of).transpose()?;
-        let written = lent.2.map(blocks_of).transpose()?;
-        let numbers = vec![u64::from(pages.block_size), batch.span() as u64];
-        let columns = [
-            pages.tables.clone(),
-            batch.seq_lens.clone(),
-            batch.query_offsets.clone(),
-            batch.queries.clone(),
-            batch.slot_mapping.clone(),
-            pages.writable.clone(),
-        ];
-        let (workspace, slots) = (pages.workspace.clone(), batch.slot_mapping.clone());
-        let ratio = pages.block_size as usize / lent.0.dims().get(1).copied().unwrap_or(1).max(1);
+        let (view, written, scales) = pages
+            .field(layer, name)
+            .map_err(|error| error.to_string())?;
+        let table = pages.table(layer).map_err(|error| error.to_string())?;
+        let slots = pages
+            .slots
+            .as_ref()
+            .ok_or_else(|| format!("the appended context's field `{name}` is lent no cache slots"))?
+            .get(layer)
+            .map_err(|error| format!("the cache slots of layer {layer}: {error}"))?;
+        let numbers = vec![u64::from(pages.positions), batch.span() as u64];
+        let part = pages
+            .layout
+            .part(name)
+            .ok_or_else(|| format!("the appended context keeps no field `{name}`"))?;
+        let ratio = part.every as usize;
 
-        let [tables, lengths, offsets, queries, slot_mapping, writable] = columns;
         let tensors = [
-            Some(lent.0),
+            Some(view),
             scales,
-            written,
-            Some(tables),
-            Some(lengths),
-            Some(offsets),
-            Some(queries),
-            Some(slot_mapping),
-            Some(workspace),
-            Some(writable),
+            Some(written),
+            Some(table),
+            Some(batch.seq_lens.clone()),
+            Some(batch.query_offsets.clone()),
+            Some(batch.queries.clone()),
+            Some(slots.clone()),
+            Some(pages.workspace.clone()),
+            Some(pages.writable.clone()),
         ];
         let lent = PAGES.lend(tensors, |tensor, access| {
             lend_slot(handles, Slot::Bound(tensor), access)
         });
-        // The index keys are written by the model's own kernels at rows it computes from the
-        // tables; a paired forward keeps the rows its tokens' slots address first.
-        if matches!(field, context::PageField::Index)
+        // A field kept once every several positions is written by the model's own kernels at
+        // rows it computes from the tables; a paired forward keeps the rows its tokens' slots
+        // address first.
+        if ratio > 1
             && let Some(keys) = koid(handles, lent[0])
         {
             self.index_planes.insert(keys, (slots, ratio));
