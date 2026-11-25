@@ -1,25 +1,20 @@
 //! Prefill (SD §8.1): how a prompt is computed and what its calls sample (SD §3.3, §3.4, §7.1
 //! "A prefill chunk", §7.2). A long prompt is computed in chunks of at most the policy's chunk,
 //! between the decodes of the requests that run beside it; only the chunk that ends the prompt
-//! samples, and none when the context ends with an image block; prompt scores reach the requests
-//! that ask for them at every position but the first; `min_tokens` holds the end of a request
-//! back; and a banned word bans its last token wherever the history ends with its prefix.
+//! samples; prompt scores reach the requests that ask for them at every position but the first;
+//! `min_tokens` holds the end of a request back; and a banned word bans its last token wherever
+//! the history ends with its prefix.
 
 use engine::batch::{Batch, StepMode};
 use proto::request::{Event, FinishReason, RequestId};
 
-use crate::harness::{
-    Deployment, EOS, Harness, chat_image, prompt, row_positions, row_span, token,
-};
+use crate::harness::{Deployment, EOS, Harness, prompt, row_positions, row_span, token};
 
 /// Tokens a case scripts: below the fake's sampled window, above every prompt's ids.
 const FIRST: u32 = 950;
 const SECOND: u32 = 951;
 const THIRD: u32 = 952;
 const BANNED: u32 = 960;
-
-/// The beginning-of-sequence token every deployment of the harness states.
-const BOS: i32 = 1;
 
 /// The logits row request `id`'s row in `batch` names: `-1` when it samples nothing.
 fn logits_row(batch: &Batch, id: RequestId) -> i32 {
@@ -151,47 +146,6 @@ fn only_the_chunk_that_ends_the_prompt_samples() {
     assert_eq!(harness.batches_of_function(id, "decode").len(), 2);
 }
 
-/// A context that ends with an image block samples nothing from its prompt: its prefill names no
-/// logits row, and its first decode reads the beginning-of-sequence token after the block, where
-/// its output starts (SD §7.2 "Only the chunk that ends the prompt samples": "not when the context
-/// ends with an image block, where decoding starts from BOS").
-#[test]
-fn a_context_that_ends_with_an_image_samples_nothing_and_decodes_from_the_first_token() {
-    let mut harness = Deployment::tokens().images().build();
-    let mut request = chat_image(1, 6, 4, 3);
-    request.multimodal_inputs.images[0].position = 6;
-    let id = harness.submit(request);
-    harness.settle(100);
-
-    let prefills = harness.batches_of_function(id, "prefill");
-    assert_eq!(prefills.len(), 1);
-    assert_eq!(
-        row_positions(&prefills[0], id),
-        (0..10).collect::<Vec<i32>>()
-    );
-    assert_eq!(logits_row(&prefills[0], id), -1);
-
-    // Every token is a decode's; the first decode reads BOS after the block, at the rotary
-    // position after the image's.
-    let decodes = harness.batches_of_function(id, "decode");
-    assert_eq!(decodes.len(), 3);
-    let first = &decodes[0];
-    let at = row_span(first, id).unwrap().start;
-    assert_eq!(first.columns.input_ids[at], BOS);
-    assert_eq!(first.columns.rows.cache_positions[at], 10);
-    assert_eq!(first.columns.rows.positions[at], 10);
-    assert_eq!(harness.tokens(id).len(), 3);
-    let Some(Event::Finished {
-        reason,
-        completion_tokens,
-        ..
-    }) = harness.terminal(id)
-    else {
-        panic!("{:?}", harness.events(id));
-    };
-    assert_eq!((reason, completion_tokens), (FinishReason::MaxTokens, 3));
-}
-
 /// A request that asks for prompt scores has every prompt position but its first scored, each
 /// chunk's tokens naming the prompt token after them, and is sent them before its first token;
 /// a request that does not ask names none and is sent none, in the same batches (SD §7.2
@@ -260,15 +214,15 @@ fn prompt_scores_cover_every_position_but_the_first_and_only_reach_the_requests_
 
 /// Under `min_tokens`, the rows that sample a request's first `min_tokens` tokens ban its
 /// end-of-sequence tokens, and an end-of-sequence token sampled under the floor is a token like
-/// any other; the first above it ends the request and is not sent (SD §7.2 "Tokens banned per
-/// step", "Stop conditions": `generated <= min_tokens` is under the floor).
+/// any other; the first one past the floor ends the request and is not sent (SD §7.2 "Tokens
+/// banned per step", "Stop conditions"; vLLM's `min_tokens`).
 #[test]
 fn min_tokens_bans_the_end_of_sequence_until_the_floor_and_an_end_under_it_continues() {
     let mut harness = Deployment::tokens().build();
     let mut request = token(1, 6, 10);
     request.sampling.min_tokens = 3;
     let id = harness.submit(request);
-    harness.sample(id, &[EOS, FIRST, EOS, EOS]);
+    harness.sample(id, &[EOS, FIRST, SECOND, EOS]);
     harness.settle(100);
 
     let bans: Vec<bool> = banned(&harness, id)
@@ -276,16 +230,8 @@ fn min_tokens_bans_the_end_of_sequence_until_the_floor_and_an_end_under_it_conti
         .map(|tokens| tokens.contains(&EOS))
         .collect();
     assert_eq!(bans, [true, true, true, false]);
-    assert_eq!(harness.tokens(id), [EOS, FIRST, EOS]);
-    let Some(Event::Finished {
-        reason,
-        completion_tokens,
-        ..
-    }) = harness.terminal(id)
-    else {
-        panic!("{:?}", harness.events(id));
-    };
-    assert_eq!((reason, completion_tokens), (FinishReason::Eos, 4));
+    assert_eq!(harness.tokens(id), [EOS, FIRST, SECOND]);
+    assert!(harness.finished_with(id, FinishReason::Eos));
 }
 
 /// A banned word bans its last token at every row whose history, the request's generated

@@ -1,27 +1,28 @@
 //! Limits (SD §8.1): what bounds a request's admission and a step's work (SD §3.2, §3.4, §3.5,
 //! §7.1). The waiting queue's bound; the running requests the scheduler admits, and the slots a
-//! group holds for them; the calls and the tokens one step charges; the blocks a call must hold
-//! before it is scheduled; the batches a group holds in flight; the consumer's window of events,
-//! which stops a request whose consumer is slow and still lets its terminal through; and the
-//! limits `Configure` changes in place.
+//! group holds for them; the calls and the tokens one step charges; the pages a step must have
+//! placed before it launches; the batches a group holds in flight; the consumer's window of
+//! events, which stops a request whose consumer is slow and still lets its terminal through; and
+//! the step values a `Tune` changes in place.
 //!
-//! The window's numbers are SD §7.1's: 64 events per request, a reserve of 2 for the terminal,
-//! and a bound of 4 events per prefill or decode in flight and per call scheduled. Every event a
-//! request is sent takes one credit, its `Scheduled` included, so a request whose consumer takes
-//! nothing is scheduled a decode while `63 - t >= 2 + 4` after `t` tokens: it stops at 58.
+//! The window's numbers: 64 events per request, and a reserve of 2 for the terminal. Every event a
+//! request is sent takes one credit, its `Scheduled` included, and a request's next step is
+//! answered only while its credit covers the tokens of its steps in flight, those of the step and
+//! the reserve, so a request whose consumer takes nothing is sent `64 - 1 - 2` tokens: it stops at
+//! 61.
 
 use std::num::NonZeroUsize;
 
 use engine::batch::Batch;
 use engine::scheduler::Message;
 use proto::request::{Event, FinishReason, RejectionKind, RequestId};
-use storage::runtime::Request;
+use storage::runtime::{Completion, Request};
 
 use crate::harness::{A, BLOCK, Deployment, Harness, row_positions, token};
 
 /// The tokens a request whose consumer takes no event is sent before its window stops it (module
 /// documentation).
-const UNCONSUMED: usize = 58;
+const UNCONSUMED: usize = 61;
 
 /// The batches one step formed.
 fn stepped(harness: &mut Harness) -> Vec<Batch> {
@@ -286,54 +287,54 @@ fn a_request_waits_for_a_free_slot_and_runs_where_one_was_given_back() {
     assert_eq!(harness.tokens(long).len(), 30);
 }
 
-/// A call is scheduled only within the blocks its request holds: a request whose `Allocate`s
-/// are not responded to writes every position of the blocks it holds and none beyond, is left out of
-/// the steps, which count each call left out, and continues once its blocks arrive. A request
-/// whose `Allocate`s are responded to in time is never left out: its low watermark asks for the
-/// blocks of its next call a step ahead (SD §3.4 `schedule_call`; §4.4 "The low watermark"; §7.6
-/// "No count of calls left out of a step for want of blocks"; §10, E1).
+/// A step launches only once the buffer pool placed every page it writes: while the `Place` of
+/// one request's `Grow` is withheld, no batch of the step that reserved it runs, and the rows
+/// that ran wrote only positions of blocks their request held; once the placement arrives, the
+/// step launches and the request continues where it stopped (core serving: "a `Launch` exists
+/// only after the core accepted its step and the pool placed every position it writes"; §10,
+/// E1).
 #[test]
-fn a_call_beyond_its_allocated_blocks_waits_for_them_and_is_counted() {
+fn a_step_launches_only_once_the_pool_placed_every_page_it_writes() {
     let mut harness = Deployment::tokens().build();
-    let timely = harness.submit(token(1, 5, 12));
-    harness.settle(100);
-    assert_eq!(harness.tokens(timely).len(), 12);
-    assert_eq!(harness.calls_without_blocks(), 0);
+    let id = harness.submit(token(1, 5, 40));
+    harness.run_until(20, |harness| harness.tokens(id).len() >= 2);
+    let owner = harness.owner(id, A).unwrap();
+    harness.pool.withhold(move |request, completion| {
+        matches!(request, Request::Grow { items, .. } if items.iter().any(|(of, _)| *of == owner))
+            && matches!(completion, Completion::Place { .. })
+    });
 
-    let starved = harness.submit(token(2, 5, 40));
-    harness.run_until(20, |harness| harness.tokens(starved).len() >= 2);
-    let owner = harness.owner(starved, A).unwrap();
-    harness.pool.withhold(
-        move |request, _| matches!(request, Request::Allocate { owner: of, .. } if *of == owner),
-    );
-    let mut left_out = 0;
+    let mut idle = 0;
     for _ in 0..60 {
         let formed = stepped(&mut harness);
-        if formed.iter().any(|batch| batch.requests.contains(&starved)) {
-            left_out = 0;
+        if formed.iter().any(|batch| batch.requests.contains(&id)) {
+            idle = 0;
         } else {
-            left_out += 1;
+            idle += 1;
         }
-        if left_out == 5 {
+        if idle == 5 {
             break;
         }
     }
-    assert_eq!(left_out, 5, "it is left out");
+    assert_eq!(idle, 5, "its step waits for its pages");
+    assert!(harness.pool.withheld() > 0);
 
-    // Every position of the blocks it holds is written, and none beyond them.
+    // Every position it wrote lies in a block it holds.
     let entries = harness.fake.entries(A);
     let held = entries
         .iter()
         .filter(|((_, class, _), entry)| *class == 0 && entry.owner == owner)
         .count();
-    let last = written(&harness, starved).into_iter().max().unwrap();
-    assert_eq!(last, (held as u32 * BLOCK) as i32 - 1);
-    assert!(harness.calls_without_blocks() > 0);
+    let last = written(&harness, id).into_iter().max().unwrap();
+    assert!(
+        last < (held as u32 * BLOCK) as i32,
+        "{last} beyond {held} blocks"
+    );
 
     harness.pool.release();
     harness.settle(200);
-    assert_eq!(harness.tokens(starved).len(), 40);
-    let positions = written(&harness, starved);
+    assert_eq!(harness.tokens(id).len(), 40);
+    let positions = written(&harness, id);
     assert_eq!(positions, (0..44).collect::<Vec<i32>>(), "it continues");
 }
 

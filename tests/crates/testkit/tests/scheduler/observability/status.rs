@@ -242,8 +242,8 @@ fn an_abort_ends_a_running_request_with_aborted() {
 }
 
 /// A call that failed for a reason other than its input, a numerical fault or its rank's loss
-/// fails its request: an `Error` naming the batch, the row, the phase and the rank's error code,
-/// then `Finished` with `Error` (SD §7.2 "A call's failure").
+/// fails its request: an `Error` naming the batch, the row and the phase, then `Finished` with
+/// `Error` (SD §7.2 "A call's failure").
 #[test]
 fn a_failed_call_fails_its_request_with_an_error_naming_the_call() {
     let mut harness = Deployment::tokens().build();
@@ -259,56 +259,18 @@ fn a_failed_call_fails_its_request_with_an_error_naming_the_call() {
     };
     let failed = harness.batches_of(id).pop().unwrap();
     let row = failed.requests.iter().position(|of| *of == id).unwrap();
-    let call = format!("call {}.{row} (decode) failed", failed.id.0);
-    assert!(message.starts_with(&call), "{message}");
-    assert!(
-        message.contains(ErrorCode::ResourceError.as_str()),
-        "{message}"
-    );
+    let named = [
+        format!("call {row} "),
+        format!("batch {} ", failed.id.0),
+        "(decode)".to_owned(),
+    ];
+    for part in named {
+        assert!(message.contains(&part), "{message} names no {part:?}");
+    }
     let generated = events.len() - 3;
     assert_eq!(
         format!("{terminal:?}"),
         finished(FinishReason::Error, None, 10, generated)
-    );
-}
-
-/// A request whose next call needs more blocks than the whole cache holds ends with
-/// `CacheCapacity` rather than starving (SD §3.6).
-#[test]
-fn a_request_the_whole_cache_cannot_hold_finishes_with_cache_capacity() {
-    let mut harness = Deployment::tokens().kv_units(4).build();
-    let id = harness.submit(token(1, 6, 100));
-    harness.settle(200);
-
-    let (tokens, terminal) = lifecycle(&harness, id);
-    assert_eq!(
-        format!("{terminal:?}"),
-        finished(FinishReason::CacheCapacity, None, 6, tokens.len())
-    );
-}
-
-/// A request that outgrows the cache ends at the length the whole cache holds: its calls write
-/// every position of the cache's blocks, and it ends when its next call needs a block beyond them
-/// (SD §3.6: a running request is short when its next call writes a block it does not hold;
-/// `FinishReason::CacheCapacity`; `S/preemption/tokens.rs:127-164`).
-#[test]
-fn a_request_that_outgrows_the_cache_ends_at_the_length_the_cache_holds() {
-    const UNITS: u32 = 4;
-    let mut harness = Deployment::tokens().kv_units(UNITS).build();
-    let id = harness.submit(token(1, 6, 100));
-    harness.settle(200);
-
-    let written = harness
-        .batches_of(id)
-        .iter()
-        .flat_map(|batch| batch.columns.rows.cache_positions.clone())
-        .max();
-    let cached = (UNITS * crate::harness::BLOCK) as i32;
-    assert_eq!(written, Some(cached - 1));
-    let (tokens, terminal) = lifecycle(&harness, id);
-    assert_eq!(
-        format!("{terminal:?}"),
-        finished(FinishReason::CacheCapacity, None, 6, tokens.len())
     );
 }
 
@@ -366,45 +328,54 @@ fn a_token_request_without_a_kv_cache_to_run_on_is_rejected_at_arrival() {
     assert_eq!(message, "generation request requires worker KV resources");
 }
 
-/// A request whose prompt needs more blocks than the whole cache holds is rejected at its
-/// admission and never scheduled, and the queue behind it is admitted.
+/// A request that carries input images is rejected as invalid at its arrival, even by a
+/// deployment whose groups encode images: the serving machine has no rows of encoder outputs, so
+/// the scheduler serves text generation alone; a text request beside it runs.
 #[test]
-fn a_request_longer_than_the_whole_cache_is_rejected_at_admission() {
+fn a_request_with_input_images_is_rejected_at_arrival() {
+    let mut harness = Deployment::tokens().images().build();
+    let chat = harness.submit(chat_image(1, 12, 6, 4));
+    let text = harness.submit(token(2, 12, 4));
+    let events = harness.events(chat);
+    let [Event::Rejected { kind, message }] = &events[..] else {
+        panic!("{events:?}");
+    };
+    assert_eq!(*kind, RejectionKind::Invalid);
+    assert!(message.contains("input images"), "{message}");
+
+    harness.settle(100);
+    assert!(harness.batches_of(chat).is_empty());
+    assert_eq!(harness.tokens(text).len(), 4);
+}
+
+/// A request whose prompt needs more blocks than the whole cache holds ends with an error once
+/// the buffer pool refuses its pages for their size, and is never computed; the request behind
+/// it runs (BP: a `Grow` whose item needs more bytes than its arena holds is refused with
+/// `Cause::Size`).
+#[test]
+fn a_request_longer_than_the_whole_cache_ends_with_an_error_and_the_queue_runs() {
     let mut harness = Deployment::tokens().kv_units(4).build();
     let long = harness.submit(token(1, 40, 4));
     let short = harness.submit(token(2, 6, 4));
     harness.settle(100);
 
     let events = harness.events(long);
-    let [Event::Rejected { kind, message }] = &events[..] else {
+    let [
+        Event::Scheduled { .. },
+        Event::Error { message },
+        Event::Finished {
+            reason: FinishReason::Error,
+            completion_tokens: 0,
+            ..
+        },
+    ] = &events[..]
+    else {
         panic!("{events:?}");
     };
-    assert_eq!(*kind, RejectionKind::Invalid);
-    assert_eq!(message, "request exceeds total KV capacity");
+    assert!(message.contains("Size"), "{message}");
+    assert!(harness.batches_of(long).is_empty());
     let (tokens, _) = lifecycle(&harness, short);
     assert_eq!(tokens.len(), 4);
-}
-
-/// A request is refused at its admission when, alone in the cache, its admission would hold more
-/// blocks than the cache has, and is admitted otherwise: a prompt of the region's eight blocks in
-/// one chunk needs the low watermark's block beyond them, and would wait for room that never
-/// comes; a prompt one block shorter runs (SD §3.5 `never_fits` and `fits`; §4.4 "The low
-/// watermark"; §7.2 "Admission to the cache").
-#[test]
-fn a_request_whose_admission_alone_exceeds_the_cache_is_rejected_and_one_within_it_runs() {
-    let mut harness = Deployment::tokens().kv_units(8).build();
-    let whole = harness.submit(token(1, 32, 2));
-    let within = harness.submit(token(2, 28, 2));
-    harness.settle(100);
-
-    let events = harness.events(whole);
-    let [Event::Rejected { kind, message }] = &events[..] else {
-        panic!("{events:?}");
-    };
-    assert_eq!(*kind, RejectionKind::Invalid);
-    assert_eq!(message, "request exceeds total KV capacity");
-    let (tokens, _) = lifecycle(&harness, within);
-    assert_eq!(tokens.len(), 2);
 }
 
 /// Requests cancelled at every point of their life (waiting, admitting, prefilling, decoding,
@@ -412,13 +383,12 @@ fn a_request_whose_admission_alone_exceeds_the_cache_is_rejected_and_one_within_
 /// back everything they held.
 #[test]
 fn requests_cancelled_at_every_point_of_their_life_each_end_once() {
-    let mut harness = Deployment::tokens().images().slots(3).build();
-    let ids: Vec<RequestId> = (1..=8)
+    let mut harness = Deployment::tokens().slots(3).build();
+    let ids: Vec<RequestId> = (1..=9)
         .map(|id| harness.submit(token(id, 12 + id as u32, 30)))
         .collect();
-    let chat = harness.submit(chat_image(9, 12, 6, 30));
 
-    for (step, id) in ids.iter().chain([&chat]).enumerate() {
+    for (step, id) in ids.iter().enumerate() {
         if step % 2 == 0 {
             harness.fake.hold();
         }
@@ -428,7 +398,7 @@ fn requests_cancelled_at_every_point_of_their_life_each_end_once() {
     }
     harness.settle(200);
 
-    for id in ids.iter().chain([&chat]) {
+    for id in &ids {
         let events = harness.events(*id);
         let ends: Vec<&Event> = events
             .iter()
