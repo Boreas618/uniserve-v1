@@ -144,6 +144,8 @@ pub struct Scheduler {
     publishing: Vec<Publishing>,
     /// The identities of the published blocks.
     blocks: Blocks,
+    /// The reclaims the machine granted so far.
+    granted: u64,
     /// The context class of each of the model's contexts, by the context's index in the
     /// machine's declarations.
     contexts: Vec<u8>,
@@ -155,6 +157,9 @@ pub struct Scheduler {
     /// The requests the scheduler preempted, in the order it did: each is resumed, in this order,
     /// once its group has room for its record.
     preempted: VecDeque<RequestId>,
+    /// The groups a reservation found short since the last resumption check: none of their
+    /// preempted requests resumes before the next.
+    shortages: std::collections::HashSet<usize>,
     /// The session layout's classes.
     layout_classes: Vec<runtime::Class>,
     /// The positions of a block of the appended contexts.
@@ -396,10 +401,12 @@ impl Scheduler {
             batches: HashMap::new(),
             publishing: Vec::new(),
             blocks: Blocks::default(),
+            granted: 0,
             contexts,
             overwritten,
             windows,
             preempted: VecDeque::new(),
+            shortages: std::collections::HashSet::new(),
             layout_classes: layout.classes.clone(),
             block_size,
             pair: Pair::new(queue, arena_groups, shapes),
@@ -758,6 +765,7 @@ impl Scheduler {
         if !self.paused {
             self.step += 1;
             self.resume_preempted();
+            self.shortages.clear();
             self.admit();
             let picked = Self::picks_observed().then(registry::clock::now);
             self.decide();
