@@ -129,3 +129,27 @@ fn a_request_that_outgrows_the_whole_cache_alone_ends_at_its_capacity() {
     let tokens = harness.tokens(id).len();
     assert!((1..40).contains(&tokens), "{tokens}");
 }
+
+/// Requests whose prompts continue one prompt, served one after another in a cache their cached
+/// blocks fill: each later one maps the shared prefix, and the blocks the earlier ones left that
+/// no request holds give way to its decode, so every one runs to its end.
+#[test]
+fn requests_of_one_prefix_served_in_turn_reclaim_what_the_earlier_ones_left() {
+    let mut harness = Deployment::tokens().kv_units(12).build();
+    let shared = crate::harness::prompt(1, 16);
+    for (id, extra) in [(1u64, 0u32), (2, 4), (3, 4)] {
+        let mut request = token(id, 16 + extra, 16);
+        request.prompt_token_ids = shared
+            .iter()
+            .copied()
+            .chain(crate::harness::prompt(id + 10, extra))
+            .collect();
+        let id = harness.submit(request);
+        harness.run_until(300, |harness| harness.terminal(id).is_some());
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{:?}",
+            harness.events(id)
+        );
+    }
+}
