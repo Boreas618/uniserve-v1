@@ -319,6 +319,17 @@ impl Open {
         }
     }
 
+    /// The tree over at least `slabs` slabs, its runs' keys as they are: an arena that grew.
+    fn grown(&self, slabs: usize) -> Self {
+        let leaves = slabs.next_power_of_two().max(self.leaves);
+        let mut nodes = vec![0; 2 * leaves];
+        nodes[leaves..leaves + self.leaves].copy_from_slice(&self.nodes[self.leaves..]);
+        for node in (1..leaves).rev() {
+            nodes[node] = nodes[2 * node].max(nodes[2 * node + 1]);
+        }
+        Self { leaves, nodes }
+    }
+
     /// The run at `head` has `live` live slots of `slots`: open while some are live and some
     /// vacant.
     fn set(&mut self, head: usize, live: u32, slots: u32) {
@@ -432,6 +443,34 @@ impl Mirror {
         }
 
         mirror
+    }
+
+    /// The arena now holds `bytes`: a grown arena's new slabs join it free, and a shrunk one
+    /// gives back its free tail slabs. The base shrinks an arena only past every page it holds
+    /// (`Resize`), so a slab of a run past the end never comes; one would be kept.
+    fn resize(&mut self, bytes: u64) {
+        let count = (bytes / SLAB) as usize;
+        let before = self.slabs.len();
+        if count > before {
+            self.slabs.resize(count, Slab::Free);
+            self.free.resize(count.div_ceil(64), 0);
+            for index in before..count {
+                self.set_free(index, true);
+            }
+            // Each size's tree of open runs covers the new slabs, where its runs may start.
+            for class in &mut self.classes {
+                if class.open.leaves < count {
+                    class.open = class.open.grown(count);
+                }
+            }
+            return;
+        }
+        while self.slabs.len() > count && matches!(self.slabs.last(), Some(Slab::Free)) {
+            let index = self.slabs.len() - 1;
+            self.set_free(index, false);
+            self.slabs.pop();
+        }
+        self.free.truncate(self.slabs.len().div_ceil(64));
     }
 
     fn set_free(&mut self, index: usize, free: bool) {
@@ -930,15 +969,23 @@ impl Slabs {
     }
 
     /// The mirror of `arena`, made from the arena's bytes and the pages the base holds there
-    /// the first time it is named.
+    /// the first time it is named, and sized to the arena's bytes now every time: an arena grows
+    /// as its device's quota gives it room (a target's after an epoch switch, a wake) and shrinks
+    /// to make room, and the slabs it gained are placed in from then on.
     fn mirror(&mut self, arena: u32) -> &mut Mirror {
+        let bytes = allocator::arenas()
+            .into_iter()
+            .find(|known| known.index == arena)
+            .map_or(0, |known| known.bytes);
         let index = match self.mirrors.iter().position(|mirror| mirror.arena == arena) {
-            Some(index) => index,
+            Some(index) => {
+                let mirror = &mut self.mirrors[index];
+                if mirror.slabs.len() != (bytes / SLAB) as usize {
+                    mirror.resize(bytes);
+                }
+                index
+            }
             None => {
-                let bytes = allocator::arenas()
-                    .into_iter()
-                    .find(|known| known.index == arena)
-                    .map_or(0, |known| known.bytes);
                 self.mirrors
                     .push(Mirror::new(arena, bytes, allocator::held(arena)));
                 self.mirrors.len() - 1

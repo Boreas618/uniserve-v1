@@ -281,3 +281,25 @@ fn an_instance_that_takes_over_places_nothing_over_held_pages() {
     let slab2: Vec<Option<u64>> = (0..16).map(|slot| Some(2 * SLAB + slot * kv)).collect();
     assert_eq!(offsets, slab2);
 }
+
+/// An arena that grows after the allocator first placed in it, as a target's arena does after
+/// an epoch switch, is placed in past its earlier end: the slabs it gained join it free.
+#[test]
+fn an_arena_that_grew_is_placed_in_past_its_earlier_end() {
+    let mut base = base(2);
+    let mut slabs = Slabs::new(64);
+    let first =
+        base.run(|| slabs.allocate(&[demand(1, 0, 2 * MIB, 64), demand(1, 0, 2 * MIB, 64)]));
+    assert_eq!(first, [Some(0), Some(SLAB)]);
+    let full = base.run(|| slabs.allocate(&[demand(1, 0, 2 * MIB, 64)]));
+    assert_eq!(full, [None], "two slabs hold two pages");
+
+    base.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 4 * SLAB,
+    });
+    let grown =
+        base.run(|| slabs.allocate(&[demand(1, 0, 2 * MIB, 64), demand(1, 0, 2 * MIB, 64)]));
+    assert_eq!(grown, [Some(2 * SLAB), Some(3 * SLAB)]);
+}
