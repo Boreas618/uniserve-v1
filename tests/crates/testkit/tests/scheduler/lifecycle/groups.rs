@@ -93,3 +93,19 @@ fn a_request_the_schedule_places_on_another_group_moves_there_with_its_positions
         .unwrap();
     assert!(after.columns.rows.cache_positions[0] >= 10);
 }
+
+/// A scheduler whose session opened after another replica's on the same buffer pool names its
+/// arenas by the numbers the pool gave its regions, not by their places in its layout: its
+/// requests are placed and run to their end (P/D's second replica on one host).
+#[test]
+fn a_session_opened_beside_another_replica_s_places_and_runs_its_requests() {
+    let mut harness = Deployment::tokens().beside_another_replica().build();
+    let id = harness.submit(token(1, 10, 4));
+    harness.settle(100);
+    assert!(
+        harness.finished_with(id, proto::request::FinishReason::MaxTokens),
+        "{:?}",
+        harness.events(id)
+    );
+    assert_eq!(harness.tokens(id).len(), 4);
+}

@@ -390,13 +390,16 @@ fn instance(
 }
 
 /// The arenas of the session layout `layout`, as `opened` sized them: each region an arena of
-/// its units of its part bytes (the bytes of one rank's part, in which every offset is stated).
+/// its units of its part bytes (the bytes of one rank's part, in which every offset is stated),
+/// named by the number the buffer pool gave it, which every page it states names. `opened`
+/// states the regions in the layout's order, each with that number, which is not the region's
+/// position in the layout once the host holds another session's regions.
 pub(super) fn arenas(layout: &runtime::Open, opened: &runtime::Opened) -> Vec<Arena> {
     opened
         .regions
         .iter()
-        .filter_map(|&(number, units)| {
-            let region = layout.regions.get(usize::from(number))?;
+        .zip(&layout.regions)
+        .filter_map(|(&(number, units), region)| {
             let medium = match region.tier {
                 runtime::Medium::Device => Medium::Device,
                 runtime::Medium::Host => Medium::Host,

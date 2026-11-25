@@ -190,6 +190,9 @@ pub struct Scheduler {
     next_owner: u64,
     /// The medium of each region of the session, by number.
     layout_regions: Vec<runtime::Medium>,
+    /// The number the buffer pool gave each region of the session layout, by the region's
+    /// position in the layout: the arena a page names, the region a `Resize` names.
+    region_numbers: Vec<u8>,
     /// The part bytes of each region, by number: what a region's units are stated in.
     part_bytes: HashMap<u32, u64>,
     /// Each `Resize` outstanding, by arena, with the reply owed at its `Resized`.
@@ -358,12 +361,18 @@ impl Scheduler {
             allocator::Allocator::new((builtins, module), records, fuel, arenas, class_contexts)
                 .map_err(Error::Schedule)?;
 
+        // The pool's number of each region of the layout, by its position there.
+        let region_numbers: Vec<u8> = opened.regions.iter().map(|&(number, _)| number).collect();
+        let number = |region: u8| {
+            u32::from(region_numbers.get(usize::from(region)).copied().unwrap_or(region))
+        };
+
         // Each arena's group: the group whose context classes take their pages there.
         let mut arena_groups = HashMap::new();
         for worker in &workers {
             for regions in &worker.layout.regions {
                 for &region in regions {
-                    arena_groups.insert(u32::from(region), worker.id());
+                    arena_groups.insert(number(region), worker.id());
                 }
             }
         }
@@ -384,7 +393,7 @@ impl Scheduler {
             .regions
             .iter()
             .enumerate()
-            .map(|(number, region)| (number as u32, region.part_bytes))
+            .map(|(index, region)| (number(index as u8), region.part_bytes))
             .collect();
 
         let limits = GenerationLimits {
@@ -438,6 +447,7 @@ impl Scheduler {
             offers: Vec::new(),
             block_events: false,
             layout_regions: layout.regions.iter().map(|region| region.tier).collect(),
+            region_numbers,
             part_bytes,
             resizing: Vec::new(),
             schedule,
@@ -918,13 +928,25 @@ impl Scheduler {
         for group in &self.groups {
             for &class in &self.contexts {
                 for &region in group.regions(class) {
-                    if !arenas.contains(&u32::from(region)) {
-                        arenas.push(u32::from(region));
+                    let arena = self.arena(region);
+                    if !arenas.contains(&arena) {
+                        arenas.push(arena);
                     }
                 }
             }
         }
         arenas
+    }
+
+    /// The arena the buffer pool numbers the layout's region `region` (a group's region of a
+    /// class names its position in the session layout).
+    pub(super) fn arena(&self, region: u8) -> u32 {
+        u32::from(
+            self.region_numbers
+                .get(usize::from(region))
+                .copied()
+                .unwrap_or(region),
+        )
     }
 
     /// A generation's switch, commit or rollback at a boundary of the scheduler: the batches

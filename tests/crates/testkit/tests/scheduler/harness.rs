@@ -114,6 +114,10 @@ pub(crate) struct Deployment {
     /// The ranks of the groups that have more than one: per entry the group's index and its
     /// ranks, all on this host.
     ranks: Vec<(usize, usize)>,
+    /// Whether another engine's session (another replica's, of regions and groups of its own)
+    /// opened on the buffer pool first, so that the pool numbers this session's regions past
+    /// that one's.
+    beside: bool,
 }
 
 impl Deployment {
@@ -141,6 +145,7 @@ impl Deployment {
             ring_bytes: 1 << 16,
             blocks: Vec::new(),
             ranks: Vec::new(),
+            beside: false,
         }
     }
 
@@ -210,6 +215,12 @@ impl Deployment {
     }
 
     /// The KV units of each group's arena: the blocks it holds.
+    /// Opens another replica's session on the buffer pool before this deployment's.
+    pub(crate) fn beside_another_replica(mut self) -> Self {
+        self.beside = true;
+        self
+    }
+
     pub(crate) fn kv_units(mut self, units: u32) -> Self {
         self.kv_units = units;
         self
@@ -296,6 +307,30 @@ impl Deployment {
         let fake = fake.with_output(Arc::new(move |batch: &Batch| respond(&responding, batch)));
 
         let mut pool = InProcessPool::new(self.ring_bytes);
+        // Another replica's session first: regions of other names and groups of other ids,
+        // whose executor no case reads.
+        if self.beside {
+            let mut other = layout.clone();
+            for region in &mut other.regions {
+                region.name.push_str(" of another replica");
+                region.space.push_str(" of another replica");
+            }
+            let offset = |id: GroupId| GroupId(id.0 + 32);
+            for group in &mut other.groups {
+                group.id = offset(group.id);
+                group.memory.push_str(" of another replica");
+            }
+            for groups in &mut other.schedulers {
+                for id in groups.iter_mut() {
+                    *id = offset(*id);
+                }
+            }
+            let other_ids: Vec<GroupId> = ids.iter().map(|id| offset(*id)).collect();
+            let (other_inbox, _) = unbounded();
+            let other_fake = FakeExecutor::new(&other_ids, self.written(), other_inbox);
+            pool.open(&other, vec![other_fake])
+                .unwrap_or_else(|refusal| panic!("the buffer pool refuses the other layout: {refusal}"));
+        }
         let (opened, mut ends) = pool
             .open(&layout, vec![fake.clone()])
             .unwrap_or_else(|refusal| panic!("the buffer pool refuses the layout: {refusal}"));

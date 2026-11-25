@@ -351,12 +351,13 @@ impl Scheduler {
             self.take(Input::Arrived(arrival));
             // A prompt whose pages the group's arenas cannot hold at once ends with an error
             // before it computes anything, as the pool refuses pages past an arena's size.
-            if !self.fits(home, prompt) {
+            if let Some((arena, need, size)) = self.shortfall(home, prompt) {
                 self.refuse(
                     id,
                     format!(
                         "the arenas of worker group {home} cannot hold the pages of a \
-                         {prompt}-token context: {:?}",
+                         {prompt}-token context ({need} bytes of arena {arena}, which holds \
+                         {size}): {:?}",
                         runtime::Cause::Size
                     ),
                 );
@@ -528,7 +529,7 @@ impl Scheduler {
         let Some(&arena) = group.regions(class).first() else {
             return u32::MAX;
         };
-        let (held, size) = self.allocator.usage(u32::from(arena));
+        let (held, size) = self.allocator.usage(self.arena(arena));
         let blocks = size.saturating_sub(held) / bytes.max(1);
         u32::try_from(blocks.saturating_mul(u64::from(positions))).unwrap_or(u32::MAX)
     }
@@ -1986,12 +1987,13 @@ impl Scheduler {
             self.end_at_capacity(id);
             return;
         }
-        if !self.fits(index, top) {
+        if let Some((arena, need, size)) = self.shortfall(index, top) {
             self.refuse(
                 id,
                 format!(
                     "the arenas of worker group {index} cannot hold the pages of a \
-                     {top}-position context: {:?}",
+                     {top}-position context ({need} bytes of arena {arena}, which holds \
+                     {size}): {:?}",
                     runtime::Cause::Size
                 ),
             );
@@ -2171,9 +2173,14 @@ impl Scheduler {
     /// (a sliding window's only those its window reads, and the block it writes), each
     /// overwritten context's live page, summed per arena.
     fn fits(&self, index: usize, top: usize) -> bool {
-        let Some(group) = self.groups.get(index) else {
-            return false;
-        };
+        self.groups.get(index).is_some() && self.shortfall(index, top).is_none()
+    }
+
+    /// The arena of group `index` that cannot hold the pages of a `top`-position context, with
+    /// the bytes those pages need and the bytes the arena holds; `None` when every arena holds
+    /// them.
+    fn shortfall(&self, index: usize, top: usize) -> Option<(u32, u64, u64)> {
+        let group = self.groups.get(index)?;
         let block = self.block_size.max(1);
         let mut needs: HashMap<u32, u64> = HashMap::new();
         for (context, &class) in self.contexts.iter().enumerate() {
@@ -2197,12 +2204,21 @@ impl Scheduler {
                 Some(runtime::Context::Overwritten) => 1,
                 None => 0,
             };
-            let need = needs.entry(u32::from(arena)).or_default();
+            let need = needs.entry(self.arena(arena)).or_default();
             *need = need.saturating_add(bytes.saturating_mul(blocks as u64));
         }
-        needs
-            .into_iter()
-            .all(|(arena, need)| need <= self.allocator.usage(arena).1)
+        self.shortfall_of(needs)
+    }
+
+    /// The first arena of `needs` (bytes by arena) that holds fewer bytes than needed, as
+    /// `(arena, needed, held)`: what a refusal for size states.
+    fn shortfall_of(&self, needs: HashMap<u32, u64>) -> Option<(u32, u64, u64)> {
+        let mut needs: Vec<(u32, u64)> = needs.into_iter().collect();
+        needs.sort_unstable();
+        needs.into_iter().find_map(|(arena, need)| {
+            let size = self.allocator.usage(arena).1;
+            (need > size).then_some((arena, need, size))
+        })
     }
 
     /// Preempts request `id`: the machine takes every position it holds back (its cells
