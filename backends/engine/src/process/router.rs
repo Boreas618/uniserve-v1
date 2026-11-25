@@ -59,6 +59,9 @@ const PREFIX_PAGES: usize = 1 << 16;
 pub(super) struct Slot {
     pub(super) key: (u32, u32),
     pub(super) running: u32,
+    /// The positions the scheduler's free device pages hold (its free pages times the tokens of
+    /// a page), from its latest report; `None` before its first. A routing decision lends them
+    /// as the group's free positions.
     pub(super) free: Option<u64>,
 }
 
@@ -343,7 +346,7 @@ impl Router {
             // The request waits at the leader, routed nowhere; once it has waited with room past
             // the starvation bound, the schedule it covered decides in its place.
             let bound = config.scheduler.starvation_timeout;
-            if !self.starved(id, bound, room(slots, page, prompt)) || !self.take_down(id) {
+            if !self.starved(id, bound, room(slots, prompt)) || !self.take_down(id) {
                 return None;
             }
         };
@@ -634,13 +637,14 @@ fn budget(config: &EngineConfig) -> Budget {
     }
 }
 
-/// Whether some slot has room for a request's `prompt` tokens, `page` tokens a page: its free
-/// pages hold them, or it states no free pages (a slot that does not report them has room).
-fn room(slots: &[Slot], page: u32, prompt: u32) -> bool {
-    let needed = u64::from(prompt).div_ceil(u64::from(page.max(1)));
+/// Whether some slot has room for a request's `prompt` tokens: its free positions hold them, as
+/// a schedule's admission reserves them (`evoserve::schedule::Packing::admit_waiting`), or it
+/// states none (a slot that does not report them has room). The free positions are whole pages'
+/// ([`Slot::free`]), so they hold the prompt exactly when its pages fit in the free ones.
+fn room(slots: &[Slot], prompt: u32) -> bool {
     slots
         .iter()
-        .any(|slot| slot.free.is_none_or(|free| free >= needed))
+        .any(|slot| slot.free.is_none_or(|free| free >= u64::from(prompt)))
 }
 
 fn chain(tokens: &[u32], page: u32) -> Vec<u64> {
@@ -880,5 +884,29 @@ mod tests {
             router.route(&config, packages, &request(7, 40), &roomy),
             None
         );
+    }
+
+    /// A slot's free positions that hold fewer tokens than a prompt leave it no room for the
+    /// prompt, however many pages of the prompt they would count: the request waits for room, and
+    /// the schedule that leaves it unrouted meanwhile is not starving it.
+    #[test]
+    fn a_slot_whose_free_positions_hold_less_than_the_prompt_has_no_room() {
+        let mut router = Router::default();
+        let mut config = testkit::serving::launch().engine_config;
+        config.scheduler.starvation_timeout = std::time::Duration::from_millis(100);
+        let deployment = starvation();
+        let packages = (&config.builtins, Some(&deployment));
+        // One free page's positions, and a prompt of four pages.
+        let page = config.kv_cache.block_tokens();
+        let short = [Slot {
+            key: (0, 0),
+            running: 1,
+            free: Some(u64::from(page)),
+        }];
+        let prompt = request(7, 4 * page);
+
+        assert_eq!(router.route(&config, packages, &prompt, &short), None);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(router.route(&config, packages, &prompt, &short), None);
     }
 }
