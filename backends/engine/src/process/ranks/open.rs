@@ -19,7 +19,7 @@ use crate::memory::buffers::BufferMemory;
 use crate::memory::client::{StorageClient, unit_runs};
 use crate::memory::encoders;
 use crate::memory::graph_pool::GraphPool;
-use crate::memory::pool::{CacheRegions, KvCacheMemory};
+use crate::memory::pool::{CacheRegions, KvCacheMemory, Placement};
 use crate::memory::tables::BlockTables;
 use crate::process::binding::{self, Served};
 use crate::runner::graphs::{Graphs, LaunchBarrier};
@@ -576,7 +576,16 @@ pub(crate) fn bind(
         let part = rank.model_runner.part();
         let region = layout.regions[usize::from(kv)].name.clone();
         let runs = unit_runs(service::lock(&text.cache).plane_runs());
-        stated((region, group.memory.clone(), part, runs, None))?;
+        stated((region.clone(), group.memory.clone(), part, runs, None))?;
+        // The runs follow the segments the arena holds: a release or a creation of segments
+        // places them again where they were placed (`WeightBinding::place_units`).
+        if place {
+            service::lock(&text.cache).set_placement(Placement {
+                region,
+                memory: group.memory.clone(),
+                part,
+            });
+        }
 
         for entry in mapped_host {
             stated(entry)?;

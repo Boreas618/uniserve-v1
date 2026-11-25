@@ -64,7 +64,9 @@ struct DeviceArena {
     storage: Arc<Storage>,
     /// The segments of a split arena.
     segments: Option<Segments>,
-    /// Where the Storage Server retains every unit's bytes, run by run.
+    /// Where the Storage Server retains every unit's bytes, run by run. A split arena holds one
+    /// run per segment in unit order, of the segments given back too, whose storage keeps its key
+    /// when it is created again; [`Arena::runs`] states those of the segments held.
     runs: Vec<CachePlaneRun>,
 }
 
@@ -210,10 +212,20 @@ impl Arena {
         self.region_bytes() + self.step_bytes
     }
 
-    /// Where the Storage Server retains every unit's bytes, run by run; empty for an arena of no
-    /// device or not retained at a Storage Server.
+    /// Where the Storage Server retains every unit's bytes, run by run: of a split arena, the
+    /// runs of the segments it holds now, `[0, held)`, which a release and a restore move; empty
+    /// for an arena of no device or not retained at a Storage Server.
     pub(crate) fn runs(&self) -> &[CachePlaneRun] {
-        self.device.as_ref().map_or(&[], |device| &device.runs)
+        let Some(device) = &self.device else {
+            return &[];
+        };
+        match &device.segments {
+            None => &device.runs,
+            Some(segments) => {
+                let held = usize::try_from(segments.released_from).unwrap_or(usize::MAX);
+                &device.runs[..held.min(device.runs.len())]
+            }
+        }
     }
 
     /// The segments the region's memory is made of, in unit order; `None` for an arena that does
@@ -636,24 +648,28 @@ fn split(
     };
     let (storage, made) = owner.segmented(&config)?;
 
-    let mut runs = Vec::new();
+    // Every segment's run, mapped or given back: a segment created again later keeps its key, so
+    // the runs of the segments held at any time are the first ones (`Arena::runs`). Storage local
+    // to the process has no key, and no run is stated of it.
+    let mut runs = Vec::with_capacity(count);
+    let mut keyed = true;
     let mut created = Vec::new();
     let mut first = 0;
     let mut offset = 0;
     for (index, part) in segment_parts.iter().enumerate() {
-        if index < count
-            && let Some((key, gpu)) = owner.segment_key(&config, index)?
-            && storage.segment_mapped(index)?
-        {
-            runs.push(CachePlaneRun {
-                field: format!("{ARENA}/0"),
-                key,
-                gpu,
-                first,
-                count: part.segment.units,
-                offset: 0,
-                bytes: unit_bytes,
-            });
+        if index < count {
+            match owner.segment_key(&config, index)? {
+                Some((key, gpu)) => runs.push(CachePlaneRun {
+                    field: format!("{ARENA}/0"),
+                    key,
+                    gpu,
+                    first,
+                    count: part.segment.units,
+                    offset: 0,
+                    bytes: unit_bytes,
+                }),
+                None => keyed = false,
+            }
         }
         if made.get(index).copied().unwrap_or(false) {
             created.push((offset, part.length as u64));
@@ -677,6 +693,10 @@ fn split(
                  {released_from}"
             )));
         }
+    }
+
+    if !keyed {
+        runs.clear();
     }
 
     let segments = Segments {
