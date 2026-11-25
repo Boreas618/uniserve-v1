@@ -189,7 +189,7 @@ main() {
     sleep 1
   done
   host_state > "$out/host-end.txt" 2>&1
-  echo "run.sh: released $lock at $(date -u +%FT%TZ), status $status" >&2
+  echo "run.sh: released $EVOSERVE_MEASURE_LOCK at $(date -u +%FT%TZ), status $status" >&2
   exit "$status"
 }
 
