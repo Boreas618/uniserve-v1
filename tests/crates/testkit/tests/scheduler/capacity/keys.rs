@@ -323,3 +323,29 @@ fn a_resumed_request_pins_the_blocks_over_its_generated_tokens_and_continues_its
     assert_eq!(first_written(&harness, resumed, skip.0), 8);
     assert_eq!(harness.tokens(resumed).len(), 14, "it continues its budget");
 }
+
+/// Requests of one prompt that arrive together each compute its blocks, and the commits of all
+/// but the first map the blocks the first published: a map whose blocks are still committing at
+/// the buffer pool waits for those commits, so every request finds the blocks it maps and runs
+/// to its end (SD §4.4 "Commit").
+#[test]
+fn requests_of_one_prompt_arriving_together_map_the_blocks_the_first_commits() {
+    let mut harness = Deployment::tokens().build();
+    let ids: Vec<RequestId> = (1..=6u64)
+        .map(|id| {
+            let mut request = token(id, 20, 12);
+            request.prompt_token_ids = prompt(1, 20);
+            harness.submit(request)
+        })
+        .collect();
+    harness.settle(400);
+
+    for id in ids {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{:?}",
+            harness.events(id)
+        );
+        assert_eq!(harness.tokens(id).len(), 12);
+    }
+}
