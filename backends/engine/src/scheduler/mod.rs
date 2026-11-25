@@ -77,6 +77,23 @@ pub use types::{Ceilings, Error, Executor, GraphLimits, Message, Output, ceiling
 /// `max_record()` bytes of record holds that many more.
 const LENGTH_WORD: usize = 8;
 
+/// How long the loop sleeps at most while a drain is under way, so that the machine's tick reaches
+/// the drain's deadline in time.
+const DRAIN_TICK: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// A drain under way (`Message::Drain`): the machine admits nothing and evicts what it holds at
+/// the deadline; the reply is owed once it holds no request, and with `shrink` once every arena
+/// of the scheduler's groups answered its shrink to nothing.
+struct Drain {
+    reply: Sender<()>,
+    /// What a request that leaves migrates for.
+    cause: MigrationCause,
+    /// Whether the drain gives the arenas' memory back.
+    shrink: bool,
+    /// The arenas whose shrink the pool has not answered; `None` before the shrink began.
+    shrinking: Option<Vec<u32>>,
+}
+
 /// The scheduler state for one data-parallel rank.
 pub struct Scheduler {
     config: SchedulerConfig,
@@ -107,12 +124,18 @@ pub struct Scheduler {
     cache: HashMap<RequestId, Entry>,
     /// The requests that arrived and wait for a slot, in arrival order.
     waiting: VecDeque<RequestId>,
+    /// Requests of the daemon that took the id of a warm-up request still held, with their event
+    /// windows: each arrives once that warm-up request is forgotten.
+    behind_warm_up: Vec<(proto::request::Request, std::num::NonZeroU32)>,
     /// The home group (its index in `groups`) of each request the machine holds.
     homes: HashMap<RequestId, usize>,
     /// The function table: a step's function by the number the machine records it under.
     functions: Vec<String>,
     /// The machine's reservations the pool has not answered, by the owner whose pages they grow.
     growing: HashMap<OwnerId, Grow>,
+    /// Reservations the pool placed while the scheduler was paused, given to the machine at
+    /// `Resume`: their answer launches no batch before then.
+    deferred_places: Vec<Grow>,
     /// The launched steps whose batches have not all returned, by their key.
     launched: HashMap<u64, Launched>,
     /// Each batch in flight: its launched step's key and the positions of its rows there.
@@ -126,6 +149,12 @@ pub struct Scheduler {
     contexts: Vec<u8>,
     /// The classes of the overwritten contexts.
     overwritten: Vec<u8>,
+    /// The sliding window of each context, in positions (0 for a context that keeps every
+    /// position), by the context's index in the machine's declarations.
+    windows: Vec<usize>,
+    /// The requests the scheduler preempted, in the order it did: each is resumed, in this order,
+    /// once its group has room for its record.
+    preempted: VecDeque<RequestId>,
     /// The session layout's classes.
     layout_classes: Vec<runtime::Class>,
     /// The positions of a block of the appended contexts.
@@ -165,8 +194,8 @@ pub struct Scheduler {
     stopped: bool,
     /// The replies owed to `Pause` once nothing is in flight.
     boundary: Vec<Sender<()>>,
-    /// The reply, cause and deadline (none for a complete drain) of a drain under way.
-    draining: Option<(Sender<()>, MigrationCause, Option<Instant>)>,
+    /// The drain under way, from its `Drain` to its reply.
+    draining: Option<Drain>,
     next_batch: u64,
     step: u64,
     /// The scheduler's data-parallel rank, its index in the session.
@@ -248,6 +277,7 @@ impl Scheduler {
             .cloned()
             .unwrap_or_default();
         let (decls, contexts, overwritten, block_size) = declarations(&layout.classes, &capacity)?;
+        let windows = decls.iter().map(|decl| decl.window).collect();
         let max_len = workers
             .iter()
             .map(|worker| worker.capacity.max_model_len as usize)
@@ -355,15 +385,19 @@ impl Scheduler {
             ledger: cost::Ledger::default(),
             cache: HashMap::new(),
             waiting: VecDeque::new(),
+            behind_warm_up: Vec::new(),
             homes: HashMap::new(),
             functions: Vec::new(),
             growing: HashMap::new(),
+            deferred_places: Vec::new(),
             launched: HashMap::new(),
             batches: HashMap::new(),
             publishing: Vec::new(),
             blocks: Blocks::default(),
             contexts,
             overwritten,
+            windows,
+            preempted: VecDeque::new(),
             layout_classes: layout.classes.clone(),
             block_size,
             pair: Pair::new(queue, arena_groups, shapes),
@@ -564,13 +598,18 @@ impl Scheduler {
                 self.paused = true;
                 self.boundary.push(reply);
             }
-            Message::Resume => {
-                self.paused = false;
-                self.draining = None;
-            }
-            Message::Drain(cause, deadline, _shrink, reply) => {
-                self.draining = Some((reply, cause, deadline));
+            Message::Resume => self.resume(),
+            Message::Drain(cause, deadline, shrink, reply) => {
+                self.draining = Some(Drain {
+                    reply,
+                    cause,
+                    shrink,
+                    shrinking: None,
+                });
                 self.end_waiting(cause);
+                let deadline = deadline.map(registry::clock::at);
+                self.take(Input::Drain { deadline });
+                self.perform();
                 self.respond_to_drain();
             }
             Message::Prepare(reply) => {
@@ -706,9 +745,17 @@ impl Scheduler {
             }
         }
 
+        // The machine's time: a drain's deadline is stated on the same clock.
+        self.take(Input::Tick {
+            now: registry::clock::now(),
+        });
+        self.perform();
+        self.respond_to_drain();
+
         let submitted = self.submitted();
         if !self.paused {
             self.step += 1;
+            self.resume_preempted();
             self.admit();
             let picked = Self::picks_observed().then(registry::clock::now);
             self.decide();
@@ -716,7 +763,6 @@ impl Scheduler {
                 self.close_pick(start);
             }
         }
-        self.drain_due(Instant::now());
         let formed = self.submitted() > submitted;
 
         self.pair.flush(self.executor.as_ref());
@@ -742,10 +788,10 @@ impl Scheduler {
     fn next_deadline(&self) -> Instant {
         let now = Instant::now();
         let mut deadline = self.stats_due();
-        if let Some((_, _, Some(due))) = &self.draining
-            && *due > now
-        {
-            deadline = deadline.min(*due);
+        // A drain evicts at its deadline, which the machine reads at the next step's tick: the
+        // loop wakes at least every tick period while one is under way.
+        if self.draining.is_some() {
+            deadline = deadline.min(now + DRAIN_TICK);
         }
         deadline
     }
@@ -765,7 +811,10 @@ impl Scheduler {
 
     /// Responds to `Pause` once paused and no group has a batch in flight.
     fn reply_at_boundary(&mut self) {
-        let idle = self.groups.iter().all(|group| group.in_flight == 0);
+        let idle = self
+            .groups
+            .iter()
+            .all(|group| group.in_flight == 0 && group.queued.is_empty());
         if self.paused && idle {
             for reply in self.boundary.drain(..) {
                 let _ = reply.send(());
@@ -785,40 +834,66 @@ impl Scheduler {
         }
     }
 
-    /// A drain past its deadline ends every request the machine holds, as migratable for its
-    /// cause: the machine ends each as cancelled, and its client is told it may continue
-    /// elsewhere with the tokens it was sent.
-    fn drain_due(&mut self, now: Instant) {
-        let Some((_, cause, Some(due))) = &self.draining else {
+    /// `Resume`: the scheduler forms batches again and admits again; the placements it was given
+    /// while paused launch their answer now.
+    fn resume(&mut self) {
+        self.paused = false;
+        self.draining = None;
+        self.take(Input::Uncordon);
+        for grow in std::mem::take(&mut self.deferred_places) {
+            self.take(grow.placed());
+        }
+        self.perform();
+    }
+
+    /// Responds to a drain once the machine holds no request (`Serving::drained`) and none
+    /// waits; with `shrink`, it first evicts every published block no request holds and asks
+    /// the pool to shrink every arena of the scheduler's groups to nothing, and responds once
+    /// each answered (an arena keeps what pages still hold).
+    pub(super) fn respond_to_drain(&mut self) {
+        let Some(drain) = &self.draining else {
             return;
         };
-        if *due > now {
+        if !self.serving.drained() || !self.waiting.is_empty() {
             return;
         }
-        let cause = *cause;
-        let running: Vec<RequestId> = self
-            .cache
-            .iter()
-            .filter(|(_, entry)| !entry.ended)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in running {
-            if let Some(entry) = self.cache.get_mut(&id) {
-                entry.terminal.get_or_insert(types::migratable(cause));
+        if drain.shrink {
+            match &drain.shrinking {
+                None => {
+                    let arenas = self.context_arenas();
+                    if let Some(drain) = self.draining.as_mut() {
+                        drain.shrinking = Some(arenas.clone());
+                    }
+                    self.flush();
+                    for arena in arenas {
+                        self.pair
+                            .submit(runtime::Request::Resize { arena, bytes: 0 });
+                    }
+                    return;
+                }
+                Some(pending) if !pending.is_empty() => return,
+                Some(_) => {}
             }
-            self.cancel(id, FinishReason::Aborted);
+        }
+        if let Some(drain) = self.draining.take() {
+            self.paused = true;
+            let _ = drain.reply.send(());
         }
     }
 
-    /// Responds to a drain once no request remains.
-    fn respond_to_drain(&mut self) {
-        if self.draining.is_none() || !self.cache.is_empty() || !self.waiting.is_empty() {
-            return;
+    /// The arenas the scheduler's groups take context pages from, by number, each once.
+    fn context_arenas(&self) -> Vec<u32> {
+        let mut arenas: Vec<u32> = Vec::new();
+        for group in &self.groups {
+            for &class in &self.contexts {
+                for &region in group.regions(class) {
+                    if !arenas.contains(&u32::from(region)) {
+                        arenas.push(u32::from(region));
+                    }
+                }
+            }
         }
-        if let Some((reply, ..)) = self.draining.take() {
-            self.paused = true;
-            let _ = reply.send(());
-        }
+        arenas
     }
 
     /// `Flush`: every block the scheduler published that no request holds is reclaimed (the
@@ -845,6 +920,17 @@ impl Scheduler {
 
     /// The reply owed to the first `Resize` of `arena`: the units its `bytes` hold.
     fn resized(&mut self, arena: u32, bytes: u64) {
+        // A drain's shrink of the arena is answered.
+        if let Some(pending) = self
+            .draining
+            .as_mut()
+            .and_then(|drain| drain.shrinking.as_mut())
+            && let Some(position) = pending.iter().position(|known| *known == arena)
+        {
+            pending.remove(position);
+            self.respond_to_drain();
+            return;
+        }
         let Some(position) = self.resizing.iter().position(|(known, _)| *known == arena) else {
             return;
         };
@@ -870,7 +956,10 @@ impl Scheduler {
             .filter(|(_, entry)| !entry.ended && !entry.warm_up)
             .map(|(id, _)| *id)
             .collect();
-        for id in lost {
+        let behind = std::mem::take(&mut self.behind_warm_up)
+            .into_iter()
+            .map(|(input, _)| input.request_id());
+        for id in lost.into_iter().chain(behind) {
             let _ = self.output.send(Output::Events(vec![(
                 id,
                 types::migratable(MigrationCause::Loss),
@@ -898,6 +987,18 @@ impl Scheduler {
         let ids: Vec<RequestId> = self.cache.keys().copied().collect();
         for id in ids {
             self.cancel(id, FinishReason::Aborted);
+        }
+        // A request behind a warm-up request was never held here: it ends, aborted, computed
+        // nothing.
+        for (input, _) in std::mem::take(&mut self.behind_warm_up) {
+            let proto::request::Request::Generation(request) = input;
+            let event = Event::Finished {
+                reason: FinishReason::Aborted,
+                stop_reason: None,
+                prompt_tokens: request.prompt_token_ids.len(),
+                completion_tokens: request.generated_token_ids.len(),
+            };
+            let _ = self.output.send(Output::Events(vec![(request.request_id, event)]));
         }
         self.pair.flush(self.executor.as_ref());
         let _ = self.pair.post();

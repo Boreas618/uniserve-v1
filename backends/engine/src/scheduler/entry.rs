@@ -39,9 +39,15 @@ pub(super) struct Entry {
     pub(super) seen: bool,
     /// The positions its admission found cached (`Map::prefix`).
     pub(super) cached: u32,
+    /// Whether the machine's next `Map` of the request is that of its admission or of its
+    /// resumption, which states the prefix it continues from.
+    pub(super) mapping: bool,
     /// The checkpoint of its overwritten contexts to restore before its first row, by its
     /// position in the request's state table, when its admission mapped a cached prefix.
     pub(super) restore: Option<u32>,
+    /// The prompt positions a launched chunk scored, from the first: a chunk computed again
+    /// scores none of them twice.
+    pub(super) scored: usize,
     /// Events the consumer can still take, and the most it holds.
     pub(super) credit: u32,
     pub(super) window: u32,
@@ -100,7 +106,9 @@ impl Entry {
             owner: None,
             seen: false,
             cached: 0,
+            mapping: false,
             restore: None,
+            scored: 0,
             credit: window,
             window,
             held: None,

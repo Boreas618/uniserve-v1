@@ -130,9 +130,18 @@ impl Scheduler {
         if trace != 0 {
             service::span::end(service::span::Stage::Enqueue, trace);
         }
+        // A request of the daemon that takes the id of a warm-up request the scheduler holds is
+        // a request of its own: it arrives once the warm-up request is forgotten.
+        if !warm_up && self.cache.get(&id).is_some_and(|entry| entry.warm_up) {
+            self.behind_warm_up.push((input, window));
+            return;
+        }
         let proto::request::Request::Generation(request) = input;
         let mut entry = Entry::new(*request, self.epoch, Instant::now(), window.get(), warm_up);
-        let refusal = if let Err(message) = self.validate(&entry) {
+        let refusal = if let Some(drain) = &self.draining {
+            // A drain admits nothing: the request continues elsewhere, having computed nothing.
+            Some(super::types::migratable(drain.cause))
+        } else if let Err(message) = self.validate(&entry) {
             Some(Event::Rejected {
                 kind: RejectionKind::Invalid,
                 message,
@@ -155,8 +164,9 @@ impl Scheduler {
             None
         };
         if let Some(refusal) = refusal {
+            // The refused request holds no entry: its event takes no other request's credit.
             if !warm_up {
-                self.send_event(id, refusal);
+                self.send_unheld(id, refusal);
             }
             return;
         }
@@ -247,6 +257,18 @@ impl Scheduler {
                 break;
             };
             self.waiting.pop_front();
+            // The machine admits a request as it arrives and maps its cached prefix at once
+            // (`Map` before `Admit`): its owner is attached to its home group first, so the
+            // map's `Pin` names it and lands ahead of its first `Grow`.
+            let group = self.groups[home].id();
+            let owner = OwnerId(self.next_owner);
+            let Some(entry) = self.cache.get_mut(&id) else {
+                continue;
+            };
+            self.next_owner += 1;
+            entry.owner = Some((owner, group));
+            entry.mapping = true;
+            self.pair.submit(runtime::Request::Attach { owner, group });
             let Some(entry) = self.cache.get(&id) else {
                 continue;
             };
@@ -271,7 +293,20 @@ impl Scheduler {
             };
             self.groups[home].held += 1;
             self.homes.insert(id, home);
+            let prompt = arrival.prompt.len();
             self.take(Input::Arrived(arrival));
+            // A prompt whose pages the group's arenas cannot hold at once ends with an error
+            // before it computes anything, as the pool refuses pages past an arena's size.
+            if !self.fits(home, prompt) {
+                self.refuse(
+                    id,
+                    format!(
+                        "the arenas of worker group {home} cannot hold the pages of a \
+                         {prompt}-token context: {:?}",
+                        runtime::Cause::Size
+                    ),
+                );
+            }
             self.perform();
         }
     }
@@ -495,23 +530,17 @@ impl Scheduler {
         for id in unsent {
             self.send_tokens(id);
         }
+        self.respond_to_drain();
     }
 
-    /// `Admit`: the request's owner is drawn and attached to its home group.
+    /// `Admit`: the request's admission is recorded; its owner was attached as it arrived
+    /// ([`Scheduler::admit`]).
     fn admitted(&mut self, id: RequestId) {
-        let Some(&home) = self.homes.get(&id) else {
-            return;
-        };
-        let group = self.groups[home].id();
-        let owner = OwnerId(self.next_owner);
-        self.next_owner += 1;
         let now = Instant::now();
         let Some(entry) = self.cache.get_mut(&id) else {
             return;
         };
-        entry.owner = Some((owner, group));
         entry.admitted = Some(now);
-        self.pair.submit(runtime::Request::Attach { owner, group });
         self.count_admitted(id, now);
     }
 
@@ -540,21 +569,10 @@ impl Scheduler {
             return;
         };
         entry.function = forward.map(|(function, _)| function);
-
-        // A prompt chunk samples at most one token; a decode or a verification as many as it
-        // computes. The steps in flight may add theirs first.
-        let issued = view.computed.saturating_add(view.in_flight);
-        let tokens = |positions: usize| {
-            if issued < view.prompt {
-                1
-            } else {
-                u32::try_from(positions).unwrap_or(u32::MAX)
+        if self.holds(id, view, forward) {
+            if let Some(entry) = self.cache.get_mut(&id) {
+                entry.held = Some((next, forward));
             }
-        };
-        let ahead = tokens(view.in_flight);
-        let step = forward.map_or(0, |(_, positions)| tokens(positions as usize));
-        if !entry.has_room(ahead.saturating_add(step)) {
-            entry.held = Some((next, forward));
             return;
         }
         self.take(next.answer(forward));
@@ -567,6 +585,64 @@ impl Scheduler {
             }
             self.take(Input::Cancelled { request: id.0 });
         }
+    }
+
+    /// Whether the answer `forward` about request `id`, asked over `view`, waits:
+    ///
+    /// - while the consumer's window lacks room for the events of the steps in flight and the
+    ///   next one ([`Entry::has_room`]);
+    /// - past the record's prompt, while a step is in flight and the next step's row could not be
+    ///   stated before it ends: the request bans a word of several tokens, whose ban depends on
+    ///   the token the step in flight samples (vLLM's `apply_bad_words`), or the tokens the
+    ///   steps in flight commit at least already reach the request's budget, so a step formed
+    ///   now would sample past it.
+    ///
+    /// A held answer is given once credit returns ([`Scheduler::consumed`]) or the request's
+    /// launched step ends ([`Scheduler::finish_launch`]).
+    fn holds(
+        &self,
+        id: RequestId,
+        view: evoserve_core::serving::RequestView,
+        forward: Option<(u32, u32)>,
+    ) -> bool {
+        let Some(entry) = self.cache.get(&id) else {
+            return false;
+        };
+        let issued = view.computed.saturating_add(view.in_flight);
+        let tokens = |positions: usize| {
+            if issued < view.prompt {
+                1
+            } else {
+                u32::try_from(positions).unwrap_or(u32::MAX)
+            }
+        };
+        let ahead = tokens(view.in_flight);
+        let step = forward.map_or(0, |(_, positions)| tokens(positions as usize));
+        if !entry.has_room(ahead.saturating_add(step)) {
+            return true;
+        }
+        if forward.is_none() || view.in_flight == 0 || issued < view.prompt {
+            return false;
+        }
+        let several = entry
+            .input
+            .sampling
+            .bad_words_ids
+            .iter()
+            .any(|word| word.len() > 1);
+        // Each step in flight commits at least one token: a prompt chunk that ends the prompt
+        // one, a decode one, a verification of `1 + drafts` positions one or more.
+        let width = 1 + self.config.draft_tokens;
+        let committing = if view.computed >= view.prompt {
+            view.in_flight.div_ceil(width)
+        } else {
+            1 + (issued - view.prompt).div_ceil(width)
+        };
+        let budget = entry
+            .input
+            .max_und_tokens
+            .saturating_sub(entry.input.generated_token_ids.len());
+        several || view.generated.saturating_add(committing) >= budget
     }
 
     /// What the model says request `id` computes next over `view`: the function by its number and
@@ -631,7 +707,8 @@ impl Scheduler {
         u32::try_from(index).unwrap_or(u32::MAX)
     }
 
-    /// Answers the questions held for credit that the consumer's window now has room for.
+    /// Answers the question held about request `id` once it no longer waits
+    /// ([`Scheduler::holds`]), over the request's facts as the machine states them now.
     pub(super) fn release_held(&mut self, id: RequestId) {
         let Some(entry) = self.cache.get_mut(&id) else {
             return;
@@ -639,19 +716,11 @@ impl Scheduler {
         let Some((next, forward)) = entry.held.take() else {
             return;
         };
-        let view = next.view();
-        let issued = view.computed.saturating_add(view.in_flight);
-        let tokens = |positions: usize| {
-            if issued < view.prompt {
-                1
-            } else {
-                u32::try_from(positions).unwrap_or(u32::MAX)
+        let view = self.serving.view(id.0).unwrap_or(next.view());
+        if self.holds(id, view, forward) {
+            if let Some(entry) = self.cache.get_mut(&id) {
+                entry.held = Some((next, forward));
             }
-        };
-        let needed = tokens(view.in_flight)
-            .saturating_add(forward.map_or(0, |(_, positions)| tokens(positions as usize)));
-        if !entry.has_room(needed) {
-            entry.held = Some((next, forward));
             return;
         }
         self.take(next.answer(forward));
@@ -765,13 +834,15 @@ impl Scheduler {
             };
             self.next_batch += 1;
             self.batches.insert(batch.id, (key, positions));
+            // The batch takes the group's next sequence now, whether it is submitted at once or
+            // waits for a place in the group's queue: the batches reach the executor in this
+            // order, so the stamp of a `Grow` the step's batches write counts it.
             self.groups[index].submitted += 1;
-            self.groups[index].in_flight += 1;
             self.count_submitted(&batch, now);
-            self.pair.flush(self.executor.as_ref());
-            self.executor.submit(batch);
+            self.groups[index].queued.push_back(batch);
             submitted += 1;
         }
+        self.submit_queued(index);
 
         let launched = Launched {
             launch,
@@ -782,6 +853,27 @@ impl Scheduler {
             self.finish_launch(launched);
         } else {
             self.launched.insert(key, launched);
+        }
+    }
+
+    /// Submits group `index`'s queued batches, in order, while fewer than its queue depth are on
+    /// the device: a step of several functions launches one batch per function, and a group
+    /// holds at most `queue_depth` batches at once.
+    pub(super) fn submit_queued(&mut self, index: usize) {
+        loop {
+            let Some(group) = self.groups.get_mut(index) else {
+                return;
+            };
+            let depth = u32::try_from(group.config.queue_depth.max(1)).unwrap_or(u32::MAX);
+            if group.in_flight >= depth {
+                return;
+            }
+            let Some(batch) = group.queued.pop_front() else {
+                return;
+            };
+            group.in_flight += 1;
+            self.pair.flush(self.executor.as_ref());
+            self.executor.submit(batch);
         }
     }
 
@@ -800,11 +892,13 @@ impl Scheduler {
             .collect();
         self.take(launched.launch.finished(outcomes));
         self.perform();
-        // Scores of tokens the machine did not commit (past a stop) are not sent.
+        // Scores of tokens the machine did not commit (past a stop) are not sent; an answer held
+        // until a step of the request ended is given now.
         for id in requests {
             if let Some(entry) = self.cache.get_mut(&id) {
                 entry.scores.clear();
             }
+            self.release_held(id);
         }
     }
 
@@ -817,7 +911,13 @@ impl Scheduler {
             .get(&id)
             .and_then(|entry| entry.owner)
             .map(|(owner, _)| owner);
-        let Some(owner) = owner else {
+        // A request whose cache policy writes nothing publishes no block: the pool is asked
+        // nothing, and the machine learns that none was published.
+        let writes = self
+            .cache
+            .get(&id)
+            .is_some_and(|entry| entry.input.cache.write);
+        let Some(owner) = owner.filter(|_| writes) else {
             self.take(publish.learned(Vec::new()));
             return;
         };
@@ -827,7 +927,7 @@ impl Scheduler {
             let Some(&class) = self.contexts.get(*context) else {
                 continue;
             };
-            let at = u32::try_from(*index).unwrap_or(u32::MAX);
+            let at = self.position(class, *index);
             let key = Key(key.digest.0);
             blocks.push((owner, class, at, key, None));
             self.pair.submit(runtime::Request::Commit {
@@ -898,19 +998,26 @@ impl Scheduler {
         let Some((owner, _)) = entry.owner else {
             return;
         };
-        if map.prefix() > 0 && entry.cached == 0 {
-            entry.cached = u32::try_from(map.prefix()).unwrap_or(u32::MAX);
-            self.stats.prefix_cache_stats.base.hits = self
-                .stats
-                .prefix_cache_stats
-                .base
-                .hits
-                .saturating_add(map.prefix() as u64);
+        // The map of an admission (or a resumption) states the prefix the request continues
+        // from; a later map of a commit names blocks its group already held.
+        let admission = std::mem::take(&mut entry.mapping);
+        if admission && map.prefix() > 0 {
+            if entry.cached == 0 {
+                entry.cached = u32::try_from(map.prefix()).unwrap_or(u32::MAX);
+                self.stats.prefix_cache_stats.base.hits = self
+                    .stats
+                    .prefix_cache_stats
+                    .base
+                    .hits
+                    .saturating_add(map.prefix() as u64);
+            }
+            // The overwritten contexts continue from the checkpoint the prefix ends at: the
+            // state table's column `prefix / block` ([`Scheduler::position`]).
             if !map.live().is_empty() && self.block_size > 0 {
                 let checkpoint = map.prefix() / self.block_size;
-                entry.restore = checkpoint
-                    .checked_sub(1)
-                    .and_then(|position| u32::try_from(position).ok());
+                entry.restore = (checkpoint > 0)
+                    .then(|| u32::try_from(checkpoint).ok())
+                    .flatten();
             }
         }
 
@@ -925,7 +1032,7 @@ impl Scheduler {
             let Some(&class) = self.contexts.get(context) else {
                 continue;
             };
-            let at = u32::try_from(index).unwrap_or(u32::MAX);
+            let at = self.position(class, index);
             match runs.last_mut() {
                 Some((last, start, keys))
                     if *last == class
@@ -949,6 +1056,22 @@ impl Scheduler {
         }
     }
 
+    /// The position in the pool's table of `class` (and the device's) of the machine's cell
+    /// `index` of the context of that class.
+    ///
+    /// An appended context's cell `i` is block `i`. An overwritten context's table holds its live
+    /// page at position 0 and the checkpoint after `k` blocks at position `k` (the state table's
+    /// column `k`, which `prepare_inputs` reads), while the machine numbers the snapshot after
+    /// `k` blocks as its cell `k - 1`: the cell is at position `index + 1`.
+    fn position(&self, class: u8, index: usize) -> u32 {
+        let index = if self.overwritten.contains(&class) {
+            index.saturating_add(1)
+        } else {
+            index
+        };
+        u32::try_from(index).unwrap_or(u32::MAX)
+    }
+
     /// `Release`: a `Release` of each run of consecutive blocks of a context.
     fn release(&mut self, release: &Release) {
         let id = RequestId(release.request());
@@ -962,7 +1085,7 @@ impl Scheduler {
             let Some(&class) = self.contexts.get(context) else {
                 continue;
             };
-            let at = u32::try_from(index).unwrap_or(u32::MAX);
+            let at = self.position(class, index);
             match runs.last_mut() {
                 Some((last, start, count))
                     if *last == class && start.checked_add(*count) == Some(at) =>
@@ -1022,6 +1145,16 @@ impl Scheduler {
                 after: Vec::new(),
             });
         }
+        // A request of the daemon that took the warm-up request's id arrives now.
+        if entry.warm_up {
+            let (behind, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.behind_warm_up)
+                .into_iter()
+                .partition(|(input, _)| input.request_id() == id);
+            self.behind_warm_up = others;
+            for (input, window) in behind {
+                self.arrive(input, window, false);
+            }
+        }
     }
 }
 
@@ -1035,6 +1168,13 @@ impl Scheduler {
         match (&request, completion) {
             (runtime::Request::Grow { .. }, Completion::Place { owner, .. }) => {
                 if let Some(grow) = self.growing.remove(&owner) {
+                    // The placement launches the answer once every reservation is placed: a
+                    // paused scheduler forms no batch, so it gives the machine the placement at
+                    // `Resume`.
+                    if self.paused {
+                        self.deferred_places.push(grow);
+                        return;
+                    }
                     self.take(grow.placed());
                     self.perform();
                 }
@@ -1042,11 +1182,12 @@ impl Scheduler {
             (runtime::Request::Grow { items, .. }, Completion::Shortage { owner }) => {
                 let owner = owner.or_else(|| items.first().map(|(owner, _)| *owner));
                 if let Some(grow) = owner.and_then(|owner| self.growing.remove(&owner)) {
-                    let (base, top) = grow.positions();
+                    let (_, top) = grow.positions();
                     let index = grow.group() as usize;
+                    let id = RequestId(grow.request());
                     self.take(grow.short());
                     self.perform();
-                    self.relieve(index, u32::try_from(top - base).unwrap_or(u32::MAX));
+                    self.relieve(id, index, top);
                 }
             }
             (runtime::Request::Grow { items, .. }, Completion::Refused { cause }) => {
@@ -1147,51 +1288,184 @@ impl Scheduler {
         self.take(Input::Cancelled { request: id.0 });
     }
 
-    /// A group short of `positions` positions: the schedule's `preempt` names the shared blocks
-    /// that give way, which the machine grants when no request of the group holds them. The
-    /// running requests it names give way once the machine takes preemption as an input.
-    fn relieve(&mut self, index: usize, positions: u32) {
-        if self.blocks.keys.is_empty() {
+    /// Request `id`'s reservation through `top` on group `index` found no room. A request whose
+    /// contexts need more pages through `top` than the group's arenas hold at all can never be
+    /// placed: it ends with an error, as a pool refuses pages past its size. Otherwise the
+    /// schedule's `preempt`, lent the group's requests that can give way
+    /// (`Serving::preemptible`) and the published blocks, names what gives way, in its order,
+    /// until the blocks they free cover the shortage: a block is offered to the machine
+    /// (`Input::Reclaim`, granted when no request of the group holds it), a request is
+    /// preempted (`Input::Preempt`), giving every position it holds back, and resumed once its
+    /// group has room again ([`Scheduler::resume_preempted`]).
+    fn relieve(&mut self, id: RequestId, index: usize, top: usize) {
+        if !self.fits(index, top) {
+            self.refuse(
+                id,
+                format!(
+                    "the arenas of worker group {index} cannot hold the pages of a \
+                     {top}-position context: {:?}",
+                    runtime::Cause::Size
+                ),
+            );
+            self.perform();
             return;
         }
+
+        let block = self.block_size.max(1);
+        let lent: Vec<(RequestId, usize)> = self
+            .serving
+            .preemptible()
+            .into_iter()
+            .filter(|request| *request != id.0 && self.homes.get(&RequestId(*request)) == Some(&index))
+            .map(|request| {
+                let held = self.serving.view(request).map_or(0, |view| view.computed);
+                (RequestId(request), held.div_ceil(block))
+            })
+            .collect();
         let blocks: Vec<(usize, Block)> = self
             .blocks
             .keys
             .iter()
             .map(|(&id, (_, published))| {
                 let at = evoserve::time::Instant::from_nanos(registry::clock::at(*published));
-                let block = Block::new(
+                let lent = Block::new(
                     BlockId(id as u64),
                     0,
                     at,
                     u32::try_from(self.block_size).unwrap_or(u32::MAX),
                 );
-                (id, block)
+                (id, lent)
             })
             .collect();
-        let (ids, lent): (Vec<usize>, Vec<Block>) = blocks.into_iter().unzip();
+        if lent.is_empty() && blocks.is_empty() {
+            return;
+        }
+
+        let views = lent
+            .iter()
+            .map(|(request, _)| View::new(ViewId(request.0), Some(index)))
+            .collect();
+        let (ids, lent_blocks): (Vec<usize>, Vec<Block>) = blocks.into_iter().unzip();
         let inputs = self.inputs();
         self.schedule.serve(inputs);
-        let number = index;
-        let victims =
-            match self
-                .schedule
-                .preempt(Vec::new(), lent, Shortage::new(number, positions))
-            {
-                Ok(victims) => victims,
-                Err(fault) => return self.schedule_failed(fault),
-            };
-        let needed = (positions as usize).div_ceil(self.block_size.max(1)).max(1);
-        let reclaimed: Vec<usize> = victims
-            .into_iter()
-            .filter_map(|victim| victim.err())
-            .filter_map(|position| ids.get(position).copied())
-            .take(needed)
-            .collect();
-        for block in reclaimed {
-            self.take(Input::Reclaim { block });
+        let positions = u32::try_from(top).unwrap_or(u32::MAX);
+        let victims = match self
+            .schedule
+            .preempt(views, lent_blocks, Shortage::new(index, positions))
+        {
+            Ok(victims) => victims,
+            Err(fault) => return self.schedule_failed(fault),
+        };
+
+        // The blocks the step lacks: those of its first appended context through `top`, less
+        // what the request holds there already.
+        let held = self.serving.view(id.0).map_or(0, |view| view.computed);
+        let needed = top.div_ceil(block).saturating_sub(held / block).max(1);
+        let mut freed = 0;
+        for victim in victims {
+            if freed >= needed {
+                break;
+            }
+            match victim {
+                Err(position) => {
+                    if let Some(&block) = ids.get(position) {
+                        self.take(Input::Reclaim { block });
+                        freed += 1;
+                    }
+                }
+                Ok(position) => {
+                    if let Some(&(request, blocks)) = lent.get(position) {
+                        self.preempt(request);
+                        freed += blocks;
+                    }
+                }
+            }
         }
         self.perform();
+    }
+
+    /// Whether group `index`'s arenas hold the pages a request's contexts need through `top`
+    /// positions, were nothing else placed there: each appended context's blocks through `top`
+    /// (a sliding window's only those its window reads, and the block it writes), each
+    /// overwritten context's live page, summed per arena.
+    fn fits(&self, index: usize, top: usize) -> bool {
+        let Some(group) = self.groups.get(index) else {
+            return false;
+        };
+        let block = self.block_size.max(1);
+        let mut needs: HashMap<u32, u64> = HashMap::new();
+        for (context, &class) in self.contexts.iter().enumerate() {
+            let Some(shape) = self.layout_classes.get(usize::from(class)) else {
+                continue;
+            };
+            let Some(&arena) = group.regions(class).first() else {
+                continue;
+            };
+            let bytes: u64 = shape.pages.iter().map(|(bytes, _)| *bytes).sum();
+            let blocks = match shape.context {
+                Some(runtime::Context::Appended { .. }) => {
+                    let window = self.windows.get(context).copied().unwrap_or(0);
+                    let all = top.div_ceil(block);
+                    if window == 0 {
+                        all
+                    } else {
+                        all.min(window.div_ceil(block) + 1)
+                    }
+                }
+                Some(runtime::Context::Overwritten) => 1,
+                None => 0,
+            };
+            let need = needs.entry(u32::from(arena)).or_default();
+            *need = need.saturating_add(bytes.saturating_mul(blocks as u64));
+        }
+        needs
+            .into_iter()
+            .all(|(arena, need)| need <= self.allocator.usage(arena).1)
+    }
+
+    /// Preempts request `id`: the machine takes every position it holds back (its cells
+    /// released to the pool) and it waits, its slot and entry kept, until it is resumed. An
+    /// answer held about it is dropped: the machine answers no question about a preempted
+    /// request.
+    fn preempt(&mut self, id: RequestId) {
+        if let Some(entry) = self.cache.get_mut(&id) {
+            entry.held = None;
+        }
+        self.take(Input::Preempt { request: id.0 });
+        if self.serving.preempted().contains(&id.0) {
+            self.preempted.push_back(id);
+        }
+    }
+
+    /// Resumes the preempted requests in the order they were preempted, while the group of the
+    /// next has room for its whole record were none of it cached; the first that does not fit
+    /// waits, and those behind it with it.
+    pub(super) fn resume_preempted(&mut self) {
+        while let Some(&id) = self.preempted.front() {
+            if !self.serving.preempted().contains(&id.0) {
+                // It ended while it waited (a cancellation, a drain).
+                self.preempted.pop_front();
+                continue;
+            }
+            let Some(&home) = self.homes.get(&id) else {
+                self.preempted.pop_front();
+                continue;
+            };
+            let record = self
+                .serving
+                .requests()
+                .get(id.0)
+                .map_or(0, |record| record.prompt.len() + record.generated.len());
+            if self.free_positions(home) < u32::try_from(record).unwrap_or(u32::MAX) {
+                return;
+            }
+            self.preempted.pop_front();
+            if let Some(entry) = self.cache.get_mut(&id) {
+                entry.mapping = true;
+            }
+            self.take(Input::Resume { request: id.0 });
+            self.perform();
+        }
     }
 }
 
@@ -1204,6 +1478,7 @@ impl Scheduler {
         if let Some(index) = self.group_index(batch.group) {
             let group = &mut self.groups[index];
             group.in_flight = group.in_flight.saturating_sub(1);
+            self.submit_queued(index);
         }
         let Some((key, positions)) = self.batches.remove(&batch.id) else {
             return;
@@ -1371,6 +1646,9 @@ impl Scheduler {
         };
         let mut reason = FinishReason::MaxTokens;
         let mut stop_reason: Option<StopReason> = None;
+        // The end-of-sequence token that ended the record is generated but not sent: the usage
+        // counts it (vLLM's `num_generation_tokens` counts the stop token).
+        let mut unsent_eos = 0;
         if end == End::Stopped {
             let last = entry.unsent.last().copied();
             if let Some(last) = last
@@ -1378,6 +1656,7 @@ impl Scheduler {
                 && eos.contains(&last)
             {
                 reason = FinishReason::Eos;
+                unsent_eos = 1;
                 entry.unsent.pop();
             } else if let Some(last) = last
                 && entry.input.generated_token_ids.len() + entry.sent as usize + entry.unsent.len()
@@ -1399,7 +1678,9 @@ impl Scheduler {
                 reason,
                 stop_reason,
                 prompt_tokens: entry.input.prompt_token_ids.len(),
-                completion_tokens: entry.input.generated_token_ids.len() + entry.sent as usize,
+                completion_tokens: entry.input.generated_token_ids.len()
+                    + entry.sent as usize
+                    + unsent_eos,
             }
         };
         let mut terminals = Vec::new();
@@ -1432,7 +1713,7 @@ impl Scheduler {
                 let cause = self
                     .draining
                     .as_ref()
-                    .map_or(proto::request::MigrationCause::Drain, |(_, cause, _)| *cause);
+                    .map_or(proto::request::MigrationCause::Drain, |drain| drain.cause);
                 terminals.push(super::types::migratable(cause));
             }
         }
@@ -1440,9 +1721,15 @@ impl Scheduler {
         for terminal in terminals {
             self.send_event(id, terminal);
         }
-        // A refused arrival was never held: nothing forgets it but its end.
+        // A refused arrival was never held: nothing forgets it but its end, which detaches the
+        // owner its arrival attached.
         if end == End::Refused {
-            self.cache.remove(&id);
+            if let Some((owner, _)) = self.cache.remove(&id).and_then(|entry| entry.owner) {
+                self.pair.submit(runtime::Request::Detach {
+                    owner,
+                    after: Vec::new(),
+                });
+            }
             if let Some(home) = self.homes.remove(&id)
                 && let Some(group) = self.groups.get_mut(home)
             {
@@ -1488,6 +1775,17 @@ impl Scheduler {
             entry.credit = entry.credit.saturating_add(events).min(entry.window);
         }
         self.release_held(id);
+    }
+
+    /// Sends the event of a request the scheduler holds no entry of (a refused arrival) to the
+    /// daemon, with the events of the batch output being applied, if any.
+    fn send_unheld(&mut self, id: RequestId, event: Event) {
+        match &mut self.outbox {
+            Some(events) => events.push((id, event)),
+            None => {
+                let _ = self.output.send(super::Output::Events(vec![(id, event)]));
+            }
+        }
     }
 
     /// Sends a request's event to the daemon, one event of its consumer's credit: with the rest
