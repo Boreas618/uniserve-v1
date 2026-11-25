@@ -340,15 +340,17 @@ LEMMA TypeInvInit == Init => TypeInv
 LEMMA ArriveShape ==
   ASSUME NEW q, NEW r, Arrive(q, r)
   PROVE  /\ req[q].st \in {"idle", "migrating"}
-         /\ \E l2, h2, k2, b2, w2 :
-              req' = [req EXCEPT ![q] = [st |-> "running", replica |-> r, epoch |-> route[r], engine |-> l2,
+         /\ \E e2, l2, h2, k2, b2, w2 :
+              req' = [req EXCEPT ![q] = [st |-> "running", replica |-> r, epoch |-> e2, engine |-> l2,
                                          host |-> h2, page |-> k2, keep |-> b2, was |-> w2]]
-  <1> DEFINE e == route[r]
-             keep == req[q].st = "migrating" /\ ~d.u.recompute
+  \* The request arrives at the replica's routed epoch or, with a part share, the epoch beside it.
+  <1>0. PICK e : ArriveAt(q, r, e)
+    BY DEF Arrive
+  <1> DEFINE keep == req[q].st = "migrating" /\ ~d.u.recompute
              New(l, h, k, b, wa) == [req EXCEPT ![q] = [st |-> "running", replica |-> r, epoch |-> e, engine |-> l,
                                                         host |-> h, page |-> k, keep |-> b, was |-> wa]]
   <1>1. req[q].st \in {"idle", "migrating"}
-    BY DEF Arrive
+    BY <1>0 DEF ArriveAt
   <1>2. PICK l \in EnginesOf(r, e) :
           LET h == Info[l].host
               was == req[q].epoch
@@ -368,7 +370,7 @@ LEMMA ArriveShape ==
                           /\ UNCHANGED misread
                           /\ pages' = [pages EXCEPT ![h][k].holder = q, ![h][k].content = Content(e), ![h][k].key = None]
                           /\ req' = New(l, h, k, FALSE, was)
-    BY DEF Arrive
+    BY <1>0 DEF ArriveAt
   <1>3. \E k, b : req' = New(l, Info[l].host, k, b, req[q].epoch)
     BY <1>2
   <1> QED
@@ -614,14 +616,14 @@ LEMMA TypeInvNext == TypeInv /\ [Next]_vars => TypeInv'
     <2>4. CASE \E r \in Replicas : Arrive(q, r)
       <3>0. PICK r \in Replicas : Arrive(q, r)
         BY <2>4
-      <3>a. PICK l2, h2, k2, b2, w2 :
-              req' = [req EXCEPT ![q] = [st |-> "running", replica |-> r, epoch |-> route[r], engine |-> l2,
+      <3>a. PICK e2, l2, h2, k2, b2, w2 :
+              req' = [req EXCEPT ![q] = [st |-> "running", replica |-> r, epoch |-> e2, engine |-> l2,
                                          host |-> h2, page |-> k2, keep |-> b2, was |-> w2]]
         BY <3>0, ArriveShape
       <3>1. ReqOK(req')
         BY <3>a, <1>0 DEF ReqOK, ReqFields
       <3> QED
-        BY <3>0, <3>1, <1>0 DEF Arrive
+        BY <3>0, <3>1, <1>0 DEF Arrive, ArriveAt
     <2> QED
       BY <2>1, <2>2, <2>3, <2>4
   <1>12. CASE \E r \in Replicas : Follow(r) \/ \E x \in Roles : RoleSwitch(r, x)
@@ -702,8 +704,8 @@ LEMMA StepKeptEpoch ==
         BY <2>3
       <3>1. req[q].st \in {"idle", "migrating"}
         BY <3>0, ArriveShape
-      <3>2. PICK l2, h2, k2, b2, w2 :
-              req' = [req EXCEPT ![q] = [st |-> "running", replica |-> r, epoch |-> route[r], engine |-> l2,
+      <3>2. PICK e2, l2, h2, k2, b2, w2 :
+              req' = [req EXCEPT ![q] = [st |-> "running", replica |-> r, epoch |-> e2, engine |-> l2,
                                          host |-> h2, page |-> k2, keep |-> b2, was |-> w2]]
         BY <3>0, ArriveShape
       <3> QED
