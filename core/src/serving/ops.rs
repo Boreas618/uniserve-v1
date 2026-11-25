@@ -3257,7 +3257,6 @@ impl Serving {
                 }
             }
         }
-        self.try_launch();
     }
 
     /// Launches the pending answer once the pool placed every reservation it holds: `Requests`
@@ -5902,6 +5901,11 @@ impl Machine for Serving {
             Input::Prefetch { group, digests } => self.prefetch(group, digests),
             Input::Loaded(loaded) => self.loaded(loaded),
         }
+        // The pending answer launches once every reservation it keeps is placed, whichever
+        // input made it so: the pool's placement of its last one, or the end of a request whose
+        // reservation the answer then forgets (a cancellation, an eviction, a request that met
+        // its stop while a later step of it was reserved), which leaves the rest placed.
+        self.try_launch();
     }
 
     fn next(&mut self) -> Option<Output> {

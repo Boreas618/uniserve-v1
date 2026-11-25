@@ -354,6 +354,43 @@ fn a_cancelled_request_releases_its_positions_once_its_batch_ended() {
     ));
 }
 
+/// A request that ends while the step's answer waits for its reservation leaves the answer: the
+/// answer's other reservations, all placed, launch at once, and the next decision is lent.
+#[test]
+fn an_answer_launches_once_a_request_ending_under_it_leaves_its_other_reservations_placed() {
+    let mut s = serving(2);
+    let out = arrive(&mut s, 1, &[1, 2, 3, 4, 5], 8);
+    let _ = answer_next(&mut s, out, 5);
+    let out = arrive(&mut s, 2, &[11, 12, 13, 14, 15, 16], 8);
+    let _ = answer_next(&mut s, out, 6);
+    let out = decide(&mut s, &[(1, 5), (2, 6)]);
+
+    // Request 1's reservation is placed; request 2 is cancelled while its own waits.
+    let mut grows: Vec<Grow> = out
+        .into_iter()
+        .filter_map(|output| match output {
+            Output::Grow(grow) => Some(grow),
+            _ => None,
+        })
+        .collect();
+    let second = grows.pop().expect("request 2's reservation");
+    let first = grows.pop().expect("request 1's reservation");
+    assert_eq!((first.request(), second.request()), (1, 2));
+    s.take(first.placed());
+    let out = settled(&mut s);
+    assert!(!contains(&out, |o| matches!(o, Output::Launch(_))));
+    assert!(s.deciding());
+
+    s.take(Input::Cancelled { request: 2 });
+    let mut out = settled(&mut s);
+    let launched = launches(&mut out).pop_front().expect("request 1's step launches");
+    assert_eq!(
+        launched.rows().iter().map(|row| row.request).collect::<Vec<_>>(),
+        vec![1]
+    );
+    assert!(!s.deciding());
+}
+
 /// A shared block a request holds is never reclaimed; once nothing holds it the pool may free it,
 /// and a later request with the same prompt does not map it.
 #[test]
