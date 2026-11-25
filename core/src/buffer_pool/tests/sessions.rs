@@ -888,6 +888,84 @@ fn a_session_admitted_after_the_lessee_closed_is_granted_the_lease() {
     assert_eq!(placed(fixture.response(id)), [2]);
 }
 
+/// A move the serving queue pair's allocator named before the lease passed is carried out by the
+/// serving workers, whose tables name the page: a pool resumed from its image (a Storage Server
+/// passing itself on) holds the move's token for them, not for the new lessee, and their end of
+/// it reaches the ledger by the move's number. The block's page is the destination from then on,
+/// and the source returns to the lessee's allocator once the serving batch that read it ended.
+#[test]
+fn a_resumed_move_goes_to_the_queue_pair_whose_allocator_named_it() {
+    let mut fixture = paged_fixture();
+    fixture.attach(1, GroupId(0));
+    assert_eq!(fixture.allocate(1, 0, 1), [1]);
+    assert_eq!(
+        fixture.commit(1, 0, 7, Vec::new()),
+        Some(Completion::Committed)
+    );
+    admit_beside(&mut fixture, 2, 2).unwrap();
+    let target = (2, 0);
+
+    // The serving group's batch ends: its allocator moves the owner's page 1 to page 4.
+    fixture.pool.advance(SERVING, GroupId(0), 1);
+    let Some(Output::Migrate(question)) = fixture.pool.next_asked() else {
+        panic!("a batch's end asks the lessee for its moves")
+    };
+    let moves = vec![(page(1), Location::Page(page(4)))];
+    crate::machine::Machine::take(&mut fixture.pool, question.answer(moves));
+    let Some(Output::Move(named)) = fixture.pool.next_asked() else {
+        panic!("the ledger accepts the move")
+    };
+    assert_eq!(named.owner(), QUEUE);
+    let free = fixture.free_pages.get_mut(&u32::from(UNITS)).unwrap();
+    assert!(free.remove(&(4 * PAGE)));
+
+    // The target is promoted while the page moves, and the Storage Server passes itself on.
+    fixture.lease(target);
+    let image = fixture.pool.to_image().unwrap();
+    let (pool, outstanding) = BufferPool::resume(image).unwrap();
+    fixture.pool = pool;
+    let mut tokens = outstanding.into_iter();
+    let (Some(Output::Move(resumed)), None) = (tokens.next(), tokens.next()) else {
+        panic!("the resumed pool holds the one move in flight")
+    };
+    assert_eq!(
+        (resumed.owner(), resumed.id(), resumed.page(), resumed.to()),
+        (QUEUE, named.id(), page(1), Location::Page(page(4)))
+    );
+
+    // The serving workers end it, their batch 1 the last to read the old place.
+    crate::machine::Machine::take(
+        &mut fixture.pool,
+        resumed.finished(true, vec![(GroupId(0), 1)]),
+    );
+    assert!(
+        fixture.pool.next_asked().is_none(),
+        "the ledger takes the end"
+    );
+    fixture.pool.advance(SERVING, GroupId(0), 1);
+    assert!(
+        matches!(fixture.pool.next_asked(), Some(Output::Freed { queue, pages }) if queue == target && pages == [page(1)])
+    );
+    assert!(
+        fixture
+            .free_pages
+            .get_mut(&u32::from(UNITS))
+            .unwrap()
+            .insert(PAGE)
+    );
+    fixture.checked();
+
+    // The block's page, as a pin of its key states it, is the move's destination.
+    fixture.attach(2, GroupId(0));
+    assert_eq!(
+        fixture.pin(2, 0, &[7]),
+        Some(Completion::Pinned {
+            blocks: vec![vec![page(4)]],
+            host: 0
+        })
+    );
+}
+
 /// A lease covers a ledger whole: a scheduler whose arenas one ledger holds together with arenas
 /// no ledger holds is refused at its admission, and so is a lease the session cannot map.
 #[test]

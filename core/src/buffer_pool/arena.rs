@@ -314,6 +314,10 @@ pub struct Flight {
     /// The readers' stamps of a release of the block while the page moves: the source and the
     /// destination are retired under them when the move ends.
     pub released: Option<Vec<Stamp>>,
+    /// The queue pair whose allocator named the move, the lessee then: its workers copy the page,
+    /// repoint their tables and report the end, so the move's token is held for it whoever holds
+    /// the lease since ([`Arenas::outstanding`]).
+    pub owner: QueueId,
 }
 
 /// The question the owner's allocator is answering, or the episode it is in.
@@ -1260,6 +1264,8 @@ pub struct Place {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Move {
     id: u64,
+    /// The queue pair whose workers carry the move out: the lessee whose allocator named it.
+    owner: QueueId,
     block: BlockId,
     page: Page,
     to: Location,
@@ -1400,6 +1406,10 @@ impl Place {
 impl Move {
     pub closed spec fn spec_id(&self) -> u64 {
         self.id
+    }
+
+    pub closed spec fn spec_owner(&self) -> QueueId {
+        self.owner
     }
 
     pub closed spec fn spec_block(&self) -> BlockId {
@@ -1854,6 +1864,7 @@ pub open spec fn marked(f0: Flight, f1: Flight, block: BlockId, pages: Seq<Page>
     &&& f1.from == f0.from
     &&& f1.to == f0.to
     &&& f1.align == f0.align
+    &&& f1.owner == f0.owner
     &&& f0.released.is_none()
     &&& match f1.released {
         Some(rs) => rs@ == after,
@@ -1870,7 +1881,7 @@ pub open spec fn spec_flights(pre: ArenasView, post: ArenasView, input: Input) -
             &&& forall|k: int| 0 <= k < post.flights.len() ==> pre.flights.contains(#[trigger] post.flights[k]) || (
             post.flights[k].id >= pre.next_id && post.flights[k].released.is_none() && !pre.unmovable.contains(
                 post.flights[k].block,
-            ))
+            ) && post.flights[k].owner == pre.lessee)
         },
         Input::Finished(f) => {
             &&& forall|k: int| 0 <= k < post.flights.len() ==> pre.flights.contains(#[trigger] post.flights[k])
@@ -3345,6 +3356,7 @@ proof fn lemma_released_mark(
         next.flights[j].from == cur.flights[j].from,
         next.flights[j].to == cur.flights[j].to,
         next.flights[j].align == cur.flights[j].align,
+        next.flights[j].owner == cur.flights[j].owner,
         match next.flights[j].released {
             Some(rs) => rs@ == after,
             None => false,
@@ -5205,6 +5217,7 @@ pub open spec fn move_out(pre: ArenasView, v: ArenasView, m: Move) -> bool {
     &&& exists|j: int|
         0 <= j < v.flights.len() && (#[trigger] v.flights[j]).id == m.spec_id() && v.flights[j].block == m.spec_block()
             && v.flights[j].from == m.spec_page() && v.flights[j].to == m.spec_to() && v.flights[j].released.is_none()
+            && v.flights[j].owner == m.spec_owner() && m.spec_owner() == pre.lessee
     &&& match m.spec_to() {
         Location::Page(q) => holds(v, q, Hold::Moving { move_id: m.spec_id() }),
         Location::Tier(_) => true,
@@ -5251,6 +5264,7 @@ pub open spec fn migrating(pre: ArenasView, cur: ArenasView) -> bool {
     &&& forall|j: int|
         pre.flights.len() <= j < cur.flights.len() ==> (#[trigger] cur.flights[j]).id >= pre.next_id
             && cur.flights[j].released.is_none() && !pre.unmovable.contains(cur.flights[j].block)
+            && cur.flights[j].owner == pre.lessee
     &&& super::seq_extends(pre.outputs, cur.outputs)
     &&& forall|k: int| pre.outputs.len() <= k < cur.outputs.len() ==> match #[trigger] cur.outputs[k] {
         Output::Move(m) => move_out(pre, cur, m),
@@ -5316,10 +5330,10 @@ pub open spec fn move_step(
         next_id: (fid + 1) as u64,
         ..c0
     })
-    &&& c1.flights.last() == (Flight { id: fid, block, from: page, to, align, released: None })
+    &&& c1.flights.last() == (Flight { id: fid, block, from: page, to, align, released: None, owner: c0.lessee })
     &&& match c1.outputs.last() {
         Output::Move(m) => m.spec_id() == fid && m.spec_block() == block && m.spec_page() == page && m.spec_to() == to
-            && m.spec_after() == c0.writers,
+            && m.spec_after() == c0.writers && m.spec_owner() == c0.lessee,
         _ => false,
     }
     &&& c1.arenas.len() == c0.arenas.len()
@@ -5785,7 +5799,7 @@ proof fn lemma_migrated_done(pre: ArenasView, c: ArenasView, s1: ArenasView, pos
     assert forall|k: int| 0 <= k < post.flights.len() implies pre.flights.contains(#[trigger] post.flights[k]) || (
     post.flights[k].id >= pre.next_id && post.flights[k].released.is_none() && !pre.unmovable.contains(
         post.flights[k].block,
-    )) by {
+    ) && post.flights[k].owner == pre.lessee) by {
         if k < pre.flights.len() {
             assert(post.flights[k] == pre.flights[k]);
         }
@@ -7399,9 +7413,12 @@ impl Arenas {
                         Location::Tier(_) => {},
                     }
                     self.next_id = fid + 1;
-                    self.flights.push(Flight { id: fid, block, from: page, to, align, released: None });
+                    // The lessee's workers carry the move out: its token is held for them, and its
+                    // end comes back by its number whoever holds the lease by then.
+                    let owner = self.lessee;
+                    self.flights.push(Flight { id: fid, block, from: page, to, align, released: None, owner });
                     let after = copy_stamps(&self.writers);
-                    self.outputs.push_back(Output::Move(Move { id: fid, block, page, to, after }));
+                    self.outputs.push_back(Output::Move(Move { id: fid, owner, block, page, to, after }));
                     accepted.push(fid);
                     proof {
                         lemma_move_started(pre, c0, self.view(), page, to, block, align, qa as int, fid);
@@ -8280,7 +8297,7 @@ pub ghost struct LedgerState {
     pub completed: Seq<Stamp>,
     pub writers: Seq<Stamp>,
     pub retirements: Seq<(u64, Seq<Stamp>)>,
-    pub flights: Seq<(u64, BlockId, Page, Location, u64, Option<Seq<Stamp>>)>,
+    pub flights: Seq<(u64, BlockId, Page, Location, u64, Option<Seq<Stamp>>, QueueId)>,
     pub question: QuestionState,
     pub pending: Seq<Seq<Demand>>,
     pub fresh: bool,
@@ -8312,8 +8329,8 @@ pub open spec fn released_state(r: Option<Vec<Stamp>>) -> Option<Seq<Stamp>> {
     }
 }
 
-pub open spec fn flight_state(f: Flight) -> (u64, BlockId, Page, Location, u64, Option<Seq<Stamp>>) {
-    (f.id, f.block, f.from, f.to, f.align, released_state(f.released))
+pub open spec fn flight_state(f: Flight) -> (u64, BlockId, Page, Location, u64, Option<Seq<Stamp>>, QueueId) {
+    (f.id, f.block, f.from, f.to, f.align, released_state(f.released), f.owner)
 }
 
 pub open spec fn arena_state(a: ArenaView) -> (u32, Medium, u64, Seq<Held>) {
@@ -8479,7 +8496,7 @@ fn copy_flight(f: &Flight) -> (g: Flight)
         Some(readers) => Some(copy_stamps(readers)),
         None => None,
     };
-    Flight { id: f.id, block: f.block, from: f.from, to: f.to, align: f.align, released }
+    Flight { id: f.id, block: f.block, from: f.from, to: f.to, align: f.align, released, owner: f.owner }
 }
 
 fn location_eq(l: Location, m: Location) -> (yes: bool)
@@ -9009,6 +9026,7 @@ impl Arenas {
                     to: flight.to,
                     align: flight.align,
                     released: flight.released.clone(),
+                    owner: flight.owner,
                 })
                 .collect(),
             question: match &self.question {
@@ -9061,9 +9079,12 @@ impl Arenas {
             })),
             Question::Idle | Question::Waiting { .. } => {}
         }
+        // A move goes back to the workers of the lessee that named it, which may have passed the
+        // lease since: they carry it out and report its end.
         outstanding.extend(self.flights.iter().map(|flight| {
             Output::Move(Move {
                 id: flight.id,
+                owner: flight.owner,
                 block: flight.block,
                 page: flight.from,
                 to: flight.to,
@@ -9165,6 +9186,12 @@ impl Move {
     /// The move's number, which its end carries.
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// The queue pair whose workers carry the move out and report its end: the lessee whose
+    /// allocator named it, whoever holds the lease since.
+    pub fn owner(&self) -> QueueId {
+        self.owner
     }
 
     /// The block whose page moves.

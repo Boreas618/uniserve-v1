@@ -36,7 +36,18 @@
 (*                   and the previous lessee's allocator may still answer  *)
 (*                   it;                                                   *)
 (*   "ForeignStep"   a block a step of a principal that does not hold the  *)
-(*                   lease asks pages for is not made unmovable.           *)
+(*                   lease asks pages for is not made unmovable;           *)
+(*   "ResumeToLessee" a pool resumed from its image hands the token of     *)
+(*                   every move in flight to the lessee, not to the        *)
+(*                   principal whose allocator named it.                   *)
+(*                                                                         *)
+(* A move is carried out by the workers of the principal whose allocator  *)
+(* named it (`by`): they hold its token, copy the page, repoint their     *)
+(* own tables and report its end, which reaches the ledger by the move's  *)
+(* number whoever holds the lease by then. A pool resumed from its image  *)
+(* (`Resume`) hands each token back to that principal, and the close of   *)
+(* its session ends each move it carries unfinished: the destination is   *)
+(* released and the source kept, or retired with its block.              *)
 EXTENDS Arena
 
 CONSTANTS Principals  \* the sessions' queue pairs that may name the arena
@@ -124,23 +135,41 @@ Lease(p) ==
 
 (* A session closes: every block it owns is released under the last batch *)
 (* stated (its batches all ended with it, and the readers' stamp is still *)
-(* waited for), and its tables are gone. A lessee that closes keeps the   *)
-(* lease, which no allocator answers until another principal opens the    *)
-(* arena or takes it.                                                      *)
+(* waited for), and its tables are gone. Every move it carries ends        *)
+(* unfinished (its token's holder is gone): its destination is released, *)
+(* and its source is retired when its block is released, now or before,  *)
+(* and kept otherwise. A lessee that closes keeps the lease, which no      *)
+(* allocator answers until another principal opens the arena or takes it. *)
 Close(p) ==
     /\ p \in opened
     /\ opened' = opened \ {p}
     /\ LET mine == {b \in Blocks : ownerOf[b] = p}
+           rel(f) == IF f.block \in mine /\ f.released = Unreleased
+                     THEN [f EXCEPT !.released = writers] ELSE f
+           ending == {f \in flights : f.by = p}
+           kept == flights \ ending
+           endingIds == {f.id : f \in ending}
+           keptSources == {f.from : f \in kept}
+           endsAt(a, r) == {f \in ending : f.from = PlaceOf(a, r)}
+           stays(a, r) == ~(r.hold.kind = "moving" /\ r.hold.at \in endingIds)
        IN /\ held' = [a \in Arenas |->
-                {IF r.hold.kind = "live" /\ r.hold.block \in mine /\ Place(a, r.off, r.len) \notin Sources
-                 THEN Range(r.off, r.len, Retired(writers)) ELSE r : r \in held[a]}]
-          /\ flights' = {IF f.block \in mine /\ f.released = Unreleased
-                         THEN [f EXCEPT !.released = writers] ELSE f : f \in flights}
+                {IF r.hold.kind = "live" /\ endsAt(a, r) # {}
+                 THEN LET f == rel(CHOOSE g \in endsAt(a, r) : TRUE)
+                      IN IF f.released # Unreleased THEN Range(r.off, r.len, Retired(f.released)) ELSE r
+                 ELSE IF r.hold.kind = "live" /\ r.hold.block \in mine /\ PlaceOf(a, r) \notin keptSources
+                 THEN Range(r.off, r.len, Retired(writers))
+                 ELSE r
+                 : r \in {x \in held[a] : stays(a, x)}}]
+          /\ flights' = {rel(f) : f \in kept}
+          /\ freed' = {f.to : f \in {g \in ending : g.to # Tier}}
+          /\ question' = IF question.kind = "waiting" /\ question.flight \in endingIds
+                         THEN [kind |-> "allocate", id |-> question.flight, block |-> question.block,
+                               pages |-> question.pages, second |-> TRUE]
+                         ELSE question
           /\ ownerOf' = [b \in Blocks |-> IF b \in mine THEN NONE ELSE ownerOf[b]]
           /\ unmovable' = unmovable \ mine
     /\ named' = [named EXCEPT ![p] = {}]
-    /\ freed' = {}
-    /\ UNCHANGED <<completed, writers, question, nextId, size, reached, lessee, asker, answerer>>
+    /\ UNCHANGED <<completed, writers, nextId, size, reached, lessee, asker, answerer>>
 
 (* A step of principal `p`'s group: its batch writes its pages, and it    *)
 (* asks pages for a block when no question is open. The ledger asks the   *)
@@ -233,11 +262,13 @@ LMigrated ==
     /\ freed' = {}
     /\ UNCHANGED <<completed, writers, size, reached, lessee, opened, ownerOf, named, unmovable>>
 
-(* A move ends. The workers that carried it out repoint their own tables  *)
-(* when it ended well (to its destination, or to none for a tier); no      *)
-(* other principal's tables change.                                        *)
+(* A move ends: the workers of the principal that carries it, whose       *)
+(* session is open, report its end by its number, and repoint their own  *)
+(* tables when it ended well (to its destination, or to none for a tier);  *)
+(* no other principal's tables change.                                     *)
 LFinish ==
     /\ \E f \in flights :
+         /\ f.by \in opened
          /\ Finish
          /\ f \notin flights'
          /\ LET src == Range(f.from.off, f.from.len, Live(f.block))
@@ -286,9 +317,21 @@ LResize ==
     /\ Resize
     /\ UNCHANGED leaseVars
 
+(* The pool is resumed from its image (a Storage Server's exec): the       *)
+(* tokens of the moves in flight are held again, each for the principal   *)
+(* whose allocator named the move, which the image states; with            *)
+(* "ResumeToLessee", for the lessee.                                       *)
+Resume ==
+    /\ flights' = IF "ResumeToLessee" \in Hazards /\ lessee # NONE
+                  THEN {[f EXCEPT !.by = lessee] : f \in flights}
+                  ELSE flights
+    /\ freed' = {}
+    /\ UNCHANGED <<held, completed, writers, question, nextId, size, reached>>
+    /\ UNCHANGED leaseVars
+
 LNext ==
     \/ \E p \in Principals : Open(p) \/ Lease(p) \/ Close(p) \/ LStep(p)
-    \/ LAnswer \/ LMigrated \/ LFinish \/ LRelease \/ LAdvance \/ LResize
+    \/ LAnswer \/ LMigrated \/ LFinish \/ LRelease \/ LAdvance \/ LResize \/ Resume
 
 LSpec == LInit /\ [][LNext]_allVars
 
@@ -307,6 +350,17 @@ TablesHeld ==
 OneTable ==
     \A p, q \in Principals : \A x \in named[p] :
         p # q => \A y \in named[q] : x[1] # y[1]
+
+(* A move of a live page is carried by the principal whose tables name    *)
+(* its source: only that principal's workers repoint them at its end.     *)
+MovedByTables ==
+    \A f \in flights : f.released = Unreleased => <<f.block, f.from>> \in named[f.by]
+
+(* Every move in flight is carried by a principal whose session is open:  *)
+(* its end can reach the ledger, and its destination is released or       *)
+(* becomes its block's page; a move whose carrier closed has ended.       *)
+MovedByOpen ==
+    \A f \in flights : f.by \in opened
 
 (* Only the lessee's allocator answers a question the ledger has open.     *)
 AnsweredByLessee ==
