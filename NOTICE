@@ -11,10 +11,38 @@ own license:
   MIT OR Apache-2.0 (backends/tensor/LICENSE-MIT,
   backends/tensor/LICENSE-APACHE).
 
+- statrs (https://github.com/statrs-dev/statrs), Copyright (c) 2016 Michael
+  Ma, under the MIT License (backends/tensor/LICENSE-MIT):
+  backends/tensor/src/cpu/erf.rs, the error function of the tensor library's
+  CPU backend, is statrs' source.
+
+- TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM), Copyright (c)
+  2022-2026, NVIDIA CORPORATION. All rights reserved., under the Apache
+  License, Version 2.0:
+  packages/kernels/builtin-kernels/kernels/moe/sort_routing.cu is a modified
+  version of its routing kernels
+  (cpp/tensorrt_llm/kernels/moe/trtllmGen/routing/RoutingKernel.cuh).
+
+- CUTLASS (https://github.com/NVIDIA/cutlass), Copyright (c) 2025 - 2026
+  NVIDIA CORPORATION & AFFILIATES. All rights reserved., under the BSD
+  3-Clause License, whose text the file carries:
+  packages/kernels/builtin-kernels/kernels/linear/nvfp4/nvfp4_gemm.py is
+  CUTLASS's CuTe DSL example
+  examples/python/CuTeDSL/blackwell/tutorial_gemm/nvfp4_gemm_0.py, modified.
+
+- FastVideo (https://github.com/hao-ai-lab/FastVideo), Copyright the
+  FastVideo authors, under the Apache License, Version 2.0:
+  packages/kernels/builtin-kernels/kernels/attention/tcgen05/unpaired-tile.patch
+  changes, and quotes lines of, its
+  fastvideo-kernel/csrc/attention/block_sparse_kernel_blackwell.cuh.
+
 - vLLM (https://github.com/vllm-project/vllm), Copyright contributors to the
   vLLM project: tools/cases/scripts/vendor/vllm-v0.34.0-toy_proxy_server.py
   is vLLM v0.34.0's tests/v1/kv_connector/nixl_integration/toy_proxy_server.py
   with one line changed, under the Apache License, Version 2.0.
+
+The third-party crates and Python distributions the programs of this product
+are built with or install, and their licenses, are listed in docs/licenses.md.
 
 The source tree contains no FFmpeg or libx264 source, and this product's
 distribution contains no media component and links no FFmpeg or libx264

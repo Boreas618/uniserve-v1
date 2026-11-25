@@ -3,6 +3,7 @@ name = "eval"
 description = "Measures a serving system through its public HTTP interface: one measurement point per run, and the checks of runs against their controls."
 version = "2.0.0"
 edition = "2024"
+license.workspace = true
 publish = false
 
 [lib]
