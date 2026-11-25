@@ -519,9 +519,11 @@ impl Pair {
     /// Passes the executor the moves the pool asked for, in order, at most `budget` bytes of them
     /// per group in this step (`worker_config.copy_budget`): a move larger than the budget starts
     /// alone, and a group whose budget the next move exceeds starts no later one this step.
-    pub(super) fn start_moves(&mut self, executor: &dyn Executor, budget: u64) {
+    /// Returns the groups it passed moves to, whose workers carry them out with the next batch
+    /// each runs.
+    pub(super) fn start_moves(&mut self, executor: &dyn Executor, budget: u64) -> Vec<GroupId> {
         if self.moves.is_empty() {
-            return;
+            return Vec::new();
         }
         self.flush(executor);
         let mut started: HashMap<GroupId, u64> = HashMap::new();
@@ -541,6 +543,7 @@ impl Pair {
             executor.map(group, NO_SLOT, runtime::RequestId(0), None, completion);
         }
         self.moves = waiting;
+        started.into_keys().collect()
     }
 
     /// Passes the queued stamps to the executor: a stamp goes before any `map`, so a worker

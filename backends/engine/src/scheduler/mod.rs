@@ -185,6 +185,10 @@ pub struct Scheduler {
     /// The groups a reservation found short since the last resumption check: none of their
     /// preempted requests resumes before the next.
     shortages: std::collections::HashSet<usize>,
+    /// The groups the last step passed moves to, each with the group's batches submitted then:
+    /// a group that forms no batch in the next step is given one of no rows to carry them
+    /// ([`Scheduler::carry`]).
+    carriers: Vec<(runtime::GroupId, u64)>,
     /// The session layout's classes.
     layout_classes: Vec<runtime::Class>,
     /// The positions of a block of the appended contexts.
@@ -447,6 +451,7 @@ impl Scheduler {
             windows,
             preempted: VecDeque::new(),
             shortages: std::collections::HashSet::new(),
+            carriers: Vec::new(),
             layout_classes: layout.classes.clone(),
             block_size,
             pair: Pair::new(queue, arena_groups, shapes),
@@ -821,9 +826,26 @@ impl Scheduler {
         }
         let formed = self.submitted() > submitted;
 
+        // The moves the last step passed a group are carried out by the group's next batch: one
+        // this step formed, or, when it formed none, a batch of no rows.
+        for (group, before) in std::mem::take(&mut self.carriers) {
+            let formed = self
+                .group_index(group)
+                .is_some_and(|index| self.groups[index].submitted > before);
+            if !formed {
+                self.carry(group);
+            }
+        }
         self.pair.flush(self.executor.as_ref());
-        self.pair
+        let moving = self
+            .pair
             .start_moves(self.executor.as_ref(), self.budget.copy_budget);
+        for group in moving {
+            let submitted = self
+                .group_index(group)
+                .map_or(0, |index| self.groups[index].submitted);
+            self.carriers.push((group, submitted));
+        }
         if let Err(error) = self.pair.post() {
             self.fail(error);
             return false;
