@@ -10,9 +10,12 @@
 
 use std::sync::Arc;
 
-use engine::batch::Batch;
+use crossbeam_channel::bounded;
+use engine::batch::{Batch, Numerics};
+use engine::scheduler::Message;
 use engine::batch::philox::DrawAddress;
 use proto::request::{Event, RequestId};
+use storage::key::Digest;
 use testkit::executor::output_of;
 use testkit::text::scored;
 
@@ -68,7 +71,9 @@ fn drafter(harness: &Harness, right: usize) {
 /// Request `id`'s stream: the key every row of it draws in.
 fn stream(harness: &Harness, id: RequestId) -> u64 {
     let first = harness.batches_of(id).remove(0);
-    first.columns.draws[0].key
+    let index = first.requests.iter().position(|of| *of == id).unwrap();
+    let row = &first.columns.rows.calls[index];
+    first.columns.draws[row.rows.start as usize].key
 }
 
 /// The tokens the model samples for a request of `prompt_tokens` tokens on `key`, `count` of them.
@@ -139,5 +144,40 @@ fn a_verification_behind_one_whose_drafts_were_rejected_writes_the_blocks_it_hol
         );
         let key = stream(&harness, id);
         assert_eq!(harness.tokens(id), model(key, 12, 24), "right {right}");
+    }
+}
+
+/// A change of numerics at a boundary of a speculating deployment (a generation's switch)
+/// replaces the machine's declarations: the boundary is reached only once the pool answered every
+/// placement the verifications in flight asked, so the machine's decision is closed and it takes
+/// the replacement. Every running request is preempted, resumed and generates the model's tokens
+/// to its length (SD §2.4 `Numerics`).
+#[test]
+fn a_change_of_numerics_while_requests_verify_resumes_each_to_its_length() {
+    for right in [0, 3] {
+        let mut harness = Deployment::tokens().speculative(3).verifying().build();
+        drafter(&harness, right);
+        let ids: Vec<RequestId> = (1..=4).map(|id| harness.submit(token(id, 12, 24))).collect();
+        harness.run_until(200, |harness| harness.tokens(ids[0]).len() >= 5);
+
+        let (reply, paused) = bounded(1);
+        harness.apply(Message::Pause(reply));
+        harness.run_until(40, |_| !paused.is_empty());
+        let (reply, renumbered) = bounded(1);
+        let changed = Numerics(Digest::new(b"other numerics").key());
+        harness.apply(Message::Numerics(changed, reply));
+        renumbered.try_recv().unwrap();
+        harness.apply(Message::Resume);
+        harness.settle(400);
+
+        for id in ids {
+            assert!(
+                matches!(harness.terminal(id), Some(Event::Finished { .. })),
+                "right {right}: {:?}",
+                harness.events(id)
+            );
+            let key = stream(&harness, id);
+            assert_eq!(harness.tokens(id), model(key, 12, 24), "right {right}");
+        }
     }
 }

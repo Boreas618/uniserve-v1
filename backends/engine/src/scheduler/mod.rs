@@ -853,12 +853,16 @@ impl Scheduler {
         interest
     }
 
-    /// Responds to `Pause` once paused and no group has a batch in flight.
+    /// Responds to `Pause` once paused, no group has a batch in flight, and the pool answered
+    /// every `Grow`: a placement read while paused waits for `Resume` (or is dropped by a change
+    /// of numerics), while one still at the pool leaves the machine's decision open, under which
+    /// it takes no replacement of its declarations.
     fn reply_at_boundary(&mut self) {
         let idle = self
             .groups
             .iter()
-            .all(|group| group.in_flight == 0 && group.queued.is_empty());
+            .all(|group| group.in_flight == 0 && group.queued.is_empty())
+            && self.growing.is_empty();
         if self.paused && idle {
             for reply in self.boundary.drain(..) {
                 let _ = reply.send(());
