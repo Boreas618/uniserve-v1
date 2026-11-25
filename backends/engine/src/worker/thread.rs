@@ -1237,6 +1237,16 @@ impl Thread {
     /// ([`Thread::captured`]). The start's profile pass stated every bucket's launches, which the
     /// runners' graphs hold, so the buckets are handed as examined: each is captured by its one
     /// forward.
+    ///
+    /// A runner whose forwards issue no collective also gets capture instances of its own
+    /// ([`Runner::parallel_capturers`]), which capture its buckets on threads beside the capture
+    /// thread. A runner with collective groups ([`Runner::groups`]) gets none: every capture
+    /// instance of a rank issues its collectives through the rank's one communicator, and NCCL
+    /// lets only one thread operate a communicator at a time. Its state for a capture lasts from
+    /// the capture's first collective to the capture's end, beyond each call the communicator's
+    /// lock covers: a collective captured into one graph inspects, and frees once ended, the
+    /// captures of the communicator's other graphs, which another thread ends meanwhile. So the
+    /// capture thread captures such a runner's buckets alone, one after the other.
     fn capture(&mut self) -> Result<()> {
         let kernels = self.serving()?;
         let number = kernels.number();
@@ -1257,6 +1267,9 @@ impl Thread {
         let mut extra_capturers = BTreeMap::new();
         if self.device.is_some() && buckets.len() >= 8 {
             for (index, runner) in self.runners.iter().enumerate() {
+                if !runner.groups().is_empty() {
+                    continue;
+                }
                 let extras = runner.parallel_capturers(WARMUP_EXTRA_CAPTURERS)?;
                 if !extras.is_empty() {
                     extra_capturers.insert(index, extras);
