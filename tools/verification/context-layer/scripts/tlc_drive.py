@@ -27,7 +27,8 @@ output. `Learned(g, key)` names a fresh block identity with the `BlockKey` the
 Rust machine published under that key. `Reclaim(g, key)` reclaims the block by
 its identity; an entry the pool never named is first bound to one by a
 `Learned` input, a TLA stutter. `Commit(r)` lists the snapshots the TLA step
-took. `AddRequest(r)` after `Forget(r)` reuses the lowest free Rust slot, and
+took. `KeepTail(r)` publishes the tails the TLA step added to the catalogue,
+and an `Admit` that starts past a block boundary names the tails it clones. `AddRequest(r)` after `Forget(r)` reuses the lowest free Rust slot, and
 the driver follows the request to it.
 
 Usage:
@@ -91,6 +92,7 @@ ALL_CONFIGS: tuple[str, ...] = (
     "MC_Disagg",
     "MC_SkipReading",
     "MC_NoWrite",
+    "MC_Tail",
 )
 
 # The operator definitions of each `configs/MC_*.tla` the `.cfg` substitutes
@@ -167,6 +169,11 @@ CONFIG_DECLS: dict[str, dict[str, Any]] = {
     "MC_NoWrite": {
         "contexts": [("kv", _KV), ("gdn", _GDN)],
         "prompts": {"r1": "aba", "r2": "aba"},
+        "homes": {"r1": "g1", "r2": "g1"},
+    },
+    "MC_Tail": {
+        "contexts": [("kv", _KV), ("swa", {**_KV, "window": 1})],
+        "prompts": {"r1": "aba", "r2": "abaa"},
         "homes": {"r1": "g1", "r2": "g1"},
     },
 }
@@ -438,8 +445,8 @@ def simulate_config(
         return [tlc_sim.parse_trace_file(f) for f in files]
 
 
-# The block and snapshot digests of `core/src/contexts/keys.rs`
-# (`spec_block_digest`, `spec_snap_digest`), recomputed from the public SHA-256
+# The block, snapshot and tail digests of `core/src/contexts/keys.rs`
+# (`spec_block_digest`, `spec_snap_digest`, `spec_tail_digest`), recomputed from the public SHA-256
 # chain primitives of `evoserve_core::key`: what a key names, independent of the
 # contexts module's own composition of them. Needs `Digest`, `Key`, `page_key`,
 # `KeyForm` and `Token` in scope.
@@ -462,6 +469,7 @@ fn final_digest(ver: usize, ctx: usize, form: KeyForm, chain: &Key, tail: &[Toke
         KeyForm::Content => 0,
         KeyForm::Prefix => 1,
         KeyForm::Snapshot => 2,
+        KeyForm::Tail => 3,
     };
     let mut digest = Digest::new(b"evoserve-context-key");
     digest.number(ver as u64);
@@ -485,6 +493,14 @@ fn block_digest(ver: usize, c: usize, by_content: bool, after: usize, salt: &[u8
 /// `spec_snap_digest`: the digest of the snapshot at block-aligned depth `d` over `s`.
 fn snap_digest(ver: usize, c: usize, salt: &[u8], s: &[Token], d: usize, b: usize) -> Key {
     final_digest(ver, c, KeyForm::Snapshot, &chain(salt, s, d / b, b), &[])
+}
+
+/// `spec_tail_digest`: the digest of the tail of the first `e` positions of `s` (`e` not a
+/// multiple of `b`): the chain through its full blocks and the tokens of its partial block
+/// (the configurations hold no input rows).
+fn tail_digest(ver: usize, c: usize, salt: &[u8], s: &[Token], e: usize, b: usize) -> Key {
+    let full = e / b;
+    final_digest(ver, c, KeyForm::Tail, &chain(salt, s, full, b), &s[full * b..e])
 }
 """
 
@@ -565,6 +581,7 @@ fn parse_form(s: &str) -> KeyForm {
         "content" => KeyForm::Content,
         "prefix" => KeyForm::Prefix,
         "snapshot" => KeyForm::Snapshot,
+        "tail" => KeyForm::Tail,
         other => panic!("unknown key form {other:?}"),
     }
 }
@@ -680,7 +697,7 @@ fn dev_rec(st: &TState, r: usize) -> Vec<Token> {
 
 /// The digest of a TLA key: a content key is the block's own tokens; a prefix key the
 /// tokens through its block and the context's `after` tokens past it; a snapshot key its
-/// whole (block-aligned) prefix.
+/// whole (block-aligned) prefix; a tail key the prefix through its last position.
 fn digest(key: &TKey, decls: &[ContextDecl], b: usize) -> Key {
     let after = decls[key.ctx].after;
     match key.form {
@@ -694,6 +711,10 @@ fn digest(key: &TKey, decls: &[ContextDecl], b: usize) -> Key {
             assert_eq!(key.toks.len() % b, 0, "snapshot key off a block boundary");
             snap_digest(key.ver, key.ctx, &key.salt, &key.toks, key.toks.len(), b)
         }
+        KeyForm::Tail => {
+            assert_ne!(key.toks.len() % b, 0, "tail key on a block boundary");
+            tail_digest(key.ver, key.ctx, &key.salt, &key.toks, key.toks.len(), b)
+        }
     }
 }
 
@@ -701,10 +722,15 @@ fn digest(key: &TKey, decls: &[ContextDecl], b: usize) -> Key {
 /// sequences, of cells, digests and requests.
 fn canon(o: Output) -> Output {
     match o {
-        Output::Admitted { request, group, prefix, mut mapped, mut live } => {
+        Output::Admitted { request, group, prefix, mut mapped, mut live, mut cloned } => {
             mapped.sort();
             live.sort();
-            Output::Admitted { request, group, prefix, mapped, live }
+            cloned.sort();
+            Output::Admitted { request, group, prefix, mapped, live, cloned }
+        }
+        Output::TailKept { request, tokens, mut published } => {
+            published.sort_by_key(|(c, k, _)| (*c, *k));
+            Output::TailKept { request, tokens, published }
         }
         Output::Committed { request, committed_pos, done, mut published, mut mapped, mut released } => {
             published.sort_by_key(|(c, k, _)| (*c, *k));
@@ -1131,18 +1157,36 @@ impl Driver {
         match act {
             "Admit" => {
                 let (r, s) = (r.unwrap(), s.unwrap());
+                // An admission maps shared cells and clones, into the private cell after the
+                // block boundary it starts past, the tail every context holds there.
+                let e = post.n[r];
                 let mut mapped = Vec::new();
+                let mut cloned = Vec::new();
                 for (c, row) in post.tab[r].iter().enumerate() {
                     for (k, cell) in row.iter().enumerate() {
-                        if let TCell::Ref(key) = cell {
-                            mapped.push((c, k, self.digest(key)));
+                        match cell {
+                            TCell::Ref(key) => mapped.push((c, k, self.digest(key))),
+                            TCell::Own => {
+                                let key = TKey {
+                                    ver: pre.ver,
+                                    ctx: c,
+                                    form: KeyForm::Tail,
+                                    toks: pre.rec[r][..e].to_vec(),
+                                    salt: self.salts[r].clone(),
+                                };
+                                assert!(pre.has(pre.grp[r], &key), "{ctx}: a clone of a tail the group lacks");
+                                cloned.push((c, k, self.digest(&key)));
+                            }
+                            TCell::None => {}
                         }
                     }
                 }
                 let live = (0..self.decls.len()).filter(|&c| self.decls[c].kind == Kind::Overwrite).collect();
-                let want = Output::Admitted { request: s, group: pre.grp[r], prefix: post.n[r], mapped, live };
+                let tail_hit = !cloned.is_empty();
+                let want = Output::Admitted { request: s, group: pre.grp[r], prefix: e, mapped, live, cloned };
                 self.expect(Input::Admit { request: s }, vec![want], ctx);
-                self.note("hit", post.n[r] > 0);
+                self.note("hit", e > 0);
+                self.note("tailHit", tail_hit);
             }
             "Pick" => {
                 let (r, s) = (r.unwrap(), s.unwrap());
@@ -1218,6 +1262,29 @@ impl Driver {
                     self.asked[r].clear();
                 } else {
                     self.asked[r].remove(0);
+                }
+            }
+            "KeepTail" => {
+                // The tails the TLA step added to the catalogue: the partial block of each
+                // context the group did not know, under the request's own tail key.
+                let (r, s) = (r.unwrap(), s.unwrap());
+                let n = pre.n[r];
+                let g = pre.grp[r];
+                let mut published = Vec::new();
+                let mut keys = Vec::new();
+                for (gg, key) in post.shared.difference(&pre.shared) {
+                    assert_eq!((*gg, key.form), (g, KeyForm::Tail), "{ctx}: KeepTail added {key:?}");
+                    assert_eq!(key.toks, pre.rec[r][..n], "{ctx}: a tail of other tokens");
+                    published.push((key.ctx, n / self.b, BlockKey::stated(key.ver, key.ctx, key.form, self.digest(key))));
+                    keys.push(key.clone());
+                }
+                let want = Output::TailKept { request: s, tokens: n % self.b, published };
+                let got = self.expect(Input::KeepTail { request: s }, vec![want], ctx);
+                let Output::TailKept { published, .. } = &got[0] else { unreachable!() };
+                self.note("tailed", !published.is_empty());
+                for (c, _, bk) in published {
+                    let key = keys.iter().find(|key| key.ctx == *c).expect("published tail");
+                    self.published.insert(key.clone(), bk.clone());
                 }
             }
             "Discard" => {

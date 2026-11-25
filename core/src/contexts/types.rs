@@ -58,6 +58,11 @@ pub enum KeyForm {
     Content,
     Prefix,
     Snapshot,
+    /// The partial last block of an appended context, holding a request's committed positions
+    /// past its last full block (`Contexts.tla` `TailKey`). A tail is a leaf: no key chains
+    /// from it, and its form keeps its digest apart from every block key of the same prefix.
+    /// A request that continues the same tokens clones it into a private block; none maps it.
+    Tail,
 }
 
 /// R5: the key of a shared block. The executable identity is the SHA-256 chain digest of
@@ -296,6 +301,13 @@ pub enum Input {
     Discard { request: usize },
     /// Drop `request`'s newest step, which has not run, and release its reservation.
     Withdraw { request: usize },
+    /// Running request `request`, whose committed positions end inside a block, publishes that
+    /// partial last block of every appended context as a tail (`Contexts.tla` `KeepTail`), so
+    /// that a request continuing its tokens (a migrated or resumed one) clones it instead of
+    /// computing it again. Its cells are unchanged. A declaration with a context that takes no
+    /// tail (an overwritten one, or one declared `content` or `after`) and a request that writes
+    /// nothing keep none.
+    KeepTail { request: usize },
     /// Preempt idle running request `request`, releasing private positions while keeping its
     /// token record.
     Preempt { request: usize },
@@ -338,12 +350,16 @@ pub enum Output {
     /// Request `request` was admitted at committed prefix depth `prefix` in `group`, holding the
     /// shared blocks `mapped` (`(context, index, digest)`) and a private copy-on-write value of
     /// each overwritten context in `live`, copied from its snapshot at `prefix` (or initial).
+    /// When `prefix` ends inside a block, every context continues from the tail its group holds
+    /// there: `cloned` names, per context, the private block at `prefix / block_size` and the
+    /// digest of the tail it is a copy of (`(context, index, digest)`).
     Admitted {
         request: usize,
         group: usize,
         prefix: usize,
         mapped: Vec<(usize, usize, Key)>,
         live: Vec<usize>,
+        cloned: Vec<(usize, usize, Key)>,
     },
     /// A step's reservation: positions `[base, top)` and, per appended context, the positions
     /// through which its pages must be placed (`(context, through)`, `through = top + ahead`).
@@ -381,6 +397,15 @@ pub enum Output {
     Discarded { request: usize, released: Vec<(usize, usize)> },
     /// Request `request` was preempted and released every cell.
     Preempted { request: usize, released: Vec<(usize, usize)> },
+    /// Request `request` kept its partial last block of each appended context as a tail
+    /// (`KeepTail`): `published` names each tail its group did not know (`(context, index,
+    /// key)`), each holding the request's first `tokens` positions of its block; its pages
+    /// become read-only shared blocks under those keys, still held by the request.
+    TailKept {
+        request: usize,
+        tokens: usize,
+        published: Vec<(usize, usize, BlockKey)>,
+    },
     /// Unheld shared block `block` of `group` under `digest` was reclaimed.
     Reclaimed { group: usize, block: usize, digest: Key },
     /// Shared block `block` of `group` under `digest` is known.
@@ -446,6 +471,7 @@ pub fn key_form_eq(a: KeyForm, b: KeyForm) -> (res: bool)
         (KeyForm::Content, KeyForm::Content) => true,
         (KeyForm::Prefix, KeyForm::Prefix) => true,
         (KeyForm::Snapshot, KeyForm::Snapshot) => true,
+        (KeyForm::Tail, KeyForm::Tail) => true,
         _ => false,
     }
 }
@@ -639,6 +665,7 @@ impl Ord for KeyForm {
             Self::Content => 0u8,
             Self::Prefix => 1,
             Self::Snapshot => 2,
+            Self::Tail => 3,
         };
         rank(*self).cmp(&rank(*other))
     }
@@ -819,6 +846,7 @@ impl Clone for Input {
             },
             Self::Discard { request } => Self::Discard { request: *request },
             Self::Withdraw { request } => Self::Withdraw { request: *request },
+            Self::KeepTail { request } => Self::KeepTail { request: *request },
             Self::Preempt { request } => Self::Preempt { request: *request },
             Self::Reclaim { block } => Self::Reclaim { block: *block },
             Self::Learned { group, block, key } => Self::Learned {
@@ -914,12 +942,14 @@ impl Clone for Output {
                 prefix,
                 mapped,
                 live,
+                cloned,
             } => Self::Admitted {
                 request: *request,
                 group: *group,
                 prefix: *prefix,
                 mapped: mapped.clone(),
                 live: live.clone(),
+                cloned: cloned.clone(),
             },
             Self::Picked {
                 request,
@@ -968,6 +998,11 @@ impl Clone for Output {
             Self::Preempted { request, released } => Self::Preempted {
                 request: *request,
                 released: released.clone(),
+            },
+            Self::TailKept { request, tokens, published } => Self::TailKept {
+                request: *request,
+                tokens: *tokens,
+                published: published.clone(),
             },
             Self::Reclaimed {
                 group,

@@ -1244,3 +1244,60 @@ fn an_import_lands_as_a_step_and_publishes_under_its_own_keys() {
     assert_eq!(prefix, 4);
     assert_eq!(mapped.len(), 3);
 }
+
+/// A running request whose committed positions end inside a block keeps that partial block as a
+/// tail, which no request holds; a request that continues its tokens maps the full blocks and
+/// starts past the tail in a private copy of it, from which it steps on. A declaration with an
+/// overwritten context, and a request that ends at a block boundary, keep no tail.
+#[test]
+fn a_continuation_clones_the_tail_its_predecessor_kept() {
+    let mut m = Contexts::new(4, 32, 8, 2, vec![kv()], 1);
+    let a = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6]);
+    admit_request(&mut m, a);
+    let landed = step(&mut m, a, 6, vec![7]);
+    assert_eq!(landed.committed_pos, 6);
+    let full = landed.published[0].2.digest;
+
+    // Six positions: block 0 full, block 1 holding two.
+    let tail = match take(&mut m, Input::KeepTail { request: a }).as_slice() {
+        [Output::TailKept { tokens: 2, published, .. }] => match published.as_slice() {
+            [(0, 1, key)] => {
+                assert_eq!(key.form, KeyForm::Tail);
+                key.digest
+            }
+            other => panic!("expected one tail, got {other:?}"),
+        },
+        other => panic!("expected TailKept, got {other:?}"),
+    };
+    assert_ne!(tail, full);
+    assert_eq!(cell(&m, a, 0, 1), Cell::Own, "the tail stays the request's own block");
+    assert!(matches!(
+        take(&mut m, Input::KeepTail { request: a }).as_slice(),
+        [Output::TailKept { published, .. }] if published.is_empty()
+    ));
+    take(&mut m, Input::Discard { request: a });
+
+    // Its continuation holds its prompt and the token it generated.
+    let b = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6, 7]);
+    match take(&mut m, Input::Admit { request: b }).as_slice() {
+        [Output::Admitted { prefix, mapped, cloned, .. }] => {
+            assert_eq!(*prefix, 6);
+            assert_eq!(mapped, &vec![(0, 0, full)]);
+            assert_eq!(cloned, &vec![(0, 1, tail)]);
+        }
+        other => panic!("expected Admitted, got {other:?}"),
+    }
+    assert_eq!(cell(&m, b, 0, 1), Cell::Own, "the clone is private");
+    assert_eq!(step(&mut m, b, 1, vec![8]).committed_pos, 7);
+
+    // A block boundary leaves no partial block; an overwritten context takes no tail.
+    let c = add(&mut m, 0, vec![9, 9, 9, 9, 9]);
+    admit_request(&mut m, c);
+    step(&mut m, c, 4, Vec::new());
+    assert!(refused(&take(&mut m, Input::KeepTail { request: c })));
+    let mut hybrid = Contexts::new(4, 32, 8, 2, vec![kv(), recurrent()], 1);
+    let h = add(&mut hybrid, 0, vec![1, 2, 3, 4, 5, 6]);
+    admit_request(&mut hybrid, h);
+    step(&mut hybrid, h, 6, vec![7]);
+    assert!(refused(&take(&mut hybrid, Input::KeepTail { request: h })));
+}

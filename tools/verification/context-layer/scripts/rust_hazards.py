@@ -11,7 +11,7 @@ break the property `suite.sh` states for it in one of two ways:
   runtime  the mutated crate compiles, and a workload built for the rule runs
            on it while the harness checks, after every input, the executable
            part of `ContextSafety.tla` (C1's cells and digests, C2, C5, C6,
-           C7, C8, C9, C11, C12, C13, C14) and `Contexts::check()`: some
+           C7, C8, C9, C11, C12, C13, C14, C18) and `Contexts::check()`: some
            violation names the stated property;
   Verus    the property is about ghost contents (a position's or value's
            content, `ever`): Verus rejects the shipped proof of the single
@@ -468,10 +468,12 @@ HAZARDS: tuple[Hazard, ...] = (
         # A block of the host tier counts in a group only once its load completed: admission
         # looks prefixes up in the group's shared blocks alone.
         mutations=(
+            # Both lookups of admission: a block's, and the tail's past the block boundary.
             Mutation(
                 rel_path=f"{CONTEXTS}/ops_admit.rs",
                 old="        let known = self.shared[req.group].contains_key(&x);",
                 new="        let known = self.shared[req.group].contains_key(&x) || self.tier.contains_key(&x);",
+                count=2,
             ),
             Mutation(
                 rel_path=f"{CONTEXTS}/ops_admit.rs",
@@ -510,6 +512,36 @@ HAZARDS: tuple[Hazard, ...] = (
             ),
         ),
         verus=("contexts::ops_commit", "*Contexts::commit"),
+    ),
+    Hazard(
+        name="TailHeld",
+        prop="Isolated|TailPrivate|Coherent",
+        # Admission clones a tail into a private block of the request: the mutation maps the
+        # shared tail itself, which the request's next step would write.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_admit.rs",
+                old="            row.set(top, Cell::Own);",
+                new="            row.set(top, Cell::Shared(x));",
+            ),
+        ),
+        workload="tail",
+    ),
+    Hazard(
+        name="TailAhead",
+        prop="Published",
+        # A kept tail holds the committed positions of its block: the mutation keeps the block
+        # through the device's progress, positions a step in flight computed and has not
+        # landed (ghost: the shipped proof that the tail names committed tokens, its own
+        # record's, is rejected).
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_admit.rs",
+                old="        let n = self.reqs[request].n;",
+                new="        let n = if self.reqs[request].steps.len() > 0 && self.reqs[request].steps[0].forwarded { self.reqs[request].steps[0].committed_pos } else { self.reqs[request].n };",
+            ),
+        ),
+        verus=("contexts::ops_admit", "*Contexts::keep_tail"),
     ),
     Hazard(
         name="WindowLate",
@@ -552,13 +584,21 @@ fn state_violations(m: &Contexts, salts: &BTreeMap<usize, Vec<u8>>) -> Vec<(&'st
     let known: Vec<BTreeSet<Key>> =
         (0..m.groups()).map(|g| m.shared_blocks(g).into_iter().map(|(d, _)| d).collect()).collect();
 
+    let tails: Vec<BTreeSet<Key>> = (0..m.groups())
+        .map(|g| m.shared_blocks(g).into_iter().filter(|(_, e)| e.form == KeyForm::Tail).map(|(d, _)| d).collect())
+        .collect();
+
     for (r, q) in m.requests().iter().enumerate() {
-        // C5 Isolated: a shared block a request holds is one its group knows.
+        // C5 Isolated: a shared block a request holds is one its group knows. C18 TailPrivate:
+        // none is a tail, which a request only ever holds as its private copy.
         for (c, row) in q.tab.iter().enumerate() {
             for (k, cell) in row.iter().enumerate() {
                 if let Cell::Shared(d) = cell {
                     if !known[q.group].contains(d) {
                         v.push(("Isolated", format!("request {r} ({c}, {k}) holds {} its group lacks", d.hex())));
+                    }
+                    if tails[q.group].contains(d) {
+                        v.push(("TailPrivate", format!("request {r} ({c}, {k}) holds the tail {}", d.hex())));
                     }
                 }
             }
@@ -1112,6 +1152,24 @@ fn import() -> Run {
     run
 }
 
+/// A request with a full attention and a sliding-window context commits three positions and
+/// keeps its partial last block as a tail of each, then ends; a request of the same tokens is
+/// admitted past the full block into a private copy of the tails and decodes on.
+fn tail() -> Run {
+    let swa = ContextDecl::new("swa", Kind::Append, 2, false);
+    let mut run = Run::new("tail", vec![kv(), swa], 1);
+    let r0 = run.add(0, &[A, B, A]);
+    run.admit(r0);
+    run.step(r0, 2, &[], &[]);
+    run.step(r0, 1, &[B], &[]);
+    run.take(Input::KeepTail { request: r0 });
+    run.take(Input::Discard { request: r0 });
+    let r1 = run.add(0, &[A, B, A, B]);
+    run.admit(r1);
+    run.step(r1, 1, &[A], &[]);
+    run
+}
+
 fn main() {
     let workloads: Vec<(&str, fn() -> Run)> = vec![
         ("commit", commit),
@@ -1132,6 +1190,7 @@ fn main() {
         ("tenants", tenants),
         ("tier", tier),
         ("import", import),
+        ("tail", tail),
     ];
     let wanted: Vec<String> = std::env::args().skip(1).collect();
     for w in &wanted {

@@ -392,7 +392,7 @@ pub(crate) proof fn lemma_learned_preserves(pre: Contexts, post: Contexts, group
         let e = post.entry(gg, d);
         &&& e.val@.len() == b as int
         &&& e.val@ =~= key_content(e.spec_key(), b)
-        &&& (e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot) ==> post.ever@.contains(e.tokens@)
+        &&& e.form != KeyForm::Content ==> post.ever@.contains(e.tokens@)
     } by {
         if gg != g || d != digest {
             if gg != g {
@@ -478,7 +478,7 @@ pub(crate) proof fn lemma_reclaim_preserves(pre: Contexts, post: Contexts, block
         let e = post.entry(gg, d);
         &&& e.val@.len() == post.block_size as int
         &&& e.val@ =~= key_content(e.spec_key(), post.block_size as nat)
-        &&& (e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot) ==> post.ever@.contains(e.tokens@)
+        &&& e.form != KeyForm::Content ==> post.ever@.contains(e.tokens@)
     } by {
         assert(pre.has(gg, d));
     };

@@ -20,7 +20,10 @@
 (* references when it ends, is preempted, its declaration changes, or the  *)
 (* step it was computing is lost. A request a decode host admits imports  *)
 (* the positions a prefill host computed as one step of its own, which     *)
-(* the ordinary commit lands (P/D disaggregation).                         *)
+(* the ordinary commit lands (P/D disaggregation). A request that leaves   *)
+(* keeps the partial last block of its committed positions as a tail,      *)
+(* which a request that continues the same tokens copies into a private    *)
+(* block of its own and computes past (`KeepTail`, `Admit`).               *)
 (*                                                                         *)
 (* The layer speaks positions only. The buffer pool below it owns pages,   *)
 (* frames, capacity and the identities of the blocks it names; the layer   *)
@@ -113,6 +116,10 @@ Indices == 1 .. ((MaxLen + MaxAhead + B - 1) \div B)
 Slots == 1 .. B
 Appended == {c \in Contexts : Kind[c] = "append"}
 Overwritten == {c \in Contexts : Kind[c] = "overwrite"}
+\* The contexts whose partial last block can be kept as a tail: an appended
+\* context whose positions depend on the prefix through them alone (neither
+\* `content` nor `after`). A model with any other context takes no tail hit.
+TailContexts == {c \in Appended : ~ByContent[c] /\ After[c] = 0}
 
 (***************************************************************************)
 (* Contents and keys.                                                      *)
@@ -155,6 +162,12 @@ BlockKey(v, c, x, s, k) ==
 \* The key of the snapshot of an overwritten context at depth d.
 SnapKey(v, c, x, s, d) == <<KeyVersion(v), c, "snapshot", Prefix(s, d), KeySalt(x)>>
 
+\* The key of a tail: the partial last block of a tail context of a request
+\* that holds e positions, e not a multiple of B, named by the prefix through
+\* its last position. Its form is no block key's, so it never names a full
+\* block of the same prefix, and no key is chained from it: a tail is a leaf.
+TailKey(v, c, x, s, e) == <<KeyVersion(v), c, "tail", Prefix(s, e), KeySalt(x)>>
+
 \* The isolation key a key carries.
 SaltOf(key) == key[5]
 
@@ -168,6 +181,11 @@ KeyContent(key) ==
             [j \in Slots |-> <<v, c, Prefix(x, Len(x) - B + j)>>]
       [] form = "snapshot" ->
             [j \in Slots |-> IF j = 1 THEN <<v, c, x>> ELSE Nothing]
+      \* A tail holds the R positions of its partial block, R the positions
+      \* past the last block boundary of its prefix; its other slots nothing.
+      [] form = "tail" ->
+            LET R == ((Len(x) - 1) % B) + 1 IN
+            [j \in Slots |-> IF j <= R THEN <<v, c, Prefix(x, Len(x) - R + j)>> ELSE Nothing]
 
 Blank == [j \in Slots |-> Nothing]
 
@@ -299,33 +317,60 @@ Start(r, g) ==
     THEN 0
     ELSE Max({d \in Depths(r) : \A c \in Contexts : Reaches(r, g, c, d)})
 
+\* Past the deepest block boundary d every context reaches, the positions a
+\* tail every context holds extends the start to: the ends inside the block
+\* after d, within the record but short of its last token, at which the
+\* group knows a tail of every context under the request's own keys. None
+\* when a context takes no tail, or for a request that skips reading.
+TailEnds(r, g, d) ==
+    IF r \in SkipReading \/ TailContexts # Contexts \/ "MapDeepest" \in Hazards
+    THEN {}
+    ELSE {e \in (d + 1) .. Min(d + B - 1, Len(rec[r]) - 1) :
+             \A c \in Contexts : Found(g, TailKey(ver, c, Salt[r], rec[r], e))}
+
 \* Each overwritten context's value is copied from its snapshot into a
-\* private value of the request: copy-on-write.
+\* private value of the request: copy-on-write. Past the block boundary the
+\* request starts at, it continues from the deepest tail every context holds:
+\* the block after the boundary becomes a private block of the request into
+\* which each context's tail is copied (a clone), so the request writes its
+\* copy and never the shared tail. The window keeps the blocks it reads from
+\* where the request starts. `TailHeld` maps the tail itself instead.
 Admit(r) ==
     LET g == grp[r]
         d == Start(r, g)
+        ends == TailEnds(r, g, d)
+        at == IF ends = {} THEN d ELSE Max(ends)
+        k0 == d \div B + 1
         \* The depth each overwritten context's value is copied from.
         from(c) == IF "MapDeepest" \in Hazards THEN Deepest(r, g, c) ELSE d
         mapped(c, k) ==
             IF Kind[c] = "append"
             THEN IF k * B <= d
-                    /\ (Window[c] = 0 \/ k * B > d - Window[c])
+                    /\ (Window[c] = 0 \/ k * B > at - Window[c])
                     /\ Found(g, BlockKey(ver, c, Salt[r], rec[r], k))
-                 THEN Ref(BlockKey(ver, c, Salt[r], rec[r], k)) ELSE None
+                 THEN Ref(BlockKey(ver, c, Salt[r], rec[r], k))
+                 ELSE IF at > d /\ k = k0
+                 THEN IF "TailHeld" \in Hazards THEN Ref(TailKey(ver, c, Salt[r], rec[r], at)) ELSE Own
+                 ELSE None
             ELSE IF from(c) > 0 /\ k * B = from(c)
                  THEN Ref(SnapKey(ver, c, Salt[r], rec[r], from(c))) ELSE None
     IN
     /\ phase[r] = "waiting"
     /\ steps[r] = <<>>
     /\ phase' = [phase EXCEPT ![r] = "running"]
-    /\ n' = [n EXCEPT ![r] = d]
+    /\ n' = [n EXCEPT ![r] = at]
     /\ tab' = [tab EXCEPT ![r] = [c \in Contexts |-> [k \in Indices |-> mapped(c, k)]]]
+    /\ pval' = IF at > d /\ "TailHeld" \notin Hazards
+               THEN [pval EXCEPT ![r] = [c \in Contexts |-> [k \in Indices |->
+                        IF k = k0 THEN ValOf(g, TailKey(ver, c, Salt[r], rec[r], at)) ELSE pval[r][c][k]]]]
+               ELSE pval
     /\ live' = [live EXCEPT ![r] = [c \in Contexts |-> c \in Overwritten]]
     /\ lval' = [lval EXCEPT ![r] = [c \in Contexts |->
                    IF c \in Overwritten THEN StateAt(ver, c, rec[r], from(c)) ELSE Nothing]]
     \* A hit that maps a block the tier holds, once the pool loaded a block of
     \* the tier (`tierHit`, a witness of the tier's path).
     /\ seen' = seen \cup (IF d > 0 THEN {"hit"} \cup (IF Overwritten # {} THEN {"snapshotHit"} ELSE {}) ELSE {})
+                     \cup (IF at > d THEN {"tailHit"} ELSE {})
                      \cup (IF ("replaced" \o r) \in seen THEN {"replacedAdmitted"} ELSE {})
                      \* A request that skips reading starts at 0 where every context
                      \* reaches deeper (`skipped`).
@@ -334,9 +379,9 @@ Admit(r) ==
                            THEN {"skipped"} ELSE {})
                      \cup (IF d > 0 /\ "loaded" \in seen
                               /\ \E c \in Contexts, k \in Indices :
-                                    mapped(c, k) # None /\ InTier(KeyOf(mapped(c, k)))
+                                    IsRef(mapped(c, k)) /\ InTier(KeyOf(mapped(c, k)))
                            THEN {"tierHit"} ELSE {})
-    /\ UNCHANGED <<rec, grp, pval, steps, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
+    /\ UNCHANGED <<rec, grp, steps, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
 
 (***************************************************************************)
 (* A step: the schedule gives a request a bound; the base reserves private *)
@@ -613,6 +658,34 @@ Discard(r) ==
     /\ steps' = [steps EXCEPT ![r] = <<>>]
     /\ seen' = seen \cup {"discarded"}
     /\ UNCHANGED <<rec, grp, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
+
+\* A running request keeps the partial last block of its committed positions
+\* as a tail of each context, before it leaves as migratable: a request that
+\* continues the same tokens clones it and computes only past it. Tails are
+\* kept only when every context takes one, as only then can a request start
+\* from them. The tail holds the committed positions of the block and nothing
+\* past them, whatever steps in flight wrote there; one the group knows
+\* already is not published again. A request of `NoWrite` keeps no tail.
+\* `TailAhead` keeps the block through the device's progress instead,
+\* positions steps computed that have not landed.
+KeepTail(r) ==
+    LET ahead == "TailAhead" \in Hazards /\ Ran(r) # {}
+        e == IF ahead THEN DevN(r) ELSE n[r]
+        s == IF ahead THEN DevRec(r) ELSE rec[r]
+        k == e \div B + 1
+        g == grp[r]
+        key(c) == TailKey(ver, c, Salt[r], s, e)
+        new == {c \in Contexts : tab[r][c][k] = Own /\ ~Found(g, key(c))}
+    IN
+    /\ phase[r] = "running"
+    /\ r \notin NoWrite
+    /\ TailContexts = Contexts
+    /\ e % B # 0
+    /\ shared' = shared \cup {<<g, key(c), [j \in Slots |-> IF j <= e % B THEN pval[r][c][k][j] ELSE Nothing]>> :
+                               c \in new}
+    /\ pubs' = pubs \cup {key(c) : c \in new}
+    /\ seen' = seen \cup (IF new # {} THEN {"tailed"} ELSE {})
+    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver, faults, moves, preempts, forgets, ever, tier>>
 
 \* The steps `keep` stay in flight and the others are dropped: the private
 \* positions past the reservation of the steps that stay are released.
@@ -894,7 +967,7 @@ Init ==
 Next ==
     \/ \E r \in Requests :
           \/ Admit(r) \/ Pick(r) \/ Placed(r) \/ Forward(r) \/ Commit(r) \/ Discard(r)
-          \/ Withdraw(r) \/ Short(r) \/ Preempt(r) \/ Forget(r) \/ AddRequest(r)
+          \/ Withdraw(r) \/ Short(r) \/ Preempt(r) \/ Forget(r) \/ AddRequest(r) \/ KeepTail(r)
           \/ \E g \in Groups : Move(r, g)
     \/ \E s \in shared : Reclaim(s[1], s[2])
     \/ \E g \in Groups, key \in pubs : Learned(g, key)

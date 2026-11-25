@@ -46,6 +46,10 @@
 (*   C17 WriteAround a commit of a request of `NoWrite` publishes nothing: *)
 (*                  its group gains no shared block and no key is          *)
 (*                  published                                              *)
+(*   C18 TailPrivate no request holds a tail by reference: a request that  *)
+(*                  continues from a tail writes its own copy, so          *)
+(*                  reclaiming, demoting or moving a tail never touches a  *)
+(*                  request's positions                                    *)
 (***************************************************************************)
 EXTENDS Contexts
 
@@ -113,10 +117,10 @@ Placement ==
     \A r \in Requests : \A j \in 1 .. Len(steps[r]) :
         steps[r][j].fwd => steps[r][j].placed
 
-\* A shared block of a prefix or a snapshot holds positions some request
-\* committed: a step in flight publishes nothing.
+\* A shared block of a prefix, a snapshot or a tail holds positions some
+\* request committed: a step in flight publishes nothing.
 Published ==
-    \A s \in shared : s[2][3] \in {"prefix", "snapshot"} => s[2][4] \in ever
+    \A s \in shared : s[2][3] \in {"prefix", "snapshot", "tail"} => s[2][4] \in ever
 
 \* A request's record only grows, by tokens the model samples; a reused slot
 \* starts the record of the request that arrives in it.
@@ -169,12 +173,19 @@ SaltIsolated ==
 TierKeyed ==
     \A t \in tier :
         /\ t[2] = KeyContent(t[1])
-        /\ t[1][3] \in {"prefix", "snapshot"} => t[1][4] \in ever
+        /\ t[1][3] \in {"prefix", "snapshot", "tail"} => t[1][4] \in ever
 
 \* A request of `NoWrite` publishes nothing: a commit of it adds no shared
 \* block to its group and no key to those published.
 WriteAround ==
     [][\A r \in Requests : r \in NoWrite /\ Commit(r) => UNCHANGED <<shared, pubs>>]_vars
+
+\* No request holds a tail by reference: a request that continues from a tail
+\* holds a private copy of it, the only copy it writes, so a tail is never
+\* held and the pool may reclaim, demote or move it whenever it chooses.
+TailPrivate ==
+    \A r \in Requests, c \in Contexts, k \in Indices :
+        IsRef(tab[r][c][k]) => KeyOf(tab[r][c][k])[3] # "tail"
 
 HandoffKeeps ==
     [][\A r \in Requests :

@@ -663,7 +663,7 @@ LEMMA PubKeyed ==
 LEMMA PubKeyEver ==
   ASSUME IndInv, NEW r \in Requests, phase[r] = "running", steps[r] # <<>>, CmS(r).fwd,
          NEW c \in Appended, NEW k \in Indices, CmFull(r, c, k)
-  PROVE  CmPubKey(r, c, k)[3] \in {"prefix", "snapshot"} =>
+  PROVE  CmPubKey(r, c, k)[3] \in {"prefix", "snapshot", "tail"} =>
            CmPubKey(r, c, k)[4] \in {Prefix(CmR2(r), i) : i \in 1 .. (CmM(r) + 1)}
   <1>1. CmHeadFacts(r)
     BY CommitHead
@@ -863,19 +863,19 @@ THEOREM StepCommit ==
     <2>1. \A x \in CmFresh(r) :
             /\ x[1] \in Appended /\ x[2] \in Indices /\ CmFull(r, x[1], x[2])
             /\ pval[r][x[1]][x[2]] = KeyContent(CmPubKey(r, x[1], x[2]))
-            /\ CmPubKey(r, x[1], x[2])[3] \in {"prefix", "snapshot"} =>
+            /\ CmPubKey(r, x[1], x[2])[3] \in {"prefix", "snapshot", "tail"} =>
                  CmPubKey(r, x[1], x[2])[4] \in ever'
       <3> SUFFICES ASSUME NEW x \in CmFresh(r)
                    PROVE  /\ x[1] \in Appended /\ x[2] \in Indices /\ CmFull(r, x[1], x[2])
                           /\ pval[r][x[1]][x[2]] = KeyContent(CmPubKey(r, x[1], x[2]))
-                          /\ CmPubKey(r, x[1], x[2])[3] \in {"prefix", "snapshot"} =>
+                          /\ CmPubKey(r, x[1], x[2])[3] \in {"prefix", "snapshot", "tail"} =>
                                CmPubKey(r, x[1], x[2])[4] \in ever'
         OBVIOUS
       <3>1. x[1] \in Appended /\ x[2] \in Indices /\ CmFull(r, x[1], x[2])
         BY DEF CmFresh
       <3>2. pval[r][x[1]][x[2]] = KeyContent(CmPubKey(r, x[1], x[2]))
         BY <1>1, <3>1, PubKeyed
-      <3>3. CmPubKey(r, x[1], x[2])[3] \in {"prefix", "snapshot"} =>
+      <3>3. CmPubKey(r, x[1], x[2])[3] \in {"prefix", "snapshot", "tail"} =>
               CmPubKey(r, x[1], x[2])[4] \in {Prefix(CmR2(r), i) : i \in 1 .. (CmM(r) + 1)}
         BY <1>1, <3>1, PubKeyEver
       <3> QED
@@ -916,7 +916,7 @@ THEOREM StepCommit ==
       <3> QED
         BY <1>2, <3>1, <3>2, <3>3
     <2>4. Published'
-      <3> SUFFICES ASSUME NEW e \in shared', e[2][3] \in {"prefix", "snapshot"}
+      <3> SUFFICES ASSUME NEW e \in shared', e[2][3] \in {"prefix", "snapshot", "tail"}
                    PROVE  e[2][4] \in ever'
         BY DEF Published
       <3>1. CASE e \in shared
@@ -933,8 +933,8 @@ THEOREM StepCommit ==
           BY <2>2, <4>1
       <3> QED
         BY <1>2, <3>1, <3>2, <3>3
-    <2>5. \A key \in pubs' : key[3] \in {"prefix", "snapshot"} => key[4] \in ever'
-      <3> SUFFICES ASSUME NEW key \in pubs', key[3] \in {"prefix", "snapshot"}
+    <2>5. \A key \in pubs' : key[3] \in {"prefix", "snapshot", "tail"} => key[4] \in ever'
+      <3> SUFFICES ASSUME NEW key \in pubs', key[3] \in {"prefix", "snapshot", "tail"}
                    PROVE  key[4] \in ever'
         OBVIOUS
       <3>1. CASE key \in pubs

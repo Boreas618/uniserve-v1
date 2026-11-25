@@ -44,6 +44,8 @@ NoDraftBoundary ==
         /\ Overwritten # {}
         /\ (Head(steps[r]).top \div B) * B > Head(steps[r]).base
         /\ (Head(steps[r]).m \div B) * B <= Head(steps[r]).base
+NoTail == "tailed" \notin seen                \* a request keeps its partial last block as a tail
+NoTailHit == "tailHit" \notin seen            \* a request continues from a tail it clones
 NoUnwritten == "unwritten" \notin seen        \* a request of `NoWrite` reaches its length holding a block it filled as its own
 
 =============================================================================

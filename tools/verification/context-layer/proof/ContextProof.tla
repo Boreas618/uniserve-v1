@@ -1487,6 +1487,54 @@ LEMMA BlockKeyExtend ==
   <1> QED
     BY <1>3, <1>4, KeyVersionDesign, KeyAfterDesign, KeySaltDesign DEF BlockKey
 
+(* What a tail's key names: the R positions of its partial block, R its    *)
+(* prefix's positions past the last block boundary, each the content of    *)
+(* its prefix; nothing in its other slots.                                 *)
+LEMMA TailKeyContent ==
+  ASSUME NEW v, NEW c \in Contexts, NEW z, NEW s \in Seq(Vocab),
+         NEW e \in Nat, e <= Len(s), e % B # 0, ~ByContent[c], After[c] = 0
+  PROVE  /\ TailKey(v, c, z, s, e) = <<v, c, "tail", Prefix(s, e), z>>
+         /\ KeyContent(TailKey(v, c, z, s, e))
+              = [j \in Slots |-> IF j <= e % B THEN PosContent(v, c, s, (e \div B) * B + j) ELSE Nothing]
+  <1>1. B \in Nat /\ B >= 1
+    BY Assumptions DEF Sizes
+  <1>2. TailKey(v, c, z, s, e) = <<v, c, "tail", Prefix(s, e), z>>
+    BY KeyVersionDesign, KeySaltDesign DEF TailKey
+  <1> DEFINE x == Prefix(s, e)
+             R == ((Len(x) - 1) % B) + 1
+             q == e \div B
+             m == e % B
+  <1>3. x \in Seq(Vocab) /\ Len(x) = e
+    BY PrefixProps
+  <1>4. /\ q \in Nat /\ q * B \in Nat
+        /\ e = q * B + m /\ m \in 1 .. (B - 1)
+    BY <1>1, DivModDef
+  <1> HIDE DEF q, m
+  <1>5. R = m
+    <2>1. e - 1 \in Nat /\ e - 1 = q * B + (m - 1) /\ m - 1 \in 0 .. (B - 1)
+      BY <1>1, <1>4
+    <2>2. (e - 1) % B = m - 1
+      BY <1>1, <1>4, <2>1, DivModUnique
+    <2> QED
+      BY <1>3, <1>4, <2>2
+  <1>6. KeyContent(TailKey(v, c, z, s, e))
+          = [j \in Slots |-> IF j <= R THEN <<v, c, Prefix(x, Len(x) - R + j)>> ELSE Nothing]
+    BY <1>2 DEF KeyContent
+  <1>7. ASSUME NEW j \in Slots, j <= m
+        PROVE  <<v, c, Prefix(x, Len(x) - R + j)>> = PosContent(v, c, s, q * B + j)
+    <2>1. j \in Nat /\ j >= 1
+      BY DEF Slots
+    <2>2. Len(x) - R + j = q * B + j /\ q * B + j <= e /\ q * B + j \in Nat
+      BY <1>3, <1>4, <1>5, <2>1, <1>7
+    <2>3. Prefix(x, q * B + j) = Prefix(s, q * B + j)
+      BY <1>4, <2>1, <2>2, PrefixOfPrefix
+    <2>4. PosContent(v, c, s, q * B + j) = <<v, c, Prefix(s, q * B + j)>>
+      BY <2>2 DEF PosContent
+    <2> QED
+      BY <2>2, <2>3, <2>4
+  <1> QED
+    BY <1>2, <1>5, <1>6, <1>7 DEF q, m
+
 LEMMA SnapKeyContent ==
   ASSUME NEW v, NEW c, NEW z, NEW s, NEW d
   PROVE  /\ SnapKey(v, c, z, s, d) = <<v, c, "snapshot", Prefix(s, d), z>>
@@ -1548,6 +1596,27 @@ LEMMA CellProps ==
       BY <2>2 DEF Cell
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4, <1>5
+
+(* The keys a cell names are block and snapshot keys: none is a tail's.    *)
+LEMMA CellNoTail ==
+  \A x \in Cell : IsRef(x) => KeyOf(x)[3] # "tail"
+  <1> SUFFICES ASSUME NEW x \in Cell, IsRef(x) PROVE KeyOf(x)[3] # "tail"
+    OBVIOUS
+  <1>1. PICK key \in Keys : x = Ref(key)
+    BY CellProps DEF Cell
+  <1>2. KeyOf(x) = key
+    BY <1>1, CellProps
+  <1>3. key[3] \in {"content", "prefix", "snapshot"}
+    <2>1. CASE \E y \in Nat \X Contexts \X Requests \X Seq(Vocab) \X Nat :
+                 key = BlockKey(y[1], y[2], Salt[y[3]], y[4], y[5])
+      BY <2>1 DEF BlockKey
+    <2>2. CASE \E y \in Nat \X Contexts \X Requests \X Seq(Vocab) \X Nat :
+                 key = SnapKey(y[1], y[2], Salt[y[3]], y[4], y[5])
+      BY <2>2 DEF SnapKey
+    <2> QED
+      BY <1>1, <2>1, <2>2 DEF Keys
+  <1> QED
+    BY <1>2, <1>3
 
 LEMMA ValProps ==
   /\ Nothing \in Val
@@ -1861,8 +1930,18 @@ THEOREM InvSafe == IndInv => Safety /\ TypeOK
       BY <2>1, <2>2
   <1>8. SaltIsolated
     BY <1>0 DEF IsoInv
+  (* A cell holds a block or snapshot key, never a tail's. *)
+  <1>9. TailPrivate
+    <2> SUFFICES ASSUME NEW r \in Requests, NEW c \in Contexts, NEW k \in Indices,
+                        IsRef(tab[r][c][k])
+                 PROVE  KeyOf(tab[r][c][k])[3] # "tail"
+      BY DEF TailPrivate
+    <2>1. tab[r][c][k] \in Cell
+      BY <1>0 DEF TypeInv
+    <2> QED
+      BY <2>1, CellNoTail
   <1> QED
-    BY <1>0, <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8 DEF Safety
+    BY <1>0, <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9 DEF Safety
 
 -----------------------------------------------------------------------------
 (* The invariant per request. IndInv is TypeInv, CatalogInv, and RInv of   *)
