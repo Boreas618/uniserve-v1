@@ -132,14 +132,19 @@ __device__ __forceinline__ void tcgen05_commit(uint32_t mbar) {
 }
 
 #ifdef EVOSERVE_KERNEL_INDEX_SCORE_FULL
+// A rank-3 tile map `[pages, BOX1, dim0]` of a plane: `dim0` elements of a row, `BOX1` rows of
+// a page `row_stride_bytes` apart, and `pages` pages `page_stride_bytes` apart (a field of the
+// context's pages in the device arena, whose pages lie at the stride of their alignment). A load
+// names coordinates `{0, 0, page}` and brings one page's `BOX1` rows.
 template <uint32_t ELEM_TYPE, uint32_t BOX0, uint32_t BOX1>
-__device__ __forceinline__ void init_tensormap_2d(
+__device__ __forceinline__ void init_tensormap_3d(
     uint8_t* tmap_gmem,
     uint32_t* tmap_smem,
     const void* base_ptr,
-    uint32_t total_rows,
+    uint32_t pages,
     uint32_t dim0,
-    uint64_t row_stride_bytes) {
+    uint64_t row_stride_bytes,
+    uint64_t page_stride_bytes) {
   const int lane = threadIdx.x & 31;
   tmap_smem[lane] = 0u;
   __syncwarp();
@@ -152,7 +157,7 @@ __device__ __forceinline__ void init_tensormap_2d(
     asm volatile("tensormap.replace.tile.global_address.shared::cta.b1024.b64 [%0], %1;"
                  :
                  : "l"(s64), "l"(gptr));
-    asm volatile("tensormap.replace.tile.rank.shared::cta.b1024.b32 [%0], 0x1;"
+    asm volatile("tensormap.replace.tile.rank.shared::cta.b1024.b32 [%0], 0x2;"
                  :
                  : "l"(s64));
     asm volatile("tensormap.replace.tile.box_dim.shared::cta.b1024.b32 [%0], 0x0, %1;"
@@ -161,19 +166,31 @@ __device__ __forceinline__ void init_tensormap_2d(
     asm volatile("tensormap.replace.tile.box_dim.shared::cta.b1024.b32 [%0], 0x1, %1;"
                  :
                  : "l"(s64), "r"(b1));
+    asm volatile("tensormap.replace.tile.box_dim.shared::cta.b1024.b32 [%0], 0x2, %1;"
+                 :
+                 : "l"(s64), "r"(one));
     asm volatile("tensormap.replace.tile.global_dim.shared::cta.b1024.b32 [%0], 0x0, %1;"
                  :
                  : "l"(s64), "r"(dim0));
     asm volatile("tensormap.replace.tile.global_dim.shared::cta.b1024.b32 [%0], 0x1, %1;"
                  :
-                 : "l"(s64), "r"(total_rows));
+                 : "l"(s64), "r"(b1));
+    asm volatile("tensormap.replace.tile.global_dim.shared::cta.b1024.b32 [%0], 0x2, %1;"
+                 :
+                 : "l"(s64), "r"(pages));
     asm volatile("tensormap.replace.tile.global_stride.shared::cta.b1024.b64 [%0], 0x0, %1;"
                  :
                  : "l"(s64), "l"(row_stride_bytes));
+    asm volatile("tensormap.replace.tile.global_stride.shared::cta.b1024.b64 [%0], 0x1, %1;"
+                 :
+                 : "l"(s64), "l"(page_stride_bytes));
     asm volatile("tensormap.replace.tile.element_stride.shared::cta.b1024.b32 [%0], 0x0, %1;"
                  :
                  : "l"(s64), "r"(one));
     asm volatile("tensormap.replace.tile.element_stride.shared::cta.b1024.b32 [%0], 0x1, %1;"
+                 :
+                 : "l"(s64), "r"(one));
+    asm volatile("tensormap.replace.tile.element_stride.shared::cta.b1024.b32 [%0], 0x2, %1;"
                  :
                  : "l"(s64), "r"(one));
     asm volatile("tensormap.replace.tile.elemtype.shared::cta.b1024.b32 [%0], %1;"
@@ -203,13 +220,19 @@ __device__ __forceinline__ void init_tensormap_2d(
                : "memory");
 }
 
-__device__ __forceinline__ void tma_load_2d_hint(
-    uint32_t dst_smem, const void* tmap, int c0, int c1, uint32_t mbar_smem, uint64_t hint) {
+__device__ __forceinline__ void tma_load_3d_hint(
+    uint32_t dst_smem,
+    const void* tmap,
+    int c0,
+    int c1,
+    int c2,
+    uint32_t mbar_smem,
+    uint64_t hint) {
   asm volatile(
-      "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint "
-      "[%0], [%1, {%2, %3}], [%4], %5;"
+      "cp.async.bulk.tensor.3d.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint "
+      "[%0], [%1, {%2, %3, %4}], [%5], %6;"
       :
-      : "r"(dst_smem), "l"(tmap), "r"(c0), "r"(c1), "r"(mbar_smem), "l"(hint)
+      : "r"(dst_smem), "l"(tmap), "r"(c0), "r"(c1), "r"(c2), "r"(mbar_smem), "l"(hint)
       : "memory");
 }
 #endif
@@ -302,13 +325,14 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_blkm
     uint32_t* __restrict__ scores_ptr,
     uint32_t* __restrict__ blk_max_ptr,
     uint8_t* __restrict__ tmap_ws_ptr,
-    int64_t total_plane_rows,
+    int64_t total_pages,
     int64_t q_offset,
     int64_t q_count,
     int64_t requests,
     int64_t tokens,
     int64_t width,
     int64_t pitch,
+    int64_t page_stride,
     int64_t key_off,
     int64_t capacity,
     int64_t max_blocks,
@@ -326,13 +350,14 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_sm10
     const int32_t* __restrict__ offsets_ptr,
     uint32_t* __restrict__ scores_ptr,
     uint8_t* __restrict__ tmap_ws_ptr,
-    int64_t total_plane_rows,
+    int64_t total_pages,
     int64_t q_offset,
     int64_t q_count,
     int64_t requests,
     int64_t tokens,
     int64_t width,
     int64_t pitch,
+    int64_t page_stride,
     int64_t key_off,
     int64_t capacity,
     float scale,
@@ -374,13 +399,14 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_sm10
     asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
     const uint8_t* k_base = reinterpret_cast<const uint8_t*>(
         src_plane_ptr + static_cast<int64_t>(DSV41_RATIO - 1) * width + key_off);
-    init_tensormap_2d<0xe, 128, KEYS_PER_PAGE>(
+    init_tensormap_3d<0xe, 128, KEYS_PER_PAGE>(
         k_tmap_mut,
         s_tmap_tmp,
         k_base,
-        static_cast<uint32_t>(total_plane_rows / DSV41_RATIO),
+        static_cast<uint32_t>(total_pages),
         128u,
-        static_cast<uint64_t>(width * 2 * DSV41_RATIO));
+        static_cast<uint64_t>(width * 2 * DSV41_RATIO),
+        static_cast<uint64_t>(page_stride * 2));
   }
   __syncthreads();
 
@@ -543,7 +569,10 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_sm10
       uint32_t acc_empty_bar = smem_u32(&s_mbars[2 * STAGES + 1]);
       const int n_blocks = (s_end - s_start + 127) >> 7;
       const uint8_t* plane_u8 = reinterpret_cast<const uint8_t*>(src_plane_ptr);
+      // A plane's rows of a page lie `row_bytes` apart and its pages `page_bytes` apart: a
+      // field of the context's pages in the device arena, whose pages hold every plane of a block.
       const int64_t row_bytes = width * 2;
+      const int64_t page_bytes = page_stride * 2;
       const int64_t sc_off = key_off * 2 + 64;
 
       if (warp == 4) {
@@ -563,11 +592,12 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_sm10
 #pragma unroll
               for (int p = 0; p < PAGES_PER_SLAB; ++p) {
                 int32_t pg = __ldg(req_table + pg_base + p);
-                tma_load_2d_hint(
+                tma_load_3d_hint(
                     dst + static_cast<uint32_t>(p) * (16384u / PAGES_PER_SLAB),
                     k_tmap,
                     0,
-                    pg * KEYS_PER_PAGE,
+                    0,
+                    pg,
                     full_bar[stage],
                     L2_EVICT_LAST);
               }
@@ -580,10 +610,10 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_sm10
               if (at0 < s_end) {
                 int32_t pk = at0 * DSV41_RATIO + (DSV41_RATIO - 1);
                 int64_t held =
-                    static_cast<int64_t>(__ldg(req_table + (pk / DSV41_PAGE))) * DSV41_PAGE +
-                    (pk % DSV41_PAGE);
+                    static_cast<int64_t>(__ldg(req_table + (pk / DSV41_PAGE))) * page_stride +
+                    static_cast<int64_t>(pk % DSV41_PAGE) * width;
                 const uint4* k4 =
-                    reinterpret_cast<const uint4*>(plane_u8 + held * row_bytes + key_off * 2);
+                    reinterpret_cast<const uint4*>(plane_u8 + held * 2 + key_off * 2);
                 a0 = __ldg(k4 + 0);
                 a1 = __ldg(k4 + 1);
                 a2 = __ldg(k4 + 2);
@@ -613,29 +643,36 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_sm10
           if (base_at + 128 <= s_end) {
             int32_t pg_base = base_at / KEYS_PER_PAGE;
             if constexpr (DSV41_RATIO == 1) {
-              int64_t p0 = static_cast<int64_t>(__ldg(req_table + pg_base + 0)) * 64;
-              int64_t p1 = static_cast<int64_t>(__ldg(req_table + pg_base + 1)) * 64;
+              // Each page's first row, in bytes of the plane: rows of a page lie `row_bytes`
+              // apart, pages `page_bytes`.
+              int64_t p0 = static_cast<int64_t>(__ldg(req_table + pg_base + 0)) * page_bytes;
+              int64_t p1 = static_cast<int64_t>(__ldg(req_table + pg_base + 1)) * page_bytes;
               sc4.x = __ldg(
-                  reinterpret_cast<const uint32_t*>(plane_u8 + (p0 + lane) * row_bytes + sc_off));
+                  reinterpret_cast<const uint32_t*>(plane_u8 + p0 + lane * row_bytes + sc_off));
               sc4.y = __ldg(reinterpret_cast<const uint32_t*>(
-                  plane_u8 + (p0 + 32 + lane) * row_bytes + sc_off));
+                  plane_u8 + p0 + (32 + lane) * row_bytes + sc_off));
               sc4.z = __ldg(
-                  reinterpret_cast<const uint32_t*>(plane_u8 + (p1 + lane) * row_bytes + sc_off));
+                  reinterpret_cast<const uint32_t*>(plane_u8 + p1 + lane * row_bytes + sc_off));
               sc4.w = __ldg(reinterpret_cast<const uint32_t*>(
-                  plane_u8 + (p1 + 32 + lane) * row_bytes + sc_off));
+                  plane_u8 + p1 + (32 + lane) * row_bytes + sc_off));
             } else {
-              int64_t p0 = static_cast<int64_t>(__ldg(req_table + pg_base + 0)) * 64 + 1;
-              int64_t p1 = static_cast<int64_t>(__ldg(req_table + pg_base + 1)) * 64 + 1;
-              int64_t p2 = static_cast<int64_t>(__ldg(req_table + pg_base + 2)) * 64 + 1;
-              int64_t p3 = static_cast<int64_t>(__ldg(req_table + pg_base + 3)) * 64 + 1;
+              // Each page's second row (its first group's last), in bytes of the plane.
+              int64_t p0 =
+                  static_cast<int64_t>(__ldg(req_table + pg_base + 0)) * page_bytes + row_bytes;
+              int64_t p1 =
+                  static_cast<int64_t>(__ldg(req_table + pg_base + 1)) * page_bytes + row_bytes;
+              int64_t p2 =
+                  static_cast<int64_t>(__ldg(req_table + pg_base + 2)) * page_bytes + row_bytes;
+              int64_t p3 =
+                  static_cast<int64_t>(__ldg(req_table + pg_base + 3)) * page_bytes + row_bytes;
               sc4.x = __ldg(reinterpret_cast<const uint32_t*>(
-                  plane_u8 + (p0 + lane * 2) * row_bytes + sc_off));
+                  plane_u8 + p0 + lane * 2 * row_bytes + sc_off));
               sc4.y = __ldg(reinterpret_cast<const uint32_t*>(
-                  plane_u8 + (p1 + lane * 2) * row_bytes + sc_off));
+                  plane_u8 + p1 + lane * 2 * row_bytes + sc_off));
               sc4.z = __ldg(reinterpret_cast<const uint32_t*>(
-                  plane_u8 + (p2 + lane * 2) * row_bytes + sc_off));
+                  plane_u8 + p2 + lane * 2 * row_bytes + sc_off));
               sc4.w = __ldg(reinterpret_cast<const uint32_t*>(
-                  plane_u8 + (p3 + lane * 2) * row_bytes + sc_off));
+                  plane_u8 + p3 + lane * 2 * row_bytes + sc_off));
             }
           } else {
             uint32_t sc_a[4] = {0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu};
@@ -644,10 +681,10 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_sm10
               if (at0 < s_end) {
                 int32_t pk = at0 * DSV41_RATIO + (DSV41_RATIO - 1);
                 int64_t held =
-                    static_cast<int64_t>(__ldg(req_table + (pk / DSV41_PAGE))) * DSV41_PAGE +
-                    (pk % DSV41_PAGE);
+                    static_cast<int64_t>(__ldg(req_table + (pk / DSV41_PAGE))) * page_stride +
+                    static_cast<int64_t>(pk % DSV41_PAGE) * width;
                 sc_a[q] =
-                    __ldg(reinterpret_cast<const uint32_t*>(plane_u8 + held * row_bytes + sc_off));
+                    __ldg(reinterpret_cast<const uint32_t*>(plane_u8 + held * 2 + sc_off));
               }
             }
             sc4 = make_uint4(sc_a[0], sc_a[1], sc_a[2], sc_a[3]);
@@ -824,6 +861,7 @@ extern "C" __global__ void __launch_bounds__(288, 4) dsv41_index_score_cand_sm10
     int64_t tokens,
     int64_t width,
     int64_t pitch,
+    int64_t page_stride,
     int64_t key_off,
     int64_t capacity,
     float scale,
@@ -968,9 +1006,10 @@ extern "C" __global__ void __launch_bounds__(288, 4) dsv41_index_score_cand_sm10
           pg = __shfl_sync(0xFFFFFFFFu, pg, lane & ~7);
           if (c < s_end && blk >= 0 && ent < visible) {
             v0 = 1;
-            int64_t held = static_cast<int64_t>(pg) * 64 + (ent & 63);
+            int64_t held =
+                static_cast<int64_t>(pg) * page_stride + static_cast<int64_t>(ent & 63) * width;
             const uint8_t* kb =
-                reinterpret_cast<const uint8_t*>(src_plane_ptr + held * width + key_off);
+                reinterpret_cast<const uint8_t*>(src_plane_ptr + held + key_off);
             const uint4* k4 = reinterpret_cast<const uint4*>(kb);
             a0 = __ldg(k4 + 0);
             a1 = __ldg(k4 + 1);
@@ -985,10 +1024,10 @@ extern "C" __global__ void __launch_bounds__(288, 4) dsv41_index_score_cand_sm10
             v0 = 1;
             int32_t pk = entry * DSV41_RATIO + (DSV41_RATIO - 1);
             int64_t held =
-                static_cast<int64_t>(__ldg(req_table + (pk / DSV41_PAGE))) * DSV41_PAGE +
-                (pk % DSV41_PAGE);
+                static_cast<int64_t>(__ldg(req_table + (pk / DSV41_PAGE))) * page_stride +
+                static_cast<int64_t>(pk % DSV41_PAGE) * width;
             const uint8_t* kb =
-                reinterpret_cast<const uint8_t*>(src_plane_ptr + held * width + key_off);
+                reinterpret_cast<const uint8_t*>(src_plane_ptr + held + key_off);
             const uint4* k4 = reinterpret_cast<const uint4*>(kb);
             a0 = __ldg(k4 + 0);
             a1 = __ldg(k4 + 1);
@@ -1112,6 +1151,7 @@ extern "C" __global__ void __launch_bounds__(288, 2) dsv41_index_score_cand_g4_s
     int64_t tokens,
     int64_t width,
     int64_t pitch,
+    int64_t page_stride,
     int64_t key_off,
     int64_t capacity,
     float scale,
@@ -1404,9 +1444,10 @@ extern "C" __global__ void __launch_bounds__(288, 2) dsv41_index_score_cand_g4_s
                 (in_u && (lane & 7) == 0 && ent < max_vis) ? __ldg(req_table + (ent >> 6)) : 0;
             pg = __shfl_sync(0xFFFFFFFFu, pg, lane & ~7);
             if (in_u && ent < max_vis) {
-              int64_t held = static_cast<int64_t>(pg) * 64 + (ent & 63);
+              int64_t held =
+                  static_cast<int64_t>(pg) * page_stride + static_cast<int64_t>(ent & 63) * width;
               const uint8_t* kb =
-                  reinterpret_cast<const uint8_t*>(src_plane_ptr + held * width + key_off);
+                  reinterpret_cast<const uint8_t*>(src_plane_ptr + held + key_off);
               const uint4* k4 = reinterpret_cast<const uint4*>(kb);
               a0 = __ldg(k4 + 0);
               a1 = __ldg(k4 + 1);

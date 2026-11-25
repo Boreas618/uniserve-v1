@@ -5,7 +5,7 @@ use evoserve::kernel::{Kernel, Op, listed};
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Result, register};
 
-use super::kv::{Place, SourceRows};
+use super::kv::{Place, SourceRows, page_stride};
 use super::{Param, device_sms, is_sm100, launch, warps};
 
 /// Blackwell `sm_100a` CUDA C++ 128K radix top-k kernels (`Source::Cuda`).
@@ -128,6 +128,7 @@ impl Kernel<IndexScoreFull> for IndexScoreFullKernel {
         let width = a.src_plane.width();
         let page_size = a.src_plane.shape()[1];
         let pitch = a.place.tables.width();
+        let page_stride = page_stride(a.src_plane)?;
 
         let sms = device_sms()?;
         let wave = 2 * sms;
@@ -148,7 +149,7 @@ impl Kernel<IndexScoreFull> for IndexScoreFullKernel {
             let active_reqs = a.q_count.div_ceil(4).clamp(1, requests.max(1));
             let splits = (wave / active_reqs).clamp(4.min(wave), wave);
             let grid_blocks = (requests * splits).clamp(1, wave);
-            let total_plane_rows = a.src_plane.len() * page_size;
+            let total_pages = a.src_plane.len();
             let mut tmap_ws = Tensor::temporary(&[(grid_blocks + 1) * 128], DType::U8);
             let module = compute::module(
                 INDEX_SCORE_SM100,
@@ -172,13 +173,14 @@ impl Kernel<IndexScoreFull> for IndexScoreFullKernel {
                 Arg::Read(a.place.offsets),
                 Arg::Write(a.scores),
                 Arg::Write(&mut tmap_ws),
-                Arg::from(total_plane_rows),
+                Arg::from(total_pages),
                 Arg::from(a.q_offset),
                 Arg::from(a.q_count),
                 Arg::from(requests),
                 Arg::from(tokens),
                 Arg::from(width),
                 Arg::from(pitch),
+                Arg::from(page_stride),
                 Arg::from(a.source.key_off),
                 Arg::from(a.source.capacity),
                 Arg::from(a.scale),
@@ -194,7 +196,7 @@ impl Kernel<IndexScoreFull> for IndexScoreFullKernel {
         }
 
         let [page, lanes] = a.place.constants(a.src_plane);
-        let sizes = a.place.sizes(a.src_plane);
+        let sizes = a.place.sizes(a.src_plane)?;
         let splits = (wave / a.q_count.max(1)).clamp(1, 32);
 
         let mut params = vec![
@@ -549,13 +551,14 @@ impl Kernel<IndexScoreFullBlkmax> for IndexScoreFullBlkmaxKernel {
         let width = a.src_plane.width();
         let page_size = a.src_plane.shape()[1];
         let pitch = a.place.tables.width();
+        let page_stride = page_stride(a.src_plane)?;
         let max_blocks = a.blk_max.width();
 
         let wave = 2 * device_sms()?;
         let active_reqs = a.q_count.div_ceil(4).clamp(1, requests.max(1));
         let splits = (wave / active_reqs).clamp(4.min(wave), wave);
         let grid_blocks = (requests * splits).clamp(1, wave);
-        let total_plane_rows = a.src_plane.len() * page_size;
+        let total_pages = a.src_plane.len();
         let mut tmap_ws = Tensor::temporary(&[(grid_blocks + 1) * 128], DType::U8);
         let module = compute::module(
             INDEX_SCORE_SM100,
@@ -580,13 +583,14 @@ impl Kernel<IndexScoreFullBlkmax> for IndexScoreFullBlkmaxKernel {
             Arg::Write(a.scores),
             Arg::Write(a.blk_max),
             Arg::Write(&mut tmap_ws),
-            Arg::from(total_plane_rows),
+            Arg::from(total_pages),
             Arg::from(a.q_offset),
             Arg::from(a.q_count),
             Arg::from(requests),
             Arg::from(tokens),
             Arg::from(width),
             Arg::from(pitch),
+            Arg::from(page_stride),
             Arg::from(a.source.key_off),
             Arg::from(a.source.capacity),
             Arg::from(max_blocks),
@@ -1029,6 +1033,7 @@ impl Kernel<IndexScoreCandidates> for IndexScoreCandidatesKernel {
         let width = a.src_plane.width();
         let page_size = a.src_plane.shape()[1];
         let pitch = a.place.tables.width();
+        let page_stride = page_stride(a.src_plane)?;
 
         let sms = device_sms()?;
         let sm100 = is_sm100()?;
@@ -1084,6 +1089,7 @@ impl Kernel<IndexScoreCandidates> for IndexScoreCandidatesKernel {
                 Arg::from(tokens),
                 Arg::from(width),
                 Arg::from(pitch),
+                Arg::from(page_stride),
                 Arg::from(a.source.key_off),
                 Arg::from(a.source.capacity),
                 Arg::from(a.scale),
@@ -1136,6 +1142,7 @@ impl Kernel<IndexScoreCandidates> for IndexScoreCandidatesKernel {
                 Arg::from(tokens),
                 Arg::from(width),
                 Arg::from(pitch),
+                Arg::from(page_stride),
                 Arg::from(a.source.key_off),
                 Arg::from(a.source.capacity),
                 Arg::from(a.scale),
@@ -1151,7 +1158,7 @@ impl Kernel<IndexScoreCandidates> for IndexScoreCandidatesKernel {
         }
 
         let [page, lanes] = a.place.constants(a.src_plane);
-        let sizes = a.place.sizes(a.src_plane);
+        let sizes = a.place.sizes(a.src_plane)?;
         let splits = (2 * sms / tokens.max(1)).clamp(1, 16);
 
         let mut params = vec![

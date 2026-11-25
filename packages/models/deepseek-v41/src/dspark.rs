@@ -17,7 +17,7 @@
 //!        returns with the target's tokens (`Outputs::propose`).
 
 use layers::nn::{Embedding, RmsNorm};
-use layers::ops::{INDEX_KEYS, IndexSelect, IndexSelectArgs, KvWrite, KvWriteArgs};
+use layers::ops::{IndexSelect, IndexSelectArgs, KvWrite, KvWriteArgs};
 use layers::prelude::*;
 use evoserve::checkpoint::Selection;
 use evoserve::compute::{self, Arg, Constant, File, Grid, Source, Value, collective};
@@ -633,7 +633,7 @@ impl Dspark {
         drop(key);
 
         let (_, present) = drafter.split();
-        let lent = evoserve::context::pages(present, 0, INDEX_KEYS)?;
+        let lent = evoserve::context::pages(present, 0, crate::model::PLANE_FIELDS[0])?;
         let (mut draft_plane, draft_tables, draft_slots) = (lent.blocks, lent.tables, lent.slots);
 
         // 2. Quantize `main_x` once and write MXFP8 context keys for all 3 stages.

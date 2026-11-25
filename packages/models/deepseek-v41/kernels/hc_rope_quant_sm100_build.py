@@ -290,6 +290,7 @@ def compile(request):
             "width": "i64",
             "pitch": "i64",
             "page_size": "i64",
+            "page_stride": "i64",
             "window_off": "i64",
             "eps": "fp32",
             "factor": "fp32",

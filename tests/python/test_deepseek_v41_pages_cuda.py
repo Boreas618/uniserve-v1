@@ -1,0 +1,558 @@
+"""DeepSeek-V4.1's CUDA programs over planes that are fields of arena pages.
+
+The CUDA counterparts of ``test_deepseek_v41_pages_kernel.py``: each program
+runs twice over the same logical rows, once over contiguous ``[pages, PAGE,
+width]`` planes and once over views of an arena whose pages hold every plane
+of a block at scattered indices (the page stride the alignment's, not ``PAGE
+· width``), and computes the same bytes in both. A program is built as its
+package's build module states it (the module's ``evoserve_compile.cuda``
+calls are recorded and compiled here by nvcc) and launched with the module's
+warps and shared memory.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import importlib.util
+import subprocess
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+
+def _sibling() -> types.ModuleType:
+    """The Triton checks' module, whose layouts these checks share."""
+    path = Path(__file__).with_name("test_deepseek_v41_pages_kernel.py")
+    spec = importlib.util.spec_from_file_location("deepseek_v41_pages", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    # A dataclass resolves its annotations through its module's entry.
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_layouts = _sibling()
+PAGE, WIDTH = _layouts.PAGE, _layouts.WIDTH
+Planes, finite_bytes = _layouts.Planes, _layouts.finite_bytes
+same_bits, step = _layouts.same_bits, _layouts.step
+
+pytestmark = [
+    pytest.mark.unit,
+    pytest.mark.gpu,
+    pytest.mark.skipif(
+        not torch.cuda.is_available()
+        or torch.cuda.get_device_capability()[0] < 10,
+        reason="requires a Blackwell CUDA device",
+    ),
+]
+
+#: The model's kernel sources and build modules.
+KERNELS = (
+    Path(__file__).resolve().parents[2]
+    / "packages"
+    / "models"
+    / "deepseek-v41"
+    / "kernels"
+)
+
+#: The ctypes of a build signature's argument types.
+CTYPES = {"i64": ctypes.c_int64, "i32": ctypes.c_int32, "fp32": ctypes.c_float}
+
+
+def _checked(result: tuple) -> object:
+    from cuda.bindings import driver
+
+    error, *values = result
+    assert error == driver.CUresult.CUDA_SUCCESS, error
+    return values[0] if len(values) == 1 else values
+
+
+class Program:
+    """One kernel of a build module, compiled and loaded."""
+
+    def __init__(self, build: str, fields: dict, directory: Path) -> None:
+        from cuda.bindings import driver
+        from torch.utils.cpp_extension import CUDA_HOME
+
+        recorded: dict = {}
+
+        class Unit:
+            def __init__(self, source, standard, definitions=None) -> None:
+                self.source, self.standard = source, standard
+                self.definitions = definitions or {}
+
+        class Kernel:
+            def __init__(self, name, warps, signature, shared=0) -> None:
+                self.name, self.warps = name, warps
+                self.signature, self.shared = signature, shared
+
+        def cubin(request, unit, kernel) -> None:
+            recorded["unit"], recorded["kernel"] = unit, kernel
+
+        cuda = types.SimpleNamespace(Unit=Unit, Kernel=Kernel, cubin=cubin)
+        package = types.ModuleType("evoserve_compile")
+        package.cuda = cuda
+        request = types.SimpleNamespace(
+            fields=fields,
+            field=lambda name: fields[name],
+            package=KERNELS,
+            target=types.SimpleNamespace(tensor_memory=True, name="sm_100a"),
+        )
+        saved = sys.modules.get("evoserve_compile")
+        sys.modules["evoserve_compile"] = package
+        try:
+            spec = importlib.util.spec_from_file_location(
+                build, KERNELS / f"{build}.py"
+            )
+            assert spec is not None and spec.loader is not None
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            module.compile(request)
+        finally:
+            if saved is None:
+                del sys.modules["evoserve_compile"]
+            else:
+                sys.modules["evoserve_compile"] = saved
+
+        unit, kernel = recorded["unit"], recorded["kernel"]
+        major, minor = torch.cuda.get_device_capability()
+        output = directory / f"{kernel.name}.cubin"
+        subprocess.run(
+            [
+                str(Path(CUDA_HOME) / "bin" / "nvcc"),
+                "-cubin",
+                f"-arch=sm_{major}{minor}a",
+                f"-std={unit.standard}",
+                *[f"-D{k}={int(v)}" for k, v in unit.definitions.items()],
+                str(unit.source),
+                "-o",
+                str(output),
+            ],
+            check=True,
+        )
+        torch.zeros(1, device="cuda")
+        self.module = _checked(driver.cuModuleLoadData(output.read_bytes()))
+        self.function = _checked(
+            driver.cuModuleGetFunction(self.module, kernel.name.encode())
+        )
+        self.kernel = kernel
+        if kernel.shared > 48 * 1024:
+            attributes = driver.CUfunction_attribute
+            maximum = attributes.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
+            _checked(
+                driver.cuFuncSetAttribute(self.function, maximum, kernel.shared)
+            )
+
+    def __call__(self, grid: tuple[int, int, int], **arguments) -> None:
+        """Launches over ``grid``, the arguments by the signature's names."""
+        from cuda.bindings import driver
+
+        signature = self.kernel.signature
+        assert set(arguments) == set(signature), set(arguments) ^ set(signature)
+        values, kinds = [], []
+        for name, kind in signature.items():
+            value = arguments[name]
+            if kind.startswith("*"):
+                values.append(0 if value is None else value.data_ptr())
+                kinds.append(ctypes.c_void_p)
+            else:
+                values.append(value)
+                kinds.append(CTYPES[kind])
+        stream = torch.cuda.current_stream().cuda_stream
+        _checked(
+            driver.cuLaunchKernel(
+                self.function, *grid, 32 * self.kernel.warps, 1, 1,
+                self.kernel.shared, stream, (tuple(values), tuple(kinds)), 0,
+            )
+        )  # fmt: skip
+        torch.cuda.synchronize()
+
+
+@pytest.fixture(scope="module")
+def program(tmp_path_factory):
+    directory = tmp_path_factory.mktemp("deepseek_v41_cuda")
+    built: dict = {}
+
+    def build(module: str, **fields) -> Program:
+        key = (module, tuple(sorted(fields.items())))
+        if key not in built:
+            built[key] = Program(module, fields, directory)
+        return built[key]
+
+    return build
+
+
+def mirrored(planes: Planes, before: torch.Tensor) -> torch.Tensor:
+    """The arena ``before`` with the contiguous planes' logical pages."""
+    expected = before.clone()
+    for p, view in enumerate(planes.views):
+        mirror = expected.as_strided(
+            view.shape, view.stride(), view.storage_offset()
+        )
+        for j, index in enumerate(planes.indices):
+            mirror[index] = planes.contiguous[p][j]
+    return expected
+
+
+def test_split_commit_writes_each_row_into_its_page_of_every_plane(
+    program,
+) -> None:
+    kernel = program(
+        "hc_rope_quant_sm100_build",
+        kernel="split_q_kv_norm_commit_sm100",
+        yarn=False,
+        ratio=2,
+    )
+    planes = Planes.build(count=3, pages=4, seed=41)
+    pitch = 3
+    contiguous_tables, strided_tables = planes.tables([[2, 0, 3], [1]], pitch)
+    positions, slots, offsets, _ = step([(60, 8), (5, 3)], pitch)
+    tokens = len(positions)
+    generator = torch.Generator(device="cuda").manual_seed(43)
+    q_kv = torch.randn(
+        tokens, 1280 + 512, device="cuda", generator=generator
+    ).to(torch.bfloat16)
+    q_norm = torch.ones(1280, device="cuda").to(torch.bfloat16)
+    kv_norm = torch.ones(512, device="cuda").to(torch.bfloat16)
+    freq = torch.rand(32, device="cuda", generator=generator)
+    projections = torch.randn(
+        tokens, 2 * 512, device="cuda", generator=generator
+    )
+    before = planes.arena.clone()
+
+    def launch(views, tables) -> torch.Tensor:
+        codes = torch.zeros(tokens, 1280, dtype=torch.uint8, device="cuda")
+        scales = torch.zeros(tokens, 40, dtype=torch.uint8, device="cuda")
+        kernel(
+            (tokens, 1, 1),
+            q_kv_ptr=q_kv,
+            q_norm_ptr=q_norm,
+            kv_norm_ptr=kv_norm,
+            positions_ptr=positions,
+            offsets_ptr=offsets,
+            slots_ptr=slots,
+            tables_ptr=tables,
+            freq_ptr=freq,
+            proj_ptr=projections,
+            qr_codes_ptr=codes,
+            qr_scales_ptr=scales,
+            win_plane_ptr=views[0],
+            pool_kv_plane_ptr=views[1],
+            pool_sc_plane_ptr=views[2],
+            requests=len(offsets) - 1,
+            width=WIDTH,
+            pitch=pitch,
+            page_size=PAGE,
+            page_stride=views[0].stride(0),
+            window_off=272,
+            eps=1e-6,
+            factor=1.0,
+            low=0.0,
+            high=1.0,
+        )
+        return codes
+
+    contiguous_codes = launch(planes.contiguous, contiguous_tables)
+    strided_codes = launch(planes.views, strided_tables)
+
+    assert same_bits(contiguous_codes, strided_codes)
+    assert same_bits(planes.arena, mirrored(planes, before))
+    assert not same_bits(planes.arena, before), "the step wrote its rows"
+
+
+@pytest.mark.parametrize(
+    ("name", "heads", "lengths", "parts"),
+    [
+        ("attend_cuda", 16, [150, 40, 77], 10),
+        ("attend_h32_cuda", 32, [9] * 1, 4),
+    ],
+)
+def test_attention_reads_keys_and_entries_through_the_page_stride(
+    program, name: str, heads: int, lengths: list[int], parts: int
+) -> None:
+    topk, ratio, dim = 64, 4, 512
+    kernel = program(
+        "attend_sm100_build",
+        kernel=name,
+        HEADS=heads,
+        DIM=dim,
+        WINDOW=128,
+        TOPK=topk,
+        RATIO=ratio,
+        PARTS=parts,
+        PAGE=PAGE,
+        FUSE_QUANT=False,
+    )
+    planes = Planes.build(count=2, pages=6, seed=51)
+    pitch = 3
+    if name == "attend_h32_cuda":
+        # Nine decode tokens of nine requests, positions across three pages.
+        requests = [(100 + 9 * r, 1) for r in range(9)]
+        rows = [[r % 6, (r + 1) % 6, (r + 2) % 6] for r in range(9)]
+    else:
+        requests = [(length, 1) for length in lengths]
+        rows = [[3, 1, 0], [2], [5, 4]]
+    contiguous_tables, strided_tables = planes.tables(rows, pitch)
+    positions, slots, offsets, _ = step(requests, pitch)
+    tokens = len(positions)
+    generator = torch.Generator(device="cuda").manual_seed(53)
+    query = torch.randn(
+        tokens, heads, dim, device="cuda", generator=generator
+    ).to(torch.bfloat16)
+    # Each token selects groups its position completes, as the indexer does:
+    # a group past it would read past the request's pages.
+    visible = [(p + 1) // ratio for p in positions.tolist()]
+    listed = torch.tensor(
+        [[(g * 7) % seen for g in range(topk)] for seen in visible],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    sink = torch.zeros(heads, dtype=torch.float32, device="cuda")
+    grid = (
+        (min(tokens * parts, 2 * 148), 1, 1)
+        if name == "attend_h32_cuda"
+        else (tokens, heads // 16, parts)
+    )
+
+    def launch(views, tables) -> torch.Tensor:
+        out = torch.zeros(tokens, heads, dim, device="cuda").to(torch.bfloat16)
+        partial = torch.zeros(tokens, heads, parts, dim + 2, device="cuda")
+        kernel(
+            grid,
+            q_ptr=query,
+            list_ptr=listed,
+            win_plane_ptr=views[0],
+            src_plane_ptr=views[1],
+            tables_ptr=tables,
+            slots_ptr=slots,
+            sink_ptr=sink,
+            positions_ptr=positions,
+            offsets_ptr=offsets,
+            out_ptr=out,
+            partial_ptr=partial,
+            requests=len(offsets) - 1,
+            tokens=tokens,
+            width=WIDTH,
+            pitch=pitch,
+            page_stride=views[0].stride(0),
+            window_off=0,
+            entry_off=1024,
+            scale=0.04,
+        )
+        return partial
+
+    contiguous = launch(planes.contiguous, contiguous_tables)
+    strided = launch(planes.views, strided_tables)
+
+    assert contiguous.abs().sum() > 0, "the runs attended"
+    assert same_bits(contiguous, strided)
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_full_indexer_reads_keys_through_a_paged_tensor_map(
+    program, ratio: int
+) -> None:
+    heads, index, capacity = 32, 128, 512
+    kernel = program(
+        "index_score_sm100_build",
+        kernel="index_score_full_sm100",
+        RATIO=ratio,
+        HEADS=heads,
+        INDEX=index,
+        # Fewer selections than the visible entries: the programs score
+        # them all only then.
+        TOPK=64,
+        PAGE=PAGE,
+    )
+    planes = Planes.build(count=2, pages=8, seed=61 + ratio)
+    pitch = 6
+    # Two decode tokens whose keys span whole 128-key slabs and a tail.
+    rows = [[7, 2, 5, 0, 3, 6], [1, 4, 6, 3, 0, 2]]
+    contiguous_tables, strided_tables = planes.tables(rows, pitch)
+    positions, slots, offsets, _ = step([(330, 1), (300, 1)], pitch)
+    tokens = len(positions)
+    q_codes = finite_bytes(tokens * heads * index, 63)
+    q_scales = (finite_bytes(tokens * heads * 4, 64) + 100).contiguous()
+    weights = torch.randn(tokens, heads, device="cuda").to(torch.bfloat16)
+    splits = 4
+    grid = (min(len(rows) * splits, 2 * 148), 1, 1)
+
+    def launch(views, tables) -> torch.Tensor:
+        scores = torch.zeros(tokens, capacity, dtype=torch.int32, device="cuda")
+        workspace = torch.zeros(
+            (grid[0] + 1) * 128, dtype=torch.uint8, device="cuda"
+        )
+        kernel(
+            grid,
+            q_codes_ptr=q_codes,
+            q_scales_ptr=q_scales,
+            w_ptr=weights,
+            src_plane_ptr=views[0],
+            tables_ptr=tables,
+            slots_ptr=slots,
+            positions_ptr=positions,
+            offsets_ptr=offsets,
+            scores_ptr=scores,
+            tmap_ws_ptr=workspace,
+            total_pages=views[0].shape[0],
+            q_offset=0,
+            q_count=tokens,
+            requests=len(offsets) - 1,
+            tokens=tokens,
+            width=WIDTH,
+            pitch=pitch,
+            page_stride=views[0].stride(0),
+            key_off=1168,
+            capacity=capacity,
+            scale=0.1,
+            splits=splits,
+        )
+        return scores
+
+    contiguous = launch(planes.contiguous, contiguous_tables)
+    strided = launch(planes.views, strided_tables)
+
+    assert torch.count_nonzero(contiguous) > 0, "the keys scored"
+    assert same_bits(contiguous, strided)
+
+
+def test_candidate_indexer_reads_keys_through_the_page_stride(program) -> None:
+    heads, index, blocks = 32, 128, 64
+    kernel = program(
+        "index_score_sm100_build",
+        kernel="index_score_cand_sm100",
+        RATIO=1,
+        HEADS=heads,
+        INDEX=index,
+        # Fewer selections than the visible entries: the programs score
+        # them all only then.
+        TOPK=64,
+        PAGE=PAGE,
+        CBLOCK=8,
+        TOPK_BLOCKS=blocks,
+    )
+    planes = Planes.build(count=2, pages=8, seed=71)
+    pitch = 6
+    rows = [[7, 2, 5, 0, 3, 6], [1, 4, 6, 3, 0, 2]]
+    contiguous_tables, strided_tables = planes.tables(rows, pitch)
+    positions, slots, offsets, _ = step([(330, 1), (300, 1)], pitch)
+    tokens = len(positions)
+    q_codes = finite_bytes(tokens * heads * index, 73)
+    q_scales = (finite_bytes(tokens * heads * 4, 74) + 100).contiguous()
+    weights = torch.randn(tokens, heads, device="cuda").to(torch.bfloat16)
+    # Candidate blocks of eight entries, some past a token's visible ones.
+    candidates = torch.tensor(
+        [[(b * 5) % 45 for b in range(blocks)] for _ in range(tokens)],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    splits = 2
+    grid = (tokens * splits, 1, 1)
+
+    def launch(views, tables) -> torch.Tensor:
+        scores = torch.zeros(
+            tokens, blocks * 8, dtype=torch.int32, device="cuda"
+        )
+        kernel(
+            grid,
+            q_codes_ptr=q_codes,
+            q_scales_ptr=q_scales,
+            w_ptr=weights,
+            candidates_ptr=candidates,
+            src_plane_ptr=views[0],
+            tables_ptr=tables,
+            slots_ptr=slots,
+            positions_ptr=positions,
+            offsets_ptr=offsets,
+            scores_ptr=scores,
+            requests=len(offsets) - 1,
+            tokens=tokens,
+            width=WIDTH,
+            pitch=pitch,
+            page_stride=views[0].stride(0),
+            key_off=1168,
+            capacity=512,
+            scale=0.1,
+            splits=splits,
+        )
+        return scores
+
+    contiguous = launch(planes.contiguous, contiguous_tables)
+    strided = launch(planes.views, strided_tables)
+
+    assert torch.count_nonzero(contiguous) > 0, "the candidates scored"
+    assert same_bits(contiguous, strided)
+
+
+def test_draft_attention_reads_context_keys_through_the_page_stride(
+    program,
+) -> None:
+    heads, dim, drafts = 16, 512, 4
+    kernel = program(
+        "attend_sm100_build",
+        kernel="dspark_attend_inv_quant_cuda",
+        HEADS=heads,
+        DIM=dim,
+        WINDOW=128,
+        PAGE=PAGE,
+    )
+    planes = Planes.build(count=1, pages=4, seed=81)
+    pitch = 3
+    contiguous_tables, strided_tables = planes.tables([[3, 0, 2], [1]], pitch)
+    requests = 2
+    tokens = requests * drafts
+    generator = torch.Generator(device="cuda").manual_seed(83)
+    query = torch.randn(
+        tokens, heads, dim, device="cuda", generator=generator
+    ).to(torch.bfloat16)
+    block_codes = finite_bytes(tokens * dim, 84)
+    block_scales = (finite_bytes(tokens * 16, 85) + 100).contiguous()
+    anchors = torch.tensor([150, 50], dtype=torch.int32, device="cuda")
+    block_positions = torch.arange(tokens, dtype=torch.int32, device="cuda")
+    sink = torch.zeros(heads, dtype=torch.float32, device="cuda")
+    freq = torch.rand(32, device="cuda", generator=generator)
+
+    def launch(plane, tables) -> tuple[torch.Tensor, torch.Tensor]:
+        codes = torch.zeros(
+            tokens, heads, dim, dtype=torch.uint8, device="cuda"
+        )
+        scales = torch.zeros(
+            tokens, heads, dim // 32, dtype=torch.uint8, device="cuda"
+        )
+        kernel(
+            (tokens, heads // 16, 1),
+            q_ptr=query,
+            bk_codes_ptr=block_codes,
+            bk_scales_ptr=block_scales,
+            draft_plane_ptr=plane,
+            tables_ptr=tables,
+            anchor_pos_ptr=anchors,
+            block_pos_ptr=block_positions,
+            sink_ptr=sink,
+            freq_ptr=freq,
+            out_codes_ptr=codes,
+            out_scales_ptr=scales,
+            requests=requests,
+            heads=heads,
+            width=WIDTH,
+            pitch=pitch,
+            page_stride=plane.stride(0),
+            stage_off=272,
+            page_size=PAGE,
+            window=128,
+            drafts=drafts,
+            scale=0.04,
+        )
+        return codes, scales
+
+    contiguous = launch(planes.contiguous[0], contiguous_tables)
+    strided = launch(planes.views[0], strided_tables)
+
+    assert torch.count_nonzero(contiguous[0]) > 0, "the drafts attended"
+    assert same_bits(contiguous[0], strided[0])
+    assert same_bits(contiguous[1], strided[1])

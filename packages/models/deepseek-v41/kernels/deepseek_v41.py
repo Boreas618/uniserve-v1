@@ -6,10 +6,14 @@ rows of the appended context.
 
 Every tensor is contiguous unless a stride argument states its rows' pitch.
 A request's attention state is one row of ``width`` BF16 elements a position
-of the base's paged context, ``rows`` ``[pages · PAGE, width]``: position
-``p`` of the request whose page table row is ``tables[request]`` lies in row
-``tables[request, p // PAGE] · PAGE + p % PAGE``, and each layer's and each
-source's values lie at their own elements of it. Integer arguments are
+of a plane of the base's paged context, a field of its pages in the device
+arena: ``[pages, PAGE, width]`` whose pages lie ``page_stride`` elements apart
+(the stride of their alignment; a page holds every plane of its block) and
+whose rows of a page are contiguous. Position ``p`` of the request whose page
+table row is ``tables[request]`` lies in row ``h = tables[request, p // PAGE]
+· PAGE + p % PAGE`` (its handle), at element ``(h // PAGE) · page_stride + (h
+% PAGE) · width`` of the plane (its offset), and each layer's and each source's
+values lie at their own elements of it. Integer arguments are
 ``i64``; a block-scaled weight stores one E8M0 exponent byte per block (``2 **
 (e - 127)``), an FP4 weight two E2M1 codes a byte, the element of the even
 column in the low nibble.
@@ -1301,12 +1305,34 @@ def _held(at, pitch, PAGE: tl.constexpr):  # noqa: N803
 
 
 @triton.jit
-def _rows(tables_ptr, request, at, valid, pitch, PAGE: tl.constexpr):  # noqa: N803
-    """The cache rows of a request's positions.
+def _offset(row, page_stride, width, PAGE: tl.constexpr):  # noqa: N803
+    """The element of a plane at which row handle ``row`` begins.
+
+    A handle is a page's index times ``PAGE`` plus a position in the page;
+    the plane's pages lie ``page_stride`` elements apart and a page's rows
+    ``width`` apart.
+    """
+    row = row.to(tl.int64)
+    return (row // PAGE) * page_stride + (row % PAGE) * width
+
+
+@triton.jit
+def _rows(
+    tables_ptr,
+    request,
+    at,
+    valid,
+    pitch,
+    page_stride,
+    width,
+    PAGE: tl.constexpr,  # noqa: N803
+):
+    """The offsets in a plane (``_offset``) of a request's positions.
 
     A position that is not ``valid``, or that lies past the request's table
-    row (``_held``), reads no entry and names a row of the padding unit; a
-    program that writes skips such a position itself.
+    row (``_held``), reads no entry and names the first row of the arena's
+    first page, whose value no program uses; a program that writes skips such
+    a position itself.
     """
     valid = valid & _held(at, pitch, PAGE)
     at = tl.where(valid, at, 0)
@@ -1315,7 +1341,7 @@ def _rows(tables_ptr, request, at, valid, pitch, PAGE: tl.constexpr):  # noqa: N
         mask=valid,
         other=0,
     ).to(tl.int64)
-    return page * PAGE + (at % PAGE).to(tl.int64)
+    return page * page_stride + (at % PAGE).to(tl.int64) * width
 
 
 @triton.jit
@@ -1334,6 +1360,7 @@ def commit(
     tokens,
     width,
     pitch,
+    page_stride,
     window,
     RATIO: tl.constexpr,  # noqa: N803
     DIM: tl.constexpr,  # noqa: N803
@@ -1349,8 +1376,10 @@ def commit(
     # writes nothing rather than into a block of another request's row.
     if (not writes) | (not _held(position, pitch, PAGE)):
         return
-    row_idx = _rows(tables_ptr, request, position, True, pitch, PAGE)
-    win_base = (win_plane_ptr + row_idx * width + window).to(
+    row_idx = _rows(
+        tables_ptr, request, position, True, pitch, page_stride, width, PAGE
+    )
+    win_base = (win_plane_ptr + row_idx + window).to(
         tl.pointer_type(tl.float8e4nv)
     )
     channels = tl.arange(0, DIM)
@@ -1366,12 +1395,8 @@ def commit(
     )
 
     if RATIO > 1:
-        kv_dst = (pool_kv_plane_ptr + row_idx * width).to(
-            tl.pointer_type(tl.float32)
-        )
-        sc_dst = (pool_sc_plane_ptr + row_idx * width).to(
-            tl.pointer_type(tl.float32)
-        )
+        kv_dst = (pool_kv_plane_ptr + row_idx).to(tl.pointer_type(tl.float32))
+        sc_dst = (pool_sc_plane_ptr + row_idx).to(tl.pointer_type(tl.float32))
         tl.store(
             kv_dst + channels,
             tl.load(proj_ptr + token.to(tl.int64) * 2 * DIM + channels),
@@ -1400,6 +1425,7 @@ def compress(
     tokens,
     width,
     pitch,
+    page_stride,
     entry,
     key,
     eps,
@@ -1431,8 +1457,10 @@ def compress(
     ):
         return
     group = position // RATIO
-    own_idx = _rows(tables_ptr, request, position, True, pitch, PAGE)
-    own = src_plane_ptr + own_idx * width
+    own_idx = _rows(
+        tables_ptr, request, position, True, pitch, page_stride, width, PAGE
+    )
+    own = src_plane_ptr + own_idx
     channels = tl.arange(0, DIM)
 
     if RATIO == 1:
@@ -1440,14 +1468,17 @@ def compress(
     else:
         j = tl.arange(0, RATIO)
         members = _rows(
-            tables_ptr, request, group * RATIO + j, j >= 0, pitch, PAGE
+            tables_ptr,
+            request,
+            group * RATIO + j,
+            j >= 0,
+            pitch,
+            page_stride,
+            width,
+            PAGE,
         )
-        kv_ptr = (pool_kv_plane_ptr + members * width).to(
-            tl.pointer_type(tl.float32)
-        )
-        sc_ptr = (pool_sc_plane_ptr + members * width).to(
-            tl.pointer_type(tl.float32)
-        )
+        kv_ptr = (pool_kv_plane_ptr + members).to(tl.pointer_type(tl.float32))
+        sc_ptr = (pool_sc_plane_ptr + members).to(tl.pointer_type(tl.float32))
         kv = tl.load(kv_ptr[:, None] + channels[None, :])
         score = tl.load(sc_ptr[:, None] + channels[None, :])
         weights = tl.exp(score - tl.max(score, axis=0)[None, :])
@@ -1546,6 +1577,7 @@ def index_score_full(
     tokens,
     width,
     pitch,
+    page_stride,
     key,
     capacity,
     scale,
@@ -1601,11 +1633,16 @@ def index_score_full(
         at = start + lanes
         valid = at < visible
         held = _rows(
-            tables_ptr, request, at * RATIO + RATIO - 1, valid, pitch, PAGE
+            tables_ptr,
+            request,
+            at * RATIO + RATIO - 1,
+            valid,
+            pitch,
+            page_stride,
+            width,
+            PAGE,
         )
-        k_base = (src_plane_ptr + held * width + key).to(
-            tl.pointer_type(tl.uint8)
-        )
+        k_base = (src_plane_ptr + held + key).to(tl.pointer_type(tl.uint8))
         k_u8 = tl.load(
             k_base[:, None] + pairs[None, :],
             mask=valid[:, None],
@@ -1812,6 +1849,7 @@ def index_score_candidates(
     tokens,
     width,
     pitch,
+    page_stride,
     key,
     capacity,
     scale,
@@ -1878,11 +1916,11 @@ def index_score_candidates(
             entry_idx * RATIO + RATIO - 1,
             valid,
             pitch,
+            page_stride,
+            width,
             PAGE,
         )
-        k_base = (src_plane_ptr + held * width + key).to(
-            tl.pointer_type(tl.uint8)
-        )
+        k_base = (src_plane_ptr + held + key).to(tl.pointer_type(tl.uint8))
         k_u8 = tl.load(
             k_base[:, None] + pairs[None, :],
             mask=valid[:, None],
@@ -2001,14 +2039,17 @@ def _attend_block(q, k, valid, m, total, acc, scale):
 def _load_mxfp8_kv(
     plane_ptr,
     held,
-    width,
     off,
     valid,
     BLOCK: tl.constexpr,  # noqa: N803
     DIM: tl.constexpr,  # noqa: N803
 ):
-    """Load packed MXFP8 keys (512 E4M3 + 16 UE8M0) as [BLOCK, DIM] BF16."""
-    base = (plane_ptr + held * width + off).to(tl.pointer_type(tl.float8e4nv))
+    """Load packed MXFP8 keys (512 E4M3 + 16 UE8M0) as [BLOCK, DIM] BF16.
+
+    ``held`` is each key's offset in the plane (``_rows``), ``off`` the key's
+    elements within its row.
+    """
+    base = (plane_ptr + held + off).to(tl.pointer_type(tl.float8e4nv))
     channels = tl.arange(0, DIM)
     codes = tl.load(
         base[:, None] + channels[None, :],
@@ -2037,14 +2078,17 @@ def _load_mxfp8_kv(
 def _load_nvfp4_kv(
     plane_ptr,
     held,
-    width,
     off,
     valid,
     BLOCK: tl.constexpr,  # noqa: N803
     DIM: tl.constexpr,  # noqa: N803
 ):
-    """Load packed NVFP4 entries (256 pairs + 32 E4M3) as [BLOCK, DIM] BF16."""
-    base = (plane_ptr + held * width + off).to(tl.pointer_type(tl.uint8))
+    """Load packed NVFP4 entries (256 pairs + 32 E4M3) as [BLOCK, DIM] BF16.
+
+    ``held`` is each entry's offset in the plane (``_rows``), ``off`` the
+    entry's elements within its row.
+    """
+    base = (plane_ptr + held + off).to(tl.pointer_type(tl.uint8))
     pairs = tl.arange(0, DIM // 2)
     packed = tl.load(
         base[:, None] + pairs[None, :],
@@ -2083,6 +2127,7 @@ def attend(
     tokens,
     width,
     pitch,
+    page_stride,
     window,
     entry,
     scale,
@@ -2140,10 +2185,17 @@ def attend(
             off = block * BLOCK + lanes
             source = win_start + off
             valid = off < win_len
-            held = _rows(tables_ptr, request, source, valid, pitch, PAGE)
-            k = _load_mxfp8_kv(
-                win_plane_ptr, held, width, window, valid, BLOCK, DIM
+            held = _rows(
+                tables_ptr,
+                request,
+                source,
+                valid,
+                pitch,
+                page_stride,
+                width,
+                PAGE,
             )
+            k = _load_mxfp8_kv(win_plane_ptr, held, window, valid, BLOCK, DIM)
         elif TOPK > 0:
             off = (block - win_blocks) * BLOCK + lanes
             in_bounds = off < n_entries
@@ -2155,11 +2207,11 @@ def attend(
                 group * RATIO + RATIO - 1,
                 valid,
                 pitch,
+                page_stride,
+                width,
                 PAGE,
             )
-            k = _load_nvfp4_kv(
-                src_plane_ptr, held, width, entry, valid, BLOCK, DIM
-            )
+            k = _load_nvfp4_kv(src_plane_ptr, held, entry, valid, BLOCK, DIM)
         else:
             valid = lanes < 0
             k = tl.zeros([BLOCK, DIM], dtype=tl.bfloat16)
@@ -2517,12 +2569,17 @@ def dspark_write_context(
     slots_ptr,
     plane_ptr,
     width,
+    page_stride,
     stage_off,
     eps,
     DIM: tl.constexpr,  # noqa: N803
     ROPE: tl.constexpr,  # noqa: N803
+    PAGE: tl.constexpr,  # noqa: N803
 ):
-    """Norm, RoPE, and MXFP8-quantize DSpark context KV into draft plane."""
+    """Norm, RoPE, and MXFP8-quantize DSpark context KV into draft plane.
+
+    A token's slot is its row handle in the draft plane (``_offset``).
+    """
     token = tl.program_id(0).to(tl.int64)
     slot = tl.load(slots_ptr + token).to(tl.int32)
     if slot < 0:
@@ -2535,7 +2592,7 @@ def dspark_write_context(
     pos = tl.load(positions_ptr + token).to(tl.float32)
     x = _turned(x, pos, freq_ptr, 1.0, 0.0, 1.0, DIM, ROPE, False, False)
     codes, exponent = _e4m3_codes(tl.reshape(x, (1, DIM)), 32)
-    dst = (plane_ptr + slot.to(tl.int64) * width + stage_off).to(
+    dst = (plane_ptr + _offset(slot, page_stride, width, PAGE) + stage_off).to(
         tl.pointer_type(tl.float8e4nv)
     )
     tl.store(dst + channels, tl.reshape(codes, (DIM,)))
@@ -2584,6 +2641,7 @@ def dspark_attend(
     out_ptr,
     width,
     pitch,
+    page_stride,
     stage_off,
     scale,
     D: tl.constexpr,  # noqa: N803
@@ -2620,10 +2678,17 @@ def dspark_attend(
     for block in range(0, win_blocks):
         off = block * BLOCK + lanes
         valid = off < win_len
-        held = _rows(tables_ptr, req, win_start + off, valid, pitch, PAGE)
-        k = _load_mxfp8_kv(
-            draft_plane_ptr, held, width, stage_off, valid, BLOCK, DIM
+        held = _rows(
+            tables_ptr,
+            req,
+            win_start + off,
+            valid,
+            pitch,
+            page_stride,
+            width,
+            PAGE,
         )
+        k = _load_mxfp8_kv(draft_plane_ptr, held, stage_off, valid, BLOCK, DIM)
         m, total, acc = _attend_block(q, k, valid, m, total, acc, scale)
 
     # 2. Non-causal D block keys (all D request tokens attend each other).

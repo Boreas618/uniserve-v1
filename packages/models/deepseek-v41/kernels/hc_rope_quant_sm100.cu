@@ -1664,6 +1664,7 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
     int64_t width,
     int64_t pitch,
     int64_t page_size,
+    int64_t page_stride,
     int64_t window_off,
     float eps,
     float factor,
@@ -1817,16 +1818,18 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
         const int64_t pg_idx = (page_size == 64) ? (pos >> 6) : (pos / static_cast<int32_t>(page_size));
         const int64_t pg_off = (page_size == 64) ? (pos & 63) : (pos % static_cast<int32_t>(page_size));
         const int32_t pg = __ldg(tables_ptr + static_cast<int64_t>(req) * pitch + pg_idx);
-        const int64_t row_idx = static_cast<int64_t>(pg) * page_size + pg_off;
-        uint8_t* win_base = reinterpret_cast<uint8_t*>(win_plane_ptr + row_idx * width + window_off);
+        // The row's element in each plane: pages lie `page_stride` apart (a field of the
+        // context's pages in the device arena), a page's rows `width` apart.
+        const int64_t row_idx = static_cast<int64_t>(pg) * page_stride + pg_off * width;
+        uint8_t* win_base = reinterpret_cast<uint8_t*>(win_plane_ptr + row_idx + window_off);
         *reinterpret_cast<uint2*>(win_base + c8) = *reinterpret_cast<const uint2*>(pk);
         if ((ktid & 3) == 0) {
             win_base[512 + (ktid >> 2)] = ec;
         }
 
         if constexpr (RATIO > 1) {
-            float* kv_dst = reinterpret_cast<float*>(pool_kv_plane_ptr + row_idx * width);
-            float* sc_dst = reinterpret_cast<float*>(pool_sc_plane_ptr + row_idx * width);
+            float* kv_dst = reinterpret_cast<float*>(pool_kv_plane_ptr + row_idx);
+            float* sc_dst = reinterpret_cast<float*>(pool_sc_plane_ptr + row_idx);
             const float* pbase = proj_ptr + tok * 1024;
             *reinterpret_cast<float4*>(kv_dst + c8 + 0) =
                 *reinterpret_cast<const float4*>(pbase + c8 + 0);
