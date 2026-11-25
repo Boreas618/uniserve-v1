@@ -450,6 +450,35 @@ def test_a_standing_set_that_is_no_path_is_a_row_error(
     assert outputs["cache_from"] == [-1] * 4
 
 
+def test_flags_past_a_rows_tokens_commit_none_of_them(
+    kernel: ModuleType,
+) -> None:
+    # A verification of two tokens laid over four logits rows (a stride
+    # wider than its count), whose function states flags that are no 0/1
+    # prefix: values other than one, and flags set on the logits rows past
+    # its tokens. The row commits its two tokens and no position past them:
+    # a flag counts a position, not its value, and only the row's own.
+    fields = [1, 0, 2, 2, 0, NONE]
+    step = Step(
+        rows=[fields],
+        sampled=[[0, 4, 1]],
+        tokens=[11, 12, 13, 14],
+        positions=[40, 41],
+        drawn=[41, 42],
+        parents=[-1, 0],
+        commit=[7, 3, 1, 1],
+    )
+    progress = Progress.blank(2, step.width, step.vocabulary)
+    after, outputs = run(kernel, step, progress, block=4)
+
+    assert outputs["committed"] == [2]
+    assert after.lengths[1] == progress.lengths[1] + 2
+    # The slot continues after its last token, from the token chosen there.
+    assert after.logical[1] == 42
+    assert after.future[1][0] == 12
+    assert check(kernel, step, slots=2) == outputs
+
+
 def test_a_staged_row_commits_its_chunk_and_samples_after_it(
     kernel: ModuleType,
 ) -> None:
