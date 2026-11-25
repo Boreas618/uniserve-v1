@@ -214,3 +214,48 @@ fn a_change_of_numerics_maps_no_block_computed_before_it() {
         .expect("a prefill of the request");
     assert_eq!(crate::harness::row_positions(&first, again)[0], 0);
 }
+
+/// Requests that map another request's prompt blocks while those blocks' commits are still on
+/// their way to the buffer pool wait to pin them. A change of the numerics at that moment
+/// preempts every request, which gives back every position it holds: its waiting pins go with
+/// them, so none maps the old blocks into its slot after the release, and each request resumes,
+/// computes its record again under the new numerics and runs to its end (the fake device checks
+/// that no batch writes a position its slot holds read-only).
+#[test]
+fn a_change_of_numerics_drops_the_pins_a_preempted_request_waited_to_make() {
+    let mut harness = Deployment::tokens().build();
+    let first = harness.submit(token(1, 13, 30));
+    harness.run_until(60, |harness| !harness.tokens(first).is_empty());
+    // The commits' answers are withheld: the later requests' maps of the first one's blocks
+    // wait for them.
+    harness
+        .pool
+        .withhold(|request, _| matches!(request, Request::Commit { .. }));
+    let ids = [
+        first,
+        harness.submit(sharing(2, 1, 13, 30)),
+        harness.submit(sharing(3, 1, 13, 30)),
+    ];
+    harness.step();
+
+    let (reply, replied): (_, Receiver<()>) = bounded(1);
+    harness.apply(Message::Pause(reply));
+    harness.run_until(40, |_| !replied.is_empty());
+    let (reply, renumbered) = bounded(1);
+    let changed = engine::batch::Numerics(storage::key::Digest::new(b"other numerics").key());
+    harness.apply(Message::Numerics(changed, reply));
+    renumbered.try_recv().unwrap();
+    harness.pool.release();
+    harness.apply(Message::Resume);
+    harness.settle(400);
+
+    for id in ids {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(id).len(), 30);
+    }
+    assert_eq!(harness.failure(), None);
+}
