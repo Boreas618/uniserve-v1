@@ -846,6 +846,41 @@ impl Serving {
         }
     }
 
+    /// The pool listed the shared blocks it holds in a group for a continuation waiting for
+    /// them ([`List`]): `Contexts` learns each block its catalogue does not know, under the
+    /// stated digest, context and form of the declaration version in effect (`Learned`; a block
+    /// it knows, or an identity it knows, changes nothing), and the request is admitted then (or
+    /// waits for the host tier's blocks that would let it start deeper).
+    fn listed(&mut self, listed: Listed)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let Listed { request, group, blocks } = listed;
+        let mut blocks = blocks;
+        while blocks.len() > 0
+            invariant
+                self.spec_inv(),
+            decreases blocks@.len(),
+        {
+            let (block, digest, ctx, form) = match blocks.pop() {
+                Some(b) => b,
+                None => break,
+            };
+            let key = BlockKey::stated(self.contexts.ver, ctx, form, digest);
+            let ghost before = *self;
+            self.contexts.take(CtxInput::Learned { group: group as usize, block, key });
+            let mut none: Vec<(usize, usize)> = Vec::new();
+            let _ = self.drain_contexts(0, 0, group, 0, &mut none);
+            proof {
+                reveal(spec_learned);
+                lemma_same_links(before, *self, Set::empty());
+            }
+        }
+        self.resume(request);
+    }
+
     fn reclaim(&mut self, block: usize)
         requires
             old(self).spec_inv(),
@@ -5641,6 +5676,7 @@ impl Serving {
             salt,
             skip_reading_prefix_cache,
             no_write,
+            continues,
             import,
         } = arrival;
         // An import names positions of the prompt.
@@ -5700,9 +5736,18 @@ impl Serving {
         // Blocks of the host tier would let it start deeper: it waits, holding no position,
         // until the pool loaded them ([`Load`]). A request that imports its prompt's positions
         // takes them from the host that computed them instead.
+        // A continuation of a record another engine computed waits, holding no position, for
+        // the blocks the pool holds in its group: that engine published them through its own
+        // catalogue, which this one never learned.
+        if continues && !skip_reading_prefix_cache && import.is_none() {
+            let list = Output::List(List { request, slot, group: home });
+            self.arrive_waiting(request, slot, home, prompt, seed, stop, params, list, Ghost(pre));
+            return;
+        }
         let digests = self.contexts.tier_hits(slot);
         if digests.len() > 0 && import.is_none() {
-            self.arrive_loading(request, slot, home, prompt, seed, stop, params, digests, Ghost(pre));
+            let load = Output::Load(Load { request, slot, group: home, digests });
+            self.arrive_waiting(request, slot, home, prompt, seed, stop, params, load, Ghost(pre));
             return;
         }
 
@@ -5842,7 +5887,7 @@ impl Serving {
     /// admits its record, which is not mounted and reaches no position, the backend's execution
     /// cache takes its parameters ([`Admit`]), and the pool is asked to load the blocks
     /// ([`Load`]). It is admitted in `Contexts` once they are loaded ([`Load::loaded`]).
-    fn arrive_loading(
+    fn arrive_waiting(
         &mut self,
         request: RequestId,
         slot: usize,
@@ -5851,7 +5896,7 @@ impl Serving {
         seed: u64,
         stop: Stop,
         params: Vec<u8>,
-        digests: Vec<Key>,
+        asked: Output,
         Ghost(pre): Ghost<Serving>,
     )
         requires
@@ -5916,7 +5961,7 @@ impl Serving {
         }));
         let _ = self.ids.insert(request, slot);
         self.emit(Output::Admit(Admit { request, params }));
-        self.emit(Output::Load(Load { request, slot, group: home, digests }));
+        self.emit(asked);
         proof {
             let r = self.requests.records_spec()[request];
             let c = self.contexts.reqs@[slot as int];
@@ -5949,6 +5994,7 @@ impl Machine for Serving {
     fn take(&mut self, input: Input) {
         match input {
             Input::Arrived(arrival) => self.arrive(arrival),
+            Input::Listed(listed) => self.listed(listed),
             Input::Lend { request } => self.lend(request),
             Input::Lent(lent) => self.lent(lent),
             Input::Imported(imported) => self.imported(imported),

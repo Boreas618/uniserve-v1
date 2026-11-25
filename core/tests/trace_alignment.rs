@@ -4895,6 +4895,7 @@ fn serve_mixed_load(seed: u64) -> Vec<String> {
                 salt: Vec::new(),
                 skip_reading_prefix_cache: false,
                 no_write: false,
+                continues: false,
                 import: None,
             }));
             next_id += 1;

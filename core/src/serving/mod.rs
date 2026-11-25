@@ -17,6 +17,12 @@
 //!   record, which reaches the cached prefix with no step. The backend's execution cache takes
 //!   the request's immutable parameters ([`Admit`]), and the model is asked what the request
 //!   computes next ([`Next`]).
+//! - **A continuation** ([`Arrival::continues`]): a request that continues a record another
+//!   engine computed (a migrated request) may find its blocks in the pool though its group's
+//!   catalogue never learned them: it waits, holding no position, while the pool lists the
+//!   shared blocks it holds in the group ([`List`]); `Contexts` learns each ([`List::listed`]),
+//!   and the request is admitted then, mapping the deepest prefix they reach, a tail its
+//!   predecessor kept included.
 //! - **Inputs** ([`Arrival::inputs`]): an input of the prompt (an image) takes rows of the
 //!   record, one position each ([`Placeholder`]); the record's tokens there are the placeholder
 //!   its text stands at them. The keys of the blocks holding its rows cover its digest and the
@@ -143,7 +149,7 @@ use vstd::prelude::*;
 use crate::collections::{DenseMap, FifoQueue};
 pub use crate::contexts::Placeholder;
 use crate::contexts::{
-    BlockKey, ContextDecl, Contexts, Input as CtxInput, Output as CtxOutput, RequestState,
+    BlockKey, ContextDecl, Contexts, Input as CtxInput, KeyForm, Output as CtxOutput, RequestState,
 };
 use crate::fault::{Fault, GroupId, RequestId};
 use crate::key::Key;
@@ -189,6 +195,12 @@ pub struct Arrival {
     /// commits publish no block and take no snapshot, and the blocks they fill stay its own; it
     /// still maps what the cache holds unless it also skips reading it.
     pub no_write: bool,
+    /// The request continues a record another engine computed: its prompt holds the tokens a
+    /// migrated request generated there (a drain, the loss of its engine). The blocks that
+    /// engine published in the pool are ones the group's catalogue may not know, so the pool is
+    /// asked for the blocks it holds in the group ([`List`]) and the request is admitted once
+    /// they are known ([`List::listed`]), at the deepest prefix they reach.
+    pub continues: bool,
     /// P/D disaggregation: another host (a prefill host) computed the prompt's positions
     /// `[0, through)` (`through` at most the prompt's length) and lends them ([`Lend`]). The
     /// request imports the positions past the prefix it maps as one step that host computed
@@ -422,6 +434,7 @@ pub enum Input {
     Lend { request: RequestId },
     Lent(Lent),
     Imported(Imported),
+    Listed(Listed),
 }
 
 /// The execution-cache entry of a request: inserted by consuming it.
@@ -520,6 +533,26 @@ pub struct Load {
     digests: Vec<Key>,
 }
 
+/// A request waits for the group's catalogue to learn the shared blocks the pool holds there
+/// ([`Arrival::continues`]): the pool lists them, and [`List::listed`] states each with its
+/// identity, context and key form; the request is admitted then. Until then it holds no
+/// position and its client is told nothing.
+#[derive(Debug, PartialEq, Eq)]
+pub struct List {
+    request: RequestId,
+    slot: usize,
+    group: GroupId,
+}
+
+/// The shared blocks the pool holds in a group, as a [`List`] asked: `(identity, digest,
+/// context, form)` each. Only [`List::listed`] constructs one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Listed {
+    request: RequestId,
+    group: GroupId,
+    blocks: Vec<(usize, Key, usize, KeyForm)>,
+}
+
 /// Load the host tier's blocks under `digests` into `group`, with no request waiting for them.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Prefetch {
@@ -601,6 +634,7 @@ pub enum Output {
     Emit(Emit),
     Forget(Forget),
     Load(Load),
+    List(List),
     Prefetch(Prefetch),
     Store(Store),
     Lend(Lend),
@@ -955,6 +989,28 @@ impl Load {
     /// order; a digest with no identity was not loaded.
     pub fn loaded(self, ids: Vec<usize>) -> Input {
         Input::Loaded(Loaded { request: Some(self.request), group: self.group, blocks: bind_ids(self.digests, ids) })
+    }
+}
+
+impl List {
+    pub fn request(&self) -> RequestId {
+        self.request
+    }
+
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+
+    /// The group whose shared blocks the pool lists.
+    pub fn group(&self) -> GroupId {
+        self.group
+    }
+
+    /// The pool holds the shared blocks `blocks` in the group: `(identity, digest, context,
+    /// form)` each, the identity the backend names the block by in [`Reclaim`] and [`Publish`]'s
+    /// answers.
+    pub fn listed(self, blocks: Vec<(usize, Key, usize, KeyForm)>) -> Input {
+        Input::Listed(Listed { request: self.request, group: self.group, blocks })
     }
 }
 
