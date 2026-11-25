@@ -802,7 +802,7 @@ impl Carry<'_> {
             }
             output => match self.outstanding.take(output) {
                 Ok((queue, completion)) => (queue, RequestId(0), completion),
-                Err(output) => return Some(output),
+                Err(output) => return Some(*output),
             },
         };
         if let Some(served) = self.queues.get_mut(&queue) {

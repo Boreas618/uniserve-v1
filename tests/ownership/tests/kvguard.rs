@@ -15,7 +15,7 @@ use evoserve_core::contexts::{ContextDecl, Contexts, Input as ContextInput, Kind
 use evoserve_core::serving::{Input as ServingInput, Output as ServingOutput};
 use evoserve_core::storage::{Cause, Completion, Medium, OwnerId, Request};
 use support::{
-    BLOCK, KV, Pool, answer_next, arrive, context_state, decide, finish, key, launches,
+    Answering, BLOCK, KV, Pool, answer_next, arrive, context_state, decide, finish, key, launches,
     mapped_prefix, place, publish, serving, settled, step,
 };
 
@@ -156,7 +156,7 @@ fn b11_releasing_a_cached_block_ends_only_the_owner_s_reference() {
     let mut pool = Pool::new();
     pool.attach(1);
     pool.attach(2);
-    pool.allocate(1, 0, 1);
+    pool.allocate(1, 1);
     assert_eq!(pool.commit(1, 0, 7), Some(Completion::Committed));
     let pinned = pool.ask(Request::Pin {
         owner: OwnerId(2),
@@ -171,18 +171,11 @@ fn b11_releasing_a_cached_block_ends_only_the_owner_s_reference() {
 
     assert_eq!(pool.release(1, 0, 1), Some(Completion::Done));
 
-    // Three units are free; a fourth block is not to be had, since the cached block stays held.
-    let all = Request::Allocate {
-        owner: OwnerId(1),
-        class: KV,
-        at: 0,
-        count: 4,
-        units: 0,
-    };
+    // Three pages are free; a fourth block is not to be had, since the cached block stays held.
     assert_eq!(
-        pool.ask(all),
-        Some(Completion::Full {
-            region: support::UNITS
+        pool.grow(1, 4),
+        Some(Completion::Shortage {
+            owner: Some(OwnerId(1))
         })
     );
     let pinned = pool.ask(Request::Pin {
@@ -197,24 +190,35 @@ fn b11_releasing_a_cached_block_ends_only_the_owner_s_reference() {
     );
 }
 
-/// B12: a request's new block placed at a position its table already maps, so that one physical
-/// block is named twice. An allocation at an occupied position is refused.
+/// B12: a request's new block placed at a position its table already maps, or on a page another
+/// block holds, so that one physical block is named twice. A step names positions, not blocks:
+/// growing through positions the owner holds places no block again. An allocator that answers
+/// the offset of a page the arena holds is refused it, and the block finds no room.
 #[test]
-fn b12_an_allocation_at_a_position_the_owner_holds_is_refused() {
+fn b12_a_block_is_never_placed_where_a_block_is_held() {
     let mut pool = Pool::new();
     pool.attach(1);
-    pool.allocate(1, 0, 2);
+    pool.attach(2);
+    pool.allocate(1, 2);
     let before = pool.observed();
 
-    let aliased = Request::Allocate {
+    let again = Completion::Place {
         owner: OwnerId(1),
-        class: KV,
-        at: 1,
-        count: 1,
-        units: 0,
+        through: 2 * support::POSITIONS,
+        blocks: Vec::new(),
     };
-    assert_eq!(pool.ask(aliased), refused(Cause::Position));
+    assert_eq!(pool.grow(1, 2), Some(again));
+    assert_eq!(pool.observed(), before);
 
+    pool.answering = Answering::Alias;
+    let aliased = pool.grow(2, 1);
+    assert_eq!(
+        aliased,
+        Some(Completion::Shortage {
+            owner: Some(OwnerId(2))
+        })
+    );
+    assert!(pool.refused > 0, "the aliasing offsets were taken");
     assert_eq!(pool.observed(), before);
 }
 
@@ -224,7 +228,7 @@ fn b12_an_allocation_at_a_position_the_owner_holds_is_refused() {
 fn b16_a_second_release_of_a_block_is_refused() {
     let mut pool = Pool::new();
     pool.attach(1);
-    pool.allocate(1, 0, 2);
+    pool.allocate(1, 2);
     assert_eq!(pool.release(1, 0, 1), Some(Completion::Done));
     let before = pool.observed();
 
@@ -240,7 +244,7 @@ fn b17_eviction_leaves_a_held_block_in_place() {
     let mut pool = Pool::new();
     pool.attach(1);
     pool.attach(2);
-    pool.allocate(1, 0, 1);
+    pool.allocate(1, 1);
     assert_eq!(pool.commit(1, 0, 7), Some(Completion::Committed));
     let pinned = pool.ask(Request::Pin {
         owner: OwnerId(2),
@@ -266,7 +270,7 @@ fn b17_eviction_leaves_a_held_block_in_place() {
 fn b21_an_owner_a_load_still_writes_is_not_lent() {
     let mut pool = Pool::new();
     pool.attach(1);
-    pool.allocate(1, 0, 1);
+    pool.allocate(1, 1);
     assert_eq!(pool.commit(1, 0, 7), Some(Completion::Committed));
     let store = pool.submit(Request::Store {
         group: support::GROUP,
@@ -330,7 +334,7 @@ fn b21_an_owner_a_load_still_writes_is_not_lent() {
 fn b23_a_release_past_the_owner_s_blocks_is_refused() {
     let mut pool = Pool::new();
     pool.attach(1);
-    pool.allocate(1, 0, 1);
+    pool.allocate(1, 1);
     let before = pool.observed();
 
     assert_eq!(pool.release(1, u32::MAX, 1), refused(Cause::Position));

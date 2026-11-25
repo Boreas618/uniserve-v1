@@ -235,37 +235,50 @@ impl Scheduler {
     }
 
     /// The next completion of a request, within the tests' patience. What the pool asks the
-    /// queue pair's allocator meanwhile is answered as the scheduler answers it: each page by
-    /// [`FirstFit`], no move asked on the allocator's own, and the places freed taken back.
+    /// queue pair's allocator meanwhile is answered as the scheduler answers it ([`Self::serve`]).
     pub(crate) fn next(&mut self) -> (RequestId, Completion) {
         loop {
-            match self.receive() {
-                (
-                    RequestId(0),
-                    Completion::Ask {
-                        question,
-                        migrate,
-                        demands,
-                        held,
-                    },
-                ) => {
-                    if let Some(held) = held {
-                        assert!(held.is_empty(), "the arenas hold {held:?} before a question");
-                    }
-                    let offsets = if migrate {
-                        Vec::new()
-                    } else {
-                        self.allocator.allocate(&demands)
-                    };
-                    self.submit(Request::Answer {
-                        question,
-                        offsets,
-                        moves: Vec::new(),
-                    });
-                }
-                (RequestId(0), Completion::Freed { pages }) => self.allocator.free(&pages),
-                completion => return completion,
+            let received = self.receive();
+            if let Some(completion) = self.serve(received) {
+                return completion;
             }
+        }
+    }
+
+    /// Serves `received` when the pool addressed it to the allocator: each page asked for is
+    /// placed by [`FirstFit`], no move is asked on the allocator's own, and the places freed
+    /// are taken back. A completion of a request is returned.
+    fn serve(&mut self, received: (RequestId, Completion)) -> Option<(RequestId, Completion)> {
+        match received {
+            (
+                RequestId(0),
+                Completion::Ask {
+                    question,
+                    migrate,
+                    demands,
+                    held,
+                },
+            ) => {
+                if let Some(held) = held {
+                    assert!(held.is_empty(), "the arenas hold {held:?} before a question");
+                }
+                let offsets = if migrate {
+                    Vec::new()
+                } else {
+                    self.allocator.allocate(&demands)
+                };
+                self.submit(Request::Answer {
+                    question,
+                    offsets,
+                    moves: Vec::new(),
+                });
+                None
+            }
+            (RequestId(0), Completion::Freed { pages }) => {
+                self.allocator.free(&pages);
+                None
+            }
+            completion => Some(completion),
         }
     }
 
