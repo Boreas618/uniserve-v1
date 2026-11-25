@@ -1296,9 +1296,11 @@ impl Scheduler {
         }) {
             block.4 = Some(identity);
         }
-        // The maps that waited for this block's commit are pinned now; then every `Publish` whose
-        // commits are all answered learns its blocks' identities.
+        // The maps that waited for this block's commit are pinned now, and a migration that
+        // waited for its owner's commits leaves; then every `Publish` whose commits are all
+        // answered learns its blocks' identities.
         self.pin_committed();
+        self.send_migrations();
         while let Some(position) = self.publishing.iter().position(|waiting| {
             waiting.blocks.iter().all(|block| block.4.is_some())
         }) {
@@ -1434,6 +1436,30 @@ impl Scheduler {
         if let Some(entry) = self.cache.get_mut(&request) {
             entry.unanswered += 1;
         }
+    }
+
+    /// Whether a `Commit` of `owner` waits for the pool's answer.
+    fn commits_pending(&self, owner: OwnerId) -> bool {
+        self.publishing
+            .iter()
+            .flat_map(|waiting| &waiting.blocks)
+            .any(|block| block.0 == owner && block.4.is_none())
+    }
+
+    /// Sends each held migration terminal whose owner's commits have all completed.
+    fn send_migrations(&mut self) {
+        let ready: Vec<RequestId> = self
+            .migrations
+            .iter()
+            .filter(|(_, (owner, _))| !self.commits_pending(*owner))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ready {
+            if let Some((_, terminal)) = self.migrations.remove(&id) {
+                self.send_event(id, terminal);
+            }
+        }
+        self.respond_to_drain();
     }
 
     /// Whether a block published under `key` waits for the pool's answer to its `Commit`.
@@ -2676,6 +2702,13 @@ impl Scheduler {
         let chosen = entry.terminal.take();
         self.send_tokens(id);
 
+        // The owner whose commits a migration's terminal waits for, if any are on their way.
+        let committing = self
+            .cache
+            .get(&id)
+            .and_then(|entry| entry.owner)
+            .map(|(owner, _)| owner)
+            .filter(|owner| self.commits_pending(*owner));
         let Some(entry) = self.cache.get_mut(&id) else {
             return;
         };
@@ -2720,7 +2753,16 @@ impl Scheduler {
                     .draining
                     .as_ref()
                     .map_or(proto::request::MigrationCause::Drain, |drain| drain.cause);
-                terminals.push(super::types::migratable(cause));
+                let terminal = super::types::migratable(cause);
+                // A commit reaches the pool once the groups that wrote its block stamp it: a
+                // terminal sent before would let the engine that serves next look the request's
+                // blocks up before they are published. It waits for the owner's commits.
+                match committing {
+                    Some(owner) => {
+                        self.migrations.insert(id, (owner, terminal));
+                    }
+                    None => terminals.push(terminal),
+                }
             }
             // The request's positions were lent to the replica that continues it, which the
             // migratable event names.
