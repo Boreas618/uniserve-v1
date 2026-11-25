@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU32;
 
 use super::*;
-use crate::contexts::Kind;
+use crate::contexts::{Kind, KeyForm};
 use crate::decision::{Candidates, Pick};
 use crate::machine::{Machine, drain};
 
@@ -78,6 +78,7 @@ fn arrive_salted(
         salt: salt.to_vec(),
         skip_reading_prefix_cache: false,
         no_write: false,
+        continues: false,
         import: None,
     }));
     settled(s)
@@ -523,6 +524,7 @@ fn an_arrival_the_core_cannot_serve_is_refused() {
             salt: Vec::new(),
             skip_reading_prefix_cache: false,
             no_write: false,
+            continues: false,
             import: None,
         }));
         let out = settled(&mut s);
@@ -873,6 +875,7 @@ fn computed_on(s: &mut Serving, request: RequestId, home: GroupId, prompt: &[Tok
         salt: Vec::new(),
         skip_reading_prefix_cache: false,
         no_write: false,
+        continues: false,
         import: None,
     }));
     let out = settled(s);
@@ -1106,6 +1109,93 @@ fn a_drained_scheduler_evicts_its_requests_at_the_deadline() {
     assert!(contains(&out, |o| matches!(o, Output::Admit(a) if a.request() == 9)));
 }
 
+/// A request a drain evicts while its committed positions end inside a block keeps that block
+/// as a tail beside the full blocks it published; another engine's machine, whose catalogue
+/// knows none of them, admits the request's continuation only once the pool listed the blocks
+/// of its group, and then maps the full blocks and clones the tail, computing only the token the
+/// first life sampled last.
+#[test]
+fn a_continuation_learns_the_pools_blocks_and_clones_its_predecessors_tail() {
+    let mut first = serving(2);
+    let out = arrive(&mut first, 7, &[1, 2, 3, 4, 5, 6, 7, 8, 9], 8);
+    let _ = answer_next(&mut first, out, 9);
+    let out = decide(&mut first, &[(7, 9)]);
+    let mut out = place(&mut first, out);
+    let launch = launches(&mut out).pop_front().expect("the prompt launches");
+    let out = finish(&mut first, launch, &[&[10]]);
+    let mut keys: Vec<(usize, Key, KeyForm)> = Vec::new();
+    let mut published = |outputs: &[Output]| {
+        for output in outputs {
+            if let Output::Publish(publish) = output {
+                for (_, index, key) in publish.blocks() {
+                    keys.push((*index, key.digest, key.form));
+                }
+            }
+        }
+    };
+    published(&out);
+
+    // Nine positions: blocks 0 and 1 published as they filled, block 2 holding one position,
+    // which the drain's eviction keeps as a tail.
+    first.take(Input::Drain { deadline: Some(0) });
+    let out = settled(&mut first);
+    assert!(contains(&out, |o| matches!(o, Output::Publish(p) if p.tokens() == Some(1))));
+    published(&out);
+    assert_eq!(
+        keys.iter().map(|(index, _, form)| (*index, *form)).collect::<Vec<_>>(),
+        [(0, KeyForm::Prefix), (1, KeyForm::Prefix), (2, KeyForm::Tail)]
+    );
+
+    // The continuation holds the prompt and the token the first life generated.
+    let mut next = serving(2);
+    next.take(Input::Arrived(Arrival {
+        request: 7,
+        prompt: (1..=10).collect(),
+        seed: 0,
+        stop: stop(7),
+        home: 0,
+        params: vec![7],
+        inputs: Vec::new(),
+        salt: Vec::new(),
+        skip_reading_prefix_cache: false,
+        no_write: false,
+        continues: true,
+        import: None,
+    }));
+    let out = settled(&mut next);
+    assert!(!contains(&out, |o| matches!(o, Output::Map(_) | Output::Next(_))));
+    let list = out
+        .into_iter()
+        .find_map(|o| match o {
+            Output::List(list) => Some(list),
+            _ => None,
+        })
+        .expect("the continuation asks for the group's blocks");
+
+    let blocks = keys
+        .iter()
+        .enumerate()
+        .map(|(id, (_, digest, form))| (id, *digest, 0, *form))
+        .collect();
+    next.take(list.listed(blocks));
+    let out = settled(&mut next);
+    let map = out
+        .iter()
+        .find_map(|o| match o {
+            Output::Map(map) => Some(map),
+            _ => None,
+        })
+        .expect("the continuation is admitted");
+    assert_eq!(map.prefix(), 9);
+    assert_eq!(map.blocks(), &vec![(0, 0, keys[0].1), (0, 1, keys[1].1)]);
+    assert_eq!(map.cloned(), &vec![(0, 2, keys[2].1)]);
+    let view = out.iter().find_map(|o| match o {
+        Output::Next(next) => Some(next.view()),
+        _ => None,
+    });
+    assert_eq!(view.map(|v| v.computed), Some(9));
+}
+
 /// A serving machine whose model declares a context keyed by prefix (`kv`) and one keyed by
 /// content that its encoder writes (`rows`), as a vision-language model does.
 fn multimodal() -> Serving {
@@ -1157,6 +1247,7 @@ fn arrive_with(s: &mut Serving, request: RequestId, inputs: Vec<Placeholder>) ->
         salt: Vec::new(),
         skip_reading_prefix_cache: false,
         no_write: false,
+        continues: false,
         import: None,
     }));
     settled(s)
@@ -1369,6 +1460,7 @@ fn arrive_importing(
         salt: Vec::new(),
         skip_reading_prefix_cache: false,
         no_write: false,
+        continues: false,
         import: Some(through),
     }));
     settled(s)
@@ -1579,6 +1671,7 @@ fn a_request_that_writes_nothing_publishes_nothing() {
             salt: Vec::new(),
             skip_reading_prefix_cache: false,
             no_write,
+            continues: false,
             import: None,
         }));
         let out = settled(&mut s);
