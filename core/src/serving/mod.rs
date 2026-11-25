@@ -459,17 +459,22 @@ pub struct Launch {
     rows: Vec<LaunchRow>,
 }
 
-/// Blocks a committed step filled, to be published under their keys (read-only shared blocks).
+/// Blocks a committed step filled, to be published under their keys (read-only shared blocks);
+/// or the tails a request that leaves while it runs keeps, each holding its first `tokens`
+/// positions.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Publish {
     request: RequestId,
     slot: usize,
     group: GroupId,
     blocks: Vec<(usize, usize, BlockKey)>,
+    tokens: Option<usize>,
 }
 
 /// Shared blocks a request's table maps: `(context, index, digest)`, and the overwritten contexts
-/// whose live value is copied from the snapshot at the request's committed prefix.
+/// whose live value is copied from the snapshot at the request's committed prefix. An admission
+/// that continues from tails also names, per context, the private block it fills with a copy of
+/// the tail under a digest (`cloned`): the request's positions there up to its prefix.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Map {
     request: RequestId,
@@ -478,6 +483,7 @@ pub struct Map {
     prefix: usize,
     blocks: Vec<(usize, usize, Key)>,
     live: Vec<usize>,
+    cloned: Vec<(usize, usize, Key)>,
 }
 
 /// A request changes groups: the pool copies every private cell of the request's table from
@@ -711,6 +717,12 @@ impl Publish {
         &self.blocks
     }
 
+    /// The positions each block holds when it is a tail (fewer than a block); `None` for the full
+    /// blocks and snapshots a committed step fills.
+    pub fn tokens(&self) -> Option<usize> {
+        self.tokens
+    }
+
     /// The pool published the blocks under the identities `ids`, one per block in order; a block
     /// with no identity was not published.
     pub fn learned(self, ids: Vec<usize>) -> Input {
@@ -764,6 +776,12 @@ impl Map {
 
     pub fn live(&self) -> &Vec<usize> {
         &self.live
+    }
+
+    /// `(context, index, digest)` of each private block an admission fills with a copy of the
+    /// tail under the digest: the pool clones the tail into the request's pages there.
+    pub fn cloned(&self) -> &Vec<(usize, usize, Key)> {
+        &self.cloned
     }
 }
 
