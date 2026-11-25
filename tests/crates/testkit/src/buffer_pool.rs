@@ -3,8 +3,7 @@
 //!
 //! [`InProcessPool::open`] opens an engine epoch's session as the Storage Server does: the pool
 //! admits the layout, and each scheduler gets a queue pair whose registers hold the `completed`
-//! word of each of its groups, in the order the scheduler lists them, then the three capacity
-//! words of every region its groups and the classes name, by the region's number. The engine's
+//! word of each of its groups, in the order the scheduler lists them. The engine's
 //! end of each queue pair is returned for its scheduler. Each [`InProcessPool::turn`] is one turn
 //! of the server's thread:
 //!
@@ -17,18 +16,17 @@
 //! 4. the pool is told the host's monotonic clock ([`runtime::monotonic_nanos`]), which a
 //!    task's deadline is stated in;
 //! 5. the completions that are due are written, in order, as far as each completion queue has
-//!    room, the rest staying in order for the next turn;
-//! 6. each region's capacity words are written as the pool states them.
+//!    room, the rest staying in order for the next turn.
 //!
 //! The fake executor of each queue pair is told each request the pool takes and each completion
 //! it writes, which is how it checks what the scheduler hands it ([`crate::executor`]).
 //!
 //! The knobs: completions delayed by a number of turns, reordered, withheld until released; the
-//! pool stopped, so that it takes nothing, writes nothing and a submission queue fills; capacity
-//! words set by the case; tasks that fail; requests refused for a cause the case names. The
+//! pool stopped, so that it takes nothing, writes nothing and a submission queue fills; tasks
+//! that fail; requests refused for a cause the case names. The
 //! records: every request taken and every completion written, in order.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
 
 use storage::runtime::{self, Cause, Completion, GroupId, Open, Opened, Registers, Request};
@@ -59,8 +57,6 @@ struct Served {
     executor: FakeExecutor,
     /// Per group of the scheduler, its id and the register of its `completed` word.
     completed: Vec<(GroupId, usize)>,
-    /// Per region the scheduler uses, its number and the register of its first capacity word.
-    capacity: Vec<(u8, usize)>,
     /// Completion records that found no room, in order.
     pending: VecDeque<Vec<u8>>,
 }
@@ -78,7 +74,6 @@ pub struct InProcessPool {
     withhold: Option<Withhold>,
     refuse: Option<Refuse>,
     stopped: bool,
-    capacity: HashMap<u8, (u32, u32, u32)>,
     fail_tasks: bool,
     /// The keys the remote store holds, with the tokens of each.
     remote: HashMap<Key, u16>,
@@ -106,7 +101,6 @@ impl InProcessPool {
             withhold: None,
             refuse: None,
             stopped: false,
-            capacity: HashMap::new(),
             fail_tasks: false,
             remote: HashMap::new(),
             requests: HashMap::new(),
@@ -140,7 +134,7 @@ impl InProcessPool {
         let regions = self.pool.admit(client, layout)?;
         self.next_client += 1;
 
-        let made = self.queue_pairs(client, layout, &regions, executors);
+        let made = self.queue_pairs(client, layout, executors);
         let (served, ends, registers) = match made {
             Ok(made) => made,
             Err(error) => {
@@ -176,36 +170,12 @@ impl InProcessPool {
         &self,
         client: ClientId,
         layout: &Open,
-        regions: &[(u8, u32)],
         executors: Vec<FakeExecutor>,
     ) -> storage::Result<(Vec<Served>, Vec<QueuePair>, Vec<Registers>)> {
-        let number = |index: u8| regions.get(usize::from(index)).map(|(number, _)| *number);
-        let hosts: BTreeSet<u8> = layout
-            .classes
-            .iter()
-            .filter_map(|class| class.host.and_then(|(region, _)| number(region)))
-            .collect();
-
         let (mut served, mut ends, mut registers) = (Vec::new(), Vec::new(), Vec::new());
         for (index, (groups, executor)) in layout.schedulers.iter().zip(executors).enumerate() {
-            // The regions the scheduler uses: its groups' and every class's host region.
-            let mut used = hosts.clone();
-            for group in layout
-                .groups
-                .iter()
-                .filter(|group| groups.contains(&group.id))
-            {
-                let named = group.regions.iter().flatten().chain([&group.slots]);
-                used.extend(named.filter_map(|region| number(*region)));
-            }
             let completed: Vec<u32> = (0..groups.len() as u32).collect();
-            let capacity: Vec<(u8, u32)> = used
-                .iter()
-                .enumerate()
-                .map(|(order, region)| (*region, groups.len() as u32 + 3 * order as u32))
-                .collect();
-
-            let pair = QueuePair::create(self.ring_bytes, groups.len() + 3 * used.len())?;
+            let pair = QueuePair::create(self.ring_bytes, groups.len())?;
             ends.push(QueuePair::open(pair.duplicate()?, true)?);
             served.push(Served {
                 queue: (client, index as u16),
@@ -216,16 +186,9 @@ impl InProcessPool {
                     .zip(0..)
                     .map(|(group, at)| (*group, at))
                     .collect(),
-                capacity: capacity
-                    .iter()
-                    .map(|(region, at)| (*region, *at as usize))
-                    .collect(),
                 pending: VecDeque::new(),
             });
-            registers.push(Registers {
-                completed,
-                capacity,
-            });
+            registers.push(Registers { completed });
         }
         Ok((served, ends, registers))
     }
@@ -298,26 +261,6 @@ impl InProcessPool {
         }
         self.write();
 
-        // 6. The capacity words, and the scheduler's doorbell when they changed, as the server's
-        // thread rings it.
-        for served in &self.queues {
-            let mut changed = false;
-            for &(region, register) in &served.capacity {
-                let words = self
-                    .capacity
-                    .get(&region)
-                    .copied()
-                    .unwrap_or_else(|| self.pool.capacity(served.queue, region));
-                let (available, retiring, evictable) = words;
-                for (offset, word) in [available, retiring, evictable].into_iter().enumerate() {
-                    let register = served.pair.register(register + offset);
-                    changed |= register.swap(u64::from(word), Ordering::AcqRel) != u64::from(word);
-                }
-            }
-            if changed {
-                served.pair.notify_registers();
-            }
-        }
         Ok(())
     }
 
@@ -469,15 +412,6 @@ impl InProcessPool {
         self.stopped = stopped;
     }
 
-    /// Writes `words` (`available`, `retiring`, `evictable`) for the region numbered `region` in
-    /// every queue pair, or the pool's own again with `None`.
-    pub fn set_capacity(&mut self, region: u8, words: Option<(u32, u32, u32)>) {
-        match words {
-            Some(words) => self.capacity.insert(region, words),
-            None => self.capacity.remove(&region),
-        };
-    }
-
     /// Fails every later task: a transfer, a prefetch or a put copies nothing.
     pub fn fail_tasks(&mut self, fail: bool) {
         self.fail_tasks = fail;
@@ -534,7 +468,7 @@ mod tests {
     use engine::batch::{Batch, BatchId, Columns, Row, Rows, Shape, StepMode};
     use engine::executor::Executor;
     use engine::scheduler::Message;
-    use storage::runtime::{Class, Group, OwnerId, Region, Medium, VERSIONS};
+    use storage::runtime::{Class, Context, Group, Medium, OwnerId, Region, VERSIONS};
 
     use super::*;
 
@@ -588,6 +522,8 @@ mod tests {
                 host: Some((3, 1)),
                 tensors: [0; 32],
                 encoding: [0; 32],
+                context: Some(Context::Appended { positions: 4 }),
+                pages: vec![(64, 64)],
             }],
             trajectory: KV,
             groups: vec![group(A, "gpu 0", 1), group(B, "gpu 1", 2)],
@@ -648,23 +584,64 @@ mod tests {
             let mut read = self.read();
             assert_eq!(read.len(), 1, "{read:?}");
             let (id, completion) = read.remove(0);
-            if !matches!(completion, Completion::Done | Completion::Full { .. }) {
+            if !matches!(completion, Completion::Done) {
                 let id = runtime::RequestId(id);
-                self.fake.map(group, slot, id, request, completion.clone());
+                self.fake
+                    .map(group, slot, id, Some(request), completion.clone());
             }
             completion
         }
 
-        /// The capacity words of region `region`.
-        fn words(&self, region: u8) -> [u64; 3] {
-            let registers = &self.opened.registers[0];
-            let (_, first) = registers
-                .capacity
-                .iter()
-                .find(|(of, _)| *of == region)
-                .unwrap();
-            let first = *first as usize;
-            [0, 1, 2].map(|offset| self.engine.register(first + offset).load(Ordering::Acquire))
+        /// Grows `owner`'s KV context on `group` through `blocks` blocks of four positions,
+        /// answering the allocator's question the pool asks with consecutive places from
+        /// `first` on, and maps its `Place` under `slot`.
+        fn grow(
+            &mut self,
+            group: GroupId,
+            slot: u32,
+            owner: u64,
+            blocks: u32,
+            first: u64,
+        ) -> Completion {
+            let request = Request::Grow {
+                group,
+                stamp: 1,
+                items: vec![(OwnerId(owner), vec![(KV, blocks * 4)])],
+            };
+            assert!(self.submit(&request));
+            self.pool.turn().unwrap();
+            let mut read = self.read();
+            assert_eq!(read.len(), 1, "{read:?}");
+            let (number, asked) = read.remove(0);
+            assert_eq!(number, 0, "the pool asks its allocator under number 0");
+            let Completion::Ask {
+                question, demands, ..
+            } = asked
+            else {
+                panic!("the pool asked {asked:?}");
+            };
+            let offsets = (0..demands.len() as u64)
+                .map(|at| Some((first + at) * 64))
+                .collect();
+            assert!(self.submit(&Request::Answer {
+                question,
+                offsets,
+                moves: Vec::new(),
+            }));
+            let id = self.number - 1;
+            self.pool.turn().unwrap();
+            let mut read = self.read();
+            read.retain(|(number, _)| *number == id);
+            assert_eq!(read.len(), 1, "{read:?}");
+            let (_, completion) = read.remove(0);
+            self.fake.map(
+                group,
+                slot,
+                runtime::RequestId(id),
+                Some(request),
+                completion.clone(),
+            );
+            completion
         }
 
         /// The requests the fake returned in its next message, which must be stamped requests.
@@ -680,16 +657,6 @@ mod tests {
         Request::Attach {
             owner: OwnerId(owner),
             group,
-        }
-    }
-
-    fn allocate(owner: u64, count: u32) -> Request {
-        Request::Allocate {
-            owner: OwnerId(owner),
-            class: KV,
-            at: 0,
-            count,
-            units: 0,
         }
     }
 
@@ -728,20 +695,20 @@ mod tests {
     }
 
     #[test]
-    fn a_request_is_responded_to_at_the_next_turn_and_the_words_state_the_pool() {
+    fn a_request_is_responded_to_at_the_next_turn_and_a_grow_is_placed_where_the_allocator_answers()
+    {
         let mut bench = bench(4096);
-        assert_eq!(bench.words(UNITS), [0, 0, 0], "no turn wrote them yet");
         assert_eq!(
             bench.ask(A, 0, attach(1, A)),
             Completion::Attached { slot: 1 }
         );
-        assert_eq!(bench.words(UNITS), [8, 0, 0]);
 
-        let allocated = bench.ask(A, 1, allocate(1, 2));
-        assert!(matches!(allocated, Completion::Allocated { ref runs, .. } if runs.len() == 2));
-        assert_eq!(bench.words(UNITS), [6, 0, 0]);
-        assert_eq!(bench.pool.requests().len(), 2);
-        assert_eq!(bench.pool.completions().len(), 2);
+        let placed = bench.grow(A, 1, 1, 2, 0);
+        let Completion::Place { blocks, .. } = placed else {
+            panic!("the grow responded {placed:?}");
+        };
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1].2[0].offset, 64);
         assert!(
             bench.fake.violations().is_empty(),
             "{:?}",
@@ -809,21 +776,10 @@ mod tests {
     }
 
     #[test]
-    fn capacity_words_a_case_sets_replace_the_pools_until_it_unsets_them() {
-        let mut bench = bench(4096);
-        bench.pool.set_capacity(UNITS, Some((1, 2, 3)));
-        bench.pool.turn().unwrap();
-        assert_eq!(bench.words(UNITS), [1, 2, 3]);
-        bench.pool.set_capacity(UNITS, None);
-        bench.pool.turn().unwrap();
-        assert_eq!(bench.words(UNITS), [8, 0, 0]);
-    }
-
-    #[test]
     fn a_commit_takes_effect_once_the_groups_completed_word_passes_its_stamp() {
         let mut bench = bench(4096);
         bench.ask(A, 0, attach(1, A));
-        bench.ask(A, 1, allocate(1, 1));
+        bench.grow(A, 1, 1, 1, 0);
 
         // A batch writes the block and is still on the device when the commit is stamped.
         bench.fake.hold();
@@ -847,7 +803,7 @@ mod tests {
         bench.pool.turn().unwrap();
         let completed = bench.opened.registers[0].completed[0] as usize;
         assert_eq!(bench.engine.register(completed).load(Ordering::Acquire), 1);
-        assert_eq!(bench.read(), vec![(3, Completion::Committed)]);
+        assert_eq!(bench.read(), vec![(4, Completion::Committed)]);
         assert!(
             bench.fake.violations().is_empty(),
             "{:?}",
@@ -859,7 +815,7 @@ mod tests {
     fn an_import_runs_within_the_turn_ends_its_lend_and_a_failed_task_responds_failed() {
         let mut bench = bench(4096);
         bench.ask(A, 0, attach(1, A));
-        bench.ask(A, 1, allocate(1, 2));
+        bench.grow(A, 1, 1, 2, 0);
         let lend = Request::Lend {
             owner: OwnerId(1),
             lease: 60_000_000_000,
@@ -889,10 +845,10 @@ mod tests {
             trace: 0,
         };
         let imported = bench.ask(B, 1, import(2));
-        let Completion::Imported { runs, .. } = imported else {
+        let Completion::Imported { pages } = imported else {
             panic!("the import responded {imported:?}");
         };
-        assert_eq!(runs.len(), 2);
+        assert_eq!(pages.len(), 2);
         assert!(bench.fake.entries(B).values().all(|entry| entry.writable));
         assert!(
             bench.fake.violations().is_empty(),
@@ -932,16 +888,7 @@ mod tests {
         };
         assert!(bench.submit(&prefetch));
         bench.pool.turn().unwrap();
-        assert_eq!(
-            bench.read(),
-            vec![(
-                1,
-                Completion::Prefetched {
-                    found: 2,
-                    evicted: Vec::new()
-                }
-            )]
-        );
+        assert_eq!(bench.read(), vec![(1, Completion::Prefetched { found: 2 })]);
     }
 
     #[test]
