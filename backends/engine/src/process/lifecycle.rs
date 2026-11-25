@@ -256,6 +256,39 @@ pub(crate) fn prepare(
     Ok(generation)
 }
 
+/// What a `Prepare` of a newer update does with what an ended update left on the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stale {
+    /// The generation preparing or prepared is discarded, as a rollback discards it; the engine
+    /// is steady again.
+    Discard(u64),
+    /// The generation on trial is committed, as a commit commits it.
+    Commit,
+}
+
+/// A `Prepare` of update `next` while the engine still holds what update `in_flight` left: the
+/// daemon numbers its updates in increasing order and runs one at a time, so a newer update's
+/// prepare means the older update ended without this engine taking its last command (one that
+/// did not reach it). A generation preparing or prepared is discarded (`Stale::Discard`, the
+/// engine steady from here on). A generation on trial is committed (`Stale::Commit`, which the
+/// caller carries out): an update ends rolled back only once every node rolled back, exited or
+/// failed, and a node on trial whose rollback did not reach it is stopped, its rollback ending at
+/// its exit; so a living engine on trial that takes a newer prepare had its update committed.
+/// `None` when nothing is held, or the prepare is not of a newer update.
+pub(crate) fn superseded(update: &mut Update, in_flight: u64, next: u64) -> Option<Stale> {
+    if next <= in_flight {
+        return None;
+    }
+    match *update {
+        Update::Preparing(generation) | Update::Prepared(generation) => {
+            *update = Update::Steady;
+            Some(Stale::Discard(generation))
+        }
+        Update::Trial(_) => Some(Stale::Commit),
+        Update::Steady => None,
+    }
+}
+
 /// The preparation of `generation` ended: true when the update still waits for it, which is then
 /// prepared; false when a rollback or a drain discarded it meanwhile, and what it built is the
 /// caller's to discard.
@@ -727,6 +760,47 @@ mod tests {
             assert!(matches!(kind(&report), report::Kind::PrepareFailed(_)));
             assert_eq!(busy, before);
         }
+    }
+
+    /// An engine left prepared by an update that ended without its rollback reaching it (an
+    /// undelivered switch or rollback) prepares the next update: the newer prepare discards the
+    /// stale generation, and the engine prepares the newer update's.
+    #[test]
+    fn a_newer_update_discards_a_stale_preparation() {
+        for stale in [Update::Preparing(2), Update::Prepared(2)] {
+            let mut update = stale;
+            assert_eq!(superseded(&mut update, 1, 2), Some(Stale::Discard(2)));
+            assert_eq!(update, Update::Steady);
+            assert_eq!(prepare(Lifecycle::Serving, &mut update, 1), Ok(2));
+            assert_eq!(update, Update::Preparing(2));
+        }
+
+        // A prepare of the update in flight, or of an older one, keeps what is held and is
+        // refused.
+        for (held, next) in [
+            (Update::Prepared(2), 1),
+            (Update::Prepared(2), 0),
+            (Update::Trial(2), 1),
+        ] {
+            let mut update = held;
+            assert_eq!(superseded(&mut update, 1, next), None);
+            assert_eq!(update, held);
+            let report = prepare(Lifecycle::Serving, &mut update, 1).expect_err("prepared");
+            assert!(matches!(kind(&report), report::Kind::PrepareFailed(_)));
+        }
+    }
+
+    /// An engine on trial whose commit did not reach it takes the next update's prepare: the
+    /// trial is committed first, and the next generation prepares past it.
+    #[test]
+    fn a_newer_update_commits_a_trial_its_commit_did_not_reach() {
+        let mut update = Update::Trial(2);
+        assert_eq!(superseded(&mut update, 1, 2), Some(Stale::Commit));
+        assert_eq!(update, Update::Trial(2));
+        assert_eq!(commit(&mut update, 2), Ok(2));
+        assert_eq!(update, Update::Steady);
+        assert_eq!(prepare(Lifecycle::Serving, &mut update, 2), Ok(3));
+        assert_eq!(update, Update::Preparing(3));
     }
 
     #[test]

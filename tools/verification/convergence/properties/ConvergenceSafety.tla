@@ -32,6 +32,11 @@
 (* one of the update's targets, or one whose start the daemon has not yet  *)
 (* taken (`TargetsTracked`).                                               *)
 (*                                                                         *)
+(* C6, an engine takes the next update: a serving engine that takes the   *)
+(* prepare of an update newer than the one it last prepared for begins     *)
+(* preparing it (`PrepareTaken`), whatever an earlier update whose         *)
+(* commands did not reach it left prepared.                                *)
+(*                                                                         *)
 (* C1, revisions, is stated over `Revisions` (`RevisionsSafety.tla`).      *)
 (***************************************************************************)
 EXTENDS Convergence
@@ -112,6 +117,14 @@ TargetsTracked ==
                 \/ \E i \in DOMAIN replies :
                       \/ replies[i].outcome.launch = l
                       \/ replies[i].effect.k = "spawn" /\ replies[i].effect.launch = l
+
+\* C6: a serving engine takes a newer update's prepare: an update that ended without its rollback
+\* reaching the engine (an undelivered switch or rollback) leaves nothing that refuses the next.
+PrepareTaken ==
+    [][\A l \in Launches :
+         /\ cmds[l] # << >> /\ Head(cmds[l]).k = "prepare" /\ Head(cmds[l]).n > eng[l].update
+         /\ eng[l].life = "serving" /\ cmds'[l] = Tail(cmds[l]) /\ faults' = faults
+         => eng'[l].gst = "preparing"]_vars
 
 \* C4: requests are routed only to an epoch an engine of which started: a target that reported
 \* serving, a previous engine serving again, or a replica's engine a recovery started.

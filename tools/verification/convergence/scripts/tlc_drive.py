@@ -71,6 +71,7 @@ CONFIGS: tuple[tuple[str, int, int], ...] = (
     ("MC_UnprovenTarget", 100, 60),
     ("MC_Recovery", 20, 60),
     ("MC_Steer", 20, 80),
+    ("MC_GenerationTwiceUndeliver", 100, 80),
 )
 REVISIONS = ("MC_Revisions", 20, 30)
 
