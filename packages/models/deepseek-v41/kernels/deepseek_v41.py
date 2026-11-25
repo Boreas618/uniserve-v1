@@ -1367,18 +1367,19 @@ def commit(
     PAGE: tl.constexpr,  # noqa: N803
     REQUESTS: tl.constexpr,  # noqa: N803
 ):
-    """Write packed MXFP8 window key (528 B) and optional ratio-2 pool."""
+    """Write packed MXFP8 window key (528 B) and optional ratio-2 pool.
+
+    A token writes its row of each plane at its cache slot, the base's slot
+    of its own position (``_offset``), which the base computed from the row's
+    table where the block is writable; a token without one writes nothing.
+    No row is derived from the tables here, so no write reaches a block the
+    base did not give the token.
+    """
     token = tl.program_id(0)
-    request, position, first, writes = _place(
-        token, positions_ptr, offsets_ptr, slots_ptr, requests, tokens, REQUESTS
-    )
-    # A position past the request's table row names none of its blocks: it
-    # writes nothing rather than into a block of another request's row.
-    if (not writes) | (not _held(position, pitch, PAGE)):
+    slot = tl.load(slots_ptr + token).to(tl.int32)
+    if slot < 0:
         return
-    row_idx = _rows(
-        tables_ptr, request, position, True, pitch, page_stride, width, PAGE
-    )
+    row_idx = _offset(slot, page_stride, width, PAGE)
     win_base = (win_plane_ptr + row_idx + window).to(
         tl.pointer_type(tl.float8e4nv)
     )
@@ -1449,7 +1450,9 @@ def compress(
     )
     # A group whose last position lies past the request's table row writes
     # nothing; its members lie at or before that position, so within the row
-    # when it does.
+    # when it does. The group's entry is written at the last position's cache
+    # slot, the base's slot of that position where its block is writable: no
+    # row of the write is derived from the tables here.
     if (
         ((position + 1) % RATIO != 0)
         | (not writes)
@@ -1457,8 +1460,8 @@ def compress(
     ):
         return
     group = position // RATIO
-    own_idx = _rows(
-        tables_ptr, request, position, True, pitch, page_stride, width, PAGE
+    own_idx = _offset(
+        tl.load(slots_ptr + token).to(tl.int32), page_stride, width, PAGE
     )
     own = src_plane_ptr + own_idx
     channels = tl.arange(0, DIM)
