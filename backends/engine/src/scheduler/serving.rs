@@ -556,6 +556,15 @@ impl Scheduler {
             return;
         }
         self.take(next.answer(forward));
+
+        // A model that states no next step of a request with nothing in flight ends it: nothing
+        // would ask it again.
+        if forward.is_none() && view.in_flight == 0 {
+            if let Some(entry) = self.cache.get_mut(&id) {
+                entry.cancelled = Some(FinishReason::Stop);
+            }
+            self.take(Input::Cancelled { request: id.0 });
+        }
     }
 
     /// What the model says request `id` computes next over `view`: the function by its number and
@@ -1404,6 +1413,15 @@ impl Scheduler {
         entry.ended = true;
         for terminal in terminals {
             self.send_event(id, terminal);
+        }
+        // A refused arrival was never held: nothing forgets it but its end.
+        if end == End::Refused {
+            self.cache.remove(&id);
+            if let Some(home) = self.homes.remove(&id)
+                && let Some(group) = self.groups.get_mut(home)
+            {
+                group.held = group.held.saturating_sub(1);
+            }
         }
         self.respond_to_drain();
     }
