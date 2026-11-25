@@ -110,13 +110,51 @@ impl BufferPool {
         open
     }
 
+    /// A block's places in the design model's terms: each place as `region:unit`, its offset
+    /// counted in the part bytes of the region (or arena) it lies in, `region:first-last` for a
+    /// place of several units, joined by `+`. A region's places are numbered as the region
+    /// numbers its units; an arena reserves none, its unit `i` at offset `i` units.
     fn block_unit_str(&self, bid: BlockId) -> String {
-        let runs: Vec<String> = self
-.block_stated(bid)
-.into_iter()
-.map(|place| format!("{}:{}", place.arena, place.offset))
-.collect();
-        runs.join("+")
+        let places: Vec<String> = self
+            .block_stated(bid)
+            .into_iter()
+            .map(|place| {
+                let part = self.part_bytes(place.arena as u8);
+                if part == 0 || place.offset % part != 0 || place.bytes % part != 0 {
+                    return format!("{}:@{}+{}", place.arena, place.offset, place.bytes);
+                }
+                let first = place.offset / part;
+                let count = place.bytes / part;
+                if count <= 1 {
+                    format!("{}:{first}", place.arena)
+                } else {
+                    format!("{}:{first}-{}", place.arena, first + count - 1)
+                }
+            })
+            .collect();
+        places.join("+")
+    }
+
+    /// The units of arena region `region` no range of its ledger holds (a live page, bytes a page
+    /// left that wait for their readers, or a move's destination), in the design model's
+    /// numbering; `None` when no ledger holds the region (a region of units).
+    fn arena_free_units(&self, region: u8) -> Option<Vec<u32>> {
+        let lidx = self.arena_ledger(region)?;
+        let part = self.part_bytes(region);
+        let units = self.regions.get(usize::from(region))?.units();
+        let ledger = self.ledgers.val_at(lidx);
+        let arena = ledger.arenas().iter().find(|arena| arena.index() == u32::from(region))?;
+        let held = arena.held();
+        let free = (0..units)
+            .filter(|&unit| {
+                let start = u64::from(unit) * part;
+                let end = start + part;
+                !held
+                    .iter()
+                    .any(|range| range.offset < end && start < range.offset + range.bytes)
+            })
+            .collect();
+        Some(free)
     }
 }
 
@@ -556,12 +594,17 @@ impl BufferPool {
 
         let mut free = Vec::new();
         for (id, region) in self.regions.iter().enumerate() {
-            let mut runs: Vec<(u32, u32)> = region
-.free_slice()
-.iter()
-.filter(|run| run.count() > 0)
-.map(|run| (run.first(), run.first() + run.count() - 1))
-.collect();
+            // An arena's units are free where its ledger holds no range; a unit region's are its
+            // free runs.
+            let mut runs: Vec<(u32, u32)> = match self.arena_free_units(id as u8) {
+                Some(units) => units.into_iter().map(|unit| (unit, unit)).collect(),
+                None => region
+                    .free_slice()
+                    .iter()
+                    .filter(|run| run.count() > 0)
+                    .map(|run| (run.first(), run.first() + run.count() - 1))
+                    .collect(),
+            };
             runs.sort_unstable();
             let mut joined: Vec<(u32, u32)> = Vec::with_capacity(runs.len());
             for (first, last) in runs {
