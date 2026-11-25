@@ -1251,6 +1251,7 @@ pub open(crate) spec fn spec_same_record(pr: Request, qr: Request) -> bool {
     &&& pr.rec@ == qr.rec@
     &&& pr.inputs@ == qr.inputs@
     &&& pr.salt@ == qr.salt@
+    &&& pr.skip_reading_prefix_cache == qr.skip_reading_prefix_cache
     &&& pr.chain@ == qr.chain@
     &&& pr.group == qr.group
 }
@@ -1283,6 +1284,7 @@ pub open(crate) spec fn spec_add_request(
     prompt: Seq<Token>,
     inputs: Seq<Placeholder>,
     salt: Seq<u8>,
+    skip_reading_prefix_cache: bool,
 ) -> bool {
     let r = spec_first_free(pre.reqs@, 0);
     &&& spec_same_config(pre, post)
@@ -1303,6 +1305,7 @@ pub open(crate) spec fn spec_add_request(
         &&& q.rec@ == prompt
         &&& q.inputs@ == inputs
         &&& q.salt@ == salt
+        &&& q.skip_reading_prefix_cache == skip_reading_prefix_cache
         &&& q.n == 0
         &&& q.group == home
         &&& q.steps@.len() == 0
@@ -1351,12 +1354,15 @@ pub open(crate) spec fn spec_admit(pre: Contexts, post: Contexts, r: usize) -> b
         let q = post.reqs@[r as int];
         let g = p.group as int;
         let d = q.n as int;
-        // `d == Start(r, g)`: block-aligned, inside the record, reached by every context, deepest.
+        // `d == Start(r, g)`: block-aligned, inside the record, reached by every context, the
+        // deepest such depth, or 0 for a request that skips reading the prefix cache.
         &&& d < p.rec@.len()
         &&& d < pre.max_len as int
         &&& d % b == 0
         &&& spec_all_reach(pre, r as int, g, d)
-        &&& forall|e: int| d < e < p.rec@.len() && e % b == 0 ==> !#[trigger] spec_all_reach(pre, r as int, g, e)
+        &&& p.skip_reading_prefix_cache ==> d == 0
+        &&& !p.skip_reading_prefix_cache ==> forall|e: int| d < e < p.rec@.len() && e % b == 0
+            ==> !#[trigger] spec_all_reach(pre, r as int, g, e)
         &&& q.state == RequestState::Running
         &&& spec_same_record(q, p)
         &&& q.steps@.len() == 0

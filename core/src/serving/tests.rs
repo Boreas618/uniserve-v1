@@ -76,6 +76,7 @@ fn arrive_salted(
         params: vec![request as u8],
         inputs: Vec::new(),
         salt: salt.to_vec(),
+        skip_reading_prefix_cache: false,
         import: None,
     }));
     settled(s)
@@ -426,6 +427,7 @@ fn an_arrival_the_core_cannot_serve_is_refused() {
             params: Vec::new(),
             inputs: Vec::new(),
             salt: Vec::new(),
+            skip_reading_prefix_cache: false,
             import: None,
         }));
         let out = settled(&mut s);
@@ -774,6 +776,7 @@ fn computed_on(s: &mut Serving, request: RequestId, home: GroupId, prompt: &[Tok
         params: Vec::new(),
         inputs: Vec::new(),
         salt: Vec::new(),
+        skip_reading_prefix_cache: false,
         import: None,
     }));
     let out = settled(s);
@@ -1056,6 +1059,7 @@ fn arrive_with(s: &mut Serving, request: RequestId, inputs: Vec<Placeholder>) ->
         params: Vec::new(),
         inputs,
         salt: Vec::new(),
+        skip_reading_prefix_cache: false,
         import: None,
     }));
     settled(s)
@@ -1266,6 +1270,7 @@ fn arrive_importing(
         params: Vec::new(),
         inputs: Vec::new(),
         salt: Vec::new(),
+        skip_reading_prefix_cache: false,
         import: Some(through),
     }));
     settled(s)

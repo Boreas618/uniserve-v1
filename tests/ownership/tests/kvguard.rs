@@ -93,6 +93,7 @@ fn b05_positions_past_a_request_s_length_are_refused() {
             prompt: vec![1, 2, 3],
             inputs: Vec::new(),
             salt: Vec::new(),
+            skip_reading_prefix_cache: false,
         },
     );
     step(&mut machine, ContextInput::Admit { request: 0 });

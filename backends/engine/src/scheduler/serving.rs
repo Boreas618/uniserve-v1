@@ -314,6 +314,10 @@ impl Scheduler {
                 params: Vec::new(),
                 inputs: Vec::new(),
                 salt: salt(input),
+                // A request whose policy reads no cache, or one that scores its prompt (every
+                // prompt position must be computed to score it), maps no cached prefix.
+                skip_reading_prefix_cache: !input.cache.read
+                    || input.sampling.prompt_logprobs_requested(),
                 import: None,
             };
             self.groups[home].held += 1;

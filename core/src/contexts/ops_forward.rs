@@ -931,6 +931,7 @@ fn placeholder_request() -> Request {
         rec: Vec::new(),
         inputs: Vec::new(),
         salt: Ghost(Seq::empty()),
+        skip_reading_prefix_cache: false,
         n: 0,
         group: 0,
         chain: Vec::new(),

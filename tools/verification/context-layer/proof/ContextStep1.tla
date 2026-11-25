@@ -205,7 +205,9 @@ LEMMA AdmitDepth ==
       BY DEF TypeInv
     <2> QED
       BY <2>1, ReqTypes
-  <1>2. AdD(r) = Max(DS)
+  <1>2. r \notin SkipReading => AdD(r) = Max(DS)
+    BY Assumptions DEF AdD, Start, Design
+  <1>2a. r \in SkipReading => AdD(r) = 0
     BY Assumptions DEF AdD, Start, Design
   <1>3. 0 \in DS
     <2>1. B \in Nat /\ B >= 1 /\ 0 % B = 0 /\ 0 \div B = 0
@@ -233,10 +235,20 @@ LEMMA AdmitDepth ==
   <1>6. Max(DS) \in 0 .. (Len(rec[r]) - 1) /\ Max(DS) % B = 0
         /\ \A c \in Contexts : Reaches(r, grp[r], c, Max(DS))
     BY <1>5 DEF Depths
+  <1>6a. 0 \in 0 .. (Len(rec[r]) - 1) /\ 0 % B = 0
+        /\ \A c \in Contexts : Reaches(r, grp[r], c, 0)
+    BY <1>3 DEF Depths
   <1> HIDE DEF DS
+  \* A request that skips reading the prefix cache starts at 0; any other at
+  \* the deepest depth every context reaches.
   <1>7. /\ AdD(r) \in 0 .. (Len(rec[r]) - 1) /\ AdD(r) % B = 0
         /\ \A c \in Contexts : Reaches(r, grp[r], c, AdD(r))
-    BY <1>2, <1>6
+    <2>1. CASE r \in SkipReading
+      BY <1>2a, <1>6a, <2>1
+    <2>2. CASE r \notin SkipReading
+      BY <1>2, <1>6, <2>2
+    <2> QED
+      BY <2>1, <2>2
   <1> QED
     BY <1>1, <1>7
 

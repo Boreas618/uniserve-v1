@@ -259,9 +259,10 @@ fn an_isolation_key_roots_a_chain_only_its_own_requests_reach() {
     assert_eq!((*class, *at, pinned), (0, 0, &keys));
 }
 
-/// A request whose cache policy reads nothing pins nothing and computes its prompt, though its
-/// blocks are cached; one that writes nothing commits nothing over its life (SD §4.3 "Reading",
-/// "Writing": `cache.read`, `cache.write`).
+/// A request whose cache policy reads nothing pins nothing at its admission and computes its
+/// prompt, though its blocks are cached (what it computes and its group holds under the same keys
+/// its commits map afterwards); one that writes nothing commits nothing over its life (SD §4.3
+/// "Reading", "Writing": `cache.read`, `cache.write`).
 #[test]
 fn a_request_that_reads_nothing_pins_nothing_and_one_that_writes_nothing_commits_nothing() {
     let mut harness = Deployment::tokens().build();
@@ -270,11 +271,11 @@ fn a_request_that_reads_nothing_pins_nothing_and_one_that_writes_nothing_commits
     let mut unread = token(2, 13, 4);
     unread.prompt_token_ids = prompt(1, 13);
     unread.cache.read = false;
-    let skip = (harness.batches().len(), harness.taken().len());
+    let skip = harness.batches().len();
     let unread = harness.submit(unread);
     harness.settle(100);
-    assert_eq!(first_written(&harness, unread, skip.0), 0);
-    assert!(pins(&harness, skip.1).is_empty());
+    assert_eq!(first_written(&harness, unread, skip), 0);
+    assert_eq!(cached(&harness, unread), 0);
 
     let mut unwritten = token(3, 13, 12);
     unwritten.cache.write = false;

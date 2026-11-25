@@ -146,6 +146,42 @@ fn only_the_chunk_that_ends_the_prompt_samples() {
     assert_eq!(harness.batches_of_function(id, "decode").len(), 2);
 }
 
+/// A request that asks for prompt scores reads no cached prefix: though its prompt's blocks are
+/// cached, it computes the prompt from position 0 and is sent the scores of every position but
+/// the first (vLLM skips reading the prefix cache for a request with `prompt_logprobs`).
+#[test]
+fn a_request_that_scores_a_cached_prompt_computes_it_from_the_start() {
+    let mut harness = Deployment::tokens().build();
+    harness.submit(token(1, 13, 1));
+    harness.settle(100);
+
+    let mut scoring = token(2, 13, 2);
+    scoring.prompt_token_ids = prompt(1, 13);
+    scoring.sampling.n_prompt_logprobs = 1;
+    let skip = harness.batches().len();
+    let scoring = harness.submit(scoring);
+    harness.settle(100);
+
+    let batches = harness.batches().into_iter().skip(skip);
+    let mut prefills =
+        batches.filter(|batch| batch.function == "prefill" && batch.requests.contains(&scoring));
+    let first = prefills.next().expect("a prefill of the scoring request");
+    assert_eq!(row_positions(&first, scoring)[0], 0);
+
+    let scored: Vec<u32> = harness
+        .events(scoring)
+        .iter()
+        .filter_map(|event| match event {
+            Event::PromptLogprobs { positions } => Some(positions),
+            _ => None,
+        })
+        .flatten()
+        .map(|position| position.entries[0].token_id)
+        .collect();
+    assert_eq!(scored, prompt(1, 13)[1..]);
+    assert!(harness.finished_with(scoring, FinishReason::MaxTokens));
+}
+
 /// A request that asks for prompt scores has every prompt position but its first scored, each
 /// chunk's tokens naming the prompt token after them, and is sent them before its first token;
 /// a request that does not ask names none and is sent none, in the same batches (SD §7.2

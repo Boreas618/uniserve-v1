@@ -494,7 +494,8 @@ impl Contexts {
     /// The digests of the blocks and snapshots of waiting request `request`'s own keys that its
     /// group lacks and the host tier holds, through the deepest block-aligned depth every
     /// context reaches in the group's shared blocks and the tier together; empty when that depth
-    /// is no deeper than the one the group alone gives (`Start`), or the request does not wait.
+    /// is no deeper than the one the group alone gives (`Start`), the request does not wait, or
+    /// it skips reading the prefix cache.
     /// Once the pool loaded them all (`Input::Load`), admission starts at that depth; loads of
     /// only some of them count nothing deeper than every context reaches.
     pub fn tier_hits(&self, request: usize) -> (hits: Vec<Key>)
@@ -509,7 +510,10 @@ impl Contexts {
         if request >= self.reqs.len() || self.tier.len() == 0 {
             return hits;
         }
-        if !matches!(self.reqs[request].state, RequestState::Waiting) {
+        // A request that skips reading the prefix cache reads none of the tier either.
+        if !matches!(self.reqs[request].state, RequestState::Waiting)
+            || self.reqs[request].skip_reading_prefix_cache
+        {
             return hits;
         }
         let b = self.block_size;

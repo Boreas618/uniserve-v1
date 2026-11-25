@@ -180,6 +180,11 @@ pub struct Arrival {
     /// salt, or empty for none. Every key the request's blocks are published and looked up under
     /// covers it, so requests of different salts never share a cached block.
     pub salt: Vec<u8>,
+    /// The request skips reading the prefix cache (vLLM's `Request.skip_reading_prefix_cache`:
+    /// its cache policy reads nothing, or it scores its prompt): every admission of it maps no
+    /// cached block and no host-tier block, and starts at position 0; it still publishes what it
+    /// commits.
+    pub skip_reading_prefix_cache: bool,
     /// P/D disaggregation: another host (a prefill host) computed the prompt's positions
     /// `[0, through)` (`through` at most the prompt's length) and lends them ([`Lend`]). The
     /// request imports the positions past the prefix it maps as one step that host computed

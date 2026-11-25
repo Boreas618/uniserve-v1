@@ -31,7 +31,8 @@ verus! {
 // ---------------------------------------------------------------------------
 
 /// `d` is `Start(r, g)` of request `r` in its group: block-aligned, inside the record, reached
-/// by every context, and the deepest such depth.
+/// by every context, and the deepest such depth; 0 for a request that skips reading the prefix
+/// cache.
 spec fn spec_start(s: Contexts, r: int, d: int) -> bool {
     let p = s.reqs@[r];
     let b = s.block_size as int;
@@ -40,7 +41,8 @@ spec fn spec_start(s: Contexts, r: int, d: int) -> bool {
     &&& d < s.max_len as int
     &&& d % b == 0
     &&& spec_all_reach(s, r, p.group as int, d)
-    &&& forall|e: int| d < e < p.rec@.len() && e % b == 0
+    &&& p.skip_reading_prefix_cache ==> d == 0
+    &&& !p.skip_reading_prefix_cache ==> forall|e: int| d < e < p.rec@.len() && e % b == 0
         ==> !#[trigger] spec_all_reach(s, r, p.group as int, e)
 }
 
@@ -648,6 +650,20 @@ impl Contexts {
             lemma_div_pos_is_pos(len - 1, b as int);
         }
 
+        // A request that skips reading the prefix cache starts at depth 0, which every context
+        // reaches.
+        if self.reqs[r].skip_reading_prefix_cache {
+            proof {
+                assert forall|cc: int| 0 <= cc < self.decls@.len() implies
+                    #[trigger] spec_reaches(s, r as int, g, cc, 0)
+                by {
+                    lemma_reaches_zero(s, r as int, g, cc);
+                };
+                assert(spec_all_reach(s, r as int, g, 0));
+            }
+            return 0;
+        }
+
         // The block-aligned depths inside the record are `0, b, ..., (depths - 1) * b`.
         let depths = (len - 1) / b + 1;
 
@@ -995,6 +1011,7 @@ impl Contexts {
             rec: Vec::new(),
             inputs: Vec::new(),
             salt: Ghost(Seq::empty()),
+            skip_reading_prefix_cache: false,
             n: 0,
             group: 0,
             chain: Vec::new(),

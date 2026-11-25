@@ -89,6 +89,7 @@ ALL_CONFIGS: tuple[str, ...] = (
     "MC_Tenants",
     "MC_Tier",
     "MC_Disagg",
+    "MC_SkipReading",
 )
 
 # The operator definitions of each `configs/MC_*.tla` the `.cfg` substitutes
@@ -157,6 +158,11 @@ CONFIG_DECLS: dict[str, dict[str, Any]] = {
         "prompts": {"r1": "aba", "r2": "aba"},
         "homes": {"r1": "g1", "r2": "g2"},
     },
+    "MC_SkipReading": {
+        "contexts": [("kv", _KV)],
+        "prompts": {"r1": "aba", "r2": "aba"},
+        "homes": {"r1": "g1", "r2": "g1"},
+    },
 }
 
 # The tokens of every configuration (`Vocab`), numbered from 1.
@@ -214,6 +220,8 @@ def config_meta(cfg: str) -> dict[str, Any]:
         # Each request's isolation key (`Salt`): the bytes of its TLA string; one
         # salt for every request unless the configuration states them.
         "salts": [decls.get("salts", {}).get(r, "s1") for r in requests],
+        # Each request's `skip_reading_prefix_cache`: its membership of `SkipReading`.
+        "skips": [r in tla_names(consts.get("SkipReading", "{}")) for r in requests],
     }
 
 
@@ -738,6 +746,8 @@ struct Driver {
     prompts: Vec<Vec<Token>>,
     /// Per TLA request, its isolation key.
     salts: Vec<Vec<u8>>,
+    /// Per TLA request, whether it skips reading the prefix cache (`SkipReading`).
+    skips: Vec<bool>,
     /// TLA request -> Rust slot.
     slot: Vec<usize>,
     /// Per TLA request, the `top` of the `Picked` output of each step in flight (`asked`).
@@ -767,6 +777,7 @@ impl Driver {
         let homes: Vec<usize> = meta.get("homes").as_arr().iter().map(|x| x.as_usize()).collect();
         let prompts: Vec<Vec<Token>> = meta.get("prompts").as_arr().iter().map(parse_tokens).collect();
         let salts: Vec<Vec<u8>> = meta.get("salts").as_arr().iter().map(|x| x.as_str().as_bytes().to_vec()).collect();
+        let skips: Vec<bool> = meta.get("skips").as_arr().iter().map(|x| x.as_bool()).collect();
         let n = homes.len();
         Self {
             m,
@@ -777,6 +788,7 @@ impl Driver {
             homes,
             prompts,
             salts,
+            skips,
             slot: (0..n).collect(),
             asked: vec![Vec::new(); n],
             ids: BTreeMap::new(),
@@ -1216,12 +1228,17 @@ impl Driver {
                 let home = self.homes[r];
                 let prompt = self.prompts[r].clone();
                 let salt = self.salts[r].clone();
+                let skip_reading_prefix_cache = self.skips[r];
                 // Rust reuses its lowest free slot: the driver follows TLA request `r` there,
                 // and the forgotten TLA request that held it to `r`'s former slot.
                 let s2 = (0..self.m.requests().len())
                     .find(|&i| self.m.requests()[i].state == RequestState::Free)
                     .unwrap_or_else(|| panic!("{ctx}: no free Rust slot"));
-                self.expect(Input::AddRequest { home, prompt, inputs: Vec::new(), salt }, vec![Output::Added { request: s2 }], ctx);
+                self.expect(
+                    Input::AddRequest { home, prompt, inputs: Vec::new(), salt, skip_reading_prefix_cache },
+                    vec![Output::Added { request: s2 }],
+                    ctx,
+                );
                 let r2 = self.slot.iter().position(|&x| x == s2).expect("slot owner");
                 assert_eq!(pre.phase[r2], RequestState::Free, "{ctx}: the reused slot's TLA request");
                 self.slot.swap(r, r2);
@@ -1367,7 +1384,12 @@ fn main() {
             assert_eq!(init.rec[r], d.prompts[r], "{ctx0}: prompt of r{r}");
             assert_eq!(init.grp[r], d.homes[r], "{ctx0}: home of r{r}");
             let (home, prompt, salt) = (d.homes[r], d.prompts[r].clone(), d.salts[r].clone());
-            d.expect(Input::AddRequest { home, prompt, inputs: Vec::new(), salt }, vec![Output::Added { request: r }], &ctx0);
+            let skip_reading_prefix_cache = d.skips[r];
+            d.expect(
+                Input::AddRequest { home, prompt, inputs: Vec::new(), salt, skip_reading_prefix_cache },
+                vec![Output::Added { request: r }],
+                &ctx0,
+            );
         }
         d.compare(&init, &ctx0);
 
