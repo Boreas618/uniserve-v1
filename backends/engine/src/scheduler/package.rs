@@ -929,7 +929,8 @@ impl Scheduler {
 
     /// Takes in the device time of `batch`, which `output` measured, as the step time of the
     /// smallest shape its groups' runners serve that holds it, smoothed over its batches (a
-    /// quarter of the weight to each new one).
+    /// quarter of the weight to each new one). The first measurement of each shape is stated in
+    /// the engine's log.
     pub(super) fn measure_step(
         &mut self,
         batch: &crate::batch::Batch,
@@ -951,6 +952,15 @@ impl Scheduler {
             return;
         };
         let key = (shape.function.into_owned(), shape.tokens, shape.requests);
+        if !self.step_times.contains_key(&key) {
+            tracing::info!(
+                function = %key.0,
+                tokens = key.1,
+                requests = key.2,
+                micros = measured,
+                "a served shape's step time is measured"
+            );
+        }
         let time = self.step_times.entry(key).or_insert(measured);
         *time = (*time * 3 + measured) / 4;
     }
