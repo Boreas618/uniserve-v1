@@ -90,9 +90,6 @@ pub(crate) struct Deployment {
     /// The KV units of each group's region, and of the host's KV pool (0: no host tier).
     kv_units: u32,
     host_units: u32,
-    /// The decoded tokens between two checkpoints of a request's recurrent state
-    /// (`KvCacheConfig::state_interval`).
-    state_interval: NonZeroU32,
     /// The units of the host latent pool.
     latent_units: u32,
     /// The request slots of each group.
@@ -142,7 +139,6 @@ impl Deployment {
             drafts: 0,
             kv_units: 256,
             host_units: 0,
-            state_interval: proto::config::DEFAULT_STATE_INTERVAL,
             latent_units: 1 << 12,
             slots: 8,
             rows: 8,
@@ -242,12 +238,6 @@ impl Deployment {
     /// A host tier of `units` KV units: committed full-attention blocks are stored there.
     pub(crate) fn host(mut self, units: u32) -> Self {
         self.host_units = units;
-        self
-    }
-
-    /// The decoded tokens between two checkpoints of a request's recurrent state.
-    pub(crate) fn state_interval(mut self, tokens: NonZeroU32) -> Self {
-        self.state_interval = tokens;
         self
     }
 
@@ -617,7 +607,6 @@ impl Deployment {
             kv_cache: tokens.then(|| KvCacheConfig {
                 block_size: self.block_size(),
                 host_tier: self.host_units > 0,
-                state_interval: self.state_interval,
                 mooncake: self.remote.then(|| storage::connector::Settings {
                     master: "localhost:50051".parse().unwrap(),
                     metadata: storage::connector::Metadata::P2pHandshake,
@@ -723,7 +712,6 @@ impl Deployment {
             prefetch_timeout_per_ki_token: proto::config::DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN,
             lease: proto::config::DEFAULT_LEASE,
             boundary_interval: proto::config::DEFAULT_BOUNDARY_INTERVAL,
-            state_interval: proto::config::DEFAULT_STATE_INTERVAL,
         }
     }
 }

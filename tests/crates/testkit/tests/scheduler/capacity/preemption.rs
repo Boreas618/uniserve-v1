@@ -18,7 +18,6 @@
 //! would state of a region under a load the case does not build: no unit available, or units
 //! retiring.
 
-use std::num::NonZeroU32;
 use std::time::Duration;
 
 use engine::batch::cache::ContextPolicy;
@@ -742,8 +741,8 @@ fn hybrid_speculating_requests_at_the_draft_points_proportions_all_end_at_their_
 }
 
 /// Requests of a hybrid model that speculates keep the checkpoints their decodes reach and all
-/// end at their length under memory pressure: the draft point's deployment with a checkpoint
-/// every 16 decoded tokens (`state_interval`), so that every request's verifications cross kept
+/// end at their length under memory pressure: the draft point's deployment, whose checkpoints
+/// are the built-in allocator's (`slab`), so that every request's verifications cross kept
 /// boundaries after the drafts of some were given up. A group of a model that keeps a recurrent
 /// state serves no refill, so no checkpoint is asked for a refill, whose place in the state table
 /// would leave a decode's kept boundary without the checkpoint it keeps (SD §4.4).
@@ -756,7 +755,6 @@ fn hybrid_speculating_requests_keep_the_checkpoints_their_decodes_reach() {
         ])
         .speculative(1)
         .verifying()
-        .state_interval(NonZeroU32::new(16).unwrap())
         .batch(128, 1024)
         .chunk(1024)
         .kv_units(640)
@@ -769,7 +767,7 @@ fn hybrid_speculating_requests_keep_the_checkpoints_their_decodes_reach() {
 
 /// Requests of a hybrid model whose KV region holds fewer pages and checkpoints than its slots'
 /// requests keep all end at their length: 32 requests over 16 prompts of 32 tokens, each keeping
-/// a checkpoint every 8 decoded tokens beside the one before (`state_interval`), 16 slots, and
+/// the checkpoints the built-in allocator (`slab`) offers, 16 slots, and
 /// one KV region the pages, the live blocks and the checkpoints share, too small for all of
 /// them. Admissions wait for units, and a running request short of a block is relieved through
 /// the policy by the cached blocks no request holds, which the shortage states, then by a
@@ -781,7 +779,6 @@ fn hybrid_requests_short_of_blocks_wait_or_preempt_and_all_end_at_their_length()
             (ContextPolicy::append(), BLOCK),
             (ContextPolicy::overwrite(), BLOCK),
         ])
-        .state_interval(NonZeroU32::new(8).unwrap())
         .kv_units(192)
         .slots(16)
         .build();
