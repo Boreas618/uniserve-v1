@@ -13,8 +13,9 @@ libloading.workspace = true
 # `NativeLibrary::soname`.
 object = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "std"] }
 # Joins a driver call's name to its generated CUPTI callback id, so the id and the name the
-# collectors report are one token (`cupti::blocking`).
-paste = "1.0.15"
+# collectors report are one token (`cupti::blocking`). The maintained successor of `paste`, with
+# its syntax.
+pastey = "0.2.3"
 thiserror.workspace = true
 
 [dev-dependencies]
