@@ -5,7 +5,7 @@ use evoserve::kernel::{Kernel, Op, listed};
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Result, register};
 
-use super::kv::{Place, SourceRows};
+use super::kv::{Place, SourceRows, shared_stride};
 use super::rope::{RopeHeadsInvQuantArgs, RopeHeadsInvQuantKernel, Rotation};
 use super::{ATTEND_SM100, Param, device_sms, is_sm100, launch, warps};
 
@@ -142,6 +142,7 @@ impl Kernel<Attend> for AttendKernel {
             let width = a.win_plane.width();
             let page_size = a.win_plane.shape()[1];
             let pitch = a.place.tables.width();
+            let page_stride = shared_stride(&[a.win_plane, a.src_plane])?;
             let use_h32 = heads == 32 && tokens >= 9;
             let parts = if topk == 0 {
                 1
@@ -209,6 +210,7 @@ impl Kernel<Attend> for AttendKernel {
                 Arg::from(tokens),
                 Arg::from(width),
                 Arg::from(pitch),
+                Arg::from(page_stride),
                 Arg::from(a.window),
                 Arg::from(entry),
                 Arg::from(a.scale),
@@ -243,7 +245,7 @@ impl Kernel<Attend> for AttendKernel {
         }
 
         let [page, lanes] = a.place.constants(a.win_plane);
-        let sizes = a.place.sizes(a.win_plane);
+        let sizes = a.place.sizes(a.win_plane)?;
 
         let group = heads.min(16);
         let programs = tokens * (heads / group);
@@ -466,6 +468,7 @@ impl Kernel<AttendInvQuant> for AttendInvQuantKernel {
             let width = a.win_plane.width();
             let page_size = a.win_plane.shape()[1];
             let pitch = a.place.tables.width();
+            let page_stride = shared_stride(&[a.win_plane, a.src_plane])?;
             let use_h32 = heads == 32 && tokens >= 9;
             let parts = if topk == 0 {
                 1
@@ -537,6 +540,7 @@ impl Kernel<AttendInvQuant> for AttendInvQuantKernel {
                     Arg::from(tokens),
                     Arg::from(width),
                     Arg::from(pitch),
+                    Arg::from(page_stride),
                     Arg::from(a.window),
                     Arg::from(entry),
                     Arg::from(a.scale),
@@ -585,6 +589,7 @@ impl Kernel<AttendInvQuant> for AttendInvQuantKernel {
                 Arg::from(tokens),
                 Arg::from(width),
                 Arg::from(pitch),
+                Arg::from(page_stride),
                 Arg::from(a.window),
                 Arg::from(entry),
                 Arg::from(a.scale),

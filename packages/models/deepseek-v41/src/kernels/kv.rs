@@ -63,6 +63,44 @@ impl SourceRows {
     }
 }
 
+/// The elements between two pages of `plane`, a `[pages, page, width]` field of the context's
+/// pages in the device arena: each page's rows are contiguous, and the pages lie at the stride of
+/// their alignment, a page holding every plane of its block, so the stride is no product of the
+/// plane's extents. A program finds row `index · page + position` of a plane at
+/// `index · page_stride + position · width`.
+///
+/// # Errors
+///
+/// A plane whose rows of a page are not contiguous.
+pub(super) fn page_stride(plane: &Tensor) -> Result<usize> {
+    let (shape, strides) = (plane.shape(), plane.strides());
+    match (&shape[..], &strides[..]) {
+        ([_, _, width], [stride, row, 1]) if row == width => Ok(*stride),
+        _ => Err(evoserve::Error::new(format!(
+            "a plane is [pages, page, width] with each page's rows contiguous, not {shape:?} at \
+             strides {strides:?}"
+        ))),
+    }
+}
+
+/// The one page stride of `planes`, planes of the same pages ([`page_stride`]).
+///
+/// # Errors
+///
+/// A plane whose rows of a page are not contiguous, or planes of different page strides.
+pub(super) fn shared_stride(planes: &[&Tensor]) -> Result<usize> {
+    let mut strides = planes.iter().map(|plane| page_stride(plane));
+    let first = strides.next().transpose()?.unwrap_or(0);
+    for stride in strides {
+        if stride? != first {
+            return Err(evoserve::Error::new(
+                "a launch's planes lie in the same pages, at one page stride",
+            ));
+        }
+    }
+    Ok(first)
+}
+
 /// What a layer's programs read of the step's place in the context.
 #[derive(Clone, Copy)]
 pub struct Place<'a> {
@@ -82,13 +120,14 @@ impl<'a> Place<'a> {
         ]
     }
 
-    pub(super) fn sizes(&self, plane: &Tensor) -> [Param<'a>; 4] {
-        [
+    pub(super) fn sizes(&self, plane: &Tensor) -> Result<[Param<'a>; 5]> {
+        Ok([
             Param::Int("requests", self.offsets.len() - 1),
             Param::Int("tokens", self.positions.len()),
             Param::Int("width", plane.width()),
             Param::Int("pitch", self.tables.width()),
-        ]
+            Param::Int("page_stride", page_stride(plane)?),
+        ])
     }
 
     pub(super) fn constants(&self, plane: &Tensor) -> [Constant; 2] {
@@ -192,7 +231,7 @@ impl Kernel<Commit> for CommitKernel {
             return Ok(());
         }
         let [page, lanes] = a.place.constants(a.win_plane);
-        let sizes = a.place.sizes(a.win_plane);
+        let sizes = a.place.sizes(a.win_plane)?;
 
         let mut params = vec![
             Param::Read("key_codes_ptr", a.key_codes),
@@ -319,7 +358,7 @@ impl Kernel<Compress> for CompressKernel {
             return Ok(());
         }
         let [page, lanes] = a.place.constants(a.src_plane);
-        let sizes = a.place.sizes(a.src_plane);
+        let sizes = a.place.sizes(a.src_plane)?;
         let source = a.source;
 
         let mut params = vec![

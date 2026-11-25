@@ -5,7 +5,7 @@ use evoserve::kernel::{Kernel, Op, listed};
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, register};
 
-use super::kv::{CommitArgs, CommitKernel, Place};
+use super::kv::{CommitArgs, CommitKernel, Place, shared_stride};
 use super::{HC_ROPE_QUANT_SM100, Param, is_sm100, launch, warps};
 
 /// The rotation a layer's programs turn its rows by.
@@ -582,6 +582,7 @@ impl Kernel<SplitQKvNormCommit> for SplitQKvNormCommitKernel {
             let width = a.win_plane.width();
             let pitch = a.place.tables.width();
             let page_size = a.win_plane.shape()[1];
+            let page_stride = shared_stride(&[a.win_plane, a.pool_kv_plane, a.pool_sc_plane])?;
             let (factor, low, high) = a.rotation.yarn.unwrap_or((1.0, 0.0, 1.0));
             let module = compute::module(
                 HC_ROPE_QUANT_SM100,
@@ -610,6 +611,7 @@ impl Kernel<SplitQKvNormCommit> for SplitQKvNormCommitKernel {
                 Arg::from(width),
                 Arg::from(pitch),
                 Arg::from(page_size),
+                Arg::from(page_stride),
                 Arg::from(a.window),
                 Arg::from(a.eps),
                 Arg::from(factor),

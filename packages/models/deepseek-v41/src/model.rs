@@ -4,7 +4,7 @@ use std::cell::RefCell;
 
 use layers::nn::{Embedding, HyperStreams, RmsNorm, SinkhornConfig, sample};
 use layers::ops::{
-    Accept, AcceptArgs, INDEX_KEYS, IndexSelect, IndexSelectArgs, KEYS, KvWrite, KvWriteArgs,
+    Accept, AcceptArgs, IndexSelect, IndexSelectArgs, KEYS, KvWrite, KvWriteArgs,
     VALUES, VocabUnpad, VocabUnpadArgs,
 };
 use layers::prelude::*;
@@ -39,8 +39,16 @@ impl Contexts for DeepseekV41State {
     }
 }
 
-/// The channels of a position's key and value head in each plane (`MARK = 16` BF16).
+/// The channels of a position's key and value head of a context (`MARK = 16` BF16).
 pub(crate) const MARK: usize = 16;
+
+/// The names of a context's planes, in order: plane `p` is the field `PLANE_FIELDS[p]` of the
+/// context's one layer, so every plane of a block lies in the block's one page and one table
+/// names the pages of them all.
+pub(crate) const PLANE_FIELDS: [&str; PLANES] = [
+    "plane0", "plane1", "plane2", "plane3", "plane4", "plane5", "plane6", "plane7", "plane8",
+    "plane9", "plane10", "plane11", "plane12", "plane13", "plane14", "plane15",
+];
 
 struct Block {
     engram: Option<Engram>,
@@ -335,17 +343,22 @@ impl Model for DeepseekV41 {
     }
 
     fn contexts(&self) -> DeepseekV41State {
-        // Each plane keeps a position's mark, `MARK` channels of one key and value head, and its
-        // row of `plane_width` channels, which the attention reads through `INDEX_KEYS`.
-        let planes = |layers: usize| {
-            Context::append(
-                layers,
-                &[
-                    (KEYS, DType::Bf16, &[1, MARK]),
-                    (VALUES, DType::Bf16, &[1, MARK]),
-                    (INDEX_KEYS, DType::Bf16, &[self.layout.plane_width]),
-                ],
-            )
+        // A context keeps a position's mark, `MARK` channels of one key and value head, and its
+        // row of `plane_width` channels in each of `planes` planes. The planes are the fields of
+        // the context's one layer: a page holds every plane of a block, and the programs read
+        // them all through one table.
+        let width = [self.layout.plane_width];
+        let planes = |planes: usize| {
+            let mut fields = vec![
+                (KEYS, DType::Bf16, &[1, MARK][..]),
+                (VALUES, DType::Bf16, &[1, MARK][..]),
+            ];
+            fields.extend(
+                PLANE_FIELDS[..planes]
+                    .iter()
+                    .map(|name| (*name, DType::Bf16, &width[..])),
+            );
+            Context::append(1, &fields)
         };
         DeepseekV41State {
             rows: planes(self.layout.planes),
@@ -500,7 +513,8 @@ impl Model for DeepseekV41 {
 }
 
 impl DeepseekV41 {
-    /// Binds all 16 planes of the target context (`rows`), returning `(tables, slots, planes)`.
+    /// Binds all 16 planes of the target context (`rows`), the fields of its one layer, returning
+    /// `(tables, slots, planes)`: the layer's table and slots serve every plane.
     fn place(
         &self,
         embedded: &Tensor,
@@ -512,23 +526,24 @@ impl DeepseekV41 {
             .contiguous()?
             .reshape(&[tokens, 1, MARK])?;
 
+        // The context's one layer: its mark raises the written flag of every page the step's
+        // tokens write, and each plane is a field of those pages.
+        let (past, present) = rows.split();
+        call::<KvWrite>(KvWriteArgs {
+            key: &key,
+            value: &key,
+            past,
+            present,
+            layer: 0,
+        })?;
+
+        let (_, present) = rows.split();
         let mut planes = Vec::with_capacity(PLANES);
         let mut tables = Tensor::unbound();
         let mut slots = Tensor::unbound();
-
-        for layer in 0..PLANES {
-            let (past, present) = rows.split();
-            call::<KvWrite>(KvWriteArgs {
-                key: &key,
-                value: &key,
-                past,
-                present,
-                layer,
-            })?;
-
-            let (_, present) = rows.split();
-            let lent = evoserve::context::pages(present, layer, INDEX_KEYS)?;
-            if layer == 0 {
+        for (plane, name) in PLANE_FIELDS.iter().enumerate() {
+            let lent = evoserve::context::pages(present, 0, name)?;
+            if plane == 0 {
                 tables = lent.tables;
                 slots = lent.slots;
             }

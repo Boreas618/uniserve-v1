@@ -234,6 +234,8 @@ __device__ __forceinline__ void resolve_block_keys(
     bool writes,
     const int32_t* __restrict__ listed,
     const int32_t* __restrict__ req_table,
+    int64_t page_stride,
+    int64_t width,
     uint8_t* out_valid,
     int64_t* out_held,
     int tid) {
@@ -245,7 +247,7 @@ __device__ __forceinline__ void resolve_block_keys(
       if (off < win_len) {
         int32_t src = win_start + off;
         int32_t pg = __ldg(req_table + (src / DSV41_PAGE));
-        h = static_cast<int64_t>(pg) * DSV41_PAGE + (src % DSV41_PAGE);
+        h = static_cast<int64_t>(pg) * page_stride + static_cast<int64_t>(src % DSV41_PAGE) * width;
         v = true;
       }
     } else if constexpr (DSV41_TOPK > 0) {
@@ -255,7 +257,7 @@ __device__ __forceinline__ void resolve_block_keys(
         if (grp >= 0) {
           int32_t src = grp * DSV41_RATIO + (DSV41_RATIO - 1);
           int32_t pg = __ldg(req_table + (src / DSV41_PAGE));
-          h = static_cast<int64_t>(pg) * DSV41_PAGE + (src % DSV41_PAGE);
+          h = static_cast<int64_t>(pg) * page_stride + static_cast<int64_t>(src % DSV41_PAGE) * width;
           v = true;
         }
       }
@@ -344,6 +346,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) dsv41_attend_cuda(
     int64_t tokens,
     int64_t width,
     int64_t pitch,
+    int64_t page_stride,
     int64_t window_off,
     int64_t entry_off,
     float scale
@@ -484,7 +487,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) dsv41_attend_cuda(
   int cur_buf = 0;
   if (b_start < b_end) {
     resolve_block_keys(
-        b_start, win_blocks, win_len, win_start, n_entries, writes, listed, req_table, s_valid[0],
+        b_start, win_blocks, win_len, win_start, n_entries, writes, listed, req_table, page_stride, width, s_valid[0],
         s_held[0], tid);
     __syncthreads();
   }
@@ -509,7 +512,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) dsv41_attend_cuda(
       }
     } else if (is_win) {
       const uint8_t* base = reinterpret_cast<const uint8_t*>(
-          win_plane_ptr + s_held[cur_buf][k_pair] * width + window_off);
+          win_plane_ptr + s_held[cur_buf][k_pair] + window_off);
       const uint4* c4 = reinterpret_cast<const uint4*>(base + k_half * 256);
       uint2 sc8 = __ldg(reinterpret_cast<const uint2*>(base + 512 + k_half * 8));
       uint4 pks[16];
@@ -553,7 +556,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) dsv41_attend_cuda(
         sc16 = pref_sc16;
       } else {
         const uint8_t* base = reinterpret_cast<const uint8_t*>(
-            src_plane_ptr + s_held[cur_buf][k_pair] * width + entry_off);
+            src_plane_ptr + s_held[cur_buf][k_pair] + entry_off);
         const uint4* p4 = reinterpret_cast<const uint4*>(base + k_half * 128);
         sc16 = __ldg(reinterpret_cast<const uint4*>(base + 256 + k_half * 16));
 #pragma unroll
@@ -614,7 +617,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) dsv41_attend_cuda(
     const bool has_next = (block + 1 < b_end);
     if (has_next) {
       resolve_block_keys(
-          block + 1, win_blocks, win_len, win_start, n_entries, writes, listed, req_table,
+          block + 1, win_blocks, win_len, win_start, n_entries, writes, listed, req_table, page_stride, width,
           s_valid[next_buf], s_held[next_buf], tid);
     }
 
@@ -697,7 +700,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) dsv41_attend_cuda(
     has_pref = has_next && (block + 1 >= win_blocks);
     if (has_pref && s_valid[next_buf][k_pair]) {
       const uint8_t* nbase = reinterpret_cast<const uint8_t*>(
-          src_plane_ptr + s_held[next_buf][k_pair] * width + entry_off);
+          src_plane_ptr + s_held[next_buf][k_pair] + entry_off);
       const uint4* np4 = reinterpret_cast<const uint4*>(nbase + k_half * 128);
       pref_sc16 = __ldg(reinterpret_cast<const uint4*>(nbase + 256 + k_half * 16));
 #pragma unroll
@@ -824,6 +827,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h32_cuda(
     int64_t tokens,
     int64_t width,
     int64_t pitch,
+    int64_t page_stride,
     int64_t window_off,
     int64_t entry_off,
     float scale
@@ -958,7 +962,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h32_cuda(
     int cur_buf = 0;
     if (has_work) {
       resolve_block_keys(
-          b_start, win_blocks, win_len, win_start, n_entries, writes, listed, req_table, s_valid[0],
+          b_start, win_blocks, win_len, win_start, n_entries, writes, listed, req_table, page_stride, width, s_valid[0],
           s_held[0], tid);
       __syncthreads();
     }
@@ -983,7 +987,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h32_cuda(
         }
       } else if (is_win) {
         const uint8_t* base = reinterpret_cast<const uint8_t*>(
-            win_plane_ptr + s_held[cur_buf][k_row] * width + window_off);
+            win_plane_ptr + s_held[cur_buf][k_row] + window_off);
         const uint4* c4 = reinterpret_cast<const uint4*>(base + k_q * 128);
         uint32_t sc4 = __ldg(reinterpret_cast<const uint32_t*>(base + 512 + k_q * 4));
         uint4 pks[8];
@@ -1024,7 +1028,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h32_cuda(
           sc8 = pref_sc8;
         } else {
           const uint8_t* base = reinterpret_cast<const uint8_t*>(
-              src_plane_ptr + s_held[cur_buf][k_row] * width + entry_off);
+              src_plane_ptr + s_held[cur_buf][k_row] + entry_off);
           const uint4* p4 = reinterpret_cast<const uint4*>(base + k_q * 64);
           sc8 = __ldg(reinterpret_cast<const uint2*>(base + 256 + k_q * 8));
 #pragma unroll
@@ -1084,7 +1088,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h32_cuda(
       const bool has_next = (block + 1 < b_end);
       if (has_next && warp >= 5) {
         resolve_block_keys(
-            block + 1, win_blocks, win_len, win_start, n_entries, writes, listed, req_table,
+            block + 1, win_blocks, win_len, win_start, n_entries, writes, listed, req_table, page_stride, width,
             s_valid[next_buf], s_held[next_buf], tid - 160);
       }
       if (warp < 4) {
@@ -1168,7 +1172,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h32_cuda(
       has_pref = has_next && (block + 1 >= win_blocks);
       if (has_pref && s_valid[next_buf][k_row]) {
         const uint8_t* nbase = reinterpret_cast<const uint8_t*>(
-            src_plane_ptr + s_held[next_buf][k_row] * width + entry_off);
+            src_plane_ptr + s_held[next_buf][k_row] + entry_off);
         const uint4* np4 = reinterpret_cast<const uint4*>(nbase + k_q * 64);
         pref_sc8 = __ldg(reinterpret_cast<const uint2*>(nbase + 256 + k_q * 8));
 #pragma unroll
@@ -1341,6 +1345,7 @@ extern "C" __global__ void __launch_bounds__(288, 1) dsv41_attend_g4_cuda(
     int64_t tokens,
     int64_t width,
     int64_t pitch,
+    int64_t page_stride,
     int64_t window_off,
     int64_t entry_off,
     float scale
@@ -1624,9 +1629,10 @@ extern "C" __global__ void __launch_bounds__(288, 1) dsv41_attend_g4_cuda(
                   if (hl == 0) s_vmask[st][row] = vm;
                   if (vm) {
                     int32_t pg = __ldg(req_table + (src / DSV41_PAGE));
-                    int64_t h = static_cast<int64_t>(pg) * DSV41_PAGE + (src % DSV41_PAGE);
+                    int64_t h = static_cast<int64_t>(pg) * page_stride +
+                                static_cast<int64_t>(src % DSV41_PAGE) * width;
                     const uint8_t* base = reinterpret_cast<const uint8_t*>(
-                        win_plane_ptr + h * width + window_off);
+                        win_plane_ptr + h + window_off);
                     const uint4* c4 = reinterpret_cast<const uint4*>(base + hl * 32);
                     p0[ri] = __ldg(c4 + 0);
                     p1[ri] = __ldg(c4 + 1);
@@ -1683,9 +1689,10 @@ extern "C" __global__ void __launch_bounds__(288, 1) dsv41_attend_g4_cuda(
                     vm = static_cast<uint8_t>(pku & 15u);
                     if (hl == 0) s_vmask[st][row] = vm;
                     int32_t pg = __ldg(req_table + (src / DSV41_PAGE));
-                    int64_t h = static_cast<int64_t>(pg) * DSV41_PAGE + (src % DSV41_PAGE);
+                    int64_t h = static_cast<int64_t>(pg) * page_stride +
+                                static_cast<int64_t>(src % DSV41_PAGE) * width;
                     const uint8_t* base = reinterpret_cast<const uint8_t*>(
-                        src_plane_ptr + h * width + entry_off);
+                        src_plane_ptr + h + entry_off);
                     pk[ri] = __ldg(reinterpret_cast<const uint4*>(base + hl * 16));
                     sc[ri] = __ldg(reinterpret_cast<const uint16_t*>(base + 256 + hl * 2));
                   } else if (hl == 0) {
@@ -2224,6 +2231,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) dspark_attend_inv_quant_sm1
     int64_t heads,
     int64_t width,
     int64_t pitch,
+    int64_t page_stride,
     int64_t stage_off,
     int64_t page_size,
     int64_t window,
@@ -2327,7 +2335,8 @@ extern "C" __global__ void __launch_bounds__(128, 2) dspark_attend_inv_quant_sm1
         if (off < ctx_len) {
           int32_t src = ctx_start + off;
           int32_t pg = __ldg(req_table + (src / static_cast<int32_t>(page_size)));
-          s_held[tid] = static_cast<int64_t>(pg) * page_size + (src % static_cast<int32_t>(page_size));
+          s_held[tid] = static_cast<int64_t>(pg) * page_stride +
+                        static_cast<int64_t>(src % static_cast<int32_t>(page_size)) * width;
           s_valid[tid] = 1u;
         } else {
           s_valid[tid] = 0u;
@@ -2355,7 +2364,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) dspark_attend_inv_quant_sm1
       const uint8_t* s_ptr;
       if (blk < ctx_blks) {
         const uint8_t* base = reinterpret_cast<const uint8_t*>(
-            draft_plane_ptr + s_held[k_pair] * width + stage_off);
+            draft_plane_ptr + s_held[k_pair] + stage_off);
         c_ptr = base + k_half * 256;
         s_ptr = base + 512 + k_half * 8;
       } else {

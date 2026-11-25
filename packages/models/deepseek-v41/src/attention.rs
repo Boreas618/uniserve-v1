@@ -31,9 +31,8 @@ use crate::kernels::{
 };
 use crate::linear::BlockScaled;
 
-/// Number of context layers (planes) in the target appended KV cache.
-/// Using 16 target layers ensures the draft cache (`1` layer) shares `span_of(16, 1) = 16`,
-/// yielding 1,024 tokens per draft unit and keeping 128K × BS=128 KV cache compact in HBM.
+/// The planes of the target appended context: fields of its one layer, so a page of the device
+/// arena holds every plane of a block (`model::PLANE_FIELDS`).
 pub const PLANES: usize = 16;
 
 /// Width of each plane in BF16 elements (`1216 * 2 = 2432 B`).

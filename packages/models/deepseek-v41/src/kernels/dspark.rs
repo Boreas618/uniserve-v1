@@ -4,6 +4,7 @@ use evoserve::compute::{self, Arg, Grid, Source, Value};
 use evoserve::kernel::Kernel;
 use evoserve::{Result, register};
 
+use super::kv::page_stride;
 use super::{ATTEND_SM100, Param, launch, warps};
 
 /// Blackwell `sm_100a` CUDA C++ DSpark distributed local-top-1 argmax kernels (`Source::Cuda`).
@@ -76,6 +77,8 @@ impl Kernel<DsparkWriteContext> for DsparkWriteContextKernel {
             return Ok(());
         }
         let width = a.plane.width();
+        let page = a.plane.shape()[1];
+        let page_stride = page_stride(a.plane)?;
         let rope = 2 * a.freq.len();
         launch(
             "dspark_write_context",
@@ -87,12 +90,14 @@ impl Kernel<DsparkWriteContext> for DsparkWriteContextKernel {
                 Param::Read("slots_ptr", a.slots),
                 Param::Write("plane_ptr", a.plane),
                 Param::Int("width", width),
+                Param::Int("page_stride", page_stride),
                 Param::Int("stage_off", a.stage_off),
                 Param::Float("eps", a.eps),
             ],
             &[
                 ("DIM", Value::from(dim)),
                 ("ROPE", Value::from(rope)),
+                ("PAGE", Value::from(page)),
                 warps(4),
             ],
             [tokens, 1, 1],
@@ -186,6 +191,7 @@ impl Kernel<DsparkAttend> for DsparkAttendKernel {
                 Param::Write("out_ptr", a.out),
                 Param::Int("width", width),
                 Param::Int("pitch", pitch),
+                Param::Int("page_stride", page_stride(a.draft_plane)?),
                 Param::Int("stage_off", a.stage_off),
                 Param::Float("scale", a.scale),
             ],
@@ -241,6 +247,7 @@ impl Kernel<DsparkAttendInvQuant> for DsparkAttendInvQuantKernel {
         let width = a.draft_plane.width();
         let page = a.draft_plane.shape()[1];
         let pitch = a.tables.width();
+        let page_stride = page_stride(a.draft_plane)?;
         let module = compute::module(
             ATTEND_SM100,
             &[
@@ -267,6 +274,7 @@ impl Kernel<DsparkAttendInvQuant> for DsparkAttendInvQuantKernel {
             Arg::from(heads),
             Arg::from(width),
             Arg::from(pitch),
+            Arg::from(page_stride),
             Arg::from(a.stage_off),
             Arg::from(page),
             Arg::from(a.window),
