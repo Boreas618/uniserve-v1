@@ -4,7 +4,9 @@
 //! - `Schedule::pick`: the step's decision of every group's batch ([`Scheduler::decide`]), its
 //!   span holding the queue it decided over;
 //! - `Runner::run`: a batch's execution, from its submission to its output, its span holding the
-//!   batch's work.
+//!   batch's work;
+//! - `kv.block_event`: a change of a cached block of the first appended context, its span's
+//!   record the JSON the KV event probes read ([`BlockEvent`]).
 //!
 //! A span is recorded only while a probe attached to its function (`crate::probes::attached`),
 //! and passed to the probe thread, so the step never waits for a probe. The request records a
@@ -155,6 +157,152 @@ impl Scheduler {
             prompt: count(entry.prompt.len()),
             generated: generated.saturating_add(added),
             pending: self.serving.stated(id.0).unwrap_or(0),
+        }
+    }
+}
+
+/// A change of a cached block, as the KV event probes read it from a `kv.block_event` span's
+/// record (`packages/protocols/kv-events` `SpanEvent`, `packages/protocols/dynamo`): JSON tagged
+/// by `op`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum BlockEvent {
+    /// A block is published under `key` at block `position` of its request's record: `tokens`
+    /// are the record through the block, `previous` the key of the block before it.
+    Offer {
+        key: [u8; 32],
+        previous: Option<[u8; 32]>,
+        position: usize,
+        block: usize,
+        tokens: Vec<u32>,
+        isolation: Option<u64>,
+    },
+    /// The tiers that hold the block (bit 0 the device), as they are now.
+    Changed { key: [u8; 32], tiers: u8 },
+    /// The block's publication ended: a block no tier holds is forgotten.
+    Settled { key: [u8; 32] },
+    /// The events since the last flush are one batch.
+    Flush,
+}
+
+/// The device tier's bit in [`BlockEvent::Changed`].
+pub(super) const DEVICE: u8 = 1;
+
+impl BlockEvent {
+    /// The span record of the event.
+    pub(super) fn record(&self) -> Vec<u8> {
+        let value = match self {
+            Self::Offer {
+                key,
+                previous,
+                position,
+                block,
+                tokens,
+                isolation,
+            } => serde_json::json!({
+                "op": "offer",
+                "key": key,
+                "previous": previous,
+                "position": position,
+                "block": block,
+                "tokens": tokens,
+                "isolation": isolation,
+            }),
+            Self::Changed { key, tiers } => {
+                serde_json::json!({ "op": "changed", "key": key, "tiers": tiers })
+            }
+            Self::Settled { key } => serde_json::json!({ "op": "settled", "key": key }),
+            Self::Flush => serde_json::json!({ "op": "flush" }),
+        };
+        serde_json::to_vec(&value).unwrap_or_default()
+    }
+}
+
+impl Scheduler {
+    /// Whether a probe attached to `kv.block_event`: the scheduler states its blocks' changes
+    /// only then.
+    pub(super) fn block_events_observed() -> bool {
+        crate::probes::attached(crate::probes::BLOCK_EVENT)
+    }
+
+    /// Closes the span of `event`, now.
+    pub(super) fn close_block_event(&self, event: &BlockEvent) {
+        let now = registry::clock::now();
+        let mut closed = Closed::new(
+            Function::new(crate::probes::BLOCK_EVENT, false),
+            now,
+            now,
+            self.step,
+        );
+        closed.record = event.record();
+        crate::probes::close(closed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Deserialize;
+
+    use super::{BlockEvent, DEVICE};
+
+    /// The record of a `kv.block_event` span as `packages/protocols/kv-events` reads it
+    /// (`SpanEvent`, tagged by `op`); `packages/protocols/dynamo` reads `op` alone.
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    #[serde(tag = "op", rename_all = "snake_case")]
+    enum Read {
+        Offer {
+            key: [u8; 32],
+            previous: Option<[u8; 32]>,
+            position: usize,
+            block: usize,
+            tokens: Vec<u32>,
+            isolation: Option<u64>,
+        },
+        Changed {
+            key: [u8; 32],
+            tiers: u8,
+        },
+        Settled {
+            key: [u8; 32],
+        },
+        Flush,
+    }
+
+    /// Every block event's record reads back, field for field, as the KV event probes read a
+    /// `kv.block_event` span's record.
+    #[test]
+    fn a_block_event_s_record_is_what_the_kv_event_probes_read() {
+        let key = [7u8; 32];
+        let cases = [
+            (
+                BlockEvent::Offer {
+                    key,
+                    previous: Some([3u8; 32]),
+                    position: 1,
+                    block: 4,
+                    tokens: (1..=8).collect(),
+                    isolation: Some(9),
+                },
+                Read::Offer {
+                    key,
+                    previous: Some([3u8; 32]),
+                    position: 1,
+                    block: 4,
+                    tokens: (1..=8).collect(),
+                    isolation: Some(9),
+                },
+            ),
+            (
+                BlockEvent::Changed { key, tiers: DEVICE },
+                Read::Changed { key, tiers: 1 },
+            ),
+            (BlockEvent::Settled { key }, Read::Settled { key }),
+            (BlockEvent::Flush, Read::Flush),
+        ];
+        for (event, read) in cases {
+            let record = event.record();
+            assert_eq!(serde_json::from_slice::<Read>(&record).unwrap(), read);
+            let value: serde_json::Value = serde_json::from_slice(&record).unwrap();
+            assert!(value.get("op").and_then(serde_json::Value::as_str).is_some());
         }
     }
 }

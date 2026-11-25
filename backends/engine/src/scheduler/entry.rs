@@ -88,6 +88,9 @@ pub(super) struct Entry {
     /// Whether its positions are being copied to another group of the scheduler (`Migrate`):
     /// it forms no step until the copy ends.
     pub(super) moving: bool,
+    /// The tokens `Requests` committed to its record on this engine, in order: with `prompt`,
+    /// its record, which a published block's event states.
+    pub(super) generated: Vec<u32>,
 }
 
 impl Entry {
@@ -137,6 +140,7 @@ impl Entry {
             keeps: false,
             shared: BTreeMap::new(),
             moving: false,
+            generated: Vec::new(),
         }
     }
 

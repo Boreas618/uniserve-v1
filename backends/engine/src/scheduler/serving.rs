@@ -58,6 +58,7 @@ use crate::package::Waiting;
 
 use super::Scheduler;
 use super::entry::Entry;
+use super::probes::{BlockEvent, DEVICE};
 use super::package::Fault;
 use super::types::Error;
 
@@ -627,6 +628,7 @@ impl Scheduler {
                     match emit.into_event() {
                         Emitted::Tokens(tokens) => {
                             if let Some(entry) = self.cache.get_mut(&id) {
+                                entry.generated.extend_from_slice(&tokens);
                                 entry.unsent.extend(tokens);
                             }
                         }
@@ -646,6 +648,10 @@ impl Scheduler {
             }
         }
         self.grow(grows);
+        self.offer_blocks();
+        if std::mem::take(&mut self.block_events) {
+            self.close_block_event(&BlockEvent::Flush);
+        }
         let unsent: Vec<RequestId> = self
             .cache
             .iter()
@@ -1132,6 +1138,17 @@ impl Scheduler {
                     .map(|(context, index, key)| ((*context, *index), Key(key.digest.0))),
             );
         }
+        if Self::block_events_observed()
+            && let Some(first) = self.first_appended()
+        {
+            self.offers.extend(
+                publish
+                    .blocks()
+                    .iter()
+                    .filter(|(context, ..)| *context == first)
+                    .map(|(context, index, key)| (id, *context, *index, Key(key.digest.0))),
+            );
+        }
         let mut blocks = Vec::new();
         for (context, index, key) in publish.blocks() {
             let Some(&class) = self.contexts.get(*context) else {
@@ -1172,6 +1189,23 @@ impl Scheduler {
         };
         let published = matches!(completion, Completion::Committed | Completion::Duplicate);
         let identity = published.then(|| self.blocks.identity(*key));
+        // The block's event: stored on the device, or its publication ended unstored. A
+        // duplicate is the block another commit stored.
+        if Self::block_events_observed()
+            && self
+                .first_appended()
+                .and_then(|context| self.contexts.get(context))
+                == Some(class)
+        {
+            match completion {
+                Completion::Committed => self.block_event(BlockEvent::Changed {
+                    key: key.0,
+                    tiers: DEVICE,
+                }),
+                Completion::Duplicate => {}
+                _ => self.block_event(BlockEvent::Settled { key: key.0 }),
+            }
+        }
         // A move's commit of a copied block.
         if let Some(moving) = self.moving.get_mut(owner)
             && let Some(commit) = moving.commits.iter_mut().find(|commit| {
@@ -1296,6 +1330,55 @@ impl Scheduler {
         }
     }
 
+    /// The index of the first appended context, whose blocks' events the scheduler states.
+    fn first_appended(&self) -> Option<usize> {
+        self.contexts
+            .iter()
+            .position(|class| !self.overwritten.contains(class))
+    }
+
+    /// States `event` and marks the pass for a `flush` event.
+    fn block_event(&mut self, event: BlockEvent) {
+        self.close_block_event(&event);
+        self.block_events = true;
+    }
+
+    /// States the offers of the blocks this pass published, now that the tokens the pass
+    /// committed are recorded: each block's record through it, the key of the block before it,
+    /// and its request's isolation key.
+    fn offer_blocks(&mut self) {
+        let block = self.block_size.max(1);
+        for (id, context, index, key) in std::mem::take(&mut self.offers) {
+            let Some(entry) = self.cache.get(&id) else {
+                continue;
+            };
+            let end = (index + 1).saturating_mul(block);
+            let record: Vec<u32> = entry
+                .prompt
+                .iter()
+                .chain(&entry.generated)
+                .take(end)
+                .copied()
+                .collect();
+            if record.len() < end {
+                continue;
+            }
+            let previous = index
+                .checked_sub(1)
+                .and_then(|before| entry.shared.get(&(context, before)))
+                .map(|key| key.0);
+            let event = BlockEvent::Offer {
+                key: key.0,
+                previous,
+                position: index,
+                block,
+                tokens: record,
+                isolation: entry.input.cache.isolation_key,
+            };
+            self.block_event(event);
+        }
+    }
+
     /// The position in the pool's table of `class` (and the device's) of the machine's cell
     /// `index` of the context of that class.
     ///
@@ -1364,6 +1447,10 @@ impl Scheduler {
         }
         self.granted += 1;
         if let Some(key) = self.blocks.forget(reclaim.block()) {
+            if Self::block_events_observed() {
+                self.block_event(BlockEvent::Changed { key: key.0, tiers: 0 });
+                self.block_event(BlockEvent::Settled { key: key.0 });
+            }
             self.pair
                 .submit(runtime::Request::Evict { keys: vec![key] });
         }
