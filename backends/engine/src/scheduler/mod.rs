@@ -39,7 +39,7 @@ pub(crate) use stats::STATS_PERIOD;
 pub(crate) mod tests;
 mod types;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -181,6 +181,10 @@ pub struct Scheduler {
     /// completed: one such asking covers a pool turn that read the eviction before the groups'
     /// last completed words; a key kept after it waits for the next completed batch.
     kept_asked_idle: bool,
+    /// The running requests a shortage named to give way while a step of theirs was in flight:
+    /// each forms no further step, and is preempted once its steps in flight end
+    /// ([`Scheduler::preempt_yielding`]).
+    yielding: HashSet<RequestId>,
     /// The context class of each of the model's contexts, by the context's index in the
     /// machine's declarations.
     contexts: Vec<u8>,
@@ -458,6 +462,7 @@ impl Scheduler {
             granted: 0,
             kept: Vec::new(),
             kept_asked_idle: false,
+            yielding: HashSet::new(),
             contexts,
             overwritten,
             windows,
@@ -827,6 +832,7 @@ impl Scheduler {
         let submitted = self.submitted();
         if !self.paused {
             self.step += 1;
+            self.preempt_yielding();
             self.resume_preempted();
             self.shortages.clear();
             self.admit();

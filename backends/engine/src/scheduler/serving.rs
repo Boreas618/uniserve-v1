@@ -759,8 +759,8 @@ impl Scheduler {
             return false;
         };
         // A request whose positions are being copied to another group forms no step until the
-        // copy ends.
-        if entry.moving || entry.pins > 0 {
+        // copy ends; one a shortage named to give way forms none until it is preempted.
+        if entry.moving || entry.pins > 0 || self.yielding.contains(&id) {
             return true;
         }
         let issued = view.computed.saturating_add(view.in_flight);
@@ -2376,18 +2376,42 @@ impl Scheduler {
         }
 
         let block = self.block_size.max(1);
-        let lent: Vec<(RequestId, usize)> = self
-            .serving
-            .preemptible()
-            .into_iter()
-            .filter(|request| {
-                *request != id.0 && self.homes.get(&RequestId(*request)) == Some(&index)
+        // The blocks the step lacks: those of its first appended context through `top`, less
+        // what the request holds there already.
+        let held = self.serving.view(id.0).map_or(0, |view| view.computed);
+        let needed = top.div_ceil(block).saturating_sub(held / block).max(1);
+        let blocks_of = |request: u64| {
+            self.serving
+                .view(request)
+                .map_or(0, |view| view.computed.div_ceil(block))
+        };
+        // The requests already giving way free their blocks once their steps end: the request
+        // waits for them rather than take more victims than its step lacks.
+        let mut freed: usize = self
+            .yielding
+            .iter()
+            .filter(|request| self.homes.get(request) == Some(&index))
+            .map(|request| blocks_of(request.0))
+            .sum();
+        if freed >= needed {
+            return;
+        }
+        // Every running request of the group can give way: one with a step in flight is
+        // preempted once that step ends ([`Scheduler::preempt_yielding`]).
+        let preempted_now = self.serving.preempted();
+        let mut lent: Vec<(RequestId, usize)> = self
+            .homes
+            .iter()
+            .filter(|(request, home)| {
+                **home == index
+                    && **request != id
+                    && !self.yielding.contains(request)
+                    && !preempted_now.contains(&request.0)
+                    && self.serving.view(request.0).is_some()
             })
-            .map(|request| {
-                let held = self.serving.view(request).map_or(0, |view| view.computed);
-                (RequestId(request), held.div_ceil(block))
-            })
+            .map(|(request, _)| (*request, blocks_of(request.0)))
             .collect();
+        lent.sort_unstable_by_key(|(request, _)| request.0);
         let holders = self.holders(index);
         let blocks: Vec<(usize, Block)> = self
             .blocks
@@ -2432,12 +2456,8 @@ impl Scheduler {
         };
         self.shortages.insert(index);
 
-        // The blocks the step lacks: those of its first appended context through `top`, less
-        // what the request holds there already.
-        let held = self.serving.view(id.0).map_or(0, |view| view.computed);
-        let needed = top.div_ceil(block).saturating_sub(held / block).max(1);
-        let mut freed = 0;
         let mut preempted = false;
+        let mut yielding = false;
         for victim in victims {
             if freed >= needed {
                 break;
@@ -2452,14 +2472,19 @@ impl Scheduler {
                 }
                 Ok(position) => {
                     if let Some(&(request, blocks)) = lent.get(position) {
-                        self.preempt(request);
+                        if self.serving.preemptible().contains(&request.0) {
+                            self.preempt(request);
+                            preempted = true;
+                        } else {
+                            self.yielding.insert(request);
+                            yielding = true;
+                        }
                         freed += blocks;
-                        preempted = true;
                     }
                 }
             }
         }
-        if freed == 0 && !preempted {
+        if freed == 0 && !preempted && !yielding {
             // What holds the group's memory when nothing gives way: the arenas' bytes held
             // against their sizes, the requests the group holds and the published blocks.
             let arenas: Vec<(u32, u64, u64)> = self
@@ -2484,19 +2509,54 @@ impl Scheduler {
                 return;
             }
         }
-        // A preempted request's published blocks are held by no request now: they give way too,
-        // so that its resumption finds the room the shortage took rather than its own blocks.
         if preempted {
-            let holders = self.holders(index);
-            let unheld: Vec<usize> = self
-                .blocks
-                .keys
-                .iter()
-                .filter(|(_, (key, _))| !holders.contains_key(&key.0))
-                .map(|(&id, _)| id)
-                .collect();
-            for block in unheld {
-                self.reclaim(block);
+            self.reclaim_unheld(index);
+        }
+        self.perform();
+    }
+
+    /// Reclaims the published blocks of group `index` no running request holds: a preempted
+    /// request's blocks give way too, so that its resumption finds the room the shortage took
+    /// rather than its own blocks.
+    fn reclaim_unheld(&mut self, index: usize) {
+        let holders = self.holders(index);
+        let unheld: Vec<usize> = self
+            .blocks
+            .keys
+            .iter()
+            .filter(|(_, (key, _))| !holders.contains_key(&key.0))
+            .map(|(&id, _)| id)
+            .collect();
+        for block in unheld {
+            self.reclaim(block);
+        }
+    }
+
+    /// Preempts each request giving way ([`Scheduler::yielding`]) whose steps in flight ended,
+    /// and forgets one that ended meanwhile. Its group resumes nothing in this step, as in the
+    /// step of a shortage that preempted at once.
+    pub(super) fn preempt_yielding(&mut self) {
+        if self.yielding.is_empty() {
+            return;
+        }
+        let preemptible = self.serving.preemptible();
+        let mut yielding: Vec<RequestId> = self.yielding.iter().copied().collect();
+        yielding.sort_unstable_by_key(|request| request.0);
+        for request in yielding {
+            if self.serving.view(request.0).is_none()
+                || self.serving.preempted().contains(&request.0)
+            {
+                self.yielding.remove(&request);
+                continue;
+            }
+            if !preemptible.contains(&request.0) {
+                continue;
+            }
+            self.yielding.remove(&request);
+            self.preempt(request);
+            if let Some(&home) = self.homes.get(&request) {
+                self.shortages.insert(home);
+                self.reclaim_unheld(home);
             }
         }
         self.perform();
@@ -2611,6 +2671,7 @@ impl Scheduler {
         self.take(Input::Preempt { request: id.0 });
         if self.serving.preempted().contains(&id.0) {
             self.preempted.push_back(id);
+            self.count_preempted();
         }
     }
 

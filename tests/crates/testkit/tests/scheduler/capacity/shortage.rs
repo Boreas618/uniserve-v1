@@ -69,10 +69,11 @@ fn a_shortage_evicts_published_blocks_no_request_holds_and_the_request_runs_on()
     assert_eq!(counted, victims.len() as u64);
 }
 
-/// Two requests that each fit the arena alone but not together: when one is short, the other,
-/// with nothing in flight, is preempted and gives every page it holds back; the short one runs
-/// to its end, and the preempted one is resumed from the blocks it published, computes the rest
-/// of its record again and runs to its end, each sent every token of its budget once.
+/// Two requests that each fit the arena alone but not together: when one is short, the other
+/// is preempted and gives every page it holds back; the short one runs to its end, and the
+/// preempted one is resumed from the blocks it published, computes the rest of its record again
+/// and runs to its end, each sent every token of its budget once. The reports count the
+/// preemption.
 #[test]
 fn a_shortage_preempts_a_running_request_which_resumes_once_there_is_room() {
     // Eight blocks of four positions; each request reaches 5 + 20 positions, seven blocks.
@@ -110,6 +111,14 @@ fn a_shortage_preempts_a_running_request_which_resumes_once_there_is_room() {
         )
     });
     assert!(short, "its pages found no room");
+
+    harness.next_report();
+    let preempted: u64 = harness
+        .reports()
+        .into_iter()
+        .map(|report| report.preempted_requests)
+        .sum();
+    assert_eq!(preempted, 1);
 }
 
 /// A request alone whose decode outgrows the whole cache ends where the cache is full, with the
