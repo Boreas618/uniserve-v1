@@ -344,12 +344,12 @@ impl Versions {
 pub exec const VERSIONS: Versions
     ensures
         VERSIONS.wf(),
-        VERSIONS.spec_oldest() == 14,
-        VERSIONS.spec_newest() == 14,
+        VERSIONS.spec_oldest() == 15,
+        VERSIONS.spec_newest() == 15,
 {
     Versions {
-        oldest: 14,
-        newest: 14,
+        oldest: 15,
+        newest: 15,
     }
 }
 
@@ -4675,7 +4675,7 @@ impl Request {
             return Err(wire_err_u8(
                 "request variant ",
                 tag,
-                " is of no version this build speaks (14)",
+                " is of no version this build speaks (15)",
             ));
         };
         reader.end()?;
@@ -5462,7 +5462,7 @@ impl Completion {
             return Err(wire_err_u8(
                 "completion variant ",
                 tag,
-                " is of no version this build speaks (14)",
+                " is of no version this build speaks (15)",
             ));
         };
         reader.end()?;
