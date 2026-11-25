@@ -911,13 +911,7 @@ impl Scheduler {
             .get(&id)
             .and_then(|entry| entry.owner)
             .map(|(owner, _)| owner);
-        // A request whose cache policy writes nothing publishes no block: the pool is asked
-        // nothing, and the machine learns that none was published.
-        let writes = self
-            .cache
-            .get(&id)
-            .is_some_and(|entry| entry.input.cache.write);
-        let Some(owner) = owner.filter(|_| writes) else {
+        let Some(owner) = owner else {
             self.take(publish.learned(Vec::new()));
             return;
         };
@@ -1111,6 +1105,7 @@ impl Scheduler {
         if !reclaim.granted() {
             return;
         }
+        self.granted += 1;
         if let Some(key) = self.blocks.forget(reclaim.block()) {
             self.pair
                 .submit(runtime::Request::Evict { keys: vec![key] });
@@ -1202,6 +1197,24 @@ impl Scheduler {
                     }
                 }
                 self.perform();
+            }
+            // A pin that holds fewer blocks than it named leaves the request's prefix without
+            // the values the machine maps there: the request cannot run on it.
+            (runtime::Request::Pin { owner, keys, .. }, Completion::Pinned { blocks, .. })
+                if blocks.len() < keys.len() =>
+            {
+                if let Some(id) = self.request_of(*owner) {
+                    self.refuse(
+                        id,
+                        format!(
+                            "the buffer pool holds {} of the {} cached blocks the request's \
+                             prefix maps",
+                            blocks.len(),
+                            keys.len()
+                        ),
+                    );
+                    self.perform();
+                }
             }
             (runtime::Request::Pin { owner, .. }, Completion::Refused { cause }) => {
                 if let Some(id) = self.request_of(*owner) {
@@ -1316,21 +1329,25 @@ impl Scheduler {
             .serving
             .preemptible()
             .into_iter()
-            .filter(|request| *request != id.0 && self.homes.get(&RequestId(*request)) == Some(&index))
+            .filter(|request| {
+                *request != id.0 && self.homes.get(&RequestId(*request)) == Some(&index)
+            })
             .map(|request| {
                 let held = self.serving.view(request).map_or(0, |view| view.computed);
                 (RequestId(request), held.div_ceil(block))
             })
             .collect();
+        let holders = self.holders(index);
         let blocks: Vec<(usize, Block)> = self
             .blocks
             .keys
             .iter()
-            .map(|(&id, (_, published))| {
+            .map(|(&id, (key, published))| {
                 let at = evoserve::time::Instant::from_nanos(registry::clock::at(*published));
+                let holders = holders.get(&key.0).copied().unwrap_or(0);
                 let lent = Block::new(
                     BlockId(id as u64),
-                    0,
+                    holders,
                     at,
                     u32::try_from(self.block_size).unwrap_or(u32::MAX),
                 );
@@ -1356,20 +1373,23 @@ impl Scheduler {
             Ok(victims) => victims,
             Err(fault) => return self.schedule_failed(fault),
         };
+        self.shortages.insert(index);
 
         // The blocks the step lacks: those of its first appended context through `top`, less
         // what the request holds there already.
         let held = self.serving.view(id.0).map_or(0, |view| view.computed);
         let needed = top.div_ceil(block).saturating_sub(held / block).max(1);
         let mut freed = 0;
+        let mut preempted = false;
         for victim in victims {
             if freed >= needed {
                 break;
             }
             match victim {
                 Err(position) => {
-                    if let Some(&block) = ids.get(position) {
-                        self.take(Input::Reclaim { block });
+                    if let Some(&block) = ids.get(position)
+                        && self.reclaim(block)
+                    {
                         freed += 1;
                     }
                 }
@@ -1377,11 +1397,57 @@ impl Scheduler {
                     if let Some(&(request, blocks)) = lent.get(position) {
                         self.preempt(request);
                         freed += blocks;
+                        preempted = true;
                     }
                 }
             }
         }
+        // A preempted request's published blocks are held by no request now: they give way too,
+        // so that its resumption finds the room the shortage took rather than its own blocks.
+        if preempted {
+            let holders = self.holders(index);
+            let unheld: Vec<usize> = self
+                .blocks
+                .keys
+                .iter()
+                .filter(|(_, (key, _))| !holders.contains_key(&key.0))
+                .map(|(&id, _)| id)
+                .collect();
+            for block in unheld {
+                self.reclaim(block);
+            }
+        }
         self.perform();
+    }
+
+    /// Offers published block `block` to the machine for reclaim; whether it was granted (no
+    /// request of its group holds it), and evicted.
+    fn reclaim(&mut self, block: usize) -> bool {
+        let granted = self.granted;
+        self.take(Input::Reclaim { block });
+        self.perform();
+        self.granted > granted
+    }
+
+    /// The requests of group `index` holding each shared block, by the block's digest: the
+    /// machine's tables of its running requests.
+    fn holders(&self, index: usize) -> HashMap<[u8; 32], u32> {
+        let mut holders: HashMap<[u8; 32], u32> = HashMap::new();
+        for request in self.serving.contexts().requests() {
+            if request.group != index
+                || request.state != evoserve_core::contexts::RequestState::Running
+            {
+                continue;
+            }
+            for cells in &request.tab {
+                for cell in cells {
+                    if let evoserve_core::contexts::Cell::Shared(key) = cell {
+                        *holders.entry(key.0).or_default() += 1;
+                    }
+                }
+            }
+        }
+        holders
     }
 
     /// Whether group `index`'s arenas hold the pages a request's contexts need through `top`
@@ -1438,8 +1504,8 @@ impl Scheduler {
     }
 
     /// Resumes the preempted requests in the order they were preempted, while the group of the
-    /// next has room for its whole record were none of it cached; the first that does not fit
-    /// waits, and those behind it with it.
+    /// next has room for its whole record, free or held by published blocks; the first that
+    /// does not fit waits, and those behind it with it.
     pub(super) fn resume_preempted(&mut self) {
         while let Some(&id) = self.preempted.front() {
             if !self.serving.preempted().contains(&id.0) {
@@ -1456,7 +1522,22 @@ impl Scheduler {
                 .requests()
                 .get(id.0)
                 .map_or(0, |record| record.prompt.len() + record.generated.len());
-            if self.free_positions(home) < u32::try_from(record).unwrap_or(u32::MAX) {
+            // No resumption in a step whose decision found its group short (vLLM admits no
+            // waiting request in a step that preempted); the published blocks no request holds
+            // give way to its pages (a short `Grow` reclaims them, [`Scheduler::relieve`]).
+            if self.shortages.contains(&home) {
+                return;
+            }
+            let holders = self.holders(home);
+            let unheld = self
+                .blocks
+                .keys
+                .values()
+                .filter(|(key, _)| !holders.contains_key(&key.0))
+                .count();
+            let cached = unheld.saturating_mul(self.block_size);
+            let room = (self.free_positions(home) as usize).saturating_add(cached);
+            if room < record {
                 return;
             }
             self.preempted.pop_front();

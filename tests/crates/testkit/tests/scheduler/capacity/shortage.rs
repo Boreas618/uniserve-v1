@@ -6,13 +6,16 @@
 //! request stays ready with the positions the model stated. The scheduler then lends the
 //! schedule's `preempt` the shared blocks it published, and evicts by key each one it names that
 //! no request of the group holds, so that the request's next `Grow` finds their room; no request
-//! ends for it. The reports count the blocks evicted (SD §7.5).
+//! ends for it. The reports count the blocks evicted (SD §7.5). When the blocks do not cover the
+//! shortage, the running requests the schedule names give way: each is preempted, giving back
+//! every page it holds, and resumed once its group has room for its record, which it computes
+//! again before it samples on.
 
 use proto::request::FinishReason;
 use storage::Key;
 use storage::runtime::{Completion, Request};
 
-use crate::harness::{A, Deployment, Harness, token};
+use crate::harness::{A, Deployment, Harness, row_positions, token};
 
 /// The keys of every `Evict` the buffer pool took, in order.
 fn evicted(harness: &Harness) -> Vec<Key> {
@@ -64,4 +67,47 @@ fn a_shortage_evicts_published_blocks_no_request_holds_and_the_request_runs_on()
         .map(|report| report.evicted_blocks)
         .sum();
     assert_eq!(counted, victims.len() as u64);
+}
+
+/// Two requests that each fit the arena alone but not together: when one is short, the other,
+/// with nothing in flight, is preempted and gives every page it holds back; the short one runs
+/// to its end, and the preempted one is resumed from the blocks it published, computes the rest
+/// of its record again and runs to its end, each sent every token of its budget once.
+#[test]
+fn a_shortage_preempts_a_running_request_which_resumes_once_there_is_room() {
+    // Eight blocks of four positions; each request reaches 5 + 20 positions, seven blocks.
+    let mut harness = Deployment::tokens().kv_units(8).build();
+    let first = token(1, 5, 20);
+    let mut second = token(2, 5, 20);
+    second.prompt_token_ids = (101..=105).collect();
+    let ids = [harness.submit(first), harness.submit(second)];
+    harness.settle(600);
+
+    for id in ids {
+        assert!(harness.finished_with(id, FinishReason::MaxTokens), "{}", harness.summary());
+        assert_eq!(harness.tokens(id).len(), 20);
+    }
+
+    // A request that computes its record again after it decoded was preempted: it resumed
+    // from the blocks it had published, and stages the rest of its record as a prompt.
+    let restarted: Vec<_> = ids
+        .into_iter()
+        .filter(|id| {
+            let functions: Vec<String> = harness
+                .batches_of(*id)
+                .iter()
+                .map(|batch| batch.function.to_string())
+                .collect();
+            let first_decode = functions.iter().position(|function| function == "decode");
+            first_decode.is_some_and(|first| functions[first..].iter().any(|f| f == "prefill"))
+        })
+        .collect();
+    assert_eq!(restarted.len(), 1, "one request gave way");
+    let short = harness.responses().into_iter().any(|response| {
+        matches!(
+            response,
+            (Request::Grow { .. }, Completion::Shortage { .. })
+        )
+    });
+    assert!(short, "its pages found no room");
 }
