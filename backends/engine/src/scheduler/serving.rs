@@ -318,7 +318,12 @@ impl Scheduler {
                 // prompt position must be computed to score it), maps no cached prefix.
                 skip_reading_prefix_cache: !input.cache.read
                     || input.sampling.prompt_logprobs_requested(),
-                import: None,
+                // P/D: a request whose prompt a prefill replica computed imports the positions
+                // its lend holds.
+                import: input
+                    .lend
+                    .as_ref()
+                    .map(|lend| (lend.tokens as usize).min(entry.prompt.len())),
             };
             self.groups[home].held += 1;
             self.homes.insert(id, home);
@@ -567,10 +572,8 @@ impl Scheduler {
                     self.unasked("move a request between groups", migrate.request());
                 }
                 Output::Load(load) => self.unasked("load host-tier blocks", load.request()),
-                Output::Lend(lend) => self.unasked("lend a request's positions", lend.request()),
-                Output::Import(import) => {
-                    self.unasked("import a request's positions", import.request());
-                }
+                Output::Lend(lend) => self.lend(lend),
+                Output::Import(import) => self.import(import),
                 Output::Store(_) => self.unasked("store a block in the host tier", 0),
                 Output::Prefetch(_) => self.unasked("prefetch host-tier blocks", 0),
                 Output::Fault(fault) => {
@@ -627,6 +630,9 @@ impl Scheduler {
             return;
         };
         entry.function = forward.map(|(function, _)| function);
+        if self.hands_off(id, view) {
+            return;
+        }
         if self.holds(id, view, forward) {
             if let Some(entry) = self.cache.get_mut(&id) {
                 entry.held = Some((next, forward));
@@ -667,6 +673,11 @@ impl Scheduler {
             return false;
         };
         let issued = view.computed.saturating_add(view.in_flight);
+        // A request that transfers forms no step past the chunk that ends its prompt: it lends
+        // once the steps in flight end ([`Scheduler::hands_off`]).
+        if entry.input.transfer && !entry.keeps && !entry.warm_up && issued >= view.prompt {
+            return true;
+        }
         let tokens = |positions: usize| {
             if issued < view.prompt {
                 1
@@ -815,6 +826,10 @@ impl Scheduler {
             return;
         };
         let view = self.serving.view(id.0).unwrap_or(next.view());
+        if self.hands_off(id, view) {
+            self.perform();
+            return;
+        }
         if self.holds(id, view, forward) {
             if let Some(entry) = self.cache.get_mut(&id) {
                 entry.held = Some((next, forward));
@@ -823,6 +838,32 @@ impl Scheduler {
         }
         self.take(next.answer(forward));
         self.perform();
+    }
+
+    /// Whether request `id` transfers (P/D's prefill side): it was submitted to transfer, its
+    /// prompt is computed and a token sampled after it, and the pool did not refuse its lend.
+    fn transfers(&self, id: RequestId, view: evoserve_core::serving::RequestView) -> bool {
+        self.cache.get(&id).is_some_and(|entry| {
+            entry.input.transfer
+                && !entry.keeps
+                && !entry.warm_up
+                && view.generated > 0
+                && view.computed >= view.prompt
+        })
+    }
+
+    /// Lends request `id`'s committed positions to the replica that continues it once it
+    /// transfers with nothing in flight ([`Input::Lend`]): its open question is answered by
+    /// nothing. Returns whether it did.
+    fn hands_off(&mut self, id: RequestId, view: evoserve_core::serving::RequestView) -> bool {
+        if view.in_flight > 0 || !self.transfers(id, view) {
+            return false;
+        }
+        if let Some(entry) = self.cache.get_mut(&id) {
+            entry.held = None;
+        }
+        self.take(Input::Lend { request: id.0 });
+        true
     }
 
     /// The step's `Grow`s: one `Request::Grow` per owner, stamped with the sequence of the last
@@ -1180,7 +1221,13 @@ impl Scheduler {
     /// `Release`: a `Release` of each run of consecutive blocks of a context.
     fn release(&mut self, release: &Release) {
         let id = RequestId(release.request());
-        let Some((owner, _)) = self.cache.get(&id).and_then(|entry| entry.owner) else {
+        // A lent owner's cells are the lend's: the pool releases them when the lend ends.
+        let Some((owner, _)) = self
+            .cache
+            .get(&id)
+            .filter(|entry| entry.lent.is_none())
+            .and_then(|entry| entry.owner)
+        else {
             return;
         };
         let mut cells: Vec<(usize, usize)> = release.cells().clone();
@@ -1223,9 +1270,75 @@ impl Scheduler {
         }
     }
 
+    /// `Lend` (P/D's prefill side): the owner's `Lend` for the replica that continues the
+    /// request, stamped behind the batches that may still write its pages, for the deployment's
+    /// lease.
+    fn lend(&mut self, lend: evoserve_core::serving::Lend) {
+        let id = RequestId(lend.request());
+        let Some((owner, _)) = self.cache.get(&id).and_then(|entry| entry.owner) else {
+            self.take(lend.refused());
+            return;
+        };
+        let lease = u64::try_from(self.config.lease.as_nanos()).unwrap_or(u64::MAX);
+        self.pair.submit(runtime::Request::Lend {
+            owner,
+            lease,
+            after: Vec::new(),
+        });
+        self.lending.insert(owner, lend);
+    }
+
+    /// `Import` (P/D's decode side): the owner's `Import` of the positions `[base, top)` the
+    /// prefill replica computed from the owner its lend names, which the pool places and fills.
+    /// An appended context imports the blocks through `top`, an overwritten one its live value
+    /// (position 0, the state after the lent positions).
+    fn import(&mut self, import: evoserve_core::serving::Import) {
+        let id = RequestId(import.request());
+        let Some(entry) = self.cache.get(&id) else {
+            self.take(import.failed());
+            return;
+        };
+        let (Some((owner, _)), Some(lend)) = (entry.owner, entry.input.lend.clone()) else {
+            self.take(import.failed());
+            return;
+        };
+        let trace = entry.input.trace;
+        let (base, top) = import.positions();
+        let block = self.block_size.max(1);
+        let mut tables: Vec<(u8, u32, u32)> = Vec::new();
+        for &class in &self.contexts {
+            if self.overwritten.contains(&class) {
+                tables.push((class, 0, 1));
+                continue;
+            }
+            let first = base / block;
+            let end = top.div_ceil(block);
+            if end > first {
+                let at = u32::try_from(first).unwrap_or(u32::MAX);
+                let count = u32::try_from(end - first).unwrap_or(u32::MAX);
+                tables.push((class, at, count));
+            }
+        }
+        self.pair.submit(runtime::Request::Import {
+            owner,
+            tables,
+            lender: runtime::Lender {
+                endpoint: lend.endpoint,
+                session: lend.session,
+                owner: OwnerId(lend.owner),
+            },
+            // The importer reads the lent pages over the transfer path every Storage Server
+            // starts with (`storage_config.handoff_transports`' default, NIXL).
+            push: false,
+            transport: runtime::transport_code(evoserve::kv::Transport::Nixl),
+            trace,
+        });
+        self.importing.insert(owner, import);
+    }
+
     /// An effect the machine asks only after an input this driver never gives (`MoveGroup`, the
-    /// host tier's `Store`/`Demote`/`Prefetch`, a `Lend`, an arrival that imports): one that
-    /// arrives is a fault of the machine's composition with this driver.
+    /// host tier's `Store`/`Demote`/`Prefetch`): one that arrives is a fault of the machine's
+    /// composition with this driver.
     fn unasked(&mut self, effect: &str, request: u64) {
         self.fail(Error::Executor(format!(
             "the serving machine asked to {effect} (request {request}), which this scheduler \
@@ -1244,7 +1357,11 @@ impl Scheduler {
         let Some(entry) = self.cache.remove(&id) else {
             return;
         };
-        if let Some((owner, _)) = entry.owner {
+        // An owner a lend took is the lend's: the pool releases it once its importer returns
+        // it or its lease passes.
+        if let Some((owner, _)) = entry.owner
+            && entry.lent.is_none()
+        {
             self.growing.remove(&owner);
             self.pair.submit(runtime::Request::Detach {
                 owner,
@@ -1338,6 +1455,64 @@ impl Scheduler {
             }
             (runtime::Request::Commit { .. }, completion) => {
                 self.committed(&request, &completion);
+            }
+            // The lend took effect: the request ends here, naming the lend, and its owner is the
+            // lend's from now on.
+            (runtime::Request::Lend { owner, .. }, Completion::Done) => {
+                if let Some(lend) = self.lending.remove(owner) {
+                    let id = RequestId(lend.request());
+                    let tokens = u32::try_from(lend.through()).unwrap_or(u32::MAX);
+                    if let Some(entry) = self.cache.get_mut(&id) {
+                        entry.lent = Some(proto::request::Lend {
+                            endpoint: self.config.storage.clone(),
+                            session: self.session,
+                            owner: owner.0,
+                            tokens,
+                            stored: 0,
+                        });
+                    }
+                    self.pair.lent(*owner);
+                    self.take(lend.taken());
+                    self.perform();
+                }
+            }
+            (runtime::Request::Lend { owner, .. }, Completion::Refused { cause }) => {
+                if let Some(lend) = self.lending.remove(owner) {
+                    let id = RequestId(lend.request());
+                    tracing::warn!(request = id.0, ?cause, "the buffer pool refused a lend: the request runs on here");
+                    if let Some(entry) = self.cache.get_mut(&id) {
+                        entry.keeps = true;
+                    }
+                    self.take(lend.refused());
+                    self.perform();
+                }
+            }
+            // The import placed and filled the lent positions: the prefill replica's step lands
+            // as the request's. Its token past them is the record's own (the continuation
+            // carries the token the prefill sampled), unless the lend reaches the record's end.
+            (runtime::Request::Import { owner, .. }, Completion::Imported { .. }) => {
+                if let Some(import) = self.importing.remove(owner) {
+                    let id = RequestId(import.request());
+                    let (_, top) = import.positions();
+                    let record = self.cache.get(&id).map_or(0, |entry| entry.prompt.len());
+                    let input = if top < record {
+                        import.imported(Vec::new())
+                    } else {
+                        import.failed()
+                    };
+                    self.take(input);
+                    self.perform();
+                }
+            }
+            (runtime::Request::Import { owner, .. }, Completion::Failed | Completion::Refused { .. }) => {
+                if let Some(import) = self.importing.remove(owner) {
+                    tracing::warn!(
+                        request = import.request(),
+                        "the import of a lend failed: the request computes its prompt here"
+                    );
+                    self.take(import.failed());
+                    self.perform();
+                }
             }
             (runtime::Request::Evict { .. }, Completion::Evicted { keys }) => {
                 self.count_evicted(keys.len());
@@ -1919,12 +2094,14 @@ impl Scheduler {
                     .map_or(proto::request::MigrationCause::Drain, |drain| drain.cause);
                 terminals.push(super::types::migratable(cause));
             }
-            // The request's positions were lent to the host that continues it.
-            (None, End::Handed) => {
-                terminals.push(super::types::migratable(
-                    proto::request::MigrationCause::Handoff,
-                ));
-            }
+            // The request's positions were lent to the replica that continues it, which the
+            // migratable event names.
+            (None, End::Handed) => terminals.push(Event::Migratable {
+                cause: proto::request::MigrationCause::Handoff,
+                denoised_steps: 0,
+                stored_layout: Vec::new(),
+                lend: entry.lent.clone(),
+            }),
         }
         entry.ended = true;
         for terminal in terminals {
