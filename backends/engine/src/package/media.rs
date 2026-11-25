@@ -3,7 +3,9 @@
 //! Exposes pure container decoding, probing, LANCZOS image resizing, H.264/AAC encoding, and MP4
 //! muxing to host-side WebAssembly packages (`Processor`, `Handler`) with zero model knowledge,
 //! and decodes the frame of an image a model's content function encodes
-//! (`runner::step::content`).
+//! (`runner::step::content`). Images are probed and decoded in this process
+//! (`media::probe::probe_image`, `media::read::read_image`), so image inputs need no media
+//! component; audio and video calls run in the `evoserve-media` child.
 //!
 //! The extents a package passes are its own, so every result is sized with checked arithmetic
 //! and refused before the host does the work when it exceeds [`PACKAGE_BYTES`], the most a
@@ -52,35 +54,15 @@ fn result_bytes(what: &str, factors: &[u64]) -> Result<usize> {
         })
 }
 
-/// The facts of an image the reader decodes: its header probed in the media child, and its
-/// displayed size within the readers' pixel bound.
-///
-/// # Errors
-///
-/// An image the child cannot read, or one of more pixels than the reader decodes.
-fn readable_image(bytes: &[u8]) -> Result<media::probe::ImageFacts> {
-    let facts = probe_image(bytes).map_err(|err| Error::new(err.to_string()))?;
-    let pixels = u64::from(facts.width) * u64::from(facts.height);
-    if pixels > readable::IMAGE_PIXELS {
-        return Err(Error::new(format!(
-            "an image of {}x{} pixels exceeds the {} the reader decodes",
-            facts.width,
-            facts.height,
-            readable::IMAGE_PIXELS
-        )));
-    }
-    Ok(facts)
-}
-
 /// Stateless host service implementing [`MediaObject`] over `backends/media`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct HostMedia;
 
 impl MediaObject for HostMedia {
     fn decode_image(&self, bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
-        // The header and the pixels are decoded in the media child; the size the header states
-        // is checked against the readers' pixel bound before the result is allocated.
-        let facts = readable_image(bytes)?;
+        // The probe checks the format and the size the header states against the readers' pixel
+        // bound before the result is allocated.
+        let facts = probe_image(bytes).map_err(|err| Error::new(err.to_string()))?;
         let pixels = u64::from(facts.width) * u64::from(facts.height);
         let transform = ImageTransform {
             resized: (facts.width, facts.height),
@@ -95,9 +77,10 @@ impl MediaObject for HostMedia {
     fn probe(&self, kind: &str, bytes: &[u8]) -> Result<Vec<u8>> {
         match kind {
             "image" => {
-                // An image the decoder would refuse is refused when it is probed, so a request
-                // whose image its processor sized decodes it when its content is encoded.
-                let facts = readable_image(bytes)?;
+                // An image the decoder would refuse (its format, its pixel bound) is refused when
+                // it is probed, so a request whose image its processor sized decodes it when its
+                // content is encoded.
+                let facts = probe_image(bytes).map_err(|err| Error::new(err.to_string()))?;
                 serde_json::to_vec(&json!({
                     "kind": "image",
                     "width": facts.width,

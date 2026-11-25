@@ -1,8 +1,9 @@
-//! Typed subprocess IPC protocol for running FFmpeg codecs, probing, condition reading, and MP4
-//! muxing inside a long-lived `evoserve-media` child process.
+//! Typed subprocess IPC protocol for running FFmpeg codecs, container probing, audio and video
+//! condition reading, and MP4 muxing inside a long-lived `evoserve-media` child process. Images
+//! decode in the calling process ([`crate::read::read_image`]) and never cross this boundary.
 //!
 //! Control envelopes ([`Request`] and [`Response`]) travel as MessagePack frames over a dedicated
-//! Unix `socketpair` ([`service::Connection`]). Bulk media payloads (images, containers, RGB24
+//! Unix `socketpair` ([`service::Connection`]). Bulk media payloads (containers, RGB24
 //! video frames, PCM audio, encoded units, and finalized MP4 artifacts) cross zero-copy as sealed
 //! anonymous memory files (`memfd`, [`proto::MappedMedia`]) attached via `SCM_RIGHTS`.
 //!
@@ -48,7 +49,7 @@ use crate::mux::Container;
 use crate::probe;
 #[cfg(feature = "ffmpeg")]
 use crate::read;
-use crate::read::{AudioTransform, ImageTransform, VideoClip};
+use crate::read::{AudioTransform, VideoClip};
 #[cfg(feature = "ffmpeg")]
 use crate::runner::MediaRunner;
 use crate::{Error, Result};
@@ -61,15 +62,6 @@ pub const LIFELINE_OPTION: &str = proto::LIFELINE_OPTION;
 
 /// Upper bound on one media control frame (metadata only; bulk bytes travel in `memfd`s).
 const MAX_MESSAGE_BYTES: usize = 16 << 20;
-
-/// Probed image facts returned across the subprocess boundary.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImageFactsInfo {
-    /// The encoded format's MIME type (`image/png`).
-    pub format: String,
-    pub width: u32,
-    pub height: u32,
-}
 
 /// Preserved error classification returned across the subprocess boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,9 +79,6 @@ pub enum ErrorKind {
 pub enum Request {
     Ping,
     RequireCodecs,
-    ProbeImage {
-        bytes: u64,
-    },
     ProbeContainer {
         bytes: u64,
         formats: Vec<String>,
@@ -150,11 +139,6 @@ pub enum Request {
     CloseContainer {
         id: u64,
     },
-    ReadImage {
-        bytes: u64,
-        resized: (u32, u32),
-        window: (u32, u32, u32, u32),
-    },
     ReadAudio {
         bytes: u64,
         native_rate: u32,
@@ -181,7 +165,6 @@ pub enum Response {
     Pong,
     Ok,
     Offset { next: i64 },
-    ImageFacts(ImageFactsInfo),
     Container(probe::Container),
     AudioTrack(probe::DecodedTrack),
     Media { bytes: u64 },
@@ -377,19 +360,6 @@ impl Service {
                 self.runner.require_codecs()?;
                 Ok((Response::Ok, Vec::new()))
             }
-            Request::ProbeImage { bytes } => {
-                let mapped = map_optional_payload(bytes, descriptors)?;
-                let slice = mapped.as_ref().map_or(&[][..], |media| media.bytes());
-                let facts = probe::probe_image(slice)?;
-                Ok((
-                    Response::ImageFacts(ImageFactsInfo {
-                        format: facts.format.to_mime_type().to_owned(),
-                        width: facts.width,
-                        height: facts.height,
-                    }),
-                    Vec::new(),
-                ))
-            }
             Request::ProbeContainer {
                 bytes,
                 formats,
@@ -567,22 +537,6 @@ impl Service {
                     .unwrap_or_else(|error| error.into_inner())
                     .remove(&id);
                 Ok((Response::Ok, Vec::new()))
-            }
-            Request::ReadImage {
-                bytes,
-                resized,
-                window,
-            } => {
-                let out_bytes = elements::<u8>(
-                    "an image window",
-                    &[window.2 as usize, window.3 as usize, 3],
-                )?;
-                let mapped = map_optional_payload(bytes, descriptors)?;
-                let slice = mapped.as_ref().map_or(&[][..], |media| media.bytes());
-                let transform = ImageTransform { resized, window };
-                let mut rgb = vec![0_u8; out_bytes];
-                read::read_image(slice, &transform, &mut rgb)?;
-                media_reply(&rgb)
             }
             Request::ReadAudio {
                 bytes,
@@ -1019,27 +973,6 @@ impl Client {
         expect_ok(self.call(&Request::RequireCodecs, &[])?)
     }
 
-    /// Probes an image's format and orientation-applied dimensions via `memfd`.
-    pub fn probe_image(&mut self, data: &[u8]) -> Result<ImageFactsInfo> {
-        let fd = (!data.is_empty())
-            .then(|| seal_to_memfd(data))
-            .transpose()?;
-        let borrowed: Vec<BorrowedFd<'_>> = fd.iter().map(OwnedFd::as_fd).collect();
-        self.probe_image_raw(data.len() as u64, &borrowed)
-    }
-
-    /// Probes an already-mapped [`MappedMedia`] image without copying its bytes.
-    pub fn probe_image_media(&mut self, media: &MappedMedia) -> Result<ImageFactsInfo> {
-        let fd = media
-            .descriptor()
-            .ok_or_else(|| Error::invalid("mapped media missing descriptor"))?;
-        self.probe_image_raw(media.bytes().len() as u64, &[fd])
-    }
-
-    fn probe_image_raw(&mut self, bytes: u64, fds: &[BorrowedFd<'_>]) -> Result<ImageFactsInfo> {
-        expect_image_facts(self.call(&Request::ProbeImage { bytes }, fds)?)
-    }
-
     /// Probes a container's demuxer and streams via `memfd`.
     pub fn probe_container(
         &mut self,
@@ -1291,23 +1224,6 @@ impl Client {
     /// Discards standalone container `id` without finalizing.
     pub fn close_container(&mut self, id: u64) -> Result<()> {
         expect_ok(self.call(&Request::CloseContainer { id }, &[])?)
-    }
-
-    /// Decodes, resizes, and crops a condition image via `memfd`, returning RGB24 pixels in a
-    /// sealed [`MappedMedia`].
-    pub fn read_image(&mut self, data: &[u8], transform: ImageTransform) -> Result<MappedMedia> {
-        let fd = (!data.is_empty())
-            .then(|| seal_to_memfd(data))
-            .transpose()?;
-        let borrowed: Vec<BorrowedFd<'_>> = fd.iter().map(OwnedFd::as_fd).collect();
-        expect_media(self.call(
-            &Request::ReadImage {
-                bytes: data.len() as u64,
-                resized: transform.resized,
-                window: transform.window,
-            },
-            &borrowed,
-        )?)
     }
 
     /// Decodes, trims, and resamples a condition audio track via `memfd`, returning little-endian
@@ -1612,22 +1528,6 @@ impl SupervisedClient {
         })
     }
 
-    /// Probes an image's format and orientation-applied dimensions via `memfd`.
-    pub fn probe_image(&self, data: &[u8]) -> Result<ImageFactsInfo> {
-        let fd = (!data.is_empty())
-            .then(|| seal_to_memfd(data))
-            .transpose()?;
-        let borrowed: Vec<BorrowedFd<'_>> = fd.iter().map(OwnedFd::as_fd).collect();
-        let request = Request::ProbeImage {
-            bytes: data.len() as u64,
-        };
-        self.run(|client| {
-            client
-                .call_transport(&request, &borrowed)
-                .map(expect_image_facts)
-        })
-    }
-
     /// Probes a container's demuxer and streams via `memfd`.
     pub fn probe_container(
         &self,
@@ -1839,20 +1739,6 @@ impl SupervisedClient {
         self.run_session(|client| client.call_transport(&msg, &[]).map(expect_ok))
     }
 
-    /// Decodes, resizes, and crops a condition image via `memfd`.
-    pub fn read_image(&self, data: &[u8], transform: ImageTransform) -> Result<MappedMedia> {
-        let fd = (!data.is_empty())
-            .then(|| seal_to_memfd(data))
-            .transpose()?;
-        let borrowed: Vec<BorrowedFd<'_>> = fd.iter().map(OwnedFd::as_fd).collect();
-        let msg = Request::ReadImage {
-            bytes: data.len() as u64,
-            resized: transform.resized,
-            window: transform.window,
-        };
-        self.run(|client| client.call_transport(&msg, &borrowed).map(expect_media))
-    }
-
     /// Decodes, trims, and resamples a condition audio track via `memfd`.
     pub fn read_audio(&self, data: &[u8], transform: AudioTransform) -> Result<MappedMedia> {
         let fd = (!data.is_empty())
@@ -2046,19 +1932,6 @@ fn expect_offset(reply: (Response, Vec<OwnedFd>)) -> Result<i64> {
     }
 }
 
-fn expect_image_facts(reply: (Response, Vec<OwnedFd>)) -> Result<ImageFactsInfo> {
-    match reply {
-        (Response::ImageFacts(facts), out_fds) => {
-            ensure_no_descriptors(&out_fds)?;
-            Ok(facts)
-        }
-        (Response::Error { kind, message }, _) => Err(response_error(kind, message)),
-        (other, _) => Err(Error::Codec(format!(
-            "unexpected probe_image reply: {other:?}"
-        ))),
-    }
-}
-
 fn expect_container(reply: (Response, Vec<OwnedFd>)) -> Result<probe::Container> {
     match reply {
         (Response::Container(container), out_fds) => {
@@ -2100,13 +1973,32 @@ fn expect_media(reply: (Response, Vec<OwnedFd>)) -> Result<MappedMedia> {
 mod tests {
     use super::*;
 
-    /// 1x1 RGB PNG bytes for deterministic image probe round-trip.
-    fn one_by_one_png() -> Vec<u8> {
-        let mut out = Vec::new();
-        let img = image::RgbImage::from_pixel(1, 1, image::Rgb([12, 34, 56]));
-        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
-            .unwrap();
-        out
+    /// A stereo 16-bit PCM WAV of `samples` samples at `rate`: the left channel's first sample
+    /// is -16384 and the right's 16384, half of full scale.
+    fn stereo_wav(rate: u32, samples: usize) -> Vec<u8> {
+        // Two channels of two bytes: four bytes per sample.
+        let data_bytes = u32::try_from(samples * 4).unwrap();
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        // The 16-byte PCM format chunk: format 1, channels, rate, byte rate, block alignment
+        // and bits per sample.
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for sample in 0..samples {
+            let value = ((sample % 64) as i16 - 32) * 512;
+            wav.extend_from_slice(&value.to_le_bytes());
+            wav.extend_from_slice(&(-value).to_le_bytes());
+        }
+        wav
     }
 
     #[test]
@@ -2115,10 +2007,10 @@ mod tests {
         let mut server_conn = Connection::new(server_sock).unwrap();
         let mut client_conn = Connection::new(client_sock).unwrap();
 
-        let png = one_by_one_png();
-        let input_fd = seal_to_memfd(&png).unwrap();
+        let wav = stereo_wav(44_100, 100);
+        let input_fd = seal_to_memfd(&wav).unwrap();
         let req = Request::ReadAudio {
-            bytes: png.len() as u64,
+            bytes: wav.len() as u64,
             native_rate: 44_100,
             start: 0,
             source_samples: 100,
@@ -2130,10 +2022,10 @@ mod tests {
 
         let (received_req, fds) = server_conn.recv_next_with::<Request>().unwrap();
         assert_eq!(received_req, req);
-        let mapped = map_optional_payload(png.len() as u64, fds)
+        let mapped = map_optional_payload(wav.len() as u64, fds)
             .unwrap()
             .unwrap();
-        assert_eq!(mapped.bytes(), png.as_slice());
+        assert_eq!(mapped.bytes(), wav.as_slice());
 
         server_conn.deliver(&Response::Offset { next: 42 }).unwrap();
         let (reply, out_fds) = client_conn.recv_next_with::<Response>().unwrap();
@@ -2157,21 +2049,21 @@ mod tests {
             Response::Pong
         );
 
-        let png = one_by_one_png();
-        let fd = seal_to_memfd(&png).unwrap();
+        let wav = stereo_wav(16_000, 100);
+        let fd = seal_to_memfd(&wav).unwrap();
         let (reply, out_fds) = service.dispatch(
-            Request::ProbeImage {
-                bytes: png.len() as u64,
+            Request::DecodedTrack {
+                bytes: wav.len() as u64,
             },
             vec![fd],
         );
         assert!(out_fds.is_empty());
         assert_eq!(
             reply,
-            Response::ImageFacts(ImageFactsInfo {
-                format: "image/png".to_owned(),
-                width: 1,
-                height: 1,
+            Response::AudioTrack(probe::DecodedTrack {
+                rate: 16_000,
+                channels: 2,
+                samples: 100,
             })
         );
 
@@ -2196,14 +2088,19 @@ mod tests {
             Service::new().serve(server_conn, None).unwrap();
         });
 
-        let png = one_by_one_png();
-        let input_fd = seal_to_memfd(&png).unwrap();
+        // Four samples kept at the track's own rate: interleaved stereo `f32`, the first pair
+        // at half of full scale.
+        let wav = stereo_wav(16_000, 100);
+        let input_fd = seal_to_memfd(&wav).unwrap();
         client_conn
             .send_with(
-                &Request::ReadImage {
-                    bytes: png.len() as u64,
-                    resized: (2, 2),
-                    window: (0, 0, 2, 2),
+                &Request::ReadAudio {
+                    bytes: wav.len() as u64,
+                    native_rate: 16_000,
+                    start: 0,
+                    source_samples: 4,
+                    samples: 4,
+                    rate: 16_000,
                 },
                 &[input_fd.as_fd()],
             )
@@ -2212,8 +2109,14 @@ mod tests {
 
         let (response, out_fds) = client_conn.recv_next_with::<Response>().unwrap();
         let mapped = expect_media((response, out_fds)).unwrap();
-        assert_eq!(mapped.bytes().len(), 2 * 2 * 3);
-        assert_eq!(&mapped.bytes()[..3], &[12, 34, 56]);
+        assert_eq!(mapped.bytes().len(), 4 * 2 * size_of::<f32>());
+        let first: Vec<f32> = mapped.bytes()[..8]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect();
+        assert_eq!(first, [-0.5, 0.5]);
 
         client_conn.shutdown();
         server_thread.join().unwrap();

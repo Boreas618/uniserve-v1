@@ -10,22 +10,24 @@ publish = false
 # Link the FFmpeg 8.1 C shim (`src/ffi/shim.c`) directly into this crate for the standalone
 # `evoserve-media` subprocess binary and FFmpeg integration tests. Without this feature, the
 # library links zero FFmpeg C libraries and delegates FFmpeg-requiring operations to a supervised
-# `evoserve-media` subprocess over `service::Connection` + `SCM_RIGHTS` `memfd`.
-ffmpeg = ["dep:png"]
+# `evoserve-media` subprocess over `service::Connection` + `SCM_RIGHTS` `memfd`. Images decode in
+# the calling process in every build (`image`, `png`).
+ffmpeg = []
 # Build the pinned FFmpeg 8.1.2 and libx264 from their release sources into the build's output
 # directory instead of finding FFmpeg 8.1 through pkg-config (the `vendored` module of `build.rs`).
 vendored = ["ffmpeg"]
 
 [dependencies]
 clap.workspace = true
+# The still-image decoders (PNG, JPEG, WebP, GIF) every build reads images with, in the calling
+# process: pure Rust, licensed MIT OR Apache-2.0, with no FFmpeg (`read::read_image`).
 image.workspace = true
 libc.workspace = true
 # The greatest common divisor a video stream's display aspect is reduced by.
 num-integer.workspace = true
 # A PNG's own color type, which decides how Pillow reduces its 16-bit samples
-# to 8 bits; read by the `ffmpeg` build's in-process image decode
-# (`read::decode_rgb`).
-png = { workspace = true, optional = true }
+# to 8 bits (`read::decode_rgb`).
+png.workspace = true
 proto.workspace = true
 serde.workspace = true
 service.workspace = true
@@ -41,8 +43,8 @@ required-features = ["ffmpeg"]
 name = "codec"
 required-features = ["ffmpeg"]
 
-# The readers decode in-process only in the `ffmpeg` build; without it they hand media to the
-# `evoserve-media` child.
+# The audio and video readers decode in-process only in the `ffmpeg` build; without it they hand
+# media to the `evoserve-media` child. Images decode in-process in every build (`tests/image.rs`).
 [[test]]
 name = "read"
 required-features = ["ffmpeg"]

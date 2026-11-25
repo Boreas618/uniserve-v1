@@ -21,18 +21,22 @@
 //! from what the server probed fails the request instead of misaligning its
 //! rows.
 //!
-//! Images are decoded by the `image` crate, in the supervised `evoserve-media`
-//! child when the crate is built without the `ffmpeg` feature (every serving
-//! binary): an image is a client's bytes, and a decoder's fault there ends only
-//! the child. Its lossless PNG decoder, with 16-bit samples reduced to 8 bits
-//! as Pillow reduces them, reproduces Pillow's bytes exactly, which the tests
-//! assert; JPEG rounds differently from libjpeg-turbo by a few units per
+//! Images are decoded in this process by the `image` crate, a permissively
+//! licensed Rust decoder that needs no FFmpeg, so a host without the media
+//! component reads them; audio tracks and reference videos decode through
+//! FFmpeg, in the supervised `evoserve-media` child when the crate is built
+//! without the `ffmpeg` feature (every serving binary). The image formats read
+//! are those OpenAI's image inputs accept, PNG, JPEG, WebP and GIF (its first
+//! frame), and an image's header is checked against them and against the
+//! largest image the readers decode ([`crate::probe::readable`]) before any
+//! pixel is decoded. The lossless PNG decoder, with 16-bit samples reduced to
+//! 8 bits as Pillow reduces them, reproduces Pillow's bytes exactly, which the
+//! tests assert; JPEG rounds differently from libjpeg-turbo by a few units per
 //! channel, which the design's numerical tolerance allows and the §10 visual
-//! check covers. The
-//! crate's other formats (BMP, GIF, WebP) have no fixtures here, so no
-//! equality is claimed for them. Every decoder that exposes EXIF metadata
-//! (JPEG, PNG's `eXIf` chunk, WebP, TIFF) has its orientation applied, all
-//! eight EXIF cases included.
+//! check covers. WebP and GIF have no reference fixtures here, so no equality
+//! with Pillow is claimed for them. Every decoder that exposes EXIF metadata
+//! (JPEG, PNG's `eXIf` chunk, WebP) has its orientation applied, all eight
+//! EXIF cases included.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -138,7 +142,6 @@ pub struct ConditionProducts<'a> {
 }
 
 /// An image decoded to RGB24 rows.
-#[cfg(feature = "ffmpeg")]
 struct Rgb24 {
     width: u32,
     height: u32,
@@ -168,34 +171,22 @@ fn clip_bytes(clip: &VideoClip) -> Result<(usize, usize)> {
 /// (`convert_to_rgb`), which composite nothing onto a background. A PNG's
 /// 16-bit samples are reduced to 8 bits by Pillow's [`Reduction`], not by the
 /// `image` crate's conversion, which rounds (`(v + 128) / 257`) and so differs
-/// from Pillow's in most samples. PNG's is the only decoder of this build that
-/// yields 16-bit samples.
+/// from Pillow's in most samples. PNG's is the only decoder of the formats read
+/// that yields 16-bit samples. A GIF decodes to its first frame on its logical
+/// screen.
 ///
-/// The size its header states is checked against
-/// [`crate::probe::readable::IMAGE_PIXELS`] before any pixel is decoded.
-#[cfg(feature = "ffmpeg")]
+/// The format and the size its header states are checked
+/// ([`crate::probe::image_decoder`]) before any pixel is decoded.
 fn decode_rgb(encoded: &[u8]) -> Result<Rgb24> {
     use image::ImageDecoder as _;
 
-    let reader = image::ImageReader::new(std::io::Cursor::new(encoded))
-        .with_guessed_format()
-        .map_err(|error| Error::Codec(format!("reading a condition image's format: {error}")))?;
-    let mut decoder = reader
-        .into_decoder()
-        .map_err(|error| Error::Codec(format!("decoding a condition image: {error}")))?;
-    let (width, height) = decoder.dimensions();
-    if u64::from(width) * u64::from(height) > crate::probe::readable::IMAGE_PIXELS {
-        return Err(Error::Invalid(format!(
-            "a condition image of {width}x{height} pixels exceeds the {} the reader decodes",
-            crate::probe::readable::IMAGE_PIXELS
-        )));
-    }
+    let (_, mut decoder) = crate::probe::image_decoder(encoded)?;
     // A missing or unknown orientation tag leaves the pixels as they are.
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut decoded = image::DynamicImage::from_decoder(decoder)
-        .map_err(|error| Error::Codec(format!("decoding a condition image: {error}")))?;
+        .map_err(|error| Error::Codec(format!("decoding an image: {error}")))?;
     decoded.apply_orientation(orientation);
 
     let (width, height) = (decoded.width(), decoded.height());
@@ -226,7 +217,6 @@ fn decode_rgb(encoded: &[u8]) -> Result<Rgb24> {
 /// first byte of each big-endian sample; the RGB conversion then copies those
 /// bytes. A `tRNS` chunk changes neither, since it only sets the image's
 /// `transparency` information.
-#[cfg(feature = "ffmpeg")]
 #[derive(Clone, Copy, Debug)]
 enum Reduction {
     /// A sample under 256 is kept and a larger one becomes 255.
@@ -235,7 +225,6 @@ enum Reduction {
     HighByte,
 }
 
-#[cfg(feature = "ffmpeg")]
 impl Reduction {
     /// The reduction Pillow applies to the PNG file `encoded`.
     ///
@@ -271,7 +260,6 @@ impl Reduction {
 
 /// The RGB24 rows of a 16-bit image: each pixel's luminance in every channel,
 /// or its red, green and blue, reduced by `reduction`; alpha is discarded.
-#[cfg(feature = "ffmpeg")]
 fn reduce<P>(image: &image::ImageBuffer<P, Vec<u16>>, reduction: Reduction) -> Vec<u8>
 where
     P: image::Pixel<Subpixel = u16>,
@@ -292,9 +280,10 @@ where
 /// # Errors
 ///
 /// [`crate::Error::Invalid`] when the transform's extent cannot be addressed,
-/// the image decodes to another raster than the transform states, or `out` has
-/// another length;
-/// [`crate::Error::Codec`] when decoding fails.
+/// the image is in a format the readers do not read or holds more pixels than
+/// they decode, it decodes to another raster than the transform states, or
+/// `out` has another length;
+/// [`crate::Error::Codec`] when its format is unknown or decoding fails.
 pub fn read_image(encoded: &[u8], transform: &ImageTransform, out: &mut [u8]) -> Result<()> {
     let (_, _, width, height) = transform.window;
     let expected = elements::<u8>(
@@ -307,29 +296,11 @@ pub fn read_image(encoded: &[u8], transform: &ImageTransform, out: &mut [u8]) ->
         ));
     }
 
-    #[cfg(feature = "ffmpeg")]
-    {
-        fit_image(decode_rgb(encoded)?, transform, out)
-    }
-    #[cfg(not(feature = "ffmpeg"))]
-    {
-        use proto::media::ArtifactMedia as _;
-        let mapped = crate::subprocess::shared_client().read_image(encoded, *transform)?;
-        if mapped.bytes().len() != out.len() {
-            return Err(Error::Invalid(format!(
-                "the media child returned {} bytes of a condition image, its window holds {}",
-                mapped.bytes().len(),
-                out.len()
-            )));
-        }
-        out.copy_from_slice(mapped.bytes());
-        Ok(())
-    }
+    fit_image(decode_rgb(encoded)?, transform, out)
 }
 
 /// Resizes `decoded` to `transform`'s raster and writes its window into `out`, which holds
 /// exactly the window.
-#[cfg(feature = "ffmpeg")]
 fn fit_image(decoded: Rgb24, transform: &ImageTransform, out: &mut [u8]) -> Result<()> {
     let (left, top, width, height) = transform.window;
     // Pillow's resize to the image's own size is a copy, so an image already

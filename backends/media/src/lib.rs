@@ -41,10 +41,12 @@
 //! enabled (used by the standalone `evoserve-media` binary and FFmpeg tests).
 //! Without the `ffmpeg` feature (the default for library consumers such as
 //! `engine` and `eval`), the crate links zero FFmpeg libraries: host resampling
-//! runs in-process while FFmpeg-backed operations, and image probing and
-//! reading, whose decoders parse a client's bytes, delegate to a supervised
-//! `evoserve-media` child process over [`subprocess`] (`service::Connection` +
-//! `SCM_RIGHTS` `memfd`), where a decoder's fault ends only the child.
+//! runs in-process while FFmpeg-backed operations (audio and video probing and
+//! reading, encoding and muxing) delegate to a supervised `evoserve-media`
+//! child process over [`subprocess`] (`service::Connection` + `SCM_RIGHTS`
+//! `memfd`). Images are probed and decoded in the calling process in every
+//! build, by the `image` crate's Rust decoders, so a host without the media
+//! component reads image inputs.
 //!
 //! [`MediaRunner`] is the side the main process calls: one value holding the
 //! MP4 assemblies of the requests it is assembling, with every operation safe

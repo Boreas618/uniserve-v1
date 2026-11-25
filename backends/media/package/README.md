@@ -1,6 +1,6 @@
 # evoserve-media
 
-EvoServe's media component: the `evoserve-media` executable, which probes, decodes, encodes (H.264 with libx264, AAC) and muxes (MP4) media for EvoServe, with the FFmpeg 8.1.2 and libx264 shared libraries it links. EvoServe starts it as a separate process when a deployment serves video or a request carries media inputs; a host that serves only text needs no media component.
+EvoServe's media component: the `evoserve-media` executable, which probes, decodes, encodes (H.264 with libx264, AAC) and muxes (MP4) media for EvoServe, with the FFmpeg 8.1.2 and libx264 shared libraries it links. EvoServe starts it as a separate process when a deployment serves video or a request carries audio or video inputs; a host that serves only chat, image inputs included, needs no media component.
 
 This package is licensed under the GNU General Public License, version 3 or later (`COPYING`); `NOTICE` names the works it combines and their licenses, and `CORRESPONDING-SOURCE` states where its Corresponding Source is offered. EvoServe itself is licensed under the Apache License, Version 2.0, and its distribution contains none of this package.
 

@@ -389,10 +389,12 @@ pub(crate) fn prepare_engine(
     };
     crate::config::refuse_foreign_options(stated, kind, label)?;
 
-    // A video deployment's requests are probed, encoded and muxed by the media component, which
-    // is installed apart from EvoServe (`service::program::MEDIA`): a deployment this host could
-    // not serve is refused at its start or update, naming how to install the component, rather
-    // than started to fail every request.
+    // A video deployment's outputs are encoded and muxed, and its audio and video inputs probed
+    // and decoded, by the media component, which is installed apart from EvoServe
+    // (`service::program::MEDIA`): a deployment this host could not serve is refused at its start
+    // or update, naming how to install the component, rather than started to fail every request.
+    // A chat deployment needs no media component: it carries no audio or video, and its image
+    // inputs are read in the engine's process (`media::read::read_image`).
     if kind == ModelKind::Video {
         service::program::MEDIA
             .locate()

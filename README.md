@@ -38,7 +38,7 @@ Every core machine also carries:
 | OS / Arch | Linux on `x86_64` or `aarch64` |
 | GPU | NVIDIA Hopper or Blackwell (validated on H200, GB200, RTX PRO 6000 Blackwell) |
 | CUDA / NCCL / CUPTI | CUDA 13+, `libnccl.so.2` ≥ 2.30.4, `libcupti.so.13` ≥ 13.4.92 on the default loader path |
-| Media component (optional) | `evoserve-media`, for video generation and image, audio or video inputs: a package of its own under the GPL-3.0-or-later, whose build compiles FFmpeg 8.1.2 and libx264 from source (a C compiler, `make`, `nasm` on x86-64) ([backends/media/README.md](backends/media/README.md)) |
+| Media component (optional) | `evoserve-media`, for video generation and its audio and video inputs (image inputs need none): a package of its own under the GPL-3.0-or-later, whose build compiles FFmpeg 8.1.2 and libx264 from source (a C compiler, `make`, `nasm` on x86-64) ([backends/media/README.md](backends/media/README.md)) |
 | Build tools | `rustup` (toolchain and `wasm32-unknown-unknown` pinned by `rust-toolchain.toml`), `libclang` ≥ 18, `uv`, Python 3.12 (for kernel compilation and Python tests) |
 
 For multi-host RDMA KV transfers, see [docs/nixl.md](docs/nixl.md) and [docs/mooncake.md](docs/mooncake.md).
@@ -53,7 +53,7 @@ uv venv --python /usr/bin/python3.12 /opt/evoserve
 uv pip install --python /opt/evoserve/bin/python .
 export PATH=/opt/evoserve/bin:$PATH
 cargo fetch --manifest-path "$(evoserve sysroot)/Cargo.toml"
-# For video generation and media inputs, the media component beside it:
+# For video generation, the media component beside it:
 # uv pip install --python /opt/evoserve/bin/python ./backends/media/package
 ```
 
@@ -65,12 +65,12 @@ For development, from the repository root:
 rustup toolchain install
 uv sync --locked --python /usr/bin/python3.12 --extra dev --extra test
 # Add --extra gpu for GPU/FastH3 Python dependencies
-# Add --extra media for the media component (video generation, media inputs)
+# Add --extra media for the media component (video generation)
 ```
 
 `uv run evoserve ...` builds and runs the `evoserve` binary in `.venv`, an editable install: a development build, which serves this checkout as its live source, as every Cargo build of `evoserve` here does (`target/release/evoserve`). `EVOSERVE_SYSROOT=<directory>` names another sysroot for any build. Native libraries (NVIDIA driver, NCCL, CUPTI) are discovered through the standard loader paths; see [backends/compile/python/README.md](backends/compile/python/README.md) for the compile environment.
 
-EvoServe serves text without the media component. Video generation and requests with image, audio or video inputs need it: `evoserve-media`, a separate GPL-3.0-or-later package ([License](#license)) that `--extra media` builds and installs into the environment beside `evoserve` (or `uv pip install ./backends/media/package` into any environment). Without it, a video deployment's start is refused and a media input fails, each with an error naming the component and how to install it ([docs/configuration.md](docs/configuration.md#media-component)).
+EvoServe serves text, and chat with image inputs (PNG, JPEG, WebP and GIF, decoded in the engine's process by EvoServe's own Apache-licensed image reader), without the media component. Video generation and its audio and video inputs need it: `evoserve-media`, a separate GPL-3.0-or-later package ([License](#license)) that `--extra media` builds and installs into the environment beside `evoserve` (or `uv pip install ./backends/media/package` into any environment). Without it, a video deployment's start is refused and an audio or video input fails, each with an error naming the component and how to install it ([docs/configuration.md](docs/configuration.md#media-component)).
 
 ## Quickstart
 
@@ -241,6 +241,6 @@ docs/                   User and architecture documentation
 
 ## License
 
-EvoServe is licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)); [NOTICE](NOTICE) names the third-party code the source includes and its licenses, and [docs/licenses.md](docs/licenses.md) states what each distribution contains under which license, with the inventory of the third-party crates and Python distributions each program is built with or installs. The source contains no FFmpeg or libx264 code, and EvoServe's distribution (the `evoserve` package: `evoserve` and `evoserve-download`) contains no media component and links no FFmpeg or libx264 library.
+EvoServe is licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)); [NOTICE](NOTICE) names the third-party code the source includes and its licenses, and [docs/licenses.md](docs/licenses.md) states what each distribution contains under which license, with the inventory of the third-party crates and Python distributions each program is built with or installs. The source contains no FFmpeg or libx264 code, and EvoServe's distribution (the `evoserve` package: `evoserve` and `evoserve-download`) contains no media component and links no FFmpeg or libx264 library; it reads image inputs with the permissively licensed (MIT OR Apache-2.0) Rust decoders of the `image` crate.
 
 The media component, `evoserve-media`, is a separate, optional component. It links an FFmpeg configured with libx264 (`--enable-gpl --enable-version3 --enable-libx264`), so as a whole it is licensed under the GNU GPL, version 3 or later, while the EvoServe sources it is built from remain Apache-2.0. It is its own package, [`backends/media/package`](backends/media/package), with its own license texts and notice; a binary distribution of it is offered with its Corresponding Source, the source release that [`tools/release/media_source.sh`](tools/release/media_source.sh) makes (its sources, the vendored Rust crates, and the FFmpeg and libx264 source archives). Users may instead build it from source ([backends/media/README.md](backends/media/README.md)). `evoserve` starts it as a separate program when it is installed.

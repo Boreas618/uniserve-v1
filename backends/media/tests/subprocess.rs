@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use media::read::{AudioTransform, ImageTransform, VideoClip};
+use media::read::{AudioTransform, VideoClip};
 use media::subprocess::{Client, SupervisedClient};
 use media::{Error, Rgb24Frames, audio_samples};
 use proto::media::ArtifactMedia as _;
@@ -20,14 +20,6 @@ fn media_bin() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_evoserve-media"))
 }
 
-fn solid_png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let img = image::RgbImage::from_pixel(width, height, image::Rgb(rgb));
-    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
-        .unwrap();
-    out
-}
-
 #[test]
 fn long_lived_subprocess_roundtrips_probe_encode_mux_and_decode_over_memfd() {
     let mut client = Client::spawn(media_bin()).expect("spawn evoserve-media");
@@ -37,25 +29,7 @@ fn long_lived_subprocess_roundtrips_probe_encode_mux_and_decode_over_memfd() {
     client.ping().expect("ping");
     client.require_codecs().expect("require_codecs");
 
-    // 1. Image probe and resize/crop over SCM_RIGHTS memfd.
-    let png = solid_png(4, 4, [24, 96, 180]);
-    let facts = client.probe_image(&png).expect("probe_image");
-    assert_eq!(facts.format, "image/png");
-    assert_eq!((facts.width, facts.height), (4, 4));
-
-    let cropped = client
-        .read_image(
-            &png,
-            ImageTransform {
-                resized: (4, 4),
-                window: (1, 1, 2, 2),
-            },
-        )
-        .expect("read_image");
-    assert_eq!(cropped.bytes().len(), 2 * 2 * 3);
-    assert_eq!(&cropped.bytes()[..3], &[24, 96, 180]);
-
-    // 2. Encode two video units and an audio track into sealed MappedMedia memfds, then mux them
+    // 1. Encode two video units and an audio track into sealed MappedMedia memfds, then mux them
     //    back through the same long-lived process with zero extra byte copies.
     let (width, height, unit_frames) = (64_u32, 48_u32, 5_usize);
     let shade_a = vec![50_u8; unit_frames * width as usize * height as usize * 3];
@@ -182,7 +156,10 @@ fn long_lived_subprocess_roundtrips_probe_encode_mux_and_decode_over_memfd() {
 
     // 4. Error kinds survive the subprocess boundary without crashing the reusable child.
     assert!(matches!(client.finish_mux(999), Err(Error::Invalid(_))));
-    assert!(matches!(client.probe_image(&[]), Err(Error::Codec(_))));
+    assert!(matches!(
+        client.probe_container(&[], &["mov"], Duration::from_secs(1)),
+        Err(Error::Codec(_) | Error::Invalid(_))
+    ));
 
     // All calls were handled by the exact same process, which exits cleanly on close.
     assert_eq!(client.pid(), pid);

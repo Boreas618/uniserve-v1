@@ -415,8 +415,8 @@ impl ContentState {
                 continue;
             }
 
-            // The frame the model's encode prepares: the image decoded in the media child, within
-            // the readers' pixel bound, as interleaved 8-bit RGB rows.
+            // The frame the model's encode prepares: the image decoded in this process, within the
+            // readers' formats and pixel bound, as interleaved 8-bit RGB rows.
             let (width, height, rgb) = match HostMedia.decode_image(bytes) {
                 Ok(decoded) => decoded,
                 Err(error) => {

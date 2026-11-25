@@ -71,37 +71,24 @@ impl Modules {
     }
 }
 
-/// The media backend each processor instance is lent as the base's `Media` object: a service
-/// made per instance. The engine lends its media child's ([`HostMedia`]), the process boundary
-/// where the client's containers are probed and decoded. It is lent as a charged service, so the
-/// time its calls take counts against the deadline of the call into the processor.
-pub(crate) type Media = Arc<dyn Fn() -> Box<dyn MediaObject> + Send + Sync>;
-
 /// The processors of one checkpoint, by the generation whose modules register them.
 pub(crate) struct Processors {
     checkpoint: PathBuf,
     /// The architecture the checkpoint declares, `None` for one that declares none.
     architecture: Option<String>,
-    /// The media backend lent to every instance.
-    media: Media,
     /// The open pools, the most recently used first.
     pools: Mutex<VecDeque<(Modules, Arc<Pool>)>>,
 }
 
 impl Processors {
     /// The processors of the checkpoint at `checkpoint`, opened as their generations' requests
-    /// arrive, lent the engine's media backend.
+    /// arrive. Each instance is lent the engine's media backend ([`HostMedia`]) as the base's
+    /// `Media` object, as a charged service, so the time its calls take counts against the
+    /// deadline of the call into the processor.
     pub(crate) fn new(checkpoint: &Path) -> Self {
-        Self::with_media(checkpoint, Arc::new(|| Box::new(HostMedia)))
-    }
-
-    /// The processors of the checkpoint at `checkpoint`, lent `media` as the base's media
-    /// backend.
-    pub(crate) fn with_media(checkpoint: &Path, media: Media) -> Self {
         Self {
             checkpoint: checkpoint.to_path_buf(),
             architecture: super::architecture(checkpoint).ok(),
-            media,
             pools: Mutex::new(VecDeque::new()),
         }
     }
@@ -144,7 +131,7 @@ impl Processors {
         };
         let mut objects = crate::stats::objects();
         objects.register_backend(FileBackend(Files::at(self.checkpoint.clone())));
-        objects.register_charged_service::<dyn MediaObject>((self.media)(), Access::Read);
+        objects.register_charged_service::<dyn MediaObject>(Box::new(HostMedia), Access::Read);
         let mut registry = Registry::with_builtins(
             &pool.builtins,
             pool.package.as_ref(),
@@ -211,7 +198,6 @@ impl Processors {
             package,
             architecture: self.architecture.clone()?,
             checkpoint: self.checkpoint.clone(),
-            media: Arc::clone(&self.media),
             idle: Mutex::new(Vec::new()),
         }))
     }
@@ -223,7 +209,6 @@ struct Pool {
     package: Option<Module>,
     architecture: String,
     checkpoint: PathBuf,
-    media: Media,
     idle: Mutex<Vec<Instance>>,
 }
 
@@ -268,7 +253,7 @@ impl Pool {
     fn open(&self) -> Result<Instance, String> {
         let mut objects = crate::stats::objects();
         objects.register_backend(FileBackend(Files::at(self.checkpoint.clone())));
-        objects.register_charged_service::<dyn MediaObject>((self.media)(), Access::Read);
+        objects.register_charged_service::<dyn MediaObject>(Box::new(HostMedia), Access::Read);
         let mut registry = Registry::with_builtins(
             &self.builtins,
             self.package.as_ref(),
