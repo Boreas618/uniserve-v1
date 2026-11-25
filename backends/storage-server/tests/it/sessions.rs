@@ -631,11 +631,6 @@ fn a_session_is_refused_what_the_server_does_not_serve() {
     restated.regions[HOST].unit_bytes = 64;
     assert_eq!(server_error(next.open_pool(restated)), ErrorKind::Invalid);
 
-    // An arena is one session's: another epoch naming the serving epoch's arena is refused.
-    let mut taken = layout(1);
-    taken.regions[UNITS] = layout(0).regions[UNITS].clone();
-    assert_eq!(server_error(next.open_pool(taken)), ErrorKind::Invalid);
-
     // At most 64 memories and host parts over the deployment's sessions.
     let mut wide = layout(1);
     for index in 2..66 {
@@ -657,6 +652,24 @@ fn a_session_is_refused_what_the_server_does_not_serve() {
     assert_eq!(second.regions[HOST], first.regions[HOST]);
     assert_ne!(second.regions[UNITS].0, first.regions[UNITS].0);
     assert_ne!(second.regions[1].0, first.regions[1].0);
+}
+
+/// Another epoch whose layout names the serving epoch's arena (a target of its layout, the
+/// previous epoch at a rollback) opens a session that maps it: the arena is the serving epoch's
+/// region, one ledger whose lease the serving engine's scheduler holds until the other epoch's
+/// promotion takes it (`Request::Lease`).
+#[test]
+fn another_epoch_naming_the_serving_epochs_arena_maps_it() {
+    let server = Running::with_children(None);
+    let (_daemon, claim) = claimed(&server.socket, &[0, 1]);
+    let mut serving = engine_head(&server.socket, 0, claim);
+    let (first, _) = serving.open_pool(layout(0)).unwrap();
+
+    let mut target = engine_head(&server.socket, 1, claim);
+    let mut shared = layout(1);
+    shared.regions[UNITS] = layout(0).regions[UNITS].clone();
+    let (second, _) = target.open_pool(shared).unwrap();
+    assert_eq!(second.regions[UNITS].0, first.regions[UNITS].0);
 }
 
 /// The standby of an epoch's serving engine, its own engine of the epoch (its own launch

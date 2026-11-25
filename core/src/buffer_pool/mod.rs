@@ -3293,6 +3293,7 @@ impl BufferPool {
                 // (`Input::Answer`): the Storage Server consumes the token it holds.
                 Request::Answer { .. } | Request::Moved { .. } => Err(Cause::Request),
                 Request::Instance => self.instance(queue),
+                Request::Lease { arena } => self.lease(queue, arena),
                 Request::Pin {
                     owner,
                     class,

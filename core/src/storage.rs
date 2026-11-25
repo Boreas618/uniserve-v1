@@ -890,6 +890,17 @@ pub enum Request {
     /// question states every place its arenas hold.
     // NAME-PENDING: `Instance`; `Register` (Linux `register_shrinker`), `Rebind` (Zircon `zx_pager_create` binding a pager to its VMOs).
     Instance,
+    /// The queue pair takes the lease of the ledger that holds arena region `arena`, as an engine
+    /// does when it is promoted: from now on its allocator answers for every arena of that ledger,
+    /// and its `Grow`s place pages there. The session must map every arena of the ledger. The
+    /// previous lessee's open question and waiting demands end short, and its pages stay its own
+    /// blocks', which no move of the new lessee's allocator touches. A session granted the lease
+    /// at its admission (the first to name the arenas, or the first after the lessee's session
+    /// closed) needs none.
+    // NAME-PENDING: `Lease`; `Lease` (Gray and Cheriton, SOSP 1989; Chubby), `Grant` (L4 grant, Liedtke 1995).
+    Lease {
+        arena: u32,
+    },
 }
 
 /// The result a completion on the buffer pool's completion queue carries.
@@ -1501,6 +1512,7 @@ pub open spec fn spec_encode_request(id: RequestId, req: Request) -> Seq<u8> {
                 + spec_encode_stamps(after@)
         }
         Request::Instance => seq![24u8],
+        Request::Lease { arena } => seq![25u8] + spec_u32_to_le_bytes(arena),
     }
 }
 
@@ -3765,7 +3777,7 @@ impl Request {
 
     fn encode_part_d(&self, id: RequestId, record: &mut Vec<u8>)
         requires
-            matches!(*self, Self::Grow {.. } | Self::Answer {.. } | Self::Moved {.. } | Self::Instance),
+            matches!(*self, Self::Grow {.. } | Self::Answer {.. } | Self::Moved {.. } | Self::Instance | Self::Lease {.. }),
         ensures
             final(record)@ =~= old(record)@ + spec_encode_request(id, *self),
     {
@@ -3797,6 +3809,10 @@ impl Request {
             Self::Instance => {
                 record.push(24);
             }
+            Self::Lease { arena } => {
+                record.push(25);
+                push_u32_le(record, *arena);
+            }
             _ => {}
         }
     }
@@ -3825,7 +3841,7 @@ impl Request {
             | Self::Resize {.. }
             | Self::Replicate {.. }
             | Self::Import {.. } => self.encode_part_c(id, record),
-            Self::Grow {.. } | Self::Answer {.. } | Self::Moved {.. } | Self::Instance => {
+            Self::Grow {.. } | Self::Answer {.. } | Self::Moved {.. } | Self::Instance | Self::Lease {.. } => {
                 self.encode_part_d(id, record)
             }
         }
@@ -4605,7 +4621,7 @@ impl Request {
         Ok(decoded)
     }
 
-    /// Decodes request variants 21 through 24 after the record's identity and tag.
+    /// Decodes request variants 21 through 25 after the record's identity and tag.
     ///
     /// Every variant of three fields is decoded by its own function whose proof chains
     /// [`lemma_seq_step`] over the fields read so far, as [`Self::decode_tag_b`] does.
@@ -4616,7 +4632,7 @@ impl Request {
     ) -> (res: Result<DecodedRequest, WireError>)
         requires
             old(reader).wf(),
-            21 <= tag && tag <= 24,
+            21 <= tag && tag <= 25,
         ensures
             final(reader).wf(),
             final(reader).buf == old(reader).buf,
@@ -4630,7 +4646,8 @@ impl Request {
             21 => Self::decode_grow(Ghost(id), reader),
             22 => Self::decode_answer(Ghost(id), reader),
             23 => Self::decode_moved(Ghost(id), reader),
-            _ => Ok(DecodedRequest::Ready(Self::Instance)),
+            24 => Ok(DecodedRequest::Ready(Self::Instance)),
+            _ => Ok(DecodedRequest::Ready(Self::Lease { arena: reader.word()? })),
         }
     }
 
@@ -4652,7 +4669,7 @@ impl Request {
             Self::decode_tag_b(Ghost(id), tag, &mut reader)?
         } else if tag <= 20 {
             Self::decode_tag_c(Ghost(id), tag, &mut reader)?
-        } else if tag <= 24 {
+        } else if tag <= 25 {
             Self::decode_tag_d(Ghost(id), tag, &mut reader)?
         } else {
             return Err(wire_err_u8(
@@ -5677,6 +5694,7 @@ mod tests {
                 after: vec![(GroupId(0), 3)],
             },
             Request::Instance,
+            Request::Lease { arena: 3 },
             Request::Resize {
                 arena: 3,
                 bytes: 8_523_776_000,
