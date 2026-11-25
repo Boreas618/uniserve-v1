@@ -8,6 +8,7 @@
 
 use std::time::{Duration, Instant};
 
+use engine::batch::cache::ContextPolicy;
 use engine::batch::{Batch, ErrorCode};
 use engine::scheduler::Message;
 use proto::request::{Event, FinishReason, GenerationRequest, MigrationCause, RequestId};
@@ -335,6 +336,49 @@ fn a_transferring_request_lends_its_prompt_and_its_continuation_imports_it() {
             .iter()
             .any(|request| matches!(request, Request::Import { .. }))
     );
+    continued(&harness, id, PROMPT, &batches, &[PROMPT as i32]);
+}
+
+/// P/D of a model that keeps a recurrent state: the continuation's import brings the state's
+/// checkpoint at the prompt's last block boundary beside the live state and the attention pages,
+/// and its commit, which publishes that checkpoint as the prompt's snapshot, is taken: the
+/// continuation decodes the sampled token as its first call and generates the rest of its budget
+/// (SD §3.6 "Handoff").
+#[test]
+fn a_recurrent_state_s_continuation_imports_the_checkpoint_its_commit_publishes() {
+    // Two whole blocks and a partial one: the prompt's last block boundary is position 8, whose
+    // checkpoint the commit of the imported step publishes.
+    const PROMPT: u32 = 2 * BLOCK + 3;
+    let mut harness = Deployment::tokens()
+        .cache(&[
+            (ContextPolicy::append(), BLOCK),
+            (ContextPolicy::overwrite(), BLOCK),
+        ])
+        .build();
+    let mut request = token(1, PROMPT, BUDGET);
+    request.transfer = true;
+    let id = harness.submit(request.clone());
+    harness.run_until(50, |harness| harness.terminal(id).is_some());
+    let Some(Event::Migratable {
+        cause: MigrationCause::Handoff,
+        lend: Some(lend),
+        ..
+    }) = harness.terminal(id)
+    else {
+        panic!("{:?}", harness.events(id));
+    };
+    let generated = harness.tokens(id);
+
+    // The decode replica knows none of the prompt's blocks: the blocks the prefill published here
+    // are evicted, so the continuation imports every lent position and publishes them.
+    let (reply, replied) = crossbeam_channel::bounded(1);
+    harness.apply(Message::Flush(reply));
+    replied.try_recv().unwrap();
+    harness.run(5);
+    let mut continuation = request;
+    continuation.transfer = false;
+    continuation.lend = Some(lend);
+    let batches = resubmitted(&mut harness, continuation, generated);
     continued(&harness, id, PROMPT, &batches, &[PROMPT as i32]);
 }
 

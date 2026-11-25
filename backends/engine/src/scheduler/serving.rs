@@ -1039,20 +1039,7 @@ impl Scheduler {
             let parts = functions.get(&index).map_or(1, Vec::len).max(1);
             let stamp = self.groups[index].submitted + parts as u64;
             let (base, top) = grow.positions();
-            // The checkpoint the step writes: the state after the last whole block it crosses,
-            // which its commit snapshots (the machine's cell `k - 1`, the table's position `k`);
-            // none when it crosses no block's end or the request writes nothing.
-            let block = self.block_size.max(1);
-            let crossed = top / block;
-            let writes = self
-                .cache
-                .get(&id)
-                .is_some_and(|entry| entry.input.cache.write);
-            let checkpoint = if writes && crossed * block > base {
-                u32::try_from(crossed).unwrap_or(u32::MAX)
-            } else {
-                0
-            };
+            let checkpoint = self.checkpoint(id, base, top);
             let mut reaches: Vec<(u8, u32)> = grow
                 .reserve()
                 .iter()
@@ -1826,7 +1813,8 @@ impl Scheduler {
     /// `Import` (P/D's decode side): the owner's `Import` of the positions `[base, top)` the
     /// prefill replica computed from the owner its lend names, which the pool places and fills.
     /// An appended context imports the blocks through `top`, an overwritten one its live value
-    /// (position 0, the state after the lent positions).
+    /// (position 0, the state after the lent positions) and the checkpoint the imported step's
+    /// commit publishes ([`Scheduler::checkpoint`]).
     fn import(&mut self, import: evoserve_core::serving::Import) {
         let id = RequestId(import.request());
         let Some(entry) = self.cache.get(&id) else {
@@ -1855,10 +1843,17 @@ impl Scheduler {
         };
         let (base, top) = import.positions();
         let block = self.block_size.max(1);
+        // The imported step's commit snapshots the state at the last block boundary below `top`,
+        // as a step that computed the positions here would: the import brings that checkpoint
+        // from the lender's table beside the live value.
+        let checkpoint = self.checkpoint(id, base, top);
         let mut tables: Vec<(u8, u32, u32)> = Vec::new();
         for &class in &self.contexts {
             if self.overwritten.contains(&class) {
                 tables.push((class, 0, 1));
+                if checkpoint > 0 {
+                    tables.push((class, checkpoint, 1));
+                }
                 continue;
             }
             let first = base / block;
@@ -1892,6 +1887,25 @@ impl Scheduler {
             trace,
         });
         self.importing.insert(owner, import);
+    }
+
+    /// The table position of the checkpoint a step of request `id` over the positions
+    /// `[base, top)` writes, which its commit snapshots: the state after the last whole block the
+    /// step crosses (the machine's cell `k - 1`, the overwritten table's position `k`). `0`, the
+    /// live page's position, when the step crosses no block's end or the request writes nothing
+    /// to the cache.
+    fn checkpoint(&self, id: RequestId, base: usize, top: usize) -> u32 {
+        let block = self.block_size.max(1);
+        let crossed = top / block;
+        let writes = self
+            .cache
+            .get(&id)
+            .is_some_and(|entry| entry.input.cache.write);
+        if writes && crossed * block > base {
+            u32::try_from(crossed).unwrap_or(u32::MAX)
+        } else {
+            0
+        }
     }
 
     /// `Migrate`: request `id` moved to another group of this scheduler with every position it
