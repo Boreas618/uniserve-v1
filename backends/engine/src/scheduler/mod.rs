@@ -133,6 +133,13 @@ pub struct Scheduler {
     functions: Vec<String>,
     /// The machine's reservations the pool has not answered, by the owner whose pages they grow.
     growing: HashMap<OwnerId, Grow>,
+    /// The machine's `Lend` of each owner whose lend the pool has not answered: P/D's lender.
+    lending: HashMap<OwnerId, evoserve_core::serving::Lend>,
+    /// The machine's `Import` of each owner whose import the pool has not answered: P/D's
+    /// borrower.
+    importing: HashMap<OwnerId, evoserve_core::serving::Import>,
+    /// The scheduler's session with the buffer pool, which a lend names to its importer.
+    session: u32,
     /// Reservations the pool placed while the scheduler was paused, given to the machine at
     /// `Resume`: their answer launches no batch before then.
     deferred_places: Vec<Grow>,
@@ -417,6 +424,9 @@ impl Scheduler {
             seen: Signals::default(),
             allocator,
             next_owner: (rank << 48) + 1,
+            lending: HashMap::new(),
+            importing: HashMap::new(),
+            session: opened.session,
             layout_regions: layout.regions.iter().map(|region| region.tier).collect(),
             part_bytes,
             resizing: Vec::new(),

@@ -145,6 +145,14 @@ impl Pair {
         self.owners.get(&owner).map(|attached| attached.group)
     }
 
+    /// Forgets `owner`, which a lend that took effect now holds: the pool releases it when the
+    /// lend ends (its importer returns it or its lease passes), so the scheduler detaches it
+    /// never, and the completions waiting for its slot go with it.
+    pub(super) fn lent(&mut self, owner: OwnerId) {
+        self.owners.remove(&owner);
+        self.unmapped.remove(&owner);
+    }
+
     /// The slot row of `owner` on its group, once its `Attached` was read.
     pub(super) fn slot_of(&self, owner: OwnerId) -> Option<u32> {
         self.owners.get(&owner).and_then(|attached| attached.slot)
@@ -152,8 +160,8 @@ impl Pair {
 
     /// Takes a request for the pool; [`Pair::post`] writes it. Nothing here waits.
     ///
-    /// An `Attach` records its owner's group. A `Release`, `Commit` or `Detach` is queued for the
-    /// stamp of its owner's group ([`Pair::flush`] passes it to the executor); a `Detach` forgets
+    /// An `Attach` records its owner's group. A `Release`, `Commit`, `Lend` or `Detach` is queued
+    /// for the stamp of its owner's group ([`Pair::flush`] passes it to the executor); a `Detach` forgets
     /// its owner, and the completions waiting for that owner's slot go with it. A request of an
     /// owner one of whose requests is being stamped waits behind the latest of them. Every other
     /// request is held.
@@ -196,6 +204,7 @@ impl Pair {
                 request,
                 runtime::Request::Release { .. }
                     | runtime::Request::Commit { .. }
+                    | runtime::Request::Lend { .. }
                     | runtime::Request::Detach { .. }
             ) {
                 self.hand(owner, group, request);
@@ -425,7 +434,8 @@ impl Pair {
             {
                 self.give(executor, *owner, id, request, completion)
             }
-            (runtime::Request::Pin { owner, .. }, Completion::Pinned { .. }) => {
+            (runtime::Request::Pin { owner, .. }, Completion::Pinned { .. })
+            | (runtime::Request::Import { owner, .. }, Completion::Imported { .. }) => {
                 self.give(executor, *owner, id, request, completion);
             }
             _ => {}

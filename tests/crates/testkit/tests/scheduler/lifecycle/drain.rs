@@ -286,3 +286,54 @@ fn a_drained_request_whose_chunk_failed_commits_nothing_of_it() {
         "nothing of the failed chunk is committed"
     );
 }
+
+/// P/D: a request that transfers ends once its prompt is computed and its first token sampled, as
+/// migratable for a handoff naming the lend of its prompt's positions, whose owner the pool keeps
+/// for the lend (it is never detached); its continuation, submitted with the lend and the token,
+/// imports the lent positions and decodes the token as its first call, then generates the rest of
+/// its budget (SD §3.6 "Handoff").
+#[test]
+fn a_transferring_request_lends_its_prompt_and_its_continuation_imports_it() {
+    const PROMPT: u32 = 13;
+    let mut harness = Deployment::tokens().build();
+    let mut request = token(1, PROMPT, BUDGET);
+    request.transfer = true;
+    let id = harness.submit(request.clone());
+    harness.run_until(50, |harness| harness.terminal(id).is_some());
+
+    let Some(Event::Migratable {
+        cause: MigrationCause::Handoff,
+        lend: Some(lend),
+        ..
+    }) = harness.terminal(id)
+    else {
+        panic!("{:?}", harness.events(id));
+    };
+    assert_eq!(lend.tokens, PROMPT);
+    let generated = harness.tokens(id);
+    assert_eq!(generated.len(), 1);
+    let taken = harness.taken();
+    assert!(
+        taken
+            .iter()
+            .any(|request| matches!(request, Request::Lend { owner, .. } if owner.0 == lend.owner))
+    );
+    assert!(
+        !taken
+            .iter()
+            .any(|request| matches!(request, Request::Detach { owner, .. } if owner.0 == lend.owner)),
+        "the lent owner is the lend's"
+    );
+
+    let mut continuation = request;
+    continuation.transfer = false;
+    continuation.lend = Some(lend);
+    let batches = resubmitted(&mut harness, continuation, generated);
+    assert!(
+        harness
+            .taken()
+            .iter()
+            .any(|request| matches!(request, Request::Import { .. }))
+    );
+    continued(&harness, id, PROMPT, &batches, &[PROMPT as i32]);
+}
