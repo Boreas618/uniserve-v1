@@ -70,11 +70,19 @@ impl Scheduler {
         if self.seal(&mut batch).is_err() {
             return Err(0);
         }
+        // The batch starts each request's sampling state on its slot and restores its state:
+        // its later rows on the group continue them.
+        for row in rows {
+            if let Some(entry) = self.cache.get_mut(&RequestId(row.request)) {
+                entry.seen = true;
+                entry.restore = None;
+            }
+        }
         Ok(batch)
     }
 
     /// Appends `row` to `batch`; `None`, with the batch unchanged, when the row cannot be stated.
-    fn append_row(&mut self, batch: &mut Batch, row: &LaunchRow) -> Option<()> {
+    fn append_row(&self, batch: &mut Batch, row: &LaunchRow) -> Option<()> {
         let id = RequestId(row.request);
         let capacity = &self.group(batch.group)?.capacity;
         let entry = self.cache.get(&id)?;
@@ -222,11 +230,6 @@ impl Scheduler {
         }
         batch.requests.push(id);
         batch.new_slots.extend(new_slot);
-
-        if let Some(entry) = self.cache.get_mut(&id) {
-            entry.seen = true;
-            entry.restore = None;
-        }
         Some(())
     }
 

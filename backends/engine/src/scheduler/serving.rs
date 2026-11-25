@@ -785,6 +785,12 @@ impl Scheduler {
 
     /// The end of a launched step: every row's outcome, a row with none failed.
     fn finish_launch(&mut self, launched: Launched) {
+        let requests: Vec<RequestId> = launched
+            .launch
+            .rows()
+            .iter()
+            .map(|row| RequestId(row.request))
+            .collect();
         let outcomes = launched
             .outcomes
             .into_iter()
@@ -792,6 +798,12 @@ impl Scheduler {
             .collect();
         self.take(launched.launch.finished(outcomes));
         self.perform();
+        // Scores of tokens the machine did not commit (past a stop) are not sent.
+        for id in requests {
+            if let Some(entry) = self.cache.get_mut(&id) {
+                entry.scores.clear();
+            }
+        }
     }
 
     /// `Publish`: a `Commit` of each block under its key, the block's identity learned once every
@@ -1288,12 +1300,6 @@ impl Scheduler {
             && let Some(launched) = self.launched.remove(&key)
         {
             self.finish_launch(launched);
-        }
-        // Scores of tokens the machine did not commit (past a stop) are not sent.
-        for id in &batch.requests {
-            if let Some(entry) = self.cache.get_mut(id) {
-                entry.scores.clear();
-            }
         }
     }
 }
