@@ -1606,10 +1606,12 @@ fn register(
 /// accounts ([`evoserve::kernel::RESERVED`]), or `None` for a registration the table takes.
 ///
 /// The base lends those kernels every request slot's progress and the whole arena writable and
-/// checks nothing they compute, so their code is the base's own: the built-in packages' module
-/// registers each once, its kernel library first in its `main`, and nothing registers at or
-/// below that path after it. A deployment's kernel there, or a second built-in one, would cover
-/// the base's and decide every request's length and every token's cache slot.
+/// checks nothing they compute, so their code is the base's own: the module at the bottom of the
+/// table (the built-in packages', whose kernel library registers first in its `main`) registers
+/// each once, and nothing registers at or below that path after it. A deployment's kernel there,
+/// over the built-in module, or a second package's in the same module, would cover the base's
+/// and decide every request's length and every token's cache slot. A module instantiated alone
+/// (`Instance`, which reads a module's registrations) is the bottom of its own table.
 fn reservation(state: &StoreState, interface: &str, key: &str) -> Option<Fault> {
     if interface != KERNEL {
         return None;
@@ -1621,15 +1623,15 @@ fn reservation(state: &StoreState, interface: &str, key: &str) -> Option<Fault> 
              the base's own accounts and is the built-in packages' alone"
         ))
     };
-    match state.active_origin {
-        Origin::Deployment => Some(refusal("the deployment's module")),
-        Origin::Builtin => state
-            .registered
-            .iter()
-            .any(|(held, path, _)| {
-                held == KERNEL && evoserve::kernel::reserved(path) == Some(operator)
-            })
-            .then(|| refusal("a second built-in package")),
+    let over_builtins =
+        state.active_origin == Origin::Deployment && state.builtins_exports.is_some();
+    let again = state.registered.iter().any(|(held, path, _)| {
+        held == KERNEL && evoserve::kernel::reserved(path) == Some(operator)
+    });
+    match (over_builtins, again) {
+        (true, _) => Some(refusal("the deployment's module")),
+        (false, true) => Some(refusal("a second package of the module")),
+        (false, false) => None,
     }
 }
 
