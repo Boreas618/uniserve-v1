@@ -1100,6 +1100,56 @@ impl Scheduler {
         }
     }
 
+    /// Gives group `group`'s workers a batch of no rows to carry out the moves the last step
+    /// passed them, when this step formed none for the group (`worker::empty`): a worker
+    /// carries a move out with the next batch it runs, and a group whose requests all wait for
+    /// the `Grow` that waits for the move forms none, which would leave the move, the `Grow` and
+    /// the requests waiting for ever. A group that formed a batch needs none, so the carrier
+    /// takes no place in its queue from a batch with rows. The batch takes the group's next
+    /// sequence, as every batch does, runs no forward, and its output changes nothing but the
+    /// group's batches in flight ([`Scheduler::update`]).
+    pub(super) fn carry(&mut self, group: runtime::GroupId) {
+        let Some(index) = self.group_index(group) else {
+            return;
+        };
+        let Some(function) = self.groups[index]
+            .capacity
+            .functions
+            .keys()
+            .next()
+            .cloned()
+        else {
+            return;
+        };
+        let function: std::borrow::Cow<'static, str> = function.into();
+        let batch = Batch {
+            id: BatchId(self.next_batch),
+            group,
+            function: function.clone(),
+            // Stamped as every batch is (`Scheduler::seal`): the worker runs it under the
+            // generation it serves, and starts what the copy budget admits.
+            kernels: self.generations.kernels(),
+            schedule: self.generations.schedule(),
+            revision: self.budget.revision,
+            copy_budget: self.budget.copy_budget,
+            shape: crate::batch::Shape {
+                function,
+                mode: crate::batch::StepMode::default(),
+                rows: 0,
+                tokens: 0,
+                extent: crate::batch::Extent::None,
+            },
+            requests: Vec::new(),
+            columns: crate::batch::Columns::default(),
+            media: Vec::new(),
+            new_slots: Vec::new(),
+        };
+        self.next_batch += 1;
+        self.groups[index].submitted += 1;
+        self.groups[index].queued.push_back(batch);
+        self.submit_queued(index);
+    }
+
     /// Submits group `index`'s queued batches, in order, while fewer than its queue depth are on
     /// the device: a step of several functions launches one batch per function, and a group
     /// holds at most `queue_depth` batches at once.

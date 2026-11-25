@@ -110,6 +110,9 @@ struct Tables {
     ended: BTreeSet<u64>,
     /// The last batch that ended with every earlier one ended.
     completed: u64,
+    /// The moves the pool asked for that no batch has carried out yet, as a rank's tables hold
+    /// them until the next batch it runs (`BlockTables::start_moves`).
+    moves: Vec<(u64, Page, Location)>,
 }
 
 struct State {
@@ -595,23 +598,8 @@ impl State {
             ));
         };
         match completion {
-            Completion::Move { id, page, to, .. } => {
-                if let Location::Page(to) = to {
-                    for entry in tables.entries.values_mut() {
-                        for held in &mut entry.pages {
-                            if *held == page {
-                                *held = to;
-                            }
-                        }
-                    }
-                }
-                let moved = Request::Moved {
-                    id,
-                    ok: true,
-                    after: vec![(group, tables.launched)],
-                };
-                self.send(Message::Submit(vec![moved]));
-            }
+            // A rank carries a move out with the next batch it runs, as a worker does.
+            Completion::Move { id, page, to, .. } => tables.moves.push((id, page, to)),
             Completion::Freed { pages } => {
                 let named = tables
                     .entries
@@ -752,6 +740,28 @@ impl Executor for FakeExecutor {
             .filter(|copy| copy.started.is_none())
         {
             copy.started = Some(sequence);
+        }
+        // The moves waiting for a batch: every entry that names a moved page names its new
+        // place, and each move's `Moved` returns stamped with this batch.
+        let mut moved = Vec::new();
+        for (id, page, to) in std::mem::take(&mut tables.moves) {
+            if let Location::Page(to) = to {
+                for entry in tables.entries.values_mut() {
+                    for held in &mut entry.pages {
+                        if *held == page {
+                            *held = to;
+                        }
+                    }
+                }
+            }
+            moved.push(Request::Moved {
+                id,
+                ok: true,
+                after: vec![(batch.group, sequence)],
+            });
+        }
+        if !moved.is_empty() {
+            state.send(Message::Submit(moved));
         }
 
         if state.holding {
