@@ -651,7 +651,6 @@ impl Deployment {
             report_period: proto::config::DEFAULT_REPORT_PERIOD,
             watchdog_timeout: proto::config::DEFAULT_WATCHDOG_TIMEOUT,
             compare_timeout: proto::config::DEFAULT_COMPARE_TIMEOUT,
-            compare_tolerance: proto::config::DEFAULT_COMPARE_TOLERANCE,
             nvtx_ranges: false,
             kv_events: Default::default(),
             // Each step takes the bound of its step values, so they state the deployment's.
