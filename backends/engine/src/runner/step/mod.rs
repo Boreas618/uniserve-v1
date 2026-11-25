@@ -467,14 +467,61 @@ struct Detachment {
     /// The content staging of the detached forwards, whose marks stay clear
     /// ([`ContentState::apart`]); `None` for a runner of no content context.
     content: Option<ContentState>,
-    /// For a model that keeps a recurrent state on a device: the slot rows of the snapshot's
-    /// state rows, `[rows]` U32, whose live pages the copy of the rows' state reads from the
-    /// state table ([`StepRunner::snapshot_state`]), and the page-locked memory they are copied
-    /// from on the runner's stream.
-    slot_rows: Option<(
-        Arc<crate::memory::allocation::Storage>,
-        platform::PinnedBuffer,
-    )>,
+    /// For a model that keeps a recurrent state on a device: what the copy of the snapshot's
+    /// state rows reads ([`StepRunner::snapshot_state`]).
+    state_copy: Option<StateCopy>,
+}
+
+/// The memory of the copy of a snapshot's state rows into their scratch state pages
+/// ([`StepRunner::snapshot_state`]), made with the detachment so that the copy, issued under a
+/// launching context, copies nothing from the host but through its staging.
+struct StateCopy {
+    /// `[2, rows]` 32-bit words on the device: the rows' slots (U32), then the identity pick of
+    /// the copy (I32), a row per row of the largest bucket, copied from `staging` on the runner's
+    /// stream at each snapshot.
+    rows: Arc<crate::memory::allocation::Storage>,
+    /// The page-locked memory `rows` is copied from.
+    staging: platform::PinnedBuffer,
+    /// `[fields, rows]` I64 of every byte 0xFF: no page (-1) at each field and row, and, read as
+    /// U32 over its first half, the table's entry that names none (`u32::MAX`).
+    none: Arc<crate::memory::allocation::Storage>,
+}
+
+impl StateCopy {
+    /// The bytes of `rows` and of `none` for `rows` rows of `fields` layer fields.
+    fn bytes(rows: u64, fields: u64) -> (u64, u64) {
+        (2 * rows * 4, fields * rows * 8)
+    }
+
+    /// The copy's memory on the device of `stream`, for `rows` rows of `fields` layer fields.
+    ///
+    /// # Errors
+    ///
+    /// An allocation or a copy the driver refuses.
+    fn new(stream: &platform::Stream, rows: usize, fields: usize) -> Result<Self> {
+        let device = stream.device();
+        let (words, marks) = Self::bytes(rows as u64, fields as u64);
+        let none = crate::memory::allocation::Storage::linear(device, marks as usize)?;
+        // SAFETY: the range is the whole allocation, which the copy keeps.
+        unsafe { platform::memset_d8(none.address(), 0xFF, marks as usize, stream) }?;
+        Ok(Self {
+            rows: crate::memory::allocation::Storage::linear(device, words as usize)?,
+            staging: platform::PinnedBuffer::new(device, words as usize)?,
+            none,
+        })
+    }
+}
+
+/// The layer fields of the overwritten contexts of `model`: the columns of a runner's state
+/// table, none for a model that keeps no recurrent state.
+fn state_fields(model: &crate::package::PackageModel) -> usize {
+    model
+        .contexts()
+        .iter()
+        .filter(|context| context.is_overwrite())
+        .flat_map(|context| context.fields.iter())
+        .map(Vec::len)
+        .sum()
 }
 
 /// One shape of a runner: what a kernel generation's options fix of it, and the graphs captured
@@ -994,12 +1041,12 @@ impl StepRunner {
             true => ContentState::staging_bytes(model, layout.tokens())?,
             false => 0,
         };
-        let recurrent = model.contexts().iter().any(|context| context.is_overwrite());
-        let slot_rows = match recurrent {
-            true => layout.rows() as u64 * std::mem::size_of::<u32>() as u64,
-            false => 0,
+        let rows = layout.rows() as u64;
+        let state_copy = match state_fields(model) as u64 {
+            0 => 0,
+            fields => StateCopy::bytes(rows, fields).0 + StateCopy::bytes(rows, fields).1,
         };
-        Ok(snapshot + workspace + content + slot_rows)
+        Ok(snapshot + workspace + content + state_copy)
     }
 
     /// Lends the runner a content buffer state, [`StepRunner::content_bytes`] of device memory it
@@ -1773,8 +1820,9 @@ impl StepRunner {
 
     /// Copies, on the runner's stream, each state row of the paired forward of `bucket` whose
     /// columns the input block on the host holds ([`Runner::snapshot_shadow`]) from its live pages
-    /// into its scratch state pages, under `kernels`, the generation being prepared: the copy a
-    /// paired forward computed on the runner's stream makes first
+    /// into its scratch state pages, under the serving generation's kernels (the copy is base
+    /// work, which reads the state as the served steps wrote it and which no comparison reads):
+    /// the copy a paired forward computed on the runner's stream makes first
     /// ([`StepRunner::state_columns`]), made here so that the detached forward reads the state as
     /// the snapshot found it, whatever the served steps write after. The rows' slot rows are
     /// copied from the host block into the detachment's memory ahead of it, and each row's live
@@ -1785,7 +1833,7 @@ impl StepRunner {
     /// # Errors
     ///
     /// A block that holds no such column, or a copy or launch the driver refuses.
-    fn snapshot_state(&mut self, bucket: &Bucket, kernels: &Arc<ops::Generation>) -> Result<()> {
+    fn snapshot_state(&mut self, bucket: &Bucket) -> Result<()> {
         let rows = bucket.rows as usize;
         let mut block = std::mem::take(&mut self.inputs);
         let slot_rows = self
@@ -1802,40 +1850,69 @@ impl StepRunner {
                 "a paired forward of a runner of no scratch state pages".into(),
             ));
         };
-        let Some((memory, staging)) = self
+        let Some(copy) = self
             .detachment
             .as_ref()
-            .and_then(|detachment| detachment.slot_rows.as_ref())
+            .and_then(|detachment| detachment.state_copy.as_ref())
         else {
             return Ok(());
         };
         let slot_rows = slot_rows?;
 
-        // The staging is written only while no copy of an earlier snapshot reads it: a runner's
-        // paired forwards are detached one at a time, the next snapshot after the previous
-        // forward ended, long behind its copies on the stream.
-        let bytes = rows * std::mem::size_of::<u32>();
-        if bytes > staging.len() {
+        // The rows' slots and the copy's identity pick, through the staging. The staging is
+        // written only while no copy of an earlier snapshot reads it: a runner's paired forwards
+        // are detached one at a time, the next snapshot after the previous forward ended, long
+        // behind its copies on the stream.
+        let largest = copy.staging.len() / 8;
+        if rows > largest {
             return Err(Error::Invariant(format!(
-                "the slot rows of {rows} state rows outgrow the detachment's {} bytes",
-                staging.len()
+                "a snapshot of {rows} state rows outgrows the detachment's {largest}"
             )));
         }
-        // SAFETY: the staging holds the rows, bounded above, and nothing reads it now.
+        let bytes = rows * std::mem::size_of::<u32>();
+        let pick: Vec<i32> = (0..rows as i32).collect();
+        // SAFETY: the staging holds both halves, bounded above, and nothing reads it now.
         unsafe {
-            std::ptr::copy_nonoverlapping(slot_rows.as_ptr().cast::<u8>(), staging.as_ptr(), bytes);
-            platform::memcpy_async(memory.address(), staging.address(), bytes, stream)?;
+            std::ptr::copy_nonoverlapping(
+                slot_rows.as_ptr().cast::<u8>(),
+                copy.staging.as_ptr(),
+                bytes,
+            );
+            std::ptr::copy_nonoverlapping(
+                pick.as_ptr().cast::<u8>(),
+                copy.staging.as_ptr().add(bytes),
+                bytes,
+            );
+            platform::memcpy_async(
+                copy.rows.address(),
+                copy.staging.address(),
+                2 * bytes,
+                stream,
+            )?;
         }
-        // SAFETY: the tensor lies inside the detachment's memory, which the runner keeps.
-        let slots = unsafe { memory.external(0, rows, DType::U32)? };
+        let fields = state.aligns.dim(0)?;
+        let largest_fields = copy.none.bytes() / (8 * largest.max(1));
+        if fields > largest_fields {
+            return Err(Error::Invariant(format!(
+                "a state table of {fields} fields outgrows the detachment's {largest_fields}"
+            )));
+        }
+        // SAFETY: every tensor lies inside the copy's memory, which the runner keeps.
+        let (slots, pick, none, unnamed) = unsafe {
+            (
+                copy.rows.external(0, rows, DType::U32)?,
+                copy.rows.external(bytes, rows, DType::I32)?,
+                copy.none.external(0, (fields, rows), DType::I64)?,
+                copy.none.external(0, (fields, rows), DType::U32)?,
+            )
+        };
 
         // The base's calls of the copy resolve in the serving model's modules, as a forward's
         // calls resolve in its model's.
         let _packages = ops::packages::enter(self.model.packages());
-        self.graphs.launch(kernels, || {
-            let live = live_pages(state, &slots)?;
+        self.graphs.launch_serving(|| {
+            let live = live_pages(state, &slots, (&none, &unnamed))?;
             let into = absolute.narrow(1, 0, rows)?;
-            let pick = Tensor::arange(0_i32, rows as i32, live.device())?;
             execute::copy_pages(state, (&into, &live), &pick)
         })
     }
@@ -2118,9 +2195,14 @@ impl StepRunner {
 
 /// The live page of each layer field of the slots `slots` (`[rows]` U32) in the state table of
 /// `state`, `[fields, rows]` I64, as `prepare_inputs` states a row's live pages: the table's
-/// column 0, the page's index at its field's alignment, as a byte offset of the arena, and
-/// `NO_PAGE` (-1) where the table names none.
-fn live_pages(state: &State, slots: &Tensor) -> Result<Tensor> {
+/// column 0, the page's index at its field's alignment, as a byte offset of the arena, and no
+/// page (`none`, -1) where the table names none (`unnamed`, `u32::MAX`). Both `[fields, rows]`,
+/// so the computation copies nothing from the host.
+fn live_pages(
+    state: &State,
+    slots: &Tensor,
+    (none, unnamed): (&Tensor, &Tensor),
+) -> Result<Tensor> {
     let rows = slots.dim(0)?;
     let indices = state
         .table
@@ -2129,7 +2211,7 @@ fn live_pages(state: &State, slots: &Tensor) -> Result<Tensor> {
         .squeeze(2)?
         .t()?
         .contiguous()?;
-    let named = indices.ne(u32::MAX)?;
+    let named = indices.ne(unnamed)?;
     let fields = state.aligns.dim(0)?;
     let aligns = state
         .aligns
@@ -2137,8 +2219,7 @@ fn live_pages(state: &State, slots: &Tensor) -> Result<Tensor> {
         .reshape((fields, 1))?
         .broadcast_as((fields, rows))?;
     let offsets = indices.to_dtype(DType::I64)?.broadcast_mul(&aligns)?;
-    let none = Tensor::full(-1_i64, (fields, rows), offsets.device())?;
-    Ok(named.where_cond(&offsets, &none)?)
+    Ok(named.where_cond(&offsets, none)?)
 }
 
 /// Writes `values`, one entry along the leading axis for each entry of `slots`, `[rows]` U32,

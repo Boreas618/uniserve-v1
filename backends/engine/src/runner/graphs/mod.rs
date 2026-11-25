@@ -554,6 +554,18 @@ impl Graphs {
     /// # Errors
     ///
     /// Graphs that hold no device, or what `launch` fails with.
+    /// Issues `launch` as [`Graphs::launch`] does under the serving generation's kernels: base
+    /// work on the runner's stream that no generation's comparison reads, such as the copy of
+    /// the state a snapshot takes for a detached paired forward.
+    ///
+    /// # Errors
+    ///
+    /// As [`Graphs::launch`].
+    pub(crate) fn launch_serving<T>(&self, launch: impl FnOnce() -> Result<T>) -> Result<T> {
+        let serving = Arc::clone(&self.state.borrow().serving);
+        self.launch(&serving, launch)
+    }
+
     pub(crate) fn launch<T>(
         &self,
         kernels: &Arc<Generation>,
