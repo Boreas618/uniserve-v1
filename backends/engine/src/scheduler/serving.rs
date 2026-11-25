@@ -12,7 +12,7 @@
 //! | `Grow` | `Request::Grow` of the owner's reaches, stamped with the batch that writes them | `Place` → `placed`, `Shortage` → `short` |
 //! | `Launch` | one token batch per function of the group's rows ([`Scheduler::token_batch`]) | every part's output → `finished` |
 //! | `Publish` | `Request::Commit` per block | the identities of the blocks committed → `learned` |
-//! | `Map` | `Request::Pin` per run of consecutive blocks; a restore of the live state | — |
+//! | `Map` | `Request::Pin` per run of consecutive blocks (a commit's: after a `Release` of the request's own pages there); a restore of the live state | — |
 //! | `Release` | `Request::Release` per run of consecutive blocks | — |
 //! | `Reclaim` | granted: `Request::Evict` of the block's key | — |
 //! | `Emit` | the client's events, the tokens being `Requests`' committed ones | — |
@@ -1058,9 +1058,10 @@ impl Scheduler {
         }
     }
 
-    /// `Map`: a `Pin` of each run of consecutive shared blocks of a context; a map of an
-    /// admission whose overwritten contexts continue a cached prefix restores the checkpoint the
-    /// prefix ends at before the request's first row.
+    /// `Map`: a `Pin` of each run of consecutive shared blocks of a context; a map of a commit
+    /// first releases the request's own pages the run replaces. A map of an admission whose
+    /// overwritten contexts continue a cached prefix restores the checkpoint the prefix ends at
+    /// before the request's first row.
     fn map(&mut self, map: &Map) {
         let id = RequestId(map.request());
         let Some(entry) = self.cache.get_mut(&id) else {
@@ -1118,6 +1119,18 @@ impl Scheduler {
             }
         }
         for (class, at, keys) in runs {
+            // A commit's map names blocks the request computed whose key its group already
+            // holds: the request's own pages there are released first (stamped behind the
+            // batches that may still read them), so the pin finds the positions free.
+            if !admission {
+                self.pair.submit(runtime::Request::Release {
+                    owner,
+                    class,
+                    at,
+                    count: u32::try_from(keys.len()).unwrap_or(u32::MAX),
+                    after: Vec::new(),
+                });
+            }
             self.pair.submit(runtime::Request::Pin {
                 owner,
                 class,
