@@ -242,6 +242,47 @@ fn a_migrated_request_continues_its_budget_and_usage_from_its_committed_blocks()
     continued(&harness, id, 7, &batches, &[8]);
 }
 
+/// A migrated request whose blocks end inside a block commits that partial block under its tail
+/// key with the tokens it holds, and the resubmitted request clones it, so that its first call
+/// decodes only the last token of its context (SD §3.7 `free`, §4.3 "tails", §4.4 "The hit").
+#[test]
+fn a_migrated_request_clones_its_committed_tail_and_continues_from_it() {
+    // A prompt of five tokens: the request leaves with its prompt and the tokens it generated
+    // but the last written, one full block and a partial one. The resubmitted context holds
+    // every token, whose last its first decode computes.
+    let mut harness = Deployment::tokens().build();
+    let (request, generated) = migrated(&mut harness, 5);
+    let id = request.request_id;
+    let written = 5 + generated.len() as u32 - 1;
+    assert!(
+        written % BLOCK != 0,
+        "{written} positions end inside a block"
+    );
+    let tails: Vec<(u32, u16)> = harness
+        .taken()
+        .into_iter()
+        .filter_map(|request| match request {
+            Request::Commit { at, tokens, .. } if u32::from(tokens) < BLOCK => Some((at, tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tails,
+        [(written / BLOCK, (written % BLOCK) as u16)],
+        "its partial last block is committed under its tail key"
+    );
+
+    let batches = resubmitted(&mut harness, request, generated);
+    let cloned = harness.responses().into_iter().any(|response| {
+        matches!(
+            response,
+            (Request::Finish { ok: true, .. }, Completion::Cloned)
+        )
+    });
+    assert!(cloned, "its admission clones its tail");
+    continued(&harness, id, 5, &batches, &[written as i32]);
+}
+
 /// The keys of the `Commit`s of request `id`'s owner on the deployment's group the buffer pool
 /// took.
 fn commits_of(harness: &Harness, id: RequestId) -> Vec<Key> {
