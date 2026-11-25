@@ -179,7 +179,7 @@ fn resubmitted(
 }
 
 /// The resumed request `id` was not charged its generated tokens again, and its usage counts its
-/// original prompt and every token of both lives; its first prefill wrote `positions`.
+/// original prompt and every token of both lives; its first call, a decode, wrote `positions`.
 fn continued(harness: &Harness, id: RequestId, prompt: u32, batches: &[Batch], positions: &[i32]) {
     let Some(Event::Finished {
         reason,
@@ -202,22 +202,28 @@ fn continued(harness: &Harness, id: RequestId, prompt: u32, batches: &[Batch], p
         "it generates what its budget had left"
     );
 
-    let prefill = batches
+    // Its first call feeds its last sampled token to a decode, as the engine that sampled it
+    // would have.
+    let first = batches
         .iter()
-        .find(|batch| batch.function == "prefill" && batch.requests.contains(&id))
+        .find(|batch| {
+            (batch.function == "prefill" || batch.function == "decode")
+                && batch.requests.contains(&id)
+        })
         .unwrap();
-    assert_eq!(prefill.columns.rows.cache_positions, positions);
+    assert_eq!(first.function, "decode", "its first call decodes its last token");
+    assert_eq!(first.columns.rows.cache_positions, positions);
 }
 
 /// A request that leaves as migratable is resubmitted by the daemon with the tokens it generated:
 /// it is not charged them again, its usage counts the original prompt and every token of both
 /// lives, and it reuses the blocks it committed, those of its generated tokens included, so that
-/// its prefill computes only the last token of its context (SD §3.6, §4.4 "The hit", §7.2 "A
+/// its first call decodes only the last token of its context (SD §3.6, §4.4 "The hit", §7.2 "A
 /// resumed token request"). Its blocks end at a block boundary: it pins them all.
 #[test]
 fn a_migrated_request_continues_its_budget_and_usage_from_its_committed_blocks() {
     // A prompt of seven tokens and one generated token written: two full blocks. The resubmitted
-    // context is nine tokens, whose last its prefill computes.
+    // context is nine tokens, whose last its first decode computes.
     let mut harness = Deployment::tokens().build();
     let (request, generated) = migrated(&mut harness, 7);
     let id = request.request_id;
