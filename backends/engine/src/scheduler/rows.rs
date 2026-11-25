@@ -76,6 +76,9 @@ impl Scheduler {
             if let Some(entry) = self.cache.get_mut(&RequestId(row.request)) {
                 entry.seen = true;
                 entry.restore = None;
+                if let Some((_, to)) = row.staged {
+                    entry.scored = entry.scored.max(to);
+                }
             }
         }
         Ok(batch)
@@ -91,11 +94,16 @@ impl Scheduler {
         let record = self.serving.requests().get(row.request)?;
         let input = &entry.input;
 
+        // The record's tokens: its prompt, then what it generated here. A resumed request's
+        // rows stage its whole record from the host, the generated tokens among them.
+        let mut written: Vec<u32> = record.prompt.clone();
+        written.extend_from_slice(&record.generated);
+
         let (start, end) = (row.base, row.base.checked_add(row.bound)?);
         let (ids, rotary): (Vec<i32>, Vec<i32>) = match row.staged {
             // A prompt chunk stages its tokens at their positions.
             Some((from, to)) => {
-                let tokens = record.prompt.get(from..to)?;
+                let tokens = written.get(from..to)?;
                 let ids = tokens
                     .iter()
                     .map(|token| i32::try_from(*token).ok())
@@ -115,27 +123,49 @@ impl Scheduler {
         };
         let tokens = u32::try_from(ids.len()).ok()?;
 
+        // A prompt chunk of a request that scores its prompt names, at each position, the prompt
+        // token after it, which the model scores there; the prompt's last position names none.
+        // Positions scored before (a chunk computed again after a preemption) are not scored
+        // twice.
+        let targets: Vec<i32> = match row.staged {
+            Some((from, to)) if input.sampling.prompt_logprobs_requested() => (from..to)
+                .map(|position| {
+                    let next = input.prompt_token_ids.get(position + 1);
+                    match next {
+                        Some(&token) if position >= entry.scored => {
+                            i32::try_from(token).unwrap_or(-1)
+                        }
+                        _ => -1,
+                    }
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+
         // A chunk that does not end the prompt states the prompt's token after it, which a
         // context whose positions depend on the input after them embeds at its last position.
         let following = match row.staged {
-            Some((_, to)) if !row.samples => record
-                .prompt
+            Some((_, to)) if !row.samples => written
                 .get(to)
                 .and_then(|token| i32::try_from(*token).ok())
                 .unwrap_or(-1),
             _ => -1,
         };
 
+        // The request's output so far: what it generated before it came to this engine (the tail
+        // of the machine's prompt), then what the machine committed here.
+        let mut generated = input.generated_token_ids.clone();
+        generated.extend_from_slice(&record.generated);
+
         // The tokens the row may not sample: the end-of-sequence tokens under the `min_tokens`
-        // floor, counted with the positions past the prompt its steps in flight may commit, and
+        // floor, counted with the positions past the record its steps in flight may commit, and
         // the last token of each bad word the generated tokens end with.
-        let generated = &record.generated;
         let ahead = start.saturating_sub(record.prompt.len().max(record.computed()));
         let banned = if row.samples {
             banned_tokens(
                 &input.sampling,
                 &capacity.eos_token_ids,
-                generated,
+                &generated,
                 generated.len().saturating_add(ahead),
             )
         } else {
@@ -157,8 +187,7 @@ impl Scheduler {
             None
         } else {
             let history = capacity.token_history as usize;
-            let mut before: Vec<u32> = record.prompt.clone();
-            before.extend_from_slice(generated);
+            let mut before = written.clone();
             before.truncate(start);
             let context = before[before.len().saturating_sub(history)..].to_vec();
             let bias: BTreeMap<u32, f32> = input.sampling.logit_bias.iter().copied().collect();
@@ -170,7 +199,7 @@ impl Scheduler {
             Some(NewSlot {
                 slot,
                 history: if uses_penalties(&input.sampling) {
-                    generated.clone()
+                    generated
                 } else {
                     Vec::new()
                 },
@@ -179,7 +208,9 @@ impl Scheduler {
                 context,
             })
         };
-        let restore = if entry.seen { None } else { entry.restore };
+        // A row that starts the request on its slot, or continues it after a resumption, from
+        // a cached prefix of overwritten contexts first restores the checkpoint it ends at.
+        let restore = entry.restore;
 
         let columns = &batch.columns;
         let index = u32::try_from(columns.rows.calls.len()).ok()?;
@@ -213,6 +244,7 @@ impl Scheduler {
         }
         columns.rows.query_offsets.push(query_end);
         columns.rows.logits_rows.push(logits_row);
+        let ids_len = ids.len();
         columns.input_ids.extend(ids);
         columns.slots.push(slot_column);
         columns.parameters.extend(parameters(&input.sampling));
@@ -220,6 +252,11 @@ impl Scheduler {
         columns.page_size = page_size;
         columns.max_kv_len = max_kv_len;
         put(&mut columns.following, calls, vec![following], -1);
+        if targets.is_empty() {
+            put(&mut columns.targets, first as usize, vec![-1; ids_len], -1);
+        } else {
+            put(&mut columns.targets, first as usize, targets, -1);
+        }
         put(&mut columns.penalties, calls, vec![penalties], false);
         put(&mut columns.biased, calls, vec![biased], false);
         put(&mut columns.banned, calls, vec![banned], Vec::new());
@@ -291,8 +328,11 @@ impl Scheduler {
 
         let capacity = &self.group(batch.group)?.capacity;
         let function = batch.function.as_ref();
+        let scores = columns.targets.iter().any(|target| *target >= 0);
         let mode = if capacity.is_ingest(function) {
-            if sampling.is_empty() {
+            if scores {
+                StepMode::PREFILL_SCORED
+            } else if sampling.is_empty() {
                 StepMode::PREFILL_WRITE
             } else if sampling.iter().all(|row| greedy(*row)) {
                 StepMode::PREFILL_GREEDY

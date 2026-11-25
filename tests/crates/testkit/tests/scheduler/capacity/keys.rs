@@ -11,7 +11,7 @@
 //! otherwise. The cases assert that relation through the `Commit`s and `Pin`s the buffer pool
 //! takes, never a key's bytes.
 
-use proto::request::{Event, GenerationRequest, RequestId};
+use proto::request::{Event, FinishReason, GenerationRequest, RequestId};
 use storage::Key;
 use storage::runtime::{OwnerId, Request};
 
@@ -132,7 +132,9 @@ fn an_admission_pins_its_hit_within_the_reuse_limit_and_its_prefill_starts_there
     let keys = committed(&harness, first);
     assert_eq!(keys.len(), 3);
 
-    // The same prompt: its reuse limit is 8, two blocks of the three cached.
+    // The same prompt: its reuse limit is 8, two blocks of the three cached. Its admission pins
+    // them; its prefill computes the third, which its commit maps to the block the group already
+    // holds under that key.
     let mut same = token(2, 12, 1);
     same.prompt_token_ids = prompt(1, 12);
     let skip = (harness.batches().len(), harness.taken().len());
@@ -146,10 +148,17 @@ fn an_admission_pins_its_hit_within_the_reuse_limit_and_its_prefill_starts_there
             keys: pinned,
             ..
         },
+        Request::Pin {
+            at: 2,
+            keys: computed,
+            ..
+        },
     ] = &pinned[..]
     else {
         panic!("{pinned:?}");
     };
+    assert_eq!(computed, &keys[2..]);
+    assert!(harness.finished_with(same, FinishReason::MaxTokens));
     assert_eq!((*class, *at, &pinned[..]), (0, 0, &keys[..2]));
     assert_eq!(first_written(&harness, same, skip.0), 8);
     assert_eq!(cached(&harness, same), 8);

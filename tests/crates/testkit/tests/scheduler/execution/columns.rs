@@ -251,7 +251,8 @@ fn a_recurrent_state_is_restored_where_a_cached_prefix_ends() {
     }
 
     // A request of the same prompt continues from its hit at 8, which the checkpoint ending at
-    // 8 restores.
+    // 8 restores: the state table's column 2, the page after two blocks (column 0 is the live
+    // page).
     let mut again = token(2, 10, 2);
     again.prompt_token_ids = prompt(1, 10);
     let again = harness.submit(again);
@@ -261,7 +262,7 @@ fn a_recurrent_state_is_restored_where_a_cached_prefix_ends() {
     assert_eq!(prefill.columns.rows.cache_positions, [8, 9]);
     assert_eq!(
         prefill.columns.state_copies,
-        [StateCopy { slot, position: 1 }]
+        [StateCopy { slot, position: 2 }]
     );
 }
 
