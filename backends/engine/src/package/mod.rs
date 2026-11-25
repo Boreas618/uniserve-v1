@@ -32,7 +32,7 @@ pub(crate) mod processor;
 #[cfg(test)]
 mod profile;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
