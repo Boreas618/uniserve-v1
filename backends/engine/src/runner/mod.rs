@@ -277,7 +277,9 @@ pub trait Runner: Forward {
     /// Additional independent capture instances for concurrent warm-up CUDA graph capture on the
     /// same device, each owning its own Wasm model instance and capture stream over the runner's
     /// shared weights and graph pool region. Returns empty by default for runners that capture
-    /// serially.
+    /// serially. A worker asks only a runner with no collective groups ([`Runner::groups`]) for
+    /// them: the instances of a runner with groups would capture collectives over one
+    /// communicator from several threads at once.
     fn parallel_capturers(&self, count: usize) -> Result<Vec<Box<dyn Forward>>> {
         let _ = count;
         Ok(Vec::new())
