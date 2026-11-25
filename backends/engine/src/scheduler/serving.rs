@@ -2544,8 +2544,11 @@ impl Scheduler {
         // ends where the cache is full, and a prompt is refused for size, rather than wait for
         // room nothing will free.
         if lent.is_empty() && blocks.is_empty() {
-            // A shortage answered before the arena grew, which finds room now, asks again.
-            if alone && !growing && !self.free_holds(index, top, writes) {
+            // A shortage answered before the arena grew, which finds room now, asks again; so
+            // does one while room is returning: pages a release gave up wait for the batches it
+            // was stamped behind, and blocks the pool kept wait for their release's retirement
+            // ([`Scheduler::returning`]). The request is decided once nothing returns.
+            if alone && !growing && !self.returning() && !self.free_holds(index, top, writes) {
                 if decoding {
                     self.end_at_capacity(id);
                 } else {
@@ -2743,6 +2746,17 @@ impl Scheduler {
     /// need and the bytes the arena holds; `None` when every arena holds them.
     fn shortfall(&self, index: usize, top: usize, writes: bool) -> Option<(u32, u64, u64)> {
         self.shortfall_of(self.needs(index, top, writes)?)
+    }
+
+    /// Whether room may still return to the scheduler's arenas: a batch is in flight, behind
+    /// which the pages a release gave up retire; the pool owes a response, a release's or a
+    /// placement's among them; or blocks the pool kept wait to be evicted again
+    /// ([`Scheduler::kept`]). Each ends: the batches return, the pool answers, the kept blocks'
+    /// releases retire.
+    fn returning(&self) -> bool {
+        self.groups.iter().any(|group| group.in_flight > 0 || !group.queued.is_empty())
+            || self.pair.owes()
+            || !self.kept.is_empty()
     }
 
     /// Whether the free bytes of group `index`'s arenas, what they hold now less what is held
