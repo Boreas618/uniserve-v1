@@ -27,6 +27,17 @@
 (*   allows; a retention of weights releases the rest of the epoch's       *)
 (*   storage on its host. A command may fail to reach its engine           *)
 (*   (`Undeliverable`), which the daemon learns as an end of its own.      *)
+(*   A stop whose node the leader lost under a lease (`Leases`) ends once  *)
+(*   the lease expired: the member daemon ended the launch's processes     *)
+(*   when it went a third of the lease unrenewed, and the leader takes the *)
+(*   launch as ended only once the whole lease passed since it last heard  *)
+(*   the member, so the end it states is proven by time; before the       *)
+(*   expiry nothing of the node counts as ended. The lease's timing        *)
+(*   (bounded clock-rate drift, the processes ending within two thirds of  *)
+(*   the lease after the member's trigger) orders the member's fence       *)
+(*   before the leader's expiry; untimed, it is the guard that the lease's *)
+(*   end is taken with the processes ended (`Fenced`). Hazard              *)
+(*   `ExpireEarly`: the leader takes the launch as ended while it runs.    *)
 (* - Blocks: a host's device pages, owned by the storage of the epochs     *)
 (*   that claim them, written by requests, cached under the key of their   *)
 (*   content (the seed of the epoch that computed it and the prefix).      *)
@@ -53,6 +64,7 @@ CONSTANTS
     Pages0,         \* each host's pages: [owners, holder, content, key]
     Refusals,       \* the effects a node or the leader may refuse or fail
     Losses,         \* the effects whose end may be unknown: [k |-> "spawn" or "stop", launch]
+    Leases,         \* the stops whose node the leader may lose under a lease: [k |-> "stop", launch]
     Undeliverable,  \* the launches a command may not reach, each such loss a fault
     Restarts,       \* each replica a recovery may start again: the launch its engine starts at
     StopEngines,    \* the launches the leader may stop as serving its replica no more
@@ -332,6 +344,14 @@ Stopped(env, l) ==
     EndRequests([env EXCEPT !.eng[l].life = "stopped",
                             !.exits = Append(@, [k |-> "exit", host |-> Info[l].host, launch |-> l])], l)
 
+\* A lease's end proves the end of a launch on a node the leader lost: the member daemon ended its
+\* processes before the leader's expiry (it fences itself a third of the lease after its last
+\* renewal; a member that died took them with it through their lifeline), and no node reports the
+\* exit. Hazard `ExpireEarly`: the leader takes the launch as ended while its processes run on.
+Fenced(env, l) ==
+    IF "ExpireEarly" \in Hazards THEN env
+    ELSE EndRequests([env EXCEPT !.eng[l].life = "fenced"], l)
+
 \* An engine started directly at a recovery's epoch, its storage claimed on its host from the
 \* memory no epoch's storage holds.
 Restarted(env, l) ==
@@ -369,6 +389,8 @@ EndsOf(m, env) ==
               IF ~alive THEN IfEnd(TRUE, "unknown", env)
               ELSE {End(Outcome("done"), Stopped(env, m.launch))}
                    \cup IfEnd([k |-> "stop", launch |-> m.launch] \in Losses, "unknown", env)
+                   \cup (IF [k |-> "stop", launch |-> m.launch] \in Leases
+                         THEN {End(Outcome("done"), Fenced(env, m.launch))} ELSE {})
          [] m.k = "claim" ->
               {End(Outcome("done"), ClaimEffect(env, m))}
               \cup IfEnd([k |-> "claim", host |-> m.host, epoch |-> m.epoch] \in Refusals, "failed", env)

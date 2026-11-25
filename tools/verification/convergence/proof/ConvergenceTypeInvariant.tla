@@ -177,6 +177,7 @@ LEMMA EndRequestsOK ==
 (* one of the changes `EndsOf` names for its kind.                          *)
 EndEnvs(m, env) ==
     {env, [env EXCEPT !.eng[m.launch].life = "starting"], Stopped(env, m.launch),
+     EndRequests([env EXCEPT !.eng[m.launch].life = "fenced"], m.launch),
      [env EXCEPT !.eng[Relaunch[m.launch]].life = "serving"], Restarted(env, Restarts[m.replica]),
      ClaimEffect(env, m), KeepEffect(env, m), Revoke(env, m.launch)}
 
@@ -216,12 +217,15 @@ LEMMA EndsOfEnv ==
     <2> QED
       BY <1>0, <2>1 DEF End, EndEnvs
   <1>3. CASE m.k = "stop"
+    <2>0. Fenced(env, m.launch) \in {env, EndRequests([env EXCEPT !.eng[m.launch].life = "fenced"], m.launch)}
+      BY DEF Fenced
     <2>1. e \in {End(Outcome("done"), Stopped(env, m.launch))}
                 \cup IfEnd(TRUE, "unknown", env)
                 \cup IfEnd([k |-> "stop", launch |-> m.launch] \in Losses, "unknown", env)
+                \cup {End(Outcome("done"), Fenced(env, m.launch))}
       BY <1>3 DEF EndsOf
     <2> QED
-      BY <1>0, <2>1 DEF End, EndEnvs
+      BY <1>0, <2>0, <2>1 DEF End, EndEnvs
   <1>4. CASE m.k = "claim"
     <2>1. e \in {End(Outcome("done"), ClaimEffect(env, m))}
                 \cup IfEnd([k |-> "claim", host |-> m.host, epoch |-> m.epoch] \in Refusals, "failed", env)
@@ -278,6 +282,17 @@ LEMMA EndsOfOK ==
       BY DEF EndRequests
     <2> QED
       BY <2>1, <2>2, <2>3 DEF Stopped, Good
+  <1>2b. Good(EndRequests([env EXCEPT !.eng[m.launch].life = "fenced"], m.launch))
+    <2> DEFINE l == m.launch
+               env1 == [env EXCEPT !.eng[l].life = "fenced"]
+    <2>1. env1.req = R /\ env1.exits = X /\ "req" \in DOMAIN env1
+      OBVIOUS
+    <2>2. ReqOK(EndRequests(env1, l).req) /\ KeepsEpochs(R, EndRequests(env1, l).req)
+      BY <2>1, EndRequestsOK
+    <2>3. EndRequests(env1, l).exits = env1.exits
+      BY DEF EndRequests
+    <2> QED
+      BY <2>1, <2>2, <2>3 DEF Good
   <1>2a. Good(Revoke(env, m.launch))
     <2> DEFINE l == m.launch
                env1 == [env EXCEPT !.eng[l].life = IF @ \in Living THEN "revoked" ELSE @]
@@ -301,7 +316,7 @@ LEMMA EndsOfOK ==
   <1>5. e.env \in EndEnvs(m, env)
     BY EndsOfEnv
   <1> QED
-    BY <1>2, <1>2a, <1>3, <1>4, <1>5 DEF EndEnvs, Good
+    BY <1>2, <1>2a, <1>2b, <1>3, <1>4, <1>5 DEF EndEnvs, Good
 
 LEMMA EffectOfKind ==
   ASSUME NEW m, m.k \in EffectKinds

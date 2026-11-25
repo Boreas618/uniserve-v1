@@ -22,7 +22,7 @@ mkdir -p "$TLC_LOGS"
 results="$TLC_LOGS/suite.txt"; : > "$results"
 
 # The configurations of the design, each searched completely, cheapest first.
-design="MC_Program MC_Revisions MC_Unproven MC_UnprovenTarget MC_ReplicasUnproven MC_Steer MC_GenerationWake MC_Recovery MC_Shared MC_Generation MC_GenerationUndeliver MC_GenerationTwice MC_GenerationQuiet MC_Epoch MC_Replicas MC_EpochFaults"
+design="MC_Program MC_Revisions MC_Unproven MC_Lease MC_UnprovenTarget MC_ReplicasUnproven MC_Steer MC_GenerationWake MC_Recovery MC_Shared MC_Generation MC_GenerationUndeliver MC_GenerationTwice MC_GenerationQuiet MC_Epoch MC_Replicas MC_EpochFaults"
 
 # configuration, hazard switched on, the properties one of which is reported.
 hazards="
@@ -39,6 +39,7 @@ MC_Epoch KeepPublishes Faithful
 MC_Epoch Rebind Holding|Faithful|KeptEpoch
 MC_Replicas RoleFlush Holding|Faithful|RoleOnly
 MC_Unproven ReclaimUnproven Holding|Faithful
+MC_Lease ExpireEarly Holding|Faithful
 MC_Recovery RetainUnproven Holding|Faithful
 MC_Recovery ServeUnstarted RoutedStarted
 MC_Steer CommitPart CommitWhole
@@ -62,6 +63,7 @@ MC_Epoch RetireEarly Faithful
 MC_Epoch ShrinkHeld Faithful
 MC_Epoch Rebind Faithful
 MC_Replicas RoleFlush Faithful
+MC_Lease ExpireEarly Faithful
 "
 
 # configuration and the witnesses it must violate.
