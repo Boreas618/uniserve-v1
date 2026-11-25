@@ -30,10 +30,10 @@ function chose after logits row ``l``'s position.
   the cache entries (``cache_from[first + k] = first + i_k``,
   ``cache_into[first + k] = first + k``, step token indices, ``-1`` where no
   entry moves), which the base's ``compact_entries`` applies to every
-  appended context, and the block that holds the state after the last
-  standing token (``state_from``, into the row's live block ``state_into``),
-  which the base's ``copy_rows_batch`` copies; the slot's length grows by
-  ``a`` and its next token is the one chosen after the last standing token.
+  appended context, and the step token after which the row's recurrent state
+  stands (``state_from``), whose state pages the base's ``copy_pages`` copies
+  into the row's live pages; the slot's length grows by ``a`` and its next
+  token is the one chosen after the last standing token.
 - A row whose standing set is no such path, whose committed token is at or
   past the vocabulary, or whose tokens or logits rows lie past the step's, is
   a row error: ``committed = NONE`` and nothing is written but its own outputs
@@ -53,7 +53,7 @@ import triton.language as tl
 NONE = tl.constexpr(0xFFFFFFFF)
 
 # The fields of a row of `rows`, and of `sampled`.
-FIELDS = tl.constexpr(8)
+FIELDS = tl.constexpr(6)
 SAMPLED = tl.constexpr(3)
 
 
@@ -147,8 +147,6 @@ def commit(
     positions,  # *i32 [token_count]
     drawn,  # *i32 [token_count]
     parents,  # *i32 [token_count]
-    live_blocks,  # *u32 [rows]; unread unless STATES
-    token_blocks,  # *u32 [token_count]; unread unless STATES
     lengths,  # *i32 [slots + 1]
     future,  # *u32 [slots + 1, WIDTH]
     future_parents,  # *i32 [slots + 1, WIDTH]
@@ -157,7 +155,6 @@ def commit(
     penalties,  # *i32 [slots, vocabulary]
     committed,  # *u32 [rows]
     state_from,  # *i32 [rows]
-    state_into,  # *i32 [rows]
     cache_from,  # *i32 [token_count]
     cache_into,  # *i32 [token_count]
     slots,  # the request slots: the rows of `penalties`
@@ -167,7 +164,6 @@ def commit(
     WIDTH: tl.constexpr,  # noqa: N803  the future tokens a slot holds
     STANDS_ALL: tl.constexpr,  # noqa: N803  the step states no commit flags
     PROPOSES: tl.constexpr,  # noqa: N803  the step states a proposal
-    STATES: tl.constexpr,  # noqa: N803  a state block per token of a row
     BLOCK: tl.constexpr,  # noqa: N803  the tokens one pass over a row covers
     COLUMNS: tl.constexpr,  # noqa: N803  a power of two of at least WIDTH - 1
 ):
@@ -186,7 +182,6 @@ def commit(
     # The row's own outputs start as "nothing moves"; a row that commits a
     # state copy states it below.
     tl.store(state_from + row, -1)
-    tl.store(state_into + row, -1)
 
     if slot >= slots:
         # Padding (NONE, or the slot tables' padding row): no slot state, and
@@ -281,14 +276,11 @@ def commit(
             tl.store(future_parents + slot * WIDTH, -1)
             tl.store(logical + slot, tl.load(positions + at) + 1)
             tl.store(sampling + slot, tl.load(drawn + at) + 1)
-            if STATES:
-                if count > 1:
-                    # The state after the last standing token is the live
-                    # state the slot continues from.
-                    block = tl.load(token_blocks + at)
-                    live = tl.load(live_blocks + row)
-                    tl.store(state_from + row, block.to(tl.int32))
-                    tl.store(state_into + row, live.to(tl.int32))
+            if count > 1:
+                # The state after the last standing token is the live state
+                # the slot continues from: a step of several tokens keeps the
+                # state after each in a page of its own.
+                tl.store(state_from + row, at.to(tl.int32))
             _propose(
                 proposal,
                 proposal_parents,

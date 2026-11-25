@@ -547,70 +547,56 @@ pub fn pages(present: &Tensor, layer: usize, name: &str) -> Result<Pages> {
     })
 }
 
-/// Copies rows of an overwritten context's fields between blocks, one launch for many fields:
-/// `destinations[v][into[j]] = sources[v][from[j]]` for every view `v` and every `j` whose two
-/// indices are non-negative. With no sources each destination copies within itself, skipping a
-/// row copied onto itself.
+/// Copies pages of an overwritten context inside the device arena, every layer field in one
+/// launch: for every row `r` whose `pick[r]` is non-negative and every field `f`,
+/// `arena[into[f, r] ..][.. bytes[f]] = arena[from[f, pick[r]] ..][.. bytes[f]]`, where both
+/// offsets name a page (are not [`NO_PAGE`]) and differ.
 ///
 /// The base restores the state a verification left after the last token each request accepted
-/// into the request's live block this way, every field of every layer in one call. Every view
-/// is `[rows, columns]`, row-major, of one row width in bytes; the indices are `[count]` I32.
-pub struct CopyRowsBatch;
+/// ([`Commit`](crate::progress::Commit)'s `state_from`) into the request's live pages this way:
+/// `into` is the step's live pages ([`Field::pages`] of every field), `from` the pages after each
+/// token ([`Field::token_pages`]). The page columns are I64 holding byte offsets, as
+/// [`Field`] states them.
+pub struct CopyPages;
 
-/// The arguments of [`CopyRowsBatch`].
-pub struct CopyRowsBatchArgs<'a> {
-    /// The views written, in place.
-    pub destinations: Vec<&'a mut Tensor>,
-    /// The views read, one for each destination, or none to read each destination itself.
-    pub sources: Vec<&'a Tensor>,
-    /// The destination row of each copy.
+/// The arguments of [`CopyPages`].
+pub struct CopyPagesArgs<'a> {
+    /// `[arena bytes]` U8: the device arena, written in place at the pages `into` names.
+    pub arena: &'a mut Tensor,
+    /// `[fields, rows]` page column: each row's page of each field that receives a copy.
     pub into: &'a Tensor,
-    /// The source row of each copy.
+    /// `[fields, sources]` page column: the pages a row's copy may come from.
     pub from: &'a Tensor,
+    /// `[rows]` I32: the column of `from` each row's copy comes from, −1 for none.
+    pub pick: &'a Tensor,
+    /// `[fields]` I64: the bytes of one page of each field.
+    pub bytes: &'a Tensor,
 }
 
-impl crate::kernel::Op for CopyRowsBatch {
-    const NAME: &'static str = "copy_rows_batch";
-    type Args<'a> = CopyRowsBatchArgs<'a>;
+impl crate::kernel::Op for CopyPages {
+    const NAME: &'static str = "copy_pages";
+    type Args<'a> = CopyPagesArgs<'a>;
 
-    /// The base lists a list of tensors as its length and then each tensor
-    /// (`ops::Listed for [Operand]`): the destinations, the sources, then the two index columns.
-    fn arguments<'a>(arguments: &'a mut CopyRowsBatchArgs<'_>) -> Vec<crate::kernel::Arg<'a>> {
+    fn arguments<'a>(arguments: &'a mut CopyPagesArgs<'_>) -> Vec<crate::kernel::Arg<'a>> {
         use crate::kernel::Arg;
 
-        let mut listed = vec![Arg::from(arguments.destinations.len())];
-        listed.extend(arguments.destinations.iter_mut().map(|view| Arg::Write(view)));
-        listed.push(Arg::from(arguments.sources.len()));
-        listed.extend(arguments.sources.iter().map(|view| Arg::Read(view)));
-        listed.push(Arg::Read(arguments.into));
-        listed.push(Arg::Read(arguments.from));
-        listed
+        vec![
+            Arg::Write(arguments.arena),
+            Arg::Read(arguments.into),
+            Arg::Read(arguments.from),
+            Arg::Read(arguments.pick),
+            Arg::Read(arguments.bytes),
+        ]
     }
 
-    fn from_arguments<'a>(
-        arguments: Vec<crate::kernel::Arg<'a>>,
-    ) -> Result<CopyRowsBatchArgs<'a>> {
-        let malformed =
-            || crate::Error::new("`copy_rows_batch` takes [n, destinations…, m, sources…, into, from]");
-        let mut listed = arguments.into_iter();
-        let destinations = listed.next().ok_or_else(malformed)?.integer::<usize>()?;
-        let destinations = (0..destinations)
-            .map(|_| listed.next().ok_or_else(malformed)?.write())
-            .collect::<Result<Vec<_>>>()?;
-        let sources = listed.next().ok_or_else(malformed)?.integer::<usize>()?;
-        let sources = (0..sources)
-            .map(|_| listed.next().ok_or_else(malformed)?.read())
-            .collect::<Result<Vec<_>>>()?;
-        let into = listed.next().ok_or_else(malformed)?.read()?;
-        let from = listed.next().ok_or_else(malformed)?.read()?;
-        if listed.next().is_some() {
-            return Err(malformed());
-        }
-        Ok(CopyRowsBatchArgs {
-            destinations,
-            sources,
-            into,
-            from,
+    fn from_arguments<'a>(arguments: Vec<crate::kernel::Arg<'a>>) -> Result<CopyPagesArgs<'a>> {
+        let [arena, into, from, pick, bytes] = crate::kernel::listed(Self::NAME, arguments)?;
+        Ok(CopyPagesArgs {
+            arena: arena.write()?,
+            into: into.read()?,
+            from: from.read()?,
+            pick: pick.read()?,
+            bytes: bytes.read()?,
         })
     }
 }

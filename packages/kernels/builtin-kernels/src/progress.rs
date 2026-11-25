@@ -55,8 +55,11 @@ const VIEWS: usize = 32;
 const COMPACT_BLOCK: usize = 256;
 const COMPACT_SCAN: usize = 64;
 
+/// The layer fields one pass of a `prepare_inputs` program reads the state tables of.
+const FIELD_BLOCK: usize = 64;
+
 /// The fields of a row of a step's `rows`, and of a row of `commit`'s `sampled`.
-const FIELDS: usize = 8;
+const FIELDS: usize = 6;
 const SAMPLED: usize = 3;
 
 fn refused(operator: &str, reason: String) -> Error {
@@ -69,6 +72,7 @@ fn pointer(dtype: DType) -> Value {
         DType::U32 => "*u32",
         DType::I32 => "*i32",
         DType::U8 => "*u8",
+        DType::I64 => "*i64",
         _ => "*fp32",
     };
     Value::Type {
@@ -134,15 +138,24 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
         let rows = args.rows.len();
         let tokens = args.ids.len();
         let width = args.future.shape().get(1).copied().unwrap_or(0);
-        let pages = args.tables.shape().get(1).copied().unwrap_or(0);
-        let state_pages = args.state_tables.shape().get(1).copied().unwrap_or(0);
-        if args.page == 0 || width == 0 || pages == 0 || state_pages == 0 {
+        let (layers, pages) = match args.tables.shape()[..] {
+            [layers, _, pages] => (layers, pages),
+            _ => (0, 0),
+        };
+        let (fields, columns) = match args.state_tables.shape()[..] {
+            [_, fields, columns] => (fields, columns),
+            _ => (0, 0),
+        };
+        if args.page == 0 || width == 0 || pages == 0 || columns == 0 {
             return Err(refused(
                 PrepareInputs::NAME,
                 format!(
-                    "pages of {} tokens, futures {width} wide, tables of {pages} pages and state \
-                     tables of {state_pages} pages",
-                    args.page
+                    "pages of {} positions, futures {width} wide, tables {:?} and state tables \
+                     {:?}: [layers, rows, pages] and [rows, fields, columns] of at least one page \
+                     and one column expected",
+                    args.page,
+                    args.tables.shape(),
+                    args.state_tables.shape()
                 ),
             ));
         }
@@ -179,16 +192,10 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
             &[Some(tokens)],
         )?;
         operand(
-            "the staged cache slots",
-            args.staged_slots,
-            DType::U32,
-            &[Some(tokens)],
-        )?;
-        operand(
             "the page tables",
             args.tables,
             DType::U32,
-            &[Some(rows), Some(pages)],
+            &[Some(layers), Some(rows), Some(pages)],
         )?;
         operand(
             "the writable bits",
@@ -201,7 +208,13 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
             "the state tables",
             args.state_tables,
             DType::U32,
-            &[Some(rows), Some(state_pages)],
+            &[Some(rows), Some(fields), Some(columns)],
+        )?;
+        operand(
+            "the state alignments",
+            args.state_aligns,
+            DType::U32,
+            &[Some(fields)],
         )?;
         operand(
             "the staged following tokens",
@@ -212,7 +225,12 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
         operand("the ids", args.ids, DType::U32, &[Some(tokens)])?;
         operand("the parents", args.parents, DType::I32, &[Some(tokens)])?;
         operand("the positions", args.positions, DType::I32, &[Some(tokens)])?;
-        operand("the cache slots", args.slots, DType::U32, &[Some(tokens)])?;
+        operand(
+            "the cache slots",
+            args.slots,
+            DType::U32,
+            &[Some(layers), Some(tokens)],
+        )?;
         operand(
             "the draws",
             args.draws,
@@ -232,10 +250,16 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
             &[Some(rows)],
         )?;
         operand(
-            "the checkpoint blocks",
-            args.checkpoint_blocks,
-            DType::U32,
-            &[Some(rows)],
+            "the state pages",
+            args.state_pages,
+            DType::I64,
+            &[Some(fields), Some(rows)],
+        )?;
+        operand(
+            "the checkpoint pages",
+            args.checkpoint_pages,
+            DType::I64,
+            &[Some(fields), Some(rows)],
         )?;
         operand("the refusals", args.refused, DType::U32, &[Some(rows)])?;
         operand(
@@ -265,11 +289,11 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
                 ("rows", pointer(DType::U32)),
                 ("staged", pointer(DType::U32)),
                 ("staged_positions", pointer(DType::I32)),
-                ("staged_slots", pointer(DType::U32)),
                 ("tables", pointer(DType::U32)),
                 ("writable", pointer(DType::U32)),
                 ("seeds", pointer(DType::U32)),
                 ("state_tables", pointer(DType::U32)),
+                ("state_aligns", pointer(DType::U32)),
                 ("staged_following", pointer(DType::U32)),
                 ("ids", pointer(DType::U32)),
                 ("parents", pointer(DType::I32)),
@@ -278,17 +302,20 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
                 ("draws", pointer(DType::F32)),
                 ("seq_lens", pointer(DType::U32)),
                 ("checkpoints", pointer(DType::U32)),
-                ("checkpoint_blocks", pointer(DType::U32)),
+                ("state_pages", pointer(DType::I64)),
+                ("checkpoint_pages", pointer(DType::I64)),
                 ("refused", pointer(DType::U32)),
                 ("following", pointer(DType::U32)),
                 ("drawn", pointer(DType::I32)),
                 ("tokens", INTEGER),
+                ("layers", INTEGER),
                 ("pages", INTEGER),
-                ("state_pages", INTEGER),
-                ("state_page", INTEGER),
+                ("fields", INTEGER),
+                ("columns", INTEGER),
                 ("width", Value::from(width)),
                 ("page_tokens", Value::from(args.page)),
                 ("block", Value::from(BLOCK)),
+                ("FIELD_BLOCK", Value::from(FIELD_BLOCK)),
                 ("num_warps", Value::Integer(2)),
             ],
         )?;
@@ -304,11 +331,11 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
                 Arg::Read(args.rows),
                 Arg::Read(args.staged),
                 Arg::Read(args.staged_positions),
-                Arg::Read(args.staged_slots),
                 Arg::Read(args.tables),
                 Arg::Read(args.writable),
                 Arg::Read(args.seeds),
                 Arg::Read(args.state_tables),
+                Arg::Read(args.state_aligns),
                 Arg::Read(args.staged_following),
                 Arg::Write(args.ids),
                 Arg::Write(args.parents),
@@ -317,14 +344,16 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
                 Arg::Write(args.draws),
                 Arg::Write(args.seq_lens),
                 Arg::Write(args.checkpoints),
-                Arg::Write(args.checkpoint_blocks),
+                Arg::Write(args.state_pages),
+                Arg::Write(args.checkpoint_pages),
                 Arg::Write(args.refused),
                 Arg::Write(args.following),
                 Arg::Write(args.drawn),
                 Arg::from(tokens),
+                Arg::from(layers),
                 Arg::from(pages),
-                Arg::from(state_pages),
-                Arg::from(args.state_page),
+                Arg::from(fields),
+                Arg::from(columns),
             ],
         )
     }
@@ -392,26 +421,6 @@ impl Kernel<Commit> for CommitTriton {
             &[Some(tokens)],
         )?;
         operand("the parents", args.parents, DType::I32, &[Some(tokens)])?;
-        // A step keeps a state block per token only with the rows' live blocks to copy into.
-        let states = args.token_blocks.is_bound();
-        if states && !args.live_blocks.is_bound() {
-            return Err(refused(
-                Commit::NAME,
-                "per-token state blocks are lent with the rows' live blocks".to_owned(),
-            ));
-        }
-        if states {
-            let live = args.live_blocks;
-            operand("the live blocks", live, DType::U32, &[Some(rows)])?;
-            let blocks = args.token_blocks;
-            operand(
-                "the token state blocks",
-                blocks,
-                DType::U32,
-                &[Some(tokens)],
-            )?;
-        }
-
         operand("the lengths", args.lengths, DType::I32, &[Some(slots + 1)])?;
         let future = [Some(slots + 1), Some(width)];
         operand("the future tokens", args.future, DType::U32, &future)?;
@@ -441,12 +450,6 @@ impl Kernel<Commit> for CommitTriton {
         operand(
             "the state sources",
             args.state_from,
-            DType::I32,
-            &[Some(rows)],
-        )?;
-        operand(
-            "the state targets",
-            args.state_into,
             DType::I32,
             &[Some(rows)],
         )?;
@@ -482,8 +485,6 @@ impl Kernel<Commit> for CommitTriton {
                 ("positions", pointer(DType::I32)),
                 ("drawn", pointer(DType::I32)),
                 ("parents", pointer(DType::I32)),
-                ("live_blocks", pointer(DType::U32)),
-                ("token_blocks", pointer(DType::U32)),
                 ("lengths", pointer(DType::I32)),
                 ("future", pointer(DType::U32)),
                 ("future_parents", pointer(DType::I32)),
@@ -492,7 +493,6 @@ impl Kernel<Commit> for CommitTriton {
                 ("penalties", pointer(DType::I32)),
                 ("committed", pointer(DType::U32)),
                 ("state_from", pointer(DType::I32)),
-                ("state_into", pointer(DType::I32)),
                 ("cache_from", pointer(DType::I32)),
                 ("cache_into", pointer(DType::I32)),
                 ("slots", INTEGER),
@@ -502,7 +502,6 @@ impl Kernel<Commit> for CommitTriton {
                 ("WIDTH", Value::from(width)),
                 ("STANDS_ALL", Value::Bool(stands_all)),
                 ("PROPOSES", Value::Bool(proposes)),
-                ("STATES", Value::Bool(states)),
                 ("BLOCK", Value::from(block)),
                 ("COLUMNS", Value::from(columns)),
                 ("num_warps", Value::Integer(4)),
@@ -521,8 +520,6 @@ impl Kernel<Commit> for CommitTriton {
                 Arg::Read(args.positions),
                 Arg::Read(args.drawn),
                 Arg::Read(args.parents),
-                Arg::Read(stand_in(args.live_blocks, states, args.tokens)),
-                Arg::Read(stand_in(args.token_blocks, states, args.tokens)),
                 Arg::Write(args.lengths),
                 Arg::Write(args.future),
                 Arg::Write(args.future_parents),
@@ -531,7 +528,6 @@ impl Kernel<Commit> for CommitTriton {
                 Arg::Write(args.penalties),
                 Arg::Write(args.committed),
                 Arg::Write(args.state_from),
-                Arg::Write(args.state_into),
                 Arg::Write(args.cache_from),
                 Arg::Write(args.cache_into),
                 Arg::from(slots),
@@ -602,7 +598,8 @@ struct CompactEntriesTriton;
 impl Kernel<CompactEntries> for CompactEntriesTriton {
     fn launch(&self, args: CompactEntriesArgs<'_>) -> Result<()> {
         let rows = args.rows.len();
-        let tokens = args.slots.len();
+        let tokens = args.into.len();
+        let layers = args.slots.shape().first().copied().unwrap_or(0);
         let name = CompactEntries::NAME;
         operand(
             name,
@@ -616,8 +613,17 @@ impl Kernel<CompactEntries> for CompactEntriesTriton {
             "the cache slots",
             args.slots,
             DType::U32,
-            &[Some(tokens)],
+            &[Some(layers), Some(tokens)],
         )?;
+        // The views list each layer's fields in turn, so view `v` lies in layer `v / fields`.
+        let views = args.views.len();
+        if views > 0 && (layers == 0 || !views.is_multiple_of(layers)) {
+            return Err(refused(
+                name,
+                format!("{views} field views do not list the fields of {layers} layers in turn"),
+            ));
+        }
+        let fields = views / layers.max(1);
         operand(
             name,
             "the entry targets",
@@ -633,10 +639,13 @@ impl Kernel<CompactEntries> for CompactEntriesTriton {
             &[Some(tokens)],
         )?;
 
-        // The views of one layout move together.
-        let mut layouts: BTreeMap<Layout, Vec<&mut Tensor>> = BTreeMap::new();
-        for view in args.views {
-            layouts.entry(layout(view)?).or_default().push(view);
+        // The views of one layout move together, each with its layer.
+        let mut layouts: BTreeMap<Layout, Vec<(usize, &mut Tensor)>> = BTreeMap::new();
+        for (index, view) in args.views.into_iter().enumerate() {
+            layouts
+                .entry(layout(view)?)
+                .or_default()
+                .push((index / fields, view));
         }
         if rows == 0 || tokens == 0 {
             return Ok(());
@@ -651,13 +660,14 @@ impl Kernel<CompactEntries> for CompactEntriesTriton {
             // storage, the element type its pointers state (a bf16 field's entries as `u32`).
             let mut views = views
                 .into_iter()
-                .map(|view| view.view_as(word))
+                .map(|(layer, view)| Ok((layer, view.view_as(word)?)))
                 .collect::<Result<Vec<_>>>()?;
             let block = entry.next_power_of_two().min(COMPACT_BLOCK);
             let module = compute::module(
                 COMPACT_ENTRIES,
                 &(0..VIEWS)
                     .map(|v| (VIEW_NAMES[v], pointer(word)))
+                    .chain((0..VIEWS).map(|v| (LAYER_NAMES[v], INTEGER)))
                     .chain([
                         ("rows", pointer(DType::U32)),
                         ("slots", pointer(DType::U32)),
@@ -677,9 +687,12 @@ impl Kernel<CompactEntries> for CompactEntriesTriton {
             )?;
             for chunk in views.chunks_mut(VIEWS) {
                 let held = chunk.len();
-                let mut arguments: Vec<Arg<'_>> = Vec::with_capacity(VIEWS + 8);
-                arguments.extend(chunk.iter_mut().map(Arg::Write));
+                let layers: Vec<usize> = chunk.iter().map(|(layer, _)| *layer).collect();
+                let mut arguments: Vec<Arg<'_>> = Vec::with_capacity(2 * VIEWS + 8);
+                arguments.extend(chunk.iter_mut().map(|(_, view)| Arg::Write(view)));
                 // A view the launch binds none of is a null pointer, which no program selects.
+                arguments.extend((held..VIEWS).map(|_| Arg::from(0_u64)));
+                arguments.extend(layers.iter().map(|layer| Arg::from(*layer)));
                 arguments.extend((held..VIEWS).map(|_| Arg::from(0_u64)));
                 arguments.extend([
                     Arg::Read(args.rows),
@@ -704,6 +717,13 @@ const VIEW_NAMES: [&str; VIEWS] = [
     "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14",
     "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
     "v28", "v29", "v30", "v31",
+];
+
+/// The names of `compact_entries`' layer parameters, one a view.
+const LAYER_NAMES: [&str; VIEWS] = [
+    "l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9", "l10", "l11", "l12", "l13", "l14",
+    "l15", "l16", "l17", "l18", "l19", "l20", "l21", "l22", "l23", "l24", "l25", "l26", "l27",
+    "l28", "l29", "l30", "l31",
 ];
 
 /// Registers the kernels at their operators' names.

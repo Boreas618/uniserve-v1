@@ -390,6 +390,21 @@ fn plane_of(operator: &str, name: &str, pages: &Pages) -> Result<(usize, usize, 
     Ok((page, kv_heads, head_dim))
 }
 
+/// The elements between two blocks of `blocks`, a lent field of an appended context whose
+/// entries of a block are contiguous: a view of the device arena, whose blocks lie at the stride
+/// of their alignment beside the layer's other fields.
+fn block_stride(operator: &str, name: &str, blocks: &Tensor) -> Result<usize> {
+    let shape = blocks.shape();
+    let strides = blocks.strides();
+    if shape.is_empty() || strides[1..] != contiguous_strides(&shape[1..])[..] {
+        return Err(Error::new(format!(
+            "{operator}: the {name} are {shape:?} at strides {strides:?}, each block's entries \
+             contiguous expected"
+        )));
+    }
+    Ok(strides[0])
+}
+
 /// The per-block scale a plane is read and written through: bound exactly when the plane is
 /// E4M3, one F32 entry per block.
 ///
@@ -442,8 +457,8 @@ fn flags(operator: &str, name: &str, pages: &Pages) -> Result<()> {
 /// `keys` and `values`, in place: token `t` into slot `slots[t]` of both planes, raising the
 /// written flag of every block that receives a row. A slot of `u32::MAX` writes nothing, and
 /// neither does a slot past the planes' blocks: the programs bound every slot by the plane's
-/// `blocks · block_size`, since the layers' planes lie in one storage and a slot past one
-/// layer's would write the next layer's.
+/// `blocks · block_size`, the pages of the device arena the plane is a view of. Both planes are
+/// views of the arena at one page stride, a page holding the layer's keys and then its values.
 ///
 /// The planes' element type decides the write. Dense planes, BF16, F16 or F32 in both, receive
 /// the rows rounded once into their type, to nearest even, both planes in one launch. E4M3
@@ -504,6 +519,15 @@ fn write(
             let tile = write_tile(head_dim);
             // The blocks both planes hold, which bound every slot the program writes.
             let pages = keys.blocks.shape()[0].min(values.blocks.shape()[0]);
+            let stride = block_stride(operator, "keys", &keys.blocks)?;
+            if block_stride(operator, "values", &values.blocks)? != stride {
+                return Err(Error::new(format!(
+                    "{operator}: key planes at strides {:?} and value planes at {:?}: one page \
+                     stride expected",
+                    keys.blocks.strides(),
+                    values.blocks.strides()
+                )));
+            }
             let module = compute::module(
                 KV_WRITE,
                 &[
@@ -519,6 +543,7 @@ fn write(
                     ("value_row_stride", I64_ARG),
                     ("page", I32_ARG),
                     ("pages", I64_ARG),
+                    ("page_stride", I64_ARG),
                     ("heads", I32_ARG),
                     ("head_dim", I32_ARG),
                     ("TILE", Value::from(tile)),
@@ -542,6 +567,7 @@ fn write(
                     Arg::from(value.strides()[0]),
                     Arg::from(word(operator, "a page", page)?),
                     Arg::from(pages),
+                    Arg::from(stride),
                     Arg::from(word(operator, "a head count", heads)?),
                     Arg::from(word(operator, "a head", head_dim)?),
                 ],
@@ -575,6 +601,7 @@ fn write_scaled(
         )));
     };
     let page = plane.page;
+    let stride = block_stride(operator, "plane", &plane.blocks)?;
 
     let module = compute::module(
         KV_WRITE_SCALED,
@@ -588,6 +615,7 @@ fn write_scaled(
             ("source_row_stride", I64_ARG),
             ("page", I32_ARG),
             ("pages", I64_ARG),
+            ("page_stride", I64_ARG),
             ("heads", I32_ARG),
             ("head_dim", I32_ARG),
             ("BLOCK", Value::from(write_tile(head_dim))),
@@ -620,6 +648,7 @@ fn write_scaled(
             Arg::from(source.strides()[0]),
             Arg::from(word(operator, "a page", page)?),
             Arg::from(pages),
+            Arg::from(stride),
             Arg::from(word(operator, "a head count", heads)?),
             Arg::from(word(operator, "a head", head_dim)?),
         ],
@@ -1636,7 +1665,8 @@ impl Kernel<GatedScatter> for BuiltinGatedScatter {
 /// in FP32, and `−inf` from the token's visible count on.
 ///
 /// Group `g` of a request is row `g mod groups` of block `tables[entry[t], g / groups]` of the
-/// layer's [`INDEX_KEYS`], `[blocks, groups, width]`.
+/// layer's [`INDEX_KEYS`], `[blocks, groups, width]`: a view of the device arena whose blocks lie
+/// at its stride and whose groups of a block are contiguous.
 struct BuiltinIndexScores;
 
 impl Kernel<IndexScores> for BuiltinIndexScores {
@@ -1663,7 +1693,7 @@ impl Kernel<IndexScores> for BuiltinIndexScores {
             )));
         }
         contiguous(NAME, "index queries", a.query, a.query.dtype())?;
-        contiguous(NAME, "index keys", &keys.blocks, keys.blocks.dtype())?;
+        let stride = block_stride(NAME, "index keys", &keys.blocks)?;
         let max_pages = indexed_table(NAME, &keys, a.entry, tokens)?;
         column(NAME, "visible counts", a.visible, tokens)?;
 
@@ -1681,6 +1711,7 @@ impl Kernel<IndexScores> for BuiltinIndexScores {
                 ("visible", I32_PTR_UNALIGNED),
                 ("out", F32_PTR_UNALIGNED),
                 ("max_pages", I32_ARG),
+                ("page_stride", I64_ARG),
                 ("HEADS", Value::from(heads)),
                 ("HEADS_PAD", Value::from(padded(heads))),
                 ("WIDTH", Value::from(width)),
@@ -1701,6 +1732,7 @@ impl Kernel<IndexScores> for BuiltinIndexScores {
                 Arg::Read(a.visible),
                 Arg::Write(&mut out),
                 Arg::from(max_pages),
+                Arg::from(stride),
             ],
         )?;
         *a.out = out;
@@ -1746,8 +1778,14 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
                 values.blocks.shape()
             )));
         }
-        contiguous(NAME, "keys", &keys.blocks, cache)?;
-        contiguous(NAME, "values", &values.blocks, cache)?;
+        let stride = block_stride(NAME, "keys", &keys.blocks)?;
+        if block_stride(NAME, "values", &values.blocks)? != stride {
+            return Err(Error::new(format!(
+                "{NAME}: keys at strides {:?} and values at {:?}: one block stride expected",
+                keys.blocks.strides(),
+                values.blocks.strides()
+            )));
+        }
         let max_pages = indexed_table(NAME, &keys, a.entry, tokens)?;
         let [selected, columns] = a.selection.shape()[..] else {
             return Err(Error::new(format!(
@@ -1778,6 +1816,7 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
                 ("out", ptr_unaligned(dtype)),
                 ("max_pages", I32_ARG),
                 ("columns", I32_ARG),
+                ("page_stride", I64_ARG),
                 ("scale", F32_ARG),
                 ("HEADS", Value::from(heads)),
                 ("KV_HEADS", Value::from(kv_heads)),
@@ -1801,6 +1840,7 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
                 Arg::Write(&mut out),
                 Arg::from(max_pages),
                 Arg::from(columns),
+                Arg::from(stride),
                 Arg::from(a.scale),
             ],
         )?;
