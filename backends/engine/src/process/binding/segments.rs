@@ -1,6 +1,7 @@
 //! KV-plane segment release, creation, sleep, and quota sizing for [`WeightBinding`].
 
 use super::*;
+use crate::memory::client::unit_runs;
 
 impl WeightBinding {
     /// The ranks' side of a release from segment `first` on (module documentation): every rank
@@ -131,14 +132,23 @@ impl WeightBinding {
                             Ok(())
                         });
                         if let Err(error) = result {
-                            if let Some(cache) = cache {
-                                let mut cache = lock(&cache);
+                            if let Some(cache) = &cache {
+                                let mut cache = lock(cache);
                                 let _ = cache.reconcile_released();
                                 publish(gauge.as_deref(), &cache);
                             }
+                            // The runs placed stay those of the segments the arena maps.
+                            if let Some(cache) = &cache {
+                                let _ = place_units(&client, cache);
+                            }
                             return Err(error);
                         }
-                        Ok(())
+                        // The segments given back hold no unit a handoff can read: their runs
+                        // leave the rank's statement at its Storage Server.
+                        match &cache {
+                            Some(cache) => place_units(&client, cache),
+                            None => Ok(()),
+                        }
                     })
                 })
                 .collect();
@@ -248,11 +258,18 @@ impl WeightBinding {
                         if let Some(restore) = restore {
                             let held = restore.count();
                             platform::reclaim::relaxed(|| restore.run(&*client, &stream))?;
-                            let mut cache = lock(&cache);
-                            cache.commit_wake(region, held);
-                            publish(gauge.as_deref(), &cache);
-                            crate::profiling::storage_remapped();
-                            return Ok(segment_table(&cache, region));
+                            let table = {
+                                let mut cache = lock(&cache);
+                                cache.commit_wake(region, held);
+                                publish(gauge.as_deref(), &cache);
+                                crate::profiling::storage_remapped();
+                                segment_table(&cache, region)
+                            };
+                            // The created segments' units are stated at the rank's Storage
+                            // Server before the head grants them, so a handoff that lends one
+                            // finds where it lies.
+                            place_units(&client, &cache)?;
+                            return Ok(table);
                         }
                         let cache = lock(&cache);
                         publish(gauge.as_deref(), &cache);
@@ -645,4 +662,37 @@ impl WeightBinding {
         tracing::info!("the ranks sleep: their graph storage and KV planes are given back");
         Ok(tables)
     }
+}
+
+/// States again, at the rank's Storage Server, where its part of the units of `cache`'s arena
+/// lies: the runs of the segments the arena holds now, under the placement the rank's open made
+/// (`KvCacheMemory::placement`). The server resolves a lent unit through the runs a rank placed,
+/// so they follow every release and creation of segments. A rank whose units another process
+/// places, or whose arena is not retained at a Storage Server, places nothing.
+///
+/// # Errors
+///
+/// The server's refusal or the connection's failure.
+fn place_units(client: &StorageClient, cache: &Mutex<KvCacheMemory>) -> Result<()> {
+    let (placement, runs) = {
+        let cache = lock(cache);
+        let Some(placement) = cache.placement().cloned() else {
+            return Ok(());
+        };
+        (placement, unit_runs(cache.plane_runs()))
+    };
+    client
+        .place(
+            &placement.region,
+            &placement.memory,
+            placement.part,
+            &runs,
+            None,
+        )
+        .map_err(|error| {
+            Error::Invariant(format!(
+                "placing the units of region {} again: {error:#}",
+                placement.region
+            ))
+        })
 }

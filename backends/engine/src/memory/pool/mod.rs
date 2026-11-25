@@ -171,6 +171,17 @@ pub(crate) struct CacheRegions {
     pub host: Vec<Option<u8>>,
 }
 
+/// Where a rank states its part of the arena's units at its host's Storage Server (`Place`): the
+/// arena's region by name, the device memory its worker group addresses, and its part (its index
+/// in the group). The runs it states there are the arena's at the time ([`KvCacheMemory::plane_runs`]),
+/// so a change of the segments the arena holds is placed again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Placement {
+    pub region: String,
+    pub memory: String,
+    pub part: u32,
+}
+
 /// One appended class's per-page state on the device.
 struct PerPage {
     class: u8,
@@ -199,6 +210,10 @@ pub struct KvCacheMemory {
     /// The host tier, once the rank's parts of the host regions are mapped
     /// ([`Self::map_host_parts`]).
     host: Option<HostTier>,
+    /// Where the rank states its part of the arena's units at its host's Storage Server, once it
+    /// placed them there ([`Self::set_placement`]); `None` for a rank whose units another
+    /// process places.
+    placement: Option<Placement>,
     /// Each appended class's scratch page table on the device, `[layers, scratch, width]`; empty
     /// for an arena of no scratch pages.
     scratch: Vec<(u8, Option<Arc<Storage>>)>,
@@ -254,6 +269,7 @@ impl KvCacheMemory {
             per_page,
             workspace: None,
             regions: None,
+            placement: None,
             host: None,
             scratch,
         })
@@ -329,6 +345,7 @@ impl KvCacheMemory {
             per_page,
             workspace: Some(workspace),
             regions: None,
+            placement: None,
             host: None,
             scratch,
         })
@@ -600,6 +617,17 @@ impl KvCacheMemory {
         }
         self.regions = Some(regions);
         Ok(())
+    }
+
+    /// Records that the rank placed its part of the arena's units at its Storage Server as
+    /// `placement`, which a change of the segments the arena holds states again.
+    pub(crate) fn set_placement(&mut self, placement: Placement) {
+        self.placement = Some(placement);
+    }
+
+    /// Where the rank placed its part of the arena's units, if it placed them itself.
+    pub(crate) fn placement(&self) -> Option<&Placement> {
+        self.placement.as_ref()
     }
 
     /// Whether `region` is memory of the arena, as [`Self::set_regions`] stated it: the arena

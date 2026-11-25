@@ -322,6 +322,37 @@ def test_requests_transfer_through_schedule_changes_and_an_epoch_change(
         assert decoded == reference
 
 
+def test_handoffs_import_from_the_segments_an_epoch_s_cache_grew(
+    repository: Path,
+    deployments: Deployments,
+    reference: Decoded,
+):
+    """An epoch change of another layout, half the request slots, opens KV
+    regions of its own (``EngineConfig::layout``): each target engine starts
+    beside a serving one whose cache takes its GPU's quota, opens its cache
+    with the room the serving epoch gives it, and creates the rest of its
+    segments once the serving epoch's storage is released (``docs/admin.md``,
+    the epoch update's room). Each rank states where its units lie at its
+    Storage Server as its segments change, so every handoff after the change,
+    whose pages lie in segments created after the target opened, imports
+    them: no import fails, and the responses are the undivided deployment's.
+    """  # noqa: D205
+    with deployments.serve(
+        merged(OPTIONS, _split(None)),
+        calibration=deployments.calibration(),
+        **_schedule(repository),
+    ) as server:
+        slots = admin.current(server).config.get("max_running_requests", 128)
+        admin.revision(
+            admin.change(server, {"max_running_requests": slots // 2})
+        )
+        decoded = _decoded(server.base_url)
+        failed = _failed_imports(server, len(PROMPTS))
+
+    assert failed == 0, "an import failed"
+    assert decoded == reference
+
+
 # The hybrid case's model and the prompts its handoffs carry: prompts of
 # several blocks, whose tokens past the last block boundary the decode replica
 # computes.
