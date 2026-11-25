@@ -7047,7 +7047,9 @@ impl Arenas {
             Question::Idle => true,
             _ => false,
         };
-        if grew && client == self.lessee.0 && idle && self.next_id < u64::MAX {
+        // A word of 0 the table did not hold is read, not a batch's end: no step of the lessee's
+        // session ended for it.
+        if grew && completed > 0 && client == self.lessee.0 && idle && self.next_id < u64::MAX {
             self.ask_migrate(Vec::new(), Vec::new());
         }
         proof {

@@ -420,7 +420,15 @@ fn the_machine_asks_a_revocation_and_takes_its_answer() {
     assert!(outputs.is_empty());
     assert_eq!(fixture.free(UNITS), before - 1);
     Machine::take(&mut fixture.pool, PoolInput::Revoked(revoke.revoked()));
-    assert_eq!(drain(&mut fixture.pool), [PoolOutput::Changed(true)]);
+    // The released block's page returns to the allocator with the answer, as nothing reads it.
+    let mut outputs = drain(&mut fixture.pool);
+    assert_eq!(outputs.pop(), Some(PoolOutput::Changed(true)));
+    let [PoolOutput::Freed { queue, pages }] = outputs.as_slice() else {
+        panic!("the answer freed no page: {outputs:?}");
+    };
+    assert_eq!(*queue, QUEUE);
+    let free = fixture.free_pages.get_mut(&u32::from(UNITS)).unwrap();
+    free.extend(pages.iter().map(|page| page.offset));
     fixture.checked();
     assert_eq!(fixture.free(UNITS), before);
 }

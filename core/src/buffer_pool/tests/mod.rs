@@ -255,20 +255,11 @@ impl Fixture {
         }
     }
 
-    /// Carries out what the pool's ledgers ask: each question answered with the lowest free
-    /// pages, whole blocks or none (and no move), and freed pages taken back. Once nothing is
-    /// left, the serving prefill group's word is read again, as a Storage Server polls it, so
-    /// that pages given up with no batch reading them return.
+    /// Carries out what the pool's ledgers ask until they ask nothing more: each question
+    /// answered with the lowest free pages, whole blocks or none (and no move), and freed pages
+    /// taken back. As a Storage Server does, it gives the pool no `completed` word that did not
+    /// move.
     fn carry_out(&mut self) {
-        self.answer();
-        if let Some(completed) = self.pool.group_completed(SERVING, PREFILL) {
-            self.pool.advance(SERVING, PREFILL, completed);
-            self.answer();
-        }
-    }
-
-    /// Answers what the ledgers asked until they ask nothing more.
-    fn answer(&mut self) {
         while let Some(output) = self.pool.next_asked() {
             let input = match output {
                 Output::Allocate(question) => {

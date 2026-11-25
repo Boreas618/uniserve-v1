@@ -1258,6 +1258,8 @@ impl BufferPool {
             self.pass_deadline((due[di].1.0, RequestId(due[di].1.1)));
             di = di + 1;
         }
+        // The pages of a lend whose lease passed return now.
+        self.return_due();
         passed || expired
     }
 

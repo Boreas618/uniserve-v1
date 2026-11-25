@@ -4780,7 +4780,9 @@ impl BufferPool {
     }
 
     /// Does the deferred work whose stamps are reached, until none is left
-    /// that can go on: work that ends a copy lets a waiting crossing start.
+    /// that can go on: work that ends a copy lets a waiting crossing start. The pages the input
+    /// gave up that no step reads any more then return to their allocators
+    /// ([`Self::return_due`]).
     pub(crate) fn settle(&mut self)
         requires
             old(self).inv(),
@@ -4791,6 +4793,7 @@ impl BufferPool {
             final(self).regions@.len() == old(self).regions@.len(),
     {
         self.settle_loop();
+        self.return_due();
     }
 
     fn settle_loop(&mut self)

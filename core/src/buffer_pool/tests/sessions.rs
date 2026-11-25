@@ -933,16 +933,12 @@ fn a_resumed_move_goes_to_the_queue_pair_whose_allocator_named_it() {
         (QUEUE, named.id(), page(1), Location::Page(page(4)))
     );
 
-    // The serving workers end it, their batch 1 the last to read the old place.
+    // The serving workers end it, their batch 1, which already ended, the last to read the old
+    // place: the old place is free with the end, and the lessee's allocator learns it.
     crate::machine::Machine::take(
         &mut fixture.pool,
         resumed.finished(true, vec![(GroupId(0), 1)]),
     );
-    assert!(
-        fixture.pool.next_asked().is_none(),
-        "the ledger takes the end"
-    );
-    fixture.pool.advance(SERVING, GroupId(0), 1);
     assert!(
         matches!(fixture.pool.next_asked(), Some(Output::Freed { queue, pages }) if queue == target && pages == [page(1)])
     );

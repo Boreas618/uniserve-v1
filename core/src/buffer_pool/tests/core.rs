@@ -281,6 +281,39 @@ fn evict_reclaims_only_shared_blocks_that_nothing_else_holds() {
     assert_eq!(fixture.free(UNITS), 4);
 }
 
+/// A shortage that an eviction relieves while no batch runs: the blocks a detached owner left
+/// cached fill the arena, another owner's grow is short, and once one key is evicted the same
+/// grow is placed with no `completed` word moving in between: the evicted block's page returns
+/// to the allocator with the eviction itself, not with the end of a batch the short owner waits
+/// to start.
+#[test]
+fn an_eviction_while_no_batch_runs_gives_its_page_to_the_short_grow() {
+    let mut fixture = Fixture::new();
+    fixture.attach(1, PREFILL);
+    fixture.allocate(1, 0, 4);
+    for (at, name) in (0..4).zip(1..) {
+        assert_eq!(
+            fixture.commit(1, at, name, Vec::new()),
+            Some(Completion::Committed)
+        );
+    }
+    assert_eq!(fixture.detach(1, Vec::new()), Some(Completion::Done));
+    fixture.attach(2, PREFILL);
+    assert_eq!(
+        fixture.grow(2, 1),
+        Some(Completion::Shortage {
+            owner: Some(OwnerId(2))
+        })
+    );
+
+    assert_eq!(
+        fixture.ask(Request::Evict { keys: vec![key(1)] }),
+        Some(Completion::Evicted { keys: vec![key(1)] })
+    );
+    assert_eq!(fixture.free(UNITS), 1);
+    assert_eq!(fixture.allocate(2, 0, 1).len(), 1);
+}
+
 #[test]
 fn a_clone_is_a_new_private_block_filled_by_the_worker() {
     let mut fixture = Fixture::new();
