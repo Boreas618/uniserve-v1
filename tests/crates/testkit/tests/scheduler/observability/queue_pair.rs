@@ -396,3 +396,39 @@ fn every_question_the_pool_asks_is_answered_once() {
         assert_eq!(answered.get(&question), Some(&1), "question {question}");
     }
 }
+
+/// A commit the pool refuses ends its request with an error naming the cause: the step placed
+/// every page the commit names, so the refusal is no missing page, and the machine took the
+/// block as published. The scheduler serves on: a later request whose commits the pool takes
+/// runs to its end.
+#[test]
+fn a_refused_commit_fails_its_request_with_the_cause() {
+    let mut harness = Deployment::tokens().build();
+    let refusing = Arc::new(AtomicBool::new(true));
+    let refuses = Arc::clone(&refusing);
+    harness.pool.refuse(move |request| {
+        let refused = refuses.load(Ordering::Relaxed) && matches!(request, Request::Commit { .. });
+        refused.then_some(Cause::Owner)
+    });
+    let id = harness.submit(token(1, 9, 4));
+    harness.run_until(40, |harness| harness.terminal(id).is_some());
+    let events = harness.events(id);
+    let [
+        ..,
+        Event::Error { message },
+        Event::Finished {
+            reason: FinishReason::Error,
+            ..
+        },
+    ] = &events[..]
+    else {
+        panic!("{events:?}");
+    };
+    assert!(message.contains("commit") && message.contains("Owner"), "{message}");
+
+    refusing.store(false, Ordering::Relaxed);
+    let next = harness.submit(token(2, 9, 4));
+    harness.settle(100);
+    assert_eq!(harness.tokens(next).len(), 4);
+    assert_eq!(harness.failure(), None);
+}

@@ -1236,6 +1236,22 @@ impl Scheduler {
         };
         let published = matches!(completion, Completion::Committed | Completion::Duplicate);
         let identity = published.then(|| self.blocks.identity(*key));
+        // Every page a commit names was placed by the step's `Grow` (a checkpoint as the reach
+        // of its overwritten class), so a refusal is no lack of a page: the machine took the
+        // block as published, and the request cannot run on a block the pool did not take. It
+        // ends with the refusal's cause; its `Publish` learns the block unpublished.
+        if let Completion::Refused { cause } = completion
+            && let Some(id) = self.request_of(*owner)
+        {
+            self.refuse(
+                id,
+                format!(
+                    "the buffer pool refused the commit of the block at position {at} of class \
+                     {class}: {cause:?}"
+                ),
+            );
+            self.perform();
+        }
         // The block's event: stored on the device, or its publication ended unstored. A
         // duplicate is the block another commit stored.
         if Self::block_events_observed()
