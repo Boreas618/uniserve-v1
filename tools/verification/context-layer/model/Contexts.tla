@@ -81,6 +81,8 @@ CONSTANTS
     MaxForgets,  \* slots of ended requests made reusable (a bound)
     MaxTier,     \* blocks the host tier holds at most (a bound; 0 for no tier)
     Imports,     \* the requests a decode host admits with a prompt a prefill host computed
+    SkipReading, \* the requests that skip reading the prefix cache (vLLM's
+                 \* `skip_reading_prefix_cache`: a policy that reads nothing, a scored prompt)
     Hazards      \* the hazards switched on
 
 \* A position cell: no position, a private one of the request, or one of the
@@ -286,9 +288,13 @@ Deepest(r, g, c) == Max({d \in Depths(r) : Reaches(r, g, c, d)})
 
 \* With several contexts the request starts from the deepest position every
 \* one of them reaches. `MapDeepest` starts it where the deepest one reaches.
+\* A request that skips reading the prefix cache starts at 0, mapping nothing;
+\* it still publishes what it commits.
 Start(r, g) ==
     IF "MapDeepest" \in Hazards
     THEN Max({Deepest(r, g, c) : c \in Contexts})
+    ELSE IF r \in SkipReading
+    THEN 0
     ELSE Max({d \in Depths(r) : \A c \in Contexts : Reaches(r, g, c, d)})
 
 \* Each overwritten context's value is copied from its snapshot into a
@@ -319,6 +325,11 @@ Admit(r) ==
     \* the tier (`tierHit`, a witness of the tier's path).
     /\ seen' = seen \cup (IF d > 0 THEN {"hit"} \cup (IF Overwritten # {} THEN {"snapshotHit"} ELSE {}) ELSE {})
                      \cup (IF ("replaced" \o r) \in seen THEN {"replacedAdmitted"} ELSE {})
+                     \* A request that skips reading starts at 0 where every context
+                     \* reaches deeper (`skipped`).
+                     \cup (IF r \in SkipReading
+                              /\ \E e \in Depths(r) : e > 0 /\ \A c \in Contexts : Reaches(r, g, c, e)
+                           THEN {"skipped"} ELSE {})
                      \cup (IF d > 0 /\ "loaded" \in seen
                               /\ \E c \in Contexts, k \in Indices :
                                     mapped(c, k) # None /\ InTier(KeyOf(mapped(c, k)))

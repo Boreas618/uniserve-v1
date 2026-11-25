@@ -34,5 +34,6 @@ NoTierHit == "tierHit" \notin seen            \* a request maps a block loaded f
 NoImported == "imported" \notin seen          \* a decode host imports positions a prefill host computed
 NoImportCommit == "importCommit" \notin seen  \* an imported step commits, publishing what it filled
 NoImportLost == "importLost" \notin seen      \* an imported step is lost to a fault
+NoSkipped == "skipped" \notin seen            \* a request that skips reading the prefix cache starts at 0 where it would hit
 
 =============================================================================

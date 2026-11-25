@@ -293,6 +293,7 @@ fn fault_injection_preserves_contexts_requests_connections_and_executor() {
         prompt: vec![1, 2, 3, 4],
         inputs: Vec::new(),
         salt: Vec::new(),
+        skip_reading_prefix_cache: false,
     });
     ctx.take(CtxInput::Admit { request: 0 });
     ctx.take(CtxInput::Pick {
@@ -579,6 +580,7 @@ fn arrival(request: RequestId, prompt: &[u32]) -> ServInput {
         params: Vec::new(),
         inputs: Vec::new(),
         salt: Vec::new(),
+        skip_reading_prefix_cache: false,
         import: None,
     })
 }

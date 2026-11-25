@@ -5361,9 +5361,10 @@ proof fn lemma_added(
     prompt: Seq<Token>,
     inputs: Seq<Placeholder>,
     salt: Seq<u8>,
+    skip: bool,
 )
     requires
-        spec_add_request(pre, post, home, prompt, inputs, salt),
+        spec_add_request(pre, post, home, prompt, inputs, salt, skip),
         0 <= crate::contexts::spec_first_free(pre.reqs@, 0) <= pre.reqs@.len(),
     ensures
         ({
@@ -5556,7 +5557,18 @@ impl Serving {
             final(self).spec_inv(),
     {
         let ghost pre = *self;
-        let Arrival { request, prompt, seed, stop, home, params, inputs, salt, import } = arrival;
+        let Arrival {
+            request,
+            prompt,
+            seed,
+            stop,
+            home,
+            params,
+            inputs,
+            salt,
+            skip_reading_prefix_cache,
+            import,
+        } = arrival;
         // An import names positions of the prompt.
         let imports_within = match import {
             Some(through) => through <= prompt.len(),
@@ -5578,7 +5590,13 @@ impl Serving {
         let registered = copy_tokens(&prompt);
         let ghost rows = inputs@;
         let ghost key = salt@;
-        self.contexts.take(CtxInput::AddRequest { home: home as usize, prompt: registered, inputs, salt });
+        self.contexts.take(CtxInput::AddRequest {
+            home: home as usize,
+            prompt: registered,
+            inputs,
+            salt,
+            skip_reading_prefix_cache,
+        });
         let ghost added = self.contexts;
         let _ = self.drain_contexts(request, slot, home, 0, &mut none);
         let waits = slot < self.contexts.reqs.len() && match self.contexts.reqs[slot].state {
@@ -5588,7 +5606,7 @@ impl Serving {
         if !waits {
             proof {
                 if !spec_stutter(pre.contexts, added) {
-                    lemma_added(pre.contexts, added, home as usize, prompt@, rows, key);
+                    lemma_added(pre.contexts, added, home as usize, prompt@, rows, key, skip_reading_prefix_cache);
                 }
             }
             self.refuse();
@@ -5600,7 +5618,7 @@ impl Serving {
         }
         proof {
             assert(!spec_stutter(pre.contexts, added));
-            lemma_added(pre.contexts, added, home as usize, prompt@, rows, key);
+            lemma_added(pre.contexts, added, home as usize, prompt@, rows, key, skip_reading_prefix_cache);
         }
         let ghost waiting = self.contexts;
 

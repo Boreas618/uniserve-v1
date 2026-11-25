@@ -51,6 +51,7 @@ fn add_salted(m: &mut Contexts, home: usize, prompt: Vec<Token>, salt: Vec<u8>) 
         prompt,
         inputs: Vec::new(),
         salt,
+        skip_reading_prefix_cache: false,
     };
     match take(m, input).as_slice() {
         [Output::Added { request }] => *request,

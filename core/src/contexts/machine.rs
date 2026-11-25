@@ -90,7 +90,8 @@ impl Machine for Contexts {
     /// changes nothing but the output queue).
     open spec fn spec_step(pre: Self, post: Self, input: Input) -> bool {
         spec_stutter(pre, post) || match input {
-            Input::AddRequest { home, prompt, inputs, salt } => spec_add_request(pre, post, home, prompt@, inputs@, salt@),
+            Input::AddRequest { home, prompt, inputs, salt, skip_reading_prefix_cache } =>
+                spec_add_request(pre, post, home, prompt@, inputs@, salt@, skip_reading_prefix_cache),
             Input::Admit { request } => spec_admit(pre, post, request),
             Input::Pick { request, bound } => spec_pick(pre, post, request, bound),
             Input::Import { request, through } => spec_import(pre, post, request, through),
@@ -119,7 +120,8 @@ impl Machine for Contexts {
     {
         let ghost input_spec = input;
         match input {
-            Input::AddRequest { home, prompt, inputs, salt } => self.add_request(home, prompt, inputs, salt),
+            Input::AddRequest { home, prompt, inputs, salt, skip_reading_prefix_cache } =>
+                self.add_request(home, prompt, inputs, salt, skip_reading_prefix_cache),
             Input::Admit { request } => self.admit(request),
             Input::Pick { request, bound } => self.pick(request, bound),
             Input::Import { request, through } => self.import(request, through),

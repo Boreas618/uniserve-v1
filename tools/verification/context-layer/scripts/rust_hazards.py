@@ -778,7 +778,7 @@ impl Run {
 
     /// Adds a request of isolation key `salt`.
     fn add_salted(&mut self, home: usize, prompt: &[Token], salt: &[u8]) -> usize {
-        let outs = self.take(Input::AddRequest { home, prompt: prompt.to_vec(), inputs: Vec::new(), salt: salt.to_vec() });
+        let outs = self.take(Input::AddRequest { home, prompt: prompt.to_vec(), inputs: Vec::new(), salt: salt.to_vec(), skip_reading_prefix_cache: false });
         match outs.first() {
             Some(Output::Added { request }) => {
                 self.salts.insert(*request, salt.to_vec());
