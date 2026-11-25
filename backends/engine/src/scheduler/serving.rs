@@ -1563,8 +1563,12 @@ impl Scheduler {
                     at,
                     key,
                 });
+                // Its `Finish` enters the filled pages in the executor's tables when its answer
+                // is read, as a pin's answer does: a release of the request waits for it
+                // ([`Scheduler::behind_pins`]).
                 if let Some(entry) = self.cache.get_mut(&request) {
                     entry.pins += 1;
+                    entry.unanswered += 1;
                 }
             }
             return;
@@ -2218,8 +2222,10 @@ impl Scheduler {
         };
         let held = self.cache.get_mut(&id).is_some_and(|entry| {
             entry.pins = entry.pins.saturating_sub(1);
+            entry.unanswered = entry.unanswered.saturating_sub(1);
             entry.pins > 0
         });
+        self.release_behind_pins(id);
         match failed {
             Some(message) => {
                 self.refuse(id, message);
