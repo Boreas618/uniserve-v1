@@ -2311,6 +2311,8 @@ impl BufferPool {
             }
             i = i + 1;
         }
+        // The pages the session's end gave up that no step reads return with it.
+        self.return_due();
     }
 
     /// Closes a session (A7, R9).
