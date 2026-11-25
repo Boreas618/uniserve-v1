@@ -597,6 +597,13 @@ message Prepare {
   // The number of the update that sends it (`proto::UPDATE_TAGS`), which the
   // reports it causes echo; 0 on a connection of an earlier version.
   uint64 update = 6;
+  // The number of the generation to prepare (`proto::GENERATIONS`): one past
+  // `update`, the same for every engine of the update, so a number is never
+  // used twice, a rolled-back one included. An engine refuses one not above
+  // every number it prepared or executes. 0 from a daemon of an earlier
+  // version: the engine numbers the generation one past every number it
+  // prepared or executes.
+  uint64 generation = 7;
 }
 
 message Switch {

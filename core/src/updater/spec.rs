@@ -1734,11 +1734,14 @@ pub open spec fn spec_env_world_gen_phase(pre: SpecState, post: SpecState) -> bo
         &&& spec_daemon_and_revs_unchanged(pre, post)
         &&& {
             ||| {
-                // Prepare next generation (strictly larger than numbered).
+                // Prepare the generation the daemon numbered: one past every generation the
+                // world numbered, which the engine refuses otherwise.
                 &&& pre.eng_gst[w] == GenState::Steady
                 &&& post.eng_gst == pre.eng_gst.insert(w, GenState::Prepared)
-                &&& post.eng_next == pre.eng_next.insert(w, pre.eng_numbered[w] + 1)
-                &&& post.eng_numbered == pre.eng_numbered.insert(w, pre.eng_numbered[w] + 1)
+                &&& exists|g: nat| #![trigger pre.eng_numbered.insert(w, g)]
+                        g > pre.eng_numbered[w]
+                        && post.eng_next == pre.eng_next.insert(w, g)
+                        && post.eng_numbered == pre.eng_numbered.insert(w, g)
                 &&& post.switching == pre.switching
             }
             ||| {
@@ -2950,8 +2953,10 @@ pub(super) proof fn lemma_step_env_stream_actions(pre: SpecState, post: SpecStat
         let w0 = choose|w: nat| pre.worlds.contains(w) && (
             (pre.eng_gst[w] == GenState::Steady
                 && post.eng_gst == pre.eng_gst.insert(w, GenState::Prepared)
-                && post.eng_next == pre.eng_next.insert(w, pre.eng_numbered[w] + 1)
-                && post.eng_numbered == pre.eng_numbered.insert(w, pre.eng_numbered[w] + 1)
+                && (exists|g: nat| #![trigger pre.eng_numbered.insert(w, g)]
+                        g > pre.eng_numbered[w]
+                        && post.eng_next == pre.eng_next.insert(w, g)
+                        && post.eng_numbered == pre.eng_numbered.insert(w, g))
                 && post.switching == pre.switching)
             || (pre.eng_gst[w] == GenState::Prepared
                 && post.eng_gst == pre.eng_gst.insert(w, GenState::Switching)

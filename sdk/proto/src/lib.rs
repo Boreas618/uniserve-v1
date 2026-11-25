@@ -86,7 +86,7 @@ pub mod process {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, TARGET_LOST);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, GENERATIONS);
 
 // NAME-PENDING: `FETCH`.
 /// The version of the engine interface in which the handler of an admin request reads the
@@ -197,6 +197,18 @@ pub const LEASES: u32 = 31;
 /// `Relaunch`. An engine whose connection agreed on an earlier version is not asked, and a lost
 /// target rolls its update back.
 pub const TARGET_LOST: u32 = 32;
+
+// NAME-PENDING: `GENERATIONS`.
+/// The version of the engine interface in which the daemon numbers the generation a `Prepare`
+/// asks for (`process::Prepare::generation`): one past the number of the update that sends it,
+/// the same for every engine of the update. Updates are numbered in increasing order and never
+/// twice, so no generation number is used twice, a rolled-back generation's included, and a
+/// rollback's record of the generations it rolled back names none a later preparation uses. An
+/// engine prepares the number it is given and refuses one not above every number it prepared or
+/// executes. An engine of an earlier version ignores the number and numbers the generation one
+/// past the one it executes, as its reports state; an engine given none, by a daemon of an
+/// earlier version, numbers it one past every number it prepared or executes.
+pub const GENERATIONS: u32 = 33;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the

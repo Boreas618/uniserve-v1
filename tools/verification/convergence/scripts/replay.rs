@@ -477,9 +477,12 @@ fn daemon(u: &Updater) -> J {
 
 fn command(launch: u64, c: &EngineCommand) -> J {
     match c {
-        EngineCommand::Prepare { update } => {
-            J::Obj(vec![("k", s("prepare")), ("to", J::Int(launch)), ("n", J::Int(*update))])
-        }
+        EngineCommand::Prepare { update, generation } => J::Obj(vec![
+            ("k", s("prepare")),
+            ("to", J::Int(launch)),
+            ("n", J::Int(*update)),
+            ("g", J::Int(*generation)),
+        ]),
         EngineCommand::Switch { generation, update } => J::Obj(vec![
             ("k", s("switch")),
             ("to", J::Int(launch)),

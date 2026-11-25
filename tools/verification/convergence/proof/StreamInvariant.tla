@@ -1045,21 +1045,40 @@ LEMMA StepReceive ==
       BY DEF IsHead
     <2>1. CASE m.k = "prepare" /\ e.life = "serving"
                /\ (e.gst = "steady" \/ (e.gst \in {"preparing", "prepared"} /\ m.n > e.update))
-      <3> DEFINE e2 == [e EXCEPT !.gst = "preparing", !.next = e.numbered + 1, !.numbered = e.numbered + 1,
-                                 !.update = m.n]
-      <3>1. eng' = [eng EXCEPT ![l] = e2] /\ UNCHANGED <<stream, graph, released, switching>>
-        BY <1>4, <2>1 DEF Receive
-      <3>2. LaunchInv(l)'
-        BY <1>1, <2>1, <3>1 DEF LaunchInv, EFields
-      <3>3. l \in Worlds => WorldStreamInv(l)'
-        <4> SUFFICES ASSUME l \in Worlds PROVE WorldStreamInv(l)'
-          OBVIOUS
-        <4>1. WorldStreamInv(l) /\ eng'[l] = e2
-          BY <1>1, <3>1 DEF StreamInv
+      \* The number the daemon gave is past every one the engine numbered: it prepares it.
+      <3>a. CASE m.g \in Nat /\ m.g > e.numbered
+        <4> DEFINE e2 == [e EXCEPT !.gst = "preparing", !.next = m.g, !.numbered = m.g, !.update = m.n]
+        <4>1. eng' = [eng EXCEPT ![l] = e2] /\ UNCHANGED <<stream, graph, released, switching>>
+          BY <1>4, <2>1, <3>a DEF Receive
+        <4>2. LaunchInv(l)'
+          BY <1>1, <3>a, <4>1 DEF LaunchInv, EFields
+        <4>3. l \in Worlds => WorldStreamInv(l)'
+          <5> SUFFICES ASSUME l \in Worlds PROVE WorldStreamInv(l)'
+            OBVIOUS
+          <5>1. WorldStreamInv(l) /\ eng'[l] = e2
+            BY <1>1, <4>1 DEF StreamInv
+          <5> QED
+            BY <1>1, <1>2, <2>1, <3>a, <4>1, <5>1 DEF WorldStreamInv, EFields
         <4> QED
-          BY <1>1, <1>2, <2>1, <3>1, <4>1 DEF WorldStreamInv, EFields
+          BY <1>1, <1>2, <3>a, <4>1, <4>2, <4>3, EngStep DEF EFields, GStates
+      \* Otherwise the engine refuses it, steady, what an ended update left discarded.
+      <3>b. CASE ~(m.g \in Nat /\ m.g > e.numbered)
+        <4> DEFINE e2 == [e EXCEPT !.gst = "steady", !.next = 0]
+        <4>1. eng' = [eng EXCEPT ![l] = e2] /\ UNCHANGED <<stream, graph, released, switching>>
+          BY <1>4, <2>1, <3>b DEF Receive, Report
+        <4>2. LaunchInv(l)'
+          BY <1>1, <2>1, <4>1 DEF LaunchInv, EFields
+        <4>3. l \in Worlds => WorldStreamInv(l)'
+          <5> SUFFICES ASSUME l \in Worlds PROVE WorldStreamInv(l)'
+            OBVIOUS
+          <5>1. WorldStreamInv(l) /\ eng'[l] = e2
+            BY <1>1, <4>1 DEF StreamInv
+          <5> QED
+            BY <1>1, <1>2, <2>1, <4>1, <5>1 DEF WorldStreamInv, EFields
+        <4> QED
+          BY <1>1, <1>2, <4>1, <4>2, <4>3, EngStep DEF EFields, GStates
       <3> QED
-        BY <1>1, <1>2, <3>1, <3>2, <3>3, EngStep DEF EFields, GStates
+        BY <3>a, <3>b
     <2>2. CASE m.k = "switch" /\ e.gst = "prepared" /\ e.next = m.g
       <3>1. CASE l \in Worlds
         <4> DEFINE e2 == [e EXCEPT !.gst = "switching", !.whole = FALSE]
@@ -1148,61 +1167,114 @@ LEMMA StepReceive ==
     \* A newer update's prepare on trial: the trial is committed (its earlier graphs released, as
     \* a commit releases them) and the next generation prepares past it.
     <2>2a. CASE m.k = "prepare" /\ e.life = "serving" /\ e.gst = "trial" /\ m.n > e.update
-      <3> DEFINE e2 == [e EXCEPT !.gst = "preparing", !.gen = e.next, !.next = e.numbered + 1,
-                                 !.numbered = e.numbered + 1, !.update = m.n]
-      <3>0. e.next = e.numbered /\ e.gen < e.next
-        BY <1>1, <2>2a DEF LaunchInv
-      <3>1. CASE l \in Worlds
-        <4> DEFINE j == [k |-> "release", g |-> e.gen]
-                   s == stream[l]
-                   L == Len(s)
-        <4>1. WF(l)
-          BY <3>1, WorldFactsS
-        <4>2. /\ eng' = [eng EXCEPT ![l] = e2]
-              /\ stream' = [stream EXCEPT ![l] = Append(@, j)]
-              /\ UNCHANGED <<switching, graph, released>>
-          BY <1>0, <1>4, <2>2a, <2>0, <3>1, <4>1 DEF Receive, Job, WF
-        <4>3. LET s2 == Append(s, j)
-              IN /\ GraphAt(s2, L + 1) = GraphAt(s, L)
-                 /\ ReleasedAt(s2, L + 1) = ReleasedAt(s, L) \cup {e.gen}
-                 /\ Len(s2) = L + 1 /\ s2[L + 1] = j /\ \A i \in 1..L : s2[i] = s[i]
-                 /\ \A k \in 0..L : GraphAt(s2, k) = GraphAt(s, k) /\ ReleasedAt(s2, k) = ReleasedAt(s, k)
-          BY <4>1, StreamAppend DEF WF, GraphStep
-        <4>4. WorldStreamInv(l)'
-          <5>1. stream'[l] = Append(s, j) /\ eng'[l] = e2 /\ switching'[l] = switching[l]
-            BY <1>1, <3>1, <4>1, <4>2 DEF WF, StreamInv, StreamTypeOK
-          <5>2. /\ \A x \in ReleasedAt(s, L) : x < e.next /\ x \in Nat
-                /\ \A b \in Buckets : GraphAt(s, L)[b] = e.next
-                /\ \A b \in Buckets, r \in RanksOf(l) : <<b, e.next>> \in installed[r]
-            BY <2>2a, <4>1 DEF WF, WorldStreamInv
-          <5>3. e.next \notin ReleasedAt(s, L) \cup {e.gen}
-            BY <3>0, <5>2
-          <5>4. /\ e2.gst = "preparing" /\ e2.gen = e.next /\ e2.next = e.numbered + 1
-                /\ e2.numbered = e.numbered + 1
-            BY <1>1 DEF EFields
+      <3>a. CASE m.g \in Nat /\ m.g > e.numbered
+        <4> DEFINE e2 == [e EXCEPT !.gst = "preparing", !.gen = e.next, !.next = m.g,
+                                   !.numbered = m.g, !.update = m.n]
+        <4>0. e.next = e.numbered /\ e.gen < e.next
+          BY <1>1, <2>2a, <3>a DEF LaunchInv
+        <4>1. CASE l \in Worlds
+          <5> DEFINE j == [k |-> "release", g |-> e.gen]
+                     s == stream[l]
+                     L == Len(s)
+          <5>1. WF(l)
+            BY <4>1, WorldFactsS
+          <5>2. /\ eng' = [eng EXCEPT ![l] = e2]
+                /\ stream' = [stream EXCEPT ![l] = Append(@, j)]
+                /\ UNCHANGED <<switching, graph, released>>
+            BY <1>0, <1>4, <2>2a, <3>a, <2>0, <4>1, <5>1 DEF Receive, Job, WF
+          <5>3. LET s2 == Append(s, j)
+                IN /\ GraphAt(s2, L + 1) = GraphAt(s, L)
+                   /\ ReleasedAt(s2, L + 1) = ReleasedAt(s, L) \cup {e.gen}
+                   /\ Len(s2) = L + 1 /\ s2[L + 1] = j /\ \A i \in 1..L : s2[i] = s[i]
+                   /\ \A k \in 0..L : GraphAt(s2, k) = GraphAt(s, k) /\ ReleasedAt(s2, k) = ReleasedAt(s, k)
+            BY <5>1, StreamAppend DEF WF, GraphStep
+          <5>4. WorldStreamInv(l)'
+            <6>1. stream'[l] = Append(s, j) /\ eng'[l] = e2 /\ switching'[l] = switching[l]
+              BY <1>1, <4>1, <5>1, <5>2 DEF WF, StreamInv, StreamTypeOK
+            <6>2. /\ \A x \in ReleasedAt(s, L) : x < e.next /\ x \in Nat
+                  /\ \A b \in Buckets : GraphAt(s, L)[b] = e.next
+                  /\ \A b \in Buckets, r \in RanksOf(l) : <<b, e.next>> \in installed[r]
+              BY <2>2a, <3>a, <5>1 DEF WF, WorldStreamInv
+            <6>3. e.next \notin ReleasedAt(s, L) \cup {e.gen}
+              BY <4>0, <6>2
+            <6>4. /\ e2.gst = "preparing" /\ e2.gen = e.next /\ e2.next = m.g
+                  /\ e2.numbered = m.g
+              BY <1>1 DEF EFields
+            <6> QED
+              BY <1>1, <1>2, <2>2a, <3>a, <4>0, <5>1, <5>3, <6>1, <6>2, <6>3, <6>4 DEF WorldStreamInv, WF
+          <5>5. LaunchInv(l)'
+            BY <1>1, <3>a, <4>0, <5>2 DEF LaunchInv, EFields
+          <5>6. /\ DOMAIN eng' = Launches /\ eng'[l] = e2 /\ \A v \in Launches \ {l} : eng'[v] = eng[v]
+                /\ DOMAIN switching' = Worlds /\ switching'[l] = switching[l] /\ \A v \in Worlds \ {l} : switching'[v] = switching[v]
+            BY <1>1, <4>1, <5>2 DEF StreamInv, StreamTypeOK
+          <5>7. /\ switching[l] \subseteq Buckets
+                /\ DOMAIN e2 = EFields /\ e2.gst \in GStates /\ e2.gen \in Nat \ {0} /\ e2.next \in Nat
+                /\ e2.numbered \in Nat \ {0} /\ e2.whole \in BOOLEAN
+                /\ UNCHANGED <<pos, graph, installed, released, ran, misrun>>
+            BY <1>1, <1>2, <3>a, <4>0, <4>1, <5>2 DEF StreamInv, StreamTypeOK, EFields, GStates
           <5> QED
-            BY <1>1, <1>2, <2>2a, <3>0, <4>1, <4>3, <5>1, <5>2, <5>3, <5>4 DEF WorldStreamInv, WF
-        <4>5. LaunchInv(l)'
-          BY <1>1, <3>0, <4>2 DEF LaunchInv, EFields
-        <4>6. /\ DOMAIN eng' = Launches /\ eng'[l] = e2 /\ \A v \in Launches \ {l} : eng'[v] = eng[v]
-              /\ DOMAIN switching' = Worlds /\ switching'[l] = switching[l] /\ \A v \in Worlds \ {l} : switching'[v] = switching[v]
-          BY <1>1, <3>1, <4>2 DEF StreamInv, StreamTypeOK
-        <4>7. /\ switching[l] \subseteq Buckets
-              /\ DOMAIN e2 = EFields /\ e2.gst \in GStates /\ e2.gen \in Nat \ {0} /\ e2.next \in Nat
-              /\ e2.numbered \in Nat \ {0} /\ e2.whole \in BOOLEAN
-              /\ UNCHANGED <<pos, graph, installed, released, ran, misrun>>
-          BY <1>1, <1>2, <3>0, <3>1, <4>2 DEF StreamInv, StreamTypeOK, EFields, GStates
+            BY <4>1, <5>2, <5>4, <5>5, <5>6, <5>7, JobStep
+        <4>2. CASE l \notin Worlds
+          <5>1. eng' = [eng EXCEPT ![l] = e2] /\ UNCHANGED <<stream, graph, released, switching>>
+            BY <1>0, <1>4, <2>2a, <3>a, <2>0, <4>2 DEF Receive
+          <5>2. LaunchInv(l)'
+            BY <1>1, <3>a, <4>0, <5>1 DEF LaunchInv, EFields
+          <5> QED
+            BY <1>1, <1>2, <3>a, <4>0, <4>2, <5>1, <5>2, EngStep DEF EFields, GStates
         <4> QED
-          BY <3>1, <4>2, <4>4, <4>5, <4>6, <4>7, JobStep
-      <3>2. CASE l \notin Worlds
-        <4>1. eng' = [eng EXCEPT ![l] = e2] /\ UNCHANGED <<stream, graph, released, switching>>
-          BY <1>0, <1>4, <2>2a, <2>0, <3>2 DEF Receive
-        <4>2. LaunchInv(l)'
-          BY <1>1, <3>0, <4>1 DEF LaunchInv, EFields
+          BY <4>1, <4>2
+      <3>b. CASE ~(m.g \in Nat /\ m.g > e.numbered)
+        <4> DEFINE e2 == [e EXCEPT !.gst = "steady", !.gen = e.next, !.next = 0]
+        <4>0. e.next = e.numbered /\ e.gen < e.next
+          BY <1>1, <2>2a, <3>b DEF LaunchInv
+        <4>1. CASE l \in Worlds
+          <5> DEFINE j == [k |-> "release", g |-> e.gen]
+                     s == stream[l]
+                     L == Len(s)
+          <5>1. WF(l)
+            BY <4>1, WorldFactsS
+          <5>2. /\ eng' = [eng EXCEPT ![l] = e2]
+                /\ stream' = [stream EXCEPT ![l] = Append(@, j)]
+                /\ UNCHANGED <<switching, graph, released>>
+            BY <1>0, <1>4, <2>2a, <3>b, <2>0, <4>1, <5>1 DEF Receive, Job, WF, Report
+          <5>3. LET s2 == Append(s, j)
+                IN /\ GraphAt(s2, L + 1) = GraphAt(s, L)
+                   /\ ReleasedAt(s2, L + 1) = ReleasedAt(s, L) \cup {e.gen}
+                   /\ Len(s2) = L + 1 /\ s2[L + 1] = j /\ \A i \in 1..L : s2[i] = s[i]
+                   /\ \A k \in 0..L : GraphAt(s2, k) = GraphAt(s, k) /\ ReleasedAt(s2, k) = ReleasedAt(s, k)
+            BY <5>1, StreamAppend DEF WF, GraphStep
+          <5>4. WorldStreamInv(l)'
+            <6>1. stream'[l] = Append(s, j) /\ eng'[l] = e2 /\ switching'[l] = switching[l]
+              BY <1>1, <4>1, <5>1, <5>2 DEF WF, StreamInv, StreamTypeOK
+            <6>2. \A x \in ReleasedAt(s, L) : x < e.next /\ x \in Nat
+              BY <2>2a, <3>b, <5>1 DEF WF, WorldStreamInv
+            <6>3. e.next \notin ReleasedAt(s, L) \cup {e.gen}
+              BY <4>0, <6>2
+            <6> QED
+              BY <1>1, <1>2, <2>2a, <3>b, <4>0, <5>1, <5>3, <6>1, <6>2, <6>3 DEF WorldStreamInv, WF, EFields
+          <5>5. LaunchInv(l)'
+            BY <1>1, <4>0, <5>2 DEF LaunchInv, EFields
+          <5>6. /\ DOMAIN eng' = Launches /\ eng'[l] = e2 /\ \A v \in Launches \ {l} : eng'[v] = eng[v]
+                /\ DOMAIN switching' = Worlds /\ switching'[l] = switching[l] /\ \A v \in Worlds \ {l} : switching'[v] = switching[v]
+            BY <1>1, <4>1, <5>2 DEF StreamInv, StreamTypeOK
+          <5>7. /\ switching[l] \subseteq Buckets
+                /\ DOMAIN e2 = EFields /\ e2.gst \in GStates /\ e2.gen \in Nat \ {0} /\ e2.next \in Nat
+                /\ e2.numbered \in Nat \ {0} /\ e2.whole \in BOOLEAN
+                /\ UNCHANGED <<pos, graph, installed, released, ran, misrun>>
+            BY <1>1, <1>2, <4>0, <4>1, <5>2 DEF StreamInv, StreamTypeOK, EFields, GStates
+          <5> QED
+            BY <4>1, <5>2, <5>4, <5>5, <5>6, <5>7, JobStep
+        <4>2. CASE l \notin Worlds
+          <5>1. eng' = [eng EXCEPT ![l] = e2] /\ UNCHANGED <<stream, graph, released, switching>>
+            BY <1>0, <1>4, <2>2a, <3>b, <2>0, <4>2 DEF Receive, Report
+          <5>2. LaunchInv(l)'
+            BY <1>1, <4>0, <5>1 DEF LaunchInv, EFields
+          <5> QED
+            BY <1>1, <1>2, <4>0, <4>2, <5>1, <5>2, EngStep DEF EFields, GStates
         <4> QED
-          BY <1>1, <1>2, <3>0, <3>2, <4>1, <4>2, EngStep DEF EFields, GStates
+          BY <4>1, <4>2
       <3> QED
-        BY <3>1, <3>2
+        BY <3>a, <3>b
     <2>3. CASE m.k = "commit" /\ e.gst = "trial"
       <3> DEFINE e2 == [e EXCEPT !.gst = "steady", !.gen = e.next, !.next = 0]
       <3>0. e.next = e.numbered /\ e.gen < e.next

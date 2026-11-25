@@ -951,6 +951,9 @@ pub(crate) struct MainProcess {
     /// The generation that executes; the one a trial keeps, once a switch took effect; and what a
     /// preparation made ready.
     generation: u64,
+    /// The highest generation number the engine prepared or executes: a `Prepare` of a number not
+    /// above it is refused, so no number names two generations on this engine.
+    numbered: u64,
     kept: Option<u64>,
     prepared: Option<Prepared>,
     /// The graph options the executing generation's graphs are captured for, and those a trial
@@ -1159,6 +1162,7 @@ impl MainProcess {
             updating: 0,
             // A start installs the epoch's module set as its first generation, with nothing kept.
             generation: ranks::FIRST_GENERATION,
+            numbered: ranks::FIRST_GENERATION,
             kept: None,
             prepared: None,
             options,
@@ -2556,11 +2560,16 @@ impl MainProcess {
             }
             None => {}
         }
-        let generation = match lifecycle::prepare(self.lifecycle, &mut self.update, self.generation)
-        {
+        let generation = match lifecycle::prepare(
+            self.lifecycle,
+            &mut self.update,
+            self.numbered,
+            prepare.generation,
+        ) {
             Ok(generation) => generation,
             Err(report) => return self.report(lifecycle::tagged(report, prepare.update)),
         };
+        self.numbered = self.numbered.max(generation);
         // The generation update in flight is the prepare's update's from here on.
         self.updating = prepare.update;
         let updating = self.updating;
@@ -3352,12 +3361,15 @@ impl MainProcess {
         let numerics = engine.numerics;
         let kept_numerics = self.kept_numerics.unwrap_or(numerics);
         let renumbered = (kept_numerics != numerics).then_some(numerics);
+        // The generation the trial kept, which its switch recorded: a switch whose buckets are
+        // still switching took effect, so it is recorded whenever the rollback below runs.
+        // Generation numbers are the daemon's, so it is not the trial's number less one.
+        let kept = self.kept.unwrap_or(self.generation);
         let updating = self.updating;
         self.serial(Box::new(move || {
             // The trial's buckets after its hottest group switch before the commit; a switch
             // that failed ends the trial in a rollback instead.
             if let Some(Err(error)) = switching.map(generation::Switching::finish) {
-                let kept = generation - 1;
                 let reason = format!(
                     "generation {generation}'s buckets did not switch before its commit: \
                      {error:#}"
@@ -3433,9 +3445,10 @@ impl MainProcess {
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
-        // The trial kept the generation before it: generations are numbered one past the one
-        // that executed when each was prepared.
-        let kept = generation - 1;
+        // The trial kept the generation that executed before its switch took effect; until then
+        // that generation still executes. Generation numbers are the daemon's, so the kept one is
+        // not the trial's number less one.
+        let kept = self.kept.unwrap_or(self.generation);
         // A peer's ranks roll back between the scheduler node's batches, on its frame; the
         // regions the generation mapped on its devices are given back at its next preparation,
         // once those ranks no longer address them.

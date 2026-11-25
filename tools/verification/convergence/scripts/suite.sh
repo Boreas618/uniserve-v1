@@ -77,7 +77,7 @@ MC_Recovery NoCommit NoAbandon NoPartialRecovery NoRecoveredRequest NoRetained N
 MC_Unproven NoCommit NoHeldStorage
 MC_Steer NoCommit NoRollback NoPartTrial NoRelaunchedTarget NoCommitAfterLoss NoSplitRequest
 MC_UnprovenTarget NoRollback NoRevokedRollback
-MC_GenerationTwice NoRollback NoRunRolledElsewhere
+MC_GenerationTwice NoRollback
 MC_GenerationQuiet NoSecondCommit
 MC_Revisions NoCurrent NoAbandoned NoCurrentAfterEnded NoCurrentInFlight
 "

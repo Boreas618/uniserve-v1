@@ -244,10 +244,10 @@ impl GenEnv {
     fn receive_one(&mut self, l: u64) {
         let cmd = self.cmds.get_mut(&l).unwrap().remove(0);
         match cmd {
-            EngineCommand::Prepare { update } => {
+            EngineCommand::Prepare { update, generation } => {
                 self.tag.insert(l, update);
                 self.gst.insert(l, "preparing");
-                self.next_gen.insert(l, 2);
+                self.next_gen.insert(l, generation);
             }
             EngineCommand::Switch { generation, update } => {
                 self.tag.insert(l, update);

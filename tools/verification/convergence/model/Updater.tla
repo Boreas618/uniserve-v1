@@ -537,7 +537,11 @@ ProgramBuilt(w, i, rest) ==
                               p |-> Append(s.p, Pending(Ticket(s.w), j, FALSE, 0))])
             IN IF st.p = << >> THEN CommitProgram(st.w) ELSE SetCont(st.w, ProgramsCont(st.p))
 
-PrepareEach(w, ns) == Fold(ns, w, LAMBDA x, n : Cmd(x, n, "prepare"))
+\* `send_prepare_commands`: each node is told to prepare the generation one past the update's
+\* number, the same for every rank of a world, above every generation an engine prepared for an
+\* earlier update (a rolled-back one included) or started at (1), and named by no other update.
+PrepareCmd(w, node) == Send(w, [k |-> "prepare", to |-> node.launch, n |-> U(w).n, g |-> U(w).n + 1])
+PrepareEach(w, ns) == Fold(ns, w, LAMBDA x, n : PrepareCmd(x, n))
 
 \* `prepare_generation`: with the deployment package's source the update copies it to every
 \* host of its engines first, one copy at a time, then has them prepare.

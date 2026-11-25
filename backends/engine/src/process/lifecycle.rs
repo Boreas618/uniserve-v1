@@ -232,12 +232,17 @@ pub(crate) fn promote(lifecycle: &mut Lifecycle, serving: Report) -> Result<bool
     }
 }
 
-/// `Prepare`: the number of the generation to prepare, one past `executing`, the generation
-/// that executes; or the `PrepareFailed` that refuses it, changing nothing.
+/// `Prepare`: the number of the generation to prepare, `given` (the daemon's number,
+/// `proto::GENERATIONS`), or one past `numbered`, the highest number the engine prepared or
+/// executes, when the daemon gives none (0, a connection of an earlier version); or the
+/// `PrepareFailed` that refuses it, changing nothing. A given number not above `numbered` is
+/// refused: it may name a generation the engine ran or rolled back, whose graphs and whose
+/// record as rolled back would then be another generation's.
 pub(crate) fn prepare(
     lifecycle: Lifecycle,
     update: &mut Update,
-    executing: u64,
+    numbered: u64,
+    given: u64,
 ) -> Result<u64, Report> {
     if lifecycle != Lifecycle::Serving {
         return Err(prepare_failed(format!(
@@ -251,7 +256,16 @@ pub(crate) fn prepare(
         )));
     }
 
-    let generation = executing + 1;
+    let generation = match given {
+        0 => numbered + 1,
+        given if given <= numbered => {
+            return Err(prepare_failed(format!(
+                "generation {given} is not above generation {numbered}, the highest the engine \
+                 prepared or executes"
+            )));
+        }
+        given => given,
+    };
     *update = Update::Preparing(generation);
     Ok(generation)
 }
@@ -539,7 +553,7 @@ mod tests {
     /// A serving engine whose generation 2 is on trial.
     fn on_trial() -> Update {
         let mut update = Update::Steady;
-        assert_eq!(prepare(Lifecycle::Serving, &mut update, 1), Ok(2));
+        assert_eq!(prepare(Lifecycle::Serving, &mut update, 1, 0), Ok(2));
         assert!(prepared(&mut update, 2));
         assert_eq!(switch(Lifecycle::Serving, &mut update, 2), Ok(()));
         update
@@ -724,7 +738,7 @@ mod tests {
     #[test]
     fn a_generation_is_prepared_switched_to_and_committed() {
         let mut update = Update::Steady;
-        assert_eq!(prepare(Lifecycle::Serving, &mut update, 1), Ok(2));
+        assert_eq!(prepare(Lifecycle::Serving, &mut update, 1, 0), Ok(2));
         assert_eq!(update, Update::Preparing(2));
 
         assert!(prepared(&mut update, 2));
@@ -749,14 +763,14 @@ mod tests {
             Lifecycle::Stopped,
             Lifecycle::Failed,
         ] {
-            let report = prepare(lifecycle, &mut update, 1).expect_err("prepared");
+            let report = prepare(lifecycle, &mut update, 1, 0).expect_err("prepared");
             assert!(matches!(kind(&report), report::Kind::PrepareFailed(_)));
             assert_eq!(update, Update::Steady);
         }
 
         for mut busy in [Update::Preparing(2), Update::Prepared(2), Update::Trial(2)] {
             let before = busy;
-            let report = prepare(Lifecycle::Serving, &mut busy, 1).expect_err("a second update");
+            let report = prepare(Lifecycle::Serving, &mut busy, 1, 0).expect_err("a second update");
             assert!(matches!(kind(&report), report::Kind::PrepareFailed(_)));
             assert_eq!(busy, before);
         }
@@ -771,8 +785,9 @@ mod tests {
             let mut update = stale;
             assert_eq!(superseded(&mut update, 1, 2), Some(Stale::Discard(2)));
             assert_eq!(update, Update::Steady);
-            assert_eq!(prepare(Lifecycle::Serving, &mut update, 1), Ok(2));
-            assert_eq!(update, Update::Preparing(2));
+            // Update 2's generation is numbered past the discarded one.
+            assert_eq!(prepare(Lifecycle::Serving, &mut update, 2, 3), Ok(3));
+            assert_eq!(update, Update::Preparing(3));
         }
 
         // A prepare of the update in flight, or of an older one, keeps what is held and is
@@ -785,7 +800,7 @@ mod tests {
             let mut update = held;
             assert_eq!(superseded(&mut update, 1, next), None);
             assert_eq!(update, held);
-            let report = prepare(Lifecycle::Serving, &mut update, 1).expect_err("prepared");
+            let report = prepare(Lifecycle::Serving, &mut update, 1, 0).expect_err("prepared");
             assert!(matches!(kind(&report), report::Kind::PrepareFailed(_)));
         }
     }
@@ -799,14 +814,37 @@ mod tests {
         assert_eq!(update, Update::Trial(2));
         assert_eq!(commit(&mut update, 2), Ok(2));
         assert_eq!(update, Update::Steady);
-        assert_eq!(prepare(Lifecycle::Serving, &mut update, 2), Ok(3));
+        assert_eq!(prepare(Lifecycle::Serving, &mut update, 2, 0), Ok(3));
         assert_eq!(update, Update::Preparing(3));
+    }
+
+    /// An engine prepares the number the daemon gives (`proto::GENERATIONS`), however far past
+    /// the executing generation, and refuses one not above every number it prepared or executes:
+    /// a generation it rolled back keeps its number to itself. With none given (a daemon of an
+    /// earlier version) it numbers the generation one past every number it prepared or executes.
+    #[test]
+    fn an_engine_prepares_the_given_generation_and_refuses_one_it_numbered() {
+        let mut update = Update::Steady;
+        assert_eq!(prepare(Lifecycle::Serving, &mut update, 2, 5), Ok(5));
+        assert_eq!(update, Update::Preparing(5));
+
+        // Executing 2 after a rollback of 3 and 4: neither number, nor the executing one, is
+        // prepared again.
+        for given in [2, 3, 4] {
+            let mut update = Update::Steady;
+            let report = prepare(Lifecycle::Serving, &mut update, 4, given).expect_err("numbered");
+            assert!(matches!(kind(&report), report::Kind::PrepareFailed(_)));
+            assert_eq!(update, Update::Steady);
+        }
+
+        let mut update = Update::Steady;
+        assert_eq!(prepare(Lifecycle::Serving, &mut update, 4, 0), Ok(5));
     }
 
     #[test]
     fn a_failed_preparation_ends_the_update_and_changes_nothing_else() {
         let mut update = Update::Steady;
-        assert_eq!(prepare(Lifecycle::Serving, &mut update, 1), Ok(2));
+        assert_eq!(prepare(Lifecycle::Serving, &mut update, 1, 0), Ok(2));
         prepare_ended(&mut update, 2);
         assert_eq!(update, Update::Steady);
 
@@ -818,7 +856,7 @@ mod tests {
     #[test]
     fn a_preparation_discarded_meanwhile_is_not_prepared() {
         let mut update = Update::Steady;
-        assert_eq!(prepare(Lifecycle::Serving, &mut update, 1), Ok(2));
+        assert_eq!(prepare(Lifecycle::Serving, &mut update, 1, 0), Ok(2));
         assert_eq!(
             rollback(Lifecycle::Serving, &mut update, "abandoned"),
             Ok((2, false))
@@ -834,7 +872,7 @@ mod tests {
     #[test]
     fn a_switch_names_the_generation_a_serving_engine_prepared() {
         let mut update = Update::Steady;
-        assert_eq!(prepare(Lifecycle::Serving, &mut update, 1), Ok(2));
+        assert_eq!(prepare(Lifecycle::Serving, &mut update, 1, 0), Ok(2));
         // Still preparing.
         assert!(switch(Lifecycle::Serving, &mut update, 2).is_err());
         assert!(prepared(&mut update, 2));
