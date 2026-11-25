@@ -251,6 +251,8 @@ fn started(
                 address: String::new(),
             }],
             version: proto::ENGINE_INTERFACE.newest(),
+            // An engine holds no node lease; only a member daemon is granted one.
+            lease_ms: 0,
         })
         .unwrap();
     let claim: proto::process::Upstream = processes.recv(LONG).unwrap().unwrap();

@@ -3,7 +3,7 @@
 
 use std::process::{Child, Command};
 
-use daemon::{Daemon, DaemonOptions, JOIN_TIMEOUT};
+use daemon::{DEFAULT_NODE_LEASE, Daemon, DaemonOptions, JOIN_TIMEOUT};
 
 struct Follower(Child);
 
@@ -65,6 +65,7 @@ fn a_follower_joins_the_first_host() {
             dist_init_addr: Some(endpoint),
             socket: directory.path().join("leader.sock"),
             join_timeout: JOIN_TIMEOUT,
+            node_lease: DEFAULT_NODE_LEASE,
             storage: Default::default(),
             // The `evoserve` executable the follower runs: the leader starts its engines as its
             // `engine` command, as a daemon of it starts them from its own image.
