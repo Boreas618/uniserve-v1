@@ -23,10 +23,12 @@ each one row of the inverse from the rows before it, exact in the order of its s
 checkpoint falls at a chunk's end, a multiple of ``CHUNK`` or the request's end.
 
 A request's state is ``[value_heads, key_dim, value_dim]`` (``VALUE_ROWS`` cleared) or
-``[value_heads, value_dim, key_dim]`` at element ``block · block_stride`` of ``state``, the
-field's view of the pool. A request starting at position zero begins from a zero state, any
-other from its block's; its block keeps the state after its last token, and its checkpoint
-block the state at its checkpoint. A request whose block is negative is padding: zero output.
+``[value_heads, value_dim, key_dim]`` in the page at byte offset ``pages[r]`` of the device
+arena, from element ``pages[r] / element_size`` of ``state``, the field's view of the whole
+arena. The page columns hold u64 byte offsets read as ``int64``. A request starting at position
+zero begins from a zero state, any other from its page's; its page keeps the state after its last
+token, and its checkpoint page the state at its checkpoint. A request whose page is negative
+(``u64::MAX``, no page) is padding: zero output.
 
 Every product is FP32 on the tensor cores in three TF32 passes into one accumulator, within
 ``3·2⁻²⁰`` of exact; every intermediate is FP32 and the output rounds once.
@@ -65,6 +67,16 @@ def _product(left, right):
 
 
 @triton.jit
+def _elements(page, state_ptr):
+    """The element of the arena view ``state_ptr`` at which the page at byte offset ``page``
+    starts; the base aligns every page to 256 bytes, so the element size divides it."""
+    element_bytes: tl.constexpr = (
+        state_ptr.dtype.element_ty.primitive_bitwidth // 8
+    )
+    return page // element_bytes
+
+
+@triton.jit
 def _normalized(rows):
     """``rows`` divided by their l2 norms along their second axis, with the floor."""
     return rows * tl.rsqrt(
@@ -94,7 +106,6 @@ def _inverse(coupling, CHUNK: tl.constexpr):  # noqa: N803
         "row_stride",
         "value_stride",
         "gate_stride",
-        "block_stride",
     ]
 )
 def _chunked_gated_delta_kernel(
@@ -107,15 +118,14 @@ def _chunked_gated_delta_kernel(
     dt_bias_ptr,
     offsets_ptr,
     lengths_ptr,
-    blocks_ptr,
+    pages_ptr,
     checkpoints_ptr,
-    checkpoint_blocks_ptr,
+    checkpoint_pages_ptr,
     state_ptr,
     out_ptr,
     row_stride,
     value_stride,
     gate_stride,
-    block_stride,
     scale,
     KEY_HEADS: tl.constexpr,  # noqa: N803
     VALUE_HEADS: tl.constexpr,  # noqa: N803
@@ -142,10 +152,10 @@ def _chunked_gated_delta_kernel(
     count = tl.load(offsets_ptr + request + 1) - first
     end = tl.load(lengths_ptr + request)
     start = end - count
-    block = tl.load(blocks_ptr + request)
+    page = tl.load(pages_ptr + request)
     checkpoint = tl.load(checkpoints_ptr + request)
 
-    if block < 0:
+    if page < 0:
         for index in range(0, count):
             token = (first + index).to(tl.int64)
             tl.store(
@@ -153,15 +163,15 @@ def _chunked_gated_delta_kernel(
                 tl.zeros((BLOCK,), dtype=tl.float32),
             )
     else:
-        # The program's `[key_dim, BLOCK]` tile of the head's matrix in a block's state.
+        # The program's `[key_dim, BLOCK]` tile of the head's matrix in a page's state.
         if VALUE_ROWS:
             tile = keys[:, None] + columns[None, :] * KEY_DIM
         else:
             tile = keys[:, None] * VALUE_DIM + columns[None, :]
         within = head.to(tl.int64) * (KEY_DIM * VALUE_DIM) + tile
-        held_at = block.to(tl.int64) * block_stride + within
+        held_at = _elements(page, state_ptr) + within
         kept_at = (
-            tl.load(checkpoint_blocks_ptr + request).to(tl.int64) * block_stride
+            _elements(tl.load(checkpoint_pages_ptr + request), state_ptr)
             + within
         )
         if start > 0:
@@ -251,6 +261,6 @@ def _chunked_gated_delta_kernel(
             if checkpoint == tl.minimum(base + CHUNK, end):
                 tl.store(state_ptr + kept_at, state)
 
-        # Every load of the block's state lands before any store of the new one.
+        # Every load of the page's state lands before any store of the new one.
         tl.debug_barrier()
         tl.store(state_ptr + held_at, state)

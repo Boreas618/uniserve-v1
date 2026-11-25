@@ -428,13 +428,13 @@ pub(crate) const PAGES: Lending<10> = Lending {
     ],
 };
 
-/// `evoserve::context::Field`: the requests' span offsets, lengths, blocks, checkpoints and
-/// checkpoint blocks (read-only), the field's frames (writable), the block after each token and
-/// the requests' query counts (read-only).
+/// `evoserve::context::Field`: the requests' span offsets, lengths, pages, checkpoints and
+/// checkpoint pages (read-only), the field's view of the device arena (writable), the page after
+/// each token and the requests' query counts (read-only).
 ///
-/// The frames are the field's view of every block of the state pool, shared checkpoints
-/// included, lent writable whole for the same reason as [`PAGES`]' entries: a kernel writes the
-/// frames the read-only block columns name, at addresses it computes on the device.
+/// The arena view spans every page of the rank's arena, shared checkpoints included, lent
+/// writable whole for the same reason as [`PAGES`]' entries: a kernel writes the pages the
+/// read-only page columns name, at byte offsets it reads on the device.
 pub(crate) const FIELD: Lending<8> = Lending {
     access: [
         Access::Read,
@@ -546,7 +546,7 @@ pub(crate) struct TensorHost {
     /// that compiled it.
     module_handles: HashMap<String, Vec<Handle>>,
     lent: Vec<(u32, Tensor)>,
-    saved: Vec<(Tensor, Vec<u32>, Tensor)>,
+    saved: Vec<(Tensor, Vec<u64>, Tensor)>,
     /// The slots of each index-key field lent to the step in progress, by the field's identity.
     index_planes: HashMap<Koid, (Tensor, usize)>,
     saved_planes: Vec<PlaneSnapshot>,
@@ -925,13 +925,16 @@ impl TensorHost {
         self.rows.and_then(|(_, kept)| kept)
     }
 
+    /// The step in progress, the row of its page columns (`TokenBatch::state_pages`) that
+    /// addresses field `field` of layer `layer` of the overwritten context whose present half is
+    /// `present` ([`crate::memory::context::page_row`]), and the field's element type.
     pub(super) fn recurrent(
         &self,
         handles: &Handles<ObjectEntry>,
         present: u32,
         layer: u64,
         field: &str,
-    ) -> Result<(&TokenBatch, &Tensor), String> {
+    ) -> Result<(&TokenBatch, usize, DType), String> {
         let batch = self.step()?;
         // SAFETY: set by `lend_step` for the duration of the forward in progress.
         let views = self
@@ -950,7 +953,24 @@ impl TensorHost {
             .position(|name| *name == field)
             .ok_or_else(|| format!("the overwritten context keeps no field `{field}`"))?;
         let layer = context.first + layer as usize;
-        Ok((batch, field_view(views, layer, (index, field))?))
+        let dtype = field_view(views, layer, (index, field))?.dtype();
+        let row = crate::memory::context::page_row(views.iter().map(Vec::len), layer, index)
+            .ok_or_else(|| format!("field {field} of state layer {layer} has no page row"))?;
+        Ok((batch, row, dtype))
+    }
+
+    /// The rank's device arena viewed as one axis of `dtype` elements, `[arena_bytes /
+    /// element_size]`: what a recurrent kernel addresses by the page columns' byte offsets
+    /// (`evoserve::context::Field::arena`).
+    ///
+    /// # Errors
+    ///
+    /// Always: the rank maps no device arena. Its state pool keeps a per-layer view of each
+    /// field, addressed by block, which no byte offset of a page column indexes.
+    pub(super) fn arena(&self, dtype: DType) -> Result<Tensor, String> {
+        Err(format!(
+            "the rank maps no device arena to lend a field of {dtype:?} elements over"
+        ))
     }
 
     /// Lends the step's sampling record (`evoserve::sampling::Sampling`), each field read-only but
@@ -1754,10 +1774,10 @@ mod tests {
             live_tokens: None,
             state_offsets: None,
             state_lens: None,
-            state_blocks: None,
+            state_pages: None,
             checkpoints: None,
-            checkpoint_blocks: None,
-            token_blocks: None,
+            checkpoint_pages: None,
+            token_pages: None,
             parents: None,
             draws: None,
             following: None,

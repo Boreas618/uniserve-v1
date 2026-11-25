@@ -43,14 +43,13 @@ def compile(request):
             "offsets_ptr": "*i32",
             "queries_ptr": "*i32",
             "seq_lens_ptr": "*i32",
-            "blocks_ptr": "*i32",
+            "pages_ptr": "*i64",
             "checkpoints_ptr": "*i32",
-            "checkpoint_blocks_ptr": "*i32",
-            "token_blocks_ptr": "*i32",
+            "checkpoint_pages_ptr": "*i64",
+            "token_pages_ptr": "*i64",
             "state_ptr": ptr_ty,
             "channels": "i32",
             "x_row_stride": "i32",
-            "block_stride": "i64",
             "per_token": "i32",
         }
     elif kernel_name == "causal_conv1d_prefill_out":
@@ -62,11 +61,10 @@ def compile(request):
             "offsets_ptr": "*i32",
             "queries_ptr": "*i32",
             "seq_lens_ptr": "*i32",
-            "blocks_ptr": "*i32",
+            "pages_ptr": "*i64",
             "state_ptr": ptr_ty,
             "channels": "i32",
             "x_row_stride": "i32",
-            "block_stride": "i64",
             "rows": "i32",
             "tokens": "i32",
         }
@@ -77,13 +75,12 @@ def compile(request):
             "offsets_ptr": "*i32",
             "queries_ptr": "*i32",
             "seq_lens_ptr": "*i32",
-            "blocks_ptr": "*i32",
+            "pages_ptr": "*i64",
             "checkpoints_ptr": "*i32",
-            "checkpoint_blocks_ptr": "*i32",
+            "checkpoint_pages_ptr": "*i64",
             "state_ptr": ptr_ty,
             "channels": "i32",
             "x_row_stride": "i32",
-            "block_stride": "i64",
         }
     else:
         raise SystemExit(f"unknown causal_conv1d kernel {kernel_name!r}")

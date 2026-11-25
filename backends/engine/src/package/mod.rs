@@ -1299,7 +1299,7 @@ impl PackageModel {
                     let layers = &ctx.fields;
                     let layer = first;
                     first += layers.len();
-                    match (state, &batch.state_blocks) {
+                    match (state, &batch.state_pages) {
                         (Some(views), Some(slots)) => {
                             if views.get(layer).and_then(|fields| fields.first()).is_none() {
                                 return Err(refused(format!(

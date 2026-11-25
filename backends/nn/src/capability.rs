@@ -32,15 +32,20 @@
 //! Index tensors are `U32`: token ids, cache slots, sequence lengths and offsets, logits rows,
 //! page tables, expert ids. Where a column has a row that addresses nothing (a padding token's
 //! cache slot, a padding row's request slot), that row holds [`NO_SLOT`]. Rotary positions are
-//! coordinates, not indices, and are `I32`.
+//! coordinates, not indices, and are `I32`. The recurrent state's page columns are byte offsets
+//! into the device arena, `I64`, [`NO_PAGE`] where a row names no page.
 
 use tensor::{DType, Tensor};
 
 use crate::error::{Error, Result};
 
-/// The entry of a slot column that addresses no slot: a padding token writes no cache row, and a
-/// padding row reads and writes no recurrent state.
+/// The entry of a slot column that addresses no slot: a padding token writes no cache row.
 pub const NO_SLOT: u32 = u32::MAX;
+
+/// The entry of a page column that names no page, `u64::MAX` (−1 as the I64 element the column
+/// holds it in): a padding row reads and writes no recurrent state
+/// (`evoserve::context::NO_PAGE`).
+pub const NO_PAGE: i64 = -1;
 
 /// The index columns of one batch, as a model's modules read them.
 ///
@@ -106,20 +111,26 @@ pub struct TokenBatch {
     pub state_offsets: Option<Tensor>,
     /// `[state rows]` U32: the tokens each state row has seen, its new ones included.
     pub state_lens: Option<Tensor>,
-    /// `[state rows]` U32: each state row's block in the overwritten context's pool, which holds
-    /// the request's state: read for a row that continues and written with the state after its
-    /// last token; [`NO_SLOT`] for a padding row, whose state is neither read nor written.
-    pub state_blocks: Option<Tensor>,
+    /// `[layer fields, state rows]` I64: for each layer field of the overwritten contexts (every
+    /// field of every layer of each overwritten context, in declaration order) the byte offset in
+    /// the device arena of each state row's page, which holds the request's state of that field:
+    /// read for a row that continues and written with the state after its last token;
+    /// [`NO_PAGE`] for a padding row, whose state is neither read nor written. The page columns
+    /// carry `u64` offsets bit for bit in the tensor library's 64-bit integer element, as
+    /// `evoserve::context::Field::pages` states them to a kernel.
+    pub state_pages: Option<Tensor>,
     /// `[state rows]` U32: the absolute token count after which each row's state is kept in its
-    /// checkpoint block, a block boundary inside the row's tokens or at its end; zero for a row
+    /// checkpoint page, a page boundary inside the row's tokens or at its end; zero for a row
     /// that keeps none.
     pub checkpoints: Option<Tensor>,
-    /// `[state rows]` U32: the block each row's checkpoint is written into.
-    pub checkpoint_blocks: Option<Tensor>,
-    /// `[state tokens]` U32: in a batch laid out at a stride above one, the block that receives
-    /// the state after each token, from which the base takes the state after the last token
-    /// that stands ([`NO_SLOT`] where none is kept); absent in every other batch.
-    pub token_blocks: Option<Tensor>,
+    /// `[layer fields, state rows]` I64: the byte offset of the page each row's checkpoint of
+    /// each layer field is written into; [`NO_PAGE`] for a row that keeps none.
+    pub checkpoint_pages: Option<Tensor>,
+    /// `[layer fields, state tokens]` I64: in a batch laid out at a stride above one, the byte
+    /// offset of the page of each layer field that receives the state after each token, from
+    /// which the base takes the state after the last token that stands ([`NO_PAGE`] where none
+    /// is kept); absent in every other batch.
+    pub token_pages: Option<Tensor>,
     /// `[tokens]` I32: each token's parent among its row's tokens (`-1` for a root token),
     /// produced by `prepare_inputs` and lent to `Model::forward` as `Batch::parents`.
     pub parents: Option<Tensor>,
@@ -405,6 +416,14 @@ impl TokenBatch {
                 .map(|column| column.narrow(0, start, tokens))
                 .transpose()?)
         };
+        // A page column holds a row per layer field: its part is the part's rows (or tokens) of
+        // every layer field, so each layer field's row stays contiguous.
+        let pages = |column: &Option<Tensor>, (from, length): (usize, usize)| {
+            column
+                .as_ref()
+                .map(|column| column.narrow(1, from, length))
+                .transpose()
+        };
 
         Ok(Self {
             positions: self.positions.narrow(0, start, tokens)?,
@@ -433,10 +452,10 @@ impl TokenBatch {
             token_history: by_row(&self.token_history)?,
             state_offsets: self.state_offsets.as_ref().map(offsets).transpose()?,
             state_lens: by_row(&self.state_lens)?,
-            state_blocks: by_row(&self.state_blocks)?,
+            state_pages: pages(&self.state_pages, (first, count))?,
             checkpoints: by_row(&self.checkpoints)?,
-            checkpoint_blocks: by_row(&self.checkpoint_blocks)?,
-            token_blocks: by_token(&self.token_blocks)?,
+            checkpoint_pages: pages(&self.checkpoint_pages, (first, count))?,
+            token_pages: pages(&self.token_pages, (start, tokens))?,
             parents: by_token(&self.parents)?,
             following: by_token(&self.following)?,
             // `[2, tokens]`: each draw's row, its part's tokens laid out whole.
@@ -449,34 +468,33 @@ impl TokenBatch {
     }
 
     /// Checks the state columns against each other: the five of the state rows present together,
-    /// one U32 entry per state row each and the offsets one more, and the token blocks, when
-    /// present, one per token of the state rows.
+    /// one U32 entry per state row each and the offsets one more, the two page columns
+    /// `[layer fields, state rows]` I64 over the same layer fields, and the token pages, when
+    /// present, `[layer fields, state tokens]` I64 over those layer fields too.
     fn check_state(&self) -> Result<()> {
         const OWNER: &str = "TokenBatch";
 
-        match (
+        let fields = match (
             &self.state_offsets,
             &self.state_lens,
-            &self.state_blocks,
+            &self.state_pages,
             &self.checkpoints,
-            &self.checkpoint_blocks,
+            &self.checkpoint_pages,
         ) {
             (None, None, None, None, None) => {
-                return match &self.token_blocks {
+                return match &self.token_pages {
                     None => Ok(()),
                     Some(_) => Err(Error::shape(
                         OWNER,
-                        "token blocks without the state rows they belong to".to_owned(),
+                        "token pages without the state rows they belong to".to_owned(),
                     )),
                 };
             }
-            (Some(offsets), Some(lens), Some(blocks), Some(checkpoints), Some(kept)) => {
+            (Some(offsets), Some(lens), Some(pages), Some(checkpoints), Some(kept)) => {
                 let rows = lens.elem_count();
                 for (name, column, expected) in [
                     ("state_offsets", offsets, rows + 1),
-                    ("state_blocks", blocks, rows),
                     ("checkpoints", checkpoints, rows),
-                    ("checkpoint_blocks", kept, rows),
                     ("state_lens", lens, rows),
                 ] {
                     if column.elem_count() != expected || column.dtype() != DType::U32 {
@@ -491,26 +509,49 @@ impl TokenBatch {
                         ));
                     }
                 }
+
+                let fields = pages.dims().first().copied().unwrap_or(0);
+                for (name, column) in [("state_pages", pages), ("checkpoint_pages", kept)] {
+                    if column.dims() != [fields, rows] || column.dtype() != DType::I64 {
+                        return Err(Error::shape(
+                            OWNER,
+                            format!(
+                                "{name} is {:?} {}, [{fields}, {rows}] i64 expected for {rows} \
+                                 state rows",
+                                column.dims(),
+                                ops::abi::name(column.dtype())
+                            ),
+                        ));
+                    }
+                }
+                fields
             }
             _ => {
                 return Err(Error::shape(
                     OWNER,
-                    "state_offsets, state_lens, state_blocks, checkpoints and checkpoint_blocks \
+                    "state_offsets, state_lens, state_pages, checkpoints and checkpoint_pages \
                      are present together"
                         .to_owned(),
                 ));
             }
         };
 
-        match &self.token_blocks {
+        match &self.token_pages {
             None => Ok(()),
-            Some(blocks) if blocks.rank() == 1 && blocks.dtype() == DType::U32 => Ok(()),
-            Some(blocks) => Err(Error::shape(
+            Some(pages)
+                if pages.rank() == 2
+                    && pages.dims()[0] == fields
+                    && pages.dtype() == DType::I64 =>
+            {
+                Ok(())
+            }
+            Some(pages) => Err(Error::shape(
                 OWNER,
                 format!(
-                    "token blocks of {:?} {}: one u32 per token of the state rows expected",
-                    blocks.dims(),
-                    ops::abi::name(blocks.dtype())
+                    "token pages of {:?} {}: [{fields}, tokens] i64 expected, one page a layer \
+                     field and token of the state rows",
+                    pages.dims(),
+                    ops::abi::name(pages.dtype())
                 ),
             )),
         }
@@ -710,10 +751,10 @@ mod tests {
             token_history: None,
             state_offsets: None,
             state_lens: None,
-            state_blocks: None,
+            state_pages: None,
             checkpoints: None,
-            checkpoint_blocks: None,
-            token_blocks: None,
+            checkpoint_pages: None,
+            token_pages: None,
             parents: None,
             draws: None,
             following: None,

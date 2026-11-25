@@ -8,27 +8,30 @@ activates the rounded sum itself:
     out[t, c] = act(Σ_j w[c, j] · x[t − (K − 1 − j) · D, c])        j < K
 
 with ``act`` the SiLU when ``ACTIVATION`` is set and the identity otherwise,
-over a batch of rows that continue from their blocks' last inputs. A token's
-history is the ``H = (K − 1) · D`` inputs before it. A block's state is ``[H,
-channels]`` (oldest first) at element ``block · block_stride`` of ``state``, the
-field's view of the cache's pool. Row ``r``'s new tokens are ``x[offsets[r] ..
+over a batch of rows that continue from their pages' last inputs. A token's
+history is the ``H = (K − 1) · D`` inputs before it. ``state`` is the field's
+element-type view of the whole device arena, and a page column (``pages``,
+``checkpoint_pages``, ``token_pages``) holds 64-bit byte offsets into it, read
+as ``int64``: the page at offset ``p`` holds a state ``[H, channels]`` (oldest
+first) from element ``p / element_size`` of ``state``, and a negative offset
+(``u64::MAX``) names no page. Row ``r``'s new tokens are ``x[offsets[r] ..
 offsets[r + 1]]`` at absolute positions ``start .. end`` with ``end =
-seq_lens[r]``; an input before ``start`` is the state of block ``blocks[r]``
-when ``start > 0`` and zero otherwise. After the row that block holds its last
+seq_lens[r]``; an input before ``start`` is the state of page ``pages[r]``
+when ``start > 0`` and zero otherwise. After the row that page holds its last
 ``H`` inputs, and a row whose ``checkpoints[r]`` falls in ``(start, end]`` also
-writes the ``H`` inputs before that position into block
-``checkpoint_blocks[r]``. A row of a negative block is padding: its output rows
+writes the ``H`` inputs before that position into page
+``checkpoint_pages[r]``. A row of no page is padding: its output rows
 are zero and no state is touched.
 
 When ``per_token`` is set the row also keeps the state after each token: the ``H`` inputs before
-each of its positions ``start + 1 .. end`` go into block ``token_blocks[t]`` for the row's token ``t``
-(none for a negative entry), the state the row's block would hold had the row ended at that
+each of its positions ``start + 1 .. end`` go into page ``token_pages[t]`` for the row's token ``t``
+(none for a negative entry), the state the row's page would hold had the row ended at that
 token, so a caller that learns afterwards how many of the row's tokens stand (a speculative
 verification) can take the state after any of them.
 
 One program owns ``BLOCK`` channels of one row and visits its tokens in tiles of
 ``TOKENS``; each output reads its ``K`` inputs straight from the row's inputs or
-the block's state, so a program reads every state value it needs before it
+the page's state, so a program reads every state value it needs before it
 writes the row's new state. The taps and the sum are FP32 and the output rounds
 once.
 
@@ -38,6 +41,15 @@ stay with the operator's Rust side.
 
 import triton
 import triton.language as tl
+
+
+@triton.jit
+def _elements(page, state_ptr):
+    """The element of the arena view ``state_ptr`` at which the page at byte offset ``page``
+    starts. ``page`` is an ``int64``; the base aligns every page to 256 bytes, so the element
+    size divides it exactly. A negative ``page`` (no page) yields an offset the caller masks."""
+    element_bytes: tl.constexpr = state_ptr.dtype.element_ty.primitive_bitwidth // 8
+    return page // element_bytes
 
 
 @triton.jit
@@ -58,7 +70,7 @@ def _inputs(
     """The FP32 inputs at absolute ``positions`` (``[P]``) of the program's ``channels``.
 
     ``first`` is the row's first token in ``x``; a position at or after ``start`` is the
-    row's own input, an earlier one the state of the row's block, which starts at element
+    row's own input, an earlier one the state of the row's page, which starts at element
     ``held_at`` of the state, and before a row with no history (``start == 0``) zero.
     ``valid`` masks positions that hold no input at all.
     """
@@ -83,7 +95,7 @@ def _inputs(
     return taken + remembered
 
 
-@triton.jit(do_not_specialize=["x_row_stride", "block_stride", "per_token"])
+@triton.jit(do_not_specialize=["x_row_stride", "per_token"])
 def _causal_conv1d_kernel(
     x_ptr,
     weight_ptr,
@@ -91,13 +103,12 @@ def _causal_conv1d_kernel(
     offsets_ptr,
     queries_ptr,
     seq_lens_ptr,
-    blocks_ptr,
+    pages_ptr,
     checkpoints_ptr,
-    checkpoint_blocks_ptr,
-    token_blocks_ptr,
+    checkpoint_pages_ptr,
+    token_pages_ptr,
     state_ptr,
     x_row_stride,
-    block_stride,
     per_token,
     CHANNELS: tl.constexpr,  # noqa: N803
     WIDTH: tl.constexpr,  # noqa: N803
@@ -123,10 +134,10 @@ def _causal_conv1d_kernel(
     count = tl.load(queries_ptr + row)
     end = tl.load(seq_lens_ptr + row)
     start = end - count
-    block_id = tl.load(blocks_ptr + row)
+    page = tl.load(pages_ptr + row)
     checkpoint = tl.load(checkpoints_ptr + row)
-    # A block's state starts `block · block_stride` elements into the field's view.
-    held_at = block_id.to(tl.int64) * block_stride
+    # A page's state starts `page / element_size` elements into the arena view.
+    held_at = _elements(page, state_ptr)
 
     tile = tl.arange(0, TOKENS)
 
@@ -142,7 +153,7 @@ def _causal_conv1d_kernel(
             mask=(token < taken)[:, None] & live[None, :],
         )
 
-    if block_id < 0:
+    if page < 0:
         # A padding row: finite zeros in its output, and no state read or written.
         for base in range(0, count, TOKENS):
             token = base + tile
@@ -191,8 +202,8 @@ def _causal_conv1d_kernel(
         held = entry < HISTORY
         within = entry[:, None].to(tl.int64) * CHANNELS + channels[None, :]
         stored = held_at + within
-        kept_at = tl.load(checkpoint_blocks_ptr + row).to(tl.int64) * block_stride + within
-        # The checkpoint and the new state may both read the block's old state, and the thread that
+        kept_at = _elements(tl.load(checkpoint_pages_ptr + row), state_ptr) + within
+        # The checkpoint and the new state may both read the page's old state, and the thread that
         # stores an entry is not the one that read it: every read lands before the barrier and
         # every store after it.
         keeps = (checkpoint > start) & (checkpoint <= end)
@@ -224,11 +235,11 @@ def _causal_conv1d_kernel(
             CHANNELS,
             HISTORY,
         )
-        # The states after each token read the block's old state too, so they land before the
+        # The states after each token read the page's old state too, so they land before the
         # barrier as well: the window after token `t` is the `H` inputs ending at its position.
         if per_token != 0:
             for index in range(0, count):
-                step = tl.load(token_blocks_ptr + first + index)
+                step = tl.load(token_pages_ptr + first + index)
                 window = _inputs(
                     x_ptr,
                     state_ptr,
@@ -244,7 +255,7 @@ def _causal_conv1d_kernel(
                     HISTORY,
                 )
                 tl.store(
-                    state_ptr + step.to(tl.int64) * block_stride + within,
+                    state_ptr + _elements(step, state_ptr) + within,
                     window,
                     mask=held[:, None] & live[None, :] & (step >= 0),
                 )

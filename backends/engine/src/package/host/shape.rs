@@ -620,8 +620,8 @@ impl ShapeHost {
     }
 
     /// Field `name` of the overwritten context whose present half is `present`, lent for the
-    /// one-token probe: one request of one token (a step of one stride, span one), its state one
-    /// frame of the field's state, and no state kept after each token.
+    /// one-token probe: one request of one token (a step of one stride, span one), its page at
+    /// offset zero of an arena of one state of the field, and no state kept after each token.
     fn context_field(
         &self,
         handles: &mut Handles<ObjectEntry>,
@@ -637,14 +637,17 @@ impl ShapeHost {
             .ok_or_else(|| format!("the context `{context}` declares no field `{name}`"))?;
         let elements = field.dims.iter().product::<usize>();
 
+        // Span and checkpoint columns are U32, page columns I64 byte offsets, and the arena one
+        // axis of the field's elements (`evoserve::context::Field`).
         let column = |length: usize| Some(MetaTensor::contiguous(vec![length], DType::U32));
+        let pages = || Some(MetaTensor::contiguous(vec![1], DType::I64));
         let tensors = [
             column(2),
             column(1),
+            pages(),
             column(1),
-            column(1),
-            column(1),
-            Some(MetaTensor::contiguous(vec![1, elements], field.dtype)),
+            pages(),
+            Some(MetaTensor::contiguous(vec![elements], field.dtype)),
             None,
             column(1),
         ];

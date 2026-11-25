@@ -1,6 +1,6 @@
 //! What the layers of a step read of its tokens' places: each token's attention entry, its
-//! position, its request's state block and its place in its request's entry, and each token's n-gram
-//! context, as tensor expressions over the step's offsets, lengths and slots.
+//! position, its request's entry of the overwritten context's columns and its place in it, and
+//! each token's n-gram context, as tensor expressions over the step's offsets, lengths and slots.
 
 use layers::prelude::*;
 
@@ -51,9 +51,12 @@ pub struct Columns {
     pub entry: Tensor,
     /// `[tokens]` I32: the token's position in its request's token order.
     pub position: Tensor,
-    /// `[tokens]` I32: the state block of the token's request, its live block in the base's
-    /// pool, negative for a token of a padding entry.
-    pub block: Tensor,
+    /// `[tokens]` U32: the entry of the token's request in an overwritten context's columns
+    /// (`evoserve::context::Field::pages`), clamped to the last entry for a token past them.
+    pub state_entry: Tensor,
+    /// `[tokens]` I32: one for a token of a request entry, zero for a token past the last one,
+    /// whose request keeps no state.
+    pub live: Tensor,
     /// `[tokens]` I32: the tokens of the token's request entry before it, and after it.
     pub leading: Tensor,
     pub trailing: Tensor,
@@ -64,9 +67,8 @@ pub struct Columns {
 impl Columns {
     /// The columns of a step of `tokens` tokens in entries at `offsets` (`[entries + 1]`),
     /// whose entries have seen `lengths` tokens each (`[entries]`, the appended context's past
-    /// half) and continue in the state blocks `blocks` (`[entries]`, an overwritten context's
-    /// past half).
-    pub fn new(offsets: &Tensor, lengths: &Tensor, blocks: &Tensor, tokens: usize) -> Result<Self> {
+    /// half).
+    pub fn new(offsets: &Tensor, lengths: &Tensor, tokens: usize) -> Result<Self> {
         use evoserve::primitives::Binary::{Add, Lt, Maximum, Sub};
 
         let token = arange(tokens, offsets)?;
@@ -80,11 +82,9 @@ impl Columns {
             .scalar(Maximum, 0.0)?;
         let index = token.binary(&first, Sub)?.scalar(Maximum, 0.0)?;
 
-        // A token past the state's last entry is padding: it names no block.
+        // A token past the state's last entry is padding: its request keeps no state.
         let (state_entry, state_first, state_end) = entries_of(offsets, tokens)?;
-        let block = blocks.view_as(DType::I32)?.take(&state_entry, 0)?;
-        let none = int(-1, &block)?.broadcast_as(&[tokens])?;
-        let block = token.binary(&state_end, Lt)?.where_cond(&block, &none)?;
+        let live = token.binary(&state_end, Lt)?;
         let leading = token.binary(&state_first, Sub)?.scalar(Maximum, 0.0)?;
         let trailing = state_end
             .binary(&token, Sub)?
@@ -93,7 +93,8 @@ impl Columns {
         Ok(Self {
             entry,
             position,
-            block,
+            state_entry,
+            live,
             leading,
             trailing,
             index,

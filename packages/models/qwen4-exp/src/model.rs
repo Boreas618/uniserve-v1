@@ -329,9 +329,8 @@ impl Qwen4Exp {
 
         let coordinates = self.coordinates(positions)?;
         let (cos, sin) = self.rotary.forward(&coordinates)?;
-        // An appended context's past half is each entry's length, an overwritten context's each
-        // entry's request slot.
-        let columns = Columns::new(offsets, state.kv.split().0, state.gdn.split().0, tokens)?;
+        // An appended context's past half is each entry's length.
+        let columns = Columns::new(offsets, state.kv.split().0, tokens)?;
         let context = match self.layers.iter().any(DecoderLayer::has_ple) {
             true => {
                 let before =

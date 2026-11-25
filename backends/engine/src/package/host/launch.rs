@@ -63,77 +63,85 @@ fn state_elements(
         .ok_or_else(|| format!("tensor {present} is the half of no context keeping `{field}`"))
 }
 
-/// The blocks a lent u32 block column names, read on the host: each block once, `u32::MAX` (no
-/// block) and any block past the view's frames left out.
-fn named_blocks(column: &Tensor, frames: u64) -> Result<Vec<u32>, String> {
-    let mut blocks = column
+/// The pages a lent I64 page column names, read on the host as their `u64` byte offsets: each
+/// page once, [`nn::NO_PAGE`] (no page) and any page whose state of `bytes` does not end inside
+/// the arena's `arena_bytes` left out.
+fn named_pages(column: &Tensor, bytes: u64, arena_bytes: u64) -> Result<Vec<u64>, String> {
+    let mut pages: Vec<u64> = column
         .to_device(&Device::Cpu)
-        .and_then(|column| column.to_vec1::<u32>())
-        .map_err(|error| format!("reading the blocks: {error}"))?;
-    blocks.retain(|&block| u64::from(block) < frames);
-    blocks.sort_unstable();
-    blocks.dedup();
-    Ok(blocks)
+        .and_then(|column| column.to_vec1::<i64>())
+        .map_err(|error| format!("reading the pages: {error}"))?
+        .into_iter()
+        .filter_map(|page| u64::try_from(page).ok())
+        .filter(|&page| {
+            page.checked_add(bytes)
+                .is_some_and(|end| end <= arena_bytes)
+        })
+        .collect();
+    pages.sort_unstable();
+    pages.dedup();
+    Ok(pages)
 }
 
-/// The device copies between the state of each of `blocks` in `view`, a field's `[frames,
-/// frame_elements]` view, `elements` wide, and row `i` of `snapshot`, `[blocks.len(), elements]`
-/// contiguous: from the view into the snapshot when `keep`, back otherwise. Plain device copies,
-/// so keeping and restoring states needs no compiled module and no host upload.
-fn block_copies(
-    view: &Tensor,
-    blocks: &[u32],
+/// The device copies between the state of each of `pages` in `arena`, the field's 1-D view of
+/// the device arena, `elements` wide from the page's byte offset, and row `i` of `snapshot`,
+/// `[pages.len(), elements]` contiguous: from the arena into the snapshot when `keep`, back
+/// otherwise. Plain device copies, so keeping and restoring states needs no compiled module and
+/// no host upload.
+fn page_copies(
+    arena: &Tensor,
+    pages: &[u64],
     snapshot: &Tensor,
     keep: bool,
 ) -> Result<platform::CopyBatch, String> {
-    let field = ops::operand(view).map_err(|error| error.to_string())?;
+    let base = ops::operand(arena).map_err(|error| error.to_string())?;
     let rows = ops::operand(snapshot).map_err(|error| error.to_string())?;
-    let element = view
+    let element = arena
         .dtype()
         .size_in_bytes()
         .ok_or_else(|| "a state of no whole-byte elements".to_owned())? as u64;
-    let elements = snapshot.dims().get(1).copied().unwrap_or(0) as u64;
-    let stride = field.stride(0);
+    let bytes = snapshot.dims().get(1).copied().unwrap_or(0) as u64 * element;
     let mut copies = platform::CopyBatch::new(platform::SourceOrder::Stream);
-    for (row, &block) in blocks.iter().enumerate() {
-        let state = field.ptr.address() + u64::from(block) * stride * element;
-        let kept = rows.ptr.address() + row as u64 * elements * element;
+    for (row, &page) in pages.iter().enumerate() {
+        let state = base.ptr.address() + page;
+        let kept = rows.ptr.address() + row as u64 * bytes;
         let (destination, source) = if keep { (kept, state) } else { (state, kept) };
-        copies.push(destination, source, (elements * element) as usize);
+        copies.push(destination, source, bytes as usize);
     }
     Ok(copies)
 }
 
-/// Keeps the states of `blocks` of `view`, each `elements` wide, on `stream`.
-fn block_snapshot(
-    view: &Tensor,
-    blocks: &[u32],
+/// Keeps the states of `pages` of `arena`, each `elements` wide, on `stream`.
+fn page_snapshot(
+    arena: &Tensor,
+    pages: &[u64],
     elements: usize,
     stream: &platform::Stream,
 ) -> Result<Tensor, String> {
     let snapshot =
-        ops::empty((blocks.len(), elements), view.dtype()).map_err(|error| error.to_string())?;
-    let copies = block_copies(view, blocks, &snapshot, true)?;
+        ops::empty((pages.len(), elements), arena.dtype()).map_err(|error| error.to_string())?;
+    let copies = page_copies(arena, pages, &snapshot, true)?;
     if !copies.is_empty() {
-        // SAFETY: every source is one state of the field's view and every destination a row of
-        // the snapshot allocated above, disjoint from one another, read and written in stream
+        // SAFETY: every source is one page's state inside the arena and every destination a row
+        // of the snapshot allocated above, disjoint from one another, read and written in stream
         // order behind the forward's work on `stream`.
         unsafe { copies.submit(stream) }.map_err(|error| error.to_string())?;
     }
     Ok(snapshot)
 }
 
-/// Writes `snapshot`, which [`block_snapshot`] kept of `blocks`, back into `view` on `stream`.
-fn block_scatter(
-    view: &Tensor,
-    blocks: &[u32],
+/// Writes `snapshot`, which [`page_snapshot`] kept of `pages`, back into `arena` on `stream`.
+fn page_scatter(
+    arena: &Tensor,
+    pages: &[u64],
     snapshot: &Tensor,
     stream: &platform::Stream,
 ) -> Result<(), String> {
-    let copies = block_copies(view, blocks, snapshot, false)?;
+    let copies = page_copies(arena, pages, snapshot, false)?;
     if !copies.is_empty() {
-        // SAFETY: `blocks` holds each block once, so the destinations are disjoint states of the
-        // field's view; the sources are the snapshot's rows, written before in stream order.
+        // SAFETY: `pages` holds each page once and the base places pages disjoint, so the
+        // destinations are disjoint states of the arena; the sources are the snapshot's rows,
+        // written before in stream order.
         unsafe { copies.submit(stream) }.map_err(|error| error.to_string())?;
     }
     Ok(())
@@ -751,13 +759,14 @@ impl TensorHost {
     }
 
     /// Lends field `name` of layer `layer` of the overwritten context whose present half is
-    /// `present` for the step in progress: the requests' span offsets, lengths, blocks,
-    /// checkpoints and checkpoint blocks, the field's view of the pool (written in place), in a
-    /// step that keeps a state after each token the block after each token (handle zero
-    /// otherwise), and the tokens each request advances by; with the positions one page of the
-    /// context holds and the step's span ([`TokenBatch::span`]).
+    /// `present` for the step in progress (`evoserve::context::Field`): the requests' span
+    /// offsets, lengths, pages of this layer field, checkpoints and checkpoint pages, the field's
+    /// view of the device arena (written in place), in a step that keeps a state after each token
+    /// the page after each token (handle zero otherwise), and the tokens each request advances
+    /// by; with the positions one page of the context holds and the step's span
+    /// ([`TokenBatch::span`]).
     ///
-    /// While a paired forward compares a generation's kernels, the states of every block the
+    /// While a paired forward compares a generation's kernels, the states of every page the
     /// kernel may write are kept first, so the comparison can put them back.
     fn context_field(
         &mut self,
@@ -766,13 +775,13 @@ impl TensorHost {
         layer: u64,
         name: &str,
     ) -> Result<(Vec<u32>, Vec<u64>), String> {
-        let (batch, view) = self.recurrent(handles, present, layer, name)?;
-        let (Some(offsets), Some(lengths), Some(blocks), Some(checkpoints), Some(kept)) = (
+        let (batch, row, dtype) = self.recurrent(handles, present, layer, name)?;
+        let (Some(offsets), Some(lengths), Some(pages), Some(checkpoints), Some(kept)) = (
             &batch.state_offsets,
             &batch.state_lens,
-            &batch.state_blocks,
+            &batch.state_pages,
             &batch.checkpoints,
-            &batch.checkpoint_blocks,
+            &batch.checkpoint_pages,
         ) else {
             return Err(format!(
                 "field `{name}`: the step states no state of its requests"
@@ -781,24 +790,46 @@ impl TensorHost {
         let page = u64::from(batch.page_size);
         let span = batch.span() as u64;
         let queries = batch.queries.clone();
-        let token_blocks = batch.token_blocks.clone();
-        let lent = [offsets, lengths, blocks, checkpoints, kept, view].map(Tensor::clone);
 
-        // While a paired forward compares a generation's kernels, the states of every block
-        // the kernel may write (each request's block, its checkpoint's, and in a verification
-        // the block after each token) are kept first, on the device from the lent columns, so
-        // the comparison puts them back before the other side runs.
+        // A page column holds a row a layer field (`nn::TokenBatch::state_pages`): this field's
+        // row is the `[requests]` (or `[tokens]`) column its kernel reads.
+        let field_row = |column: &Tensor| {
+            column
+                .get(row)
+                .map_err(|error| format!("field `{name}`: page row {row}: {error}"))
+        };
+        let pages = field_row(pages)?;
+        let kept = field_row(kept)?;
+        let token_pages = batch.token_pages.as_ref().map(field_row).transpose()?;
+        let arena = self.arena(dtype)?;
+        let lent = [
+            offsets.clone(),
+            lengths.clone(),
+            pages,
+            checkpoints.clone(),
+            kept,
+            arena,
+        ];
+
+        // While a paired forward compares a generation's kernels, the states of every page the
+        // kernel may write (each request's page, its checkpoint's, and in a verification the
+        // page after each token) are kept first, on the device from the lent columns, so the
+        // comparison puts them back before the other side runs.
         if !self.lent.is_empty() {
             let identity = koid(handles, present);
             let elements = state_elements(&self.overwritten, (present, identity), layer, name)?;
-            let frames = lent[5].dims().first().copied().unwrap_or(0) as u64;
+            let element = dtype
+                .size_in_bytes()
+                .ok_or_else(|| format!("field `{name}`: a state of no whole-byte elements"))?;
+            let arena_bytes = (lent[5].elem_count() * element) as u64;
+            let state_bytes = (elements * element) as u64;
             let mut held = Vec::new();
-            for column in [Some(&lent[2]), Some(&lent[4]), token_blocks.as_ref()]
+            for column in [Some(&lent[2]), Some(&lent[4]), token_pages.as_ref()]
                 .into_iter()
                 .flatten()
             {
                 held.extend(
-                    named_blocks(column, frames)
+                    named_pages(column, state_bytes, arena_bytes)
                         .map_err(|error| format!("field `{name}`: {error}"))?,
                 );
             }
@@ -807,20 +838,20 @@ impl TensorHost {
             let stream = ops::comparison::current()
                 .map(|(_, stream)| stream)
                 .ok_or_else(|| format!("field `{name}`: a comparison lends no stream"))?;
-            let snapshot = block_snapshot(&lent[5], &held, elements, &stream)
+            let snapshot = page_snapshot(&lent[5], &held, elements, &stream)
                 .map_err(|error| format!("field `{name}`: keeping the states: {error}"))?;
             self.saved.push((lent[5].clone(), held, snapshot));
         }
 
-        let [offsets, lengths, blocks, checkpoints, kept, view] = lent;
+        let [offsets, lengths, pages, checkpoints, kept, arena] = lent;
         let tensors = [
             Some(offsets),
             Some(lengths),
-            Some(blocks),
+            Some(pages),
             Some(checkpoints),
             Some(kept),
-            Some(view),
-            token_blocks,
+            Some(arena),
+            token_pages,
             Some(queries),
         ];
         let lent = FIELD.lend(tensors, |tensor, access| {
@@ -1417,8 +1448,8 @@ impl TensorHost {
             let stream = ops::comparison::current()
                 .map(|(_, stream)| stream)
                 .ok_or_else(|| "a comparison lends no stream".to_owned())?;
-            for (view, blocks, snapshot) in std::mem::take(&mut self.saved) {
-                block_scatter(&view, &blocks, &snapshot, &stream)?;
+            for (arena, pages, snapshot) in std::mem::take(&mut self.saved) {
+                page_scatter(&arena, &pages, &snapshot, &stream)?;
             }
         }
         if let Some((comparison, stream)) = ops::comparison::current() {
