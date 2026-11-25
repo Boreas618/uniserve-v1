@@ -41,11 +41,12 @@ undivided deployment's tokens and no import fails.
 
 The hybrid case serves Qwen3.6-35B-A3B, whose gated delta layers keep a
 recurrent state beside the attention layers' pages, in the same two replicas:
-the import brings the state's snapshot at the prompt's last block boundary
-with the pages, so the decode replica computes only the prompt's tokens after
-that boundary, fewer than a block, and never the prompt. Its responses are held
-to an undivided deployment's by vLLM's near-tie rule, since the decode
-replica computes those last tokens in a chunk of its own.
+the import brings the state with the pages, and the request continues from the
+lend's tokens (``docs/configuration.md``, the handoff), so the decode replica
+computes none of the prompt: its batches compute one position for each token
+it decodes and no more. Its responses are held to an undivided deployment's by
+vLLM's near-tie rule, since the prefill replica computes a prompt's tail past
+its last block boundary in a chunk of its own.
 """
 
 from __future__ import annotations
@@ -336,9 +337,9 @@ HYBRID_PROMPTS = (
     chat.long_prompt(40),
 )
 
-# The tokens of a block of the KV cache and of the recurrent state's
-# snapshots (`kv_cache_config.block_size`).
-BLOCK = 64
+# The tokens the decode replica's batches computed, a counter of each
+# replica's scheduler reports.
+BATCH_TOKENS = "evoserve_batch_tokens_total"
 
 
 def _ranked(base_url: str) -> list[list[tuple[str, set[str]]]]:
@@ -362,6 +363,24 @@ def _ranked(base_url: str) -> list[list[tuple[str, set[str]]]]:
     ]
 
 
+def _warmed_up(server: Server, replica: str) -> bool:
+    """Whether `replica`'s reports admitted a request (the engine's warm-up
+    is the first) and state none running or waiting since.
+    """  # noqa: D205
+    admitted = admin.counter(
+        server, "evoserve_scheduler_admitted_requests_total", replica=replica
+    )
+    busy = sum(
+        sample.value
+        for name in (
+            "evoserve_scheduler_running_requests",
+            "evoserve_scheduler_waiting_requests",
+        )
+        for sample in admin.gauge(server, name, replica=replica)
+    )
+    return admitted >= 1 and busy == 0
+
+
 @pytest.mark.model("qwen3.6")
 def test_a_hybrid_model_is_transferred_without_computing_its_prompt(
     repository: Path,
@@ -376,23 +395,25 @@ def test_a_hybrid_model_is_transferred_without_computing_its_prompt(
         calibration=deployments.calibration(),
         **_schedule(repository),
     ) as server:
+        # The decode replica's warm-up request, which the engine serves and
+        # counts as any request (its prompt is computed there), has ended in
+        # a report before the case reads the replica's batch tokens.
+        server.wait_until(
+            lambda: _warmed_up(server, replica="1"),
+            REPORTED_S,
+            "the decode replica's warm-up was not reported",
+        )
+        before = admin.counter(server, BATCH_TOKENS, replica="1")
         decoded = _ranked(server.base_url)
         failed = _failed_imports(server, len(HYBRID_PROMPTS))
-        # The decode replica's admissions: the prompt tokens each queried,
-        # all but its last, and those its import held.
-        queried = admin.counter(
-            server, "evoserve_prefix_cache_queried_tokens_total", replica="1"
-        )
-        held = admin.counter(
-            server, "evoserve_prefix_cache_hit_tokens_total", replica="1"
-        )
+        computed = admin.counter(server, BATCH_TOKENS, replica="1") - before
 
     assert failed == 0
     pairs = zip(reference, decoded, strict=True)
     for index, (expected, actual) in enumerate(pairs):
         chat.assert_logprobs_close(expected, actual, f"prompt {index}")
-    # Each request computed on the decode replica only the tokens past its
-    # prompt's last block boundary, fewer than a block, and its first token.
-    computed = queried - held
-    assert held > 0
-    assert computed < BLOCK * len(HYBRID_PROMPTS), (queried, held)
+    # The decode replica computed none of the prompts: at most one position
+    # for each token of the responses, the first of which the prefill replica
+    # sampled.
+    generated = sum(len(tokens) for tokens in decoded)
+    assert computed <= generated, (computed, generated)
