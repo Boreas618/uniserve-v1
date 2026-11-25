@@ -160,6 +160,26 @@ def _split(decode_host: str | None) -> dict[str, Any]:
     return merged(layout, {"data_parallel_size": 2})
 
 
+def _spanning(peer: str) -> dict[str, Any]:
+    """Two replicas of two tensor-parallel ranks each, each replica's ranks
+    on this host and on `peer`: the prefill replica on each host's first GPU,
+    the decode replica on each host's second. The ranks on `peer` are a peer
+    process's, whose units the scheduler node states at its own host.
+    """  # noqa: D205
+    layout = client.layout(
+        [
+            {
+                "id": f"model-{index}",
+                "ranks": [f"cuda:{index}", f"{peer}/cuda:{index}"],
+                "queue_depth": 2,
+                "blocks": {"model": {"tensor_parallel_size": 2}},
+            }
+            for index in range(2)
+        ],
+    )
+    return merged(layout, {"data_parallel_size": 2})
+
+
 def _decoded(base_url: str) -> Decoded:
     """The tokens each prompt decodes to greedily, each by its token id."""
     return [
@@ -269,6 +289,47 @@ def test_a_prefill_replica_hands_requests_off_to_a_decode_replica_across_hosts(
     # A failed import leaves its request to compute its prompt on the decode
     # replica, whose tokens then differ: the imports are checked first, so a
     # failure names its cause.
+    assert failed == 0, "an import failed"
+    assert decoded == reference
+
+
+def test_replicas_over_two_hosts_import_from_the_segments_their_caches_grew(
+    repository: Path,
+    deployments: Deployments,
+    peer_host: RemoteHost,
+    reference: Decoded,
+):
+    """The epoch change of
+    :func:`test_handoffs_import_from_the_segments_an_epoch_s_cache_grew`, of
+    replicas whose ranks span this host and the second one: the scheduler
+    node of each replica states where its peer's ranks keep their units at
+    its own host's Storage Server, and states it again as their segments
+    change, so every handoff after the change imports its pages from both
+    hosts' ranks: no import fails, and the responses are the undivided
+    deployment's.
+    """  # noqa: D205
+    calibration = deployments.calibration(reads=True)
+    with (
+        deployments.serve(
+            merged(OPTIONS, _spanning(peer_host.name), two_hosts(peer_host)),
+            serving=False,
+            calibration=calibration,
+            **_schedule(repository),
+        ) as server,
+        deployments.follower(
+            peer_host,
+            server,
+            calibration=calibration,
+            reads=True,
+        ),
+    ):
+        slots = admin.current(server).config.get("max_running_requests", 128)
+        admin.revision(
+            admin.change(server, {"max_running_requests": slots // 2})
+        )
+        decoded = _decoded(server.base_url)
+        failed = _failed_imports(server, len(PROMPTS))
+
     assert failed == 0, "an import failed"
     assert decoded == reference
 

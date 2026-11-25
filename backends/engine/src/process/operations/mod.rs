@@ -75,6 +75,7 @@ pub(crate) fn sleep(
         }
     }
     binding.sleep()?;
+    binding.place_peers(&mut lock(head), None)?;
     Ok(())
 }
 
@@ -252,6 +253,7 @@ pub(crate) fn make_room(
         };
         // What the head withdrew is released whatever stopped the withdrawals.
         binding.release_segments(&groups, number, u32::try_from(from).unwrap_or(u32::MAX))?;
+        binding.place_peers(&mut lock(head), Some(&groups))?;
         withdrawn.context("withdrawing the KV cache's tail segments")?;
     }
     Ok(())

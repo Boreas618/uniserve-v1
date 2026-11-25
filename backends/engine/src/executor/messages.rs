@@ -243,6 +243,12 @@ pub enum DataOperation {
     },
     /// Responds to the segment table of device region `region` of every rank of `groups`.
     SegmentTables { groups: Vec<GroupId>, region: u8 },
+    /// Responds to where each rank of `groups` (of every group for `None`) keeps its part of its
+    /// KV arena's units now, with its host's Storage Server endpoint: the runs of the segments
+    /// the arena holds, which the scheduler node states again at its own host
+    /// (`PlaceRemote`) after the ranks released or created segments, so the run index that
+    /// resolves a lend follows them.
+    Places { groups: Option<Vec<GroupId>> },
     /// Responds how many of the segments of device region `region` the ranks of `groups` gave
     /// back every such rank has room for; none when no such rank splits its memory of it.
     FittingSegments { groups: Vec<GroupId>, region: u8 },
@@ -412,6 +418,9 @@ pub(crate) enum OperatedReply {
     Devices(Vec<u32>),
     /// Per-rank KV segment tables (`CreateSegments`, `SegmentTables`, `Sleep`).
     Tables(Vec<Option<CacheTable>>),
+    /// Per rank whose units the scheduler node states, its host's Storage Server endpoint and
+    /// where it keeps its part of its arena's units (`Places`).
+    Places(Vec<(String, Place)>),
     /// Segment count bound (`FittingSegments`, `WarmSegments`).
     Count(Option<u32>),
     /// Per-rank GPU UUID, room, and unit bytes (`DeviceRooms`).
@@ -442,6 +451,7 @@ impl OperatedReply {
             Self::Bool(_) => "bool",
             Self::Devices(_) => "devices",
             Self::Tables(_) => "tables",
+            Self::Places(_) => "places",
             Self::Count(_) => "count",
             Self::DeviceRooms(_) => "device_rooms",
             Self::WarmRooms(_) => "warm_rooms",
@@ -880,6 +890,10 @@ mod link_tests {
                 groups: groups.clone(),
                 region: 4,
             },
+            DataOperation::Places {
+                groups: Some(groups.clone()),
+            },
+            DataOperation::Places { groups: None },
             DataOperation::FittingSegments {
                 groups: groups.clone(),
                 region: 5,

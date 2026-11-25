@@ -74,7 +74,7 @@ use storage::QueuePair;
 use storage::runtime::{GroupId, Open, Opened, Segments};
 
 use super::ranks::{
-    Backing, FIRST_GENERATION, Keys, LoadedRank, Meeting, ModelRunner, Place, Resolved, bind,
+    Backing, FIRST_GENERATION, Keys, LoadedRank, Meeting, ModelRunner, Place, Placing, Resolved, bind,
     capacities, group_numbers, layout, load_ranks, open_ranks, served, spawn, standby,
 };
 use super::shapes::{lowered, step_budget};
@@ -714,7 +714,7 @@ pub(crate) fn start(
     // engine shares the serving epoch's regions rather than holding its own.
     let shares_regions = shares_regions(&open, &opened, launch.epoch);
     let mut created = open_ranks(&mut ranks, &open, &opened)?;
-    bind(&mut ranks, &open, &opened, true)?;
+    bind(&mut ranks, &open, &opened, Placing::Here)?;
 
     // Range markers and the tracing mode of a graph's launch attach to what a graph captures and
     // instantiates, so they precede the warm-up's captures, whose executables are current at the
@@ -963,7 +963,10 @@ fn start_peer(
     hosts.open_hosts(&open)?;
 
     let created = open_ranks(&mut ranks, &open, &opened)?;
-    let places = bind(&mut ranks, &open, &opened, false)?;
+    // The scheduler node states where the ranks keep their units at its own host's buffer pool,
+    // naming this host's Storage Server.
+    let endpoint = storage.tcp.clone().unwrap_or_default();
+    let places = bind(&mut ranks, &open, &opened, Placing::Head(&endpoint))?;
 
     // What attaches to the graphs precedes the workers and the warm-up, as on the scheduler node.
     if launch.engine_config.device.device != DeviceKind::Meta {
@@ -994,7 +997,7 @@ fn start_peer(
     drop(ranks);
 
     let placed = MainProcessResponse::Placed {
-        endpoint: storage.tcp.clone().unwrap_or_default(),
+        endpoint,
         created,
         places,
         capacities: capacities.clone(),

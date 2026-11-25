@@ -140,7 +140,7 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
         client.grant(region, segment, first, count).unwrap();
     }
 
-    bind(&mut ranks, &open, &opened, true).unwrap();
+    bind(&mut ranks, &open, &opened, super::Placing::Here).unwrap();
     let (workers, spawned) = spawn(
         &mut ranks,
         (&open, &opened),

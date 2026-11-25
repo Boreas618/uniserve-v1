@@ -34,6 +34,7 @@ enum ReplyKind {
     Bool,
     Devices,
     Tables,
+    Places,
     Count,
     DeviceRooms,
     WarmRooms,
@@ -53,6 +54,7 @@ impl ReplyKind {
             DataOperation::CreateSegments { .. }
             | DataOperation::SegmentTables { .. }
             | DataOperation::Sleep => Self::Tables,
+            DataOperation::Places { .. } => Self::Places,
             DataOperation::FittingSegments { .. } | DataOperation::WarmSegments { .. } => {
                 Self::Count
             }
@@ -90,6 +92,9 @@ impl ReplyKind {
                 .map_err(decode_err),
             Self::Tables => service::msgpack::decode(bytes)
                 .map(OperatedReply::Tables)
+                .map_err(decode_err),
+            Self::Places => service::msgpack::decode(bytes)
+                .map(OperatedReply::Places)
                 .map_err(decode_err),
             Self::Count => service::msgpack::decode(bytes)
                 .map(OperatedReply::Count)

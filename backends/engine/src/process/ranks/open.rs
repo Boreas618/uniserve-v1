@@ -448,13 +448,26 @@ fn encoder_memory(
 
 pub(crate) use crate::executor::messages::Place;
 
-/// Binds each rank of `ranks` to the session `layout` opened and `opened` responded.
+/// Who states where a process's ranks keep their units at a Storage Server.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Placing<'a> {
+    /// Each rank places its units at its own host's Storage Server (`Place`): the scheduler
+    /// node's ranks.
+    Here,
+    /// The scheduler node states them at its own host's server for the ranks (`PlaceRemote`), the
+    /// ranks' host's server listening at the endpoint: a peer's ranks.
+    Head(&'a str),
+}
+
+/// Binds each rank of `ranks` to the session `layout` opened and `opened` responded; under
+/// [`Placing::Here`] each rank places where its units lie at its Storage Server.
 pub(crate) fn bind(
     ranks: &mut [LoadedRank],
     layout: &Open,
     opened: &Opened,
-    place: bool,
+    placing: Placing<'_>,
 ) -> Result<Vec<Place>> {
+    let place = matches!(placing, Placing::Here);
     let mut places = Vec::new();
     let holder = ranks.iter().position(|rank| {
         let Loaded::Text(text) = &rank.loaded;
@@ -578,14 +591,17 @@ pub(crate) fn bind(
         let runs = unit_runs(service::lock(&text.cache).plane_runs());
         stated((region.clone(), group.memory.clone(), part, runs, None))?;
         // The runs follow the segments the arena holds: a release or a creation of segments
-        // places them again where they were placed (`WeightBinding::place_units`).
-        if place {
-            service::lock(&text.cache).set_placement(Placement {
-                region,
-                memory: group.memory.clone(),
-                part,
-            });
-        }
+        // states them again where they were stated (`WeightBinding::place_units`,
+        // `WeightBinding::place_peers`).
+        service::lock(&text.cache).set_placement(Placement {
+            region,
+            memory: group.memory.clone(),
+            part,
+            remote: match placing {
+                Placing::Here => None,
+                Placing::Head(endpoint) => Some(endpoint.to_owned()),
+            },
+        });
 
         for entry in mapped_host {
             stated(entry)?;
