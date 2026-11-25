@@ -90,6 +90,9 @@ pub(super) struct Pair {
     /// eviction reaches the pool after every release submitted before it, so a block a request
     /// just gave up is evicted rather than refused as still held.
     behind_stamps: Vec<(Vec<u64>, runtime::Request)>,
+    /// The owner whose pages each clone's copy fills, by the number of its `Clone`: the copy's
+    /// `Finish` names that number, and its answer enters the filled pages under the owner's slot.
+    filling: HashMap<u64, OwnerId>,
 }
 
 /// A completion as the scheduler applies it: the number and request it responds (number 0 and
@@ -117,6 +120,7 @@ impl Pair {
             classes,
             moves: VecDeque::new(),
             behind_stamps: Vec::new(),
+            filling: HashMap::new(),
         }
     }
 
@@ -439,6 +443,19 @@ impl Pair {
             (runtime::Request::Pin { owner, .. }, Completion::Pinned { .. })
             | (runtime::Request::Import { owner, .. }, Completion::Imported { .. }) => {
                 self.give(executor, *owner, id, request, completion);
+            }
+            // A clone's copy is queued for the next batch of its group's workers, and once its
+            // `Finish` is answered `Cloned` the owner's pages it filled are entered writable.
+            (runtime::Request::Clone { owner, .. }, Completion::Copy { .. }) => {
+                self.filling.insert(id.0, *owner);
+                self.give(executor, *owner, id, request, completion);
+            }
+            (runtime::Request::Finish { copy, .. }, completion) => {
+                if let Some(owner) = self.filling.remove(&copy.0)
+                    && *completion == Completion::Cloned
+                {
+                    self.give(executor, owner, id, request, completion);
+                }
             }
             _ => {}
         }

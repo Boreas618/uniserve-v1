@@ -161,6 +161,9 @@ pub struct Scheduler {
     /// The releases of each request stated while a pin of it was at the pool, submitted once
     /// its pins' answers are read ([`Scheduler::release_behind_pins`]).
     behind_pins: HashMap<RequestId, Vec<runtime::Request>>,
+    /// The owner of each tail's clone the pool is copying, by the number of its `Clone`: the
+    /// copy's `Finish` names that number ([`Scheduler::copied`]).
+    cloning: HashMap<u64, OwnerId>,
     /// Reservations the pool placed while the scheduler was paused, given to the machine at
     /// `Resume`: their answer launches no batch before then.
     deferred_places: Vec<Grow>,
@@ -498,6 +501,7 @@ impl Scheduler {
             block_events: false,
             pinning: Vec::new(),
             behind_pins: HashMap::new(),
+            cloning: HashMap::new(),
             layout_regions: layout.regions.iter().map(|region| region.tier).collect(),
             region_numbers,
             part_bytes,
@@ -845,7 +849,8 @@ impl Scheduler {
                     return false;
                 }
             };
-            let (_, request, completion) = response;
+            let (number, request, completion) = response;
+            self.copied(number, request.as_ref(), &completion);
             self.responded(request, completion);
             if self.stopped {
                 return false;
