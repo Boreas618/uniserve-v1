@@ -872,7 +872,21 @@ LEMMA StepReserve ==
         <4> QED
           BY <1>RR, <3>1, <4>1 DEF RunI, ResI
       <3>4. CASE ~((kk - 1) * B < UpperC(r, c))
-        BY <1>3, <1>8, <2>1, <3>4
+        \* Past every position the steps reserve, kk's block starts past the device's
+        \* progress, which i does not pass: no position i lies in it.
+        <4> DEFINE first == (kk - 1) * B
+        <4>1. first \in Nat /\ UpperC(r, c) \in Nat /\ Upper(r) \in Nat
+              /\ Upper(r) <= UpperC(r, c)
+          BY <1>3, <1>8, <2>1
+        <4>2. i \in Nat /\ i <= DevN(r) /\ DevN(r) \in Nat /\ DevN(r) <= Upper(r)
+          BY <1>3
+        <4>3. first < i
+          BY <2>1
+        <4>4. UpperC(r, c) <= first
+          BY <3>4, <4>1
+        <4> HIDE DEF first
+        <4> QED
+          BY ONLY <4>1, <4>2, <4>3, <4>4
       <3> QED
         BY <3>3, <3>4
     <2> QED
