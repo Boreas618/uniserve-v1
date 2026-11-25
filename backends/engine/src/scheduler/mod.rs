@@ -142,6 +142,11 @@ pub struct Scheduler {
     session: u32,
     /// The moves between groups under way, by the new owner (`Migrate`).
     moving: HashMap<OwnerId, Moving>,
+    /// The blocks of the first appended context a `Publish` named in this pass, whose events
+    /// are stated once the pass's tokens are recorded: request, context, index and key.
+    offers: Vec<(RequestId, usize, usize, storage::Key)>,
+    /// Whether this pass stated a block's event, which a `flush` event then closes.
+    block_events: bool,
     /// Reservations the pool placed while the scheduler was paused, given to the machine at
     /// `Resume`: their answer launches no batch before then.
     deferred_places: Vec<Grow>,
@@ -430,6 +435,8 @@ impl Scheduler {
             importing: HashMap::new(),
             session: opened.session,
             moving: HashMap::new(),
+            offers: Vec::new(),
+            block_events: false,
             layout_regions: layout.regions.iter().map(|region| region.tier).collect(),
             part_bytes,
             resizing: Vec::new(),

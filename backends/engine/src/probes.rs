@@ -227,7 +227,14 @@ fn runtime(builtins: &Module, deployment: Option<(&Package, &Module)>) -> Option
     .ok()
 }
 
-/// The functions of the host/package interfaces that the engine observes directly by clock.
+/// The function of a cached block's event (`kv.block_event`): a scheduler closes one span of it
+/// per change of a block it publishes (offered, stored on the device, removed, settled) and one
+/// per pass that changed any (`flush`), each span's record the JSON the KV event probes read
+/// (`packages/protocols/kv-events`, `packages/protocols/dynamo`).
+pub(crate) const BLOCK_EVENT: &str = "kv.block_event";
+
+/// The functions of the host/package interfaces that the engine observes directly by clock, and
+/// the base's own events.
 fn interface_functions() -> Vec<Function> {
     use evoserve::handler::Handler;
     use evoserve::register::Architecture;
@@ -238,6 +245,7 @@ fn interface_functions() -> Vec<Function> {
         .chain(registry::interface_functions::<dyn Runner>())
         .chain(registry::interface_functions::<dyn Architecture>())
         .chain(registry::interface_functions::<dyn Handler>())
+        .chain(std::iter::once(Function::new(BLOCK_EVENT, false)))
         .collect()
 }
 
