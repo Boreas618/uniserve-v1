@@ -921,7 +921,8 @@ LEMMA StepReserve ==
     <2> QED
       BY <1>3, <2>1, <2>2
   <1>18b. FillI(r)'
-    <2> SUFFICES ASSUME NEW c \in Appended, NEW i \in Indices, tab'[r][c][i] = Own
+    <2> SUFFICES ASSUME r \notin NoWrite,
+                        NEW c \in Appended, NEW i \in Indices, tab'[r][c][i] = Own
                  PROVE  i * B > n[r]
       BY <1>1 DEF FillI
     <2>1. CASE tab'[r][c][i] = tab[r][c][i]

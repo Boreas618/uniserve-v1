@@ -185,6 +185,10 @@ pub struct Arrival {
     /// cached block and no host-tier block, and starts at position 0; it still publishes what it
     /// commits.
     pub skip_reading_prefix_cache: bool,
+    /// The request writes nothing to the prefix cache (its cache policy writes nothing): its
+    /// commits publish no block and take no snapshot, and the blocks they fill stay its own; it
+    /// still maps what the cache holds unless it also skips reading it.
+    pub no_write: bool,
     /// P/D disaggregation: another host (a prefill host) computed the prompt's positions
     /// `[0, through)` (`through` at most the prompt's length) and lends them ([`Lend`]). The
     /// request imports the positions past the prefix it maps as one step that host computed

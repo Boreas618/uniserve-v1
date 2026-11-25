@@ -40,6 +40,7 @@ CmFull(r, c, k) ==
     /\ k * B <= CmKept(r)
     /\ ~CmPassed(r, c, k)
     /\ "KeepFilled" \notin Hazards
+    /\ r \notin NoWrite \/ "PublishNoWrite" \in Hazards
 CmPubKey(r, c, k) == BlockKey(ver, c, Salt[r], CmR2(r), k)
 CmDup(r, c, k) == CmFull(r, c, k) /\ Found(CmG(r), CmPubKey(r, c, k))
 CmFresh(r) == {x \in Appended \X Indices : CmFull(r, x[1], x[2]) /\ ~CmDup(r, x[1], x[2])}
@@ -78,6 +79,7 @@ LEMMA CommitAction ==
   PROVE  /\ phase[r] = "running" /\ steps[r] # <<>> /\ CmS(r).fwd
          /\ \E snaps \in SUBSET Overwritten :
                /\ CmBoundary(r) > 0 \/ snaps = {}
+               /\ r \notin NoWrite \/ "PublishNoWrite" \in Hazards \/ snaps = {}
                /\ shared' = shared \cup CmPubs(r) \cup CmSnaps(r, snaps)
                /\ pubs' = pubs \cup CmPubKeys(r) \cup CmSnapKeys(r, snaps)
                /\ tab' = [tab EXCEPT ![r] = IF CmDone(r) THEN Empty ELSE CmT(r, snaps)]
@@ -1328,7 +1330,8 @@ THEOREM StepCommit ==
     (* passed is dropped, so no private block lies below the committed     *)
     (* positions and no held block lies outside the window.                *)
     <2>11. FillI(r)'
-      <3> SUFFICES ASSUME NEW c \in Appended, NEW k \in Indices, tab'[r][c][k] = Own
+      <3> SUFFICES ASSUME r \notin NoWrite,
+                          NEW c \in Appended, NEW k \in Indices, tab'[r][c][k] = Own
                    PROVE  k * B > n'[r]
         BY DEF FillI
       <3>1. /\ c \in Contexts /\ k \in Nat /\ B \in Nat /\ k * B \in Int /\ CmM(r) \in Nat
@@ -1339,7 +1342,7 @@ THEOREM StepCommit ==
         BY <3>2, NewTabCases
       <3>4. ~CmPassed(r, c, k)
         BY <3>3 DEF CmDropped
-      <3>5. "KeepFilled" \notin Hazards
+      <3>5. "KeepFilled" \notin Hazards /\ (r \notin NoWrite \/ "PublishNoWrite" \in Hazards)
         BY Assumptions DEF Design
       <3>6. ~(k * B <= CmKept(r))
         BY <3>3, <3>4, <3>5 DEF CmFull

@@ -77,6 +77,7 @@ fn arrive_salted(
         inputs: Vec::new(),
         salt: salt.to_vec(),
         skip_reading_prefix_cache: false,
+        no_write: false,
         import: None,
     }));
     settled(s)
@@ -428,6 +429,7 @@ fn an_arrival_the_core_cannot_serve_is_refused() {
             inputs: Vec::new(),
             salt: Vec::new(),
             skip_reading_prefix_cache: false,
+            no_write: false,
             import: None,
         }));
         let out = settled(&mut s);
@@ -777,6 +779,7 @@ fn computed_on(s: &mut Serving, request: RequestId, home: GroupId, prompt: &[Tok
         inputs: Vec::new(),
         salt: Vec::new(),
         skip_reading_prefix_cache: false,
+        no_write: false,
         import: None,
     }));
     let out = settled(s);
@@ -1060,6 +1063,7 @@ fn arrive_with(s: &mut Serving, request: RequestId, inputs: Vec<Placeholder>) ->
         inputs,
         salt: Vec::new(),
         skip_reading_prefix_cache: false,
+        no_write: false,
         import: None,
     }));
     settled(s)
@@ -1271,6 +1275,7 @@ fn arrive_importing(
         inputs: Vec::new(),
         salt: Vec::new(),
         skip_reading_prefix_cache: false,
+        no_write: false,
         import: Some(through),
     }));
     settled(s)
@@ -1450,4 +1455,56 @@ fn a_lent_request_ends_handed_once_its_copy_is_taken() {
         &out,
         |o| matches!(o, Output::Next(n) if n.request() == 2 && n.view().computed == 5)
     ));
+}
+
+/// A request that writes nothing to the prefix cache publishes neither the block its prompt
+/// fills nor the snapshot of the overwritten context at the boundary it crosses, where one that
+/// writes publishes both.
+#[test]
+fn a_request_that_writes_nothing_publishes_nothing() {
+    let published = |no_write: bool| {
+        let budget = Budget {
+            tokens: 64,
+            requests: 8,
+            queue_depth: 2,
+            call_window: 2,
+        };
+        let decls = vec![
+            ContextDecl::new("kv", Kind::Append, 0, false),
+            ContextDecl::new("state", Kind::Overwrite, 0, false),
+        ];
+        let mut s =
+            Serving::try_new(1, budget, 1000, B, 64, 16, decls, vec![1]).expect("valid parameters");
+        s.take(Input::Arrived(Arrival {
+            request: 7,
+            prompt: vec![1, 2, 3, 4, 5],
+            seed: 0,
+            stop: stop(4),
+            home: 0,
+            params: Vec::new(),
+            inputs: Vec::new(),
+            salt: Vec::new(),
+            skip_reading_prefix_cache: false,
+            no_write,
+            import: None,
+        }));
+        let out = settled(&mut s);
+        let _ = answer_next(&mut s, out, 5);
+        let out = decide(&mut s, &[(7, 5)]);
+        let mut out = place(&mut s, out);
+        let launch = launches(&mut out)
+            .pop_front()
+            .expect("the prompt step launches");
+        let _ = answer_next(&mut s, out, 1);
+        let out = finish(&mut s, launch, &[&[10]]);
+        assert_eq!(told(&out), vec![(7, &Event::Tokens(vec![10]))]);
+        out.iter()
+            .map(|o| match o {
+                Output::Publish(p) => p.blocks().len(),
+                _ => 0,
+            })
+            .sum::<usize>()
+    };
+    assert_eq!(published(false), 2);
+    assert_eq!(published(true), 0);
 }

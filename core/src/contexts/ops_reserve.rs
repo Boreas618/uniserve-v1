@@ -54,7 +54,7 @@ spec fn req_body(s: Contexts, req: Request) -> bool {
                 Cell::Empty => true,
                 Cell::Own => s.decls@[c].kind == Kind::Append
                     && k * b < spec_upper_c(req, s.decls@[c].ahead as nat)
-                    && (k + 1) * b > req.n as int,
+                    && spec_filled_own(req, b, s.decls@[c].window as int, k),
                 Cell::Shared(d) => s.has(req.group as int, d)
                     && (s.decls@[c].kind == Kind::Append ==> {
                         &&& (k + 1) * b <= req.n as int
@@ -522,7 +522,7 @@ proof fn lemma_reserve_req(pre: Contexts, post: Contexts, r: usize, bound: usize
             Cell::Empty => true,
             Cell::Own => post.decls@[c].kind == Kind::Append
                 && k * b < spec_upper_c(q, post.decls@[c].ahead as nat)
-                && (k + 1) * b > q.n as int,
+                && spec_filled_own(q, b, post.decls@[c].window as int, k),
             Cell::Shared(d) => post.has(q.group as int, d)
                 && (post.decls@[c].kind == Kind::Append ==> {
                     &&& (k + 1) * b <= q.n as int
@@ -880,7 +880,7 @@ pub(crate) proof fn lemma_placed_preserves(pre: Contexts, post: Contexts, r: usi
                 Cell::Empty => true,
                 Cell::Own => post.decls@[c].kind == Kind::Append
                     && k * (post.block_size as int) < spec_upper_c(q, post.decls@[c].ahead as nat)
-                    && (k + 1) * (post.block_size as int) > q.n as int,
+                    && spec_filled_own(q, (post.block_size as int), post.decls@[c].window as int, k),
                 Cell::Shared(d) => post.has(q.group as int, d)
                     && (post.decls@[c].kind == Kind::Append ==> {
                         &&& (k + 1) * (post.block_size as int) <= q.n as int
@@ -1030,7 +1030,7 @@ proof fn lemma_trim_req(pre: Contexts, post: Contexts, r: int, keep: int)
             Cell::Empty => true,
             Cell::Own => post.decls@[c].kind == Kind::Append
                 && k * b < spec_upper_c(q, post.decls@[c].ahead as nat)
-                && (k + 1) * b > q.n as int,
+                && spec_filled_own(q, b, post.decls@[c].window as int, k),
             Cell::Shared(d) => post.has(q.group as int, d)
                 && (post.decls@[c].kind == Kind::Append ==> {
                     &&& (k + 1) * b <= q.n as int

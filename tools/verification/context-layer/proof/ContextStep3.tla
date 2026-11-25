@@ -766,7 +766,8 @@ LEMMA TrimStep ==
       BY <1>4, <2>1, <2>2, <2>3
   (* Trimming only clears cells, at an unchanged committed position. *)
   <1>23a. FillI(r)'
-    <2> SUFFICES ASSUME NEW c \in Appended, NEW k \in Indices, t[c][k] = Own
+    <2> SUFFICES ASSUME r \notin NoWrite,
+                        NEW c \in Appended, NEW k \in Indices, t[c][k] = Own
                  PROVE  k * B > n[r]
       BY <1>8 DEF FillI
     <2>1. c \in Contexts
@@ -1218,7 +1219,8 @@ LEMMA FaultKept ==
       BY <1>T, <2>1, <2>2, <2>3
   (* A lost step only clears cells, at an unchanged committed position. *)
   <1>17. FillI(r)'
-    <2> SUFFICES ASSUME NEW c \in Appended, NEW k \in Indices, tab'[r][c][k] = Own
+    <2> SUFFICES ASSUME r \notin NoWrite,
+                        NEW c \in Appended, NEW k \in Indices, tab'[r][c][k] = Own
                  PROVE  k * B > n[r]
       BY DEF FillI
     <2>1. c \in Contexts /\ tab[r][c][k] = Own

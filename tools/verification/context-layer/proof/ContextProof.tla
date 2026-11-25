@@ -1944,8 +1944,9 @@ RetI(r) ==
         Reads(r, c, i) => tab[r][c][BlockOf(i)] # None
 
 FillI(r) ==
-    \A c \in Appended, k \in Indices :
-        tab[r][c][k] = Own => k * B > n[r]
+    r \notin NoWrite =>
+        \A c \in Appended, k \in Indices :
+            tab[r][c][k] = Own => k * B > n[r]
 
 WinI(r) ==
     \A c \in Appended, k \in Indices :

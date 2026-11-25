@@ -32,8 +32,9 @@
 (*   C12 Released   a request holds private positions only through its     *)
 (*                  committed ones and the reservation of its steps in     *)
 (*                  flight: none once it ends or loses them                *)
-(*   C13 Filled     no private block of a running request is filled by its *)
-(*                  committed positions: a commit publishes what it fills  *)
+(*   C13 Filled     no private block of a running request that writes is  *)
+(*                  filled by its committed positions: a commit publishes  *)
+(*                  what it fills                                          *)
 (*   C14 Windowed   a running request holds no block its window passed: a  *)
 (*                  commit drops what leaves the window                    *)
 (*   C15 SaltIsolated a shared block a request holds is named under its    *)
@@ -42,6 +43,9 @@
 (*   C16 TierKeyed  a block the host tier holds holds what its key names,  *)
 (*                  and a prefix or snapshot key there names tokens some    *)
 (*                  request committed                                      *)
+(*   C17 WriteAround a commit of a request of `NoWrite` publishes nothing: *)
+(*                  its group gains no shared block and no key is          *)
+(*                  published                                              *)
 (***************************************************************************)
 EXTENDS Contexts
 
@@ -136,13 +140,13 @@ Released ==
               \A c \in Appended, k \in Indices :
                   tab[r][c][k] = Own => (k - 1) * B < UpperC(r, c)
 
-\* No private block of a running request lies wholly within its committed
-\* positions: each commit publishes the blocks it fills (or maps the shared
-\* block of the same key), so the blocks below the committed positions are
-\* shared or dropped and a commit changes none of them but those the window
-\* passes.
+\* No private block of a running request that writes lies wholly within its
+\* committed positions: each commit publishes the blocks it fills (or maps the
+\* shared block of the same key), so the blocks below the committed positions
+\* are shared or dropped and a commit changes none of them but those the
+\* window passes. A request of `NoWrite` keeps the blocks it fills as its own.
 Filled ==
-    \A r \in Running : \A c \in Appended, k \in Indices :
+    \A r \in Running \ NoWrite : \A c \in Appended, k \in Indices :
         tab[r][c][k] = Own => k * B > n[r]
 
 \* A running request holds no block of an appended context its window passed:
@@ -166,6 +170,11 @@ TierKeyed ==
     \A t \in tier :
         /\ t[2] = KeyContent(t[1])
         /\ t[1][3] \in {"prefix", "snapshot"} => t[1][4] \in ever
+
+\* A request of `NoWrite` publishes nothing: a commit of it adds no shared
+\* block to its group and no key to those published.
+WriteAround ==
+    [][\A r \in Requests : r \in NoWrite /\ Commit(r) => UNCHANGED <<shared, pubs>>]_vars
 
 HandoffKeeps ==
     [][\A r \in Requests :

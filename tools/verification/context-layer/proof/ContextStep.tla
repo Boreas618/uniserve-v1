@@ -11,6 +11,7 @@
 (*     Spec => FaultKeeps      (C8)                                        *)
 (*     Spec => Recorded        (C11)                                       *)
 (*     Spec => []TierKeyed     (C16, with IndInv as Inv)                   *)
+(*     Spec => WriteAround     (C17)                                       *)
 (***************************************************************************)
 EXTENDS ContextStep1, ContextStep2, ContextStep3
 
@@ -567,5 +568,49 @@ THEOREM RecordedSafe == Spec => Recorded
     BY NextRecorded, PTL
   <1> QED
     BY <1>1, Invariant, PTL DEF Spec, Recorded, RecordedStep
+
+-----------------------------------------------------------------------------
+(* C17 WriteAround: a commit of a request of NoWrite publishes nothing.    *)
+(* Under the design its filled blocks are not full (they stay its own) and *)
+(* it takes no snapshot, so the commit adds no shared block and no key.    *)
+
+WriteAroundStep ==
+  \A r \in Requests : r \in NoWrite /\ Commit(r) => UNCHANGED <<shared, pubs>>
+
+LEMMA CommitWritesAround ==
+  ASSUME NEW r \in Requests, r \in NoWrite, Commit(r)
+  PROVE  shared' = shared /\ pubs' = pubs
+  <1>0. "PublishNoWrite" \notin Hazards
+    BY ONLY Assumptions DEF Design
+  <1>1. \A c, k : ~CmFull(r, c, k)
+    BY <1>0 DEF CmFull
+  <1>2. CmPubs(r) = {} /\ CmPubKeys(r) = {}
+    <2>1. CmFresh(r) = {}
+      BY <1>1 DEF CmFresh
+    <2> QED
+      BY <2>1 DEF CmPubs, CmPubKeys
+  <1>3. PICK snaps \in SUBSET Overwritten :
+           /\ r \notin NoWrite \/ "PublishNoWrite" \in Hazards \/ snaps = {}
+           /\ shared' = shared \cup CmPubs(r) \cup CmSnaps(r, snaps)
+           /\ pubs' = pubs \cup CmPubKeys(r) \cup CmSnapKeys(r, snaps)
+    BY CommitAction
+  <1>4. snaps = {}
+    BY <1>0, <1>3
+  <1>5. CmSnaps(r, snaps) = {} /\ CmSnapKeys(r, snaps) = {}
+    <2>1. CmNewSnaps(r, snaps) = {}
+      BY <1>4 DEF CmNewSnaps
+    <2> QED
+      BY <2>1 DEF CmSnaps, CmSnapKeys
+  <1> QED
+    BY <1>2, <1>3, <1>5
+
+LEMMA NextWriteAround == IndInv /\ [Next]_vars => [WriteAroundStep]_vars
+  BY CommitWritesAround DEF WriteAroundStep
+
+THEOREM WriteAroundSafe == Spec => WriteAround
+  <1>1. [][Next]_vars /\ []IndInv => [][WriteAroundStep]_vars
+    BY NextWriteAround, PTL
+  <1> QED
+    BY <1>1, Invariant, PTL DEF Spec, WriteAround, WriteAroundStep
 
 =============================================================================
