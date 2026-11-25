@@ -21,6 +21,19 @@ use super::{Error, Fields, Kind, Labels, Store};
 #[derive(Clone)]
 pub(crate) struct Recorder {
     inner: Arc<Shared>,
+    /// The series an engine's reports wrote through this recorder, which [`Self::retire`] marks
+    /// stale once the engine ended; `None` for the deployment's own writer ([`Self::target`]).
+    reported: Option<Arc<std::sync::Mutex<Reported>>>,
+}
+
+/// What one engine reported: the metrics it wrote, the `replica` label values of its series,
+/// and when it last wrote. Its series are the series of those metrics labelled with those
+/// replicas, as no other engine's or the leader's writes are.
+#[derive(Default)]
+struct Reported {
+    names: std::collections::BTreeSet<String>,
+    replicas: std::collections::BTreeSet<String>,
+    last: Option<SystemTime>,
 }
 
 struct Shared {
@@ -125,6 +138,7 @@ impl Recorder {
                 probed: Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new())),
                 requests: Counters::default(),
             }),
+            reported: None,
         }
     }
 
@@ -132,6 +146,58 @@ impl Recorder {
     /// ([`Counters`]).
     pub(crate) fn requests(&self) -> &Counters {
         &self.inner.requests
+    }
+
+    /// The writer of one engine's reports, a Prometheus target of the deployment's: it records
+    /// what this recorder records and keeps which series the engine's reports wrote, which
+    /// [`Self::retire`] marks stale once the engine ended.
+    pub(crate) fn target(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            reported: Some(Arc::default()),
+        }
+    }
+
+    /// Marks stale the series this target's engine reported ([`Self::target`]), as a Prometheus
+    /// server marks a gone target's series: once the engine ended, its gauges, counters and
+    /// histograms leave `/metrics` and keep their history. A series another engine of the same
+    /// replica wrote after this one's last report is that engine's, and stays. Does nothing for
+    /// the deployment's own writer.
+    pub(crate) fn retire(&self) {
+        let Some(reported) = &self.reported else {
+            return;
+        };
+        let reported = std::mem::take(&mut *service::lock(reported));
+        let Some(last) = reported.last else {
+            return;
+        };
+        // A series whose latest write is at or before the engine's last one is the engine's.
+        let before = last + Duration::from_nanos(1);
+        let replicas = &reported.replicas;
+        for name in &reported.names {
+            self.inner.store.mark_stale(name, before, |labels| {
+                labels
+                    .get("replica")
+                    .is_some_and(|replica| replicas.contains(replica))
+            });
+        }
+    }
+
+    /// Notes that this target wrote the metric `name` under `labels`, now.
+    fn note(&self, name: &str, labels: &Labels) {
+        let Some(reported) = &self.reported else {
+            return;
+        };
+        let mut reported = service::lock(reported);
+        if !reported.names.contains(name) {
+            reported.names.insert(name.to_owned());
+        }
+        if let Some(replica) = labels.get("replica")
+            && !reported.replicas.contains(replica)
+        {
+            reported.replicas.insert(replica.clone());
+        }
+        reported.last = Some(self.inner.store.now());
     }
 
     /// The names of the metrics probes wrote so far, in name order.
@@ -171,11 +237,13 @@ impl Recorder {
     fn add(&self, name: &str, labels: &Labels, revision: u64, delta: f64) {
         if delta > 0.0 {
             written(name, self.inner.store.add(name, labels, revision, delta));
+            self.note(name, labels);
         }
     }
 
     fn set(&self, name: &str, labels: &Labels, revision: u64, value: f64) {
         written(name, self.inner.store.set(name, labels, revision, value));
+        self.note(name, labels);
     }
 
     /// Records the values probes wrote as the deployment's time series.
@@ -187,6 +255,9 @@ impl Recorder {
             revision,
             samples,
         );
+        for sample in samples {
+            self.note(&sample.name, labels);
+        }
     }
 
     /// Records one scheduler's interval report under where it was measured.
@@ -563,6 +634,7 @@ impl Recorder {
                         "a batch of expert token observations was refused"
                     );
                 }
+                self.note("evoserve_expert_tokens_total", labels);
             }
         }
         for (call, &count) in &worker.blocking_calls {

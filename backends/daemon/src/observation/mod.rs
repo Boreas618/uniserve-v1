@@ -171,6 +171,15 @@ impl Store {
         self.core.append(kind, labels, fields, revision)
     }
 
+    /// Marks stale every series of the metric `name` whose labels `matches` admits and that was
+    /// last written before `before`: it leaves the Prometheus exposition
+    /// ([`Self::prometheus_snapshot_json`]) until it is written again, and its history stays.
+    /// What ended, a gauge's series a sample no longer states or the series of an engine that
+    /// ended, is marked stale so that `/metrics` states only what stands.
+    pub fn mark_stale(&self, name: &str, before: SystemTime, matches: impl Fn(&Labels) -> bool) {
+        self.core.mark_stale(name, nanos(before), matches);
+    }
+
     /// Drops the per-revision summaries of `revision`.
     pub fn forget(&self, revision: u64) {
         self.core.forget(revision);

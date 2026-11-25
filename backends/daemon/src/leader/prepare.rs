@@ -116,9 +116,11 @@ pub(crate) fn replica_id(ordinal: usize, scheduler: u32) -> u32 {
         .saturating_add(scheduler)
 }
 
-/// Records what replica `replica`'s engine reports into the deployment's observation store.
+/// Records what replica `replica`'s engine reports into the deployment's observation store, as
+/// one target of it: once the engine ended, the series its reports wrote are marked stale.
 pub(crate) fn stats_sink(observer: Arc<Observer>, recorder: Recorder, replica: usize) -> StatsSink {
     let replica = replica as u32;
+    let recorder = recorder.target();
     Box::new(move |report| match report {
         Stats::Scheduler {
             epoch,
@@ -134,6 +136,7 @@ pub(crate) fn stats_sink(observer: Arc<Observer>, recorder: Recorder, replica: u
         }
         Stats::Memory(devices) => recorder.memory(replica, &devices),
         Stats::RoutingRefusals(refusals) => recorder.routing_refusals(replica, refusals),
+        Stats::Ended => recorder.retire(),
     })
 }
 
@@ -576,6 +579,105 @@ mod tests {
     use service::Connection;
 
     use super::*;
+
+    /// A clock a test sets.
+    struct Manual(std::sync::Mutex<std::time::SystemTime>);
+
+    impl crate::observation::Clock for Manual {
+        fn now(&self) -> std::time::SystemTime {
+            *service::lock(&self.0)
+        }
+    }
+
+    /// The `(replica, value)` of every series of `name` the Prometheus exposition of `recorder`'s
+    /// store states, in order.
+    fn exposed(recorder: &Recorder, name: &str) -> Vec<(String, f64)> {
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&recorder.store().prometheus_snapshot_json()).unwrap();
+        let mut exposed: Vec<(String, f64)> = rows
+            .iter()
+            .filter(|row| row["name"] == name)
+            .map(|row| {
+                let replica = row["labels"]["replica"].as_str().unwrap_or_default();
+                (replica.to_owned(), row["value"].as_f64().unwrap())
+            })
+            .collect();
+        exposed.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        exposed
+    }
+
+    /// Once an engine ended, every series its reports wrote leaves `/metrics`, gauges and counters
+    /// alike, as a gone Prometheus target's series do; the series of another replica's engine stay,
+    /// and so does a series of the same replica that its next engine wrote after the ended engine's
+    /// last report. A replacement's first report brings its replica's series back, its counters
+    /// counting from that report.
+    #[test]
+    fn an_ended_engines_series_leave_the_exposition() {
+        let origin = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(86_400);
+        let clock = Arc::new(Manual(std::sync::Mutex::new(origin)));
+        let tick = |seconds: u64| {
+            *service::lock(&clock.0) = origin + std::time::Duration::from_secs(seconds);
+        };
+        let store = crate::observation::Store::new(
+            Arc::clone(&clock) as Arc<dyn crate::observation::Clock>,
+            crate::observation::Retention::default(),
+        )
+        .unwrap();
+        let recorder = Recorder::new(store, 1);
+        let observer = Arc::new(Observer::new(crate::updates::observe::span(
+            &Config::default().update_config,
+        )));
+        let report = |running: u64, kv_pages: u64| Stats::Scheduler {
+            epoch: 1,
+            scheduler: 0,
+            stats: Box::new(proto::report::SchedulerStats {
+                revision: 1,
+                num_running_reqs: running,
+                num_admitted_reqs: 2,
+                device_pages: proto::report::Pages {
+                    used: kv_pages,
+                    capacity: 100,
+                },
+                ..proto::report::SchedulerStats::default()
+            }),
+        };
+
+        let first = stats_sink(Arc::clone(&observer), recorder.clone(), 0);
+        let lost = stats_sink(Arc::clone(&observer), recorder.clone(), 1);
+        tick(1);
+        first(report(3, 30));
+        lost(report(5, 50));
+        tick(2);
+        lost(Stats::Ended);
+        let running = "evoserve_scheduler_running_requests";
+        let admitted = "evoserve_scheduler_admitted_requests_total";
+        assert_eq!(exposed(&recorder, running), [("0".to_owned(), 3.0)]);
+        assert_eq!(exposed(&recorder, admitted), [("0".to_owned(), 2.0)]);
+        // Replica 0's device tier and its empty host tier.
+        assert_eq!(
+            exposed(&recorder, "evoserve_kv_cache_used_pages"),
+            [("0".to_owned(), 0.0), ("0".to_owned(), 30.0)]
+        );
+
+        // Replica 1's next engine reports, and then the engine it replaced on another relaunch
+        // ends after its own last report: the next engine's series stand.
+        let relaunched = stats_sink(Arc::clone(&observer), recorder.clone(), 1);
+        let replaced = stats_sink(Arc::clone(&observer), recorder.clone(), 1);
+        tick(3);
+        replaced(report(7, 70));
+        tick(4);
+        relaunched(report(1, 10));
+        tick(5);
+        replaced(Stats::Ended);
+        assert_eq!(
+            exposed(&recorder, running),
+            [("0".to_owned(), 3.0), ("1".to_owned(), 1.0)]
+        );
+        assert_eq!(
+            exposed(&recorder, admitted),
+            [("0".to_owned(), 2.0), ("1".to_owned(), 4.0)]
+        );
+    }
 
     #[test]
     fn checkpoint_locator_classification_skips_bare_names_and_absolute_paths() {

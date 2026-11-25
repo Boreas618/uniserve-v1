@@ -152,7 +152,10 @@ struct Data {
 
     /// Running fold of every write still held by this series (counters summed,
     /// gauges holding their latest reading, histograms merged), kept in O(1)
-    /// so `/metrics` scrapes never scan historical fine buckets.
+    /// so `/metrics` scrapes never scan historical fine buckets. `None` once the
+    /// series was marked stale ([`Table::mark_stale`]) until its next write, which
+    /// starts the fold again: a stale series has no current value, and its buckets
+    /// keep its history.
     total: Option<Bucket>,
 }
 
@@ -217,6 +220,10 @@ impl Data {
     /// Drops the retired summary and returns whether any buckets remain.
     fn forget_retired(&mut self, instrument: Instrument) -> bool {
         self.retired = None;
+        // A stale series stays without a current value.
+        if self.total.is_none() {
+            return !self.is_empty();
+        }
         // Recompute running total from remaining coarse buckets (`coarse` covers `fine`).
         let mut rebuilt: Option<Bucket> = None;
         for bucket in &self.coarse {
@@ -441,6 +448,37 @@ impl Table {
                     for data in revisions.values_mut() {
                         data.prune(now, instrument, limits);
                     }
+                }
+            }
+        }
+    }
+
+    /// Marks stale every series of the metric `name` whose labels `matches` admits and whose
+    /// latest write is earlier than `before` (nanoseconds since the Unix epoch), in every
+    /// revision: each loses its current value, which the Prometheus exposition reads
+    /// ([`Self::prometheus_rows`]), until it is written again, and keeps its buckets, which
+    /// queries of its history read. A Prometheus server marks a series stale the same way when
+    /// the target that exposed it no longer does (a staleness marker).
+    pub(crate) fn mark_stale(
+        &mut self,
+        name: &str,
+        before: i64,
+        matches: impl Fn(&Labels) -> bool,
+    ) {
+        let Some(metric) = self.metrics.get_mut(name) else {
+            return;
+        };
+        for (labels, revisions) in &mut metric.series {
+            if !matches(labels) {
+                continue;
+            }
+            for data in revisions.values_mut() {
+                if data
+                    .total
+                    .as_ref()
+                    .is_some_and(|total| total.start < before)
+                {
+                    data.total = None;
                 }
             }
         }

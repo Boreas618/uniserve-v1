@@ -405,6 +405,10 @@ pub enum Stats {
     /// The routing answers of the deployment's schedule the main process
     /// refused since its previous report.
     RoutingRefusals(u64),
+    /// The engine's request link ended, and every request it carried was answered: the engine
+    /// reports nothing more, and what it reported no longer stands. The last report a sink
+    /// receives.
+    Ended,
 }
 
 /// Receives what the engine reports of itself.
@@ -1876,6 +1880,7 @@ fn read_frames(
     // nobody reads, and a write of this client's that waits on a full socket returns.
     reader.shutdown();
     end_link(shared, &ended, processes, engine);
+    stats(Stats::Ended);
 }
 
 /// Processes one frame from the engine.
@@ -2891,6 +2896,50 @@ mod tests {
             matches!(&ended, Err(why) if why.contains("the node is unreachable")),
             "{ended:?}"
         );
+    }
+
+    /// The last report an engine's sink receives is that the engine ended, once its request link
+    /// ended and its requests were answered: what it reported before no longer stands.
+    #[tokio::test]
+    async fn an_engines_sink_is_told_last_that_the_engine_ended() {
+        let supervision = Supervision::serve(|_| Ok(()));
+        let (reports, reported) = std::sync::mpsc::channel();
+        let (daemon, engine) = std::os::unix::net::UnixStream::pair().unwrap();
+        let reader = Connection::new(daemon).unwrap();
+        let writer = reader.writer().unwrap();
+        let reports = Mutex::new(reports);
+        let client = EngineClient::new(
+            reader,
+            writer,
+            1,
+            engine_info(),
+            EngineState::Serving,
+            Box::new(move |report| {
+                let _ = lock(&reports).send(matches!(report, Stats::Ended));
+            }),
+            supervised(7, &supervision),
+        )
+        .unwrap();
+        let mut link = Connection::new(engine).unwrap();
+        link.deliver(&wire::FromEngine {
+            kind: Some(wire::from_engine::Kind::Metrics(wire::Metrics::default())),
+        })
+        .unwrap();
+        drop(link);
+
+        let within = std::time::Duration::from_secs(10);
+        let ended: Vec<bool> = [
+            reported.recv_timeout(within).unwrap(),
+            reported.recv_timeout(within).unwrap(),
+        ]
+        .into();
+        assert_eq!(ended, [false, true]);
+        assert!(
+            reported
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err()
+        );
+        assert!(!client.is_serving());
     }
 
     /// An engine states its page seeds again when a generation it switches to keys its pages by

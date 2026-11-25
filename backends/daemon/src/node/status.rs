@@ -223,10 +223,44 @@ fn states(leader: &Leader) -> Vec<(ServingState, Option<String>)> {
         .collect()
 }
 
+/// The gauges a sample states of the deployment's replicas and epochs, every time.
+const DEPLOYMENT_GAUGES: [&str; 7] = [
+    "evoserve_requests_held",
+    "evoserve_requests_in_flight",
+    "evoserve_replica_epoch",
+    "evoserve_replica_state",
+    "evoserve_replica_generation",
+    "evoserve_replica_standby_generation",
+    "evoserve_epoch_state",
+];
+
+/// The gauges a sample states of the nodes' storage, when the nodes' reports were read.
+const STORAGE_GAUGES: [&str; 6] = [
+    "evoserve_gpu_total_bytes",
+    "evoserve_gpu_quota_bytes",
+    "evoserve_gpu_reserved_bytes",
+    "evoserve_host_available_bytes",
+    "evoserve_host_reserve_bytes",
+    "evoserve_host_unallocated_bytes",
+];
+
 /// Writes one reading of every gauge of `leader` into `recorder`.
+///
+/// A sample states each gauge it reads whole, as a Prometheus collector does at a scrape: every
+/// series that stands now, and none that ended. A series of such a gauge the sample did not write
+/// (a state a replica left, a generation no engine serves under, a released reservation) is
+/// marked stale, so that a state-set gauge such as `evoserve_replica_state` has exactly one state
+/// at `1` per replica.
 fn sample(leader: &Leader, recorder: &Recorder) {
     let revision = recorder.revision();
     let store = recorder.store();
+    // Every series this sample writes is written at or after `began`.
+    let began = store.now();
+    let ended = |gauges: &[&str]| {
+        for gauge in gauges {
+            store.mark_stale(gauge, began, |_| true);
+        }
+    };
     let set = |name: &str, labels: &Labels, value: f64| {
         if let Err(error) = store.set(name, labels, revision, value) {
             warn!(metric = name, "a status gauge was not recorded: {error}");
@@ -267,6 +301,7 @@ fn sample(leader: &Leader, recorder: &Recorder) {
         .into();
         set("evoserve_epoch_state", &labels, 1.0);
     }
+    ended(&DEPLOYMENT_GAUGES);
 
     let Some(reports) = leader.storage_reports() else {
         return;
@@ -276,7 +311,9 @@ fn sample(leader: &Leader, recorder: &Recorder) {
             for node in &nodes {
                 storage(node, &set);
             }
+            ended(&STORAGE_GAUGES);
         }
+        // Storage the nodes did not report is not known to have ended.
         Err(error) => warn!("the nodes' storage was not read: {error:#}"),
     }
 }
@@ -403,6 +440,78 @@ mod tests {
                 .last(),
             Some(0.0)
         );
+    }
+
+    /// The states of each replica's `evoserve_replica_state` series `/metrics` states now.
+    fn exposed_states(recorder: &Recorder) -> Vec<(String, String, f64)> {
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&recorder.store().prometheus_snapshot_json()).unwrap();
+        let mut states: Vec<(String, String, f64)> = rows
+            .iter()
+            .filter(|row| row["name"] == "evoserve_replica_state")
+            .map(|row| {
+                let label = |key: &str| row["labels"][key].as_str().unwrap().to_owned();
+                (
+                    label("replica"),
+                    label("state"),
+                    row["value"].as_f64().unwrap(),
+                )
+            })
+            .collect();
+        states.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        states
+    }
+
+    /// `evoserve_replica_state` is a state set: once a replica's engine left a state, `/metrics`
+    /// states only the one it is in, at `1`, and no other replica's state changes. The state it
+    /// left stays in the gauge's history.
+    #[tokio::test]
+    async fn a_replica_that_left_a_state_is_exposed_in_its_new_state_alone() {
+        use crate::engine::client::EngineState;
+
+        let script = |_: crate::test_support::Arrival<'_>| Vec::new();
+        let (c0, _e0) = crate::test_support::scripted_client(1, script);
+        let (c1, _e1) = crate::test_support::scripted_client(1, script);
+        let clients = vec![Arc::new(c0), Arc::new(c1)];
+        let leader = Arc::new(crate::test_support::leader_over(
+            "sim-model".into(),
+            clients.clone(),
+        ));
+        let recorder = leader.recorder();
+        sample(&leader, recorder);
+        let serving = |replica: &str| (replica.to_owned(), "serving".to_owned(), 1.0);
+        assert_eq!(exposed_states(recorder), [serving("0"), serving("1")]);
+
+        let lost = Arc::clone(&clients[1]);
+        let mut states = lost.states();
+        tokio::task::spawn_blocking(move || lost.shutdown())
+            .await
+            .unwrap();
+        while *states.borrow_and_update() != EngineState::Stopped {
+            states.changed().await.expect("the client states its end");
+        }
+        let left = loop {
+            let state = leader.replicas()[1].status().engine;
+            if state != ServingState::Serving {
+                break state;
+            }
+            tokio::task::yield_now().await;
+        };
+        sample(&leader, recorder);
+        assert_eq!(
+            exposed_states(recorder),
+            [serving("0"), ("1".to_owned(), left.name().to_owned(), 1.0)]
+        );
+        let history = recorder
+            .store()
+            .stats()
+            .series("evoserve_replica_state")
+            .label("replica", "1")
+            .label("state", "serving")
+            .window(Duration::from_secs(60))
+            .last();
+        assert_eq!(history, Some(1.0));
+        leader.shutdown().await.expect("shutdown replicas");
     }
 
     #[test]
