@@ -1,5 +1,5 @@
-# The property list of configuration convergence (specs/design.md §14.3, F6; specs/updates.md;
-# specs/configuration.md §8).
+# The property list of configuration convergence (docs/admin.md, Updates;
+# docs/configuration.md, Revisions).
 #
 # One entry per property: its identifier, the module that states it, its kind, its statement,
 # the formulas that state it, the configurations it is checked in, the hazards that violate it,
@@ -61,7 +61,8 @@ configurations = ["MC_Program", "MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_R
 violated_by = ["ServeUnstarted"]
 status = "checked"
 
-# The guarantees the data plane's model assumes of convergence (specs/kv-data-plane.md §5).
+# The guarantees the data plane's model assumes of convergence
+# (tools/verification/data-plane/README.md).
 
 [[property]]
 id = "E1"

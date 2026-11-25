@@ -1,6 +1,6 @@
 ------------------------------ MODULE Contexts ------------------------------
 (***************************************************************************)
-(* The design model of the context layer of specs/design.md §6.2 to §6.4:  *)
+(* The design model of the context layer (`core/src/contexts/`):           *)
 (* the base's operations on the contexts a model declares, stated over the *)
 (* positions of each request.                                              *)
 (*                                                                         *)
