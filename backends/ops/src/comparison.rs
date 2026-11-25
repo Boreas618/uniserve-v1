@@ -53,7 +53,7 @@ const PENDING_PAIRS: u64 = 4096;
 
 /// The bytes at the start of a comparison's region its pending differences take
 /// ([`PENDING_PAIRS`]); a call's shadow outputs are carved after them.
-const DIFFERENCES_AREA: u64 = DIFFERENCE_BYTES * PENDING_PAIRS;
+pub(crate) const DIFFERENCES_AREA: u64 = DIFFERENCE_BYTES * PENDING_PAIRS;
 
 /// Per-forward comparison state shared across every compared call in one paired forward.
 ///
