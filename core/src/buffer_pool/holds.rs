@@ -120,6 +120,7 @@ impl BufferPool {
             self.reclaim(blocks[i]);
             i = i + 1;
         }
+        self.return_due();
         true
     }
 }

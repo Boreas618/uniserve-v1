@@ -70,8 +70,9 @@ struct Served {
     queue: QueueId,
     pair: QueuePair,
     executor: FakeExecutor,
-    /// Per group of the scheduler, its id and the register of its `completed` word.
-    completed: Vec<(GroupId, usize)>,
+    /// Per group of the scheduler, its id, the register of its `completed` word and the value
+    /// the pool was last given.
+    completed: Vec<(GroupId, usize, u64)>,
     /// Completion records that found no room, in order.
     pending: VecDeque<Vec<u8>>,
 }
@@ -206,7 +207,7 @@ impl InProcessPool {
                 completed: groups
                     .iter()
                     .zip(0..)
-                    .map(|(group, at)| (*group, at))
+                    .map(|(group, at)| (*group, at, 0))
                     .collect(),
                 pending: VecDeque::new(),
             });
@@ -240,13 +241,17 @@ impl InProcessPool {
         }
         self.turns += 1;
 
-        // 1. The groups' `completed` words, as the fakes' ended batches state them.
-        for served in &self.queues {
-            for &(group, register) in &served.completed {
-                let word = served.pair.register(register);
-                word.store(served.executor.completed(group), Ordering::Release);
-                self.pool
-                    .advance(served.queue.0, group, word.load(Ordering::Acquire));
+        // 1. The groups' `completed` words, as the fakes' ended batches state them; as the
+        //    Storage Server does, the pool is given a word only when it moved.
+        for served in &mut self.queues {
+            for (group, register, last) in &mut served.completed {
+                let word = served.pair.register(*register);
+                word.store(served.executor.completed(*group), Ordering::Release);
+                let completed = word.load(Ordering::Acquire);
+                if completed != *last {
+                    *last = completed;
+                    self.pool.advance(served.queue.0, *group, completed);
+                }
             }
         }
 

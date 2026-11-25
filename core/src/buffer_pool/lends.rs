@@ -636,6 +636,7 @@ impl BufferPool {
             k = k + 1;
         }
         self.sweep();
+        self.return_due();
         true
     }
 

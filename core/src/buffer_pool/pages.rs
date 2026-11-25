@@ -19,6 +19,7 @@
 //! | an answer made by consuming [`Allocate`] or [`Migrate`], a move's end by consuming [`Move`] | the ledger's own [`arena::Allocate::answer`], [`arena::Migrate::answer`], [`arena::Move::finished`] |
 //! | the drop of a paged block's last reference ([`BufferPool::reclaim`]) | [`arena::Input::Release`] of its pages, its readers having ended |
 //! | `Advance` of any group | [`arena::Input::Advance`] to every ledger: a shared page's readers may be of another session |
+//! | the end of an input that gives up pages (a request, a tick, a task's end, a borrow's end, a roll-back) | [`arena::Input::Advance`] of the pool's first group's word again ([`BufferPool::return_due`]): the pages given up under stamps already reached return to the allocator before the next input |
 //! | `Instance` | [`arena::Input::Instance`] to the ledger the queue pair holds the lease of |
 //! | `Resize` | [`arena::Input::Resize`], with the arena region's units, from the lessee alone |
 //!
@@ -1631,7 +1632,7 @@ impl BufferPool {
 
     /// Gives up the pages of paged block `block` to its ledger: its last reference is gone, and
     /// every step that may read it ended (the pool waited for their stamps), so its bytes are
-    /// due at the ledger's next `Advance`.
+    /// due at once; the input that gave them up returns them ([`Self::return_due`]).
     pub(crate) fn release_pages(&mut self, paged: Option<Paged>)
         requires
             old(self).inv(),
@@ -1711,6 +1712,33 @@ impl BufferPool {
             k = k + 1;
         }
         self.retire_ledgers(None);
+    }
+
+    /// Returns to their allocators the retired bytes no step can read any more: every ledger
+    /// reads the word of the pool's first group again, which raises no word (a word of 0 a
+    /// ledger does not hold yet is no batch's end) and returns each retirement whose readers are
+    /// all reached.
+    ///
+    /// A handler that gives up a block's last reference (a release, an eviction, a detach, a
+    /// lend whose lease passes) retires its pages under stamps already reached
+    /// ([`Self::release_pages`]), so they are due at once. A ledger returns them only on an
+    /// `Advance`, and the backend delivers one only when a `completed` word moves: without this
+    /// they would wait for the next batch to end, which a request alone and short of room, whose
+    /// step waits for those very pages, never starts.
+    pub(crate) fn return_due(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        if self.groups.len() > 0 {
+            let (client, group) = *self.groups.key_at(0);
+            let completed = self.groups.val_at(0).completed;
+            self.advance_ledgers(client, group, completed);
+        }
     }
 
     /// The ledgers that leave: of a closed session, or of `client` as its session closes, each

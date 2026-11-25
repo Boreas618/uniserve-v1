@@ -2596,6 +2596,7 @@ impl BufferPool {
                 let _ = self.trial.remove_at(idx);
             }
             self.sweep();
+            self.return_due();
         }
     }
 }
