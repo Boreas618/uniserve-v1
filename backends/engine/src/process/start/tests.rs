@@ -38,13 +38,12 @@ use testkit::serving::{DEPLOYMENT, StorageServer, launch};
 /// the engines of a case.
 const READER: u64 = 9;
 
-/// The host pools of the serving epoch and of a target of its layout that halves them
-/// (`kv_cache_config.host_gib`). A meta start numbers its KV planes at their fewest units
-/// whatever `kv_cache_config.arena_bytes` states, so the host pools are what such a target sizes
-/// apart from the serving epoch there; the regions of either size are resized alike
+/// The device arena of the serving epoch and of a target of its layout that halves it
+/// (`kv_cache_config.arena_bytes`): the size the two epochs' sessions state of the KV region they
+/// share, which each resizes the region to once it is promoted
 /// (`crate::process::epoch::grow_regions`).
-const SERVING_HOST_GIB: u64 = 2;
-const TARGET_HOST_GIB: u64 = 1;
+const SERVING_ARENA_BYTES: u64 = 64 << 20;
+const TARGET_ARENA_BYTES: u64 = 32 << 20;
 
 /// The Storage Server launch of `launch`'s engine, whose Storage Server is `server`.
 fn storage_launch(server: &StorageServer, launch: &EngineArgs) -> StorageLaunch {
@@ -156,15 +155,15 @@ fn held(server: &StorageServer, open: &Open, names: &BTreeSet<String>) -> BTreeM
     held
 }
 
-/// The parts of an update of the host pools' size (`kv_cache_config.host_gib`) over the
-/// fixture's layout, at `server`: the serving engine of epoch 1, of [`SERVING_HOST_GIB`], started
-/// with its admission open; the launch of the target of epoch 2, of the same layout, which states
-/// [`TARGET_HOST_GIB`] and parks (it succeeds epoch 1); and the layout of the reader's sessions,
-/// the serving epoch's.
+/// The parts of an update of the device arena's size (`kv_cache_config.arena_bytes`) over the
+/// fixture's layout, at `server`: the serving engine of epoch 1, of [`SERVING_ARENA_BYTES`],
+/// started with its admission open; the launch of the target of epoch 2, of the same layout,
+/// which states [`TARGET_ARENA_BYTES`] and parks (it succeeds epoch 1); and the layout of the
+/// reader's sessions, the serving epoch's.
 fn update(server: &StorageServer) -> (Engine, EngineArgs, Open) {
     let mut serving = launch();
     serving.engine_config.device.device = proto::config::DeviceKind::Meta;
-    serving.engine_config.kv_cache.host_gib = NonZeroU64::new(SERVING_HOST_GIB);
+    serving.engine_config.kv_cache.arena_bytes = NonZeroU64::new(SERVING_ARENA_BYTES);
 
     let mut target = serving.clone();
     target.epoch = 2;
@@ -172,7 +171,7 @@ fn update(server: &StorageServer) -> (Engine, EngineArgs, Open) {
     target.predecessor = Some(proto::request::wire::Predecessor {
         epoch: serving.epoch,
     });
-    target.engine_config.kv_cache.host_gib = NonZeroU64::new(TARGET_HOST_GIB);
+    target.engine_config.kv_cache.arena_bytes = NonZeroU64::new(TARGET_ARENA_BYTES);
 
     let mut reader = serving.clone();
     reader.epoch = READER;
@@ -185,8 +184,8 @@ fn update(server: &StorageServer) -> (Engine, EngineArgs, Open) {
 }
 
 /// The names of the regions both engines' sessions name, which the buffer pool holds once for
-/// both: the region of the KV planes and the host pools among them, the target stating half the
-/// serving engine's units of each host pool.
+/// both: the device arena of the KV cache among them, the target stating half the serving
+/// engine's units of it.
 fn shared(serving: &Engine, target: &Engine) -> BTreeSet<String> {
     let (theirs, ours) = (stated(serving), stated(target));
     let shared: BTreeSet<String> = theirs
@@ -199,17 +198,7 @@ fn shared(serving: &Engine, target: &Engine) -> BTreeSet<String> {
     let (open, _) = head.session().unwrap();
     let kv = &open.regions[kv_regions(open)[0]].name;
     assert!(shared.contains(kv), "{shared:?}");
-    let pools: Vec<&String> = open
-        .regions
-        .iter()
-        .filter(|region| region.tier == Medium::Host)
-        .map(|region| &region.name)
-        .collect();
-    assert!(!pools.is_empty(), "the launch keeps a host tier");
-    for pool in pools {
-        assert!(shared.contains(pool), "{shared:?}");
-        assert_eq!(ours[pool], theirs[pool] / 2, "{pool}");
-    }
+    assert_eq!(ours[kv], theirs[kv] / 2, "{kv}");
     shared
 }
 
@@ -222,7 +211,7 @@ fn stated_of(engine: &Engine, names: &BTreeSet<String>) -> BTreeMap<String, u32>
 }
 
 /// The cache's size is no layout: a target of the serving epoch's layout that states half its
-/// host pools names the regions the serving engine's session names, and its start parks it with
+/// arena names the regions the serving engine's session names, and its start parks it with
 /// every region the two share at the serving epoch's size, so the serving epoch keeps its
 /// capacity while the target prepares. Its promotion resizes them to its own sizes, and a commit,
 /// which drains the serving engine beside it and ends it, keeps them.

@@ -1044,8 +1044,11 @@ fn load_rank(
         } => (storage, kernels, room),
         Backing::Meta { .. } => {
             // The meta device allocates nothing, so each unit is one segment of it: its arena is
-            // the fewest units it serves with.
-            let units = least;
+            // the arena the deployment states (`kv_cache_config.arena_bytes`), at least the
+            // fewest units it serves with, or those fewest units when it states none.
+            let units = model_runner
+                .arena_capacity(META_UNIT)
+                .map_or(least, |stated| stated.max(least));
             return Ok(LoadedRank {
                 model_runner,
                 client: None,
