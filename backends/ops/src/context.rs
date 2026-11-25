@@ -530,6 +530,17 @@ impl Group {
         })
     }
 
+    /// Makes `count` streams of `device` at the priority of a group's side stream and leaves them
+    /// idle ([`Stream::reserve`]): the side streams of groups made beside serving later
+    /// ([`Group::beside`]) reuse them.
+    ///
+    /// # Errors
+    ///
+    /// When a stream cannot be created.
+    pub fn reserve_side_streams(device: platform::DeviceId, count: usize) -> Result<()> {
+        Ok(Stream::reserve(device, SIDE_PRIORITY, count)?)
+    }
+
     /// Attaches a lock-free intra-process pre-launch step barrier to align local ranks before
     /// `cuGraphLaunch`.
     #[must_use]

@@ -506,8 +506,12 @@ impl Thread {
                 self.rollback(number)?;
                 Ok(done)
             }
-            Job::Control { operation, .. } => {
-                self.settle()?;
+            Job::Control {
+                operation, quiesce, ..
+            } => {
+                if quiesce {
+                    self.settle()?;
+                }
                 operation(&mut self.runners)?;
                 Ok(done)
             }
