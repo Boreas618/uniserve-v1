@@ -22,10 +22,11 @@
 //!
 //! The session is the unit a process ends as. A process ends when the daemon stops it, when the
 //! connection that asked for it closes, or by itself; in every case the daemon reports its exit
-//! only once nothing of its session remains: it sends the session's groups `SIGTERM`, then
-//! `SIGKILL` after [`TERMINATE_GRACE`] or as soon as the engine itself exited, and reaps the
-//! engine, whose unreaped process keeps its id (and with it the session's) from being reused, only
-//! once no other process of the session is left. None of this blocks: the service thread observes
+//! only once nothing of its session still runs (a member that exited and waits for its own
+//! parent, perhaps outside the session, to reap it no longer counts: `service::session::members`):
+//! it sends the session's groups `SIGTERM`, then `SIGKILL` after [`TERMINATE_GRACE`] or as soon as
+//! the engine itself exited, and reaps the engine, whose unreaped process keeps its id (and with it
+//! the session's) from being reused, only once no other process of the session runs. None of this blocks: the service thread observes
 //! the engine's exit through its pidfd and looks at its session again every [`ENDING_POLL`]. A
 //! stop is replied to once every process it ended was reaped, naming each (`Stopped::exited`), or
 //! after [`STOP_BOUND`] with the ones still alive named in its error: a process in uninterruptible
@@ -645,6 +646,22 @@ impl Supervisor {
                 processes = self.ending.len(),
                 "processes did not end within the bound as their daemon ended"
             );
+        }
+        // A process that exited but stays unreaped, its session held by a member that does not
+        // end, still leaves the NCCL files it stated to no one once this daemon is gone: they are
+        // removed now, each only while no process maps it.
+        for ending in &mut self.ending {
+            if ending.child.has_exited().unwrap_or(false) {
+                let removed = ending.child.release_shared_memory();
+                if !removed.is_empty() {
+                    tracing::info!(
+                        group = %ending.key.group,
+                        rank = ending.key.rank,
+                        ?removed,
+                        "removed the NCCL shared memory of a process left unreaped"
+                    );
+                }
+            }
         }
     }
 
@@ -1742,6 +1759,73 @@ mod tests {
             "the daemon left the killed process's {}",
             segment.display()
         );
+    }
+
+    /// A process whose session holds a member that exited and that its own parent, outside the
+    /// session, never reaps (a profiler's launcher that adopted the session's orphans) is reaped
+    /// and reported once it ended, and the NCCL files it stated are removed: the zombie, which
+    /// runs nothing, does not keep the session from ending.
+    #[test]
+    fn a_session_held_only_by_a_zombie_of_another_parent_ends_with_its_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut supervisor = supervisor(dir.path());
+        let outsider = dir.path().join("outsider");
+        let segment = PathBuf::from(format!(
+            "/dev/shm/nccl-evoserve-zombie-{}",
+            std::process::id()
+        ));
+        // The process states a file, and starts a shell that forks a member which exits half a
+        // second later, and meanwhile leaves the session (`setsid`, the shell leading no group)
+        // as a program that never waits: the member, which the shell could not reap before it
+        // ended, stays a zombie of the session whose parent lives outside it.
+        let command = format!(
+            "printf 'x' > {segment}; echo {segment} > /proc/self/fd/${variable}; \
+             sh -c 'sleep 0.5 & echo $$ > {outsider}; exec setsid sleep 60' & exec sleep 60",
+            segment = segment.display(),
+            variable = ::service::shared_memory::VARIABLE,
+            outsider = outsider.display(),
+        );
+        let engine = supervise(
+            &mut supervisor,
+            Command::new("sh").args(["-c", &command]),
+            7,
+            5,
+        );
+        let parent = written_pid(&outsider);
+
+        // The zombie: a member of the process's session, exited, whose parent is the outsider.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let zombie = loop {
+            let found = std::fs::read_dir("/proc").unwrap().find_map(|entry| {
+                let stat = std::fs::read_to_string(entry.ok()?.path().join("stat")).ok()?;
+                let fields: Vec<&str> = stat.rsplit_once(") ")?.1.split(' ').collect();
+                let held = fields.first() == Some(&"Z")
+                    && fields.get(1) == Some(&parent.to_string().as_str())
+                    && fields.get(3) == Some(&engine.to_string().as_str());
+                held.then_some(())
+            });
+            if found.is_some() {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(5)), 1);
+        let exits = exits_within(&mut supervisor, Duration::from_secs(30));
+        let left = segment.exists();
+        // SAFETY: ends the outsider this test's process started, by the id it wrote; its zombie
+        // child is reaped by whoever adopts it.
+        unsafe { libc::kill(parent, libc::SIGKILL) };
+        let _ = std::fs::remove_file(&segment);
+        assert!(
+            zombie,
+            "no zombie of another parent held the process's session"
+        );
+        assert_eq!(exits.len(), 1, "the process was not reported: {exits:?}");
+        assert!(!left, "the daemon left the process's {}", segment.display());
     }
 
     /// A stop of a launch this node does not supervise is replied to at once, naming no process

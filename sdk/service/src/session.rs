@@ -3,7 +3,7 @@
 //! A supervised process (an engine) leads a session of its own, and every process it starts stays
 //! in that session, including one that leads a process group of its own (a compile job): signalling
 //! the leader's process group alone leaves those groups running. [`signal`] reaches every process
-//! group of the session, and [`members`] names what remains of it, which is what a supervisor
+//! group of the session, and [`members`] names what still runs of it, which is what a supervisor
 //! waits on before it counts the session as ended.
 //!
 //! A session is named by its leader's process id. The id names the session only while the leader
@@ -20,8 +20,15 @@ pub struct Member {
     pub group: libc::pid_t,
 }
 
-/// Every process of the session `leader` leads but `leader` itself, as `/proc` states them now.
-/// Empty when `/proc` cannot be read or the session holds the leader alone.
+/// Every process of the session `leader` leads but `leader` itself that has not exited, as
+/// `/proc` states them now. Empty when `/proc` cannot be read or the session holds the leader
+/// alone.
+///
+/// A member that exited but is not reaped yet (a zombie) is not one: it runs nothing and holds
+/// nothing of the host but its id, and only its parent reaps it, which need not be in the
+/// session or be anyone the caller can wait for (a profiler's launcher that adopted the
+/// session's orphans as their subreaper and never reaps them). Counting it would keep the
+/// session from ending for as long as that parent lives.
 #[must_use]
 pub fn members(leader: libc::pid_t) -> Vec<Member> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -38,9 +45,11 @@ pub fn members(leader: libc::pid_t) -> Vec<Member> {
             // session (proc(5)); the name may hold spaces and parentheses, so it is cut at the
             // last ") ".
             let mut fields = stat.rsplit_once(") ")?.1.split(' ');
-            let group: libc::pid_t = fields.nth(2)?.parse().ok()?;
+            // `Z` is a zombie, `X` a process being reaped: neither runs again.
+            let exited = matches!(fields.next()?, "Z" | "X");
+            let group: libc::pid_t = fields.nth(1)?.parse().ok()?;
             let session: libc::pid_t = fields.next()?.parse().ok()?;
-            (session == leader).then_some(Member { pid, group })
+            (session == leader && !exited).then_some(Member { pid, group })
         })
         .collect()
 }
