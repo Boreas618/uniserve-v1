@@ -1855,6 +1855,13 @@ impl<K, V> DenseMap<K, V> {
     }
 }
 
+impl<T> FifoQueue<T> {
+    /// Iterates over the queued values from the front.
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.slots[self.head.min(self.slots.len())..].iter().flatten()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1906,12 +1913,5 @@ mod tests {
                 assert_eq!(m.get(&i), None);
             }
         }
-    }
-}
-
-impl<T> FifoQueue<T> {
-    /// Iterates over the queued values from the front.
-    pub fn iter(&self) -> impl Iterator<Item = &T> {
-        self.slots[self.head.min(self.slots.len())..].iter().flatten()
     }
 }

@@ -24,7 +24,7 @@ use crate::server::{
     PEER_SECRET, Running, engine_head, host, key, memfd, peer_head, publish, scope, server_error,
     tensor, whole, worker,
 };
-use crate::sessions::{KV, PREFILL, Scheduler, attach, handoff_ranks, layout};
+use crate::sessions::{PREFILL, Scheduler, attach, handoff_ranks, layout};
 use crate::transfer::{Gpus, serving, span, tensor_region, transfer_pid};
 
 /// A head of the deployment of another host, as a buffer pool's helper connects.
@@ -330,6 +330,9 @@ fn a_borrow_whose_connection_closes_mid_read_keeps_its_blocks_until_the_read_is_
     // Owner 1 lends two units for a lease that passes within the test.
     attach(prefill, 1, PREFILL);
     assert!(allocates(prefill, 1, 2));
+    // The step that writes them ends before they are lent: no batch reads them once the lend
+    // passes.
+    prefill.complete_batches(0, 1);
     let lease = Duration::from_millis(300);
     let lend = Request::Lend {
         owner: OwnerId(1),
@@ -358,6 +361,10 @@ fn a_borrow_whose_connection_closes_mid_read_keeps_its_blocks_until_the_read_is_
 
     // The lease passes, which ends the lend: the borrowed units stay held.
     std::thread::sleep(lease * 2);
+    // The prefill group keeps completing batches: bytes a release left are free once a batch
+    // completes after it, so only the borrow can still hold them.
+    let mut completed = 2;
+    prefill.complete_batches(0, completed);
     attach(prefill, 3, PREFILL);
     let all_but_one = units - 1;
     let held = !allocates(prefill, 3, all_but_one);
@@ -376,5 +383,7 @@ fn a_borrow_whose_connection_closes_mid_read_keeps_its_blocks_until_the_read_is_
             "the borrowed units were never released"
         );
         std::thread::sleep(Duration::from_millis(20));
+        completed += 1;
+        prefill.complete_batches(0, completed);
     }
 }

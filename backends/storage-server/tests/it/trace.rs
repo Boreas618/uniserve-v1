@@ -25,9 +25,11 @@ fn a_recorded_run_replays_with_every_completion_equal_and_an_altered_one_is_caug
     let (inputs, completions) = files(&host_directory(&trace), "model");
 
     // Every request the scenario submitted on its two schedulers' queue pairs is an input of the
-    // trace: seven asked or submitted and one written to the queue pair by hand.
+    // trace: seven asked or submitted, one written to the queue pair by hand, and the prefill
+    // allocator's three answers (the grow's `allocate`, and the `migrate` each of the prefill
+    // group's two advances asks).
     let (replayed, requests) = replay(&inputs, None).unwrap();
-    assert_eq!(requests, 8, "{replayed} inputs replayed");
+    assert_eq!(requests, 11, "{replayed} inputs replayed");
 
     // The first scheduler's first response, its owner's slot row, altered.
     let record = |slot| {
