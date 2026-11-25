@@ -171,6 +171,16 @@ pub struct Scheduler {
     blocks: Blocks,
     /// The reclaims the machine granted so far.
     granted: u64,
+    /// The keys of granted reclaims the buffer pool kept: a block a request just released stays
+    /// retained in the pool until the batches its `Release` was stamped behind complete, and an
+    /// `Evict` that reaches the pool before then leaves the key cached. The machine has forgotten
+    /// these blocks, so the scheduler evicts them again once its batches advance
+    /// ([`Scheduler::evict_kept`]); otherwise their pages stay out of every grow.
+    kept: Vec<storage::Key>,
+    /// Whether the kept keys were asked again while no batch was in flight since the last batch
+    /// completed: one such asking covers a pool turn that read the eviction before the groups'
+    /// last completed words; a key kept after it waits for the next completed batch.
+    kept_asked_idle: bool,
     /// The context class of each of the model's contexts, by the context's index in the
     /// machine's declarations.
     contexts: Vec<u8>,
@@ -446,6 +456,8 @@ impl Scheduler {
             publishing: Vec::new(),
             blocks: Blocks::default(),
             granted: 0,
+            kept: Vec::new(),
+            kept_asked_idle: false,
             contexts,
             overwritten,
             windows,
