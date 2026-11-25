@@ -973,3 +973,102 @@ fn a_grow_item_grows_each_context_class_to_its_own_reach() {
     assert_eq!(fixture.response(twice), refused(Cause::Class));
     assert_eq!(fixture.free(arena), free);
 }
+
+/// A `Grow` item places an overwritten context's live page and the checkpoint its reach names,
+/// each only where the owner holds none, as required pages of the item's set: the `Commit` of the
+/// checkpoint the step wrote finds its block, and an item that reaches a checkpoint the owner
+/// holds places nothing more.
+#[test]
+fn a_grow_item_places_the_checkpoint_an_overwritten_context_s_reach_names() {
+    let mut fixture = Fixture::new();
+
+    // A session whose products are an overwritten context (a recurrent state), in the same arena
+    // as its KV.
+    fixture.pool.grant(8, 0, 1 << 20);
+    let arena = fixture.pool.open_region(
+        "units of two contexts",
+        Medium::Device,
+        8,
+        (PAGE, PAGE),
+        0,
+        9,
+        9,
+    );
+    let (mut classes, trajectory) = classes();
+    classes[PRODUCT as usize].context = Some(Context::Overwritten);
+    classes[PRODUCT as usize].pages = vec![(PAGE, PAGE)];
+    let regions = vec![vec![arena], Vec::new(), vec![arena], Vec::new()];
+    fixture.pool.open(
+        2,
+        2,
+        false,
+        (classes, trajectory),
+        vec![(GroupId(0), group(0, 2, regions, Memories::one(0)))],
+    );
+    fixture.arena((2, 0), arena, 8);
+
+    let queue = (2, 0);
+    let owner = OwnerId(1);
+    let attach = fixture.submit(
+        queue,
+        Request::Attach {
+            owner,
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(
+        fixture.response(attach),
+        Some(Completion::Attached { .. })
+    ));
+    let grow = |stamp, reaches: Vec<(u8, u32)>| Request::Grow {
+        group: GroupId(0),
+        stamp,
+        items: vec![(owner, reaches)],
+    };
+    // The furthest appended reach and the `(class, position)` of each block a `Place` states.
+    let placed = |completion: Option<Completion>| match completion {
+        Some(Completion::Place {
+            through, blocks, ..
+        }) => {
+            let blocks: Vec<(u8, u32)> = blocks.into_iter().map(|(c, at, _)| (c, at)).collect();
+            (through, blocks)
+        }
+        other => panic!("a grow responded {other:?}"),
+    };
+
+    // The first step crosses no block's end: the live page alone.
+    let first = fixture.submit(queue, grow(1, vec![(KV, 1), (PRODUCT, 0)]));
+    assert_eq!(
+        placed(fixture.response(first)),
+        (1, vec![(KV, 0), (PRODUCT, 0)])
+    );
+
+    // The next crosses the end of the third block: the checkpoint after three blocks, at
+    // position 3, beside the live page the owner holds.
+    let second = fixture.submit(queue, grow(2, vec![(KV, 3), (PRODUCT, 3)]));
+    assert_eq!(
+        placed(fixture.response(second)),
+        (3, vec![(KV, 1), (KV, 2), (PRODUCT, 3)])
+    );
+
+    // The checkpoint's commit finds its block.
+    let commit = fixture.submit(
+        queue,
+        Request::Commit {
+            owner,
+            class: PRODUCT,
+            at: 3,
+            key: key(9),
+            tokens: 3,
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(fixture.response(commit), Some(Completion::Committed));
+
+    // A reach of a checkpoint the owner holds places nothing; an item of no appended reach
+    // reaches position 0.
+    let again = fixture.submit(queue, grow(3, vec![(PRODUCT, 3)]));
+    assert_eq!(placed(fixture.response(again)), (0, Vec::new()));
+    let next = fixture.submit(queue, grow(4, vec![(PRODUCT, 4)]));
+    assert_eq!(placed(fixture.response(next)), (0, vec![(PRODUCT, 4)]));
+}
