@@ -13,7 +13,10 @@ every layer's pages at scattered indices of one arena and hold
 - ``kv_write`` and ``kv_write_scaled`` to writing each token's row into its
   layer's page and no byte outside the rows they name;
 - the paged attention programs, decode and prefill, to the attention of each
-  query over its layer's keys and values read through the layer's table.
+  query over its layer's keys and values read through the layer's table;
+- ``_own_slots_kernel``, the base's check of slots a caller states itself, to
+  keeping a token's slot only where its row's table gives its position that
+  slot in a writable block.
 """
 
 from __future__ import annotations
@@ -251,6 +254,79 @@ def test_each_layers_rows_land_in_its_own_pages_and_nowhere_else(
         for slot in slots_of(tables[layer], lengths, counts)
     }
     assert set(flags.nonzero().flatten().tolist()) == written
+
+
+def owned_slots(
+    write: ModuleType,
+    slots: list[int],
+    tables: list[list[int]],
+    writable: list[list[int]],
+    coordinates: tuple[list[int], list[int], list[int]],
+    page: int,
+) -> list[int]:
+    """The slots ``_own_slots_kernel`` keeps of the stated ``slots``, the
+    rows placed by ``coordinates``: their offsets, lengths and queries.
+    """  # noqa: D205
+    offsets, lengths, queries = coordinates
+    rows, width = len(tables), len(tables[0])
+
+    def u32(values: list[int]) -> torch.Tensor:
+        return torch.tensor(values, dtype=torch.int64).to(torch.uint32).cuda()
+
+    owned = u32([0] * len(slots))
+    block = 4
+    write._own_slots_kernel[(math.ceil(len(slots) / block),)](
+        u32(slots),
+        u32([entry for row in tables for entry in row]),
+        u32([bit for row in writable for bit in row]),
+        u32(offsets),
+        u32(lengths),
+        u32(queries),
+        owned,
+        len(slots),
+        rows,
+        width,
+        page,
+        rows.bit_length(),
+        BLOCK=block,
+    )
+    return owned.to(torch.int64).cpu().tolist()
+
+
+def test_a_stated_slot_is_kept_only_where_its_rows_table_gives_it(
+    write: ModuleType,
+) -> None:
+    # Pages of four positions; row 0 may write its second block alone (its
+    # first is shared), row 1 all three, row 2 its first; NONE is no page.
+    tables = [[10, 11, NONE], [20, 21, 22], [30, NONE, NONE]]
+    writable = [[0, 1, 0], [1, 1, 1], [1, 0, 0]]
+
+    # A packed step: row 0 holds positions 4 and 5, row 1 positions 6 to 8,
+    # row 2 position 0 and a padding token past its one query.
+    packed = ([0, 2, 5, 7], [6, 9, 1], [2, 3, 1])
+    stated = [44, 86, 86, 84, 88, 120, 121]
+    assert owned_slots(write, stated, tables, writable, packed, 4) == [
+        44,  # row 0's own slot of position 4
+        NONE,  # row 1's slot, stated for row 0's position 5
+        86,  # row 1's own slot of position 6
+        NONE,  # the right block at another position's offset
+        88,  # row 1's own slot of position 8, in its third block
+        120,  # row 2's own slot of position 0
+        NONE,  # a padding token past row 2's queries
+    ]
+
+    # A drafter's chain step, one token a row at the position after its
+    # lengths: row 0's position 0 lies in its shared block, row 1's position
+    # 9 in its third block, row 2's position 12 past its table.
+    chain = ([0, 1, 2, 3], [1, 10, 13], [1, 1, 1])
+    assert owned_slots(write, [40, 89, 120], tables, writable, chain, 4) == [
+        NONE,
+        89,
+        NONE,
+    ]
+    # A token that states no slot writes none.
+    unstated = [NONE] * 3
+    assert owned_slots(write, unstated, tables, writable, chain, 4) == unstated
 
 
 def test_a_quantized_write_scales_each_page_and_touches_no_other_byte(

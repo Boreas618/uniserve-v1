@@ -189,6 +189,8 @@ impl GatedAttention {
             past,
             present,
             layer,
+            lengths: coords.lengths,
+            offsets: coords.offsets,
             queries: coords.queries,
             slots: coords.slots,
             span: coords.span,
