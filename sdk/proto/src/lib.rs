@@ -86,7 +86,7 @@ pub mod process {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, LEASES);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, TARGET_LOST);
 
 // NAME-PENDING: `FETCH`.
 /// The version of the engine interface in which the handler of an admin request reads the
@@ -188,6 +188,15 @@ pub const TRIAL_SERIES: u32 = 30;
 /// last heard it, and a stop of them is replied to as their end then. The launches of a member
 /// whose connection agreed on an earlier version stay in doubt for as long as the leader serves.
 pub const LEASES: u32 = 31;
+
+// NAME-PENDING: `TARGET_LOST`.
+/// The version of the engine interface in which the leader daemon asks an engine's controllers
+/// what a target engine lost once an epoch update's switch began makes of the update
+/// (`ReadTargetLost`, answered by `TargetLostStated`: `evoserve::controller::TargetLost`), as it
+/// applies the update, and the updater starts a lost target again only when they state
+/// `Relaunch`. An engine whose connection agreed on an earlier version is not asked, and a lost
+/// target rolls its update back.
+pub const TARGET_LOST: u32 = 32;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the

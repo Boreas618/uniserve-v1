@@ -432,6 +432,11 @@ message EngineCommand {
     // with `FormattedEvents`. Sent on a connection whose agreed version is
     // `proto::JOBS` or later.
     FormatJob format_job = 40;
+    // Ask the registered wasm `Controller` packages what a target engine lost
+    // once an epoch update's switch began makes of the update
+    // (`Controller::target_lost`); responded with `TargetLostStated`. Sent on
+    // a connection whose agreed version is `proto::TARGET_LOST` or later.
+    ReadTargetLost read_target_lost = 41;
   }
 }
 
@@ -929,6 +934,7 @@ message Operated {
     // `HandleBytes`' handler waits for the next rows of a cursor.
     // NAME-PENDING: `fetch`.
     Fetch fetch = 18;
+    TargetLostStated target_lost_stated = 19;
   }
 }
 
@@ -954,6 +960,28 @@ message TuneControllers {
   // `controller::events()` returns. A call that lends events asks every
   // controller.
   repeated ControllerEvent events = 6;
+}
+
+// Ask what a target engine lost once an epoch update's switch began makes of
+// the update, as the engine's registered controllers state it.
+message ReadTargetLost {
+  uint64 id = 1;
+}
+
+// What a target engine lost once an epoch update's switch began makes of the
+// update (`evoserve::controller::TargetLost`).
+enum TargetLost {
+  // The update rolls back at once: the previous epoch serves again without
+  // waiting for any start of the lost engine.
+  TARGET_LOST_ROLLBACK = 0;
+  // The lost engine is started again in its place and the update goes on.
+  TARGET_LOST_RELAUNCH = 1;
+}
+
+// What the registered controllers state of a lost target: `RELAUNCH` when at
+// least one states it and none states `ROLLBACK`, else `ROLLBACK`.
+message TargetLostStated {
+  TargetLost target_lost = 1;
 }
 
 // One lifecycle event lent to controllers (`evoserve::controller::Event`).

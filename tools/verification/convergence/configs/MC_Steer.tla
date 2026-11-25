@@ -3,9 +3,10 @@
 (* the new requests at first: the serving engine (launch 1, epoch 1,       *)
 (* layout A) serves the rest beside the target (launch 9, epoch 2, layout  *)
 (* B) through the trial, until the operator or a controller sets the share *)
-(* whole, or a commit does, and it drains. The target may be lost on       *)
-(* trial and is then started again in its place (launch 22), or its start  *)
-(* fails, which rolls the trial back. One request.                         *)
+(* whole, or a commit does, and it drains. The plan relaunches lost        *)
+(* targets: the target may be lost on trial and is then started again in   *)
+(* its place (launch 22), or its start fails, which rolls the trial back.  *)
+(* One request.                                                            *)
 EXTENDS ConvergenceWitness
 
 MC_Plan == << [k |-> "apply", n |-> 1, form |-> "epoch", digest |-> "target", se |-> 1,
@@ -15,7 +16,7 @@ MC_Plan == << [k |-> "apply", n |-> 1, form |-> "epoch", digest |-> "target", se
                launches |-> << [launch |-> 9, host |-> 1, head |-> 9, layout |-> "B", epoch |-> 2,
                                 scopes |-> {"model/0"}] >>,
                keeps |-> "parked", recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {"B"},
-               share |-> 500,
+               share |-> 500, relaunch |-> TRUE,
                bystanders |-> << >>, source |-> FALSE, standbys |-> << >>, replicas |-> << >>,
                rhosts |-> << >>] >>
 MC_Info == (1 :> [host |-> 1, head |-> 1, epoch |-> 1, replica |-> 1, layout |-> "A", kind |-> "node"])

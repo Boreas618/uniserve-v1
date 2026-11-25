@@ -1500,11 +1500,12 @@ def test_a_part_share_splits_new_requests_and_its_lost_target_serves_again(
     """An epoch update whose target takes half of the new requests at first.
 
     The target serves as a replica of its own beside the replica it
-    replaces, and the new requests alternate between the two. The trial
-    controller reads the loss of the target's main process: registered by
-    the deployment's root package with ``target_lost: Relaunch``
-    (``tests/deployments/trial-relaunch``), it lets the trial go on with the
-    target started again in its place, which serves its share again. A
+    replaces, and the new requests alternate between the two. The serving
+    trial controller, registered by the deployment's root package with
+    ``target_lost: Relaunch`` (``tests/deployments/trial-relaunch``), states
+    that a lost target goes on: the loss of the target's main process starts
+    it again in its place while the trial goes on, and it serves its share
+    again. A
     command that changes the share alone steers the update in flight rather
     than starting another: every new request then goes to the target, the
     previous epoch drains, and both commands end with the update's revision

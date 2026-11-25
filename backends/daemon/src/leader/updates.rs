@@ -1222,6 +1222,36 @@ impl Leader {
             }
         }
 
+        // What a target lost once the switch began makes of the update is the serving engine's
+        // controllers' statement (`Controller::target_lost`), read now: at the loss no package
+        // code can run, the target's engine being gone and the previous epoch possibly stopped.
+        let relaunch = match moved
+            .iter()
+            .find_map(|index| replicas.get(*index).and_then(|replica| replica.client()))
+        {
+            Some(client) => match client.operate(EngineOp::ReadTargetLost).await {
+                Ok(EngineReply::TargetLostStated(stated)) => {
+                    stated == proto::request::wire::TargetLost::Relaunch
+                }
+                Ok(other) => {
+                    warn!(
+                        ?other,
+                        "the controllers answered what a lost target makes otherwise"
+                    );
+                    false
+                }
+                Err(error) => {
+                    warn!(
+                        %error,
+                        "the controllers did not state what a lost target makes of the update: \
+                         a lost target rolls it back"
+                    );
+                    false
+                }
+            },
+            None => false,
+        };
+
         let update = Update::epoch(
             number,
             next.clone(),
@@ -1238,6 +1268,7 @@ impl Leader {
                 drain: Duration::from_secs_f64(options.drain_s),
                 complete: processes_otherwise,
                 share: share_thousandths(options.share),
+                relaunch,
                 target_layouts,
                 bystanders,
             },
@@ -2134,14 +2165,8 @@ impl Replicas {
         while phase.is_some_and(|phase| !phase.ended()) {
             if phase == Some(Phase::Trial) && !began {
                 let judged = || observers.iter().take(previous.len());
-                // Both sides name the update, whose events (a target `lost` on its way to the
-                // trial or on it) the trial controller reads by its number.
-                let mut target_opts = controller_options(&config, None);
-                let mut kept_opts = controller_options(&config_before, Some("kept"));
-                for opts in [&mut target_opts, &mut kept_opts] {
-                    opts.extra
-                        .insert("trial.update".to_owned(), number.to_string());
-                }
+                let target_opts = controller_options(&config, None);
+                let kept_opts = controller_options(&config_before, Some("kept"));
                 let began_trial = updater.begin_trial(|switch| {
                     let baselines = judged()
                         .map(|observer| {

@@ -126,11 +126,11 @@ FAULT_TRIAL: Config = {"update_config": {"trial": "30m"}}
 #: The trial of a case that reads nothing of it: the change commits at once.
 SHORT_TRIAL: Config = {"update_config": {"trial": "1s"}}
 
-#: The failure kind a trial that lost its target's main process states: the
-#: updater starts the process again in its place, and the trial controller
-#: rolls the trial back (``update_config.rollback.target_lost`` =
-#: ``"rollback"``, its default), a decision.
-TARGET_LOST = "decision"
+#: The failure kinds a trial that lost its target's main process states: the
+#: serving trial controller's ``target_lost`` is ``Rollback`` by default, so
+#: the loss rolls the update back at once, failed by the daemon's observation
+#: of the process's exit or the engine's own report.
+TARGET_LOST = ("process_exit", "process_exit_fault")
 
 #: How long a stream may wait for its next line, in seconds (scaled): across
 #: a switch, until the target serves the migrated request.
@@ -383,16 +383,16 @@ def _committed(trial: Trial) -> dict[str, Any]:
 
 
 def _fault(server: Server, trial: Trial) -> dict[str, Any]:
-    """Kill the target's main process on trial, which the trial controller
-    rolls back (:data:`TARGET_LOST`); the update once it rolled back, which
-    the change's response states as its reason (``409``).
+    """Kill the target's main process on trial, which rolls the update back
+    at once (:data:`TARGET_LOST`); the update once it rolled back, which the
+    change's response states as its reason (``409``).
     """  # noqa: D205
     target = admin.serving_engine(server, after=trial.began)["pid"]
     os.kill(target, signal.SIGKILL)
     update = admin.wait_for_log(
         server, "update", after=trial.after, phase="rolled_back"
     ).fields
-    assert update["failure"]["kind"] == TARGET_LOST, update
+    assert update["failure"]["kind"] in TARGET_LOST, update
     response = trial.response.result()
     assert response.code != 0, response.output
     return update

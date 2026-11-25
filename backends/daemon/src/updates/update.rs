@@ -86,6 +86,11 @@ pub(crate) struct EpochSwitch {
     /// The thousandths of new requests the targets take while the previous epoch serves the
     /// rest beside them ([`core::WHOLE`]: every one).
     pub(crate) share: u32,
+    /// Whether a target lost once the switch began is started again in its place
+    /// ([`core::EpochPlan::relaunch`]): what the serving engine's controllers state of a lost
+    /// target (`evoserve::controller::TargetLost::Relaunch`); otherwise the loss rolls the update
+    /// back.
+    pub(crate) relaunch: bool,
     pub(crate) target_layouts: Vec<proto::config::Layout>,
     pub(crate) bystanders: Vec<Node>,
 }
@@ -314,6 +319,7 @@ impl Update {
                     drain_ms: u64::try_from(switch.drain.as_millis()).unwrap_or(u64::MAX),
                     complete: switch.complete,
                     share: switch.share,
+                    relaunch: switch.relaunch,
                     target_layouts,
                     bystanders,
                 };
@@ -749,7 +755,7 @@ pub(crate) fn spec_model_json(spec: &core::UpdateSpec, queued_retire: &[u64]) ->
         "tmods": spec.target_modules,
         "source": spec.has_package_source,
         "te": 0, "launches": [], "keeps": "parked", "recompute": false, "complete": false,
-        "share": core::WHOLE,
+        "share": core::WHOLE, "relaunch": false,
         "tlayouts": [], "retire": sorted(queued_retire), "bystanders": [], "standbys": [],
         "replicas": [], "rhosts": [],
     });
@@ -782,6 +788,7 @@ pub(crate) fn spec_model_json(spec: &core::UpdateSpec, queued_retire: &[u64]) ->
                 ("recompute", json!(plan.recompute)),
                 ("complete", json!(plan.complete)),
                 ("share", json!(plan.share)),
+                ("relaunch", json!(plan.relaunch)),
                 ("tlayouts", json!(sorted(&plan.target_layouts))),
                 (
                     "bystanders",
@@ -831,7 +838,7 @@ pub(crate) fn active_model_json(m: &core::ActiveModel) -> Value {
         "draining": false, "drained": [], "tdraining": false, "tleft": [], "texited": [],
         "prevStopped": false, "prevExited": [], "weightsKept": [], "relaunchDue": [],
         "claimed": false, "keeps": "parked", "recompute": false, "complete": false,
-        "share": core::WHOLE, "tlost": [], "trelaunchDue": [],
+        "share": core::WHOLE, "relaunch": false, "tlost": [], "trelaunchDue": [],
         "tlayouts": [], "retire": [], "bystanders": [],
         "replicas": [], "rhosts": [], "started": [], "rfailed": false,
     });
@@ -889,6 +896,7 @@ pub(crate) fn active_model_json(m: &core::ActiveModel) -> Value {
             ("recompute", json!(ep.recompute)),
             ("complete", json!(ep.complete)),
             ("share", json!(ep.share)),
+            ("relaunch", json!(ep.relaunch)),
             ("tlost", json!(indices_json(&ep.lost))),
             ("trelaunchDue", json!(indices_json(&ep.relaunching))),
             ("tlayouts", json!(sorted(&ep.target_layouts))),

@@ -488,6 +488,33 @@ struct Prepared {
     numerics: Numerics,
 }
 
+/// The engine's controller runtime in `slot`, opened over `builtins` and the deployment's
+/// `package` when it holds none yet (the first `TuneControllers` or `ReadTargetLost`, and the
+/// first after a program swap emptied it).
+///
+/// # Errors
+///
+/// When a module does not build or the runtime does not open.
+fn open_controllers<'slot>(
+    slot: &'slot mut Option<controllers::ControllerHost>,
+    builtins: &proto::config::Package,
+    package: Option<&proto::config::Package>,
+) -> Result<&'slot mut controllers::ControllerHost> {
+    if slot.is_none() {
+        let built = crate::package::module(builtins)
+            .map_err(|error| anyhow::anyhow!("building builtins module: {error}"))?;
+        let pkg = package
+            .map(crate::package::module)
+            .transpose()
+            .map_err(|error| anyhow::anyhow!("building deployment module: {error}"))?;
+        let host =
+            controllers::ControllerHost::open(&built, pkg.as_ref()).map_err(anyhow::Error::msg)?;
+        *slot = Some(host);
+    }
+    slot.as_mut()
+        .ok_or_else(|| anyhow::anyhow!("controller host unavailable"))
+}
+
 /// Runs the main process `launch` describes, until its daemon commands
 /// it down or its epoch fails.
 ///
@@ -2944,6 +2971,31 @@ impl MainProcess {
         self.keep_program(replaced);
     }
 
+    /// `ReadTargetLost`: what the registered wasm `Controller` packages state of a target lost
+    /// once an epoch update's switch began (`Controller::target_lost`), responding with
+    /// `TargetLostStated`.
+    fn read_target_lost(&mut self, front: usize, id: u64) {
+        let builtins = self.options.builtins.clone();
+        let package = self.options.package.clone();
+        let slot = Arc::clone(&self.controller);
+        self.work(Box::new(move || {
+            let result = (|| -> Result<Option<wire::operated::Reports>> {
+                let mut guard = service::lock(&slot);
+                let host = open_controllers(&mut guard, &builtins, package.as_ref())?;
+                let target_lost = match host.target_lost() {
+                    evoserve::controller::TargetLost::Rollback => wire::TargetLost::Rollback,
+                    evoserve::controller::TargetLost::Relaunch => wire::TargetLost::Relaunch,
+                };
+                Ok(Some(wire::operated::Reports::TargetLostStated(
+                    wire::TargetLostStated {
+                        target_lost: target_lost as i32,
+                    },
+                )))
+            })();
+            Completed::Operated { front, id, result }
+        }));
+    }
+
     /// `TuneControllers`: runs registered wasm `Controller` packages against `req.options`,
     /// optional `req.trial` and `req.events`, responding with `ControllerDecision`.
     fn tune_controllers(&mut self, front: usize, req: wire::TuneControllers) {
@@ -2981,21 +3033,7 @@ impl MainProcess {
                     events,
                 };
                 let mut guard = service::lock(&slot);
-                if guard.is_none() {
-                    let built = crate::package::module(&builtins)
-                        .map_err(|error| anyhow::anyhow!("building builtins module: {error}"))?;
-                    let pkg = package
-                        .as_ref()
-                        .map(crate::package::module)
-                        .transpose()
-                        .map_err(|error| anyhow::anyhow!("building deployment module: {error}"))?;
-                    let host = controllers::ControllerHost::open(&built, pkg.as_ref())
-                        .map_err(anyhow::Error::msg)?;
-                    *guard = Some(host);
-                }
-                let host = guard
-                    .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("controller host unavailable"))?;
+                let host = open_controllers(&mut guard, &builtins, package.as_ref())?;
                 // A daemon of a version before `CONTROLLER_ANSWERS` asks every controller every
                 // call and reads the first options one returned.
                 let answering = agreed.0 >= proto::CONTROLLER_ANSWERS;
@@ -3727,6 +3765,7 @@ impl MainProcess {
             Kind::FormatJob(format) => self.format_job(front, format),
             Kind::ApplyProgram(program) => self.apply_program(front, program),
             Kind::TuneControllers(tune) => self.tune_controllers(front, tune),
+            Kind::ReadTargetLost(read) => self.read_target_lost(front, read.id),
             Kind::Series(series) => {
                 let id = series.id;
                 crate::stats::feed(series);

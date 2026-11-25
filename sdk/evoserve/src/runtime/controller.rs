@@ -103,6 +103,23 @@ pub fn events() -> Vec<Event> {
     base::controller_events()
 }
 
+/// What a target engine of an epoch update lost once its switch began (on the way to the trial
+/// or on it) makes of the update, as a controller states it ([`Controller::target_lost`]).
+///
+/// No package code runs between such a loss and what follows it: the target's engine is gone and
+/// the previous epoch may be stopped. The base therefore reads the statement of the serving
+/// engine's controllers as it applies the update, and acts on it at the loss itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TargetLost {
+    /// The update rolls back at once: the previous epoch serves again without waiting for any
+    /// start of the lost engine.
+    #[default]
+    Rollback,
+    /// The base starts the lost engine again in its place and the update goes on; its
+    /// controllers read the loss as an `update` event of kind `lost` ([`events`]).
+    Relaunch,
+}
+
 /// A controller. The base calls it every period, at each lifecycle event ([`events`]) and, while
 /// an update is on trial, at each new reading of the trial's series; what it returns is applied
 /// as an ordinary update, on trial and with a revision that names the controller as its writer.
@@ -118,4 +135,13 @@ pub trait Controller {
     /// nothing. The options it changed take its values; every other option keeps the value
     /// that serves.
     fn tune(&mut self, options: &Options) -> Option<Options>;
+
+    /// What a target lost once an epoch update's switch began makes of the update, or `None`
+    /// for a controller that states nothing of it (the default). The base asks the serving
+    /// engine's controllers as it applies an epoch update: it starts a lost target again only
+    /// when one states [`TargetLost::Relaunch`] and none states [`TargetLost::Rollback`], and
+    /// rolls the update back on the loss otherwise.
+    fn target_lost(&self) -> Option<TargetLost> {
+        None
+    }
 }

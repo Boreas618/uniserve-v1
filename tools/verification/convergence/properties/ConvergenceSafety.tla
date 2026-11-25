@@ -26,7 +26,9 @@
 (* every new request on its targets and the previous epoch drained         *)
 (* (`CommitWhole`); a target lost on trial is being started again while    *)
 (* the trial goes on, so one that did not start ends it                    *)
-(* (`LostRelaunched`); and every engine of the target epoch that runs is   *)
+(* (`LostRelaunched`); an update whose plan does not relaunch lost targets *)
+(* is on trial only while none was lost, the loss rolling it back at once  *)
+(* (`LostRolledBack`); and every engine of the target epoch that runs is   *)
 (* one of the update's targets, or one whose start the daemon has not yet  *)
 (* taken (`TargetsTracked`).                                               *)
 (*                                                                         *)
@@ -92,6 +94,13 @@ CommitWhole ==
 \* rolled the trial back.
 LostRelaunched ==
     d.active /\ d.u.form = "epoch" /\ d.u.phase = "trial" => d.u.tlost \subseteq d.u.trelaunchDue
+
+\* C5: an epoch update whose plan does not relaunch lost targets asks no target's start, and is on
+\* trial only while none of its targets was lost: a loss once the switch began rolled it back.
+LostRolledBack ==
+    d.active /\ d.u.form = "epoch" /\ ~d.u.relaunch =>
+        /\ d.u.trelaunchDue = {}
+        /\ d.u.phase = "trial" => \A j \in DOMAIN d.u.targets : d.u.targets[j].launch \notin d.u.texited
 
 \* C5: while an epoch update has not ended, every engine of its target epoch that runs is one of
 \* its targets, or one whose spawn or relaunch ended and waits for the daemon to take the end.
