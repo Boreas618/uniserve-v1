@@ -11,9 +11,9 @@
 use std::sync::Arc;
 
 use crossbeam_channel::bounded;
-use engine::batch::{Batch, Numerics};
 use engine::batch::cache::ContextPolicy;
 use engine::batch::philox::DrawAddress;
+use engine::batch::{Batch, Numerics};
 use engine::scheduler::Message;
 use proto::request::{Event, RequestId};
 use storage::key::Digest;
@@ -209,4 +209,35 @@ fn a_recurrent_verification_whose_drafts_are_rejected_commits_and_runs_on() {
     );
     let key = stream(&harness, id);
     assert_eq!(harness.tokens(id), model(key, 10, 24));
+}
+
+/// A verification whose positions cross a block's end has its `Grow` place the recurrent
+/// state's checkpoint there, which its commit snapshots; when its drafts are taken back before
+/// that end, the checkpoint stays the request's own with no cell of the machine naming it, as
+/// does the live state page. A preemption gives both back with every page the request holds:
+/// once a change of numerics preempted every running request, the pool holds no page of theirs,
+/// only the slot rows they keep (SD §3.4 "Recurrent-state checkpoints").
+#[test]
+fn a_preemption_gives_back_the_checkpoints_a_rejected_verification_placed() {
+    let mut harness = Deployment::tokens()
+        .cache(&[
+            (ContextPolicy::append(), BLOCK),
+            (ContextPolicy::overwrite(), BLOCK),
+        ])
+        .speculative(3)
+        .verifying()
+        .build();
+    drafter(&harness, 0);
+    let ids: Vec<RequestId> = (1..=2).map(|id| harness.submit(token(id, 10, 24))).collect();
+    harness.run_until(200, |harness| harness.tokens(ids[0]).len() >= 9);
+
+    let (reply, paused) = bounded(1);
+    harness.apply(Message::Pause(reply));
+    harness.run_until(40, |_| !paused.is_empty());
+    let (reply, renumbered) = bounded(1);
+    let changed = Numerics(Digest::new(b"other numerics").key());
+    harness.apply(Message::Numerics(changed, reply));
+    renumbered.try_recv().unwrap();
+    harness.run(5);
+    assert_eq!(harness.pool.held_context_blocks(), 0);
 }

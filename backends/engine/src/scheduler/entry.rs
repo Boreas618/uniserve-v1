@@ -98,6 +98,11 @@ pub(super) struct Entry {
     /// the blocks they map yet (a commit's map has released its own pages there), so no batch
     /// of it reaches the executor until they are read ([`super::Scheduler::submit_queued`]).
     pub(super) unanswered: u32,
+    /// The checkpoints a `Grow` placed for it that no commit of the machine snapshotted yet,
+    /// as `(class, position)`: a step whose drafts were taken back before the block's end its
+    /// checkpoint names leaves one the machine has no cell for. A later commit that crosses that
+    /// end snapshots into it; a preemption releases it ([`super::Scheduler::release`]).
+    pub(super) checkpoints: std::collections::BTreeSet<(u8, u32)>,
 }
 
 impl Entry {
@@ -150,6 +155,7 @@ impl Entry {
             generated: Vec::new(),
             pins: 0,
             unanswered: 0,
+            checkpoints: std::collections::BTreeSet::new(),
         }
     }
 
