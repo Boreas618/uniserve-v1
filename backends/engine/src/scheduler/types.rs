@@ -4,7 +4,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroUsize;
-use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -429,7 +428,6 @@ pub(super) fn owner_of(request: &runtime::Request) -> Option<OwnerId> {
     match request {
         runtime::Request::Attach { owner, .. }
         | runtime::Request::Detach { owner, .. }
-        | runtime::Request::Allocate { owner, .. }
         | runtime::Request::Pin { owner, .. }
         | runtime::Request::Release { owner, .. }
         | runtime::Request::Commit { owner, .. }
@@ -440,70 +438,7 @@ pub(super) fn owner_of(request: &runtime::Request) -> Option<OwnerId> {
         | runtime::Request::Save { owner, .. }
         | runtime::Request::Restore { owner, .. }
         | runtime::Request::Replicate { owner, .. } => Some(*owner),
-        _ => None,
-    }
-}
-
-/// Whether two requests name a common entry of one owner's tables.
-pub(super) fn overlap(one: &runtime::Request, other: &runtime::Request) -> bool {
-    let (Some(one), Some(other)) = (span(one), span(other)) else {
-        return false;
-    };
-    one.0 == other.0
-        && one
-            .1
-            .zip(other.1)
-            .is_none_or(|(class, other)| class == other)
-        && one.2.start < other.2.end
-        && other.2.start < one.2.end
-}
-
-/// The entries a request names: its owner, the class (`None` for every class) and the
-/// positions. A `Lend` and a `Detach` name every entry of their owner.
-pub(super) fn span(request: &runtime::Request) -> Option<(OwnerId, Option<u8>, Range<u32>)> {
-    let positions = |at: u32, count: usize| {
-        let count = u32::try_from(count).unwrap_or(u32::MAX);
-        at..at.saturating_add(count)
-    };
-    match request {
-        runtime::Request::Allocate {
-            owner,
-            class,
-            at,
-            count,
-            ..
-        }
-        | runtime::Request::Release {
-            owner,
-            class,
-            at,
-            count,
-            ..
-        } => Some((*owner, Some(*class), positions(*at, *count as usize))),
-        runtime::Request::Pin {
-            owner,
-            class,
-            at,
-            keys,
-        }
-        | runtime::Request::Load {
-            owner,
-            class,
-            at,
-            keys,
-        } => Some((*owner, Some(*class), positions(*at, keys.len()))),
-        runtime::Request::Commit {
-            owner, class, at, ..
-        }
-        | runtime::Request::Clone {
-            owner, class, at, ..
-        }
-        | runtime::Request::Replicate {
-            owner, class, at, ..
-        } => Some((*owner, Some(*class), positions(*at, 1))),
-        runtime::Request::Lend { owner, .. } | runtime::Request::Detach { owner, .. } => {
-            Some((*owner, None, 0..u32::MAX))
-        }
+        runtime::Request::Grow { items, .. } => items.first().map(|(owner, _)| *owner),
         _ => None,
     }
 }

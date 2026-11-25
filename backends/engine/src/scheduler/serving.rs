@@ -1,0 +1,1484 @@
+//! The driver of the serving machine: the scheduler as the backend of
+//! [`evoserve_core::serving::Serving`].
+//!
+//! The machine decides; the driver performs. Every output of the machine becomes its effect here,
+//! and every completion of an effect goes back to the machine as an input (core-audit §2,
+//! principles 4 and 5):
+//!
+//! | Output | Effect | Input fed back |
+//! | --- | --- | --- |
+//! | `Admit` | execution-cache entry ([`Entry`]), `Attach` of a fresh owner | — |
+//! | `Next` | the model's `next` over the request's view | `Next::answer` |
+//! | `Grow` | `Request::Grow` of the owner's reaches, stamped with the batch that writes them | `Place` → `placed`, `Shortage` → `short` |
+//! | `Launch` | one token batch per function of the group's rows ([`Scheduler::token_batch`]) | every part's output → `finished` |
+//! | `Publish` | `Request::Commit` per block | the identities of the blocks committed → `learned` |
+//! | `Map` | `Request::Pin` per run of consecutive blocks; a restore of the live state | — |
+//! | `Release` | `Request::Release` per run of consecutive blocks | — |
+//! | `Reclaim` | granted: `Request::Evict` of the block's key | — |
+//! | `Emit` | the client's events, the tokens being `Requests`' committed ones | — |
+//! | `Forget` | `Request::Detach`; the entry leaves | — |
+//! | `Fault` | the schedule's fault ([`Scheduler::schedule_failed`]) | — |
+//!
+//! The pool's questions to the queue pair's allocator (`Completion::Ask`) are answered by the
+//! allocator host ([`super::allocator`]).
+//!
+//! Arrivals wait in the scheduler's queue of immutable inputs until a group has a slot: a request
+//! reaches the machine (`Input::Arrived`) only while its group holds fewer requests than its
+//! slots ([`Scheduler::admit`]), so the context slot the machine gives it is a device slot the
+//! group has.
+//!
+//! What the machine has no input for yet (preemption and re-admission, moving a request between
+//! groups, a handoff's lend and import, the host tier, multimodal rows, a generation's key
+//! replacement) is not performed here; each plugs in as one more input and output pair
+//! (`artifacts/ownership/m4/core-requests.md`).
+
+use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroU32;
+use std::time::Instant;
+
+use evoserve::request::{Request as View, RequestId as ViewId};
+use evoserve::schedule::{Block, BlockId, Group, Shortage};
+use evoserve_core::Machine as _;
+use evoserve_core::decision::Pick;
+use evoserve_core::requests::Stop;
+use evoserve_core::serving::{
+    Answer, Arrival, End, Event as Emitted, Forget, Grow, Input, Launch, LaunchRow, Map, Output,
+    Publish, Reclaim, Release, RowOutcome,
+};
+use proto::request::{Event, FinishReason, PositionLogprobs, RejectionKind, RequestId, StopReason};
+use storage::Key;
+use storage::runtime::{self, Completion, OwnerId};
+
+use crate::batch::{Batch, BatchId, BatchOutput, CallStatus, ErrorCode};
+use crate::package::Waiting;
+
+use super::Scheduler;
+use super::entry::Entry;
+use super::package::Fault;
+use super::types::Error;
+
+/// The rejection of a waiting request the deployment's schedule named in its `reject`.
+const REJECTED: &str = "the deployment's schedule rejected the request while it waited";
+
+/// The rejection of a request that arrives while the waiting queue is at its bound (SD §7.2).
+const QUEUE_FULL: &str = "scheduler waiting queue is full";
+
+/// A group's launched step: the machine's token, the outcome of each row as its part's output
+/// returns, and the parts still running.
+pub(super) struct Launched {
+    launch: Launch,
+    outcomes: Vec<Option<RowOutcome>>,
+    parts: usize,
+}
+
+/// A `Publish` whose commits the pool has not all answered: its token, and per block its owner,
+/// class, index, key and the identity the pool's answer gave it (`Some(None)`: not published).
+pub(super) struct Publishing {
+    publish: Publish,
+    blocks: Vec<(OwnerId, u8, u32, Key, Option<Option<usize>>)>,
+}
+
+/// The requests and shared blocks a scheduler names to the machine and the pool.
+#[derive(Default)]
+pub(super) struct Blocks {
+    /// The identity of each published block by its key, and the key and publication time of each
+    /// identity.
+    ids: HashMap<Key, usize>,
+    keys: BTreeMap<usize, (Key, Instant)>,
+    next: usize,
+}
+
+impl Blocks {
+    /// The identity of the block published under `key`, given the first time it is.
+    fn identity(&mut self, key: Key) -> usize {
+        if let Some(id) = self.ids.get(&key) {
+            return *id;
+        }
+        let id = self.next;
+        self.next += 1;
+        self.ids.insert(key, id);
+        self.keys.insert(id, (key, Instant::now()));
+        id
+    }
+
+    /// The identities of every block published and not reclaimed.
+    pub(super) fn published(&self) -> Vec<usize> {
+        self.keys.keys().copied().collect()
+    }
+
+    /// Forgets the block `id`, returning its key.
+    fn forget(&mut self, id: usize) -> Option<Key> {
+        let (key, _) = self.keys.remove(&id)?;
+        self.ids.remove(&key);
+        Some(key)
+    }
+}
+
+/// Arrival and admission (SD §3.2).
+impl Scheduler {
+    /// Queues `input`, a request under the event window `window`, or refuses it: one the
+    /// deployment cannot serve is rejected as invalid, one that arrives while the waiting queue
+    /// is at its bound as overloaded. A warm-up request's events are dropped.
+    pub(super) fn arrive(
+        &mut self,
+        input: proto::request::Request,
+        window: NonZeroU32,
+        warm_up: bool,
+    ) {
+        let id = input.request_id();
+        let trace = input.trace();
+        if trace != 0 {
+            service::span::end(service::span::Stage::Enqueue, trace);
+        }
+        let proto::request::Request::Generation(request) = input;
+        let mut entry = Entry::new(*request, self.epoch, Instant::now(), window.get(), warm_up);
+        let refusal = if let Err(message) = self.validate(&entry) {
+            Some(Event::Rejected {
+                kind: RejectionKind::Invalid,
+                message,
+            })
+        } else if self
+            .budget
+            .queued
+            .is_some_and(|bound| self.waiting.len() >= bound)
+        {
+            Some(Event::Rejected {
+                kind: RejectionKind::Overloaded,
+                message: QUEUE_FULL.to_owned(),
+            })
+        } else if self.cache.contains_key(&id) {
+            Some(Event::Rejected {
+                kind: RejectionKind::Invalid,
+                message: format!("request {} is served already", id.0),
+            })
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            if !warm_up {
+                self.send_event(id, refusal);
+            }
+            return;
+        }
+        entry.ended = false;
+        self.cache.insert(id, entry);
+        self.waiting.push_back(id);
+    }
+
+    /// Serves `request`, a warm-up request of the engine (SD §3.2), like a request from the daemon
+    /// under an id no request takes, its events dropped.
+    pub(super) fn warm_up(
+        &mut self,
+        mut request: proto::request::GenerationRequest,
+        window: NonZeroU32,
+    ) {
+        // Warm-up requests take ids from the top of the id space, which the daemon's requests,
+        // numbered from the bottom, never reach.
+        let id = (0..u64::MAX)
+            .map(|offset| RequestId(u64::MAX - offset))
+            .find(|id| !self.cache.contains_key(id));
+        let Some(id) = id else {
+            return;
+        };
+        request.request_id = id;
+        self.arrive(request.into(), window, true);
+    }
+
+    /// Checks a token request against the deployment before it is queued (SD §3.2); the message
+    /// rejects it as invalid. It is refused when no group holds a KV cache, when it fails its own
+    /// validation (`GenerationRequest::validate`), when it carries images (the machine has no
+    /// rows of encoder outputs yet), when the groups do not serve a feature it needs, when its
+    /// prompt is empty or no shorter than the longest sequence, and when it needs more than the
+    /// deployment's generation limits allow.
+    fn validate(&self, entry: &Entry) -> Result<(), String> {
+        let request = &entry.input;
+        if !self
+            .groups
+            .iter()
+            .any(|group| group.capacity.kv_cache.is_some())
+        {
+            return Err("generation request requires worker KV resources".to_owned());
+        }
+        if let Err(error) = request.validate() {
+            return Err(format!("invalid generation request: {error:?}"));
+        }
+        if !request.multimodal_inputs.images.is_empty() {
+            return Err(
+                "this engine's scheduler serves text generation: a request with input images \
+                 needs the serving machine's encoder-output rows"
+                    .to_owned(),
+            );
+        }
+        if let Err(feature) = self.limits.covers(request.required_features()) {
+            return Err(format!(
+                "generation request requires worker feature `{feature}`, but the worker does \
+                 not support it"
+            ));
+        }
+        if entry.prompt.is_empty() || entry.prompt.len() >= self.max_len {
+            return Err(format!(
+                "a {}-token context does not fit a sequence of at most {} tokens",
+                entry.prompt.len(),
+                self.max_len
+            ));
+        }
+        request
+            .validate_resources(&self.limits)
+            .map_err(|error| format!("invalid generation resource requirements: {error}"))
+    }
+
+    /// The waiting requests the schedule rejects end now; then the waiting requests reach the
+    /// machine in their order while a group has a slot: each on the token group that holds the
+    /// fewest requests below its slots.
+    pub(super) fn admit(&mut self) {
+        if self.waiting.is_empty() || self.paused || self.draining.is_some() {
+            return;
+        }
+        self.reject_waiting();
+
+        while let Some(&id) = self.waiting.front() {
+            let home = (0..self.groups.len())
+                .filter(|&index| {
+                    let group = &self.groups[index];
+                    group.capacity.ingest_function().is_some() && group.held < self.slots(index)
+                })
+                .min_by_key(|&index| self.groups[index].held);
+            let Some(home) = home else {
+                break;
+            };
+            self.waiting.pop_front();
+            let Some(entry) = self.cache.get(&id) else {
+                continue;
+            };
+            let eos = self.groups[home].capacity.eos_token_ids.clone();
+            let input = &entry.input;
+            let resumed = input.generated_token_ids.len();
+            let arrival = Arrival {
+                request: id.0,
+                prompt: entry.prompt.clone(),
+                seed: input.sampling.seed.unwrap_or(0),
+                stop: Stop {
+                    max_tokens: u32::try_from(input.max_und_tokens.saturating_sub(resumed))
+                        .unwrap_or(u32::MAX),
+                    min_tokens: u32::try_from(input.sampling.min_tokens.saturating_sub(resumed))
+                        .unwrap_or(u32::MAX),
+                    eos,
+                    ignore_eos: input.sampling.ignore_eos,
+                },
+                home: u32::try_from(home).unwrap_or(u32::MAX),
+                params: Vec::new(),
+            };
+            self.groups[home].held += 1;
+            self.homes.insert(id, home);
+            self.take(Input::Arrived(arrival));
+            self.perform();
+        }
+    }
+
+    /// The requests a group holds at once: its slots, within the deployment's running requests.
+    fn slots(&self, index: usize) -> u32 {
+        let running = u32::try_from(self.config.max_running_requests).unwrap_or(u32::MAX);
+        self.groups[index].capacity.slots.min(running)
+    }
+
+    /// The schedule's `reject`, lent the waiting requests: those it names end as rejected.
+    fn reject_waiting(&mut self) {
+        let ids: Vec<RequestId> = self.waiting.iter().copied().collect();
+        let views = ids.iter().map(|id| View::new(ViewId(id.0), None)).collect();
+        let inputs = self.inputs();
+        self.schedule.serve(inputs);
+        match self.schedule.reject(views) {
+            Ok(rejected) => {
+                for position in rejected {
+                    let Some(&id) = ids.get(position) else {
+                        continue;
+                    };
+                    self.waiting.retain(|waiting| *waiting != id);
+                    self.cache.remove(&id);
+                    let rejection = Event::Rejected {
+                        kind: RejectionKind::Rejected,
+                        message: REJECTED.to_owned(),
+                    };
+                    self.send_event(id, rejection);
+                }
+            }
+            Err(fault) => self.schedule_failed(fault),
+        }
+    }
+}
+
+/// The step's decision (SD §3.4).
+impl Scheduler {
+    /// Lends the machine's decision to the schedule's `pick`: the ready requests, each on its home
+    /// group, and the groups with room, within the step's budget. The machine checks the answer
+    /// (each request on its group, within its stated positions and the budget) and refuses one
+    /// outside the interface as the schedule's fault; an accepted answer's reservations leave as
+    /// `Grow`s.
+    pub(super) fn decide(&mut self) {
+        if self.paused || self.serving.deciding() {
+            return;
+        }
+        self.take(Input::Tick { now: self.step });
+        self.perform();
+        let (requests, groups) = self.serving.candidates();
+        if requests.is_empty() || groups.is_empty() {
+            return;
+        }
+
+        let inputs = self.inputs();
+        self.schedule.serve(inputs);
+        let budget = self.step_budget();
+        let homes: HashMap<u64, u32> = requests
+            .iter()
+            .map(|&id| {
+                let home = self.homes.get(&RequestId(id)).copied().unwrap_or(0);
+                (id, u32::try_from(home).unwrap_or(u32::MAX))
+            })
+            .collect();
+        let frees: HashMap<u32, u32> = groups
+            .iter()
+            .map(|&group| (group, self.free_positions(group as usize)))
+            .collect();
+
+        let schedule = &mut self.schedule;
+        let mut fault = None;
+        let started = Instant::now();
+        self.serving.decide(|requests, groups| {
+            let requests = split(requests);
+            let groups = split(groups);
+            let number = |group: u32| groups.iter().position(|(_, id)| *id == group);
+            let views: Vec<View> = requests
+                .iter()
+                .map(|(_, id)| View::new(ViewId(*id), homes.get(id).and_then(|home| number(*home))))
+                .collect();
+            let lent: Vec<Group> = groups
+                .iter()
+                .enumerate()
+                .map(|(position, (_, id))| {
+                    let running = requests
+                        .iter()
+                        .filter(|(_, request)| homes.get(request) == Some(id))
+                        .map(|(_, request)| View::new(ViewId(*request), Some(position)))
+                        .collect();
+                    Group::new(position, frees.get(id).copied().unwrap_or(0), running)
+                })
+                .collect();
+            match schedule.pick(views, lent, budget) {
+                Ok(answered) => answer(requests, groups, answered),
+                Err(error) => {
+                    fault = Some(error);
+                    Vec::new()
+                }
+            }
+        });
+        self.ledger.add(super::cost::Operation::Decide, 1, started);
+        match fault {
+            Some(fault) => self.schedule_failed(fault),
+            None => self.schedule.decided(),
+        }
+        self.perform();
+    }
+
+    /// The positions group `index`'s device memory still holds for a request's first context:
+    /// the bytes its arena does not hold, in blocks of the class, at the class's positions.
+    fn free_positions(&self, index: usize) -> u32 {
+        let Some(group) = self.groups.get(index) else {
+            return 0;
+        };
+        let Some((class, positions, bytes)) = self.first_class() else {
+            return u32::MAX;
+        };
+        let Some(&arena) = group.regions(class).first() else {
+            return u32::MAX;
+        };
+        let (held, size) = self.allocator.usage(u32::from(arena));
+        let blocks = size.saturating_sub(held) / bytes.max(1);
+        u32::try_from(blocks.saturating_mul(u64::from(positions))).unwrap_or(u32::MAX)
+    }
+
+    /// The first appended context class: its number, its positions per block and its bytes per
+    /// block.
+    fn first_class(&self) -> Option<(u8, u32, u64)> {
+        self.contexts.iter().find_map(|&class| {
+            let shape = self.layout_classes.get(usize::from(class))?;
+            match shape.context? {
+                runtime::Context::Appended { positions } => {
+                    let bytes = shape.pages.iter().map(|(bytes, _)| *bytes).sum();
+                    Some((class, positions, bytes))
+                }
+                runtime::Context::Overwritten => None,
+            }
+        })
+    }
+}
+
+/// The candidates a decision lent, each with its pick.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the base lends the machine's candidates to the schedule package as views at their \
+              positions, and maps the package's positions back to the picks"
+)]
+fn split<T>(candidates: evoserve_core::decision::Candidates<'_, T>) -> Vec<(Pick<'_, T>, T)> {
+    candidates.split()
+}
+
+/// The schedule's answer by positions, as the machine's answer of picks: a position answered twice
+/// or of no candidate is left out (the stub refuses both before they get here).
+fn answer<'s>(
+    requests: Vec<(Pick<'s, u64>, u64)>,
+    groups: Vec<(Pick<'s, u32>, u32)>,
+    answered: Vec<(usize, Vec<(usize, NonZeroU32)>)>,
+) -> Answer<'s> {
+    let mut requests: Vec<Option<Pick<'s, u64>>> =
+        requests.into_iter().map(|(pick, _)| Some(pick)).collect();
+    let mut groups: Vec<Option<Pick<'s, u32>>> =
+        groups.into_iter().map(|(pick, _)| Some(pick)).collect();
+    answered
+        .into_iter()
+        .filter_map(|(group, work)| {
+            let group = groups.get_mut(group)?.take()?;
+            let work = work
+                .into_iter()
+                .filter_map(|(request, tokens)| Some((requests.get_mut(request)?.take()?, tokens)))
+                .collect();
+            Some((group, work))
+        })
+        .collect()
+}
+
+/// The machine's outputs as effects.
+impl Scheduler {
+    /// Performs every output the machine queued, feeding back what answers at once (the model's
+    /// `next`); the step's `Grow`s leave together, stamped per group; the tokens committed are
+    /// sent at the end.
+    pub(super) fn perform(&mut self) {
+        let mut grows = Vec::new();
+        while let Some(output) = self.serving.next() {
+            match output {
+                Output::Admit(admit) => {
+                    let id = RequestId(admit.request());
+                    self.admitted(id);
+                }
+                Output::Next(next) => self.ask(next),
+                Output::Grow(grow) => grows.push(grow),
+                Output::Launch(launch) => self.launch(launch),
+                Output::Publish(publish) => self.publish(publish),
+                Output::Map(map) => self.map(&map),
+                Output::Release(release) => self.release(&release),
+                Output::Reclaim(reclaim) => self.reclaimed(&reclaim),
+                Output::Emit(emit) => {
+                    let id = RequestId(emit.request());
+                    match emit.into_event() {
+                        Emitted::Tokens(tokens) => {
+                            if let Some(entry) = self.cache.get_mut(&id) {
+                                entry.unsent.extend(tokens);
+                            }
+                        }
+                        Emitted::End(end) => self.end(id, end),
+                    }
+                }
+                Output::Forget(forget) => self.forget(&forget),
+                Output::Fault(fault) => {
+                    self.schedule_failed(Fault::Illegal(format!("{fault:?}")));
+                }
+            }
+        }
+        self.grow(grows);
+        let unsent: Vec<RequestId> = self
+            .cache
+            .iter()
+            .filter(|(_, entry)| !entry.unsent.is_empty())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in unsent {
+            self.send_tokens(id);
+        }
+    }
+
+    /// `Admit`: the request's owner is drawn and attached to its home group.
+    fn admitted(&mut self, id: RequestId) {
+        let Some(&home) = self.homes.get(&id) else {
+            return;
+        };
+        let group = self.groups[home].id();
+        let owner = OwnerId(self.next_owner);
+        self.next_owner += 1;
+        let now = Instant::now();
+        let Some(entry) = self.cache.get_mut(&id) else {
+            return;
+        };
+        entry.owner = Some((owner, group));
+        entry.admitted = Some(now);
+        self.pair.submit(runtime::Request::Attach { owner, group });
+        self.count_admitted(id, now);
+    }
+
+    /// `Next`: the model's answer over the request's view, the function interned in the function
+    /// table; held while the consumer's window lacks room for the events of the steps in flight
+    /// and the next one ([`Entry::has_room`]).
+    fn ask(&mut self, next: evoserve_core::serving::Next) {
+        let id = RequestId(next.request());
+        let view = next.view();
+        let forward = self.forward(id, view);
+
+        let Some(entry) = self.cache.get_mut(&id) else {
+            self.take(next.answer(forward));
+            return;
+        };
+        if !entry.scheduled {
+            entry.scheduled = true;
+            let event = Event::Scheduled {
+                queued_at: super::types::unix_secs(entry.arrival),
+                scheduled_at: super::types::unix_secs(entry.admitted.unwrap_or(entry.arrival)),
+                cached_tokens: entry.cached as usize,
+            };
+            self.send_event(id, event);
+        }
+        let Some(entry) = self.cache.get_mut(&id) else {
+            return;
+        };
+        entry.function = forward.map(|(function, _)| function);
+
+        // A prompt chunk samples at most one token; a decode or a verification as many as it
+        // computes. The steps in flight may add theirs first.
+        let issued = view.computed.saturating_add(view.in_flight);
+        let tokens = |positions: usize| {
+            if issued < view.prompt {
+                1
+            } else {
+                u32::try_from(positions).unwrap_or(u32::MAX)
+            }
+        };
+        let ahead = tokens(view.in_flight);
+        let step = forward.map_or(0, |(_, positions)| tokens(positions as usize));
+        if !entry.has_room(ahead.saturating_add(step)) {
+            entry.held = Some((next, forward));
+            return;
+        }
+        self.take(next.answer(forward));
+    }
+
+    /// What the model says request `id` computes next over `view`: the function by its number and
+    /// at most how many positions. A scheduler that asks no model (or whose model faulted)
+    /// computes the rest of the prompt with its group's ingest function, then one position at a
+    /// time with its progress function.
+    fn forward(
+        &mut self,
+        id: RequestId,
+        view: evoserve_core::serving::RequestView,
+    ) -> Option<(u32, u32)> {
+        let issued = view.computed.saturating_add(view.in_flight);
+        let drafts = u32::try_from(self.config.draft_tokens).unwrap_or(u32::MAX);
+        let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
+        let waiting = Waiting {
+            prompt: count(view.prompt),
+            generated: count(view.generated),
+            computed: count(view.computed),
+            in_flight: count(view.in_flight),
+            uncomputed: if issued < view.prompt {
+                count(view.prompt - issued)
+            } else {
+                1 + drafts
+            },
+            extra: HashMap::new(),
+        };
+        let asked = match self.schedule.next(waiting) {
+            Some(Ok(forward)) => Some(forward),
+            Some(Err(fault)) => {
+                self.schedule_failed(fault);
+                None
+            }
+            None => None,
+        };
+        let named = match asked {
+            Some(Some(forward)) => Some((forward.function().to_owned(), forward.positions())),
+            Some(None) => return None,
+            None => {
+                let home = self.homes.get(&id).copied().unwrap_or(0);
+                let capacity = &self.groups.get(home)?.capacity;
+                if issued < view.prompt {
+                    let function = capacity.ingest_function()?.to_owned();
+                    Some((function, count(view.prompt - issued)))
+                } else {
+                    let function = capacity.progress_function()?.to_owned();
+                    Some((function, 1))
+                }
+            }
+        };
+        named.map(|(function, positions)| (self.function_number(&function), positions))
+    }
+
+    /// The number of `function` in the function table, interned the first time it is named.
+    fn function_number(&mut self, function: &str) -> u32 {
+        let index = match self.functions.iter().position(|known| known == function) {
+            Some(index) => index,
+            None => {
+                self.functions.push(function.to_owned());
+                self.functions.len() - 1
+            }
+        };
+        u32::try_from(index).unwrap_or(u32::MAX)
+    }
+
+    /// Answers the questions held for credit that the consumer's window now has room for.
+    pub(super) fn release_held(&mut self, id: RequestId) {
+        let Some(entry) = self.cache.get_mut(&id) else {
+            return;
+        };
+        let Some((next, forward)) = entry.held.take() else {
+            return;
+        };
+        let view = next.view();
+        let issued = view.computed.saturating_add(view.in_flight);
+        let tokens = |positions: usize| {
+            if issued < view.prompt {
+                1
+            } else {
+                u32::try_from(positions).unwrap_or(u32::MAX)
+            }
+        };
+        let needed = tokens(view.in_flight)
+            .saturating_add(forward.map_or(0, |(_, positions)| tokens(positions as usize)));
+        if !entry.has_room(needed) {
+            entry.held = Some((next, forward));
+            return;
+        }
+        self.take(next.answer(forward));
+        self.perform();
+    }
+
+    /// The step's `Grow`s: one `Request::Grow` per owner, stamped with the sequence of the last
+    /// batch of the step on the owner's group, which writes the pages (the group's batches
+    /// submitted, and one per function its requests' rows of the step run).
+    fn grow(&mut self, grows: Vec<Grow>) {
+        let mut functions: HashMap<usize, Vec<u32>> = HashMap::new();
+        for grow in &grows {
+            let id = RequestId(grow.request());
+            let function = self.cache.get(&id).and_then(|entry| entry.function);
+            let parts = functions.entry(grow.group() as usize).or_default();
+            if let Some(function) = function
+                && !parts.contains(&function)
+            {
+                parts.push(function);
+            }
+        }
+
+        for grow in grows {
+            let id = RequestId(grow.request());
+            let index = grow.group() as usize;
+            let Some((owner, group)) = self.cache.get(&id).and_then(|entry| entry.owner) else {
+                self.take(grow.short());
+                continue;
+            };
+            let parts = functions.get(&index).map_or(1, Vec::len).max(1);
+            let stamp = self.groups[index].submitted + parts as u64;
+            let (_, top) = grow.positions();
+            let top = u32::try_from(top).unwrap_or(u32::MAX);
+            let mut reaches: Vec<(u8, u32)> = grow
+                .reserve()
+                .iter()
+                .filter_map(|&(context, through)| {
+                    let class = *self.contexts.get(context)?;
+                    Some((class, u32::try_from(through).unwrap_or(u32::MAX)))
+                })
+                .collect();
+            // Every overwritten context holds its live page from the request's first step.
+            for &class in &self.overwritten {
+                if !reaches.iter().any(|(reached, _)| *reached == class) {
+                    reaches.push((class, top));
+                }
+            }
+            self.pair.submit(runtime::Request::Grow {
+                group,
+                stamp,
+                items: vec![(owner, reaches)],
+            });
+            self.growing.insert(owner, grow);
+        }
+    }
+
+    /// `Launch`: the group's rows as one token batch per function, each submitted to the
+    /// executor. A row whose request cannot be stated fails, and the rest of its part runs.
+    fn launch(&mut self, launch: Launch) {
+        let index = launch.group() as usize;
+        let Some(group) = self.groups.get(index).map(|group| group.id()) else {
+            let rows = launch.rows().len();
+            self.take(launch.finished((0..rows).map(|_| RowOutcome::Failed).collect()));
+            return;
+        };
+        let rows: Vec<LaunchRow> = launch.rows().clone();
+        let mut outcomes: Vec<Option<RowOutcome>> = rows.iter().map(|_| None).collect();
+
+        // The parts, in the order their functions first appear.
+        let mut parts: Vec<(u32, Vec<usize>)> = Vec::new();
+        for (position, row) in rows.iter().enumerate() {
+            match parts
+                .iter_mut()
+                .find(|(function, _)| *function == row.function)
+            {
+                Some((_, positions)) => positions.push(position),
+                None => parts.push((row.function, vec![position])),
+            }
+        }
+
+        let key = launch.step() << 16 | (index as u64 & 0xffff);
+        let mut submitted = 0;
+        let now = Instant::now();
+        for (function, mut positions) in parts {
+            let name = self
+                .functions
+                .get(function as usize)
+                .cloned()
+                .unwrap_or_default();
+            let batch = loop {
+                if positions.is_empty() {
+                    break None;
+                }
+                let part: Vec<LaunchRow> = positions.iter().map(|&p| rows[p].clone()).collect();
+                let id = BatchId(self.next_batch);
+                match self.token_batch(id, group, &name, &part) {
+                    Ok(batch) => break Some(batch),
+                    Err(bad) => {
+                        let position = positions.remove(bad.min(positions.len() - 1));
+                        tracing::error!(
+                            request = rows[position].request,
+                            function = %name,
+                            "a launched row states no batch row: it fails"
+                        );
+                        outcomes[position] = Some(RowOutcome::Failed);
+                    }
+                }
+            };
+            let Some(batch) = batch else {
+                continue;
+            };
+            self.next_batch += 1;
+            self.batches.insert(batch.id, (key, positions));
+            self.groups[index].submitted += 1;
+            self.groups[index].in_flight += 1;
+            self.count_submitted(&batch, now);
+            self.pair.flush(self.executor.as_ref());
+            self.executor.submit(batch);
+            submitted += 1;
+        }
+
+        let launched = Launched {
+            launch,
+            outcomes,
+            parts: submitted,
+        };
+        if submitted == 0 {
+            self.finish_launch(launched);
+        } else {
+            self.launched.insert(key, launched);
+        }
+    }
+
+    /// The end of a launched step: every row's outcome, a row with none failed.
+    fn finish_launch(&mut self, launched: Launched) {
+        let outcomes = launched
+            .outcomes
+            .into_iter()
+            .map(|outcome| outcome.unwrap_or(RowOutcome::Failed))
+            .collect();
+        self.take(launched.launch.finished(outcomes));
+        self.perform();
+    }
+
+    /// `Publish`: a `Commit` of each block under its key, the block's identity learned once every
+    /// commit is answered.
+    fn publish(&mut self, publish: Publish) {
+        let id = RequestId(publish.request());
+        let owner = self
+            .cache
+            .get(&id)
+            .and_then(|entry| entry.owner)
+            .map(|(owner, _)| owner);
+        let Some(owner) = owner else {
+            self.take(publish.learned(Vec::new()));
+            return;
+        };
+        let tokens = u16::try_from(self.block_size).unwrap_or(u16::MAX);
+        let mut blocks = Vec::new();
+        for (context, index, key) in publish.blocks() {
+            let Some(&class) = self.contexts.get(*context) else {
+                continue;
+            };
+            let at = u32::try_from(*index).unwrap_or(u32::MAX);
+            let key = Key(key.digest.0);
+            blocks.push((owner, class, at, key, None));
+            self.pair.submit(runtime::Request::Commit {
+                owner,
+                class,
+                at,
+                key,
+                tokens,
+                after: Vec::new(),
+            });
+        }
+        if blocks.is_empty() {
+            self.take(publish.learned(Vec::new()));
+            return;
+        }
+        self.publishing.push(Publishing { publish, blocks });
+    }
+
+    /// The pool's answer to a block's `Commit`: `Committed` and `Duplicate` publish it under its
+    /// key, anything else does not. A `Publish` whose commits are all answered learns the
+    /// identities of its blocks, up to the first not published.
+    fn committed(&mut self, request: &runtime::Request, completion: &Completion) {
+        let runtime::Request::Commit {
+            owner,
+            class,
+            at,
+            key,
+            ..
+        } = request
+        else {
+            return;
+        };
+        let published = matches!(completion, Completion::Committed | Completion::Duplicate);
+        let identity = published.then(|| self.blocks.identity(*key));
+        let Some(position) = self.publishing.iter().position(|waiting| {
+            waiting.blocks.iter().any(|block| {
+                block.0 == *owner && block.1 == *class && block.2 == *at && block.4.is_none()
+            })
+        }) else {
+            return;
+        };
+        let waiting = &mut self.publishing[position];
+        if let Some(block) = waiting.blocks.iter_mut().find(|block| {
+            block.0 == *owner && block.1 == *class && block.2 == *at && block.4.is_none()
+        }) {
+            block.4 = Some(identity);
+        }
+        if waiting.blocks.iter().all(|block| block.4.is_some()) {
+            let waiting = self.publishing.remove(position);
+            let ids: Vec<usize> = waiting
+                .blocks
+                .iter()
+                .map_while(|block| block.4.flatten())
+                .collect();
+            self.take(waiting.publish.learned(ids));
+            self.perform();
+        }
+    }
+
+    /// `Map`: a `Pin` of each run of consecutive shared blocks of a context; a map of an
+    /// admission whose overwritten contexts continue a cached prefix restores the checkpoint the
+    /// prefix ends at before the request's first row.
+    fn map(&mut self, map: &Map) {
+        let id = RequestId(map.request());
+        let Some(entry) = self.cache.get_mut(&id) else {
+            return;
+        };
+        let Some((owner, _)) = entry.owner else {
+            return;
+        };
+        if map.prefix() > 0 && entry.cached == 0 {
+            entry.cached = u32::try_from(map.prefix()).unwrap_or(u32::MAX);
+            self.stats.prefix_cache_stats.base.hits = self
+                .stats
+                .prefix_cache_stats
+                .base
+                .hits
+                .saturating_add(map.prefix() as u64);
+            if !map.live().is_empty() && self.block_size > 0 {
+                let checkpoint = map.prefix() / self.block_size;
+                entry.restore = checkpoint
+                    .checked_sub(1)
+                    .and_then(|position| u32::try_from(position).ok());
+            }
+        }
+
+        let mut runs: Vec<(u8, u32, Vec<Key>)> = Vec::new();
+        let mut blocks: Vec<(usize, usize, Key)> = map
+            .blocks()
+            .iter()
+            .map(|(context, index, key)| (*context, *index, Key(key.0)))
+            .collect();
+        blocks.sort_by_key(|(context, index, _)| (*context, *index));
+        for (context, index, key) in blocks {
+            let Some(&class) = self.contexts.get(context) else {
+                continue;
+            };
+            let at = u32::try_from(index).unwrap_or(u32::MAX);
+            match runs.last_mut() {
+                Some((last, start, keys))
+                    if *last == class
+                        && u32::try_from(keys.len())
+                            .ok()
+                            .and_then(|len| start.checked_add(len))
+                            == Some(at) =>
+                {
+                    keys.push(key);
+                }
+                _ => runs.push((class, at, vec![key])),
+            }
+        }
+        for (class, at, keys) in runs {
+            self.pair.submit(runtime::Request::Pin {
+                owner,
+                class,
+                at,
+                keys,
+            });
+        }
+    }
+
+    /// `Release`: a `Release` of each run of consecutive blocks of a context.
+    fn release(&mut self, release: &Release) {
+        let id = RequestId(release.request());
+        let Some((owner, _)) = self.cache.get(&id).and_then(|entry| entry.owner) else {
+            return;
+        };
+        let mut cells: Vec<(usize, usize)> = release.cells().clone();
+        cells.sort_unstable();
+        let mut runs: Vec<(u8, u32, u32)> = Vec::new();
+        for (context, index) in cells {
+            let Some(&class) = self.contexts.get(context) else {
+                continue;
+            };
+            let at = u32::try_from(index).unwrap_or(u32::MAX);
+            match runs.last_mut() {
+                Some((last, start, count))
+                    if *last == class && start.checked_add(*count) == Some(at) =>
+                {
+                    *count += 1;
+                }
+                _ => runs.push((class, at, 1)),
+            }
+        }
+        for (class, at, count) in runs {
+            self.pair.submit(runtime::Request::Release {
+                owner,
+                class,
+                at,
+                count,
+                after: Vec::new(),
+            });
+        }
+    }
+
+    /// `Reclaim`: a granted block is evicted under its key.
+    fn reclaimed(&mut self, reclaim: &Reclaim) {
+        if !reclaim.granted() {
+            return;
+        }
+        if let Some(key) = self.blocks.forget(reclaim.block()) {
+            self.pair
+                .submit(runtime::Request::Evict { keys: vec![key] });
+        }
+    }
+
+    /// `Forget`: the request's owner is detached and its entry leaves.
+    fn forget(&mut self, forget: &Forget) {
+        let id = RequestId(forget.request());
+        if let Some(home) = self.homes.remove(&id)
+            && let Some(group) = self.groups.get_mut(home)
+        {
+            group.held = group.held.saturating_sub(1);
+        }
+        let Some(entry) = self.cache.remove(&id) else {
+            return;
+        };
+        if let Some((owner, _)) = entry.owner {
+            self.growing.remove(&owner);
+            self.pair.submit(runtime::Request::Detach {
+                owner,
+                after: Vec::new(),
+            });
+        }
+    }
+}
+
+/// The pool's completions.
+impl Scheduler {
+    /// Applies a completion the queue pair read, after the executor took what it maps.
+    pub(super) fn responded(&mut self, request: Option<runtime::Request>, completion: Completion) {
+        let Some(request) = request else {
+            return self.unsolicited(completion);
+        };
+        match (&request, completion) {
+            (runtime::Request::Grow { .. }, Completion::Place { owner, .. }) => {
+                if let Some(grow) = self.growing.remove(&owner) {
+                    self.take(grow.placed());
+                    self.perform();
+                }
+            }
+            (runtime::Request::Grow { items, .. }, Completion::Shortage { owner }) => {
+                let owner = owner.or_else(|| items.first().map(|(owner, _)| *owner));
+                if let Some(grow) = owner.and_then(|owner| self.growing.remove(&owner)) {
+                    let (base, top) = grow.positions();
+                    let index = grow.group() as usize;
+                    self.take(grow.short());
+                    self.perform();
+                    self.relieve(index, u32::try_from(top - base).unwrap_or(u32::MAX));
+                }
+            }
+            (runtime::Request::Grow { items, .. }, Completion::Refused { cause }) => {
+                for (owner, _) in items {
+                    if let Some(grow) = self.growing.remove(owner) {
+                        let id = RequestId(grow.request());
+                        self.take(grow.short());
+                        self.refuse(
+                            id,
+                            format!("the buffer pool refused the request's pages: {cause:?}"),
+                        );
+                    }
+                }
+                self.perform();
+            }
+            (runtime::Request::Pin { owner, .. }, Completion::Refused { cause }) => {
+                if let Some(id) = self.request_of(*owner) {
+                    self.refuse(
+                        id,
+                        format!("the buffer pool refused the request's cached prefix: {cause:?}"),
+                    );
+                    self.perform();
+                }
+            }
+            (runtime::Request::Commit { .. }, completion) => {
+                self.committed(&request, &completion);
+            }
+            (runtime::Request::Evict { .. }, Completion::Evicted { keys }) => {
+                self.count_evicted(keys.len());
+            }
+            (runtime::Request::Resize { arena, .. }, Completion::Resized { bytes }) => {
+                self.allocator.resized(*arena, bytes);
+                self.resized(*arena, bytes);
+            }
+            (_, Completion::Refused { cause }) => {
+                tracing::warn!(?request, ?cause, "the buffer pool refused a request");
+            }
+            _ => {}
+        }
+    }
+
+    /// A completion the pool wrote of its own: the allocator's question, a move, places freed.
+    fn unsolicited(&mut self, completion: Completion) {
+        let answers = match completion {
+            Completion::Ask {
+                question,
+                migrate,
+                demands,
+                held,
+            } => {
+                let inputs = self.inputs();
+                self.schedule.serve(inputs);
+                let owners = &self.owners_index();
+                self.allocator
+                    .answer((question, migrate), &demands, held, |owner| {
+                        owners.get(&owner).copied()
+                    })
+            }
+            Completion::Freed { pages } => self.allocator.freed(&pages),
+            Completion::Move { page, to, .. } => {
+                self.allocator.moving(&page, &to);
+                Ok(Vec::new())
+            }
+            _ => Ok(Vec::new()),
+        };
+        match answers {
+            Ok(answers) => {
+                for answer in answers {
+                    self.pair.submit(answer);
+                }
+            }
+            Err(fault) => self.fail(Error::Schedule(fault)),
+        }
+    }
+
+    /// Every owner's request.
+    fn owners_index(&self) -> HashMap<OwnerId, RequestId> {
+        self.cache
+            .iter()
+            .filter_map(|(id, entry)| entry.owner.map(|(owner, _)| (owner, *id)))
+            .collect()
+    }
+
+    /// The request `owner` acts for.
+    fn request_of(&self, owner: OwnerId) -> Option<RequestId> {
+        self.cache
+            .iter()
+            .find(|(_, entry)| entry.owner.is_some_and(|(known, _)| known == owner))
+            .map(|(id, _)| *id)
+    }
+
+    /// Ends request `id`, a prerequisite of whose step the pool refused, with an error: the
+    /// machine ends it as cancelled, and the terminal reports the refusal.
+    fn refuse(&mut self, id: RequestId, message: String) {
+        if let Some(entry) = self.cache.get_mut(&id) {
+            entry.terminal.get_or_insert(Event::Error { message });
+        }
+        self.take(Input::Cancelled { request: id.0 });
+    }
+
+    /// A group short of `positions` positions: the schedule's `preempt` names the shared blocks
+    /// that give way, which the machine grants when no request of the group holds them. The
+    /// running requests it names give way once the machine takes preemption as an input.
+    fn relieve(&mut self, index: usize, positions: u32) {
+        if self.blocks.keys.is_empty() {
+            return;
+        }
+        let blocks: Vec<(usize, Block)> = self
+            .blocks
+            .keys
+            .iter()
+            .map(|(&id, (_, published))| {
+                let at = evoserve::time::Instant::from_nanos(registry::clock::at(*published));
+                let block = Block::new(
+                    BlockId(id as u64),
+                    0,
+                    at,
+                    u32::try_from(self.block_size).unwrap_or(u32::MAX),
+                );
+                (id, block)
+            })
+            .collect();
+        let (ids, lent): (Vec<usize>, Vec<Block>) = blocks.into_iter().unzip();
+        let inputs = self.inputs();
+        self.schedule.serve(inputs);
+        let number = index;
+        let victims =
+            match self
+                .schedule
+                .preempt(Vec::new(), lent, Shortage::new(number, positions))
+            {
+                Ok(victims) => victims,
+                Err(fault) => return self.schedule_failed(fault),
+            };
+        let needed = (positions as usize).div_ceil(self.block_size.max(1)).max(1);
+        let reclaimed: Vec<usize> = victims
+            .into_iter()
+            .filter_map(|victim| victim.err())
+            .filter_map(|position| ids.get(position).copied())
+            .take(needed)
+            .collect();
+        for block in reclaimed {
+            self.take(Input::Reclaim { block });
+        }
+        self.perform();
+    }
+}
+
+/// Batch outputs (SD §7.2).
+impl Scheduler {
+    /// Applies a batch's output: each row's outcome joins its launched step's, a failed call's
+    /// error is kept for its request's terminal, and once every part of the step returned the
+    /// machine takes the step's end. A batch's error fails each of its rows.
+    pub(super) fn update(&mut self, batch: Batch, output: Result<BatchOutput, Error>) {
+        if let Some(index) = self.group_index(batch.group) {
+            let group = &mut self.groups[index];
+            group.in_flight = group.in_flight.saturating_sub(1);
+        }
+        let Some((key, positions)) = self.batches.remove(&batch.id) else {
+            return;
+        };
+
+        let mut outcomes: Vec<RowOutcome> = Vec::with_capacity(positions.len());
+        match output {
+            Err(error) => {
+                tracing::error!(batch = batch.id.0, %error, "a batch failed: its rows fail");
+                for id in &batch.requests {
+                    if let Some(entry) = self.cache.get_mut(id) {
+                        entry.terminal.get_or_insert(Event::Error {
+                            message: format!("batch {} failed: {error}", batch.id.0),
+                        });
+                    }
+                    outcomes.push(RowOutcome::Failed);
+                }
+            }
+            Ok(output) => {
+                self.count_batch(&batch, &output);
+                self.measure_step(&batch, &output);
+                self.close_run(&batch, &output);
+                let mut faulted = Vec::new();
+                for (row, id) in batch.requests.iter().enumerate() {
+                    let Some(call) = output.calls.get(row) else {
+                        outcomes.push(RowOutcome::Failed);
+                        continue;
+                    };
+                    if call.status == CallStatus::Ok {
+                        self.count_speculation(&batch, row, call);
+                        if let Some(entry) = self.cache.get_mut(id) {
+                            if entry.input.sampling.generated_logprobs_requested() {
+                                entry.scores = call.token_logprobs.iter().cloned().collect();
+                            }
+                            if entry.input.sampling.prompt_logprobs_requested()
+                                && !call.prompt_logprobs.is_empty()
+                            {
+                                let count = entry.input.sampling.n_prompt_logprobs;
+                                let positions = call
+                                    .prompt_logprobs
+                                    .iter()
+                                    .map(|entries| {
+                                        let mut entries = entries.clone();
+                                        requested_candidates(&mut entries, count);
+                                        PositionLogprobs { entries }
+                                    })
+                                    .collect();
+                                self.send_event(*id, Event::PromptLogprobs { positions });
+                            }
+                        }
+                        outcomes.push(RowOutcome::Done {
+                            tokens: call.tokens.clone(),
+                            named: BTreeMap::new(),
+                        });
+                        continue;
+                    }
+                    if call.error_code.is_some_and(ErrorCode::fatal) {
+                        let message = call.error_message.as_deref().unwrap_or("no message");
+                        return self.fail(Error::Executor(format!(
+                            "a worker's control-plane invariant failed in batch {}, call {row}: \
+                             {message}",
+                            batch.id.0
+                        )));
+                    }
+                    if call.error_code == Some(ErrorCode::NumericalFault) {
+                        faulted.push(*id);
+                    }
+                    let terminal = if call.error_code == Some(ErrorCode::InputError) {
+                        Event::Rejected {
+                            kind: RejectionKind::Invalid,
+                            message: call.error_message.clone().unwrap_or_else(|| {
+                                "the worker refused the request's inputs".to_owned()
+                            }),
+                        }
+                    } else {
+                        Event::Error {
+                            message: format!(
+                                "call {row} of batch {} ({}) failed: {}",
+                                batch.id.0,
+                                batch.function,
+                                call.error_message.as_deref().unwrap_or("no message")
+                            ),
+                        }
+                    };
+                    if let Some(entry) = self.cache.get_mut(id) {
+                        entry.terminal.get_or_insert(terminal);
+                    }
+                    outcomes.push(RowOutcome::Failed);
+                }
+                if !faulted.is_empty() {
+                    self.emit(super::Output::NumericalFault(batch.id, faulted));
+                }
+            }
+        }
+
+        let Some(launched) = self.launched.get_mut(&key) else {
+            return;
+        };
+        for (position, outcome) in positions.into_iter().zip(outcomes) {
+            if let Some(slot) = launched.outcomes.get_mut(position) {
+                *slot = Some(outcome);
+            }
+        }
+        launched.parts = launched.parts.saturating_sub(1);
+        if launched.parts == 0
+            && let Some(launched) = self.launched.remove(&key)
+        {
+            self.finish_launch(launched);
+        }
+        // Scores of tokens the machine did not commit (past a stop) are not sent.
+        for id in &batch.requests {
+            if let Some(entry) = self.cache.get_mut(id) {
+                entry.scores.clear();
+            }
+        }
+    }
+}
+
+/// The client's events.
+impl Scheduler {
+    /// Sends the tokens `Requests` committed to request `id` that are not sent yet, each with its
+    /// scores when the request asks for them.
+    fn send_tokens(&mut self, id: RequestId) {
+        let Some(entry) = self.cache.get_mut(&id) else {
+            return;
+        };
+        let tokens = std::mem::take(&mut entry.unsent);
+        let count = entry.input.sampling.n_logprobs;
+        let scored = entry.input.sampling.generated_logprobs_requested();
+        let mut events = Vec::with_capacity(tokens.len());
+        for token in tokens {
+            let candidates = if scored {
+                entry.scores.pop_front().map(|mut entries| {
+                    requested_candidates(&mut entries, count);
+                    entries
+                })
+            } else {
+                None
+            };
+            let logprob = candidates
+                .as_ref()
+                .and_then(|entries| entries.first())
+                .map(|entry| entry.logprob);
+            events.push(Event::TextToken { id: token, logprob });
+            if let Some(candidates) = candidates.filter(|entries| !entries.is_empty()) {
+                events.push(Event::TokenLogprobs {
+                    id: token,
+                    candidates,
+                });
+            }
+            entry.sent = entry.sent.saturating_add(1);
+        }
+        entry.emitted = Instant::now();
+        for event in events {
+            self.send_event(id, event);
+        }
+    }
+
+    /// The end of request `id`'s record: its last committed tokens are sent (an end-of-sequence
+    /// token that ended it is not), then its terminal: the one the scheduler chose, or the
+    /// machine's end as the client reads it.
+    fn end(&mut self, id: RequestId, end: End) {
+        let eos = self
+            .homes
+            .get(&id)
+            .and_then(|home| self.groups.get(*home))
+            .map(|group| group.capacity.eos_token_ids.clone())
+            .unwrap_or_default();
+        let Some(entry) = self.cache.get_mut(&id) else {
+            return;
+        };
+        let mut reason = FinishReason::MaxTokens;
+        let mut stop_reason: Option<StopReason> = None;
+        if end == End::Stopped {
+            let last = entry.unsent.last().copied();
+            if let Some(last) = last
+                && !entry.input.sampling.ignore_eos
+                && eos.contains(&last)
+            {
+                reason = FinishReason::Eos;
+                entry.unsent.pop();
+            } else if let Some(last) = last
+                && entry.input.generated_token_ids.len() + entry.sent as usize + entry.unsent.len()
+                    < entry.input.max_und_tokens
+            {
+                reason = FinishReason::Stop;
+                stop_reason = Some(StopReason::Token(last));
+            }
+        }
+        let cancelled = entry.cancelled.take();
+        let chosen = entry.terminal.take();
+        self.send_tokens(id);
+
+        let Some(entry) = self.cache.get_mut(&id) else {
+            return;
+        };
+        let finished = |reason: FinishReason, stop_reason: Option<StopReason>, entry: &Entry| {
+            Event::Finished {
+                reason,
+                stop_reason,
+                prompt_tokens: entry.input.prompt_token_ids.len(),
+                completion_tokens: entry.input.generated_token_ids.len() + entry.sent as usize,
+            }
+        };
+        let mut terminals = Vec::new();
+        match (chosen, end) {
+            (Some(error @ Event::Error { .. }), _) => {
+                terminals.push(error);
+                terminals.push(finished(FinishReason::Error, None, entry));
+            }
+            (Some(terminal), _) => terminals.push(terminal),
+            (None, End::Stopped | End::Length) => {
+                terminals.push(finished(reason, stop_reason, entry));
+            }
+            (None, End::Cancelled) => terminals.push(finished(
+                cancelled.unwrap_or(FinishReason::Cancelled),
+                None,
+                entry,
+            )),
+            (None, End::Failed) => {
+                terminals.push(Event::Error {
+                    message: "a step of the request failed".to_owned(),
+                });
+                terminals.push(finished(FinishReason::Error, None, entry));
+            }
+            (None, End::Refused) => terminals.push(Event::Rejected {
+                kind: RejectionKind::Invalid,
+                message: "the serving machine refused the request".to_owned(),
+            }),
+        }
+        entry.ended = true;
+        for terminal in terminals {
+            self.send_event(id, terminal);
+        }
+        self.respond_to_drain();
+    }
+
+    /// Ends request `id` on the daemon's word: one still waiting is gone at once; one the machine
+    /// holds ends there, its steps in flight running on with their outputs dropped.
+    pub(super) fn cancel(&mut self, id: RequestId, reason: FinishReason) {
+        if self.waiting.contains(&id) {
+            self.waiting.retain(|waiting| *waiting != id);
+            if let Some(entry) = self.cache.remove(&id) {
+                let event = Event::Finished {
+                    reason,
+                    stop_reason: None,
+                    prompt_tokens: entry.input.prompt_token_ids.len(),
+                    completion_tokens: entry.input.generated_token_ids.len(),
+                };
+                if !entry.warm_up {
+                    self.send_event(id, event);
+                }
+            }
+            return;
+        }
+        let Some(entry) = self.cache.get_mut(&id) else {
+            return;
+        };
+        if entry.ended {
+            return;
+        }
+        entry.cancelled = Some(reason);
+        self.take(Input::Cancelled { request: id.0 });
+        self.perform();
+    }
+
+    /// Events of a request its consumer took: their credit returns, up to the consumer's window,
+    /// and a question held for credit is answered once its step's events fit.
+    pub(super) fn consumed(&mut self, id: RequestId, events: u32) {
+        if let Some(entry) = self.cache.get_mut(&id) {
+            entry.credit = entry.credit.saturating_add(events).min(entry.window);
+        }
+        self.release_held(id);
+    }
+
+    /// Sends a request's event to the daemon, one event of its consumer's credit: with the rest
+    /// of the batch output's events while an output is applied, and at once otherwise. The events
+    /// of a warm-up request are dropped.
+    pub(super) fn send_event(&mut self, id: RequestId, event: Event) {
+        if let Some(entry) = self.cache.get_mut(&id) {
+            if entry.warm_up {
+                return;
+            }
+            entry.credit = entry.credit.saturating_sub(1);
+        }
+        match &mut self.outbox {
+            Some(events) => events.push((id, event)),
+            // An engine that no longer listens has stopped this scheduler's epoch.
+            None => {
+                let _ = self.output.send(super::Output::Events(vec![(id, event)]));
+            }
+        }
+    }
+}
+
+/// Keeps of one scored position the candidates its request asks for: the position's own token,
+/// then the first `count` of the position's most likely tokens without the token itself (vLLM's
+/// `{token} ∪ top-count`, the token first).
+fn requested_candidates(entries: &mut Vec<proto::request::TokenLogprob>, count: u32) {
+    let Some(own) = entries.first().map(|entry| entry.token_id) else {
+        return;
+    };
+    let mut kept = 1;
+    for index in 1..entries.len().min(1 + count as usize) {
+        if entries[index].token_id != own {
+            entries.swap(kept, index);
+            kept += 1;
+        }
+    }
+    entries.truncate(kept);
+}
