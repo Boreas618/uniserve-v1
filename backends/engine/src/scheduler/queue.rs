@@ -288,11 +288,20 @@ impl Pair {
         let mut requests = std::mem::take(&mut self.held).into_iter();
         let mut record = Vec::new();
         let mut posted = Ok(());
+        // Once a request waits for room, those behind it wait too, but a reply: an `Answer` or a
+        // `Moved` owes nothing of the completion queue, and the pool may wait for it before it
+        // responds to the requests outstanding, so it never waits behind one.
+        let mut waiting = false;
         for request in requests.by_ref() {
+            let reply = matches!(
+                request,
+                runtime::Request::Answer { .. } | runtime::Request::Moved { .. }
+            );
             let bytes = self.response_bytes(&request);
-            if owed.saturating_add(bytes) > ring {
+            if !reply && (waiting || owed.saturating_add(bytes) > ring) {
                 self.held.push(request);
-                break;
+                waiting = true;
+                continue;
             }
             record.clear();
             let number = self.next_submission;
@@ -310,8 +319,14 @@ impl Pair {
                 }
             }
             self.next_submission += 1;
+            // An `Answer` or a `Moved` replies to a token the pool holds (the question, the
+            // move): the Storage Server consumes it into the pool's input, and nothing responds
+            // to it, so it owes nothing of the completion queue.
+            if reply {
+                continue;
+            }
             owed = owed.saturating_add(bytes);
-            // `Answer`, `Moved` and `Instance` act for no owner.
+            // `Instance` acts for no owner.
             let owner = super::types::owner_of(&request);
             self.outstanding.insert(number, (owner, request, bytes));
         }
@@ -514,10 +529,13 @@ impl Pair {
     /// The most bytes the completion of `request` takes in the completion queue, with its number,
     /// variant and length word, padded, at most a whole ring (BP §11).
     fn response_bytes(&self, request: &runtime::Request) -> usize {
-        // The fields of the records (`evoserve_core::storage`): a key, a page, a list's length.
+        // The fields of the records (`evoserve_core::storage`): a key, a page, a list's length,
+        // a demand.
         const KEY: usize = 32;
         const PAGE: usize = 20;
         const LIST: usize = 4;
+        const DEMAND: usize = 39;
+        let ring = self.queue.max_record() + LENGTH_WORD;
 
         let fields = match request {
             runtime::Request::Detach { .. }
@@ -527,15 +545,19 @@ impl Pair {
             | runtime::Request::Moved { .. }
             | runtime::Request::Instance => Some(0),
             runtime::Request::Attach { .. } => Some(4),
+            // `Resized` states the arena's bytes.
+            runtime::Request::Resize { .. } => Some(8),
             runtime::Request::Evict { keys } => Some(LIST + KEY.saturating_mul(keys.len())),
             // Each key's block: its pages.
             runtime::Request::Pin { class, keys, .. } => self
                 .shape(*class)
                 .map(|shape| LIST + keys.len().saturating_mul(LIST + PAGE * shape.pages) + 4),
             // One `Place` of its one item: the blocks of each reach it may place, each its class,
-            // position and pages.
+            // position and pages; and before it the allocator's question about their pages,
+            // which the pool writes under number 0 and which must find room too (an `Ask` of
+            // one demand per page, `Answer` consuming it).
             runtime::Request::Grow { items, .. } => {
-                items
+                let place = items
                     .iter()
                     .try_fold(8 + 4 + LIST, |bytes: usize, (_, reaches)| {
                         reaches.iter().try_fold(bytes, |bytes, (class, through)| {
@@ -547,24 +569,41 @@ impl Pair {
                             let block = 1 + 4 + LIST + PAGE * shape.pages;
                             Some(bytes.saturating_add(blocks.saturating_mul(block)))
                         })
+                    });
+                let pages = items.iter().try_fold(0usize, |pages, (_, reaches)| {
+                    reaches.iter().try_fold(pages, |pages, (class, through)| {
+                        let shape = self.shape(*class)?;
+                        let blocks = match shape.positions {
+                            Some(positions) => through.div_ceil(positions.max(1)) as usize,
+                            None => 1,
+                        };
+                        Some(pages.saturating_add(blocks.saturating_mul(shape.pages)))
                     })
+                });
+                place.zip(pages).map(|(place, pages)| {
+                    let ask = record_bytes(ring, 8 + 1 + LIST + DEMAND * pages + 1);
+                    place.saturating_add(ask)
+                })
             }
             _ => None,
         };
 
-        let ring = self.queue.max_record() + LENGTH_WORD;
-        fields.map_or(ring, |fields| {
-            let record = 8usize.saturating_add(1).saturating_add(fields.max(1));
-            record
-                .checked_next_multiple_of(8)
-                .map_or(ring, |padded| (padded + LENGTH_WORD).min(ring))
-        })
+        fields.map_or(ring, |fields| record_bytes(ring, fields))
     }
 
     /// The block shape of context class `class`.
     fn shape(&self, class: u8) -> Option<ClassShape> {
         self.classes.get(usize::from(class)).copied().flatten()
     }
+}
+
+/// The bytes a completion record of `fields` bytes takes in a ring of `ring` bytes: its number
+/// and variant, padded to 8 bytes, with its length word; at most the whole ring.
+fn record_bytes(ring: usize, fields: usize) -> usize {
+    let record = 8usize.saturating_add(1).saturating_add(fields.max(1));
+    record
+        .checked_next_multiple_of(8)
+        .map_or(ring, |padded| (padded + LENGTH_WORD).min(ring))
 }
 
 /// Whether two requests are the same but for their stamps.
