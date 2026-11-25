@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use evoserve::interface::Interface;
-use evoserve::objects::{CheckpointObject, MediaObject};
-use evoserve::processor::{Completion, Messages, Prompt, Refusal};
+use evoserve::objects::{CheckpointObject, MediaObject, VocabularyObject};
+use evoserve::processor::{Completion, Messages, Prompt, Refusal, Served, Video};
+use evoserve::request::Media as Record;
 use registry::{
     Access, Budget, Extent, Handle, Handles, InterfaceBackend, Module, ObjectEntry, Term,
 };
@@ -24,6 +25,7 @@ const PROCESSOR: &str = "Processor";
 const OPEN: u32 = 0;
 const RENDER: u32 = 1;
 const PARSE: u32 = 2;
+const PROCESS: u32 = 4;
 
 /// The generations whose pools stay open: the serving one and those requests in flight still
 /// name, as an update leaves at most one generation on trial beside the kept one.
@@ -121,6 +123,18 @@ impl Processors {
             },
         };
         pool.call(PARSE, completion)
+    }
+
+    /// The media request `video` lowered by the processor `modules` register under what the
+    /// deployment `served` serves (`Processor::process`): its record, or why the processor
+    /// refuses it.
+    pub(crate) fn process(
+        &self,
+        modules: &Modules,
+        video: &Video,
+        served: &Served,
+    ) -> Result<Result<Record, Refusal>, String> {
+        self.pool(modules)?.call(PROCESS, &(video, served))
     }
 
     /// Validates that any processor registered for this checkpoint's architecture opens cleanly
@@ -254,6 +268,11 @@ impl Pool {
         let mut objects = crate::stats::objects();
         objects.register_backend(FileBackend(Files::at(self.checkpoint.clone())));
         objects.register_charged_service::<dyn MediaObject>(Box::new(HostMedia), Access::Read);
+        // A processor that tokenizes prompts of its own (`Processor::process`) reads the
+        // checkpoint's tokenizer; a checkpoint without one lends none.
+        if let Some(vocabulary) = Vocabulary::of(&self.checkpoint) {
+            objects.register_service::<dyn VocabularyObject>(Box::new(vocabulary), Access::Read);
+        }
         let mut registry = Registry::with_builtins(
             &self.builtins,
             self.package.as_ref(),
@@ -277,6 +296,35 @@ impl Pool {
             registry,
             processor,
         })
+    }
+}
+
+/// The checkpoint tokenizer's vocabulary a processor reads (`evoserve::base::vocabulary_encode`):
+/// the `tokenizer.json` of the checkpoint, or of its pipeline's `tokenizer` component.
+struct Vocabulary(tokenizers::Tokenizer);
+
+impl Vocabulary {
+    /// The vocabulary of the checkpoint at `checkpoint`; `None` when it holds no tokenizer.
+    fn of(checkpoint: &Path) -> Option<Self> {
+        ["tokenizer.json", "tokenizer/tokenizer.json"]
+            .iter()
+            .map(|name| checkpoint.join(name))
+            .find(|path| path.is_file())
+            .and_then(|path| tokenizers::Tokenizer::from_file(path).ok())
+            .map(Self)
+    }
+}
+
+impl VocabularyObject for Vocabulary {
+    fn token_id(&self, token: &str) -> Option<u32> {
+        self.0.token_to_id(token)
+    }
+
+    fn encode(&self, text: &str) -> evoserve::Result<Vec<u32>> {
+        self.0
+            .encode(text, false)
+            .map(|encoding| encoding.get_ids().to_vec())
+            .map_err(|error| evoserve::Error::new(format!("tokenizing a prompt: {error}")))
     }
 }
 

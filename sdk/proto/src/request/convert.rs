@@ -59,6 +59,13 @@ impl Request {
                 scheduler: None,
                 trace: request.trace,
             },
+            Self::Media(request) => wire::Request {
+                id: request.request_id.0,
+                priority: request.priority,
+                kind: Some(wire::request::Kind::Media(request.as_ref().into())),
+                scheduler: None,
+                trace: request.trace,
+            },
         }
     }
 
@@ -93,6 +100,13 @@ impl Request {
                 generation.priority = request.priority;
                 generation.trace = request.trace;
                 Ok(Self::Generation(Box::new(generation)))
+            }
+            wire::request::Kind::Media(media) => {
+                let mut media = MediaRequest::try_from(media)?;
+                media.request_id = id;
+                media.priority = request.priority;
+                media.trace = request.trace;
+                Ok(Self::Media(Box::new(media)))
             }
         }
     }

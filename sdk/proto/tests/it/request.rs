@@ -95,6 +95,34 @@ fn requests_come_back_from_their_messages_unchanged() {
     assert_eq!(Request::from_wire(message).unwrap(), request);
 }
 
+/// A media request comes back from the request interface's message as it went in: its identity,
+/// trace and priority from the enclosing message, its record and cache policy from its own.
+#[test]
+fn a_media_request_comes_back_from_its_message_unchanged() {
+    let request = Request::from(proto::request::MediaRequest {
+        request_id: RequestId(12),
+        trace: 5,
+        priority: -1,
+        media: evoserve::request::Media {
+            width: 1344,
+            height: 768,
+            frames: 22,
+            fps: 24,
+            seed: 3,
+            steps: 8,
+            units: 1,
+            prompt: vec![9, 8, 7],
+            ..evoserve::request::Media::default()
+        },
+        cache: CachePolicy {
+            isolation_key: Some(4),
+            ..CachePolicy::default()
+        },
+    });
+    assert_eq!(request.conditions(), 0);
+    assert_eq!(Request::decode_wire(&request.encode_wire()).unwrap(), request);
+}
+
 #[test]
 fn a_value_this_build_does_not_know_is_refused() {
     let mut message = Request::from(generation()).to_wire();

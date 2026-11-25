@@ -456,7 +456,8 @@ impl ShapeHost {
     /// Serves the request `waiting` states to the model's `next` until [`Self::end_next`].
     pub(crate) fn begin_next(&mut self, waiting: crate::package::Waiting) {
         self.record = Some(Record {
-            extra: waiting.extra,
+            extra: HashMap::new(),
+            media: waiting.media,
             generated: u64::from(waiting.generated),
             pending: u64::from(waiting.uncomputed),
             prompt: u64::from(waiting.prompt),
@@ -1362,6 +1363,16 @@ impl RequestStoreObject for ShapeRequestStore {
             .filter(|_| request == 0)?
             .extra
             .get(name)
+            .cloned()
+    }
+
+    fn media(&self, request: u64) -> Option<evoserve::request::Media> {
+        let host = lock(&self.0);
+        host.record
+            .as_ref()
+            .filter(|_| request == 0)?
+            .media
+            .as_deref()
             .cloned()
     }
 }

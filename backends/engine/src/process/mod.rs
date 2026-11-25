@@ -51,6 +51,7 @@ mod room;
 mod router;
 mod shapes;
 pub(crate) mod start;
+mod video;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::NonZeroU32;
@@ -1508,6 +1509,132 @@ impl MainProcess {
                                 },
                             )));
                         }
+                        // A video request lowers through its model's processor into one media
+                        // request: a background one becomes a job of the leader daemon, which
+                        // keeps its record; a synchronous one is computed as any request.
+                        if let Some(evoserve::request::Action::Video { content_type, body }) =
+                            request.action()
+                        {
+                            if agreed.0 < proto::MEDIA_REQUESTS
+                                || (request.is_background() && agreed.0 < proto::JOBS)
+                            {
+                                let failure = evoserve::handler::Failure {
+                                    status: 501,
+                                    code: "unsupported_action".to_owned(),
+                                    message: "this deployment's daemon submits no media request"
+                                        .to_owned(),
+                                    param: None,
+                                };
+                                return Ok(Some(wire::operated::Reports::HandledBytes(
+                                    respond_failed(host, &key, &request, failure)?,
+                                )));
+                            }
+                            let (processors, max_model_len) = chat.media();
+                            let lowered = video::served(&engine_config.video, max_model_len)
+                                .map_err(|message| evoserve::handler::Failure {
+                                    status: 500,
+                                    code: "server_error".to_owned(),
+                                    message,
+                                    param: None,
+                                })
+                                .and_then(|served| {
+                                    // A request that states no seed draws one: the arrival
+                                    // instant, apart from any other request's by its count.
+                                    let parsed = video::parse(content_type, body, || {
+                                        arrived_at.rotate_left(17)
+                                            ^ probes.fetch_add(1, Ordering::Relaxed)
+                                    })?;
+                                    video::lower(processors, &modules, parsed, &served, None)
+                                });
+                            let lowered = match lowered {
+                                Ok(lowered) => lowered,
+                                Err(failure) => {
+                                    return Ok(Some(wire::operated::Reports::HandledBytes(
+                                        respond_failed(host, &key, &request, failure)?,
+                                    )));
+                                }
+                            };
+                            // The deployment's routing program places token requests by their
+                            // prompts' cached prefixes; a media request names no slot, and the
+                            // daemon gives it the replica with the fewest requests in flight.
+                            let (prefill_slot, decode_slot) = (None, None);
+                            let background = request.is_background();
+                            let media = &lowered.request.media;
+                            let record = wire::JobRecord {
+                                model: lowered.model.clone().unwrap_or_default(),
+                                seconds: format!(
+                                    "{}",
+                                    f64::from(media.frames) / f64::from(media.fps.max(1))
+                                ),
+                                num_frames: media.frames,
+                                fps: media.fps,
+                                size: format!("{}x{}", media.width, media.height),
+                                total_steps: lowered.request.total_steps(),
+                                ..wire::JobRecord::default()
+                            };
+                            // A video request answers where its handler named, as a token
+                            // request does (`Request::reply_to`).
+                            let reply_to = request.replies_to().map(|reply_to| wire::ReplyTo {
+                                address: reply_to.address.clone(),
+                                preamble: reply_to.preamble.clone(),
+                            });
+                            let session = handlers::Subscription {
+                                key,
+                                request: request.accepted(),
+                            };
+                            let session = service::msgpack::encode(&session).map_err(|err| {
+                                anyhow::anyhow!("encoding a video session: {err}")
+                            })?;
+                            let task = wire::ComputeTask {
+                                request: proto::request::Request::from(lowered.request)
+                                    .encode_wire(),
+                                session: session.clone(),
+                                streamed: false,
+                                return_logprobs: false,
+                                prefill_slot,
+                                decode_slot,
+                                choices: Vec::new(),
+                                reply_to,
+                                conditions: lowered.conditions,
+                            };
+                            let handled = if background {
+                                wire::HandledBytes {
+                                    need_more: false,
+                                    need_bytes: 0,
+                                    consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
+                                    response: Vec::new(),
+                                    close_after: false,
+                                    compute: None,
+                                    subscription: None,
+                                    job: Some(wire::JobRequest {
+                                        session,
+                                        kind: Some(wire::job_request::Kind::Create(
+                                            wire::JobCreate {
+                                                task: Some(task),
+                                                record: Some(record),
+                                            },
+                                        )),
+                                    }),
+                                }
+                            } else {
+                                wire::HandledBytes {
+                                    need_more: false,
+                                    need_bytes: 0,
+                                    consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
+                                    response: Vec::new(),
+                                    close_after: false,
+                                    compute: Some(task),
+                                    subscription: None,
+                                    job: None,
+                                }
+                            };
+                            return Ok(Some(wire::operated::Reports::HandledBytes(handled)));
+                        }
+                        // A chat request renders its messages into one choice and a
+                        // completion tokenizes its prompts into one choice per prompt and
+                        // sample; every choice lowers into a generation request of its own,
+                        // which the rest of this path routes, submits and formats alike. The
+                        // daemon's engine client names each request as it submits it.
                         // A generation renders a conversation or tokenizes a text into each
                         // prompt's tokens, and computes each prompt once per sample; every
                         // choice lowers into a generation request of its own, which the rest of
@@ -1619,6 +1746,7 @@ impl MainProcess {
                                 decode_slot: first_task.decode_slot,
                                 choices: tasks,
                                 reply_to,
+                                conditions: Vec::new(),
                             }),
                             subscription: None,
                             job: None,
@@ -1761,16 +1889,21 @@ impl MainProcess {
 
         self.work_pooled(Box::new(move || {
             let result = (|| -> Result<Option<wire::operated::Reports>> {
-                let proto::request::Request::Generation(request) =
-                    proto::request::Request::decode_wire(&req.request)
-                        .map_err(|err| anyhow::anyhow!("the routed request: {err}"))?;
+                let decoded = proto::request::Request::decode_wire(&req.request)
+                    .map_err(|err| anyhow::anyhow!("the routed request: {err}"))?;
                 let slots: Vec<router::Slot> = req.slots.iter().map(router::Slot::from).collect();
-                let routed = service::lock(&router).route(
-                    &engine_config,
-                    (&builtins, package.as_ref()),
-                    &request,
-                    &slots,
-                );
+                // The routing program places a token request by its prompt; a media request is
+                // placed nowhere, and the daemon gives it the least loaded replica.
+                let routed = match &decoded {
+                    proto::request::Request::Generation(request) => service::lock(&router)
+                        .route(
+                            &engine_config,
+                            (&builtins, package.as_ref()),
+                            request,
+                            &slots,
+                        ),
+                    proto::request::Request::Media(_) => None,
+                };
                 let index = |slot: usize| u32::try_from(slot).ok();
                 Ok(Some(wire::operated::Reports::Routed(wire::Routed {
                     prefill_slot: routed.and_then(|(prefill, _)| index(prefill)),

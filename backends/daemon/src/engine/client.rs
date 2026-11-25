@@ -856,8 +856,7 @@ impl EngineClient {
         scheduler: Option<u32>,
     ) -> Result<(EventStream, Option<u32>), SubmitError> {
         let id = RequestId(self.shared.next_id.fetch_add(1, Ordering::Relaxed));
-        let Request::Generation(generation) = &mut request;
-        generation.request_id = id;
+        request.set_request_id(id);
         let (events, receiver) = mpsc::unbounded_channel();
         let (accepted, acceptance) = oneshot::channel();
         self.register(
@@ -2504,7 +2503,7 @@ mod tests {
                     }])
                     .collect()
             }
-            Arrival::TakenOver(_) => Vec::new(),
+            Arrival::Submitted(Request::Media(_)) | Arrival::TakenOver(_) => Vec::new(),
         })
     }
 
@@ -2579,7 +2578,9 @@ mod tests {
         let bound = <wire::ToEngine as service::Message>::MAX_BYTES;
         // Each token of `u32::MAX` takes five bytes of the frame's varints.
         let mut oversized = request(1);
-        let Request::Generation(generation) = &mut oversized;
+        let Request::Generation(generation) = &mut oversized else {
+            unreachable!("a token request")
+        };
         generation.prompt_token_ids = vec![u32::MAX; bound / 5 + 1];
         let within = std::time::Duration::from_secs(10);
 
@@ -2615,7 +2616,9 @@ mod tests {
             "{events:?}"
         );
         // The engine received the second request alone.
-        let Request::Generation(received) = engine.submitted.recv_timeout(within).unwrap();
+        let Request::Generation(received) = engine.submitted.recv_timeout(within).unwrap() else {
+            panic!("the engine received a token request")
+        };
         assert_eq!(received.prompt_token_ids, [1, 2, 3, 4]);
         assert!(engine.submitted.try_recv().is_err());
     }
