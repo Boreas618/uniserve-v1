@@ -99,8 +99,13 @@ impl Sessions {
             .lender_memory
             .as_deref()
             .ok_or("the lender's owner is gone")?;
+        let deployment = session.0.as_str();
+        let mut pages: Vec<(u8, Vec<NamedRun>, Vec<NamedRun>)> = Vec::with_capacity(work.pages.len());
+        for (class, _, destination, source) in &work.pages {
+            pages.push((*class, self.runs(deployment, source)?, self.runs(deployment, destination)?));
+        }
         let mut source: Sources = BTreeMap::new();
-        for (.., runs) in &work.pages {
+        for (_, runs, _) in &pages {
             let region = region_of(std::iter::once(runs))?;
             let ranks = self
                 .ranks(&session.0, &region, memory)
@@ -109,11 +114,6 @@ impl Sessions {
                 .collect();
             source.insert(region, ranks);
         }
-        let pages: Vec<(u8, Vec<NamedRun>, Vec<NamedRun>)> = work
-            .pages
-            .iter()
-            .map(|(class, _, destination, source)| (*class, source.clone(), destination.clone()))
-            .collect();
         let tasks = self.import_tasks(session, work, &source, &pages, None)?;
         Ok(self.prepare_transfer(session, number, tasks))
     }
@@ -166,7 +166,7 @@ impl Sessions {
             for (class, position, destination, _) in &work.pages {
                 let source = wanted(*class, *position)
                     .ok_or_else(|| format!("the lend holds no page {position} of class {class}"))?;
-                pages.push((*class, source, destination.clone()));
+                pages.push((*class, source, self.runs(&session.0, destination)?));
             }
             // A rank the lender's server states without a host is that server's.
             let mut source: Sources = BTreeMap::new();
@@ -340,6 +340,12 @@ impl Sessions {
                 "no lend of owner {owner} of session {session} stands"
             )));
         };
+        // The other host's server places the lent pages by the units this host's ranks state.
+        let blocks = blocks
+            .into_iter()
+            .map(|(class, position, pages)| Ok((class, position, self.runs(deployment, &pages)?)))
+            .collect::<std::result::Result<Vec<_>, String>>()
+            .map_err(|reason| invalid(&reason))?;
         let regions: std::collections::BTreeSet<String> = blocks
             .iter()
             .flat_map(|(.., runs)| runs.iter().map(|(region, ..)| region.clone()))

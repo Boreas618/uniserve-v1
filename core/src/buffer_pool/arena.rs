@@ -184,9 +184,9 @@
 //!
 //! # How the buffer pool composes it
 //!
-//! The ledger is self-contained: it uses nothing of [`super::BufferPool`], and the pool's request
-//! handlers do not use it yet. The pool holds one [`Arenas`] per queue pair that owns arenas and
-//! turns its inputs into the ledger's:
+//! The ledger is self-contained: it uses nothing of [`super::BufferPool`]. The pool holds one
+//! [`Arenas`] per queue pair that owns arenas and turns its inputs into the ledger's (the pool's
+//! side is `super::pages`):
 //!
 //! | `BufferPool` input | Ledger input |
 //! | --- | --- |
@@ -194,16 +194,16 @@
 //! | Queue-pair `Grow` of a step | [`Input::Step`]: the step's batch stamp and the demands derived from the classes' page shapes |
 //! | The engine's answer to a held `Allocate` or `Migrate` | [`Allocate::answer`], [`Migrate::answer`] |
 //! | A worker's end of a held `Move` | [`Move::finished`] |
-//! | `Release`, `Evict`, `Detach`, and the drop of a block's last reference | [`Input::Release`] with the block's pages and the stamps of the batches that may read them |
+//! | The drop of a paged block's last reference, by `Release`, `Evict`, `Detach` or a close | [`Input::Release`] with the block's pages; the stamps of the batches that read them are the ledger's own `Advance`s |
 //! | `Advance { client, group, completed }` | [`Input::Advance`] to every owner's ledger (a shared page's readers may be of another session); a closed session's groups advance to `u64::MAX` |
-//! | A new allocator instance of the queue pair | [`Input::Instance`] |
+//! | A new allocator instance of the queue pair (`Instance`) | [`Input::Instance`] |
+//! | `Resize { arena, bytes }` of an arena the queue pair's ledger holds | [`Input::Resize`] |
 //!
 //! Its outputs: [`Output::Place`] becomes the pool's placement completion for the block's owner
 //! table; [`Output::Repointed`] repoints the pool's record of the block's pages; [`Output::Allocate`],
 //! [`Output::Migrate`], [`Output::Move`], [`Output::Deallocate`], [`Output::Shortage`] and
-//! [`Output::Refused`] leave through the pool to its backend as they are. A quota change of an arena
-//! (`Resize`) is the pool's to add with the rewiring: an arena may grow at any time, and shrink
-//! only once no range reaches past its new end.
+//! [`Output::Refused`] leave through the pool to its backend as they are. An arena may grow at any
+//! time, and shrinks only once no range reaches past its new end.
 
 use vstd::prelude::*;
 
@@ -224,25 +224,10 @@ verus! {
 /// `completed` word is at least the sequence; a sequence of 0 is reached from the start.
 pub type Stamp = (ClientId, GroupId, u64);
 
-/// A page's place: its arena and its bytes there. A `Page` is plain data that grants nothing: an
-/// allocator states places with it, and only the arena's ledger decides what a place holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Page {
-    /// The number of the arena, host-wide.
-    pub arena: u32,
-    /// The byte the page starts at.
-    pub offset: u64,
-    /// The page's bytes.
-    pub bytes: u64,
-}
-
-/// Where a page's bytes are, or go: a place in an arena, or a tier by its number among the tiers
-/// the deployment registered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Location {
-    Page(Page),
-    Tier(u32),
-}
+/// A page's place ([`crate::storage::Page`]): plain data that grants nothing. An allocator states
+/// places with it, and only the arena's ledger decides what a place holds. Where a page's bytes
+/// are, or go: [`crate::storage::Location`].
+pub use crate::storage::{Location, Page};
 
 /// A page a step needs, or a copy the base may keep: the allocator's `Demand`, with the block it
 /// is a page of.
@@ -250,6 +235,8 @@ pub enum Location {
 /// The ledger reads `block`, `arena`, `bytes`, `align` and `optional`; it carries `owner`,
 /// `context`, `position` and `copy_of` to the allocator untouched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct Demand {
     /// The page set the page belongs to. The demands of one block are listed one after another,
     /// and a block is placed whole or not at all.
@@ -275,6 +262,8 @@ pub struct Demand {
 
 /// What a held range of an arena is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub enum Hold {
     /// A page of the block, which its holders read and the block's writers write.
     Live(BlockId),
@@ -287,6 +276,8 @@ pub enum Hold {
 
 /// One held range of an arena.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct Held {
     pub offset: u64,
     pub bytes: u64,
@@ -297,6 +288,9 @@ pub struct Held {
 
 /// The stamps the bytes of retired ranges wait for, under one number.
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct Retirement {
     pub id: u64,
     /// Every batch that may read or write the ranges: they return once all are reached.
@@ -305,6 +299,9 @@ pub struct Retirement {
 
 /// A move in flight: the copy of a block's page to `to`, which ends with [`Move::finished`].
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct Flight {
     pub id: u64,
     pub block: BlockId,
@@ -320,6 +317,9 @@ pub struct Flight {
 
 /// The question the owner's allocator is answering, or the episode it is in.
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub enum Question {
     /// No question is open.
     Idle,
@@ -1477,6 +1477,57 @@ impl Output {
     /// The notice of `count` refusals.
     pub closed spec fn spec_refused(count: u64) -> Output {
         Output::Refused(Refused { count })
+    }
+}
+
+impl Place {
+    /// The block and the pages it reads from now on, taken out of the placement by the pool that
+    /// carries it out.
+    pub fn into_parts(self) -> (parts: (BlockId, Vec<Page>))
+        ensures
+            parts.0 == self.spec_block(),
+            parts.1@ == self.spec_pages(),
+    {
+        (self.block, self.pages)
+    }
+}
+
+impl Repointed {
+    /// The block, the place its page left and the place it reads it at from now on.
+    pub fn into_parts(self) -> (parts: (BlockId, Page, Location))
+        ensures
+            parts.0 == self.spec_block(),
+            parts.1 == self.spec_from(),
+            parts.2 == self.spec_to(),
+    {
+        (self.block, self.from, self.to)
+    }
+}
+
+impl Deallocate {
+    /// The places that are free again.
+    pub fn into_pages(self) -> (pages: Vec<Page>)
+        ensures
+            pages@ == self.spec_pages(),
+    {
+        self.pages
+    }
+}
+
+impl Shortage {
+    /// The demands of the blocks found no room.
+    pub fn into_unplaced(self) -> (unplaced: Vec<Demand>) {
+        self.unplaced
+    }
+}
+
+impl Refused {
+    /// The number of values refused.
+    pub fn counted(&self) -> (count: u64)
+        ensures
+            count == self.spec_count(),
+    {
+        self.count
     }
 }
 
@@ -2682,6 +2733,134 @@ impl Arenas {
             };
         }
         Some(m)
+    }
+
+    /// The ledger of `owner` with no arena: what a composing pool puts in a ledger's place while
+    /// it gives the ledger an input.
+    pub fn empty(owner: QueueId) -> (res: Arenas)
+        ensures
+            res.wf(),
+            res.view().owner == owner,
+    {
+        let m = Arenas {
+            owner,
+            arenas: Vec::new(),
+            completed: Vec::new(),
+            writers: Vec::new(),
+            retirements: Vec::new(),
+            flights: Vec::new(),
+            question: Question::Idle,
+            pending: FifoQueue::new(),
+            fresh: true,
+            next_id: 0,
+            refusals: 0,
+            outputs: FifoQueue::new(),
+        };
+        proof {
+            assert(m.view().arenas =~= Seq::<ArenaView>::empty());
+        }
+        m
+    }
+
+    /// Whether one of the arenas is numbered `index`.
+    pub fn holds_arena(&self, index: u32) -> (yes: bool) {
+        position(&self.arenas, index).is_some()
+    }
+
+    /// Whether no arena holds a range and no move is in flight: every byte of the arenas is
+    /// free.
+    pub fn holds_nothing(&self) -> (yes: bool) {
+        if self.flights.len() > 0 {
+            return false;
+        }
+        let mut a: usize = 0;
+        while a < self.arenas.len()
+            invariant
+                0 <= a <= self.arenas@.len(),
+            decreases self.arenas@.len() - a,
+        {
+            if self.arenas[a].held.len() > 0 {
+                return false;
+            }
+            a = a + 1;
+        }
+        true
+    }
+
+    /// The bytes of the arena numbered `index`, if one is.
+    pub fn arena_bytes(&self, index: u32) -> (bytes: Option<u64>) {
+        match position(&self.arenas, index) {
+            Some(p) => Some(self.arenas[p].bytes),
+            None => None,
+        }
+    }
+
+    /// The byte after the last range the arena numbered `index` holds: it shrinks to no fewer
+    /// bytes. `None` when no arena is numbered `index`.
+    pub fn arena_reach(&self, index: u32) -> (end: Option<u64>)
+        requires
+            self.wf(),
+    {
+        match position(&self.arenas, index) {
+            Some(p) => {
+                proof {
+                    let v = self.view();
+                    let h = v.arenas[p as int].held;
+                    assert(self.arenas@[p as int].view() == v.arenas[p as int]);
+                    assert(arena_wf(h, v.arenas[p as int].bytes));
+                    assert forall|i: int| 0 <= i < h.len() implies held_end(#[trigger] h[i]) <= u64::MAX as int by {
+                        assert(within(h[i], v.arenas[p as int].bytes));
+                    };
+                }
+                Some(reach(&self.arenas[p].held))
+            },
+            None => None,
+        }
+    }
+
+    /// Whether the arenas hold `page` as a live page of block `block`.
+    pub fn live_at(&self, page: Page, block: BlockId) -> (yes: bool)
+        requires
+            self.wf(),
+    {
+        let p = match position(&self.arenas, page.arena) {
+            Some(p) => p,
+            None => return false,
+        };
+        proof {
+            assert(self.arenas@[p as int].view() == self.view().arenas[p as int]);
+        }
+        match find(&self.arenas[p].held, page.offset) {
+            Some(k) => {
+                let h = self.arenas[p].held[k];
+                h.bytes == page.bytes && hold_is_live(h.hold, block)
+            },
+            None => false,
+        }
+    }
+
+    /// Takes every output queued, in the order the ledger produced them.
+    pub fn drain(&mut self) -> (outputs: Vec<Output>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+    {
+        let mut outputs: Vec<Output> = Vec::new();
+        while self.outputs.len() > 0
+            invariant
+                self.wf(),
+            decreases self.outputs.view().len(),
+        {
+            let ghost pre = self.view();
+            if let Some(output) = self.outputs.pop_front() {
+                outputs.push(output);
+            }
+            proof {
+                lemma_inv_kept(pre, self.view());
+            }
+        }
+        outputs
     }
 
     /// The queue pair whose allocator answers for these arenas.
@@ -7698,10 +7877,866 @@ impl Machine for Arenas {
     }
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// The ledger as an image states it
+// ---------------------------------------------------------------------------------------------
+
+/// One arena of a ledger as an image states it: its number, medium and bytes, and the ranges it
+/// holds, in order of offset.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+pub struct ImageArena {
+    pub index: u32,
+    pub medium: Medium,
+    pub bytes: u64,
+    pub held: Vec<Held>,
+}
+
+/// A ledger as an image states it ([`Arenas::stated`], [`Arenas::restore`]): every field but its
+/// outputs, which a composing pool takes as they leave, so that an image is made with none
+/// queued.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+pub struct ImageLedger {
+    pub owner: QueueId,
+    pub arenas: Vec<ImageArena>,
+    pub completed: Vec<Stamp>,
+    pub writers: Vec<Stamp>,
+    pub retirements: Vec<Retirement>,
+    pub flights: Vec<Flight>,
+    pub question: Question,
+    pub pending: Vec<Vec<Demand>>,
+    pub fresh: bool,
+    pub next_id: u64,
+    pub refusals: u64,
+}
+
+/// A question as a ledger's state compares it: each list by its values.
+pub ghost enum QuestionState {
+    Idle,
+    Allocate { id: u64, demands: Seq<Demand>, second: bool },
+    Migrate { id: u64, unplaced: Seq<Demand>, retry: Seq<Demand> },
+    Waiting { retry: Seq<Demand>, flights: Seq<u64>, retirements: Seq<u64> },
+}
+
+/// What an image keeps of a ledger, each list by its values: every field of its abstraction but
+/// the outputs, and each arena without its owner, which is the ledger's.
+pub ghost struct LedgerState {
+    pub owner: QueueId,
+    pub arenas: Seq<(u32, Medium, u64, Seq<Held>)>,
+    pub completed: Seq<Stamp>,
+    pub writers: Seq<Stamp>,
+    pub retirements: Seq<(u64, Seq<Stamp>)>,
+    pub flights: Seq<(u64, BlockId, Page, Location, u64, Option<Seq<Stamp>>)>,
+    pub question: QuestionState,
+    pub pending: Seq<Seq<Demand>>,
+    pub fresh: bool,
+    pub next_id: u64,
+    pub refusals: u64,
+}
+
+pub open spec fn question_state(q: Question) -> QuestionState {
+    match q {
+        Question::Idle => QuestionState::Idle,
+        Question::Allocate { id, demands, second } => QuestionState::Allocate { id, demands: demands@, second },
+        Question::Migrate { id, unplaced, retry } => QuestionState::Migrate { id, unplaced: unplaced@, retry: retry@ },
+        Question::Waiting { retry, flights, retirements } => QuestionState::Waiting {
+            retry: retry@,
+            flights: flights@,
+            retirements: retirements@,
+        },
+    }
+}
+
+pub open spec fn retirement_state(r: Retirement) -> (u64, Seq<Stamp>) {
+    (r.id, r.readers@)
+}
+
+pub open spec fn released_state(r: Option<Vec<Stamp>>) -> Option<Seq<Stamp>> {
+    match r {
+        Some(v) => Some(v@),
+        None => None,
+    }
+}
+
+pub open spec fn flight_state(f: Flight) -> (u64, BlockId, Page, Location, u64, Option<Seq<Stamp>>) {
+    (f.id, f.block, f.from, f.to, f.align, released_state(f.released))
+}
+
+pub open spec fn arena_state(a: ArenaView) -> (u32, Medium, u64, Seq<Held>) {
+    (a.index, a.medium, a.bytes, a.held)
+}
+
+pub open spec fn image_arena_state(a: ImageArena) -> (u32, Medium, u64, Seq<Held>) {
+    (a.index, a.medium, a.bytes, a.held@)
+}
+
+pub open spec fn demands_state(d: Vec<Demand>) -> Seq<Demand> {
+    d@
+}
+
+/// The state of a ledger's abstraction.
+pub open spec fn ledger_state(v: ArenasView) -> LedgerState {
+    LedgerState {
+        owner: v.owner,
+        arenas: v.arenas.map_values(|a: ArenaView| arena_state(a)),
+        completed: v.completed,
+        writers: v.writers,
+        retirements: v.retirements.map_values(|r: Retirement| retirement_state(r)),
+        flights: v.flights.map_values(|f: Flight| flight_state(f)),
+        question: question_state(v.question),
+        pending: v.pending.map_values(|d: Vec<Demand>| demands_state(d)),
+        fresh: v.fresh,
+        next_id: v.next_id,
+        refusals: v.refusals,
+    }
+}
+
+impl ImageLedger {
+    /// The ledger's state the image states.
+    pub open spec fn state(&self) -> LedgerState {
+        LedgerState {
+            owner: self.owner,
+            arenas: self.arenas@.map_values(|a: ImageArena| image_arena_state(a)),
+            completed: self.completed@,
+            writers: self.writers@,
+            retirements: self.retirements@.map_values(|r: Retirement| retirement_state(r)),
+            flights: self.flights@.map_values(|f: Flight| flight_state(f)),
+            question: question_state(self.question),
+            pending: self.pending@.map_values(|d: Vec<Demand>| demands_state(d)),
+            fresh: self.fresh,
+            next_id: self.next_id,
+            refusals: self.refusals,
+        }
+    }
+}
+
+/// Whether the ranges `s` hold I1 in an arena of `bytes`: each is not empty, lies inside the
+/// arena at a multiple of its alignment, and starts at or after the end of the one before.
+fn held_wf(s: &Vec<Held>, bytes: u64) -> (ok: bool)
+    ensures
+        ok ==> arena_wf(s@, bytes),
+{
+    let mut end: u64 = 0;
+    let mut i: usize = 0;
+    while i < s.len()
+        invariant
+            0 <= i <= s@.len(),
+            end <= bytes,
+            forall|j: int| 0 <= j < i ==> {
+                &&& (#[trigger] s@[j]).bytes > 0
+                &&& within(s@[j], bytes)
+                &&& held_end(s@[j]) <= end as int
+            },
+            forall|j: int, k: int| #![trigger s@[j], s@[k]] 0 <= j < k < i ==> held_end(s@[j]) <= s@[k].offset as int,
+        decreases s@.len() - i,
+    {
+        let h = s[i];
+        if h.bytes == 0 || h.align == 0 || h.offset < end || h.bytes > bytes || h.offset > bytes - h.bytes
+            || h.offset % h.align != 0 {
+            return false;
+        }
+        end = h.offset + h.bytes;
+        i = i + 1;
+    }
+    true
+}
+
+fn copy_held(s: &Vec<Held>) -> (t: Vec<Held>)
+    ensures
+        t@ == s@,
+{
+    let mut t: Vec<Held> = Vec::new();
+    let mut i: usize = 0;
+    while i < s.len()
+        invariant
+            0 <= i <= s@.len(),
+            t@ == s@.subrange(0, i as int),
+        decreases s@.len() - i,
+    {
+        t.push(s[i]);
+        proof {
+            assert(s@.subrange(0, i + 1) =~= s@.subrange(0, i as int).push(s@[i as int]));
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(s@.subrange(0, s@.len() as int) =~= s@);
+    }
+    t
+}
+
+fn copy_ids(s: &Vec<u64>) -> (t: Vec<u64>)
+    ensures
+        t@ == s@,
+{
+    let mut t: Vec<u64> = Vec::new();
+    let mut i: usize = 0;
+    while i < s.len()
+        invariant
+            0 <= i <= s@.len(),
+            t@ == s@.subrange(0, i as int),
+        decreases s@.len() - i,
+    {
+        t.push(s[i]);
+        proof {
+            assert(s@.subrange(0, i + 1) =~= s@.subrange(0, i as int).push(s@[i as int]));
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(s@.subrange(0, s@.len() as int) =~= s@);
+    }
+    t
+}
+
+fn copy_question(q: &Question) -> (r: Question)
+    ensures
+        question_state(r) == question_state(*q),
+{
+    match q {
+        Question::Idle => Question::Idle,
+        Question::Allocate { id, demands, second } => Question::Allocate {
+            id: *id,
+            demands: copy_demands(demands),
+            second: *second,
+        },
+        Question::Migrate { id, unplaced, retry } => Question::Migrate {
+            id: *id,
+            unplaced: copy_demands(unplaced),
+            retry: copy_demands(retry),
+        },
+        Question::Waiting { retry, flights, retirements } => Question::Waiting {
+            retry: copy_demands(retry),
+            flights: copy_ids(flights),
+            retirements: copy_ids(retirements),
+        },
+    }
+}
+
+fn copy_flight(f: &Flight) -> (g: Flight)
+    ensures
+        flight_state(g) == flight_state(*f),
+{
+    let released = match &f.released {
+        Some(readers) => Some(copy_stamps(readers)),
+        None => None,
+    };
+    Flight { id: f.id, block: f.block, from: f.from, to: f.to, align: f.align, released }
+}
+
+fn location_eq(l: Location, m: Location) -> (yes: bool)
+    ensures
+        yes == (l == m),
+{
+    match (l, m) {
+        (Location::Page(p), Location::Page(q)) => page_eq(p, q),
+        (Location::Tier(a), Location::Tier(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn hold_eq(h: Hold, k: Hold) -> (yes: bool)
+    ensures
+        yes == (h == k),
+{
+    match (h, k) {
+        (Hold::Live(a), Hold::Live(b)) => a == b,
+        (Hold::Retired { retirement: a }, Hold::Retired { retirement: b }) => a == b,
+        (Hold::Moving { move_id: a }, Hold::Moving { move_id: b }) => a == b,
+        _ => false,
+    }
+}
+
+/// What the range `k` of arena `a` waits for exists: a retirement for a retired range, a move in
+/// flight to it for a moving one ([`spec_holds_wf`]).
+pub open spec fn hold_known(v: ArenasView, a: int, k: int) -> bool {
+    match v.arenas[a].held[k].hold {
+        Hold::Retired { retirement } => exists|i: int|
+            0 <= i < v.retirements.len() && (#[trigger] v.retirements[i]).id == retirement,
+        Hold::Moving { move_id } => exists|j: int|
+            0 <= j < v.flights.len() && (#[trigger] v.flights[j]).id == move_id && v.flights[j].to
+                == Location::Page(page_of(v.arenas[a].index, v.arenas[a].held[k])),
+        Hold::Live(_) => true,
+    }
+}
+
+impl Arenas {
+    /// The ledger an image states, `None` unless it holds the ledger's invariant: every arena's
+    /// ranges apart, inside it and aligned, the arenas under distinct numbers, every number
+    /// issued once and below the next, every move's source live for its block and its destination
+    /// held for it, every retired range waiting for a retirement and every moving range the
+    /// destination of a move, and no demand waiting while no question is open. Its outputs are
+    /// none.
+    pub fn restore(image: &ImageLedger) -> (res: Option<Arenas>)
+        ensures
+            match res {
+                Some(m) => m.wf() && ledger_state(m.view()) == image.state(),
+                None => true,
+            },
+    {
+        let owner = image.owner;
+        let mut arenas: Vec<Arena> = Vec::new();
+        let mut a: usize = 0;
+        while a < image.arenas.len()
+            invariant
+                0 <= a <= image.arenas@.len(),
+                arenas@.len() == a,
+                forall|x: int| 0 <= x < a ==> {
+                    &&& (#[trigger] arenas@[x]).owner == owner
+                    &&& arena_wf(arenas@[x].held@, arenas@[x].bytes)
+                    &&& arena_state(arenas@[x].view()) == image_arena_state(image.arenas@[x])
+                },
+                forall|x: int, y: int|
+                    #![trigger arenas@[x], arenas@[y]]
+                    0 <= x < arenas@.len() && 0 <= y < arenas@.len() && x != y ==> arenas@[x].index != arenas@[y].index,
+            decreases image.arenas@.len() - a,
+        {
+            let stated = &image.arenas[a];
+            if !held_wf(&stated.held, stated.bytes) {
+                return None;
+            }
+            if position(&arenas, stated.index).is_some() {
+                return None;
+            }
+            arenas.push(Arena {
+                index: stated.index,
+                medium: stated.medium,
+                bytes: stated.bytes,
+                owner,
+                held: copy_held(&stated.held),
+            });
+            a = a + 1;
+        }
+
+        let mut retirements: Vec<Retirement> = Vec::new();
+        let mut r: usize = 0;
+        while r < image.retirements.len()
+            invariant
+                0 <= r <= image.retirements@.len(),
+                retirements@.len() == r,
+                forall|x: int| 0 <= x < r ==> retirement_state(#[trigger] retirements@[x]) == retirement_state(image.retirements@[x]),
+            decreases image.retirements@.len() - r,
+        {
+            let readers = copy_stamps(&image.retirements[r].readers);
+            retirements.push(Retirement { id: image.retirements[r].id, readers });
+            r = r + 1;
+        }
+
+        let mut flights: Vec<Flight> = Vec::new();
+        let mut f: usize = 0;
+        while f < image.flights.len()
+            invariant
+                0 <= f <= image.flights@.len(),
+                flights@.len() == f,
+                forall|x: int| 0 <= x < f ==> flight_state(#[trigger] flights@[x]) == flight_state(image.flights@[x]),
+            decreases image.flights@.len() - f,
+        {
+            flights.push(copy_flight(&image.flights[f]));
+            f = f + 1;
+        }
+
+        let mut pending: FifoQueue<Vec<Demand>> = FifoQueue::new();
+        let mut p: usize = 0;
+        while p < image.pending.len()
+            invariant
+                0 <= p <= image.pending@.len(),
+                pending.wf(),
+                pending.view().len() == p,
+                forall|x: int| 0 <= x < p ==> demands_state(#[trigger] pending.view()[x]) == demands_state(image.pending@[x]),
+            decreases image.pending@.len() - p,
+        {
+            let ghost before = pending.view();
+            pending.push_back(copy_demands(&image.pending[p]));
+            proof {
+                assert forall|x: int| 0 <= x < p + 1 implies demands_state(#[trigger] pending.view()[x]) == demands_state(image.pending@[x]) by {
+                    if x < p {
+                        assert(pending.view()[x] == before[x]);
+                    }
+                };
+            }
+            p = p + 1;
+        }
+
+        let question = copy_question(&image.question);
+        let idle = match question {
+            Question::Idle => true,
+            _ => false,
+        };
+        if idle && image.pending.len() > 0 {
+            return None;
+        }
+
+        let m = Arenas {
+            owner,
+            arenas,
+            completed: copy_stamps(&image.completed),
+            writers: copy_stamps(&image.writers),
+            retirements,
+            flights,
+            question,
+            pending,
+            fresh: image.fresh,
+            next_id: image.next_id,
+            refusals: image.refusals,
+            outputs: FifoQueue::new(),
+        };
+        proof {
+            let v = m.view();
+            assert forall|x: int| 0 <= x < v.arenas.len() implies {
+                &&& arena_wf((#[trigger] v.arenas[x]).held, v.arenas[x].bytes)
+                &&& v.arenas[x].owner == v.owner
+            } by {
+                assert(v.arenas[x] == m.arenas@[x].view());
+            };
+            assert forall|x: int, y: int|
+                #![trigger v.arenas[x], v.arenas[y]]
+                0 <= x < v.arenas.len() && 0 <= y < v.arenas.len() && x != y implies v.arenas[x].index != v.arenas[y].index by {
+                assert(v.arenas[x] == m.arenas@[x].view());
+                assert(v.arenas[y] == m.arenas@[y].view());
+            };
+        }
+        if !m.issued_once() || !m.flights_held() || !m.holds_known() {
+            return None;
+        }
+        proof {
+            let v = m.view();
+            let s = ledger_state(v);
+            let t = image.state();
+            assert(s.arenas =~= t.arenas) by {
+                assert forall|x: int| 0 <= x < s.arenas.len() implies s.arenas[x] == t.arenas[x] by {
+                    assert(v.arenas[x] == m.arenas@[x].view());
+                };
+            };
+            assert(s.retirements =~= t.retirements);
+            assert(s.flights =~= t.flights);
+            assert(s.pending =~= t.pending);
+            assert(s == t);
+        }
+        Some(m)
+    }
+
+    /// Whether every number the ledger issued is its own and below the next ([`spec_ids_wf`]).
+    fn issued_once(&self) -> (ok: bool)
+        ensures
+            ok ==> spec_ids_wf(self.view()),
+    {
+        let next = self.next_id;
+        let rs = &self.retirements;
+        let fs = &self.flights;
+        let mut i: usize = 0;
+        while i < rs.len()
+            invariant
+                0 <= i <= rs@.len(),
+                forall|x: int| 0 <= x < i ==> (#[trigger] rs@[x]).id < next,
+                forall|x: int, y: int| #![trigger rs@[x], rs@[y]] 0 <= x < y < i ==> rs@[x].id != rs@[y].id,
+            decreases rs@.len() - i,
+        {
+            if rs[i].id >= next {
+                return false;
+            }
+            let mut k: usize = 0;
+            while k < i
+                invariant
+                    0 <= k <= i < rs@.len(),
+                    forall|x: int| 0 <= x < k ==> (#[trigger] rs@[x]).id != rs@[i as int].id,
+                decreases i - k,
+            {
+                if rs[k].id == rs[i].id {
+                    return false;
+                }
+                k = k + 1;
+            }
+            i = i + 1;
+        }
+        let mut j: usize = 0;
+        while j < fs.len()
+            invariant
+                0 <= j <= fs@.len(),
+                forall|x: int| 0 <= x < j ==> (#[trigger] fs@[x]).id < next,
+                forall|x: int, y: int|
+                    #![trigger fs@[x], fs@[y]]
+                    0 <= x < y < j ==> fs@[x].id != fs@[y].id && fs@[x].from != fs@[y].from,
+                forall|x: int, y: int| #![trigger rs@[x], fs@[y]] 0 <= x < rs@.len() && 0 <= y < j ==> rs@[x].id != fs@[y].id,
+            decreases fs@.len() - j,
+        {
+            if fs[j].id >= next {
+                return false;
+            }
+            let mut k: usize = 0;
+            while k < j
+                invariant
+                    0 <= k <= j < fs@.len(),
+                    forall|x: int| 0 <= x < k ==> (#[trigger] fs@[x]).id != fs@[j as int].id && fs@[x].from != fs@[j as int].from,
+                decreases j - k,
+            {
+                if fs[k].id == fs[j].id || page_eq(fs[k].from, fs[j].from) {
+                    return false;
+                }
+                k = k + 1;
+            }
+            let mut q: usize = 0;
+            while q < rs.len()
+                invariant
+                    0 <= q <= rs@.len(),
+                    j < fs@.len(),
+                    forall|x: int| 0 <= x < q ==> (#[trigger] rs@[x]).id != fs@[j as int].id,
+                decreases rs@.len() - q,
+            {
+                if rs[q].id == fs[j].id {
+                    return false;
+                }
+                q = q + 1;
+            }
+            j = j + 1;
+        }
+        let below = match &self.question {
+            Question::Allocate { id, .. } => *id < next,
+            Question::Migrate { id, .. } => *id < next,
+            _ => true,
+        };
+        if !below {
+            return false;
+        }
+        proof {
+            let v = self.view();
+            assert forall|x: int, y: int|
+                #![trigger v.retirements[x], v.retirements[y]]
+                0 <= x < v.retirements.len() && 0 <= y < v.retirements.len() && x != y implies v.retirements[x].id
+                    != v.retirements[y].id by {
+                if x < y {
+                    assert(rs@[x].id != rs@[y].id);
+                } else {
+                    assert(rs@[y].id != rs@[x].id);
+                }
+            };
+            assert forall|x: int, y: int|
+                #![trigger v.flights[x], v.flights[y]]
+                0 <= x < v.flights.len() && 0 <= y < v.flights.len() && x != y implies v.flights[x].id != v.flights[y].id
+                    && v.flights[x].from != v.flights[y].from by {
+                if x < y {
+                    assert(fs@[x].id != fs@[y].id && fs@[x].from != fs@[y].from);
+                } else {
+                    assert(fs@[y].id != fs@[x].id && fs@[y].from != fs@[x].from);
+                }
+            };
+        }
+        true
+    }
+
+    /// Whether the arena numbered `p.arena` holds a range at the page's offset, of its bytes, as
+    /// `hold`.
+    fn holds_at(&self, p: Page, hold: Hold) -> (yes: bool)
+        requires
+            spec_arenas_wf(self.view()),
+        ensures
+            yes ==> holds(self.view(), p, hold),
+    {
+        let a = match position(&self.arenas, p.arena) {
+            Some(a) => a,
+            None => return false,
+        };
+        proof {
+            assert(self.view().arenas[a as int] == self.arenas@[a as int].view());
+        }
+        match find(&self.arenas[a].held, p.offset) {
+            Some(k) => {
+                let h = self.arenas[a].held[k];
+                if h.bytes == p.bytes && hold_eq(h.hold, hold) {
+                    proof {
+                        let v = self.view();
+                        assert(v.arenas[a as int].held[k as int] == h);
+                        assert(at_arena(v, a as int, p.arena));
+                    }
+                    true
+                } else {
+                    false
+                }
+            },
+            None => false,
+        }
+    }
+
+    /// Whether every move's source is its block's live page and its destination in an arena is
+    /// held for it ([`spec_flights_wf`]).
+    fn flights_held(&self) -> (ok: bool)
+        requires
+            spec_arenas_wf(self.view()),
+        ensures
+            ok ==> spec_flights_wf(self.view()),
+    {
+        let mut j: usize = 0;
+        while j < self.flights.len()
+            invariant
+                spec_arenas_wf(self.view()),
+                0 <= j <= self.flights@.len(),
+                forall|x: int| 0 <= x < j ==> {
+                    &&& holds(self.view(), (#[trigger] self.view().flights[x]).from, Hold::Live(self.view().flights[x].block))
+                    &&& match self.view().flights[x].to {
+                        Location::Page(q) => holds(self.view(), q, Hold::Moving { move_id: self.view().flights[x].id }),
+                        Location::Tier(_) => true,
+                    }
+                },
+            decreases self.flights@.len() - j,
+        {
+            let flight = &self.flights[j];
+            if !self.holds_at(flight.from, Hold::Live(flight.block)) {
+                return false;
+            }
+            match flight.to {
+                Location::Page(q) => {
+                    if !self.holds_at(q, Hold::Moving { move_id: flight.id }) {
+                        return false;
+                    }
+                },
+                Location::Tier(_) => {},
+            }
+            j = j + 1;
+        }
+        true
+    }
+
+    /// Whether a retirement numbered `id` exists.
+    fn retirement_known(&self, id: u64) -> (yes: bool)
+        ensures
+            yes ==> exists|i: int| 0 <= i < self.view().retirements.len() && (#[trigger] self.view().retirements[i]).id == id,
+    {
+        let mut i: usize = 0;
+        while i < self.retirements.len()
+            invariant
+                0 <= i <= self.retirements@.len(),
+            decreases self.retirements@.len() - i,
+        {
+            if self.retirements[i].id == id {
+                proof {
+                    assert(self.view().retirements[i as int].id == id);
+                }
+                return true;
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    /// Whether a move numbered `id` is in flight to `to`.
+    fn flight_to(&self, id: u64, to: Location) -> (yes: bool)
+        ensures
+            yes ==> exists|j: int|
+                0 <= j < self.view().flights.len() && (#[trigger] self.view().flights[j]).id == id && self.view().flights[j].to == to,
+    {
+        let mut j: usize = 0;
+        while j < self.flights.len()
+            invariant
+                0 <= j <= self.flights@.len(),
+            decreases self.flights@.len() - j,
+        {
+            if self.flights[j].id == id && location_eq(self.flights[j].to, to) {
+                proof {
+                    assert(self.view().flights[j as int].id == id);
+                }
+                return true;
+            }
+            j = j + 1;
+        }
+        false
+    }
+
+    /// Whether every retired range waits for a retirement that exists and every moving range is
+    /// the destination of a move in flight ([`spec_holds_wf`]).
+    fn holds_known(&self) -> (ok: bool)
+        ensures
+            ok ==> spec_holds_wf(self.view()),
+    {
+        let mut a: usize = 0;
+        while a < self.arenas.len()
+            invariant
+                0 <= a <= self.arenas@.len(),
+                forall|x: int, k: int|
+                    #![trigger self.view().arenas[x].held[k]]
+                    0 <= x < a && 0 <= k < self.view().arenas[x].held.len() ==> hold_known(self.view(), x, k),
+            decreases self.arenas@.len() - a,
+        {
+            let index = self.arenas[a].index;
+            let held = &self.arenas[a].held;
+            proof {
+                assert(self.view().arenas[a as int] == self.arenas@[a as int].view());
+            }
+            let mut k: usize = 0;
+            while k < held.len()
+                invariant
+                    0 <= a < self.arenas@.len(),
+                    held == &self.arenas@[a as int].held,
+                    index == self.arenas@[a as int].index,
+                    self.view().arenas[a as int] == self.arenas@[a as int].view(),
+                    0 <= k <= held@.len(),
+                    forall|x: int, y: int|
+                        #![trigger self.view().arenas[x].held[y]]
+                        0 <= x < a && 0 <= y < self.view().arenas[x].held.len() ==> hold_known(self.view(), x, y),
+                    forall|y: int| 0 <= y < k ==> #[trigger] hold_known(self.view(), a as int, y),
+                decreases held@.len() - k,
+            {
+                let h = held[k];
+                match h.hold {
+                    Hold::Retired { retirement } => {
+                        if !self.retirement_known(retirement) {
+                            return false;
+                        }
+                    },
+                    Hold::Moving { move_id } => {
+                        let to = Location::Page(Page { arena: index, offset: h.offset, bytes: h.bytes });
+                        if !self.flight_to(move_id, to) {
+                            return false;
+                        }
+                    },
+                    Hold::Live(_) => {},
+                }
+                proof {
+                    assert(self.view().arenas[a as int].held[k as int] == h);
+                }
+                k = k + 1;
+            }
+            a = a + 1;
+        }
+        proof {
+            let v = self.view();
+            assert forall|x: int, k: int|
+                #![trigger v.arenas[x].held[k]]
+                0 <= x < v.arenas.len() && 0 <= k < v.arenas[x].held.len() implies hold_known(v, x, k) by {};
+        }
+        true
+    }
+}
+
 } // verus!
+
+impl Arenas {
+    /// The ledger as an image states it ([`Arenas::restore`]); `None` while outputs wait to be
+    /// taken, which an image does not keep.
+    pub fn stated(&self) -> Option<ImageLedger> {
+        if !self.outputs.is_empty() {
+            return None;
+        }
+        Some(ImageLedger {
+            owner: self.owner,
+            arenas: self
+                .arenas
+                .iter()
+                .map(|arena| ImageArena {
+                    index: arena.index,
+                    medium: arena.medium,
+                    bytes: arena.bytes,
+                    held: arena.held.clone(),
+                })
+                .collect(),
+            completed: self.completed.clone(),
+            writers: self.writers.clone(),
+            retirements: self
+                .retirements
+                .iter()
+                .map(|retirement| Retirement {
+                    id: retirement.id,
+                    readers: retirement.readers.clone(),
+                })
+                .collect(),
+            flights: self
+                .flights
+                .iter()
+                .map(|flight| Flight {
+                    id: flight.id,
+                    block: flight.block,
+                    from: flight.from,
+                    to: flight.to,
+                    align: flight.align,
+                    released: flight.released.clone(),
+                })
+                .collect(),
+            question: match &self.question {
+                Question::Idle => Question::Idle,
+                Question::Allocate { id, demands, second } => Question::Allocate {
+                    id: *id,
+                    demands: demands.clone(),
+                    second: *second,
+                },
+                Question::Migrate { id, unplaced, retry } => Question::Migrate {
+                    id: *id,
+                    unplaced: unplaced.clone(),
+                    retry: retry.clone(),
+                },
+                Question::Waiting { retry, flights, retirements } => Question::Waiting {
+                    retry: retry.clone(),
+                    flights: flights.clone(),
+                    retirements: retirements.clone(),
+                },
+            },
+            pending: self.pending.iter().cloned().collect(),
+            fresh: self.fresh,
+            next_id: self.next_id,
+            refusals: self.refusals,
+        })
+    }
+
+    /// The question the ledger has open and the moves it has in flight, as the outputs it gave
+    /// for them: what a backend that resumes the ledger from an image holds in place of the
+    /// tokens its predecessor held, whose queue-pair completions were written before the image
+    /// was made. The ledger takes one answer per question and one end per move and refuses
+    /// every other, so a token made again for the same question changes nothing a second time.
+    ///
+    /// A move's `after` is the stamps of the batches stated to write the owner's pages now,
+    /// which include those of when it was accepted: a copy started after them is started after
+    /// its writers.
+    pub fn outstanding(&self) -> Vec<Output> {
+        let mut outstanding = Vec::new();
+        match &self.question {
+            Question::Allocate { id, demands, .. } => outstanding.push(Output::Allocate(Allocate {
+                id: *id,
+                owner: self.owner,
+                demands: demands.clone(),
+                held: None,
+            })),
+            Question::Migrate { id, unplaced, .. } => outstanding.push(Output::Migrate(Migrate {
+                id: *id,
+                owner: self.owner,
+                unplaced: unplaced.clone(),
+            })),
+            Question::Idle | Question::Waiting { .. } => {}
+        }
+        outstanding.extend(self.flights.iter().map(|flight| {
+            Output::Move(Move {
+                id: flight.id,
+                block: flight.block,
+                page: flight.from,
+                to: flight.to,
+                after: self.writers.clone(),
+            })
+        }));
+        outstanding
+    }
+}
 
 // What an output states, and the responses made by consuming it. None of these constructs an
 // effect, or a response other than the one its output answers.
+
+impl Demand {
+    /// The demand as the queue pair's allocator is asked it (`storage::Demand`): without the
+    /// block, which is the ledger's.
+    pub fn stated(&self) -> crate::storage::Demand {
+        crate::storage::Demand {
+            owner: self.owner,
+            context: self.context,
+            position: self.position,
+            arena: self.arena,
+            bytes: self.bytes,
+            align: self.align,
+            optional: self.optional,
+            copy_of: self.copy_of,
+        }
+    }
+}
 
 impl Allocate {
     /// The question's number, which its answer carries.

@@ -14,9 +14,9 @@ verus! {
 impl BufferPool {
     /// Holds for `holder` the host copies of `keys` that every epoch may use:
     /// a copy an epoch on trial made is its own until its update is
-    /// committed (R8). Returns, for each key held, the run of its host
+    /// committed (R8). Returns, for each key held, the place of its host
     /// block. A key without such a copy is left out.
-    pub fn hold(&mut self, holder: u64, keys: &[Key]) -> (held: Vec<(Key, crate::storage::Run)>)
+    pub fn hold(&mut self, holder: u64, keys: &[Key]) -> (held: Vec<(Key, crate::storage::Page)>)
         requires
             old(self).inv(),
         ensures
@@ -25,7 +25,7 @@ impl BufferPool {
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
     {
-        let mut held: Vec<(Key, crate::storage::Run)> = Vec::new();
+        let mut held: Vec<(Key, crate::storage::Page)> = Vec::new();
         let mut i: usize = 0;
         while i < keys.len()
             invariant
@@ -50,13 +50,11 @@ impl BufferPool {
                     held.push((key, run));
                     self.retain_block(block_id);
                     // A hold is a holder: the copy is no longer evictable.
-                    self.touch(block_id);
                     self.holds_push(holder, block_id);
                 }
             }
             i = i + 1;
         }
-        self.settle_counts();
         held
     }
 
@@ -122,7 +120,6 @@ impl BufferPool {
             self.reclaim(blocks[i]);
             i = i + 1;
         }
-        self.settle_counts();
         true
     }
 }

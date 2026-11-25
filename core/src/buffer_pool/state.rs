@@ -1,6 +1,6 @@
-//! What the buffer pool states about itself: the capacity words of a
-//! region, what each block is observed as ([`BlockState`], the first row
-//! that applies), what waits, and whether its tables are consistent.
+//! What the buffer pool states about itself: what each block is observed
+//! as ([`BlockState`], the first row that applies), what waits, and whether
+//! its tables are consistent.
 
 use std::collections::BTreeMap;
 use vstd::prelude::*;
@@ -12,26 +12,16 @@ use crate::storage::{
 };
 
 use super::util::{
-    block_state_eq, block_state_min, block_state_rank, contains_u8, lookup_place_sorted,
-    medium_eq, push_u64, sat_add_u32, sat_add_u64, sort_and_dedup_place, sort_place_keys,
+    block_state_eq, block_state_min, block_state_rank, contains_u8, medium_eq, push_u64,
+    sat_add_u32, sat_add_u64,
     sort_u32_pairs,
     sort_u64_pairs,
 };
 use super::{
-    BlockId, BufferPool, Capacity, ClientId, Copy, Deferred, Held, QueueId, Target,
+    BlockId, BufferPool, ClientId, Copy, Deferred, Held, Target,
 };
 
 verus! {
-
-/// What a block's units count as, with `references` references held.
-fn counted(cached: Option<Key>, owned: u32, references: u32) -> Capacity {
-    match cached {
-        Some(key) if references == 1 => Capacity::Evictable(key),
-        Some(_) => Capacity::Nothing,
-        None if references > 0 && owned == 0 => Capacity::Retired,
-        None => Capacity::Nothing,
-    }
-}
 
 /// Whether a copy writes a block that its holders keep reading: one more
 /// memory of a block, or the remote store.
@@ -85,6 +75,20 @@ impl BufferPool {
             self.regions[region as usize].name.as_str()
         } else {
             ""
+        }
+    }
+
+    /// The bytes of one rank's part of a unit of region `region`, by the number the pool gave it:
+    /// a block of a unit region lies at a multiple of them. 0 for a number the pool gives no
+    /// region.
+    pub fn part_bytes(&self, region: u8) -> u64
+        requires
+            self.inv(),
+    {
+        if (region as usize) < self.regions.len() {
+            self.regions[region as usize].part_bytes
+        } else {
+            0
         }
     }
 
@@ -296,7 +300,6 @@ impl BufferPool {
         {
             let tier = tiers[ti];
             let mut capacity: u64 = 0;
-            let mut raw_place: Vec<(Key, usize)> = Vec::new();
             let mut ri: usize = 0;
             while ri < self.regions.len()
                 invariant
@@ -311,18 +314,16 @@ impl BufferPool {
                     && holds
                 {
                     capacity = sat_add_u64(capacity, self.regions[ri].units() as u64);
-                    self.regions[ri].append_eviction_order(&mut raw_place);
                 }
                 ri = ri + 1;
             }
-            let place = sort_and_dedup_place(raw_place);
 
-            let mut ranked: Vec<(usize, Key)> = Vec::new();
+            // The keys are listed in their cache order.
+            let mut keys: Vec<Key> = Vec::new();
             let mut ki: usize = 0;
             while ki < self.cache.len()
                 invariant
                     self.inv(),
-                    super::util::key_pairs_strictly_sorted(place@),
                     0 <= ki <= self.cache.keys_spec().len(),
                 decreases self.cache.keys_spec().len() - ki,
             {
@@ -350,105 +351,14 @@ impl BufferPool {
                     }
                 };
                 if include {
-                    let p = lookup_place_sorted(place.as_slice(), &key);
-                    ranked.push((p, key));
+                    keys.push(key);
                 }
                 ki = ki + 1;
-            }
-            let ranked = sort_place_keys(ranked);
-            let mut keys: Vec<Key> = Vec::with_capacity(ranked.len());
-            let mut ri2: usize = 0;
-            while ri2 < ranked.len()
-                invariant
-                    0 <= ri2 <= ranked@.len(),
-                decreases ranked@.len() - ri2,
-            {
-                keys.push(ranked[ri2].1);
-                ri2 = ri2 + 1;
             }
             out.push((tier, keys, capacity));
             ti = ti + 1;
         }
         out
-    }
-
-    /// Notes that the holders of a block changed.
-    pub(crate) fn touch(&mut self, block_id: BlockId)
-        requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-            super::keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).blocks@ == old(self).blocks@,
-            final(self).cache == old(self).cache,
-            final(self).quota@ == old(self).quota@,
-            final(self).memories@ == old(self).memories@,
-            final(self).groups == old(self).groups,
-    {
-        self.touched.push(block_id);
-    }
-
-    /// Counts again every block whose holders changed since the last time.
-    pub(crate) fn settle_counts(&mut self)
-        requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-            super::keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-    {
-        let mut touched: Vec<BlockId> = Vec::with_capacity(self.touched.len());
-        while self.touched.len() > 0
-            invariant
-                self.inv(),
-                super::keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-            decreases self.touched@.len(),
-        {
-            if let Some(bid) = self.touched.pop() {
-                touched.push(bid);
-            }
-        }
-        let mut i: usize = 0;
-        while i < touched.len()
-            invariant
-                self.inv(),
-                super::keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                0 <= i <= touched@.len(),
-            decreases touched@.len() - i,
-        {
-            let bid = touched[i];
-            if bid < self.blocks.len() && self.blocks[bid].is_some() {
-                let now = counted(
-                    self.block_cached(bid),
-                    self.block_owned(bid),
-                    self.block_refs(bid),
-                );
-                self.set_block_counted(bid, now);
-            }
-            i = i + 1;
-        }
-    }
-
-    /// The last reference to a block goes: its units count as nothing.
-    pub(crate) fn uncount(&mut self, block_id: BlockId)
-        requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-            super::keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            final(self).blocks@.len() == old(self).blocks@.len(),
-            final(self).groups == old(self).groups,
-    {
-        self.set_block_counted(block_id, Capacity::Nothing);
     }
 
     /// Whether a copy of the session `client` makes the block it writes private.
@@ -623,7 +533,8 @@ impl BufferPool {
         (cached, owned)
     }
 
-    /// Counts every block from its holders, and every region afresh (used when restoring an image).
+    /// Counts every block's holders afresh, and every region's free units (used when restoring an
+    /// image).
     pub(crate) fn recount(&mut self)
         requires
             old(self).inv(),
@@ -655,13 +566,9 @@ impl BufferPool {
                 self.set_block_cached(bid, c);
                 self.set_block_owned(bid, o);
                 self.set_block_refs(bid, if refs > 0 { refs } else { 1 });
-                self.set_block_counted_raw(bid, Capacity::Nothing);
-                let now = counted(c, o, refs);
-                self.set_block_counted(bid, now);
             }
             i = i + 1;
         }
-        self.touched.clear();
     }
 
     /// Scans every holder table and returns `(block_id, observed_state, ref_count)` for every held block.
@@ -827,6 +734,30 @@ impl BufferPool {
                 bj = bj + 1;
             }
             bi = bi + 1;
+        }
+
+        // A page set asked of a ledger and not yet placed or short holds one reference to each
+        // of its blocks.
+        let mut pi: usize = 0;
+        while pi < self.placing.len()
+            invariant
+                self.inv(),
+                states@.len() == n,
+                0 <= pi <= self.placing.keys_spec().len(),
+            decreases self.placing.keys_spec().len() - pi,
+        {
+            let listed = &self.placing.val_at(pi).blocks;
+            let mut pj: usize = 0;
+            while pj < listed.len()
+                invariant
+                    states@.len() == n,
+                    0 <= pj <= listed@.len(),
+                decreases listed@.len() - pj,
+            {
+                scan_record(&mut states, listed[pj].0, BlockState::Retired);
+                pj = pj + 1;
+            }
+            pi = pi + 1;
         }
 
         let mut cpi: usize = 0;
@@ -1054,17 +985,6 @@ impl BufferPool {
         }
     }
 
-    /// The capacity words of a region for a queue pair: `(available, retiring, evictable)`.
-    pub fn capacity(&self, queue: QueueId, region: u8) -> (u32, u32, u32)
-        requires
-            self.inv(),
-    {
-        if (region as usize) >= self.regions.len() {
-            return (0, 0, 0);
-        }
-        let found = &self.regions[region as usize];
-        (found.available(queue), found.retiring, found.evictable)
-    }
 
     #[cfg(test)]
     pub(crate) fn free_units(&self, region: u8) -> u32
@@ -1099,19 +1019,16 @@ impl BufferPool {
         }
 
         let mut shared_flag: Vec<bool> = Vec::with_capacity(n_blocks);
-        let mut evictable_flag: Vec<bool> = Vec::with_capacity(n_blocks);
         let mut private_count: Vec<u32> = Vec::with_capacity(n_blocks);
         let mut zb: usize = 0;
         while zb < n_blocks
             invariant
                 0 <= zb <= n_blocks,
                 shared_flag@.len() == zb,
-                evictable_flag@.len() == zb,
                 private_count@.len() == zb,
             decreases n_blocks - zb,
         {
             shared_flag.push(false);
-            evictable_flag.push(false);
             private_count.push(0);
             zb = zb + 1;
         }
@@ -1139,7 +1056,6 @@ impl BufferPool {
                 held@.len() == n_regions,
                 words@.len() == n_regions,
                 shared_flag@.len() == n_blocks,
-                evictable_flag@.len() == n_blocks,
                 0 <= bi <= blocks@.len(),
             decreases blocks@.len() - bi,
         {
@@ -1160,31 +1076,29 @@ impl BufferPool {
             if block_state_eq(obs, BlockState::Shared) {
                 shared_flag[bid] = true;
             }
-            let only_entry = block_state_eq(obs, BlockState::Shared) && brefs == 1;
-            if only_entry {
-                evictable_flag[bid] = true;
-            }
-            let stated = self.block_stated(bid);
-            let mut si: usize = 0;
-            while si < stated.len()
-                invariant
-                    n_regions == self.regions@.len(),
-                    held@.len() == n_regions,
-                    words@.len() == n_regions,
-                    0 <= si <= stated@.len(),
-                decreases stated@.len() - si,
-            {
-                let (reg, first, count) = stated[si];
-                if (reg as usize) < held.len() {
-                    held[reg as usize].push((first, count));
-                    let (wf, we, wret) = words[reg as usize];
-                    if only_entry {
-                        words[reg as usize] = (wf, sat_add_u32(we, count), wret);
-                    } else if block_state_eq(obs, BlockState::Retired) {
-                        words[reg as usize] = (wf, we, sat_add_u32(wret, count));
+            // A block's runs hold units of their regions; a paged block's pages are live pages
+            // of its page set in its ledger.
+            if let Some(b) = &self.blocks[bid] {
+                let mut si: usize = 0;
+                while si < b.runs.len()
+                    invariant
+                        n_regions == self.regions@.len(),
+                        held@.len() == n_regions,
+                        words@.len() == n_regions,
+                        0 <= si <= b.runs@.len(),
+                    decreases b.runs@.len() - si,
+                {
+                    let run = b.runs[si];
+                    if (run.region as usize) < held.len() {
+                        held[run.region as usize].push((run.first, run.count));
+                    }
+                    si = si + 1;
+                }
+                if let Some(paged) = &b.paged {
+                    if let Err(msg) = self.check_paged(bid, paged) {
+                        return Err(msg);
                     }
                 }
-                si = si + 1;
             }
             bi = bi + 1;
         }
@@ -1555,24 +1469,52 @@ impl BufferPool {
             sp = sp + 1;
         }
 
-        self.check_counts(blocks.as_slice(), words.as_slice(), evictable_flag.as_slice())
+        self.check_counts(blocks.as_slice(), words.as_slice())
     }
 
-    /// Checks capacity words and block counts against the linear scan.
+    /// Checks that the pages a paged block records are live pages of its page set in its ledger.
+    fn check_paged(&self, bid: BlockId, paged: &super::pages::Paged) -> Result<(), String>
+        requires
+            self.inv(),
+    {
+        let lidx = match self.ledger_find(paged.ledger) {
+            Some(i) => i,
+            None => return Ok(()),
+        };
+        let ledger = self.ledgers.val_at(lidx);
+        proof {
+            self.ledgers.lemma_map_view_at(lidx as int);
+        }
+        let mut i: usize = 0;
+        while i < paged.pages.len()
+            invariant
+                0 <= i <= paged.pages@.len(),
+                ledger.wf(),
+            decreases paged.pages@.len() - i,
+        {
+            if let crate::storage::Location::Page(page) = paged.pages[i] {
+                if !ledger.live_at(page, paged.set) {
+                    let mut msg = "block ".to_owned();
+                    push_u64(&mut msg, bid as u64);
+                    msg.push_str(" records a page its ledger does not hold live for it");
+                    return Err(msg);
+                }
+            }
+            i = i + 1;
+        }
+        Ok(())
+    }
+
+    /// Checks the blocks' holders and the regions' free words against the linear scan.
     fn check_counts(
         &self,
         blocks: &[(BlockId, BlockState, u32)],
         words: &[(u32, u32, u32)],
-        evictable_flag: &[bool],
     ) -> Result<(), String>
         requires
             self.inv(),
             words@.len() == self.regions@.len(),
-            evictable_flag@.len() == self.blocks@.len(),
     {
-        if self.touched.len() > 0 {
-            return Err("a handler left blocks it touched uncounted".to_owned());
-        }
         let (cached, owned) = self.holders();
         let mut bi: usize = 0;
         while bi < blocks.len()
@@ -1581,7 +1523,7 @@ impl BufferPool {
                 0 <= bi <= blocks@.len(),
             decreases blocks@.len() - bi,
         {
-            let (bid, _, refs) = blocks[bi];
+            let (bid, _, _) = blocks[bi];
             let rec_cached = self.block_cached(bid);
             let rec_owned = self.block_owned(bid);
             let exp_cached = if bid < cached.len() { cached[bid] } else { None };
@@ -1594,10 +1536,6 @@ impl BufferPool {
             if !cached_eq || rec_owned != exp_owned {
                 return Err("block cached/owned record disagrees with its holders".to_owned());
             }
-            let expected_cap = counted(rec_cached, rec_owned, refs);
-            if !super::capacity_eq(self.block_counted(bid), expected_cap) {
-                return Err("block capacity count disagrees with its holders".to_owned());
-            }
             bi = bi + 1;
         }
 
@@ -1606,55 +1544,16 @@ impl BufferPool {
             invariant
                 self.inv(),
                 words@.len() == self.regions@.len(),
-                evictable_flag@.len() == self.blocks@.len(),
                 0 <= rid <= self.regions@.len(),
             decreases self.regions@.len() - rid,
         {
             let region = &self.regions[rid];
-            let (free, evictable, retiring) = words[rid];
-            if region.free_units() != free || region.evictable != evictable || region.retiring != retiring {
+            let (free, _, _) = words[rid];
+            if region.free_units() != free {
                 let mut msg = "region ".to_owned();
                 push_u64(&mut msg, rid as u64);
                 msg.push_str(" counts disagree with scan");
                 return Err(msg);
-            }
-            // Check each queue pair's installed evictable units against scan.
-            let installed = region.installed_slice();
-            let mut ii: usize = 0;
-            while ii < installed.len()
-                invariant
-                    self.inv(),
-                    evictable_flag@.len() == self.blocks@.len(),
-                    0 <= ii <= installed@.len(),
-                decreases installed@.len() - ii,
-            {
-                let keys = &installed[ii].1;
-                let kept_units = installed[ii].2;
-                let mut scanned_units: u32 = 0;
-                let mut ki: usize = 0;
-                while ki < keys.len()
-                    invariant
-                        self.inv(),
-                        evictable_flag@.len() == self.blocks@.len(),
-                        0 <= ki <= keys@.len(),
-                    decreases keys@.len() - ki,
-                {
-                    if let Some(cidx) = self.cache_find(&keys[ki]) {
-                        if let Some(bid) = self.entry_copy_in_at(cidx, rid as u8) {
-                            if bid < evictable_flag.len() && evictable_flag[bid] {
-                                scanned_units = sat_add_u32(scanned_units, self.block_units(bid));
-                            }
-                        }
-                    }
-                    ki = ki + 1;
-                }
-                if kept_units != scanned_units {
-                    let mut msg = "region ".to_owned();
-                    push_u64(&mut msg, rid as u64);
-                    msg.push_str(" installed order units disagree with scan");
-                    return Err(msg);
-                }
-                ii = ii + 1;
             }
             rid = rid + 1;
         }
