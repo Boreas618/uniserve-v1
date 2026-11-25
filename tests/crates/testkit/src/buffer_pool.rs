@@ -543,6 +543,19 @@ impl InProcessPool {
         self.pool.region_number(name)
     }
 
+    /// The blocks of the context classes held privately for requests: [`Self::held_blocks`]
+    /// without the slot rows, which a preempted request keeps.
+    pub fn held_context_blocks(&self) -> u32 {
+        self.pool
+            .counts()
+            .iter()
+            .filter(|((_, class, state), _)| {
+                class.is_some() && *state == storage::protocol::BlockState::Private
+            })
+            .map(|(_, blocks)| *blocks)
+            .sum()
+    }
+
     /// Total blocks currently held privately for requests across every region.
     pub fn held_blocks(&self) -> u32 {
         self.pool

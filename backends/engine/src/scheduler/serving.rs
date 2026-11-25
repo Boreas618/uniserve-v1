@@ -1178,7 +1178,11 @@ impl Scheduler {
             return;
         };
         let tokens = u16::try_from(self.block_size).unwrap_or(u16::MAX);
+        let snapshots = self.cells(publish.blocks().iter().map(|(c, k, _)| (*c, *k)));
         if let Some(entry) = self.cache.get_mut(&id) {
+            for place in snapshots {
+                entry.checkpoints.remove(&place);
+            }
             entry.shared.extend(
                 publish
                     .blocks()
@@ -1350,6 +1354,13 @@ impl Scheduler {
             }
         }
 
+        // A commit's map of a snapshot replaces the request's own checkpoint there.
+        let mapped = self.cells(map.blocks().iter().map(|(c, k, _)| (*c, *k)));
+        if let Some(entry) = self.cache.get_mut(&id) {
+            for place in mapped {
+                entry.checkpoints.remove(&place);
+            }
+        }
         let mut runs: Vec<(u8, u32, Vec<Key>)> = Vec::new();
         let mut blocks: Vec<(usize, usize, Key)> = map
             .blocks()
@@ -1571,6 +1582,19 @@ impl Scheduler {
         u32::try_from(index).unwrap_or(u32::MAX)
     }
 
+    /// The `(class, position)` of each cell `(context, index)` of an overwritten context, as
+    /// [`Scheduler::position`] translates it: the checkpoints those cells name.
+    fn cells(&self, cells: impl Iterator<Item = (usize, usize)>) -> Vec<(u8, u32)> {
+        cells
+            .filter_map(|(context, index)| {
+                let class = *self.contexts.get(context)?;
+                self.overwritten
+                    .contains(&class)
+                    .then(|| (class, self.position(class, index)))
+            })
+            .collect()
+    }
+
     /// `Release`: a `Release` of each run of consecutive blocks of a context.
     fn release(&mut self, release: &Release) {
         let id = RequestId(release.request());
@@ -1590,7 +1614,30 @@ impl Scheduler {
                 entry.shared.remove(cell);
             }
         }
-        let mut runs: Vec<(u8, u32, u32)> = Vec::new();
+        // The checkpoints the machine releases leave the request's own; a preempted request
+        // also gives back those no commit snapshotted, and the live page of each overwritten
+        // context (position 0), of neither of which the machine has a cell: it computes its
+        // record again when it resumes, and its next `Grow` places the live page anew.
+        let released = self.cells(cells.iter().copied());
+        let preempted = self.serving.preempted().contains(&id.0);
+        let mut strays: Vec<(u8, u32)> = Vec::new();
+        if let Some(entry) = self.cache.get_mut(&id) {
+            for place in released {
+                entry.checkpoints.remove(&place);
+            }
+            if preempted {
+                strays = std::mem::take(&mut entry.checkpoints).into_iter().collect();
+            }
+        }
+        if preempted {
+            let mut live: Vec<(u8, u32)> = self.overwritten.iter().map(|&class| (class, 0)).collect();
+            live.sort_unstable();
+            strays.splice(0..0, live);
+        }
+        let mut runs: Vec<(u8, u32, u32)> = strays
+            .into_iter()
+            .map(|(class, at)| (class, at, 1))
+            .collect();
         for (context, index) in cells {
             let Some(&class) = self.contexts.get(context) else {
                 continue;
@@ -1879,7 +1926,20 @@ impl Scheduler {
             entry.unanswered = entry.unanswered.saturating_sub(1);
         }
         match (&request, completion) {
-            (runtime::Request::Grow { .. }, Completion::Place { owner, .. }) => {
+            (runtime::Request::Grow { .. }, Completion::Place { owner, blocks, .. }) => {
+                // The checkpoints the placement gave (an overwritten class's positions past its
+                // live page), which the request holds until a commit snapshots them.
+                if let Some(entry) = self
+                    .request_of(owner)
+                    .and_then(|id| self.cache.get_mut(&id))
+                {
+                    entry.checkpoints.extend(
+                        blocks
+                            .iter()
+                            .filter(|(class, at, _)| *at > 0 && self.overwritten.contains(class))
+                            .map(|(class, at, _)| (*class, *at)),
+                    );
+                }
                 if let Some(grow) = self.growing.remove(&owner) {
                     // The placement launches the answer once every reservation is placed: a
                     // paused scheduler forms no batch, so it gives the machine the placement at
