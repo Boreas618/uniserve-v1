@@ -195,7 +195,9 @@ async fn a_lost_replicas_request_continues_on_the_replica_that_serves() {
     let engine = leader_over("sim-model".into(), clients.clone());
 
     let mut request = text_request();
-    let Request::Generation(generation) = &mut request;
+    let Request::Generation(generation) = &mut request else {
+        panic!("the case submits a generation request");
+    };
     generation.max_und_tokens = 4;
     let (mut stream, (replica, _)) = engine.submit(request).await.expect("submit");
     assert_eq!(
@@ -269,7 +271,9 @@ async fn a_handoff_to_a_lost_replica_continues_where_the_schedule_routes_it() {
     let engine = leader_over("sim-model".into(), clients.clone());
 
     let mut request = text_request();
-    let Request::Generation(generation) = &mut request;
+    let Request::Generation(generation) = &mut request else {
+        panic!("the case submits a generation request");
+    };
     generation.max_und_tokens = 3;
     let (mut stream, _) = engine
         .submit_routed(request, Some((0, 0)), Some((1, 0)))

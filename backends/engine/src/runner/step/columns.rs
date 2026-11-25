@@ -1182,12 +1182,12 @@ mod tests {
     #[test]
     fn a_detached_forward_reads_its_rows_slot_state_from_the_snapshot_in_row_order() {
         let bucket = Bucket::decode(4, false);
-        let layout = Layout::of([&bucket], (0, 0)).unwrap();
+        let layout = Layout::of([&bucket], 0).unwrap();
         let mut block = vec![0xff; layout.bytes() as usize];
         let mut columns = progress(&[1, 1, 1]);
         // The rows continue slots 7, 2 and 5 of a runner of 8 slots.
         columns.slots = vec![7, 2, 5];
-        fill(&layout, 8, 128, &columns, &bucket, &[], None, &mut block).unwrap();
+        fill((&layout, 8, 128), &columns, &bucket, None, &mut block).unwrap();
 
         let moved = compact_slots(&layout, &mut block, &bucket, (8, 4)).unwrap();
 
