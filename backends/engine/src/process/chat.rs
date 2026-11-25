@@ -2302,107 +2302,14 @@ mod tests {
     }
 
     /// The chat engine of the checkpoint at `dir`, its requests processed by the processors the
-    /// tree's built-in packages register, lent [`HeaderProbe`] as the base's media backend.
+    /// tree's built-in packages register, which read images through the engine's media backend.
     fn engine(dir: &Path, max_model_len: u32) -> ChatEngine {
-        let mut engine = ChatEngine::load(dir, max_model_len, &[]);
-        engine.processors = Processors::with_media(dir, Arc::new(|| Box::new(HeaderProbe)));
+        let engine = ChatEngine::load(dir, max_model_len, &[]);
         let builtins = registry::tree_builtins().expect("the built-in packages build");
         engine
             .processors
             .adopt(&modules(), (builtins.clone(), None));
         engine
-    }
-
-    /// The media backend of the tests, standing in for the media child at its process boundary:
-    /// it probes an image's size from its header in this process and decodes nothing, so a
-    /// request's lowering does not depend on a media binary the host provides.
-    struct HeaderProbe;
-
-    impl HeaderProbe {
-        fn refused<T>(what: &str) -> evoserve::Result<T> {
-            Err(evoserve::Error::new(format!(
-                "the tests' media backend {what}"
-            )))
-        }
-    }
-
-    impl MediaObject for HeaderProbe {
-        fn decode_image(&self, _bytes: &[u8]) -> evoserve::Result<(u32, u32, Vec<u8>)> {
-            Self::refused("decodes no image")
-        }
-
-        fn probe(&self, kind: &str, bytes: &[u8]) -> evoserve::Result<Vec<u8>> {
-            if kind != "image" {
-                return Self::refused("probes images alone");
-            }
-            let (width, height) = image::ImageReader::new(Cursor::new(bytes))
-                .with_guessed_format()
-                .map_err(|error| evoserve::Error::new(error.to_string()))?
-                .into_dimensions()
-                .map_err(|error| evoserve::Error::new(error.to_string()))?;
-            Ok(serde_json::to_vec(
-                &json!({"kind": "image", "width": width, "height": height}),
-            )?)
-        }
-
-        fn resize_image(
-            &self,
-            _rgb: &[u8],
-            _src: (u32, u32),
-            _resized: (u32, u32),
-            _crop: (u32, u32, u32, u32),
-        ) -> evoserve::Result<Vec<u8>> {
-            Self::refused("resizes no image")
-        }
-
-        fn decode_video(
-            &self,
-            _bytes: &[u8],
-            _fps: u32,
-            _width: u32,
-            _height: u32,
-            _start_frame: u32,
-            _frames: u32,
-        ) -> evoserve::Result<Vec<u8>> {
-            Self::refused("decodes no video")
-        }
-
-        fn decode_audio(
-            &self,
-            _bytes: &[u8],
-            _native_rate: u32,
-            _target_rate: u32,
-            _start_sample: u64,
-            _source_samples: u64,
-            _samples: u64,
-        ) -> evoserve::Result<Vec<u8>> {
-            Self::refused("decodes no audio")
-        }
-
-        fn encode_video(
-            &self,
-            _rgb: &[u8],
-            _width: u32,
-            _height: u32,
-            _frames: u32,
-            _fps: u32,
-        ) -> evoserve::Result<Vec<u8>> {
-            Self::refused("encodes no video")
-        }
-
-        fn encode_audio(&self, _pcm: &[u8], _sample_rate: u32) -> evoserve::Result<Vec<u8>> {
-            Self::refused("encodes no audio")
-        }
-
-        fn mux_mp4(
-            &self,
-            _units: &[Vec<u8>],
-            _audio: &[u8],
-            _frame_rate: u32,
-            _audio_rate: u32,
-        ) -> evoserve::Result<Vec<u8>> {
-            Self::refused("muxes nothing")
-        }
     }
 
     /// Builds a minimal Qwen3-like checkpoint on disk (BPE tokenizer with ChatML / `<think>` /

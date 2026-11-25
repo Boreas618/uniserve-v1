@@ -311,13 +311,17 @@ Some options configure one kind of model, by what the served model family serves
 
 ### Media component
 
-Every probe, decode, encode and mux of media runs in the media component, `evoserve-media`, a program each process that handles media starts as a child of its own (`backends/media`): a video deployment's engines encode and mux its videos there, and a request's image, audio or video inputs, of a chat model as of a video model, are probed and decoded there. It links an FFmpeg built with libx264, which makes it a work under the GPL-3.0-or-later, so it is a separate, optional component, installed apart from `evoserve` ([its README](../backends/media/README.md#the-media-component)): as its package (`uv pip install ./backends/media/package`, or `--extra media` of the repository's environment), which places `evoserve-media` in the environment's `bin/`, or as a Cargo build (`cargo build --release -p media --bin evoserve-media --features vendored`). A process finds it by the first of:
+Every probe, decode, encode and mux of audio and video runs in the media component, `evoserve-media`, a program each process that handles them starts as a child of its own (`backends/media`): a video deployment's engines encode and mux its videos there, and a request's audio inputs and reference videos are probed and decoded there. Images are not: an image input, of a chat model as of a video model, is probed and decoded in the engine's own process by EvoServe's Apache-licensed image reader ([Image inputs](#image-inputs)). The media component links an FFmpeg built with libx264, which makes it a work under the GPL-3.0-or-later, so it is a separate, optional component, installed apart from `evoserve` ([its README](../backends/media/README.md#the-media-component)): as its package (`uv pip install ./backends/media/package`, or `--extra media` of the repository's environment), which places `evoserve-media` in the environment's `bin/`, or as a Cargo build (`cargo build --release -p media --bin evoserve-media --features vendored`). A process finds it by the first of:
 
 1. `EVOSERVE_MEDIA_BIN`, the path of the executable named explicitly. A path named there that is not an executable file is an error; nothing else is searched.
 2. `evoserve-media` beside the running `evoserve` executable's own file, where an installation into the same environment, or a Cargo build into the same target directory, places it.
 3. `evoserve-media` in the directories of `PATH`, in order.
 
-A host that serves only text needs no media component. On a host where it is found nowhere, a video deployment's start, or an update to one, is refused with an error that begins `this host cannot serve a video deployment` and states that `evoserve-media` is not installed, where it was looked for, its license and how to install it; a request whose media input needs the component fails with the same error, and nothing stands in for it. The leader checks its own host when it prepares the deployment; every other node of a deployment of several needs the component too, and a call there fails with the same error. A component found is located again each time a process starts a child of it, so one installed while a process runs serves the process's next media call.
+A host that serves chat, with or without image inputs, needs no media component. On a host where it is found nowhere, a video deployment's start, or an update to one, is refused with an error that begins `this host cannot serve a video deployment` and states that `evoserve-media` is not installed, where it was looked for, its license and how to install it; a request whose audio or video input needs the component fails with the same error, and nothing stands in for it. The leader checks its own host when it prepares the deployment; every other node of a deployment of several needs the component too, and a call there fails with the same error. A component found is located again each time a process starts a child of it, so one installed while a process runs serves the process's next media call.
+
+### Image inputs
+
+An image input is read in the engine's process by the `image` crate's Rust decoders (`media::read::read_image`, `backends/media`), which link no FFmpeg and are licensed MIT OR Apache-2.0, as are the format decoders they use (`png`, `zune-jpeg`, `image-webp`, `gif`), so every installation of EvoServe reads images. The formats read are those OpenAI's image inputs accept: PNG, JPEG, WebP and GIF, of which an animated GIF's first frame is read; the format is detected from the image's bytes, not from the media type its `data:` URL states. An image is converted to RGB as Pillow's `convert("RGB")` converts it, its EXIF orientation applied. An image of another format, bytes that are no image, an image that does not decode, and an image whose header states more than 178,956,970 pixels (Pillow's decompression-bomb limit) are refused with the request, by an error that names the cause, before the image is encoded; a chat request's image arrives as a base64 `data:` URL of at most 20 MB.
 
 ## Options
 
@@ -694,7 +698,7 @@ Condition media of video requests.
 | `probe_timeout` | `"30s"` | Time a demuxer may take to read one audio or video medium's streams |
 | `max_concurrent_probes` | The daemon's available parallelism | Media probed at once across requests |
 
-Media, reference videos among them, are probed and decoded by the [media component](#media-component), which a deployment that names `media_config` therefore needs on each of its hosts.
+Audio and reference videos are probed and decoded by the [media component](#media-component), which a video deployment needs on each of its hosts; images are read in the engine's process ([Image inputs](#image-inputs)).
 
 ## Replicas
 

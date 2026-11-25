@@ -4,7 +4,8 @@
 //!
 //! - [`probe_image`]: an image's format and its displayed size, its EXIF
 //!   orientation applied by the `image` decoder [`crate::read::read_image`]
-//!   decodes it with (orientations 5 to 8 swap the sides).
+//!   decodes it with (orientations 5 to 8 swap the sides), read in the calling
+//!   process.
 //! - [`probe_container`]: an audio or video file's demuxer and streams, read
 //!   by libavformat through the demuxers the caller allows, without decoding.
 //!   A video stream's frame count is the number of packets a decoder outputs
@@ -28,11 +29,14 @@ use crate::{Error, Result};
 
 /// The media the condition readers ([`crate::read`]) read, by kind.
 pub mod readable {
-    /// The image formats [`crate::read::read_image`] decodes.
-    pub const IMAGE_FORMATS: [image::ImageFormat; 3] = [
-        image::ImageFormat::Jpeg,
+    /// The image formats [`crate::read::read_image`] decodes: those OpenAI's image inputs
+    /// accept, PNG, JPEG, WebP and GIF, of which an animated GIF's first frame is read. An image
+    /// of another format is refused when it is probed or read.
+    pub const IMAGE_FORMATS: [image::ImageFormat; 4] = [
         image::ImageFormat::Png,
+        image::ImageFormat::Jpeg,
         image::ImageFormat::WebP,
+        image::ImageFormat::Gif,
     ];
 
     /// The largest image [`crate::read::read_image`] decodes, in pixels: Pillow's
@@ -74,56 +78,70 @@ pub struct ImageFacts {
     pub height: u32,
 }
 
-/// Reads an image's format and displayed size from its header, without
-/// decoding its pixels.
+/// The decoder of the image `encoded`, within the media the readers read: its format detected
+/// from its leading bytes (never from a media type a client states), one of
+/// [`readable::IMAGE_FORMATS`], and the size its header states at most
+/// [`readable::IMAGE_PIXELS`]. No pixel is decoded.
 ///
-/// The header is a client's bytes, so without the `ffmpeg` feature (every
-/// serving binary) it is parsed in the supervised `evoserve-media` child,
-/// where a parser's fault ends only the child.
+/// The decoder's allocations are bounded by the pixel bound at the widest sample layout these
+/// formats decode to (16-bit RGBA, eight bytes a pixel), so the pixel bound alone governs what
+/// one image may hold.
 ///
 /// # Errors
 ///
-/// [`Error::Codec`] when the format is unknown or the header cannot be read.
-pub fn probe_image(encoded: &[u8]) -> Result<ImageFacts> {
-    #[cfg(feature = "ffmpeg")]
-    {
-        image_header(encoded)
-    }
-    #[cfg(not(feature = "ffmpeg"))]
-    {
-        let info = crate::subprocess::shared_client().probe_image(encoded)?;
-        let format = image::ImageFormat::from_mime_type(&info.format).ok_or_else(|| {
-            Error::Codec(format!(
-                "the media child names an unknown image format {:?}",
-                info.format
-            ))
-        })?;
-        Ok(ImageFacts {
-            format,
-            width: info.width,
-            height: info.height,
-        })
-    }
-}
-
-/// [`probe_image`] in this process: the `image` decoder's header, orientation applied.
-#[cfg(feature = "ffmpeg")]
-fn image_header(encoded: &[u8]) -> Result<ImageFacts> {
+/// [`Error::Codec`] when the bytes are of no known format or their header cannot be read;
+/// [`Error::Invalid`] when the format is not one the readers read or the image holds more
+/// pixels than they decode.
+pub(crate) fn image_decoder(
+    encoded: &[u8],
+) -> Result<(image::ImageFormat, Box<dyn image::ImageDecoder + '_>)> {
     use image::ImageDecoder as _;
-    use image::metadata::Orientation;
 
-    let reader = image::ImageReader::new(std::io::Cursor::new(encoded))
-        .with_guessed_format()
-        .map_err(|error| Error::Codec(format!("reading an image's format: {error}")))?;
-    let format = reader
-        .format()
-        .ok_or_else(|| Error::Codec("the image's format is not known".to_owned()))?;
-    let mut decoder = reader
+    let format = image::guess_format(encoded)
+        .map_err(|error| Error::Codec(format!("an image's format is not known: {error}")))?;
+    if !readable::IMAGE_FORMATS.contains(&format) {
+        return Err(Error::Invalid(format!(
+            "an image in the {format:?} format is not read; images are read as PNG, JPEG, WebP \
+             or GIF"
+        )));
+    }
+
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(readable::IMAGE_PIXELS * 8);
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(encoded), format);
+    reader.limits(limits);
+    let decoder = reader
         .into_decoder()
         .map_err(|error| Error::Codec(format!("reading an image's header: {error}")))?;
+
     let (width, height) = decoder.dimensions();
-    // The reader applies the same orientation; a missing or unknown tag leaves
-    // the image as it is.
+    if u64::from(width) * u64::from(height) > readable::IMAGE_PIXELS {
+        return Err(Error::Invalid(format!(
+            "an image of {width}x{height} pixels exceeds the {} the reader decodes",
+            readable::IMAGE_PIXELS
+        )));
+    }
+    Ok((format, Box::new(decoder)))
+}
+
+/// Reads an image's format and displayed size from its header, without decoding its pixels.
+///
+/// The header is read in this process by the decoder [`crate::read::read_image`] decodes the
+/// image with ([`image_decoder`]), so an image this accepts is one the reader decodes, at this
+/// size.
+///
+/// # Errors
+///
+/// [`Error::Codec`] when the format is unknown or the header cannot be read;
+/// [`Error::Invalid`] when the format is not one the readers read or the image holds more
+/// pixels than they decode.
+pub fn probe_image(encoded: &[u8]) -> Result<ImageFacts> {
+    use image::metadata::Orientation;
+
+    let (format, mut decoder) = image_decoder(encoded)?;
+    let (width, height) = decoder.dimensions();
+    // The reader applies the same orientation; a missing or unknown tag leaves the image as it
+    // is.
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let transposed = matches!(
         orientation,

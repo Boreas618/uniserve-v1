@@ -1,10 +1,11 @@
 //! The condition readers' refusals of transforms and products the media
 //! cannot satisfy. They read media made here (a PNG, a PCM WAV and an MP4 this
 //! crate encodes); the readers' agreement with the libraries whose behaviour
-//! they implement is tested against checked-in fixtures in `tests/read.rs`.
-//! Tests that decode media run in the `ffmpeg` build, which decodes in-process
-//! (as the `evoserve-media` child does); without it the readers hand media to
-//! the child.
+//! they implement is tested against checked-in fixtures in `tests/image.rs`
+//! and `tests/read.rs`. Images decode in-process in every build; tests that
+//! decode audio or video run in the `ffmpeg` build, which decodes them
+//! in-process (as the `evoserve-media` child does), while without it the
+//! readers hand them to the child.
 
 #[cfg(feature = "ffmpeg")]
 use std::io::Write as _;
@@ -29,18 +30,15 @@ fn synthetic_png(width: u32, height: u32) -> Vec<u8> {
 }
 
 /// The transform that reads [`synthetic_png`]`(16, 12)` at its own raster.
-#[cfg(feature = "ffmpeg")]
 const IMAGE: ImageTransform = ImageTransform {
     resized: (16, 12),
     window: (0, 0, 16, 12),
 };
 
 /// The pixel rows [`IMAGE`] fills.
-#[cfg(feature = "ffmpeg")]
 const IMAGE_ROWS: usize = 16 * 12;
 
 /// A condition that reads `media` with [`IMAGE`] into the pixel rows `pixels`.
-#[cfg(feature = "ffmpeg")]
 fn image_condition(media: &[u8], pixels: std::ops::Range<usize>) -> ConditionRead<'_> {
     ConditionRead {
         source: ConditionSource::Bytes(media),
@@ -126,7 +124,6 @@ fn clip_bytes(clip: &VideoClip) -> usize {
     clip.frames as usize * clip.resolution.0 as usize * clip.resolution.1 as usize * 3
 }
 
-#[cfg(feature = "ffmpeg")]
 #[test]
 fn images_refuse_a_product_of_another_extent() {
     let media = synthetic_png(16, 12);
@@ -335,7 +332,6 @@ fn readers_refuse_a_transform_the_host_cannot_address() {
     ));
 }
 
-#[cfg(feature = "ffmpeg")]
 #[test]
 fn conditions_refuse_rows_that_do_not_fill_their_products() {
     let media = synthetic_png(16, 12);

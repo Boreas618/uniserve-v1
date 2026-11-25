@@ -812,7 +812,7 @@ mod tests {
         }
     }
 
-    /// The base's media backend, standing in for the media child that probes a client's image:
+    /// The base's media backend, standing in for the engine's, which probes a client's image:
     /// it states the size of the image whose bytes are `width:height`, and refuses any other.
     struct Probe;
 

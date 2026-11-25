@@ -29,14 +29,15 @@ pub struct Program {
 }
 
 /// The media component: the `evoserve-media` process that probes, decodes, encodes and muxes
-/// media through FFmpeg. It links an FFmpeg built with libx264, which makes it a work under the
-/// GNU GPL, version 3 or later, so it is distributed apart from EvoServe and installed only by
-/// a host that serves media (`backends/media/README.md`).
+/// audio and video through FFmpeg (images are read in the calling process, without it). It
+/// links an FFmpeg built with libx264, which makes it a work under the GNU GPL, version 3 or
+/// later, so it is distributed apart from EvoServe and installed only by a host that serves
+/// video (`backends/media/README.md`).
 pub const MEDIA: Program = Program {
     name: "evoserve-media",
     variable: "EVOSERVE_MEDIA_BIN",
-    provision: "video generation and media inputs (images, audio and video) need the media \
-                component `evoserve-media`, an optional component licensed under the \
+    provision: "video generation and audio or video inputs need the media component \
+                `evoserve-media`, an optional component licensed under the \
                 GPL-3.0-or-later and distributed apart from EvoServe; install the \
                 `evoserve-media` package into this environment, or build it from source \
                 (`cargo build --release -p media --bin evoserve-media --features vendored`) and \

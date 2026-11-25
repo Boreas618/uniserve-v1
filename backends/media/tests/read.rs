@@ -1,34 +1,29 @@
-//! The condition readers against the outputs of the libraries whose behaviour
+//! The audio and video condition readers, and the reading of a request's
+//! conditions together, against the outputs of the libraries whose behaviour
 //! they implement.
 //!
 //! The fixtures under `fixtures/read/` were written by its `generate.py` with
-//! the library versions its metadata pins: Pillow's decode, EXIF orientation
-//! and LANCZOS resize for the images, PyAV's decode and torchaudio's resample
-//! for the tracks, and FFmpeg 8.1's command-line tool for the reference
-//! videos' frames. Each kind's `cases.txt` names its cases and their
-//! transforms; the media and each case's expected bytes are embedded here
-//! from the files beside it.
-//!
-//! The PNG files with transparency or 16-bit samples a vision model's content
-//! decode reads are the containers among the Qwen3-VL encode's fixtures
-//! (`packages/models/qwen3-vl/tests/fixtures/pixels`, written by its
-//! `generate.py` with transformers' image processor at the versions it pins),
-//! each beside the RGB rows that processor converts it to.
+//! the library versions its metadata pins: PyAV's decode and torchaudio's
+//! resample for the tracks, FFmpeg 8.1's command-line tool for the reference
+//! videos' frames, and Pillow's for the images the conditions read beside them
+//! (`common`; the image reader's own cases are `tests/image.rs`). Each kind's
+//! `cases.txt` names its cases and their transforms; the media and each case's
+//! expected bytes are embedded here from the files beside it.
 
 // Always true in an integration test crate; it makes clippy treat the helpers
 // below as test code, where a failed unwrap is the test's failure report.
 #![cfg(test)]
 
+mod common;
+
 use std::io::Write as _;
 
+use common::{Embedded, cases, difference, image_cases};
 use media::read::ConditionSource;
 use media::{
-    AudioTransform, ConditionProducts, ConditionRead, ImageTransform, VideoClip, read_audio,
-    read_conditions, read_image, read_video,
+    AudioTransform, ConditionProducts, ConditionRead, VideoClip, read_audio, read_conditions,
+    read_video,
 };
-
-/// One embedded case: its name, its media and its expected output.
-type Embedded = (&'static str, &'static [u8], &'static [u8]);
 
 /// The case `$name` of the fixture kind `$kind`: its media file `$media` and
 /// its expected output `$name.out`.
@@ -41,55 +36,6 @@ macro_rules! case {
         )
     };
 }
-
-const IMAGE_MANIFEST: &str = include_str!("fixtures/read/images/cases.txt");
-const IMAGES: &[Embedded] = &[
-    case!("images", "pattern", "pattern.png"),
-    case!("images", "crop", "crop.png"),
-    case!("images", "same", "same.png"),
-    case!("images", "rotated", "rotated.jpeg"),
-    case!("images", "upside", "upside.jpeg"),
-    case!("images", "mirrored", "mirrored.jpeg"),
-];
-
-/// The container case `$name` of the Qwen3-VL encode's fixtures: its PNG file
-/// and the RGB rows, `[height, width, 3]`, transformers' image processor
-/// converts the image Pillow opens from it to (`$name.in`).
-macro_rules! converted {
-    ($name:literal) => {
-        (
-            $name,
-            include_bytes!(concat!(
-                "../../../packages/models/qwen3-vl/tests/fixtures/pixels/",
-                $name,
-                ".png"
-            ))
-            .as_slice(),
-            include_bytes!(concat!(
-                "../../../packages/models/qwen3-vl/tests/fixtures/pixels/",
-                $name,
-                ".in"
-            ))
-            .as_slice(),
-        )
-    };
-}
-
-/// PNG containers. With 8-bit samples and transparency: an RGBA image, a
-/// luminance image with alpha and a palette image whose `tRNS` chunk makes
-/// entries transparent. With 16-bit samples: a luminance image, one whose
-/// `tRNS` chunk keys a gray level transparent, an RGB image, a luminance image
-/// with alpha and an RGBA image.
-const CONVERTED: &[Embedded] = &[
-    converted!("rgba"),
-    converted!("gray_alpha"),
-    converted!("palette"),
-    converted!("gray16"),
-    converted!("gray16_key"),
-    converted!("rgb16"),
-    converted!("gray_alpha16"),
-    converted!("rgba16"),
-];
 
 const AUDIO_MANIFEST: &str = include_str!("fixtures/read/audio/cases.txt");
 const AUDIO: &[Embedded] = &[
@@ -110,40 +56,6 @@ const VIDEOS: &[Embedded] = &[
 const SOUNDTRACK_TRANSFORM: &str = include_str!("fixtures/read/video/soundtrack.audio.txt");
 const SOUNDTRACK: &[u8] = include_bytes!("fixtures/read/video/soundtrack.audio");
 
-/// Each manifest line's name, file and numeric fields, paired with its
-/// embedded case; every case of the manifest is embedded and no other.
-fn cases(manifest: &str, embedded: &[Embedded]) -> Vec<(Embedded, Vec<usize>)> {
-    let cases: Vec<(Embedded, Vec<usize>)> = manifest
-        .lines()
-        .map(|line| {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            let case = *embedded
-                .iter()
-                .find(|(name, _, _)| *name == fields[0])
-                .unwrap_or_else(|| panic!("the fixture case {} is not embedded", fields[0]));
-            let values = fields[2..]
-                .iter()
-                .map(|value| value.parse().expect("a numeric field"))
-                .collect();
-            (case, values)
-        })
-        .collect();
-    assert_eq!(
-        cases.len(),
-        embedded.len(),
-        "the embedded cases are not the manifest's"
-    );
-    cases
-}
-
-struct ImageCase {
-    name: &'static str,
-    media: &'static [u8],
-    transform: ImageTransform,
-    tolerance: u8,
-    expected: &'static [u8],
-}
-
 struct AudioCase {
     name: &'static str,
     media: &'static [u8],
@@ -156,27 +68,6 @@ struct VideoCase {
     media: &'static [u8],
     clip: VideoClip,
     expected: &'static [u8],
-}
-
-fn image_cases() -> Vec<ImageCase> {
-    cases(IMAGE_MANIFEST, IMAGES)
-        .into_iter()
-        .map(|((name, media, expected), values)| ImageCase {
-            name,
-            media,
-            transform: ImageTransform {
-                resized: (values[0] as u32, values[1] as u32),
-                window: (
-                    values[2] as u32,
-                    values[3] as u32,
-                    values[4] as u32,
-                    values[5] as u32,
-                ),
-            },
-            tolerance: values[6] as u8,
-            expected,
-        })
-        .collect()
 }
 
 /// An audio transform from its manifest fields:
@@ -248,17 +139,6 @@ fn decoded_frames(case: &VideoCase, clip: &VideoClip) -> Vec<u8> {
     frames
 }
 
-/// The largest per-channel difference between two RGB24 buffers.
-fn difference(actual: &[u8], expected: &[u8]) -> u8 {
-    assert_eq!(actual.len(), expected.len());
-    actual
-        .iter()
-        .zip(expected)
-        .map(|(actual, expected)| actual.abs_diff(*expected))
-        .max()
-        .unwrap_or(0)
-}
-
 /// The largest difference between two float sequences of one length.
 fn largest_error(actual: &[f32], expected: &[f32]) -> f32 {
     assert_eq!(actual.len(), expected.len());
@@ -278,78 +158,6 @@ const SAMPLE_TOLERANCE: f32 = 1e-5;
 /// The bound on a decoded reference frame's per-channel difference from the
 /// fixture's.
 const VIDEO_TOLERANCE: u8 = 2;
-
-#[test]
-fn images_decode_and_fit_like_pillow() {
-    for case in image_cases() {
-        let (left, top, width, height) = case.transform.window;
-        assert!(
-            (left + width, top + height) <= case.transform.resized,
-            "image case {} keeps a window outside its raster",
-            case.name
-        );
-        let mut actual = vec![0u8; width as usize * height as usize * 3];
-        read_image(case.media, &case.transform, &mut actual)
-            .unwrap_or_else(|error| panic!("image case {} failed: {error}", case.name));
-        if case.tolerance == 0 {
-            assert_eq!(
-                actual, case.expected,
-                "image case {} differs from Pillow",
-                case.name
-            );
-        } else {
-            let difference = difference(&actual, case.expected);
-            assert!(
-                difference <= case.tolerance,
-                "image case {} differs from Pillow by {difference} (> {}) per channel",
-                case.name,
-                case.tolerance
-            );
-        }
-    }
-}
-
-/// A PNG container decodes, at its own raster as a model's content decode
-/// reads it (the engine's `HostMedia::decode_image`), to the rows the
-/// reference processor resizes and patches: its `convert_to_rgb`, Pillow's
-/// `convert("RGB")` at the pinned versions, keeps each pixel's color samples
-/// (a palette entry's color, a luminance sample in every channel) and discards
-/// alpha and a palette's transparency. Pillow reduces a 16-bit sample to 8
-/// bits as it opens and converts the file: a 16-bit luminance PNG, with or
-/// without a `tRNS` chunk, opens as `I;16`, whose conversion saturates each
-/// sample at 255, and the other 16-bit layouts keep each sample's high byte.
-/// Both sides copy an 8-bit sample and compute that integer function of a
-/// 16-bit one, with no rounding step, so the rows are equal to the bit.
-#[test]
-fn png_containers_decode_to_the_rows_the_reference_processor_reads() {
-    for &(name, media, expected) in CONVERTED {
-        let facts = media::probe::probe_image(media)
-            .unwrap_or_else(|error| panic!("container case {name} does not probe: {error}"));
-        let (width, height) = (facts.width, facts.height);
-        let transform = ImageTransform {
-            resized: (width, height),
-            window: (0, 0, width, height),
-        };
-        let mut actual = vec![0u8; width as usize * height as usize * 3];
-        read_image(media, &transform, &mut actual)
-            .unwrap_or_else(|error| panic!("container case {name} failed: {error}"));
-
-        // The differing samples' count and first offset, rather than both
-        // buffers, report a failure.
-        assert_eq!(actual.len(), expected.len(), "container case {name}");
-        let differing: Vec<usize> = (0..actual.len())
-            .filter(|&offset| actual[offset] != expected[offset])
-            .collect();
-        assert!(
-            differing.is_empty(),
-            "container case {name} differs from the reference processor's rows in {} of {} \
-             samples, the first at byte {}",
-            differing.len(),
-            expected.len(),
-            differing[0]
-        );
-    }
-}
 
 #[test]
 fn audio_decodes_and_resamples_like_torchaudio() {
