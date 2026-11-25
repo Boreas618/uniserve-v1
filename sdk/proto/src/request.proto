@@ -482,8 +482,9 @@ message Tune {
   optional uint64 lease_ms = 25;
   // Sliding-window offload alignment interval (`kv_cache_config.boundary_interval`).
   optional uint32 boundary_interval = 26;
-  // Recurrent-state checkpoint stride (`kv_cache_config.state_interval`).
-  optional uint32 state_interval = 27;
+  // The recurrent state's checkpoints are the allocator's, not a step value.
+  reserved 27;
+  reserved "state_interval";
   // The comparison tolerance is the trial controller's own parameter (`packages/controllers/trial`).
   reserved 28;
   reserved "compare_tolerance";

@@ -13,8 +13,8 @@ use super::device::{
 use super::media::{MediaConfig, VideoConfig};
 use super::serving::{
     DEFAULT_BLOCK_SIZE, DEFAULT_BOUNDARY_INTERVAL, DEFAULT_LEASE, DEFAULT_PREFETCH_TIMEOUT_BASE,
-    DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN, DEFAULT_STATE_INTERVAL, KvCacheConfig, KvEventsConfig,
-    LoadConfig, ProfilingConfig, SpeculativeConfig,
+    DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN, KvCacheConfig, KvEventsConfig, LoadConfig,
+    ProfilingConfig, SpeculativeConfig,
 };
 use super::values;
 use super::worker_group::{WorkerGroupConfig, WorkerGroupRole};
@@ -578,6 +578,7 @@ impl EngineConfig {
         } = worker;
         let KvCacheConfig {
             max_tokens,
+            arena_bytes,
             block_size,
             dtype,
             prefix_caching,
@@ -586,7 +587,6 @@ impl EngineConfig {
             host_gib,
             mooncake,
             boundary_interval: _,
-            state_interval: _,
             prefetch_timeout_base: _,
             prefetch_timeout_per_ki_token: _,
             lease: _,
@@ -618,6 +618,7 @@ impl EngineConfig {
             load,
             kv_cache: KvCacheBuildPart {
                 max_tokens: *max_tokens,
+                arena_bytes: *arena_bytes,
                 block_size: *block_size,
                 dtype: *dtype,
                 prefix_caching: *prefix_caching,
@@ -675,12 +676,13 @@ impl EngineConfig {
 }
 
 /// The subset of [`KvCacheConfig`] that shapes an epoch's KV memory layout or storage allocation.
-/// Step-level KV scheduling policies (`boundary_interval`, `state_interval`,
+/// Step-level KV scheduling policies (`boundary_interval`,
 /// `prefetch_timeout_*`, `lease`) are excluded so changing them leaves [`BuildPart::identity`]
 /// unchanged.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct KvCacheBuildPart<'a> {
     pub max_tokens: Option<NonZeroU64>,
+    pub arena_bytes: Option<NonZeroU64>,
     pub block_size: Option<NonZeroU32>,
     pub dtype: Option<PrefixCacheDtype>,
     pub prefix_caching: bool,
@@ -1019,8 +1021,6 @@ pub struct Tuning {
     pub lease: Duration,
     /// Sliding-window offload alignment interval (`kv_cache_config.boundary_interval`).
     pub boundary_interval: NonZeroU32,
-    /// Recurrent-state checkpoint stride (`kv_cache_config.state_interval`).
-    pub state_interval: NonZeroU32,
 }
 
 impl Tuning {
@@ -1054,7 +1054,6 @@ impl Tuning {
             prefetch_timeout_per_ki_token: config.kv_cache.prefetch_timeout_per_ki_token,
             lease: config.kv_cache.lease,
             boundary_interval: config.kv_cache.boundary_interval,
-            state_interval: config.kv_cache.state_interval,
         }
     }
 
@@ -1092,7 +1091,6 @@ impl Tuning {
             prefetch_timeout_per_ki_token_ms: Some(millis(self.prefetch_timeout_per_ki_token)),
             lease_ms: Some(millis(self.lease)),
             boundary_interval: Some(self.boundary_interval.get()),
-            state_interval: Some(self.state_interval.get()),
         }
     }
 
@@ -1112,10 +1110,6 @@ impl Tuning {
         let boundary_interval = match command.boundary_interval {
             Some(interval) => NonZeroU32::new(interval)?,
             None => DEFAULT_BOUNDARY_INTERVAL,
-        };
-        let state_interval = match command.state_interval {
-            Some(interval) => NonZeroU32::new(interval)?,
-            None => DEFAULT_STATE_INTERVAL,
         };
         Some(Self {
             revision: command.revision,
@@ -1154,7 +1148,6 @@ impl Tuning {
                 .lease_ms
                 .map_or(DEFAULT_LEASE, Duration::from_millis),
             boundary_interval,
-            state_interval,
         })
     }
 }
@@ -1259,7 +1252,6 @@ mod tests {
         step_policies.kv_cache.prefetch_timeout_per_ki_token = Duration::from_millis(100);
         step_policies.kv_cache.lease = Duration::from_secs(15);
         step_policies.kv_cache.boundary_interval = NonZeroU32::new(32).unwrap();
-        step_policies.kv_cache.state_interval = NonZeroU32::new(128).unwrap();
         assert!(!base.requires_epoch(&step_policies));
         assert_eq!(
             base.build_part().identity(),

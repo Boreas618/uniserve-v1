@@ -492,6 +492,10 @@ mod tests {
             ("lora", |config: &mut Config| {
                 config.lora = Some("org/adapter".to_owned())
             }),
+            // The device arena is mapped when an epoch opens.
+            ("kv_cache_config.arena_bytes", |config: &mut Config| {
+                config.kv_cache_config.arena_bytes = std::num::NonZeroU64::new(8 << 30)
+            }),
         ];
         // The package backends and the package parameters: a `Generation` change.
         let package: Vec<Case> = vec![
@@ -575,9 +579,6 @@ mod tests {
                     config.kv_cache_config.boundary_interval = NonZeroU32::new(32).unwrap()
                 },
             ),
-            ("kv_cache_config.state_interval", |config: &mut Config| {
-                config.kv_cache_config.state_interval = NonZeroU32::new(128).unwrap()
-            }),
             (
                 "kv_cache_config.prefetch_timeout_base",
                 |config: &mut Config| {
