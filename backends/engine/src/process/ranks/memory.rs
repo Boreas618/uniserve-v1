@@ -868,16 +868,6 @@ impl ModelRunner {
     }
 }
 
-/// The units of a product buffer of `slots` request slots whose slots' parts take `slot_units`
-/// each: one unit for a rank that backs no product kind, whose slots take none.
-pub(super) fn buffer_units(slot_units: u64, slots: u32) -> Result<u32> {
-    let units = match slot_units {
-        0 => 1,
-        units => units.saturating_mul(u64::from(slots)),
-    };
-    u32::try_from(units).context("a product buffer of more units than u32")
-}
-
 #[cfg(test)]
 mod tests {
     use crate::memory::context::{AttentionPlanes, ContextLayout, StateField};

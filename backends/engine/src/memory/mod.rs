@@ -63,7 +63,6 @@ pub mod pool;
 pub mod reload;
 pub(crate) mod room;
 pub mod tables;
-pub mod tier;
 pub mod weights;
 
 use platform::DeviceId;

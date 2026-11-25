@@ -314,7 +314,7 @@ fn history(
     batch: &Batch,
     first: &[u32],
     tables: &BlockTables,
-) -> Result<Vec<(u32, Vec<(u8, Vec<Vec<Page>>)>)>> {
+) -> Result<Vec<crate::memory::pool::RowHistory>> {
     let rows = &batch.columns.rows;
     let positions = cache.layout().positions;
     let mut history = Vec::with_capacity(rows.rows());

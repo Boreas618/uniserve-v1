@@ -261,16 +261,6 @@ impl BufferMemory {
         (u64::from(units) * UNIT_BYTES).saturating_add(rows)
     }
 
-    /// The units of a product buffer a slot's part takes for `units` units of the products one
-    /// request holds, on a device whose allocations are multiples of the allocation granularity `granularity`: whole
-    /// multiples of the allocation granularity of them, so the parts of a buffer split per slot lie back to back at the units
-    /// the region numbers ([`BufferMemory::open`]). `granularity` is [`UNIT_BYTES`] for memory that
-    /// holds no device, whose parts are its units.
-    pub(crate) fn slot_units(units: u64, granularity: u64) -> u64 {
-        let granularity = granularity.max(UNIT_BYTES);
-        (units.max(1) * UNIT_BYTES).next_multiple_of(granularity) / UNIT_BYTES
-    }
-
     /// The media memory of rank index `rank`, holding no device: `products` is the product
     /// buffer's region and units, `slots` the slot region and its slots, `trajectory` the bytes
     /// of one slot's trajectory (0 for a rank that holds none), and `parts` the rank's part of
@@ -441,73 +431,6 @@ impl BufferMemory {
     /// The slots, from slot 1, whose storages this memory holds.
     pub(crate) fn held_slots(&self) -> u32 {
         self.kept.load(Ordering::Acquire)
-    }
-
-    /// Gives the storages of the slots past the first `kept` back: their trajectory rows to
-    /// `allocator`, the device's allocator they were taken from, and of a product buffer split
-    /// per slot their parts of it, to the resident pool or, for a buffer the Storage Server
-    /// retains, to the server through `client`; the last first. The GPU's quota drops by them,
-    /// and a run of those slots or of their product units is refused from here on. The rank's
-    /// tables name none of them: the scheduler's regions are resized to the slots kept before
-    /// they serve. Returns the bytes given back.
-    ///
-    /// # Errors
-    ///
-    /// Keeping no slot, a retained product buffer and no client, or the driver's or the server's
-    /// refusal of a release, after which the memory holds what it did not release yet.
-    pub(crate) fn give_back(
-        &self,
-        allocator: &mut dyn PoolAllocator,
-        client: Option<&StorageClient>,
-        kept: u32,
-    ) -> Result<u64> {
-        if kept >= self.held_slots() {
-            return Ok(0);
-        }
-        if kept == 0 {
-            return Err(Error::Invalid(
-                "a rank's media memory keeps at least one slot".into(),
-            ));
-        }
-
-        // Nothing addresses the slots past `kept` from here on.
-        self.kept.store(kept, Ordering::Release);
-        let mut held = lock(&self.held);
-        let (buffer, rows) = &mut *held;
-        // A product buffer of one part is the slots' together, and stays whole.
-        let mut parts = vec![rows];
-        if self.product_parts > 1 {
-            parts.push(buffer);
-        }
-
-        let mut released = 0;
-        for held in parts {
-            let past = held.split_off((kept as usize).min(held.len()));
-            for part in past.into_iter().rev() {
-                released += part.len() as u64;
-                allocator.release(part)?;
-            }
-        }
-
-        // A retained buffer's parts past the slots kept, by their index in its storage.
-        if let Some((storage, runs)) = self.retained.as_ref().filter(|_| self.product_parts > 1) {
-            let client = client.ok_or(Error::Invalid(
-                "a product buffer the Storage Server retains is given back through its client"
-                    .into(),
-            ))?;
-            let mut runs = lock(runs);
-            let held = runs.len();
-            let past = runs.split_off((kept as usize).min(held));
-            let indexed: Vec<(usize, &UnitRun)> = past
-                .iter()
-                .enumerate()
-                .map(|(index, run)| (kept as usize + index, run))
-                .rev()
-                .collect();
-            client.release_region_storage(storage, &indexed)?;
-            released += storage.bytes() as u64 / u64::from(self.product_parts) * past.len() as u64;
-        }
-        Ok(released)
     }
 
     /// Maps the rank's part of the host region `region`, its number and its name, which holds

@@ -439,7 +439,4 @@ impl PoolAllocator for GraphPool {
         Ok(self.allocator.allocate_parts(pool, bytes, parts)?)
     }
 
-    fn release(&mut self, buffer: Buffer) -> Result<()> {
-        Ok(self.allocator.release(buffer)?)
-    }
 }

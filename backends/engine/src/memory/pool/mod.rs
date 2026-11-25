@@ -86,6 +86,10 @@ use crate::memory::exclusive::{CachePlaneRun, ExclusiveStorage};
 use crate::memory::lend;
 use crate::memory::tables::Change;
 
+/// The pages a row's first call reads of the positions before it: the first position, then per
+/// context class the pages of each layer's blocks (`KvCacheMemory::copy_history`).
+pub(crate) type RowHistory = (u32, Vec<(u8, Vec<Vec<Page>>)>);
+
 /// The bytes the trtllm-gen paged-attention kernel takes as its workspace: what
 /// [`KvCacheConfig::workspace_bytes`] is for a model that attends through it.
 pub(crate) const ATTENTION_WORKSPACE_BYTES: u64 = 512 << 20;
@@ -703,8 +707,8 @@ impl KvCacheMemory {
                     continue;
                 }
                 let (source, target) = (
-                    (from.offset / appended.align) as u64,
-                    (to.offset / appended.align) as u64,
+                    from.offset / appended.align,
+                    to.offset / appended.align,
                 );
                 if let Some(written) = &per_page.written {
                     batch.push(written.address() + target, written.address() + source, 1);
@@ -791,7 +795,7 @@ impl KvCacheMemory {
     /// An arena whose scratch pages do not hold the rows' blocks, or the driver's refusal.
     pub(crate) fn copy_history(
         &self,
-        history: &[(u32, Vec<(u8, Vec<Vec<Page>>)>)],
+        history: &[RowHistory],
         stream: &Stream,
     ) -> Result<()> {
         let mut batch = CopyBatch::new(SourceOrder::Stream);

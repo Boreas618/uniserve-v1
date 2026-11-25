@@ -5,8 +5,8 @@
 //!
 //! 1. Device backend: `cuda` (`ops::cuda`, `TensorHost`) and `meta` (`ops::meta`, `ShapeHost`).
 //! 2. `load`: `load/safetensors` (`evoserve-builtins`) and `load/dummy` (`packages/mock`).
-//! 3. `Tier`: `"host"` (native `HostMemoryTier` + `evoserve-builtins`) and `"mock"` (`MockTier` +
-//!    `packages/mock`).
+//! 3. `Tier`: `"host"` (`evoserve-builtins`) and `"mock"` (`MockTier` + `packages/mock`), resolved
+//!    through the package registry.
 //! 4. `sample` and `accept`: built-in (`ArgmaxSample`/`ExactAccept` + `evoserve-builtins`) and
 //!    `mock` (`FixedSample`/`ScriptedAccept` + `packages/mock`).
 //! 5. OS / platform-free core: Linux OS connection primitives alongside platform-independent
@@ -16,41 +16,7 @@
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use engine::memory::tier::{HostMemoryTier, TierBackend, TierRegistry};
 
-/// Test-only overlay tier satisfying every key deterministically without production backing.
-struct TestOverlayTier {
-    seed: u64,
-}
-
-impl TestOverlayTier {
-    fn new(seed: u64) -> Self {
-        Self { seed }
-    }
-}
-
-impl TierBackend for TestOverlayTier {
-    fn name(&self) -> &str {
-        "mock"
-    }
-
-    fn holds(&self, _key: &Key) -> bool {
-        true
-    }
-
-    fn get(&self, key: &Key, dst: &mut [u8]) -> engine::worker::Result<()> {
-        let mut state = self.seed ^ u64::from_le_bytes(key.0[0..8].try_into().unwrap());
-        for byte in dst.iter_mut() {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            *byte = (state >> 56) as u8;
-        }
-        Ok(())
-    }
-
-    fn put(&self, _key: &Key, _src: &[u8]) -> engine::worker::Result<()> {
-        Ok(())
-    }
-}
 use registry::{Budget as WasmBudget, Objects, Registry as WasmRegistry};
 use tensor::{DType, Tensor};
 use evoserve_core::Key;
@@ -190,40 +156,6 @@ fn load_interface_supports_safetensors_and_dummy_with_unregister() {
         reg.resolve("Kernel", "load/safetensors/bf16"),
         Some(&"safetensors-loader")
     );
-}
-
-/// Row 3 of §5.4: `Tier` interface runs both native `"host"` memory tier and `"mock"` tier.
-#[test]
-fn tier_interface_runs_both_host_and_mock_registrations() {
-    let host = HostMemoryTier::new(1024);
-    let mock = TestOverlayTier::new(42);
-    let key = Key([7u8; 32]);
-
-    // Host tier misses before put, hits after put with exact bytes.
-    assert!(!host.holds(&key));
-    host.put(&key, &[0x5A; 32]).expect("host put");
-    assert!(host.holds(&key));
-    let mut out = [0u8; 32];
-    host.get(&key, &mut out).expect("host get");
-    assert_eq!(out, [0x5A; 32]);
-
-    // Mock tier hits every key deterministically without prior put.
-    let unseen = Key([99u8; 32]);
-    assert!(mock.holds(&unseen));
-    let mut a = [0u8; 32];
-    let mut b = [0u8; 32];
-    mock.get(&unseen, &mut a).expect("mock get a");
-    mock.get(&unseen, &mut b).expect("mock get b");
-    assert_eq!(a, b);
-    mock.put(&unseen, &a).expect("mock put is no-op");
-
-    // In TierRegistry, `mock` covers misses while `host` remains underneath.
-    let mut tiers = TierRegistry::with_host(1024);
-    tiers.register(Arc::new(TestOverlayTier::new(42)));
-    assert_eq!(tiers.names(), vec!["mock", "host"]);
-    assert!(tiers.holds(&unseen));
-    assert!(tiers.unregister("mock"));
-    assert!(!tiers.holds(&unseen));
 }
 
 /// Multi-in-flight `evoserve-core` machines (`Contexts`, `Requests`, `Scheduler`) compose cleanly

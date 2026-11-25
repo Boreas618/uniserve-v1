@@ -75,8 +75,12 @@ pub(super) struct Launched {
 /// class, index, key and the identity the pool's answer gave it (`Some(None)`: not published).
 pub(super) struct Publishing {
     publish: Publish,
-    blocks: Vec<(OwnerId, u8, u32, Key, Option<Option<usize>>)>,
+    blocks: Vec<Committing>,
 }
+
+/// A block a `Publish` commits: its owner, class, position and key, and the identity the pool's
+/// answer gave it (`Some(None)`: not published; `None`: not answered yet).
+type Committing = (OwnerId, u8, u32, Key, Option<Option<usize>>);
 
 /// The requests and shared blocks a scheduler names to the machine and the pool.
 #[derive(Default)]
