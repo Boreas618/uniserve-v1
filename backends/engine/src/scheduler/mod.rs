@@ -313,10 +313,12 @@ impl Scheduler {
             max_len,
             bounds.tokens.max(1) as usize,
             decls,
-            overwritten
-                .iter()
-                .filter_map(|class| contexts.iter().position(|c| c == class))
-                .collect(),
+            // No overwritten context is snapshotted: a snapshot after `k` blocks lives in the
+            // page at position `k` of the context's table, and the pool's `Grow` places only an
+            // overwritten context's live page (position 0), so the commit of a snapshot would be
+            // refused while the machine took it as published and mapped it to later requests.
+            // Without snapshots a model with an overwritten context reuses no cached prefix.
+            Vec::new(),
         )
         .ok_or_else(|| {
             Error::InvalidRequest(
