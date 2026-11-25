@@ -31,8 +31,8 @@ use tracing::{info, warn};
 use super::Leader;
 use super::experts;
 use super::prepare::{
-    Checkpoints, deployment, epoch_hosts, epoch_launches, prepare_engine, replica_configs,
-    stats_sink,
+    Checkpoints, deployment, epoch_hosts, epoch_launches, installed_media, prepare_engine,
+    replica_configs, stats_sink,
 };
 use super::replica::{ControlThrottle, EpochTarget, Replica, Replicas};
 use crate::config::{Config, Stated};
@@ -709,7 +709,8 @@ impl Leader {
     ) -> Result<bool, UpdateError> {
         let refused = |error: anyhow::Error| UpdateError::Refused(format!("{error:#}"));
         let control = replicas[0].control().ok_or(UpdateError::NoEngine)?;
-        let engine_config = prepare_engine(target, stated, checkpoints).map_err(refused)?;
+        let engine_config =
+            prepare_engine(target, stated, checkpoints, installed_media).map_err(refused)?;
         let hosts = epoch_hosts(&engine_config).map_err(refused)?;
 
         // Release private KV/state caches of epochs that no live replica serves anymore while
@@ -1080,8 +1081,13 @@ impl Leader {
             .unwrap_or(serving.number())
             + 1;
 
-        let engine = prepare_engine(target, &Stated::from_paths(Vec::new()), checkpoints)
-            .map_err(refused)?;
+        let engine = prepare_engine(
+            target,
+            &Stated::from_paths(Vec::new()),
+            checkpoints,
+            installed_media,
+        )
+        .map_err(refused)?;
         let served = replicas[0].served();
         let processes_otherwise = served
             .as_ref()
@@ -1491,7 +1497,7 @@ impl Replica {
         let served = service::lock(&self.served)
             .clone()
             .ok_or(UpdateError::NoEngine)?;
-        let engine = prepare_engine(&target, &stated, checkpoints)
+        let engine = prepare_engine(&target, &stated, checkpoints, installed_media)
             .map_err(|error| UpdateError::Refused(format!("{error:#}")))?;
         let replicas =
             replica_configs(&engine).map_err(|error| UpdateError::Refused(format!("{error:#}")))?;

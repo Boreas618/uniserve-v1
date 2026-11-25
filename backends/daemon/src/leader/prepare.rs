@@ -373,14 +373,25 @@ async fn resolve_within(
     resolved.context("the checkpoint resolution's thread failed")?
 }
 
+/// The media component this host installed (`service::program::MEDIA`), found from this
+/// process's environment and executable: the lookup production passes to [`prepare_engine`].
+pub(crate) fn installed_media() -> Result<PathBuf, service::program::Missing> {
+    service::program::MEDIA.locate()
+}
+
 /// Resolves the deployment's `EngineConfig` from `config` and `stated` over its resolved
 /// `checkpoints`, refusing options belonging to the wrong model kind and populating local
 /// `config.json` defaults. It reads the resolved directories alone: nothing is resolved or
 /// fetched again.
+///
+/// `media` finds the host's media component ([`installed_media`] on a serving host). Which
+/// components a host installed is the host's environment, not the deployment's, so the caller
+/// supplies the lookup; it is asked only for a video deployment, which is refused when it fails.
 pub(crate) fn prepare_engine(
     config: &Config,
     stated: &Stated,
     checkpoints: &Checkpoints,
+    media: impl FnOnce() -> Result<PathBuf, service::program::Missing>,
 ) -> anyhow::Result<proto::config::EngineConfig> {
     let kind = checkpoints.kind();
     let label = match kind {
@@ -396,9 +407,7 @@ pub(crate) fn prepare_engine(
     // A chat deployment needs no media component: it carries no audio or video, and its image
     // inputs are read in the engine's process (`media::read::read_image`).
     if kind == ModelKind::Video {
-        service::program::MEDIA
-            .locate()
-            .context("this host cannot serve a video deployment")?;
+        media().context("this host cannot serve a video deployment")?;
     }
 
     let mut engine = crate::config::engine_config(config)?;
@@ -787,6 +796,13 @@ mod tests {
         }
     }
 
+    /// The lookup of a host that installed the media component, for the launches these tests
+    /// prepare: the path is never started here. A host without the component refuses a video
+    /// deployment's start, which `cli/tests/it/media.rs` exercises through the executable.
+    fn media_installed() -> Result<PathBuf, service::program::Missing> {
+        Ok(PathBuf::from(service::program::MEDIA.name))
+    }
+
     /// The model's kind follows the format its root file states, whatever options the deployment
     /// states: a modular pipeline launches as a video model with its defaults, and a transformers
     /// checkpoint as a chat model even beside video options it does not state.
@@ -798,7 +814,7 @@ mod tests {
         let config = serving_directory(pipeline.path());
         let checkpoints = resolve_through(&config, &Locks::default(), None, None).unwrap();
         assert_eq!(checkpoints.kind(), ModelKind::Video);
-        let engine = prepare_engine(&config, &stated, &checkpoints).unwrap();
+        let engine = prepare_engine(&config, &stated, &checkpoints, media_installed).unwrap();
         assert_eq!(engine.model.root, Some(RootFile::ModularIndex));
         assert_eq!(engine.model.model, pipeline.path().to_string_lossy());
         assert!(engine.video.sizes.is_some());
@@ -812,7 +828,7 @@ mod tests {
         config.video_config.max_seconds = Some(5.0);
         let checkpoints = resolve_through(&config, &Locks::default(), None, None).unwrap();
         assert_eq!(checkpoints.kind(), ModelKind::Chat);
-        let engine = prepare_engine(&config, &stated, &checkpoints).unwrap();
+        let engine = prepare_engine(&config, &stated, &checkpoints, media_installed).unwrap();
         assert_eq!(engine.model.root, Some(RootFile::Config));
         assert_eq!(engine.model.generation_limits.max_logprobs, u32::MAX);
     }
@@ -894,7 +910,13 @@ mod tests {
             base: Some(format!("hf://Org/Base@{first}")),
         };
         assert_eq!(resolved.locks(), locks);
-        let launch = prepare_engine(&config, &Stated::from_paths(Vec::new()), &resolved).unwrap();
+        let launch = prepare_engine(
+            &config,
+            &Stated::from_paths(Vec::new()),
+            &resolved,
+            media_installed,
+        )
+        .unwrap();
         assert_eq!(launch.model.locks, locks);
         assert_eq!(launch.model.model, model.to_string_lossy());
         assert_eq!(
