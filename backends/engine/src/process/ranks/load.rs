@@ -1402,6 +1402,11 @@ pub(super) fn group_over(
                 None => (None, None),
             };
             let apart = group.split_apart(apart)?;
+            // With the daemon's engine environment NCCL connects a communicator's transports as
+            // it forms, and keeps some of their files linked in `/dev/shm` until it is destroyed:
+            // they are named to the daemon now, so a start that fails or is killed from here on
+            // leaves none of them behind once its process is reaped.
+            crate::process::state_shared_memory();
             group = group.with_apart(apart);
             if let Some(meet) = serving {
                 group = group.with_meet(meet);

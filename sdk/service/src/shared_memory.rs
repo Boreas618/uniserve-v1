@@ -13,8 +13,8 @@
 //! The daemon therefore gives every process it starts an anonymous file of its own ([`create`]),
 //! inherited at the descriptor the environment variable [`VARIABLE`] names ([`inherit`]). The
 //! process takes the file as it starts ([`take`]) and states there the NCCL files it maps that
-//! are still linked ([`state`]) once its communicators formed, each statement replacing the one
-//! before. The daemon reads the file once it reaped the process, when nothing of the process's
+//! are still linked ([`state`]) as each of its communicators forms, and whenever it may hold more,
+//! each statement replacing the one before. The daemon reads the file once it reaped the process, when nothing of the process's
 //! session is left, and removes each stated file that is still linked and that no process of the
 //! host maps ([`release`]): a process that ended in order left none of them, and a file a living
 //! process maps (another process's rank of the same communicator) is that process's to release.
@@ -104,8 +104,10 @@ pub fn take() {
 /// removes once it reaped the process: the file holds them alone from here on, one path a line,
 /// as many as [`LIMIT`] holds. Does nothing in a process that took no file ([`take`]).
 ///
-/// Call it once the process's communicators formed and ran their first collectives, which is
-/// when NCCL creates the files, and again whenever it formed more.
+/// Call it as soon as each communicator formed, which is when NCCL creates the files of the
+/// transports it connects as it forms, and whenever the process may hold more: every statement
+/// reads the process's mappings anew. Threads may state at once: statements are taken one at a
+/// time, so the file holds the newest one whole.
 ///
 /// # Errors
 ///
@@ -115,9 +117,14 @@ pub fn state() -> io::Result<()> {
     let Some(file) = FILE.get() else {
         return Ok(());
     };
+    // The mappings are read under the lock too, so a later statement never holds an older view.
+    let _stating = crate::lock(&STATING);
     let maps = std::fs::read_to_string("/proc/self/maps")?;
     write(file, &linked(&maps))
 }
+
+/// Taken by each statement ([`state`]) for its read of the mappings and its write.
+static STATING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The NCCL files that `maps`, a process's `/proc/<pid>/maps`, maps and that are still linked,
 /// each once, in order.
