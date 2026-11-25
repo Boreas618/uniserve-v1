@@ -39,7 +39,9 @@
 //!   ([`super::threads`]). Once the task ended, its exposures end
 //!   ([`Network::unexpose`]), so that the other host releases what it holds
 //!   for them, GPU contexts among them: a written one landed when the task
-//!   completed, which the task's end waits for. The exposures a task makes of
+//!   completed, which the task's end waits for. A task that ended lost keeps
+//!   its exposures for the process's life ([`Leases`]), since an operation of
+//!   it may still reach their places. The exposures a task makes of
 //!   one host wait while this process's live exposures there and theirs
 //!   would take more than [`STAGING_BYTES`] of its staging, unless none is
 //!   live: the bound of a peer's staging on a host.
@@ -82,6 +84,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use ::storage::Client;
 use ::storage::protocol::{
     Extent, FabricExport, LinkEnd, PeerSecret, Region, Registration, STAGING_BYTES, TaskFailure,
+    TaskStatus,
 };
 use ::storage::settings::Transports;
 use evoserve::kv::Transport;
@@ -415,6 +418,52 @@ pub(super) struct Lease {
 /// Whether any of `leases` is written: their task's end waits for them to land.
 pub(super) fn lands(leases: &[Lease]) -> bool {
     leases.iter().any(|lease| lease.write)
+}
+
+/// The exposures of other hosts that this process's tasks READ from and WRITE into, by task:
+/// a task's end gives its exposures up to be ended ([`Network::unexpose`]), except an end
+/// that leaves operations of the task possibly in flight.
+///
+/// A task ends lost ([`TaskStatus::Lost`]) when a READ or a WRITE of it was not seen to end, so
+/// it may still reach the places of its exposures in the other host's staging. Ending such an
+/// exposure returns its places to that staging, which keeps them for this process's next
+/// exposures there: a late WRITE would then land in another task's places, which that host
+/// copies into its live storage when that task completes, or which a later READ of this process
+/// takes. A lost task's exposures therefore stay with the process for its life, as the lost
+/// chunk's transfer and ends do ([`super::threads`]), still counted in this process's staging
+/// at that host. The other host ends them once this process's connection to it closes, and then
+/// undoes the staging's registrations before it frees the staging, so an operation still in
+/// flight fails at its adapter.
+#[derive(Default)]
+pub(super) struct Leases {
+    running: HashMap<u64, Vec<Lease>>,
+    /// The exposures of tasks that ended lost, never ended by this process.
+    stranded: Vec<Lease>,
+}
+
+impl Leases {
+    /// Task `task` holds `leases` until its end.
+    pub(super) fn insert(&mut self, task: u64, leases: Vec<Lease>) {
+        self.running.insert(task, leases);
+    }
+
+    /// Task `task` ended with `status`: returns the exposures the caller ends, none for a task
+    /// that ended lost, whose exposures stay held.
+    pub(super) fn ended(&mut self, task: u64, status: &TaskStatus) -> Vec<Lease> {
+        let leases = self.running.remove(&task).unwrap_or_default();
+        if matches!(status, TaskStatus::Lost { .. }) {
+            if !leases.is_empty() {
+                tracing::warn!(
+                    task,
+                    exposures = leases.len(),
+                    "a lost task's exposures on other hosts stay held while this process runs"
+                );
+            }
+            self.stranded.extend(leases);
+            return Vec::new();
+        }
+        leases
+    }
 }
 
 /// The ranges of other hosts' regions a task's exposures registered, by `(endpoint, deployment,
@@ -1276,6 +1325,44 @@ mod tests {
         assert!(!source.holds(48, 32), "a move from before the range");
         assert!(!source.holds(190, 20), "a move past the range's end");
         assert!(!source.holds(u64::MAX, 2), "a move that overflows");
+    }
+
+    /// A task's end gives its exposures up to be ended, whether it completed, failed or was
+    /// cancelled, but a task that ended lost gives up none: an operation of it may still reach
+    /// their places in the other host's staging, which would serve this process's next
+    /// exposures there once ended.
+    #[test]
+    fn a_lost_task_keeps_its_exposures_and_any_other_end_gives_them_up() {
+        let lease = |exposure, write| Lease {
+            endpoint: "peer:1".into(),
+            exposure,
+            bytes: 4096,
+            write,
+        };
+        let ended = |leases: Vec<Lease>| -> Vec<u64> {
+            leases.iter().map(|lease| lease.exposure).collect()
+        };
+        let mut leases = Leases::default();
+        leases.insert(1, vec![lease(10, true), lease(11, false)]);
+        leases.insert(2, vec![lease(20, true)]);
+        leases.insert(3, vec![lease(30, false)]);
+        leases.insert(4, vec![lease(40, false)]);
+
+        let lost = TaskStatus::Lost {
+            message: "a WRITE was not seen to end".into(),
+        };
+        assert!(ended(leases.ended(1, &lost)).is_empty());
+        assert_eq!(ended(leases.ended(2, &TaskStatus::Cancelled)), [20]);
+        assert_eq!(ended(leases.ended(3, &TaskStatus::Complete)), [30]);
+        let failed = TaskStatus::Failed {
+            failure: TaskFailure::Copy,
+            message: "a READ failed".into(),
+        };
+        assert_eq!(ended(leases.ended(4, &failed)), [40]);
+
+        // A task's exposures are given up once at most: the lost task's never.
+        assert!(ended(leases.ended(1, &TaskStatus::Cancelled)).is_empty());
+        assert!(ended(leases.ended(2, &TaskStatus::Cancelled)).is_empty());
     }
 
     /// A task cancelled while queued to expose remote regions returns immediately without

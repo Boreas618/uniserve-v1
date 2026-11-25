@@ -49,15 +49,15 @@
 //! the chunks, priorities and budget of every copy thread.
 //!
 //! The same agent, or engine, serves other hosts' READs and WRITEs of this host's storage: the
-//! server has it register the byte ranges a peer asks to expose ([`Event::Register`]), each
-//! range alone, for remote reads alone unless the exposure is written, and it reports the
-//! ranges and its metadata ([`Request::Registered`]); the registrations, the allocations they
-//! lie in and the GPU contexts they need stay until the server ends the exposure
-//! ([`Event::Deregister`]), whose registrations are then undone before anything else of it goes,
-//! and the Transfer Server reports that no RDMA operation reaches them any more
-//! ([`Request::Deregistered`]). An exposure's registrations are its own: none stays warm in a
-//! GPU's session after it. A task READing from another host ends its exposures there once it
-//! ended.
+//! server has it place the byte ranges a peer asks to expose ([`Event::Register`]) in the
+//! staging it keeps for the peer's connection ([`staging`]), a read range copied into its place
+//! first, and it reports the places and its metadata ([`Request::Registered`]); the places, the
+//! allocations their ranges lie in and the GPU contexts they need stay until the server ends the
+//! exposure ([`Event::Deregister`]), a written one landed first, and the Transfer Server then
+//! reports its end ([`Request::Deregistered`]). A peer's staging stays registered until the
+//! peer's connection ended and no exposure holds it. A task READing from or WRITing into another
+//! host ends its exposures there once it ended, except a task that ended lost, whose exposures
+//! stay while this process runs ([`network::Leases`]).
 //! What waits on another host, on a GPU's context or on a registration runs
 //! on a helper or copy thread, so the main thread keeps taking the server's
 //! events and the copy threads' reports meanwhile, and places the reservations the
@@ -118,7 +118,7 @@ pub use calibration::Calibration;
 pub use contexts::{IDLE_GRACE, RDMA_IDLE_GRACE};
 use contexts::{Contexts, GpuContext, Hold, Reservation, Reservations};
 use devices::Gpus;
-use network::{Direction, Exposure, Inbound, Lease, Network};
+use network::{Direction, Exposure, Inbound, Leases, Network};
 use staging::Staging;
 use storage::{Fabric, Mapping};
 use threads::{CopyThreads, End, Piece, Policy, Runner, Sources, ThreadKey};
@@ -282,7 +282,7 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
         exposures: HashMap::new(),
         stagings: HashMap::new(),
         sessions: HashMap::new(),
-        leases: HashMap::new(),
+        leases: Leases::default(),
         replies: Vec::new(),
     };
     let measured = Request::Measured {
@@ -342,12 +342,9 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
         for (task, bytes, status) in reports {
             // A task that WROTE into another host ends once its exposures there landed.
             if let Some(status) = status.clone()
-                && server.land(task, bytes, status)
+                && server.ended(task, bytes, status)
             {
                 continue;
-            }
-            if status.is_some() {
-                server.ended(task);
             }
             let copied = Request::Copied {
                 task,
@@ -532,9 +529,9 @@ struct TransferServer {
     stagings: HashMap<(u64, LinkEnd, evoserve::kv::Transport), Arc<Staging>>,
     /// Explicit operation scopes keep contexts between successive tasks.
     sessions: HashMap<u64, Vec<Hold>>,
-    /// The exposures of other hosts each running task READs, which end
-    /// with it.
-    leases: HashMap<u64, Vec<Lease>>,
+    /// The exposures of other hosts each running task READs from and WRITEs into, which end
+    /// with it, and those of tasks that ended lost, which stay.
+    leases: Leases,
     /// Requests sent and not responded yet.
     replies: Vec<u64>,
 }
@@ -864,35 +861,26 @@ impl TransferServer {
         });
     }
 
-    /// Task `task` ended: the exposures of other hosts it READ from end, on
-    /// a helper, since each waits for its host's response.
-    fn ended(&mut self, task: u64) {
-        if let Some(leases) = self.leases.remove(&task) {
-            let network = Arc::clone(&self.network);
+    /// Task `task` ended with `status` after `bytes`: the exposures of other hosts it READ from
+    /// and WROTE into end, on a helper, since each waits for its host's response; a task that
+    /// ended lost keeps them ([`Leases::ended`]). When it WROTE into other hosts, its written
+    /// exposures land if it completed, and its end is reported once they ended
+    /// ([`Done::Landed`]), so its submitter finds the written ranges filled. Returns whether it
+    /// took the task's end so.
+    fn ended(&mut self, task: u64, bytes: u64, status: TaskStatus) -> bool {
+        let leases = self.leases.ended(task, &status);
+        if leases.is_empty() {
+            return false;
+        }
+        let network = Arc::clone(&self.network);
+        if !network::lands(&leases) {
             self.helpers.spawn(move || {
                 // Nothing of a task that is not landed reaches the ranges: its end is reported.
                 let _ = network.unexpose(leases, false);
                 None
             });
-        }
-    }
-
-    /// Task `task`, which ended with `status` after `bytes`: when it WROTE into other hosts,
-    /// its exposures there end on a helper, landed if it completed, and its end is reported
-    /// once they did ([`Done::Landed`]), so its submitter finds the written ranges filled.
-    /// Returns whether it took the task's end so.
-    fn land(&mut self, task: u64, bytes: u64, status: TaskStatus) -> bool {
-        if !self
-            .leases
-            .get(&task)
-            .is_some_and(|leases| network::lands(leases))
-        {
             return false;
         }
-        let Some(leases) = self.leases.remove(&task) else {
-            return false;
-        };
-        let network = Arc::clone(&self.network);
         self.helpers.spawn(move || {
             let completed = status == TaskStatus::Complete;
             let status = match network.unexpose(leases, completed) {
@@ -1049,9 +1037,9 @@ impl TransferServer {
                     .is_some_and(|flag| flag.load(Ordering::Acquire));
                 match pieces {
                     Ok(sources) if cancelled => {
-                        self.threads.end(task, TaskStatus::Cancelled);
+                        // Nothing of it was posted: its exposures end with its end's report.
                         self.leases.insert(task, sources.leases);
-                        self.ended(task);
+                        self.threads.end(task, TaskStatus::Cancelled);
                     }
                     Ok(sources) => {
                         self.leases.insert(task, sources.leases);
