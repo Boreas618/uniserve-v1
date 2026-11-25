@@ -510,6 +510,16 @@ impl KvCacheMemory {
         self.tables.state()
     }
 
+    /// The live page of each layer field of the state table's rows `rows`, `[fields, rows]`
+    /// byte offsets of the arena, -1 for none (`Tables::live_pages`).
+    ///
+    /// # Errors
+    ///
+    /// A row past the table's.
+    pub(crate) fn live_pages(&self, rows: &[u32]) -> Result<Vec<i64>> {
+        self.tables.live_pages(rows)
+    }
+
     /// The token pages of a strided step of `tokens` tokens, `[fields, tokens]` byte offsets;
     /// `None` when the rank keeps fewer.
     pub(crate) fn token_pages(&self, tokens: u32) -> Option<Vec<i64>> {

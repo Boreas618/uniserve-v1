@@ -244,6 +244,35 @@ impl PageTables {
         &self.appended[self.appended_index(class).unwrap()].pages
     }
 
+    /// The live page of each layer field of the state table's rows `rows`, `[fields, rows]`
+    /// row-major, as `prepare_inputs` states a row's live pages: column 0, the page's index at
+    /// its field's alignment, as a byte offset of the arena, and -1 where it names none. Read
+    /// from the tables' host copy, which every change writes with the device's.
+    ///
+    /// # Errors
+    ///
+    /// A row past the table's.
+    pub(crate) fn live_pages(&self, rows: &[u32]) -> Result<Vec<i64>> {
+        let fields = self.aligns.len();
+        let mut pages = vec![-1_i64; fields * rows.len()];
+        for (r, &row) in rows.iter().enumerate() {
+            let row = row as usize;
+            if row > self.slots {
+                return Err(Error::Invalid(format!(
+                    "state row {row} lies past the table's {} rows",
+                    self.slots + 1
+                )));
+            }
+            for (f, align) in self.aligns.iter().enumerate() {
+                let index = self.state[(row * fields + f) * self.columns];
+                if index != NO_PAGE {
+                    pages[f * rows.len() + r] = i64::from(index) * i64::from(*align);
+                }
+            }
+        }
+        Ok(pages)
+    }
+
     /// The state table on the host, `[slots + 1, fields, columns]` row-major.
     #[cfg(test)]
     pub(crate) fn host_state(&self) -> &[u32] {
@@ -490,6 +519,29 @@ mod tests {
         tables.apply(&[change(0, 1, None)], None).unwrap();
         assert_eq!(tables.host_pages(0)[3 + 1], NO_PAGE);
         assert_eq!(tables.appended[0].writable[3 + 1], 0);
+    }
+
+    /// The live pages of the state table's rows are their live columns' page indices at the
+    /// field's alignment, as byte offsets of the arena, and none (-1) where a row's names none:
+    /// what a snapshot copies into its rows' scratch state pages, as `prepare_inputs` states
+    /// them.
+    #[test]
+    fn the_live_pages_of_rows_are_their_live_columns_byte_offsets() {
+        let layout = layout();
+        let mut tables = PageTables::meta(&layout, 2, 3).unwrap();
+        let live = Change {
+            slot: 2,
+            class: 1,
+            position: 0,
+            writable: true,
+            pages: Some(vec![page(1536, 512)]),
+            reset: false,
+        };
+        tables.apply(&[live], None).unwrap();
+
+        // Row 1 holds slot 2's state, row 0 slot 1's, which names none.
+        assert_eq!(tables.live_pages(&[1, 0]).unwrap(), [1536, -1]);
+        assert!(tables.live_pages(&[3]).is_err());
     }
 
     /// A page off its alignment, a block of other pages than its class holds and a position past
