@@ -598,3 +598,52 @@ def test_index_scores_read_each_group_through_the_layers_table(
             torch.testing.assert_close(
                 out[token, g], expected, atol=1e-3, rtol=1e-3
             )
+
+
+@pytest.fixture(scope="module")
+def rows_module() -> ModuleType:
+    path = SOURCES.parent / "sequence" / "rows" / "rows.py"
+    spec = importlib.util.spec_from_file_location("rows", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_index_put_places_rows_by_block_and_group_in_a_strided_view(
+    rows_module: ModuleType,
+) -> None:
+    # Index keys of 64 elements, four groups a block, kept in pages of 2 KiB
+    # beside another field: the keys' view steps 1 KiB (its alignment) per
+    # index, and row `r` is group `r % 4` of block `r // 4`. Tokens write
+    # rows 4·6 + 1, 4·2 + 3 and 4·10 + 0; a token of index −1 writes nothing.
+    width, groups = 64, 4
+    arena = torch.zeros(16 * 1024, dtype=torch.bfloat16, device="cuda")
+    keys = arena.as_strided((31, groups, width), (512, width, 1), 0)
+    at = [6 * groups + 1, 2 * groups + 3, -1, 10 * groups]
+    source = torch.randn(len(at), width, device="cuda").to(torch.bfloat16)
+    expected = arena.clone()
+    view = expected.as_strided((31, groups, width), (512, width, 1), 0)
+    for row, index in enumerate(at):
+        if index >= 0:
+            view[index // groups, index % groups] = source[row]
+
+    rows_module._rows_kernel[(len(at), 1, 1)](
+        source,
+        keys,
+        torch.tensor(at, dtype=torch.int32, device="cuda"),
+        len(at),
+        width,
+        width,
+        groups,
+        keys.stride(0),
+        keys.stride(1),
+        COLUMNS=width,
+        REPLACE=True,
+        BLOCK=width,
+        PDL=False,
+        SKIP=True,
+    )
+    torch.cuda.synchronize()
+
+    assert torch.equal(arena, expected)

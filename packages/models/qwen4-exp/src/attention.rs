@@ -263,11 +263,13 @@ impl Attention {
         let axes = coordinates.shape()[0];
 
         // The layer's index keys, `[blocks, page / ratio, width]`, with the blocks each row holds
-        // and the slot each token writes.
+        // and the slot each token writes. The keys are a view of the device arena: a block's
+        // groups are contiguous and the blocks lie at the stride of their alignment, so a group
+        // is named by its block and its place in it, never by one flat row of the view.
         let (_, present) = kv.split();
         let lent = context::pages(present, layer, INDEX_KEYS)?;
-        let (plane, tables, slots) = (lent.blocks, lent.tables, lent.slots);
-        let (pages, groups) = (plane.shape()[0], plane.shape()[1]);
+        let (mut plane, tables, slots) = (lent.blocks, lent.tables, lent.slots);
+        let groups = plane.shape()[1];
         let (table_entries, max_pages) = (tables.shape()[0], tables.shape()[1]);
 
         // The rings lie in the requests' pages of the device arena (`context::Field`): each
@@ -431,7 +433,7 @@ impl Attention {
             .binary(&written, Mul)?
             .where_cond(&stored_at, &none)?;
         call::<IndexPut>(IndexPutArgs {
-            into: &mut plane.reshape(&[pages * groups, width])?,
+            into: &mut plane,
             at: &stored_at,
             source: &compressed,
         })?;
