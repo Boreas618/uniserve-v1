@@ -65,6 +65,49 @@ LEMMA ConcatSubSeq ==
   <1> QED
     BY <1>3, <1>4
 
+\* C5: a handler that keeps the first p bytes it holds of a frame starting after buf[off], all
+\* of them buf's bytes from there, and appends the segment buf[off + p + 1 .. off + n], holds
+\* buf's n bytes from there.
+LEMMA PeekSegment ==
+  ASSUME NEW S, NEW buf \in Seq(S), NEW held \in Seq(S),
+         NEW off \in Nat, NEW p \in Nat, NEW n \in Nat,
+         p <= Len(held), p < n, off + n <= Len(buf),
+         \A i \in 1..Len(held) : held[i] = buf[off + i]
+  PROVE  /\ SubSeq(held, 1, p) \o SubSeq(buf, off + p + 1, off + n) \in Seq(S)
+         /\ Len(SubSeq(held, 1, p) \o SubSeq(buf, off + p + 1, off + n)) = n
+         /\ \A i \in 1..n : (SubSeq(held, 1, p) \o SubSeq(buf, off + p + 1, off + n))[i] = buf[off + i]
+  <1> DEFINE kept == SubSeq(held, 1, p)
+             seg == SubSeq(buf, off + p + 1, off + n)
+             res == kept \o seg
+  <1>1. kept \in Seq(S) /\ Len(kept) = p /\ \A j \in 1..p : kept[j] = held[j]
+    <2>1. \A i \in 1..p : held[i] \in S
+      OBVIOUS
+    <2> QED
+      BY <2>1, SubSeqProperties
+  <1>2. seg \in Seq(S) /\ Len(seg) = n - p /\ \A j \in 1..(n - p) : seg[j] = buf[off + p + j]
+    <2>1. \A i \in (off + p + 1)..(off + n) : buf[i] \in S
+      OBVIOUS
+    <2> QED
+      BY <2>1, SubSeqProperties
+  <1>3. res \in Seq(S) /\ Len(res) = n
+    BY <1>1, <1>2, ConcatProperties
+  <1>4. \A i \in 1..n : res[i] = buf[off + i]
+    <2> SUFFICES ASSUME NEW i \in 1..n PROVE res[i] = buf[off + i]
+      OBVIOUS
+    <2>0. res[i] = IF i <= p THEN kept[i] ELSE seg[i - p]
+      BY <1>1, <1>2, ConcatProperties
+    <2>1. CASE i <= p
+      BY <1>1, <2>0, <2>1
+    <2>2. CASE ~(i <= p)
+      <3>1. i - p \in 1..(n - p) /\ off + p + (i - p) = off + i
+        BY <2>2
+      <3> QED
+        BY <1>2, <2>0, <2>2, <3>1
+    <2> QED
+      BY <2>1, <2>2
+  <1> QED
+    BY <1>3, <1>4
+
 LEMMA InitInv == Init => IndInv
   <1> SUFFICES ASSUME Init PROVE IndInv
     OBVIOUS
@@ -74,8 +117,10 @@ LEMMA InitInv == Init => IndInv
     BY DEF Init, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken
   <1>3. FlightInv
     BY DEF Init, FlightInv, NoFlight
+  <1>4. C5_PeekedPrefix /\ C5_NewBytes /\ PeekInv
+    BY DEF Init, C5_PeekedPrefix, C5_NewBytes, PeekInv, NoFlight
   <1> QED
-    BY <1>1, <1>2, <1>3 DEF IndInv
+    BY <1>1, <1>2, <1>3, <1>4 DEF IndInv
 
 LEMMA InvSafe == IndInv => Safety
   BY DEF IndInv, Safety

@@ -62,6 +62,7 @@ fn assert_state_matches_tla(
     byte_ids: &BTreeMap<String, u8>,
     obs_delivered: &BTreeMap<ConnId, Vec<u8>>,
     obs_written: &BTreeMap<ConnId, Vec<u8>>,
+    obs_peeked: &BTreeMap<ConnId, Vec<u8>>,
     ctx: &str,
 ) {
     assert!(m.invariants_hold(), "{ctx}: Connections::invariants_hold failed");
@@ -129,11 +130,22 @@ fn assert_state_matches_tla(
             assert!(m.pending_write(cid).is_empty(), "{ctx}: evicted pending_write[{c_str}]");
         }
 
+        // A call in flight began at the peek offset, which stays until it is answered.
+        let exp_peek_off = st.get("peekOff").tla_fn_get(c_str).as_usize();
+        assert_eq!(m.peek_off(cid), exp_peek_off, "{ctx}: peek_off[{c_str}]");
+        let exp_peeked = parse_bytes(st.get("peeked").tla_fn_get(c_str).as_arr(), byte_ids);
+        assert_eq!(
+            obs_peeked.get(&cid).map(Vec::as_slice).unwrap_or(&[]),
+            exp_peeked.as_slice(),
+            "{ctx}: frame the Call segments handed[{c_str}]"
+        );
+
         let fl_v = st.get("acceptFlight").tla_fn_get(c_str);
         let exp_flight = if fl_v.get("active").as_bool() {
             Some(AcceptFlight {
                 generation: fl_v.get("gen").as_u64(),
                 off: fl_v.get("off").as_usize(),
+                peek_off: exp_peek_off,
                 len: fl_v.get("len").as_usize(),
             })
         } else {
@@ -163,7 +175,7 @@ fn main() {
                 all_bytes.insert(args[1].as_str().to_owned());
             }
             let st = step.get("state");
-            for field in ["rxBuf", "txBuf", "delivered", "written"] {
+            for field in ["rxBuf", "txBuf", "delivered", "written", "peeked"] {
                 for (_, seq_v) in st.get(field).as_tla_fn() {
                     for b in seq_v.as_arr() {
                         all_bytes.insert(b.as_str().to_owned());
@@ -220,6 +232,7 @@ fn main() {
         let mut m = Connections::new(listener_ids.values().copied());
         let mut obs_delivered: BTreeMap<ConnId, Vec<u8>> = BTreeMap::new();
         let mut obs_written: BTreeMap<ConnId, Vec<u8>> = BTreeMap::new();
+        let mut obs_peeked: BTreeMap<ConnId, Vec<u8>> = BTreeMap::new();
 
         assert_state_matches_tla(
             &m,
@@ -229,6 +242,7 @@ fn main() {
             &byte_ids,
             &obs_delivered,
             &obs_written,
+            &obs_peeked,
             &format!("{cfg_name} trace#{ti} Init"),
         );
 
@@ -298,6 +312,7 @@ fn main() {
                     let len = args[1].as_usize();
                     let generation = prev_st.get("engineGen").as_u64();
                     let offset = prev_st.get("rxOff").tla_fn_get(c_str).as_usize();
+                    let peek_off = prev_st.get("peekOff").tla_fn_get(c_str).as_usize();
                     let prev_rx = parse_bytes(
                         prev_st.get("rxBuf").tla_fn_get(c_str).as_arr(),
                         &byte_ids,
@@ -307,7 +322,8 @@ fn main() {
                         connection,
                         generation,
                         offset,
-                        prev_rx[offset..offset + len].to_vec(),
+                        peek_off,
+                        prev_rx[offset + peek_off..offset + len].to_vec(),
                     )]
                 }
                 "AcceptNeedMore" => {
@@ -322,7 +338,7 @@ fn main() {
                     let fl = prev_st.get("acceptFlight").tla_fn_get(c_str);
                     let generation = fl.get("gen").as_u64();
                     let offset = fl.get("off").as_usize();
-                    let consumed = fl.get("len").as_usize();
+                    let consumed = args[1].as_usize();
                     let prev_rx = parse_bytes(
                         prev_st.get("rxBuf").tla_fn_get(c_str).as_arr(),
                         &byte_ids,
@@ -416,13 +432,28 @@ fn main() {
             let got_out = drain(&mut m);
             assert_eq!(got_out, expected_out, "{ctx}: item-for-item Output mismatch");
 
+            // The handler of a closed connection or of a lost engine holds no frame.
+            match act {
+                "CloseConn" | "WriteError" => {
+                    obs_peeked.remove(conn_ids.get(args[0].as_str()).unwrap());
+                }
+                "LoseEngine" => obs_peeked.clear(),
+                _ => {}
+            }
             for out in &got_out {
                 match out {
+                    Output::Call(call) => {
+                        // The handler keeps the first `peek_off` bytes it holds, then the segment.
+                        let held = obs_peeked.entry(call.connection()).or_default();
+                        held.truncate(call.peek_off());
+                        held.extend_from_slice(call.bytes());
+                    }
                     Output::Delivered(delivered) => {
                         obs_delivered
                             .entry(delivered.connection())
                             .or_default()
                             .extend_from_slice(delivered.bytes());
+                        obs_peeked.remove(&delivered.connection());
                     }
                     Output::Flushed {
                         connection, bytes, ..
@@ -444,6 +475,7 @@ fn main() {
                 &byte_ids,
                 &obs_delivered,
                 &obs_written,
+                &obs_peeked,
                 &ctx,
             );
         }

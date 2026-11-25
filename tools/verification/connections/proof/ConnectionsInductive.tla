@@ -24,6 +24,10 @@ FlightInv ==
             /\ acceptFlight[c].len >= 1
             /\ acceptFlight[c].off + acceptFlight[c].len <= Len(rxBuf[c])
 
+\* The handler of a call in flight holds exactly the call's frame.
+PeekInv ==
+    \A c \in Conns : acceptFlight[c].active => Len(peeked[c]) = acceptFlight[c].len
+
 IndInv ==
     /\ TypeOK
     /\ C1_InboundOrder
@@ -31,4 +35,7 @@ IndInv ==
     /\ C3_ListenersKept
     /\ C4_HandoverHoldsTaken
     /\ FlightInv
+    /\ C5_PeekedPrefix
+    /\ C5_NewBytes
+    /\ PeekInv
 =============================================================================

@@ -4,9 +4,9 @@
 
 Copies the shipped `core/src/{collections,handles,fault,machine,
 connections}.rs` into a temporary directory, verifies the unmutated baseline
-satisfies C1, C2, and C3, then applies each of the 12 surgical 1-guard
-mutations matching `Connections.tla` hazards to fresh temp copies and asserts
-every mutated build fails with the expected `VIOLATED:<Property>` marker.
+satisfies C1 to C5, then applies each of the 16 surgical 1-guard mutations
+matching `Connections.tla` hazards to fresh temp copies and asserts every
+mutated build fails with the expected `VIOLATED:<Property>` marker.
 
 Usage:
     rust_hazards.py [--deps-dir DIR] [--workers N]
@@ -74,6 +74,12 @@ fn step_and_check(
     obs_responded: &mut BTreeMap<ConnId, Vec<u8>>,
     obs_written: &mut BTreeMap<ConnId, Vec<u8>>,
 ) -> Vec<Output> {
+    // What each connection's handler holds of its frame (`peeked` in `Connections.tla`), kept
+    // across steps like the observed streams.
+    thread_local! {
+        static PEEKED: std::cell::RefCell<BTreeMap<ConnId, Vec<u8>>> =
+            std::cell::RefCell::new(BTreeMap::new());
+    }
     let pre_execing = m.execing();
     let pre_alive = m.engine_alive();
     let pre_listeners = m.listeners();
@@ -108,7 +114,25 @@ fn step_and_check(
 
     for out in &outs {
         match out {
+            Output::Call(call) => {
+                // C5_NewBytes: every call hands at least one byte its handler has not peeked.
+                if call.bytes().is_empty() {
+                    fail("C5_NewBytes", "a call handed no byte its handler had not peeked");
+                }
+                // The handler keeps the first `peek_off` bytes it holds, then the segment.
+                PEEKED.with(|peeked| {
+                    let mut peeked = peeked.borrow_mut();
+                    let held = peeked.entry(call.connection()).or_default();
+                    held.truncate(call.peek_off());
+                    held.extend_from_slice(call.bytes());
+                });
+            }
+            Output::Close(close) => {
+                PEEKED.with(|peeked| peeked.borrow_mut().remove(&close.connection()));
+            }
+            Output::EngineLost { .. } => PEEKED.with(|peeked| peeked.borrow_mut().clear()),
             Output::Delivered(delivered) => {
+                PEEKED.with(|peeked| peeked.borrow_mut().remove(&delivered.connection()));
                 obs_delivered
                     .entry(delivered.connection())
                     .or_default()
@@ -202,6 +226,24 @@ fn step_and_check(
             "C4_HandoverHoldsTaken",
             "an exec holds the machine with the intake open or a take or dial outstanding",
         );
+    }
+
+    // C5_PeekedPrefix: what each open connection's handler holds is exactly its unread prefix,
+    // and the machine counts as peeked no byte the handler does not hold.
+    for &cid in conns {
+        if m.state(cid) == ConnState::Open {
+            let held = PEEKED.with(|peeked| peeked.borrow().get(&cid).cloned().unwrap_or_default());
+            let unread = m.unread(cid);
+            if m.peek_off(cid) > held.len()
+                || held.len() > unread.len()
+                || held.as_slice() != &unread[..held.len()]
+            {
+                fail(
+                    "C5_PeekedPrefix",
+                    "the handler's frame diverged from the unread prefix or its peek offset",
+                );
+            }
+        }
     }
 
     if !m.invariants_hold() {
@@ -301,11 +343,30 @@ fn main() {
         &mut obs_responded,
         &mut obs_written,
     );
-    step_and_check(
+    // A call over the 3 bytes the handler peeked hands nothing new and is refused (covers
+    // EmptyPeek); the next call offers one more byte and hands only it (covers ResendPeeked),
+    // and its commit of the first 3 ends the peek (covers KeepPeekOffOnCommit).
+    let empty = step_and_check(
         &mut m,
         Input::AcceptStart {
             connection: 1,
             len: 3,
+        },
+        &init_listeners,
+        &conns,
+        &mut obs_read,
+        &mut obs_delivered,
+        &mut obs_responded,
+        &mut obs_written,
+    );
+    if !matches!(empty.as_slice(), [Output::Fault(ConnectionFault::EmptyAccept(1))]) {
+        fail("C5_NewBytes", "a call over the bytes the handler peeked was not refused");
+    }
+    step_and_check(
+        &mut m,
+        Input::AcceptStart {
+            connection: 1,
+            len: 4,
         },
         &init_listeners,
         &conns,
@@ -419,14 +480,24 @@ fn main() {
         &mut obs_written,
     );
 
-    // Start in-flight accept on unread "def", then lose engine
-    // (covers DropBufOnLoss, ResetRxOffOnLoss).
+    // The handler peeks unread "def", then the engine is lost
+    // (covers DropBufOnLoss, ResetRxOffOnLoss, KeepPeekOffOnLoss).
     step_and_check(
         &mut m,
         Input::AcceptStart {
             connection: 1,
             len: 3,
         },
+        &init_listeners,
+        &conns,
+        &mut obs_read,
+        &mut obs_delivered,
+        &mut obs_responded,
+        &mut obs_written,
+    );
+    step_and_check(
+        &mut m,
+        recorded::need_more(1, 0),
         &init_listeners,
         &conns,
         &mut obs_read,
@@ -796,6 +867,74 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
             return;
         };
         let Ok(f_idx) = flight_search(&self.accept_flight, connection) else {""",
+                ),
+            ),
+        ),
+        shared_rust_hazards.HazardSpec(
+            name="ResendPeeked",
+            expected_prop="C5_PeekedPrefix",
+            mutations=(
+                shared_rust_hazards.Mutation(
+                    rel_path="core/src/connections.rs",
+                    old="""        let bytes = clone_bytes(vstd::slice::slice_subrange(
+            self.connections[idx].1.rx_buf.as_slice(),
+            peek_off,
+            len,
+        ));""",
+                    new="""        let bytes = clone_bytes(vstd::slice::slice_subrange(
+            self.connections[idx].1.rx_buf.as_slice(),
+            0,
+            len,
+        ));""",
+                ),
+            ),
+        ),
+        shared_rust_hazards.HazardSpec(
+            name="EmptyPeek",
+            expected_prop="C5_NewBytes",
+            mutations=(
+                shared_rust_hazards.Mutation(
+                    rel_path="core/src/connections.rs",
+                    old="""        if len <= peek_off {""",
+                    new="""        if len < peek_off {""",
+                ),
+            ),
+        ),
+        shared_rust_hazards.HazardSpec(
+            name="KeepPeekOffOnCommit",
+            expected_prop="C5_PeekedPrefix",
+            mutations=(
+                shared_rust_hazards.Mutation(
+                    rel_path="core/src/connections.rs",
+                    old="""        flight_remove(&mut self.accept_flight, connection);
+        let ghost old_rec = self.connections@[c_idx as int].1;""",
+                    new="""        flight_upsert(&mut self.accept_flight, connection, AcceptFlight {
+            generation: flight.generation,
+            off: flight.off,
+            peek_off: flight.len,
+            len: flight.len,
+        });
+        let ghost old_rec = self.connections@[c_idx as int].1;""",
+                ),
+            ),
+        ),
+        shared_rust_hazards.HazardSpec(
+            name="KeepPeekOffOnLoss",
+            expected_prop="C5_PeekedPrefix",
+            mutations=(
+                shared_rust_hazards.Mutation(
+                    rel_path="core/src/connections.rs",
+                    old="""        self.accept_flight.clear();
+        self.outputs.push_back(Output::EngineLost {""",
+                    new="""        let mut i: usize = 0;
+        while i < self.accept_flight.len() {
+            if self.accept_flight[i].1.peek_off < self.accept_flight[i].1.len {
+                self.accept_flight.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        self.outputs.push_back(Output::EngineLost {""",
                 ),
             ),
         ),

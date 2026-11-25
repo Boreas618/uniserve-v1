@@ -40,8 +40,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use evoserve_core::Machine as _;
 use evoserve_core::connections::{
-    ConnId, ConnectionFault, Connections, Delivered, EngineGen, Grant, HandoffSnapshot, Handover,
-    Input, ListenerId, Output, Write,
+    Call, ConnId, ConnectionFault, Connections, Delivered, EngineGen, Grant, HandoffSnapshot,
+    Handover, Input, ListenerId, Output, Write,
 };
 
 use self::listener::Listener;
@@ -259,6 +259,12 @@ struct LiveConnection {
     /// The unread bytes the last handler call said its frame needs at least
     /// ([`ByteDecision::NeedBytes`]); 0 when any new byte may complete it.
     awaited: usize,
+    /// The frame the connection's byte consumer was handed and answered `NeedMore` for: the
+    /// machine hands each call only the segment past what the handler peeked
+    /// ([`evoserve_core::connections::Call::peek_off`]), so the call's frame is the first
+    /// `peek_off` of these bytes followed by the segment. A request that arrives in many small
+    /// reads is copied out of the machine once in all rather than once a read.
+    peeked: Vec<u8>,
     /// Whether the peer of a dialed connection sent bytes or closed its side since it was
     /// dialed: what ends a response delivered there ([`ConnectionManager::peer_spoke`]).
     heard: watch::Sender<bool>,
@@ -444,6 +450,8 @@ impl ManagerState {
         // next generation's calls see every unread byte.
         for conn in self.live.values_mut() {
             conn.awaited = 0;
+            // The next generation's handler peeked nothing: its first call hands the whole frame.
+            conn.peeked = Vec::new();
         }
         self.engine()
     }
@@ -1209,6 +1217,7 @@ impl ConnectionManager {
                 io: Some(io),
                 shutdown,
                 awaited: 0,
+                peeked: Vec::new(),
                 heard: watch::Sender::new(false),
             },
         );
@@ -1421,7 +1430,7 @@ impl ConnectionManager {
     /// call.
     async fn drive_accept(self: &Arc<Self>, id: ConnId) {
         loop {
-            let (call, consumer, abandon, _flight) = {
+            let (call, frame, consumer, abandon, _flight) = {
                 let mut state = service::lock(&self.state);
                 // A dialed connection's bytes are the package's to read, never a handler's.
                 if !state.accept_open
@@ -1430,9 +1439,10 @@ impl ConnectionManager {
                     return;
                 }
                 let len = state.machine.unread(id).len();
-                // A frame that needs more bytes than are unread waits for them without a call.
+                // A frame that needs more bytes than are unread waits for them without a call,
+                // as does one whose handler peeked every unread byte: a call would hand it none.
                 let awaited = state.live.get(&id).map_or(0, |conn| conn.awaited);
-                if len == 0 || len < awaited {
+                if len == 0 || len < awaited || len <= state.machine.peek_off(id) {
                     return;
                 }
                 // The consumer of the call's own generation: a consumer set later starts the
@@ -1450,6 +1460,16 @@ impl ConnectionManager {
                 }) else {
                     return;
                 };
+                // The call's frame: what the handler peeked, as far as the call states it kept,
+                // and the call's segment. It leaves the connection while the call is in flight
+                // and returns only when the call answers that it needs more bytes.
+                let mut frame = state
+                    .live
+                    .get_mut(&id)
+                    .map(|conn| std::mem::take(&mut conn.peeked))
+                    .unwrap_or_default();
+                frame.truncate(call.peek_off());
+                frame.extend_from_slice(call.bytes());
                 state.accept_inflight += 1;
                 let published = (state.accept_open, state.accept_inflight);
                 let abandon = state.abandon.clone();
@@ -1457,6 +1477,7 @@ impl ConnectionManager {
                 self.accept_gate.send_replace(published);
                 (
                     call,
+                    frame,
                     consumer,
                     abandon,
                     AcceptFlightGuard {
@@ -1471,14 +1492,14 @@ impl ConnectionManager {
                 () = abandon.cancelled() => None,
                 decision = async {
                     match &consumer {
-                        Consumer::Sync(f) => f(id, generation, call.bytes()),
-                        Consumer::Async(f) => f(id, generation, call.bytes().to_vec()).await,
+                        Consumer::Sync(f) => f(id, generation, &frame),
+                        Consumer::Async(f) => f(id, generation, frame.clone()).await,
                     }
                 } => Some(decision),
             };
             // An exec abandoned the call: it consumed nothing, and its bytes stay unread.
             let Some(decision) = decided else {
-                let _ = service::lock(&self.state).step(call.need_more());
+                self.need_more(call, frame);
                 return;
             };
 
@@ -1492,7 +1513,7 @@ impl ConnectionManager {
             }
             match decision {
                 ByteDecision::NeedMore | ByteDecision::NeedBytes { .. } => {
-                    let _ = service::lock(&self.state).step(call.need_more());
+                    self.need_more(call, frame);
                     return;
                 }
                 ByteDecision::Commit {
@@ -1569,6 +1590,19 @@ impl ConnectionManager {
                     return;
                 }
             }
+        }
+    }
+
+    /// Answers `call` that its handler needs more bytes: the machine records the call's bytes as
+    /// peeked, and the connection keeps `frame`, which the next call's segment continues.
+    fn need_more(&self, call: Call, frame: Vec<u8>) {
+        let id = call.connection();
+        let mut state = service::lock(&self.state);
+        let outputs = state.step(call.need_more());
+        if refusal(&outputs).is_none()
+            && let Some(conn) = state.live.get_mut(&id)
+        {
+            conn.peeked = frame;
         }
     }
 
@@ -2161,6 +2195,54 @@ mod tests {
             handed <= 2 * whole,
             "{handed} bytes handed for a request of {whole}"
         );
+        shutdown.cancel();
+    }
+
+    /// A request whose bytes arrive one a read, as a chunked body of tiny chunks does, reaches
+    /// its consumer as the connection's unread bytes on every call although the machine hands
+    /// each call only the segment its handler has not peeked, and no call is made without a
+    /// byte the consumer was not handed before.
+    #[tokio::test]
+    async fn a_request_read_a_byte_at_a_time_is_handed_whole_on_every_call() {
+        let request = b"POST /v1/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n";
+        let frames = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let seen = Arc::clone(&frames);
+        let shutdown = CancellationToken::new();
+        let manager = ConnectionManager::new(1 << 20);
+        manager.set_consumer(Consumer::Sync(Arc::new(move |_id, _generation, bytes| {
+            service::lock(&seen).push(bytes.to_vec());
+            if !bytes.ends_with(b"0\r\n\r\n") {
+                return ByteDecision::NeedMore;
+            }
+            ByteDecision::Commit {
+                consumed: bytes.len(),
+                response: b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+                    .to_vec(),
+                close_after: true,
+            }
+        })));
+        let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
+        manager
+            .accept_stream(Either::Right(server_sock), shutdown.clone())
+            .unwrap();
+
+        for byte in request {
+            client_sock.write_all(&[*byte]).await.unwrap();
+            client_sock.flush().await.unwrap();
+            tokio::task::yield_now().await;
+        }
+        let text = String::from_utf8(read_all(&mut client_sock).await).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+
+        // Every frame is the request's prefix of its length, each longer than the one before.
+        let frames = service::lock(&frames).clone();
+        assert_eq!(frames.last().map(Vec::as_slice), Some(&request[..]));
+        let mut handed = 0;
+        for frame in &frames {
+            assert_eq!(frame.as_slice(), &request[..frame.len()]);
+            assert!(frame.len() > handed, "a call handed no new byte");
+            handed = frame.len();
+        }
         shutdown.cancel();
     }
 

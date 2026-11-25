@@ -29,7 +29,7 @@ fn c1_inbound_bytes_delivered_in_order_once() {
     machine.take(recorded::need_more(10, 0));
     assert_eq!(
         drain(&mut machine),
-        vec![recorded::call(10, 0, 0, b"GET /he".to_vec())]
+        vec![recorded::call(10, 0, 0, 0, b"GET /he".to_vec())]
     );
     assert_eq!(machine.rx_off(10), 0);
 
@@ -145,7 +145,7 @@ fn c3_daemon_exec_and_engine_loss_preserve_state_and_reject_stale_generation() {
     assert_eq!(
         drain(&mut resumed),
         vec![
-            recorded::call(9, 0, 3, b"def".to_vec()),
+            recorded::call(9, 0, 3, 0, b"def".to_vec()),
             Output::EngineLost { loss_count: 1 },
         ]
     );

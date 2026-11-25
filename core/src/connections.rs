@@ -35,6 +35,15 @@
 //!   stated outcome rather than a slot without a socket, and every later client waits in the
 //!   backlog of the listener the next image inherits
 //!   (`execing ==> !intake_open && taking == 0 && dialing == 0`).
+//! - **C5 (each unread byte handed once per frame):** a handler that answers `NeedMore` keeps
+//!   the bytes it peeked ([`Connections::peek_off`], as Linux `SO_PEEK_OFF`), and the next
+//!   [`Call`] offers more bytes than it peeked and hands only the segment past them
+//!   ([`Call::peek_off`], [`Call::bytes`]). The frame a handler holds is exactly the connection's
+//!   unread bytes from `rx_off` (no byte handed twice, none skipped), the machine counts as
+//!   peeked no byte the handler does not hold (a commit, a close, the engine's loss and a
+//!   restore end the peek), and every call hands at least one new byte
+//!   (`spec_c5_peeked_prefix`, `spec_c5_new_bytes`). A request that arrives in many reads far
+//!   smaller than its frame is therefore copied out of the machine once in all, not once a read.
 //!
 //! # Only the machine permits a connection's effects
 //!
@@ -191,12 +200,24 @@ pub enum ConnState {
 }
 
 /// An in-flight `Handler::accept` call executing in the engine (`FlightRecs` in `Connections.tla`).
+///
+/// The call offers the handler the `len` unread bytes from `off`, of which it already peeked the
+/// first `peek_off` in earlier calls that answered `NeedMore` (`peekOff[c]` in
+/// `Connections.tla`): the call hands only the segment `off + peek_off .. off + len`.
+///
+/// The machine also keeps, under the same table, what a handler peeked between calls: once a
+/// call answers `NeedMore` its entry stays with `peek_off == len` and is no call in flight
+/// ([`Connections::accept_flight`] reports only entries with `peek_off < len`). Engine loss, a
+/// commit and a close end the peek with the entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AcceptFlight {
     /// Engine generation that started this `Handler::accept` call.
     pub generation: EngineGen,
     /// Offset in `rx_buf` at which this call began reading.
     pub off: usize,
+    /// Unread bytes from `off` the handler already peeked when the call began (Linux
+    /// `SO_PEEK_OFF`): at most `len`, and below it while the call is in flight.
+    pub peek_off: usize,
     /// Number of bytes offered to `Handler::accept`.
     pub len: usize,
 }
@@ -216,7 +237,8 @@ pub enum ConnectionFault {
     EngineNotAlive,
     /// `AcceptStart` requested while an accept call is already in flight on this connection.
     AcceptAlreadyInFlight(ConnId),
-    /// `AcceptStart` requested zero bytes.
+    /// `AcceptStart` offered no byte the handler has not peeked (zero bytes, or no more than its
+    /// peek offset), or `AcceptCommit` consumed zero bytes.
     EmptyAccept(ConnId),
     /// `AcceptNeedMore` or `AcceptCommit` arrived with no accept call in flight.
     NoAcceptInFlight(ConnId),
@@ -317,7 +339,8 @@ pub enum Input {
         bytes: Vec<u8>,
     },
     /// Engine begins calling `Handler::accept` on the next `len` unread bytes (`AcceptStart(c, n)`):
-    /// answered by a [`Call`] that hands over those bytes.
+    /// answered by a [`Call`] that hands over the bytes among them the handler has not peeked,
+    /// so `len` must exceed the connection's peek offset ([`Connections::peek_off`]).
     AcceptStart {
         connection: ConnId,
         len: usize,
@@ -508,11 +531,18 @@ pub struct Established {
 }
 
 /// A `Handler::accept` call over a connection's unread bytes; answering it consumes it.
+///
+/// The call's frame is the connection's unread bytes from `offset` up to the call's length: the
+/// first `peek_off` of them the handler peeked in earlier calls of its engine generation, which
+/// answered `NeedMore`, and `bytes` is the segment that follows them, every byte of it new to
+/// the handler. So a request that arrives in many small reads is copied once in all, not once a
+/// read.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Call {
     connection: ConnId,
     generation: EngineGen,
     offset: usize,
+    peek_off: usize,
     bytes: Vec<u8>,
 }
 
@@ -667,9 +697,10 @@ impl Output {
         connection: ConnId,
         generation: EngineGen,
         offset: usize,
+        peek_off: usize,
         bytes: Vec<u8>,
     ) -> Output {
-        Output::Call(Call { connection, generation, offset, bytes })
+        Output::Call(Call { connection, generation, offset, peek_off, bytes })
     }
 
     pub closed spec fn spec_delivered(connection: ConnId, offset: usize, bytes: Vec<u8>) -> Output {
@@ -2495,12 +2526,24 @@ impl Connections {
         self.refused
     }
 
-    /// Active in-flight `Handler::accept` record (`acceptFlight[c]` in `Connections.tla`).
+    /// Active in-flight `Handler::accept` record (`acceptFlight[c]` in `Connections.tla`): an
+    /// entry of the table whose handler has not yet peeked all its bytes.
     pub closed spec fn spec_flight(&self, c: ConnId) -> Option<AcceptFlight> {
-        if flights_to_map(self.accept_flight@).dom().contains(c) {
+        if flights_to_map(self.accept_flight@).dom().contains(c)
+            && flights_to_map(self.accept_flight@)[c].peek_off < flights_to_map(self.accept_flight@)[c].len {
             Some(flights_to_map(self.accept_flight@)[c])
         } else {
             None
+        }
+    }
+
+    /// Unread bytes of `c` the current engine generation's handler peeked in calls that
+    /// answered `NeedMore` (`peekOff[c]` in `Connections.tla`); 0 without an entry.
+    pub closed spec fn spec_peek_off(&self, c: ConnId) -> usize {
+        if flights_to_map(self.accept_flight@).dom().contains(c) {
+            flights_to_map(self.accept_flight@)[c].peek_off
+        } else {
+            0
         }
     }
 
@@ -2561,6 +2604,7 @@ impl Connections {
             &&& fl.generation == self.engine_gen
             &&& fl.off == conns_to_map(self.connections@)[cid].rx_off
             &&& fl.len >= 1
+            &&& fl.peek_off <= fl.len
             &&& (fl.len as int) <= conns_to_map(self.connections@)[cid].rx_buf@.len()
         }
     }
@@ -2586,6 +2630,7 @@ impl Connections {
         &&& post.spec_engine_gen() == pre.spec_engine_gen()
         &&& post.spec_loss_count() == pre.spec_loss_count()
         &&& forall|c: ConnId| post.spec_flight(c) == pre.spec_flight(c)
+        &&& forall|c: ConnId| post.spec_peek_off(c) == pre.spec_peek_off(c)
     }
 
     /// Helper: all state except output queue is unchanged.
@@ -2623,6 +2668,7 @@ impl Connections {
             &&& s.spec_tx_buf(c) == Seq::empty()
             &&& s.spec_tx_off(c) == 0
             &&& s.spec_flight(c).is_none()
+            &&& s.spec_peek_off(c) == 0
         }
     }
 
@@ -2731,18 +2777,23 @@ impl Connections {
         &&& post.spec_outputs() == pre.spec_outputs()
     }
 
-    /// `AcceptStart(c, len)` in `Connections.tla`.
+    /// `AcceptStart(c, len)` in `Connections.tla`: the call offers the first `len` unread bytes,
+    /// more than the handler peeked (C5: every call hands at least one byte new to it), and
+    /// hands only the segment past its peek offset (C5: the handler's peeked bytes and the
+    /// segment are exactly the unread prefix, no byte twice and none skipped).
     pub open spec fn spec_accept_start(
         pre: Connections,
         post: Connections,
         connection: ConnId,
         len: usize,
     ) -> bool {
+        let peek_off = pre.spec_peek_off(connection);
+        let rx_off = pre.spec_rx_off(connection);
         &&& pre.spec_engine_alive()
         &&& pre.spec_cstate(connection) == ConnState::Open
         &&& pre.spec_flight(connection).is_none()
-        &&& len >= 1
-        &&& pre.spec_rx_off(connection) as int + len as int <= pre.spec_rx_buf(connection).len()
+        &&& len > peek_off
+        &&& rx_off as int + len as int <= pre.spec_rx_buf(connection).len()
         &&& Self::spec_durable_unchanged(pre, post)
         &&& post.spec_execing() == pre.spec_execing()
         &&& post.spec_exec_count() == pre.spec_exec_count()
@@ -2751,18 +2802,21 @@ impl Connections {
         &&& post.spec_loss_count() == pre.spec_loss_count()
         &&& post.spec_flight(connection) == Some(AcceptFlight {
             generation: pre.spec_engine_gen(),
-            off: pre.spec_rx_off(connection),
+            off: rx_off,
+            peek_off,
             len,
         })
         &&& forall|c: ConnId| c != connection ==> post.spec_flight(c) == pre.spec_flight(c)
+        &&& forall|c: ConnId| post.spec_peek_off(c) == pre.spec_peek_off(c)
         &&& exists|bytes: Vec<u8>|
             bytes@ == pre.spec_rx_buf(connection).subrange(
-                pre.spec_rx_off(connection) as int,
-                pre.spec_rx_off(connection) as int + len as int,
+                rx_off as int + peek_off as int,
+                rx_off as int + len as int,
             ) && post.spec_outputs() == pre.spec_outputs().push(Output::spec_call(
                 connection,
                 pre.spec_engine_gen(),
-                pre.spec_rx_off(connection),
+                rx_off,
+                peek_off,
                 bytes,
             ))
     }
@@ -2786,10 +2840,13 @@ impl Connections {
         &&& post.spec_loss_count() == pre.spec_loss_count()
         &&& post.spec_flight(connection).is_none()
         &&& forall|c: ConnId| c != connection ==> post.spec_flight(c) == pre.spec_flight(c)
+        &&& post.spec_peek_off(connection) == pre.spec_flight(connection).unwrap().len
+        &&& forall|c: ConnId| c != connection ==> post.spec_peek_off(c) == pre.spec_peek_off(c)
         &&& post.spec_outputs() == pre.spec_outputs()
     }
 
-    /// `AcceptCommit(c)` in `Connections.tla` (generalized to pipelined partial consume `1..=flight.len`).
+    /// `AcceptCommit(c, consumed)` in `Connections.tla`: the handler consumed `consumed` bytes,
+    /// `1..=flight.len`, from the front of the call's frame, and ends its peek.
     pub open spec fn spec_accept_commit(
         pre: Connections,
         post: Connections,
@@ -2818,6 +2875,8 @@ impl Connections {
             &&& post.spec_loss_count() == pre.spec_loss_count()
             &&& post.spec_flight(connection).is_none()
             &&& forall|c: ConnId| c != connection ==> post.spec_flight(c) == pre.spec_flight(c)
+            &&& post.spec_peek_off(connection) == 0
+            &&& forall|c: ConnId| c != connection ==> post.spec_peek_off(c) == pre.spec_peek_off(c)
             &&& post.spec_cstate(connection) == ConnState::Open
             &&& post.spec_rx_buf(connection) == pre.spec_rx_buf(connection)
             &&& post.spec_rx_off(connection) as int == off as int + consumed as int
@@ -2915,6 +2974,8 @@ impl Connections {
         &&& post.spec_loss_count() == pre.spec_loss_count()
         &&& post.spec_flight(connection).is_none()
         &&& forall|c: ConnId| c != connection ==> post.spec_flight(c) == pre.spec_flight(c)
+        &&& post.spec_peek_off(connection) == 0
+        &&& forall|c: ConnId| c != connection ==> post.spec_peek_off(c) == pre.spec_peek_off(c)
         &&& post.spec_cstate(connection) == ConnState::Closed
         &&& post.spec_rx_buf(connection) == pre.spec_rx_buf(connection)
         &&& post.spec_rx_off(connection) == pre.spec_rx_off(connection)
@@ -2940,6 +3001,8 @@ impl Connections {
         &&& post.spec_loss_count() == pre.spec_loss_count()
         &&& post.spec_flight(connection).is_none()
         &&& forall|c: ConnId| c != connection ==> post.spec_flight(c) == pre.spec_flight(c)
+        &&& post.spec_peek_off(connection) == 0
+        &&& forall|c: ConnId| c != connection ==> post.spec_peek_off(c) == pre.spec_peek_off(c)
         &&& post.spec_cstate(connection) == ConnState::Closed
         &&& post.spec_rx_buf(connection) == pre.spec_rx_buf(connection)
         &&& post.spec_rx_off(connection) == pre.spec_rx_off(connection)
@@ -3100,6 +3163,7 @@ impl Connections {
         &&& post.spec_loss_count() == next_loss
         &&& post.spec_engine_gen() == pre.spec_engine_gen()
         &&& forall|c: ConnId| post.spec_flight(c).is_none()
+        &&& forall|c: ConnId| post.spec_peek_off(c) == 0
         &&& Self::spec_durable_unchanged(pre, post)
         &&& post.spec_execing() == pre.spec_execing()
         &&& post.spec_exec_count() == pre.spec_exec_count()
@@ -3114,6 +3178,7 @@ impl Connections {
         &&& post.spec_engine_gen() == next_gen
         &&& post.spec_loss_count() == pre.spec_loss_count()
         &&& forall|c: ConnId| post.spec_flight(c) == pre.spec_flight(c)
+        &&& forall|c: ConnId| post.spec_peek_off(c) == pre.spec_peek_off(c)
         &&& Self::spec_durable_unchanged(pre, post)
         &&& post.spec_execing() == pre.spec_execing()
         &&& post.spec_exec_count() == pre.spec_exec_count()
@@ -3303,6 +3368,7 @@ impl Connections {
             res.spec_engine_gen() == engine_gen,
             res.spec_loss_count() == loss_count,
             forall|c: ConnId| res.spec_flight(c).is_none(),
+            forall|c: ConnId| res.spec_peek_off(c) == 0,
             res.spec_outputs() =~= Seq::<Output>::empty(),
             spec_handed_over(entries@, closed@) ==> {
                 &&& conns_to_map(res.connections@) =~= conns_to_map(entries@)
@@ -3786,8 +3852,26 @@ impl Connections {
             res == self.spec_flight(connection),
     {
         match flight_search(&self.accept_flight, connection) {
-            Ok(idx) => Some(self.accept_flight[idx].1),
-            Err(_) => None,
+            Ok(idx) if self.accept_flight[idx].1.peek_off < self.accept_flight[idx].1.len => {
+                Some(self.accept_flight[idx].1)
+            },
+            _ => None,
+        }
+    }
+
+    /// Unread bytes of `connection` the current engine generation's handler already peeked in
+    /// calls that answered `NeedMore` (Linux `SO_PEEK_OFF`): the next call offers more than
+    /// these and hands only the bytes past them. 0 once a commit, a close or the engine's loss
+    /// ended the peek.
+    pub fn peek_off(&self, connection: ConnId) -> (res: usize)
+        requires
+            self.inv(),
+        ensures
+            res == self.spec_peek_off(connection),
+    {
+        match flight_search(&self.accept_flight, connection) {
+            Ok(idx) => self.accept_flight[idx].1.peek_off,
+            Err(_) => 0,
         }
     }
 
@@ -3828,6 +3912,7 @@ impl Connections {
                     || flight.generation != self.engine_gen
                     || flight.off != rec.rx_off
                     || flight.len == 0
+                    || flight.peek_off > flight.len
                     || flight.len > rec.rx_buf.len()
                 {
                     return false;
@@ -3856,6 +3941,7 @@ impl Connections {
                 || flight.generation != self.engine_gen
                 || flight.off != rec.rx_off
                 || flight.len == 0
+                || flight.peek_off > flight.len
                 || flight.len > rec.rx_buf.len()
             {
                 return false;
@@ -3905,6 +3991,7 @@ impl Connections {
             self.accept_flight@[i].1.off
                 == conns_to_map(self.connections@)[self.accept_flight@[i].0].rx_off,
             self.accept_flight@[i].1.len >= 1,
+            self.accept_flight@[i].1.peek_off <= self.accept_flight@[i].1.len,
             (self.accept_flight@[i].1.len as int)
                 <= conns_to_map(self.connections@)[self.accept_flight@[i].0].rx_buf@.len(),
     {
@@ -4002,6 +4089,7 @@ impl Connections {
                 &&& fl.generation == self.engine_gen
                 &&& fl.off == conns_to_map(self.connections@)[cid].rx_off
                 &&& fl.len >= 1
+                &&& fl.peek_off <= fl.len
                 &&& (fl.len as int) <= conns_to_map(self.connections@)[cid].rx_buf@.len()
             } by {
                 old(self).lemma_inv_flight_at(i);
@@ -4103,6 +4191,7 @@ impl Connections {
                 &&& fl.generation == self.engine_gen
                 &&& fl.off == conns_to_map(self.connections@)[cid].rx_off
                 &&& fl.len >= 1
+                &&& fl.peek_off <= fl.len
                 &&& (fl.len as int) <= conns_to_map(self.connections@)[cid].rx_buf@.len()
             } by {
                 old(self).lemma_inv_flight_at(i);
@@ -4197,6 +4286,7 @@ impl Connections {
                 &&& fl.generation == self.engine_gen
                 &&& fl.off == conns_to_map(self.connections@)[cid].rx_off
                 &&& fl.len >= 1
+                &&& fl.peek_off <= fl.len
                 &&& (fl.len as int) <= conns_to_map(self.connections@)[cid].rx_buf@.len()
             } by {
                 old(self).lemma_inv_flight_at(i);
@@ -4228,8 +4318,24 @@ impl Connections {
             self.fault(ConnectionFault::ConnectionNotOpen(connection));
             return;
         };
-        if flight_search(&self.accept_flight, connection).is_ok() {
-            self.fault(ConnectionFault::AcceptAlreadyInFlight(connection));
+        // The bytes the handler already peeked: an entry still in flight refuses a second call,
+        // and the entry of a call that answered `NeedMore` states where this call's segment
+        // starts.
+        let peek_off = match flight_search(&self.accept_flight, connection) {
+            Ok(f_idx) => {
+                let entry = self.accept_flight[f_idx].1;
+                if entry.peek_off < entry.len {
+                    self.fault(ConnectionFault::AcceptAlreadyInFlight(connection));
+                    return;
+                }
+                entry.peek_off
+            },
+            Err(_) => 0,
+        };
+        // C5: a call hands at least one byte the handler has not peeked; one over the bytes it
+        // already answered `NeedMore` for would hand it nothing new.
+        if len <= peek_off {
+            self.fault(ConnectionFault::EmptyAccept(connection));
             return;
         }
         let rx_off = self.connections[idx].1.rx_off;
@@ -4245,6 +4351,7 @@ impl Connections {
         let flight = AcceptFlight {
             generation: self.engine_gen,
             off: rx_off,
+            peek_off,
             len,
         };
         flight_upsert(&mut self.accept_flight, connection, flight);
@@ -4252,9 +4359,11 @@ impl Connections {
             old(self).lemma_inv_conn_at(idx as int);
             lemma_conns_map_at(self.connections@, idx as int);
         }
+        // C5: the segment starts at the peek offset, so the handler's peeked bytes followed by
+        // the segment are the unread prefix of `len` bytes.
         let bytes = clone_bytes(vstd::slice::slice_subrange(
             self.connections[idx].1.rx_buf.as_slice(),
-            0,
+            peek_off,
             len,
         ));
         let ghost bytes_val = bytes;
@@ -4262,24 +4371,32 @@ impl Connections {
             connection,
             generation: self.engine_gen,
             offset: rx_off,
+            peek_off,
             bytes,
         }));
         proof {
             let pre_del = spec_stream(old(self).ghost_rx_delivered@, connection);
             let unread = self.connections@[idx as int].1.rx_buf@;
             assert(pre_del.len() == rx_off as int);
-            assert((pre_del + unread).subrange(rx_off as int, rx_off as int + len as int)
-                =~= unread.subrange(0, len as int));
+            assert((pre_del + unread).subrange(
+                rx_off as int + peek_off as int,
+                rx_off as int + len as int,
+            ) =~= unread.subrange(peek_off as int, len as int));
             assert(bytes_val@ =~= old(self).spec_rx_buf(connection).subrange(
-                rx_off as int,
+                rx_off as int + peek_off as int,
                 rx_off as int + len as int,
             ));
             assert(self.spec_outputs() =~= old(self).spec_outputs().push(Output::Call(Call {
                 connection,
                 generation: old(self).engine_gen,
                 offset: rx_off,
+                peek_off,
                 bytes: bytes_val,
             })));
+            assert(old(self).spec_peek_off(connection) == peek_off);
+            assert(old(self).spec_flight(connection).is_none());
+            assert forall|c: ConnId| self.spec_peek_off(c) == old(self).spec_peek_off(c) by {};
+            assert forall|c: ConnId| c != connection implies self.spec_flight(c) == old(self).spec_flight(c) by {};
             assert forall|i: int| 0 <= i < self.accept_flight@.len() implies {
                 let cid = (#[trigger] self.accept_flight@[i]).0;
                 let fl = self.accept_flight@[i].1;
@@ -4289,6 +4406,7 @@ impl Connections {
                 &&& fl.generation == self.engine_gen
                 &&& fl.off == conns_to_map(self.connections@)[cid].rx_off
                 &&& fl.len >= 1
+                &&& fl.peek_off <= fl.len
                 &&& (fl.len as int) <= conns_to_map(self.connections@)[cid].rx_buf@.len()
             } by {
                 lemma_flights_map_at(self.accept_flight@, i);
@@ -4331,6 +4449,11 @@ impl Connections {
             return;
         };
         let flight = self.accept_flight[f_idx].1;
+        // An entry whose handler peeked all its bytes is no call in flight.
+        if flight.peek_off >= flight.len {
+            self.fault(ConnectionFault::NoAcceptInFlight(connection));
+            return;
+        }
         if flight.generation != self.engine_gen {
             self.fault(ConnectionFault::StaleGeneration {
                 connection,
@@ -4339,8 +4462,26 @@ impl Connections {
             });
             return;
         }
-        flight_remove(&mut self.accept_flight, connection);
+        // The handler peeked the call's `len` bytes and keeps them: the next call hands only
+        // what follows them.
         proof {
+            self.lemma_inv_flight_at(f_idx as int);
+        }
+        let peeked = AcceptFlight {
+            generation: flight.generation,
+            off: flight.off,
+            peek_off: flight.len,
+            len: flight.len,
+        };
+        flight_upsert(&mut self.accept_flight, connection, peeked);
+        proof {
+            assert(old(self).spec_flight(connection) == Some(flight));
+            assert(self.spec_peek_off(connection) == flight.len);
+            assert(self.spec_flight(connection).is_none());
+            assert forall|c: ConnId| c != connection implies {
+                &&& self.spec_flight(c) == old(self).spec_flight(c)
+                &&& self.spec_peek_off(c) == old(self).spec_peek_off(c)
+            } by {};
             assert forall|i: int| 0 <= i < self.accept_flight@.len() implies {
                 let cid = (#[trigger] self.accept_flight@[i]).0;
                 let fl = self.accept_flight@[i].1;
@@ -4350,6 +4491,7 @@ impl Connections {
                 &&& fl.generation == self.engine_gen
                 &&& fl.off == conns_to_map(self.connections@)[cid].rx_off
                 &&& fl.len >= 1
+                &&& fl.peek_off <= fl.len
                 &&& (fl.len as int) <= conns_to_map(self.connections@)[cid].rx_buf@.len()
             } by {
                 lemma_flights_map_at(self.accept_flight@, i);
@@ -4396,6 +4538,11 @@ impl Connections {
             return;
         };
         let flight = self.accept_flight[f_idx].1;
+        // An entry whose handler peeked all its bytes is no call in flight.
+        if flight.peek_off >= flight.len {
+            self.fault(ConnectionFault::NoAcceptInFlight(connection));
+            return;
+        }
         if flight.generation != self.engine_gen {
             self.fault(ConnectionFault::StaleGeneration {
                 connection,
@@ -4432,7 +4579,8 @@ impl Connections {
             return;
         }
 
-        // All preconditions verified: atomically clear in-flight accept, drain consumed prefix
+        // All preconditions verified: atomically clear in-flight accept (which ends the
+        // handler's peek: it drops the frame the commit consumed from), drain consumed prefix
         // from runtime `rx_buf`, advance `rx_off`, and emit C1 delivery witness.
         proof {
             self.lemma_inv_conn_at(c_idx as int);
@@ -4484,6 +4632,7 @@ impl Connections {
                 &&& fl.generation == self.engine_gen
                 &&& fl.off == conns_to_map(self.connections@)[cid].rx_off
                 &&& fl.len >= 1
+                &&& fl.peek_off <= fl.len
                 &&& (fl.len as int) <= conns_to_map(self.connections@)[cid].rx_buf@.len()
             } by {
                 lemma_flights_map_at(self.accept_flight@, i);
@@ -4506,6 +4655,11 @@ impl Connections {
                 offset: flight.off,
                 bytes: chunk_ghost,
             })));
+            assert(self.spec_peek_off(connection) == 0);
+            assert forall|c: ConnId| c != connection implies {
+                &&& self.spec_flight(c) == old(self).spec_flight(c)
+                &&& self.spec_peek_off(c) == old(self).spec_peek_off(c)
+            } by {};
             assert(Self::spec_accept_commit(*old(self), *self, connection, generation, consumed));
         }
     }
@@ -4599,6 +4753,7 @@ impl Connections {
                 &&& fl.generation == self.engine_gen
                 &&& fl.off == conns_to_map(self.connections@)[cid].rx_off
                 &&& fl.len >= 1
+                &&& fl.peek_off <= fl.len
                 &&& (fl.len as int) <= conns_to_map(self.connections@)[cid].rx_buf@.len()
             } by {
                 old(self).lemma_inv_flight_at(i);
@@ -4701,6 +4856,7 @@ impl Connections {
                 &&& fl.generation == self.engine_gen
                 &&& fl.off == conns_to_map(self.connections@)[cid].rx_off
                 &&& fl.len >= 1
+                &&& fl.peek_off <= fl.len
                 &&& (fl.len as int) <= conns_to_map(self.connections@)[cid].rx_buf@.len()
             } by {
                 old(self).lemma_inv_flight_at(i);
@@ -4791,6 +4947,7 @@ impl Connections {
                 &&& fl.generation == self.engine_gen
                 &&& fl.off == conns_to_map(self.connections@)[cid].rx_off
                 &&& fl.len >= 1
+                &&& fl.peek_off <= fl.len
                 &&& (fl.len as int) <= conns_to_map(self.connections@)[cid].rx_buf@.len()
             } by {
                 lemma_flights_map_at(self.accept_flight@, i);
@@ -4879,6 +5036,7 @@ impl Connections {
                 &&& fl.generation == self.engine_gen
                 &&& fl.off == conns_to_map(self.connections@)[cid].rx_off
                 &&& fl.len >= 1
+                &&& fl.peek_off <= fl.len
                 &&& (fl.len as int) <= conns_to_map(self.connections@)[cid].rx_buf@.len()
             } by {
                 lemma_flights_map_at(self.accept_flight@, i);
@@ -5267,6 +5425,10 @@ pub ghost struct ConnectionsModel {
     pub init_listeners: Set<ListenerId>,
     pub delivered: Map<ConnId, Seq<u8>>,
     pub written: Map<ConnId, Seq<u8>>,
+    /// The bytes each connection's handler holds of the frame it was handed (`peeked` in
+    /// `Connections.tla`): a call's handler keeps the first `peek_off` bytes it holds and appends
+    /// the call's segment; a commit, a close and the engine's loss drop them.
+    pub peeked: Map<ConnId, Seq<u8>>,
 }
 
 /// C1 (`C1_InboundOrder` in `ConnectionsSafety.tla`): for every connection `c`,
@@ -5304,12 +5466,42 @@ pub open spec fn spec_c3_survival(pre: Connections, post: Connections) -> bool {
         && spec_is_prefix(pre.spec_tx_buf(c), post.spec_tx_buf(c))
 }
 
+/// C5 (`C5_PeekedPrefix` in `ConnectionsSafety.tla`): for every connection `c`, the bytes its
+/// handler holds are exactly the unread bytes from `rx_off` (no byte handed twice, none skipped,
+/// none committed before), and the machine's peek offset counts no more bytes than it holds, so
+/// a call's segment always continues the handler's frame.
+pub open spec fn spec_c5_peeked_prefix(m: ConnectionsModel) -> bool {
+    forall|c: ConnId| {
+        let held = #[trigger] spec_stream(m.peeked, c);
+        let off = m.state.spec_rx_off(c) as int;
+        &&& (m.state.spec_peek_off(c) as int) <= held.len()
+        &&& off + held.len() <= m.state.spec_rx_buf(c).len()
+        &&& held == m.state.spec_rx_buf(c).subrange(off, off + held.len())
+    }
+}
+
+/// C5 (`C5_NewBytes` in `ConnectionsSafety.tla`): a call in flight offers more bytes than its
+/// handler peeked, so it hands at least one byte new to the handler.
+pub open spec fn spec_c5_new_bytes(m: ConnectionsModel) -> bool {
+    forall|c: ConnId| #[trigger] m.state.spec_flight(c).is_some()
+        ==> m.state.spec_peek_off(c) < m.state.spec_flight(c).unwrap().len
+}
+
+/// The handler of a call in flight holds exactly the call's frame (`PeekInv` in
+/// `ConnectionsInductive.tla`).
+pub open spec fn spec_peek_frame(m: ConnectionsModel) -> bool {
+    forall|c: ConnId| #[trigger] m.state.spec_flight(c).is_some()
+        ==> spec_stream(m.peeked, c).len() == m.state.spec_flight(c).unwrap().len as int
+}
+
 /// Combined inductive invariant (`IndInv` in `ConnectionsInductive.tla`).
 pub open spec fn spec_model_inv(m: ConnectionsModel) -> bool {
     &&& m.state.inv()
     &&& spec_c1_inbound_order(m)
     &&& spec_c2_outbound_order(m)
     &&& spec_c3_listeners_kept(m)
+    &&& spec_c5_peeked_prefix(m)
+    &&& spec_peek_frame(m)
 }
 
 /// Initial model predicate (`Init` in `Connections.tla`).
@@ -5318,6 +5510,7 @@ pub open spec fn spec_model_init(m: ConnectionsModel) -> bool {
     &&& Connections::spec_init(m.state, m.init_listeners)
     &&& m.delivered == Map::empty()
     &&& m.written == Map::empty()
+    &&& m.peeked == Map::empty()
 }
 
 /// Model transition coupling `Connections::spec_next` with `delivered` and `written` accumulation.
@@ -5330,9 +5523,17 @@ pub closed spec fn spec_model_next(
     &&& post.state.inv()
     &&& Connections::spec_next(pre.state, post.state, input)
     &&& if Connections::spec_stutter_fault(pre.state, post.state) {
-        post.delivered == pre.delivered && post.written == pre.written
+        post.delivered == pre.delivered && post.written == pre.written && post.peeked == pre.peeked
     } else {
         match input {
+            Input::AcceptStart { connection, len } => {
+                &&& post.delivered == pre.delivered
+                &&& post.written == pre.written
+                &&& post.peeked == pre.peeked.insert(
+                    connection,
+                    spec_handed_frame(pre.state, pre.peeked, connection, len),
+                )
+            }
             Input::AcceptCommit(commit) => {
                 let connection = commit.spec_connection();
                 let consumed = commit.spec_consumed();
@@ -5352,6 +5553,7 @@ pub closed spec fn spec_model_next(
                     )
                 }
                 &&& post.written == pre.written
+                &&& post.peeked == pre.peeked.insert(connection, Seq::empty())
             }
             Input::Written(written) => {
                 let connection = written.spec_connection();
@@ -5372,10 +5574,42 @@ pub closed spec fn spec_model_next(
                         spec_stream(pre.written, connection) + chunk,
                     )
                 }
+                &&& post.peeked == pre.peeked
             }
-            _ => post.delivered == pre.delivered && post.written == pre.written,
+            Input::WriteError(failed) => {
+                &&& post.delivered == pre.delivered
+                &&& post.written == pre.written
+                &&& post.peeked == pre.peeked.insert(failed.spec_connection(), Seq::empty())
+            }
+            Input::Close { connection } => {
+                &&& post.delivered == pre.delivered
+                &&& post.written == pre.written
+                &&& post.peeked == pre.peeked.insert(connection, Seq::empty())
+            }
+            Input::LoseEngine => {
+                &&& post.delivered == pre.delivered
+                &&& post.written == pre.written
+                &&& post.peeked == Map::<ConnId, Seq<u8>>::empty()
+            }
+            _ => post.delivered == pre.delivered && post.written == pre.written && post.peeked == pre.peeked,
         }
     }
+}
+
+/// What a call of `AcceptStart(connection, len)` leaves its handler holding: the first
+/// `peek_off` bytes it held (all it holds, should it hold fewer), then the call's segment, the
+/// unread bytes from `rx_off + peek_off` to `rx_off + len`.
+pub open spec fn spec_handed_frame(
+    pre: Connections,
+    peeked: Map<ConnId, Seq<u8>>,
+    connection: ConnId,
+    len: usize,
+) -> Seq<u8> {
+    let held = spec_stream(peeked, connection);
+    let peek_off = pre.spec_peek_off(connection) as int;
+    let kept = if peek_off <= held.len() { peek_off } else { held.len() as int };
+    let off = pre.spec_rx_off(connection) as int;
+    held.subrange(0, kept) + pre.spec_rx_buf(connection).subrange(off + peek_off, off + len as int)
 }
 
 /// Initiation theorem (`Init => IndInv`, matching `ConnectionsProof.tla`).
@@ -5393,6 +5627,15 @@ pub proof fn lemma_conn_init_implies_inv(m: ConnectionsModel)
         (m.state.spec_tx_off(c) as int) <= m.state.spec_tx_buf(c).len()
         && spec_stream(m.written, c) =~= m.state.spec_written(c)
     by {};
+    assert forall|c: ConnId| {
+        let held = #[trigger] spec_stream(m.peeked, c);
+        let off = m.state.spec_rx_off(c) as int;
+        &&& (m.state.spec_peek_off(c) as int) <= held.len()
+        &&& off + held.len() <= m.state.spec_rx_buf(c).len()
+        &&& held == m.state.spec_rx_buf(c).subrange(off, off + held.len())
+    } by {
+        assert(m.state.spec_rx_buf(c).subrange(0, 0) =~= Seq::<u8>::empty());
+    };
 }
 
 /// Safety implication (`IndInv => C1 /\ C2 /\ C3_ListenersKept`, matching `ConnectionsProof.tla`).
@@ -5403,6 +5646,8 @@ pub proof fn lemma_conn_inv_implies_safety(m: ConnectionsModel)
         spec_c1_inbound_order(m),
         spec_c2_outbound_order(m),
         spec_c3_listeners_kept(m),
+        spec_c5_peeked_prefix(m),
+        spec_c5_new_bytes(m),
 {
 }
 
@@ -5604,6 +5849,198 @@ pub proof fn lemma_conn_next_preserves_inv(
             }
         }
     };
+
+    // C5 (`C5_PeekedPrefix`) and the handler's frame of a call in flight (`PeekInv`).
+    assert forall|c: ConnId| {
+        let held = #[trigger] spec_stream(post.peeked, c);
+        let off = post.state.spec_rx_off(c) as int;
+        &&& (post.state.spec_peek_off(c) as int) <= held.len()
+        &&& off + held.len() <= post.state.spec_rx_buf(c).len()
+        &&& held == post.state.spec_rx_buf(c).subrange(off, off + held.len())
+    } by {
+        lemma_peek_step_at(pre, post, input, c);
+    };
+    assert forall|c: ConnId| #[trigger] post.state.spec_flight(c).is_some() implies
+        spec_stream(post.peeked, c).len() == post.state.spec_flight(c).unwrap().len as int
+    by {
+        lemma_peek_step_at(pre, post, input, c);
+    };
+}
+
+/// The connection whose handler state (its call in flight, its peek offset and the bytes it
+/// holds) an input may change, when it changes one connection's only; `None` for an input that
+/// changes none, or every connection's (`LoseEngine`).
+spec fn spec_peek_touched(input: Input) -> Option<ConnId> {
+    match input {
+        Input::AcceptStart { connection, .. } => Some(connection),
+        Input::AcceptNeedMore(answer) => Some(answer.connection),
+        Input::AcceptCommit(commit) => Some(commit.connection),
+        Input::WriteError(failed) => Some(failed.connection),
+        Input::Close { connection } => Some(connection),
+        _ => None,
+    }
+}
+
+spec fn spec_loses_engine(input: Input) -> bool {
+    match input {
+        Input::LoseEngine => true,
+        _ => false,
+    }
+}
+
+/// Every connection but the one an accepted input touches keeps its call in flight and its
+/// peek offset, unless the input loses the engine.
+proof fn lemma_untouched_peek(pre: Connections, post: Connections, input: Input, c: ConnId)
+    requires
+        Connections::spec_next(pre, post, input),
+        !Connections::spec_stutter_fault(pre, post),
+        spec_peek_touched(input) != Some(c),
+        !spec_loses_engine(input),
+    ensures
+        post.spec_flight(c) == pre.spec_flight(c),
+        post.spec_peek_off(c) == pre.spec_peek_off(c),
+{
+    match input {
+        Input::Take { .. } | Input::Untake(_) | Input::StopIntake | Input::ResumeIntake => {},
+        Input::Accept(_) | Input::Connect { .. } | Input::Read { .. } => {},
+        Input::Establish(_) | Input::DialFailed(_) => {},
+        Input::AcceptStart { .. } | Input::AcceptNeedMore(_) | Input::AcceptCommit(_) => {},
+        Input::Respond { .. } | Input::Written(_) | Input::WriteError(_) | Input::Close { .. } => {},
+        Input::DaemonExecStart | Input::DaemonExecFinish(_) | Input::DaemonExecCancel(_) => {},
+        Input::LoseEngine | Input::RestartEngine => {},
+    }
+}
+
+/// Every connection but the one a `Read` grows or an `AcceptCommit` consumes from keeps its
+/// receive stream and committed offset.
+proof fn lemma_rx_kept(pre: Connections, post: Connections, input: Input, c: ConnId)
+    requires
+        Connections::spec_next(pre, post, input),
+        match input {
+            Input::Read { connection, .. } => connection != c,
+            Input::AcceptCommit(commit) => commit.connection != c,
+            _ => true,
+        },
+    ensures
+        post.spec_rx_buf(c) == pre.spec_rx_buf(c),
+        post.spec_rx_off(c) == pre.spec_rx_off(c),
+{
+    if Connections::spec_stutter_fault(pre, post) {
+        assert(Connections::spec_conn_unchanged(pre, post, c));
+    } else if spec_touched(input) != Some(c) {
+        lemma_untouched_unchanged(pre, post, input, c);
+    } else {
+        match input {
+            Input::Respond { bytes, .. } => {
+                if bytes@.len() == 0 {
+                    assert(Connections::spec_conn_unchanged(pre, post, c));
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// C5 and the frame of a call in flight at connection `c` across one step of the model.
+proof fn lemma_peek_step_at(pre: ConnectionsModel, post: ConnectionsModel, input: Input, c: ConnId)
+    requires
+        spec_model_inv(pre),
+        spec_model_next(pre, post, input),
+        forall|d: ConnId| (post.state.spec_rx_off(d) as int) <= #[trigger] post.state.spec_rx_buf(d).len(),
+    ensures
+        ({
+            let held = spec_stream(post.peeked, c);
+            let off = post.state.spec_rx_off(c) as int;
+            &&& (post.state.spec_peek_off(c) as int) <= held.len()
+            &&& off + held.len() <= post.state.spec_rx_buf(c).len()
+            &&& held == post.state.spec_rx_buf(c).subrange(off, off + held.len())
+            &&& (post.state.spec_flight(c).is_some()
+                ==> held.len() == post.state.spec_flight(c).unwrap().len as int)
+        }),
+{
+    let held = spec_stream(pre.peeked, c);
+    let rx = pre.state.spec_rx_buf(c);
+    let off = pre.state.spec_rx_off(c) as int;
+    let post_rx = post.state.spec_rx_buf(c);
+    let post_off = post.state.spec_rx_off(c) as int;
+    assert((pre.state.spec_peek_off(c) as int) <= held.len());
+    assert(off + held.len() <= rx.len());
+    assert(held == rx.subrange(off, off + held.len()));
+    if pre.state.spec_flight(c).is_some() {
+        assert(held.len() == pre.state.spec_flight(c).unwrap().len as int);
+    }
+    assert(post_off <= post_rx.len());
+    // The handler holds nothing: C5 holds of any receive stream past its committed offset.
+    assert(post_rx.subrange(post_off, post_off) =~= Seq::<u8>::empty());
+
+    if Connections::spec_stutter_fault(pre.state, post.state) {
+        assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
+        return;
+    }
+    match input {
+        Input::AcceptStart { connection, len } => {
+            lemma_rx_kept(pre.state, post.state, input, c);
+            if c == connection {
+                let peek = pre.state.spec_peek_off(c) as int;
+                let frame = spec_handed_frame(pre.state, pre.peeked, c, len);
+                assert(spec_stream(post.peeked, c) == frame);
+                assert(held.subrange(0, peek) =~= rx.subrange(off, off + peek));
+                assert(frame =~= rx.subrange(off, off + len as int));
+            } else {
+                lemma_untouched_peek(pre.state, post.state, input, c);
+                assert(spec_stream(post.peeked, c) == held);
+            }
+        },
+        Input::AcceptNeedMore(answer) => {
+            lemma_rx_kept(pre.state, post.state, input, c);
+            if c != answer.connection {
+                lemma_untouched_peek(pre.state, post.state, input, c);
+            }
+        },
+        Input::AcceptCommit(commit) => {
+            if c == commit.connection {
+                assert(spec_stream(post.peeked, c) =~= Seq::<u8>::empty());
+            } else {
+                lemma_rx_kept(pre.state, post.state, input, c);
+                lemma_untouched_peek(pre.state, post.state, input, c);
+                assert(spec_stream(post.peeked, c) == held);
+            }
+        },
+        Input::WriteError(failed) => {
+            if c == failed.connection {
+                assert(spec_stream(post.peeked, c) =~= Seq::<u8>::empty());
+            } else {
+                lemma_rx_kept(pre.state, post.state, input, c);
+                lemma_untouched_peek(pre.state, post.state, input, c);
+                assert(spec_stream(post.peeked, c) == held);
+            }
+        },
+        Input::Close { connection } => {
+            if c == connection {
+                assert(spec_stream(post.peeked, c) =~= Seq::<u8>::empty());
+            } else {
+                lemma_rx_kept(pre.state, post.state, input, c);
+                lemma_untouched_peek(pre.state, post.state, input, c);
+                assert(spec_stream(post.peeked, c) == held);
+            }
+        },
+        Input::LoseEngine => {
+            assert(spec_stream(post.peeked, c) =~= Seq::<u8>::empty());
+        },
+        Input::Read { connection, bytes } => {
+            lemma_untouched_peek(pre.state, post.state, input, c);
+            if c == connection {
+                assert(post_rx =~= rx + bytes@);
+                assert((rx + bytes@).subrange(off, off + held.len()) =~= rx.subrange(off, off + held.len()));
+            } else {
+                lemma_rx_kept(pre.state, post.state, input, c);
+            }
+        },
+        _ => {
+            lemma_rx_kept(pre.state, post.state, input, c);
+            lemma_untouched_peek(pre.state, post.state, input, c);
+        },
+    }
 }
 
 /// C2 write-error safety theorem: on a non-faulting `WriteError`, the connection transitions to
@@ -5907,6 +6344,9 @@ impl Connections {
     /// [`Self::snapshot`] of a machine yields that machine's listeners, live connections with
     /// their offsets and buffered bytes, closed identities and counters exactly
     /// (`restore_entries`, `lemma_inv_hands_over`); no accept is in flight and no output queued.
+    /// Nor did any handler peek a frame: the next image's backend holds none of the frames the
+    /// image that executed it assembled, so its first call on a connection hands the whole
+    /// frame with a peek offset of 0 (C5).
     pub fn restore(snapshot: HandoffSnapshot) -> (Self, Resumed) {
         let exec_count = snapshot.exec_count;
         let machine = Self::restore_entries(
@@ -5989,17 +6429,28 @@ impl Call {
         self.generation
     }
 
-    /// The cumulative offset of the call's first byte in the connection's receive stream.
+    /// The cumulative offset of the call's frame, its first unread byte, in the connection's
+    /// receive stream: what [`Call::commit`] consumes from the front of.
     pub fn offset(&self) -> usize {
         self.offset
     }
 
-    /// The unread bytes the call hands to `Handler::accept`.
+    /// The frame's bytes the handler already holds from earlier calls of its engine generation,
+    /// which answered `NeedMore`: the handler keeps the first `peek_off` bytes it holds of this
+    /// connection's frame and drops any further ones, then appends [`Call::bytes`]. 0 when the
+    /// frame starts afresh (after a commit, or under a new engine generation or daemon image).
+    pub fn peek_off(&self) -> usize {
+        self.peek_off
+    }
+
+    /// The segment the call hands to `Handler::accept`: the frame's unread bytes past
+    /// [`Call::peek_off`], never empty.
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
 
-    /// `Handler::accept` needs more bytes: the call consumed none.
+    /// `Handler::accept` needs more bytes: the call consumed none, and the handler keeps the
+    /// frame it holds, which the next call continues.
     pub fn need_more(self) -> Input {
         Input::AcceptNeedMore(NeedMore {
             connection: self.connection,
@@ -6275,12 +6726,14 @@ pub mod recorded {
         connection: ConnId,
         generation: EngineGen,
         offset: usize,
+        peek_off: usize,
         bytes: Vec<u8>,
     ) -> Output {
         Output::Call(Call {
             connection,
             generation,
             offset,
+            peek_off,
             bytes,
         })
     }
@@ -6625,6 +7078,10 @@ mod tests {
         let Output::Call(call) = only(&mut machine) else {
             panic!("an accept start is answered with a call");
         };
+        // C5: the handler peeked the first 7 bytes; the call hands only what follows them.
+        assert_eq!(call.offset(), 0);
+        assert_eq!(call.peek_off(), 7);
+        assert_eq!(call.bytes(), b"alth HTTP/1.1\r\n\r\nGET /v1");
         machine.take(call.commit(24));
         assert_eq!(
             drain(&mut machine),
@@ -6637,7 +7094,113 @@ mod tests {
         assert_eq!(machine.rx_off(10), 24);
         assert_eq!(machine.rx_buf(10), b"GET /v1");
         assert_eq!(machine.unread(10), b"GET /v1");
+        // The commit ended the peek: the pipelined request's frame starts afresh.
+        assert_eq!(machine.peek_off(10), 0);
         assert!(machine.invariants_hold());
+    }
+
+    /// C5: a request whose bytes arrive one small read at a time is handed to the handler one
+    /// new segment per call, each call holding at least one byte the handler has not peeked; a
+    /// call over bytes it already peeked is refused, and the engine's loss and a daemon image's
+    /// restore start the frame afresh.
+    #[test]
+    fn c5_small_reads_hand_each_byte_once() {
+        let mut machine = Connections::new([1]);
+        machine.take(Input::Take { listener: 1 });
+        machine.take(recorded::accept(1, 4));
+        let _ = drain(&mut machine);
+
+        let request = b"POST /v1 HTTP/1.1\r\n";
+        let mut frame = Vec::new();
+        for (at, byte) in request.iter().enumerate() {
+            machine.take(Input::Read {
+                connection: 4,
+                bytes: vec![*byte],
+            });
+            machine.take(Input::AcceptStart {
+                connection: 4,
+                len: at + 1,
+            });
+            let Output::Call(call) = only(&mut machine) else {
+                panic!("an accept start is answered with a call");
+            };
+            assert_eq!((call.offset(), call.peek_off()), (0, at));
+            assert_eq!(call.bytes(), &[*byte]);
+            frame.truncate(call.peek_off());
+            frame.extend_from_slice(call.bytes());
+            assert_eq!(frame.as_slice(), machine.unread(4));
+            machine.take(call.need_more());
+            assert!(drain(&mut machine).is_empty());
+            assert_eq!(machine.peek_off(4), at + 1);
+
+            // A second call over the bytes the handler peeked hands it nothing new.
+            machine.take(Input::AcceptStart {
+                connection: 4,
+                len: at + 1,
+            });
+            assert_eq!(
+                drain(&mut machine),
+                vec![Output::Fault(ConnectionFault::EmptyAccept(4))]
+            );
+        }
+
+        // Coalesced reads while the handler peeks: one call hands every byte that arrived since.
+        machine.take(Input::Read {
+            connection: 4,
+            bytes: b"Hos".to_vec(),
+        });
+        machine.take(Input::Read {
+            connection: 4,
+            bytes: b"t:".to_vec(),
+        });
+        machine.take(Input::AcceptStart {
+            connection: 4,
+            len: request.len() + 5,
+        });
+        let Output::Call(call) = only(&mut machine) else {
+            panic!("an accept start is answered with a call");
+        };
+        assert_eq!(call.peek_off(), request.len());
+        assert_eq!(call.bytes(), b"Host:");
+        machine.take(call.need_more());
+
+        // A lost engine's handler held the frame: the next generation's first call hands it whole.
+        machine.take(Input::LoseEngine);
+        machine.take(Input::RestartEngine);
+        let _ = drain(&mut machine);
+        assert_eq!(machine.peek_off(4), 0);
+        machine.take(Input::AcceptStart {
+            connection: 4,
+            len: request.len() + 5,
+        });
+        let Output::Call(call) = only(&mut machine) else {
+            panic!("an accept start is answered with a call");
+        };
+        assert_eq!((call.generation(), call.peek_off()), (1, 0));
+        assert_eq!(call.bytes(), machine.unread(4));
+        machine.take(call.need_more());
+        assert_eq!(machine.peek_off(4), request.len() + 5);
+
+        // The next daemon image starts the frame afresh too: its handler is told to drop it.
+        machine.take(Input::StopIntake);
+        machine.take(Input::DaemonExecStart);
+        let Some(Output::Handover(handover)) = drain(&mut machine).pop() else {
+            panic!("an exec's start is answered with a handover");
+        };
+        let (mut next, adopted) = Connections::restore(machine.snapshot(&handover));
+        next.take(adopted.finished());
+        let _ = drain(&mut next);
+        assert_eq!(next.peek_off(4), 0);
+        next.take(Input::AcceptStart {
+            connection: 4,
+            len: request.len() + 5,
+        });
+        let Output::Call(call) = only(&mut next) else {
+            panic!("an accept start is answered with a call");
+        };
+        assert_eq!(call.peek_off(), 0);
+        assert_eq!(call.bytes(), next.unread(4));
+        assert!(next.invariants_hold());
     }
 
     /// C2: outbound bytes are written in order, and a write error closes the connection rather
@@ -6807,7 +7370,7 @@ mod tests {
         });
         assert_eq!(
             drain(&mut machine),
-            vec![recorded::call(9, 1, 3, b"def".to_vec())]
+            vec![recorded::call(9, 1, 3, 0, b"def".to_vec())]
         );
 
         // Stale commit and stale respond from generation 0 are refused; state is untouched.
