@@ -171,15 +171,19 @@ pub(crate) struct CacheRegions {
     pub host: Vec<Option<u8>>,
 }
 
-/// Where a rank states its part of the arena's units at its host's Storage Server (`Place`): the
-/// arena's region by name, the device memory its worker group addresses, and its part (its index
-/// in the group). The runs it states there are the arena's at the time ([`KvCacheMemory::plane_runs`]),
-/// so a change of the segments the arena holds is placed again.
+/// Where a rank's part of the arena's units is stated at a Storage Server (`Place`): the arena's
+/// region by name, the device memory its worker group addresses, and its part (its index in the
+/// group). The runs stated there are the arena's at the time ([`KvCacheMemory::plane_runs`]), so
+/// a change of the segments the arena holds is stated again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Placement {
     pub region: String,
     pub memory: String,
     pub part: u32,
+    /// The endpoint of the rank's host's Storage Server when the scheduler node of another host
+    /// states the rank's units at its own host's server (`PlaceRemote`), as for a peer's rank;
+    /// `None` when the rank places them at its own host's server.
+    pub remote: Option<String>,
 }
 
 /// One appended class's per-page state on the device.
@@ -210,9 +214,8 @@ pub struct KvCacheMemory {
     /// The host tier, once the rank's parts of the host regions are mapped
     /// ([`Self::map_host_parts`]).
     host: Option<HostTier>,
-    /// Where the rank states its part of the arena's units at its host's Storage Server, once it
-    /// placed them there ([`Self::set_placement`]); `None` for a rank whose units another
-    /// process places.
+    /// Where the rank's part of the arena's units is stated at a Storage Server, once its open
+    /// stated it ([`Self::set_placement`]).
     placement: Option<Placement>,
     /// Each appended class's scratch page table on the device, `[layers, scratch, width]`; empty
     /// for an arena of no scratch pages.
@@ -619,13 +622,13 @@ impl KvCacheMemory {
         Ok(())
     }
 
-    /// Records that the rank placed its part of the arena's units at its Storage Server as
-    /// `placement`, which a change of the segments the arena holds states again.
+    /// Records where the rank's part of the arena's units is stated, `placement`, which a change
+    /// of the segments the arena holds states again.
     pub(crate) fn set_placement(&mut self, placement: Placement) {
         self.placement = Some(placement);
     }
 
-    /// Where the rank placed its part of the arena's units, if it placed them itself.
+    /// Where the rank's part of the arena's units is stated, once its open stated it.
     pub(crate) fn placement(&self) -> Option<&Placement> {
         self.placement.as_ref()
     }

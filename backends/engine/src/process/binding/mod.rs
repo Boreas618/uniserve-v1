@@ -1549,6 +1549,7 @@ impl WeightBinding {
             Op::SegmentTables { groups, region } => {
                 service::msgpack::encode(&self.segment_tables(&groups, region)?)
             }
+            Op::Places { groups } => service::msgpack::encode(&self.places_here(groups.as_deref())),
             Op::FittingSegments { groups, region } => {
                 service::msgpack::encode(&self.fitting_here(&groups, region)?)
             }

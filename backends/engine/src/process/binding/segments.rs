@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::memory::client::unit_runs;
+use crate::process::ranks::Place;
 
 impl WeightBinding {
     /// The ranks' side of a release from segment `first` on (module documentation): every rank
@@ -167,6 +168,65 @@ impl WeightBinding {
             Some(error) => Err(error),
             None => Ok(tables),
         }
+    }
+
+    /// The scheduler node's side of a change of the segments of the peers' ranks of `groups`, or
+    /// of every peer's rank for `None` (a sleep): asks each peer where its ranks' units lie now
+    /// ([`DataOperation::Places`]) and states it for them at `head`'s host (`PlaceRemote`), which
+    /// replaces what was stated, so the run index that resolves a lend covers the segments the
+    /// peers' ranks hold. A creation's places are stated before the head grants the segments.
+    ///
+    /// # Errors
+    ///
+    /// A peer's failure, or the Storage Server's refusal.
+    pub(crate) fn place_peers(
+        &self,
+        head: &mut StorageClient,
+        groups: Option<&[GroupId]>,
+    ) -> Result<()> {
+        let responses = self.ask_peers(groups, || DataOperation::Places {
+            groups: groups.map(<[GroupId]>::to_vec),
+        })?;
+        let replies = collect_replies(responses, |reply| match reply {
+            OperatedReply::Places(places) => Ok(places),
+            other => Err(other),
+        })?;
+        for (endpoint, (region, memory, part, runs, layout)) in replies.into_iter().flatten() {
+            head.place_remote(&region, &memory, part, (&endpoint, layout), &runs)
+                .map_err(|error| {
+                    Error::Invariant(format!(
+                        "stating where a peer's rank keeps its units of region {region}: \
+                         {error:#}"
+                    ))
+                })?;
+        }
+        Ok(())
+    }
+
+    /// A peer's side of [`Self::place_peers`]: where each of this process's ranks of `groups` (of
+    /// every group for `None`) whose units the scheduler node states keeps its part of its
+    /// arena's units now, with its host's Storage Server endpoint: the runs of the segments its
+    /// arena holds.
+    pub(crate) fn places_here(&self, groups: Option<&[GroupId]>) -> Vec<(String, Place)> {
+        self.ranks
+            .iter()
+            .map(|rank| lock(rank))
+            .filter(|rank| groups.is_none_or(|groups| rank.of(groups)))
+            .filter_map(|rank| {
+                let cache = lock(rank.cache.as_ref()?);
+                let placement = cache.placement()?;
+                let endpoint = placement.remote.clone()?;
+                let runs = unit_runs(cache.plane_runs());
+                let place = (
+                    placement.region.clone(),
+                    placement.memory.clone(),
+                    placement.part,
+                    runs,
+                    None,
+                );
+                Some((endpoint, place))
+            })
+            .collect()
     }
 
     /// The CUDA ordinal of the device of each of this process's ranks of `groups`, in the order
@@ -667,8 +727,9 @@ impl WeightBinding {
 /// States again, at the rank's Storage Server, where its part of the units of `cache`'s arena
 /// lies: the runs of the segments the arena holds now, under the placement the rank's open made
 /// (`KvCacheMemory::placement`). The server resolves a lent unit through the runs a rank placed,
-/// so they follow every release and creation of segments. A rank whose units another process
-/// places, or whose arena is not retained at a Storage Server, places nothing.
+/// so they follow every release and creation of segments. A peer's rank, whose units the
+/// scheduler node states, or a rank whose arena is not retained at a Storage Server, places
+/// nothing here.
 ///
 /// # Errors
 ///
@@ -676,7 +737,12 @@ impl WeightBinding {
 fn place_units(client: &StorageClient, cache: &Mutex<KvCacheMemory>) -> Result<()> {
     let (placement, runs) = {
         let cache = lock(cache);
-        let Some(placement) = cache.placement().cloned() else {
+        // A peer's rank's units are stated by the scheduler node ([`WeightBinding::place_peers`]).
+        let Some(placement) = cache
+            .placement()
+            .filter(|placement| placement.remote.is_none())
+            .cloned()
+        else {
             return Ok(());
         };
         (placement, unit_runs(cache.plane_runs()))

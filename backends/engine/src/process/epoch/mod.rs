@@ -146,6 +146,7 @@ pub(crate) fn release(
 
     let devices =
         binding.release_segments(&groups, region, u32::try_from(from).unwrap_or(u32::MAX))?;
+    binding.place_peers(&mut lock(head), Some(&groups))?;
     Ok((devices, released.saturating_mul(part_bytes)))
 }
 
@@ -283,6 +284,8 @@ pub(crate) fn create_fitting(
         }
 
         let tables = binding.create_segments(&groups, number, Some(fitting))?;
+        // Where the peers' ranks keep the created units is stated before they are granted.
+        binding.place_peers(head, Some(&groups))?;
         let granted = grant_held(head, index, &tables)?;
         created += granted;
         tracing::info!(
@@ -367,6 +370,7 @@ pub(crate) fn keep_warm_segments(head: &mut StorageClient, binding: &WeightBindi
             )
         })?;
         binding.release_segments(&groups, number, u32::try_from(from).unwrap_or(u32::MAX))?;
+        binding.place_peers(head, Some(&groups))?;
         tracing::info!(
             region = %name,
             kept = from,
