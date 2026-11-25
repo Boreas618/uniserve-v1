@@ -164,6 +164,9 @@ pub struct Scheduler {
     /// The owner of each tail's clone the pool is copying, by the number of its `Clone`: the
     /// copy's `Finish` names that number ([`Scheduler::copied`]).
     cloning: HashMap<u64, OwnerId>,
+    /// The `List`s the machine asked, in the order submitted: the pool answers each with the
+    /// blocks it holds, in that order ([`Scheduler::listed`]).
+    listing: std::collections::VecDeque<evoserve_core::serving::List>,
     /// Reservations the pool placed while the scheduler was paused, given to the machine at
     /// `Resume`: their answer launches no batch before then.
     deferred_places: Vec<Grow>,
@@ -502,6 +505,7 @@ impl Scheduler {
             pinning: Vec::new(),
             behind_pins: HashMap::new(),
             cloning: HashMap::new(),
+            listing: std::collections::VecDeque::new(),
             layout_regions: layout.regions.iter().map(|region| region.tier).collect(),
             region_numbers,
             part_bytes,
@@ -1245,7 +1249,7 @@ impl Scheduler {
             Input::Nexted(_) => cost::Operation::Answer,
             Input::Grown(_) => cost::Operation::Grown,
             Input::Finished(_) => cost::Operation::Finish,
-            Input::Learned(_) => cost::Operation::Learn,
+            Input::Learned(_) | Input::Listed(_) => cost::Operation::Learn,
             Input::Preempt { .. } => cost::Operation::Preempt,
             Input::Resume { .. } => cost::Operation::Resume,
             Input::Drain { .. } | Input::Uncordon | Input::Withdraw => cost::Operation::Drain,
