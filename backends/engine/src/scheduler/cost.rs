@@ -67,10 +67,18 @@ pub(super) enum Operation {
     Replace,
     /// A group lost its launched steps.
     Lost,
+    /// A shared block's copy to the host tier was asked (a store or a demotion), or completed.
+    Store,
+    /// Blocks of the host tier were asked into a group ahead of their requests, or loaded.
+    Load,
+    /// A request's positions were lent to another host, or the lend ended.
+    Lend,
+    /// A request's positions computed on another host were imported.
+    Import,
 }
 
 impl Operation {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 20] = [
         Self::Arrive,
         Self::Cancel,
         Self::Tick,
@@ -87,6 +95,10 @@ impl Operation {
         Self::Migrated,
         Self::Replace,
         Self::Lost,
+        Self::Store,
+        Self::Load,
+        Self::Lend,
+        Self::Import,
     ];
 
     fn name(self) -> &'static str {
@@ -107,6 +119,10 @@ impl Operation {
             Self::Migrated => "migrated",
             Self::Replace => "replace",
             Self::Lost => "lost",
+            Self::Store => "store",
+            Self::Load => "load",
+            Self::Lend => "lend",
+            Self::Import => "import",
         }
     }
 }
