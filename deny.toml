@@ -1,5 +1,17 @@
-# The dependency rule of the base's layers (`[workspace.metadata.rules]` of `Cargo.toml`,
-# `just rules`).
+# cargo-deny's policy of the workspace: the dependency rule of the base's layers (`just rules`)
+# and the licenses, advisories, sources and duplicates of the crates EvoServe's distribution is
+# built from (`just licenses`, docs/licenses.md).
+#
+# The graph is the workspace's without development dependencies, which build tests and no
+# distributed program. The features are the command line's: `just rules` checks the layer rule
+# with every feature, and `just licenses` checks this file's license policy with the workspace's
+# default features, under which no crate enables the media crate's `ffmpeg` feature. The media
+# component, `evoserve-media`, is built with that feature, links FFmpeg and libx264 and is a
+# GPL-3.0-or-later work of its own; its crates are held to `backends/media/deny.toml`.
+[graph]
+exclude-dev = true
+
+# The dependency rule of the base's layers (`[workspace.metadata.rules]` of `Cargo.toml`).
 #
 # `platform` (the device boundary: CUDA, NCCL, NVML, CUPTI) and `wasmtime` (the runtime of a
 # package's module) may be direct dependencies of backend crates only, the native code that
@@ -8,14 +20,14 @@
 # crate reaches them only through it. The wrappers below are exactly the crates that depend on
 # each today, which `just rules` checks: a backend, a test harness, or a crate the rule's pending
 # list of `Cargo.toml` names (`[[workspace.metadata.rules.pending.wrappers]]`).
-[graph]
-all-features = true
-# The rule holds of what a crate ships; a test of the daemon may reach a device to set one up.
-exclude-dev = true
-
 [bans]
-multiple-versions = "allow"
-wildcards = "allow"
+# Several releases of one crate come from the crates.io graph (Windows bindings, hash tables,
+# `syn`); each is reported, and none fails the check.
+multiple-versions = "warn"
+# A crates.io dependency states a version requirement; the workspace's own crates are path
+# dependencies of unpublished crates.
+wildcards = "deny"
+allow-wildcard-paths = true
 deny = [
   # The engine and the Storage Server reach devices themselves; `ops` launches and allocates on
   # them; `testkit` drives the engine's backends in tests.
@@ -24,7 +36,68 @@ deny = [
   { crate = "wasmtime", wrappers = ["registry", "testkit"] },
 ]
 
-# Licenses, advisories and sources are not this file's rule.
+# The licenses of the Apache-2.0 base: the `evoserve` and `evoserve-download` executables, the
+# `evoserve-eval` and `evoserve-profile` tools, and the packages a deployment builds from the
+# installed sysroot. Every crate's license expression must be satisfiable by these licenses
+# alone, each permissive or, for MPL-2.0, a file-level copyleft whose files EvoServe neither
+# modifies nor copies. No GPL, AGPL or LGPL license is allowed: Cargo links a crate statically, so
+# a crate under one of them would place the program built from it under that license. A crate that
+# offers one of them only as an alternative (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is taken
+# under a permissive alternative.
 [licenses]
-allow = []
-confidence-threshold = 0.0
+allow = [
+  "0BSD",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "CC0-1.0",
+  # webpki-roots: Mozilla's root certificate list, which `rustls` verifies servers against.
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "MIT-0",
+  # option-ext (through `dirs`) and smartstring (through `serde-json-fmt`), used unmodified from
+  # crates.io; a binary distribution states where their source is (docs/licenses.md).
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+]
+confidence-threshold = 0.93
+# A license the current graph does not use stays allowed without a warning: the list is the
+# policy, not an inventory (`tools/release/licenses.py` writes the inventory).
+unused-allowed-license = "allow"
+
+# `onig_sys` builds the Oniguruma C library it bundles, which is licensed apart from the crate's
+# own MIT license; the program that links it carries both.
+[[licenses.clarify]]
+crate = "onig_sys"
+expression = "MIT AND BSD-2-Clause"
+license-files = [{ path = "oniguruma/COPYING", hash = 0x03585aee }]
+
+[licenses.private]
+# The workspace's crates are unpublished and are checked like every other crate: each states its
+# license (`license.workspace = true`, or the tensor crate's own).
+ignore = false
+
+[advisories]
+# A crate the workspace depends on directly that its maintainers have stopped maintaining is
+# reported; one a dependency brings is that dependency's to replace.
+unmaintained = "workspace"
+yanked = "deny"
+ignore = [
+  # humantime parses and formats the configuration's durations (`proto::config::values`) and the
+  # daemon's revision timestamps. The advisory is informational, with no vulnerability; replacing
+  # the crate changes the configuration's duration syntax, which is the configuration's contract
+  # (docs/configuration.md).
+  { id = "RUSTSEC-2026-0542", reason = "informational: unmaintained, no vulnerability; the configuration's duration syntax depends on it" },
+]
+
+# Every crate comes from crates.io, except the Mooncake Store bindings, which Mooncake publishes
+# only in its repository.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = ["https://github.com/kvcache-ai/Mooncake"]

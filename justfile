@@ -40,17 +40,35 @@ bench-build *cargo:
 # `clippy.toml` of its own, which for a package is the one `tools/ownership/rules.py --write`
 # generates. The check prints the crates that break each rule and fails when they differ from the
 # crates listed for it or a package's file is not the generated one; cargo-deny enforces the
-# dependency grants of `deny.toml`, the workspace's `unsafe_code = "forbid"` every build, and
-# Clippy each crate's disallowed paths.
+# dependency grants of `deny.toml` (of every crate, with every feature), the workspace's
+# `unsafe_code = "forbid"` every build, and Clippy each crate's disallowed paths.
 [doc("Layer rules: the crates that break each rule, dependency bans and the core's disallowed paths")]
 rules:
     python3 -I tools/ownership/rules.py
-    cargo deny check bans
+    cargo deny --all-features check bans
     cargo clippy -p evoserve-core --lib --no-deps -- -D warnings
+
+# The release's third-party licenses (docs/licenses.md): the base's license policy of `deny.toml`
+# over the workspace's default features, which every program of the `evoserve` distribution, the
+# tools and the sysroot's packages are built with; the media component's policy
+# (`backends/media/deny.toml`) over `evoserve-media` as its package builds it; the advisories and
+# sources of every crate with every feature; and the inventory of `docs/licenses/` against the
+# locks. cargo-deny fetches the RustSec advisory database, and the inventory reads the Python
+# wheels' metadata from the package index; it runs in the repository's environment, for
+# `packaging`, which needs none of the executables the project builds: the environment is brought
+# to the lock's development tools without installing the project or removing what it holds.
+[doc("Licenses: the license, advisory and source policies and the license inventory")]
+licenses:
+    cargo deny check licenses
+    cargo deny --config backends/media/deny.toml --manifest-path backends/media/Cargo.toml \
+        --features vendored check licenses
+    cargo deny --all-features check advisories sources
+    uv sync --locked --inexact --no-install-project --extra dev
+    .venv/bin/python -I tools/release/licenses.py
 
 # The Python the repository maintains: the test suites and the tools' scripts (the formal
 # verification scripts keep their own style).
-python_sources := "tests tools/cases tools/ownership tools/naming tools/profile"
+python_sources := "tests tools/cases tools/ownership tools/naming tools/profile tools/release"
 
 [doc("Lint: fmt + clippy + ruff")]
 lint: fmt clippy

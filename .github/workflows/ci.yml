@@ -31,6 +31,19 @@ jobs:
       - run: just test-rust --no-fail-fast --features media/vendored
       - run: just bench-build --features media/vendored
 
+  # The release's third-party licenses (docs/licenses.md): cargo-deny's license policies of the
+  # base and of the media component, the advisories and sources of every crate, and the license
+  # inventory regenerated from the locks and compared with `docs/licenses/` (`just licenses`).
+  licenses:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: astral-sh/setup-uv@v6
+      - uses: extractions/setup-just@v2
+      - run: cargo install cargo-deny --locked
+      - run: just licenses
+
   python:
     runs-on: ubuntu-latest
     steps:
@@ -39,8 +52,8 @@ jobs:
       # The environment is synced without building the project, whose
       # executables the install job builds and checks.
       - run: uv sync --locked --no-install-project --extra dev --extra test
-      - run: .venv/bin/python -m ruff check tests tools/cases tools/ownership tools/naming tools/profile
-      - run: .venv/bin/python -m ruff format --check tests tools/cases tools/ownership tools/naming tools/profile
+      - run: .venv/bin/python -m ruff check tests tools/cases tools/ownership tools/naming tools/profile tools/release
+      - run: .venv/bin/python -m ruff format --check tests tools/cases tools/ownership tools/naming tools/profile tools/release
       - run: .venv/bin/python -m pytest -m "unit and not gpu"
 
   # The source release installed as a user receives it: the tracked files of the revision,

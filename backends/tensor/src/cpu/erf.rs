@@ -1,5 +1,6 @@
 #![allow(clippy::excessive_precision)]
-// Code taken from https://github.com/statrs-dev/statrs
+// Code taken from https://github.com/statrs-dev/statrs, Copyright (c) 2016 Michael Ma,
+// licensed under the MIT license, whose text is `LICENSE-MIT` of this crate (NOTICE).
 //! Provides the [error](https://en.wikipedia.org/wiki/Error_function) and
 //! related functions
 

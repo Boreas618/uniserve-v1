@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Derived from TensorRT-LLM's routing pipeline,
-// `cpp/tensorrt_llm/kernels/moe/trtllmGen/routing/RoutingKernel.cuh`
-// (Apache-2.0, NVIDIA CORPORATION). TensorRT-LLM counts the routes per local
-// expert, turns the counts into tile offsets and per-tile live row limits, and
-// writes the permutation maps; so does this file, with the same ordering: the
-// permuted rows of one expert in ascending expanded-route order.
+// `cpp/tensorrt_llm/kernels/moe/trtllmGen/routing/RoutingKernel.cuh`:
+//
+//   Copyright (c) 2022-2026, NVIDIA CORPORATION.  All rights reserved.
+//   Licensed under the Apache License, Version 2.0.
+//
+// This file is a modified version of it (NOTICE). TensorRT-LLM counts the
+// routes per local expert, turns the counts into tile offsets and per-tile live
+// row limits, and writes the permutation maps; so does this file, with the same
+// ordering: the permuted rows of one expert in ascending expanded-route order.
 //
 // The entry (`entry.cpp`) validates the call; this file only launches.
 //

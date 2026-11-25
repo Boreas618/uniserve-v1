@@ -232,6 +232,7 @@ docs/                   User and architecture documentation
 | [docs/admin.md](docs/admin.md) | Live updates, daemon `exec`, revisions, and `/admin/query` SQL observability |
 | [docs/profiling.md](docs/profiling.md) | Built-in probes, `evoserve stats`, and native/timeline profiling |
 | [docs/testing.md](docs/testing.md) | Test suites, GPU leasing, sanitizer runs, and fixtures |
+| [docs/licenses.md](docs/licenses.md) | What each distribution contains under which license, third-party code, the license policy and inventory |
 | [docs/expert_parallelism.md](docs/expert_parallelism.md) | Data-parallel attention and expert-parallel MoE serving |
 | [docs/nixl.md](docs/nixl.md), [docs/mooncake.md](docs/mooncake.md) | Multi-host RDMA and Mooncake KV transfer tiers |
 | [docs/minimax_h3/minimax_h3.md](docs/minimax_h3/minimax_h3.md) | FastH3 / MiniMax-H3 video deployment and evaluation guides |
@@ -240,6 +241,6 @@ docs/                   User and architecture documentation
 
 ## License
 
-EvoServe is licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)); [NOTICE](NOTICE) names the third-party code the source includes and its licenses. The source contains no FFmpeg or libx264 code, and EvoServe's distribution (the `evoserve` package: `evoserve` and `evoserve-download`) contains no media component and links no FFmpeg or libx264 library.
+EvoServe is licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)); [NOTICE](NOTICE) names the third-party code the source includes and its licenses, and [docs/licenses.md](docs/licenses.md) states what each distribution contains under which license, with the inventory of the third-party crates and Python distributions each program is built with or installs. The source contains no FFmpeg or libx264 code, and EvoServe's distribution (the `evoserve` package: `evoserve` and `evoserve-download`) contains no media component and links no FFmpeg or libx264 library.
 
 The media component, `evoserve-media`, is a separate, optional component. It links an FFmpeg configured with libx264 (`--enable-gpl --enable-version3 --enable-libx264`), so as a whole it is licensed under the GNU GPL, version 3 or later, while the EvoServe sources it is built from remain Apache-2.0. It is its own package, [`backends/media/package`](backends/media/package), with its own license texts and notice; a binary distribution of it is offered with its Corresponding Source, the source release that [`tools/release/media_source.sh`](tools/release/media_source.sh) makes (its sources, the vendored Rust crates, and the FFmpeg and libx264 source archives). Users may instead build it from source ([backends/media/README.md](backends/media/README.md)). `evoserve` starts it as a separate program when it is installed.
