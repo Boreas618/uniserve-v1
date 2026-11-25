@@ -29,7 +29,7 @@ const EXCESS: i32 = -2;
 const REJECTED: i32 = -3;
 
 /// The suite's deployment module, built once for wasm32 with the cargo that runs the suite.
-fn ranked() -> registry::Module {
+pub(crate) fn ranked() -> registry::Module {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
 
     let bytes = BYTES.get_or_init(|| {

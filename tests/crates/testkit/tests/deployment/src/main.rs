@@ -8,7 +8,9 @@
 //! interface refuses.
 //!
 //! Its `reject` picks every waiting request of priority [`REJECTED`], and `pick` panics on being
-//! lent one, so a rejected request that reached `pick` would trap the instance.
+//! lent one, so a rejected request that reached `pick` would trap the instance. A running request
+//! of priority [`MOVED`] whose prompt is computed (it has one token pending) is computed on group
+//! 1, whatever its own group.
 
 use std::num::NonZeroU32;
 
@@ -25,6 +27,9 @@ const EXCESS: i32 = -2;
 
 /// The priority of a request `reject` picks while it waits.
 const REJECTED: i32 = -3;
+
+/// The priority of a running request `pick` places on group 1 once its prompt is computed.
+const MOVED: i32 = -4;
 
 struct Ranked;
 
@@ -65,7 +70,10 @@ impl Schedule for Ranked {
             }
             // A running request computes on its group; a waiting one is admitted to group 0
             // while the group's free positions hold its pending tokens.
-            let group = request.group().unwrap_or(0);
+            let group = match (request.priority(), request.group()) {
+                (MOVED, Some(_)) if request.pending() == 1 => 1,
+                (_, group) => group.unwrap_or(0),
+            };
             let Some(index) = groups.iter().position(|lent| lent.id() == group) else {
                 continue;
             };

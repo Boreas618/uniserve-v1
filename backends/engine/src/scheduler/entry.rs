@@ -9,12 +9,13 @@
 //! machine's ([`evoserve_core::serving::Serving::view`], `Requests`' record), and nothing here
 //! decides what a request computes next.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Instant;
 
 use proto::request::{
     CacheResume, Event, FinishReason, GenerationRequest, RequestId, TokenLogprob,
 };
+use storage::Key;
 use storage::runtime::{GroupId, OwnerId};
 
 /// The events a request's window keeps free for its terminal events (SD §7.1).
@@ -81,6 +82,12 @@ pub(super) struct Entry {
     pub(super) lent: Option<proto::request::Lend>,
     /// P/D: the pool refused to lend its positions, so it runs on here and lends nothing.
     pub(super) keeps: bool,
+    /// The shared blocks the machine maps in its table, by `(context, index)`: those its
+    /// admission and its commits mapped and those it published, until released.
+    pub(super) shared: BTreeMap<(usize, usize), Key>,
+    /// Whether its positions are being copied to another group of the scheduler (`Migrate`):
+    /// it forms no step until the copy ends.
+    pub(super) moving: bool,
 }
 
 impl Entry {
@@ -128,6 +135,8 @@ impl Entry {
             warm_up,
             lent: None,
             keeps: false,
+            shared: BTreeMap::new(),
+            moving: false,
         }
     }
 
