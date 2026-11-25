@@ -16,7 +16,10 @@
 //! | `Release` | `Request::Release` per run of consecutive blocks | — |
 //! | `Reclaim` | granted: `Request::Evict` of the block's key | — |
 //! | `Emit` | the client's events, the tokens being `Requests`' committed ones | — |
-//! | `Forget` | `Request::Detach`; the entry leaves | — |
+//! | `Migrate` | `Request::Lend` of the old owner, `Attach` of a new one on the new group, its `Import` of every position, `Commit` of the copied shared blocks | their identities → `migrated` |
+//! | `Lend` | `Request::Lend` of the owner for the deployment's lease | `Done` → `taken`, a refusal → `refused` |
+//! | `Import` | `Request::Import` of the lent positions from the lender's owner | `Imported` → `imported`, a failure → `failed` |
+//! | `Forget` | `Request::Detach` (none for a lent owner); the entry leaves | — |
 //! | `Fault` | the schedule's fault ([`Scheduler::schedule_failed`]) | — |
 //!
 //! The pool's questions to the queue pair's allocator (`Completion::Ask`) are answered by the
@@ -27,10 +30,11 @@
 //! slots ([`Scheduler::admit`]), so the context slot the machine gives it is a device slot the
 //! group has.
 //!
-//! What the machine has no input for yet (preemption and re-admission, moving a request between
-//! groups, a handoff's lend and import, the host tier, multimodal rows, a generation's key
-//! replacement) is not performed here; each plugs in as one more input and output pair
-//! (`artifacts/ownership/m4/core-requests.md`).
+//! The driver gives the machine `MoveGroup` for a request the schedule's answer places on another
+//! group than its own (that work is formed in no step: the request moves first), `Lend` for a
+//! request submitted to transfer once its first token is committed, and an arrival's `import` for
+//! one submitted with a lend. It gives none of the host tier's inputs (`Store`, `Demote`,
+//! `Prefetch`), and multimodal rows are refused at validation.
 
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU32;
@@ -86,6 +90,21 @@ pub(super) struct Publishing {
 /// A block a `Publish` commits: its owner, class, position and key, and the identity the pool's
 /// answer gave it (`Some(None)`: not published; `None`: not answered yet).
 type Committing = (OwnerId, u8, u32, Key, Option<Option<usize>>);
+
+/// A request's move to another group (`Migrate`) under way: the pool lends its old owner, the
+/// new owner imports every position it holds, and commits the shared blocks the new group did not
+/// know under their keys.
+pub(super) struct Moving {
+    migrate: evoserve_core::serving::Migrate,
+    /// The old owner, lent for the import.
+    from: OwnerId,
+    /// What the new owner imports: `(class, first block, blocks)`.
+    tables: Vec<(u8, u32, u32)>,
+    /// The copied shared blocks to commit once imported, `(class, position, key)`, in the order
+    /// of `Migrate::copied`, each with the identity its commit gave (`Some(None)`: not
+    /// published; `None`: not answered yet).
+    commits: Vec<(u8, u32, Key, Option<Option<usize>>)>,
+}
 
 /// The requests and shared blocks a scheduler names to the machine and the pool.
 #[derive(Default)]
@@ -409,12 +428,24 @@ impl Scheduler {
             .iter()
             .map(|&group| (group, self.free_positions(group as usize)))
             .collect();
+        // A request whose positions are being copied to another group is lent to no decision
+        // until the copy ends.
+        let moving: std::collections::HashSet<u64> = self
+            .cache
+            .iter()
+            .filter(|(_, entry)| entry.moving)
+            .map(|(id, _)| id.0)
+            .collect();
 
         let schedule = &mut self.schedule;
         let mut fault = None;
+        let mut moves: Vec<(u64, u32)> = Vec::new();
         let started = Instant::now();
         self.serving.decide(|requests, groups| {
-            let requests = split(requests);
+            let requests: Vec<_> = split(requests)
+                .into_iter()
+                .filter(|(_, id)| !moving.contains(id))
+                .collect();
             let groups = split(groups);
             let number = |group: u32| groups.iter().position(|(_, id)| *id == group);
             let views: Vec<View> = requests
@@ -434,7 +465,32 @@ impl Scheduler {
                 })
                 .collect();
             match schedule.pick(views, lent, budget) {
-                Ok(answered) => answer(requests, groups, answered),
+                Ok(answered) => {
+                    // A request the answer places on another group than its own moves there
+                    // first (`Input::MoveGroup`, two phases): this step forms none of its work,
+                    // and its later steps run on that group.
+                    let answered = answered
+                        .into_iter()
+                        .map(|(group, work)| {
+                            let Some(&(_, to)) = groups.get(group) else {
+                                return (group, work);
+                            };
+                            let (stays, leaves): (Vec<_>, Vec<_>) =
+                                work.into_iter().partition(|(request, _)| {
+                                    requests.get(*request).is_none_or(|(_, id)| {
+                                        homes.get(id).is_none_or(|home| *home == to)
+                                    })
+                                });
+                            for (request, _) in leaves {
+                                if let Some(&(_, id)) = requests.get(request) {
+                                    moves.push((id, to));
+                                }
+                            }
+                            (group, stays)
+                        })
+                        .collect();
+                    answer(requests, groups, answered)
+                }
                 Err(error) => {
                     fault = Some(error);
                     Vec::new()
@@ -447,6 +503,16 @@ impl Scheduler {
             None => self.schedule.decided(),
         }
         self.perform();
+        for (request, group) in moves {
+            if self
+                .cache
+                .get(&RequestId(request))
+                .is_some_and(|entry| !entry.moving && entry.lent.is_none())
+            {
+                self.take(Input::MoveGroup { request, group });
+                self.perform();
+            }
+        }
     }
 
     /// The positions group `index`'s device memory still holds for a request's first context:
@@ -568,9 +634,7 @@ impl Scheduler {
                     }
                 }
                 Output::Forget(forget) => self.forget(&forget),
-                Output::Migrate(migrate) => {
-                    self.unasked("move a request between groups", migrate.request());
-                }
+                Output::Migrate(migrate) => self.migrate(migrate),
                 Output::Load(load) => self.unasked("load host-tier blocks", load.request()),
                 Output::Lend(lend) => self.lend(lend),
                 Output::Import(import) => self.import(import),
@@ -672,6 +736,11 @@ impl Scheduler {
         let Some(entry) = self.cache.get(&id) else {
             return false;
         };
+        // A request whose positions are being copied to another group forms no step until the
+        // copy ends.
+        if entry.moving {
+            return true;
+        }
         let issued = view.computed.saturating_add(view.in_flight);
         // A request that transfers forms no step past the chunk that ends its prompt: it lends
         // once the steps in flight end ([`Scheduler::hands_off`]).
@@ -1055,6 +1124,14 @@ impl Scheduler {
             return;
         };
         let tokens = u16::try_from(self.block_size).unwrap_or(u16::MAX);
+        if let Some(entry) = self.cache.get_mut(&id) {
+            entry.shared.extend(
+                publish
+                    .blocks()
+                    .iter()
+                    .map(|(context, index, key)| ((*context, *index), Key(key.digest.0))),
+            );
+        }
         let mut blocks = Vec::new();
         for (context, index, key) in publish.blocks() {
             let Some(&class) = self.contexts.get(*context) else {
@@ -1095,6 +1172,18 @@ impl Scheduler {
         };
         let published = matches!(completion, Completion::Committed | Completion::Duplicate);
         let identity = published.then(|| self.blocks.identity(*key));
+        // A move's commit of a copied block.
+        if let Some(moving) = self.moving.get_mut(owner)
+            && let Some(commit) = moving.commits.iter_mut().find(|commit| {
+                commit.0 == *class && commit.1 == *at && commit.3.is_none()
+            })
+        {
+            commit.3 = Some(identity);
+            if moving.commits.iter().all(|commit| commit.3.is_some()) {
+                self.moved(*owner);
+            }
+            return;
+        }
         let Some(position) = self.publishing.iter().position(|waiting| {
             waiting.blocks.iter().any(|block| {
                 block.0 == *owner && block.1 == *class && block.2 == *at && block.4.is_none()
@@ -1162,6 +1251,11 @@ impl Scheduler {
             .map(|(context, index, key)| (*context, *index, Key(key.0)))
             .collect();
         blocks.sort_by_key(|(context, index, _)| (*context, *index));
+        if let Some(entry) = self.cache.get_mut(&id) {
+            entry
+                .shared
+                .extend(blocks.iter().map(|(context, index, key)| ((*context, *index), *key)));
+        }
         for (context, index, key) in blocks {
             let Some(&class) = self.contexts.get(context) else {
                 continue;
@@ -1232,6 +1326,11 @@ impl Scheduler {
         };
         let mut cells: Vec<(usize, usize)> = release.cells().clone();
         cells.sort_unstable();
+        if let Some(entry) = self.cache.get_mut(&id) {
+            for cell in &cells {
+                entry.shared.remove(cell);
+            }
+        }
         let mut runs: Vec<(u8, u32, u32)> = Vec::new();
         for (context, index) in cells {
             let Some(&class) = self.contexts.get(context) else {
@@ -1336,9 +1435,117 @@ impl Scheduler {
         self.importing.insert(owner, import);
     }
 
-    /// An effect the machine asks only after an input this driver never gives (`MoveGroup`, the
-    /// host tier's `Store`/`Demote`/`Prefetch`): one that arrives is a fault of the machine's
-    /// composition with this driver.
+    /// `Migrate`: request `id` moved to another group of this scheduler with every position it
+    /// holds. A new owner on the new group imports each of them from the old owner, which the pool
+    /// lends for it (an appended context's blocks through its committed positions, an overwritten
+    /// context's live value), then commits the shared blocks the new group did not know under
+    /// their keys; the old owner is the lend's from then on, released when the import ends. The
+    /// request forms no step until the copy ends ([`Scheduler::moved`]); its sampling state starts
+    /// again on the new group's slot.
+    fn migrate(&mut self, migrate: evoserve_core::serving::Migrate) {
+        let id = RequestId(migrate.request());
+        let to = migrate.to() as usize;
+        let computed = self.serving.view(id.0).map_or(0, |view| view.computed);
+        let (Some(group), Some(entry)) = (self.groups.get(to).map(|group| group.id()), self.cache.get(&id)) else {
+            return;
+        };
+        let Some((from, _)) = entry.owner else {
+            return;
+        };
+
+        // Every position the request holds, by class: appended blocks through its committed
+        // positions (a windowed context's from the first block its window still reads), and
+        // each overwritten context's live value.
+        let block = self.block_size.max(1);
+        let mut tables: Vec<(u8, u32, u32)> = Vec::new();
+        for (context, &class) in self.contexts.iter().enumerate() {
+            if self.overwritten.contains(&class) {
+                tables.push((class, 0, 1));
+                continue;
+            }
+            let window = self.windows.get(context).copied().unwrap_or(0);
+            let first = if window == 0 {
+                0
+            } else {
+                computed.saturating_sub(window) / block
+            };
+            let end = computed.div_ceil(block);
+            if end > first {
+                let at = u32::try_from(first).unwrap_or(u32::MAX);
+                let count = u32::try_from(end - first).unwrap_or(u32::MAX);
+                tables.push((class, at, count));
+            }
+        }
+        // The copied shared blocks, by the cells the request holds them in.
+        let commits: Vec<(u8, u32, Key, Option<Option<usize>>)> = migrate
+            .copied()
+            .iter()
+            .filter_map(|digest| {
+                let (&(context, index), _) =
+                    entry.shared.iter().find(|(_, key)| key.0 == digest.0)?;
+                let class = *self.contexts.get(context)?;
+                Some((class, self.position(class, index), Key(digest.0), None))
+            })
+            .collect();
+
+        let owner = OwnerId(self.next_owner);
+        self.next_owner += 1;
+        if let Some(entry) = self.cache.get_mut(&id) {
+            entry.owner = Some((owner, group));
+            entry.moving = true;
+            entry.seen = false;
+        }
+        if let Some(home) = self.homes.get(&id).copied()
+            && let Some(left) = self.groups.get_mut(home)
+        {
+            left.held = left.held.saturating_sub(1);
+        }
+        self.homes.insert(id, to);
+        if let Some(joined) = self.groups.get_mut(to) {
+            joined.held += 1;
+        }
+
+        let lease = u64::try_from(self.config.lease.as_nanos()).unwrap_or(u64::MAX);
+        self.pair.submit(runtime::Request::Lend {
+            owner: from,
+            lease,
+            after: Vec::new(),
+        });
+        self.pair.submit(runtime::Request::Attach { owner, group });
+        self.moving.insert(
+            owner,
+            Moving {
+                migrate,
+                from,
+                tables,
+                commits,
+            },
+        );
+    }
+
+    /// The end of a move's copy: the machine learns the identities of the blocks committed in
+    /// the new group, and the request's held answer is given.
+    fn moved(&mut self, owner: OwnerId) {
+        let Some(moving) = self.moving.remove(&owner) else {
+            return;
+        };
+        let id = RequestId(moving.migrate.request());
+        let ids: Vec<usize> = moving
+            .commits
+            .iter()
+            .map_while(|(.., identity)| identity.flatten())
+            .collect();
+        if let Some(entry) = self.cache.get_mut(&id) {
+            entry.moving = false;
+        }
+        self.take(moving.migrate.migrated(ids));
+        self.perform();
+        self.release_held(id);
+    }
+
+    /// An effect the machine asks only after an input this driver never gives (the host tier's
+    /// `Store`/`Demote`/`Prefetch`): one that arrives is a fault of the machine's composition
+    /// with this driver.
     fn unasked(&mut self, effect: &str, request: u64) {
         self.fail(Error::Executor(format!(
             "the serving machine asked to {effect} (request {request}), which this scheduler \
@@ -1458,6 +1665,35 @@ impl Scheduler {
             }
             // The lend took effect: the request ends here, naming the lend, and its owner is the
             // lend's from now on.
+            (runtime::Request::Lend { owner, .. }, Completion::Done)
+                if !self.lending.contains_key(owner) =>
+            {
+                // A move's old owner is lent: the new owner imports from it.
+                let found = self
+                    .moving
+                    .iter()
+                    .find(|(_, moving)| moving.from == *owner)
+                    .map(|(new, moving)| (*new, moving.tables.clone(), moving.migrate.request()));
+                if let Some((new, tables, request)) = found {
+                    self.pair.lent(*owner);
+                    let trace = self
+                        .cache
+                        .get(&RequestId(request))
+                        .map_or(0, |entry| entry.input.trace);
+                    self.pair.submit(runtime::Request::Import {
+                        owner: new,
+                        tables,
+                        lender: runtime::Lender {
+                            endpoint: None,
+                            session: self.session,
+                            owner: *owner,
+                        },
+                        push: false,
+                        transport: runtime::transport_code(evoserve::kv::Transport::Nixl),
+                        trace,
+                    });
+                }
+            }
             (runtime::Request::Lend { owner, .. }, Completion::Done) => {
                 if let Some(lend) = self.lending.remove(owner) {
                     let id = RequestId(lend.request());
@@ -1476,7 +1712,9 @@ impl Scheduler {
                     self.perform();
                 }
             }
-            (runtime::Request::Lend { owner, .. }, Completion::Refused { cause }) => {
+            (runtime::Request::Lend { owner, .. }, Completion::Refused { cause })
+                if self.lending.contains_key(owner) =>
+            {
                 if let Some(lend) = self.lending.remove(owner) {
                     let id = RequestId(lend.request());
                     tracing::warn!(request = id.0, ?cause, "the buffer pool refused a lend: the request runs on here");
@@ -1490,6 +1728,31 @@ impl Scheduler {
             // The import placed and filled the lent positions: the prefill replica's step lands
             // as the request's. Its token past them is the record's own (the continuation
             // carries the token the prefill sampled), unless the lend reaches the record's end.
+            // A move's import landed: the copied shared blocks are committed under their keys.
+            (runtime::Request::Import { owner, .. }, Completion::Imported { .. })
+                if self.moving.contains_key(owner) =>
+            {
+                let commits: Vec<(u8, u32, Key)> = self.moving[owner]
+                    .commits
+                    .iter()
+                    .map(|(class, at, key, _)| (*class, *at, *key))
+                    .collect();
+                if commits.is_empty() {
+                    self.moved(*owner);
+                    return;
+                }
+                let tokens = u16::try_from(self.block_size).unwrap_or(u16::MAX);
+                for (class, at, key) in commits {
+                    self.pair.submit(runtime::Request::Commit {
+                        owner: *owner,
+                        class,
+                        at,
+                        key,
+                        tokens,
+                        after: Vec::new(),
+                    });
+                }
+            }
             (runtime::Request::Import { owner, .. }, Completion::Imported { .. }) => {
                 if let Some(import) = self.importing.remove(owner) {
                     let id = RequestId(import.request());
@@ -1502,6 +1765,32 @@ impl Scheduler {
                     };
                     self.take(input);
                     self.perform();
+                }
+            }
+            (
+                runtime::Request::Lend { owner, .. } | runtime::Request::Import { owner, .. },
+                Completion::Failed | Completion::Refused { .. },
+            ) if !self.lending.contains_key(owner) && !self.importing.contains_key(owner) => {
+                // A move whose lend or import failed leaves the request without its positions on
+                // the new group: it ends.
+                let found = self
+                    .moving
+                    .iter()
+                    .find(|(new, moving)| **new == *owner || moving.from == *owner)
+                    .map(|(new, moving)| (*new, moving.migrate.request()));
+                if let Some((new, request)) = found {
+                    self.moving.remove(&new);
+                    if let Some(entry) = self.cache.get_mut(&RequestId(request)) {
+                        entry.moving = false;
+                    }
+                    self.refuse(
+                        RequestId(request),
+                        "the buffer pool could not copy the request's positions to another group"
+                            .to_owned(),
+                    );
+                    self.perform();
+                } else {
+                    tracing::warn!(?request, "the buffer pool refused a request");
                 }
             }
             (runtime::Request::Import { owner, .. }, Completion::Failed | Completion::Refused { .. }) => {

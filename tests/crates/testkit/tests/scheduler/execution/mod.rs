@@ -1,4 +1,4 @@
 mod columns;
 mod prefill;
-mod schedule;
+pub(crate) mod schedule;
 mod speculation;

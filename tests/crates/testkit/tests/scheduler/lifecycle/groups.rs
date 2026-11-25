@@ -7,7 +7,7 @@
 //! home.
 
 use proto::request::RequestId;
-use storage::runtime::GroupId;
+use storage::runtime::{GroupId, Request};
 
 use crate::harness::{A, B, Deployment, Harness, token};
 
@@ -62,4 +62,34 @@ fn no_request_is_homed_on_a_group_that_serves_no_token_function() {
         assert_eq!(groups_of(&harness, id), [A]);
         assert_eq!(harness.tokens(id).len(), 3);
     }
+}
+
+/// A request the schedule places on another group than its own moves there with every position
+/// it holds (`MoveGroup`, `Migrate`): its old owner is lent, a new owner on the other group
+/// imports its positions, and its later steps run there, generating the rest of its budget
+/// (SD §3.5 "A change of group").
+#[test]
+fn a_request_the_schedule_places_on_another_group_moves_there_with_its_positions() {
+    const MOVED: i32 = -4;
+    let mut harness = Deployment::tokens()
+        .copies(2)
+        .schedule(crate::execution::schedule::ranked())
+        .build();
+    let mut request = token(1, 10, 6);
+    request.priority = MOVED;
+    let id = harness.submit(request);
+    harness.settle(200);
+
+    assert_eq!(groups_of(&harness, id), [A, B]);
+    assert_eq!(harness.tokens(id).len(), 6);
+    let taken = harness.taken();
+    assert!(taken.iter().any(|request| matches!(request, Request::Lend { .. })));
+    assert!(taken.iter().any(|request| matches!(request, Request::Import { .. })));
+    // The step after the move continues the positions the request computed on its old group.
+    let after = harness
+        .batches_of(id)
+        .into_iter()
+        .find(|batch| batch.group == B)
+        .unwrap();
+    assert!(after.columns.rows.cache_positions[0] >= 10);
 }

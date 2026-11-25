@@ -68,7 +68,7 @@ pub use package::{Preparation, Prepared};
 #[cfg(test)]
 pub(crate) use package::{Records, objects};
 use queue::{ClassShape, Pair};
-use serving::{Blocks, Launched, Publishing};
+use serving::{Blocks, Launched, Moving, Publishing};
 pub(crate) use types::Budget;
 use types::Relay;
 pub use types::{Ceilings, Error, Executor, GraphLimits, Message, Output, ceilings};
@@ -140,6 +140,8 @@ pub struct Scheduler {
     importing: HashMap<OwnerId, evoserve_core::serving::Import>,
     /// The scheduler's session with the buffer pool, which a lend names to its importer.
     session: u32,
+    /// The moves between groups under way, by the new owner (`Migrate`).
+    moving: HashMap<OwnerId, Moving>,
     /// Reservations the pool placed while the scheduler was paused, given to the machine at
     /// `Resume`: their answer launches no batch before then.
     deferred_places: Vec<Grow>,
@@ -427,6 +429,7 @@ impl Scheduler {
             lending: HashMap::new(),
             importing: HashMap::new(),
             session: opened.session,
+            moving: HashMap::new(),
             layout_regions: layout.regions.iter().map(|region| region.tier).collect(),
             part_bytes,
             resizing: Vec::new(),
