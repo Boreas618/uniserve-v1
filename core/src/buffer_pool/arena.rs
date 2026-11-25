@@ -198,6 +198,7 @@
 //! | `Advance { client, group, completed }` | [`Input::Advance`] to every owner's ledger (a shared page's readers may be of another session); a closed session's groups advance to `u64::MAX` |
 //! | A new allocator instance of the queue pair (`Instance`) | [`Input::Instance`] |
 //! | A queue pair that maps the arenas takes their lease (`Lease`, or its admission once the lessee's session closed) | [`Input::Lease`] |
+//! | A `Pin` or a `Clone` of a queue pair whose tables or copy then name a paged block's pages | [`Input::Pin`]: the block is unmovable unless the queue pair holds the lease |
 //! | `Resize { arena, bytes }` of an arena the queue pair's ledger holds | [`Input::Resize`] |
 //!
 //! Its outputs: [`Output::Place`] becomes the pool's placement completion for the block's owner
@@ -1367,6 +1368,12 @@ pub enum Input {
     /// place held, and every block live now is unmovable.
     // NAME-PENDING: `Lease`; `Lease` (Gray and Cheriton, SOSP 1989; Chubby), `Grant` (L4 grant, Liedtke 1995).
     Lease { lessee: QueueId },
+    /// The tables (or a copy) of queue pair `queue` name the pages of `block` from now on: a pin
+    /// of a key another session, or the queue pair's own, published. A queue pair that does not
+    /// hold the lease is no carrier of the lessee's moves, whose workers alone repoint tables at
+    /// a move's end, so the block is unmovable from now on; a pin of the lessee changes nothing.
+    // NAME-PENDING: `Pin`; `pin_user_pages(FOLL_LONGTERM)` (Linux mm, Documentation/core-api/pin_user_pages.rst: a long-term pin makes a page unmovable).
+    Pin { queue: QueueId, block: BlockId },
     /// The arena numbered `arena` takes `bytes` from now on: its quota changed. It grows freely
     /// and shrinks only once no range it holds reaches past its new end; otherwise it keeps its
     /// bytes.
@@ -1915,12 +1922,28 @@ pub open spec fn marked_unmovable(pre: ArenasView, post: ArenasView, stamp: Stam
     )
 }
 
+/// The unmovable blocks `u` after a pin of `block` by queue pair `queue` under the lease of
+/// `lessee`: the block joins them unless the lessee pins it or it is one of them already.
+pub open spec fn pin_marked(u: Seq<BlockId>, lessee: QueueId, queue: QueueId, block: BlockId) -> Seq<BlockId> {
+    if queue != lessee && !u.contains(block) {
+        u.push(block)
+    } else {
+        u
+    }
+}
+
 /// What a step leaves as it was, or only lets grow.
 pub open spec fn spec_frame(pre: ArenasView, post: ArenasView, input: Input) -> bool {
     &&& post.owner == pre.owner
     &&& match input {
         Input::Lease { .. } => true,
         Input::Step { stamp, demands } => post.lessee == pre.lessee && marked_unmovable(pre, post, stamp, demands@),
+        Input::Pin { queue, block } => post.lessee == pre.lessee && post.unmovable == pin_marked(
+            pre.unmovable,
+            pre.lessee,
+            queue,
+            block,
+        ),
         _ => post.lessee == pre.lessee && post.unmovable == pre.unmovable,
     }
     &&& post.arenas.len() == pre.arenas.len()
@@ -8183,6 +8206,59 @@ impl Arenas {
         }
     }
 
+    /// `Pin`: queue pair `queue`'s tables name the pages of `block` from now on. Unless `queue`
+    /// holds the lease, the block is unmovable from now on: the lessee's allocator moves none of
+    /// its pages, since only the lessee's workers repoint tables at a move's end. Nothing else
+    /// changes.
+    fn pin(&mut self, queue: QueueId, block: BlockId)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_take(old(self).view(), final(self).view(), Input::Pin { queue, block }),
+    {
+        let ghost pre = self.view();
+        let ghost input = Input::Pin { queue, block };
+        let lessee = queue.0 == self.lessee.0 && queue.1 == self.lessee.1;
+        if !lessee && !contains_block(&self.unmovable, block) {
+            self.unmovable.push(block);
+        }
+        proof {
+            let post = self.view();
+            assert(lessee <==> queue == pre.lessee);
+            assert(post.unmovable == pin_marked(pre.unmovable, pre.lessee, queue, block));
+            lemma_held_unchanged(pre, post, input);
+            lemma_records_same(pre, post, input);
+            lemma_inv_kept(pre, post);
+        }
+    }
+
+    /// Whether a page of `block` is in a move that the workers of a queue pair other than
+    /// `queue` carry out: their tables alone are repointed at its end, so `queue`'s tables may
+    /// not name the page meanwhile.
+    // NAME-PENDING: `foreign_move`; `PageIsolated` / `isolate_movable_page` (Linux mm/migrate.c: a page isolated for migration by another context).
+    pub fn foreign_move(&self, block: BlockId, queue: QueueId) -> (yes: bool)
+        ensures
+            yes == exists|j: int|
+                0 <= j < self.view().flights.len() && (#[trigger] self.view().flights[j]).block == block
+                    && self.view().flights[j].owner != queue,
+    {
+        let mut j: usize = 0;
+        while j < self.flights.len()
+            invariant
+                0 <= j <= self.flights@.len(),
+                forall|i: int| 0 <= i < j ==> !((#[trigger] self.flights@[i]).block == block && self.flights@[i].owner != queue),
+            decreases self.flights@.len() - j,
+        {
+            let owner = self.flights[j].owner;
+            if self.flights[j].block == block && (owner.0 != queue.0 || owner.1 != queue.1) {
+                return true;
+            }
+            j = j + 1;
+        }
+        false
+    }
+
     fn instance(&mut self)
         requires
             old(self).wf(),
@@ -8224,6 +8300,7 @@ impl Machine for Arenas {
             Input::Advance { client, group, completed } => self.advance(client, group, completed),
             Input::Instance => self.instance(),
             Input::Lease { lessee } => self.lease(lessee),
+            Input::Pin { queue, block } => self.pin(queue, block),
             Input::Resize { arena, bytes } => self.resize(arena, bytes),
         }
     }

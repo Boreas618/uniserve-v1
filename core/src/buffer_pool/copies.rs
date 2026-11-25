@@ -274,6 +274,11 @@ impl BufferPool {
             Some(bid) => bid,
             None => return Err(Cause::Key),
         };
+        // The copy reads the source's pages where they lie now: a page another queue pair's
+        // workers move is no copy this queue pair can read.
+        if self.moved_elsewhere(queue, source) {
+            return Err(Cause::Key);
+        }
         let from = self.block_stated(source);
         let mut stated_keys: Vec<Key> = Vec::new();
         stated_keys.push(key);
@@ -313,6 +318,8 @@ impl BufferPool {
         };
         let memory = self.memory(client, group);
         self.retain_block(source);
+        // The copy names the source's pages until it ends: the lessee moves none of them.
+        self.pin_pages(queue, source);
         let mut reads: Vec<BlockId> = Vec::new();
         reads.push(source);
         let copy = Copy {
