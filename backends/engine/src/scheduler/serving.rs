@@ -267,6 +267,7 @@ impl Scheduler {
                 },
                 home: u32::try_from(home).unwrap_or(u32::MAX),
                 params: Vec::new(),
+                inputs: Vec::new(),
             };
             self.groups[home].held += 1;
             self.homes.insert(id, home);
@@ -478,6 +479,7 @@ impl Scheduler {
                     }
                 }
                 Output::Forget(forget) => self.forget(&forget),
+                Output::Migrate(migrate) => self.migrate(migrate),
                 Output::Fault(fault) => {
                     self.schedule_failed(Fault::Illegal(format!("{fault:?}")));
                 }
@@ -992,6 +994,16 @@ impl Scheduler {
         }
     }
 
+    /// `Migrate`: the driver gives no `MoveGroup`, so the machine asks no move of it; one that
+    /// arrives is a fault of the machine's composition with this driver.
+    fn migrate(&mut self, migrate: evoserve_core::serving::Migrate) {
+        self.fail(Error::Executor(format!(
+            "the serving machine asked to move request {} between groups, which this scheduler \
+             never asked of it",
+            migrate.request()
+        )));
+    }
+
     /// `Forget`: the request's owner is detached and its entry leaves.
     fn forget(&mut self, forget: &Forget) {
         let id = RequestId(forget.request());
@@ -1415,6 +1427,14 @@ impl Scheduler {
                 kind: RejectionKind::Invalid,
                 message: "the serving machine refused the request".to_owned(),
             }),
+            // A drain evicted the request: it may continue elsewhere from the tokens it was sent.
+            (None, End::Evicted) => {
+                let cause = self
+                    .draining
+                    .as_ref()
+                    .map_or(proto::request::MigrationCause::Drain, |(_, cause, _)| *cause);
+                terminals.push(super::types::migratable(cause));
+            }
         }
         entry.ended = true;
         for terminal in terminals {

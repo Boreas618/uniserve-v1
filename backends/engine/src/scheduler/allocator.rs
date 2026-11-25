@@ -25,7 +25,7 @@ use evoserve::allocator::{Arena, Demand, Location, Medium, Move, Page};
 use evoserve::objects::{AllocatorHostObject, ClockObject, RequestStoreObject};
 use evoserve::request::{Request as View, RequestId as ViewId};
 use proto::request::RequestId;
-use registry::{Access, Module, Objects, Registry};
+use registry::{Access, Module, Registry};
 use service::lock;
 use storage::runtime::{self, OwnerId};
 

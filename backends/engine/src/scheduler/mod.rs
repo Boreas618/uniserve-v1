@@ -932,6 +932,11 @@ impl Scheduler {
             Input::Grown(_) => cost::Operation::Grown,
             Input::Finished(_) => cost::Operation::Finish,
             Input::Learned(_) => cost::Operation::Learn,
+            Input::Preempt { .. } => cost::Operation::Preempt,
+            Input::Resume { .. } => cost::Operation::Resume,
+            Input::Drain { .. } | Input::Uncordon => cost::Operation::Drain,
+            Input::MoveGroup { .. } => cost::Operation::Move,
+            Input::Migrated(_) => cost::Operation::Migrated,
         };
         let started = Instant::now();
         self.serving.take(input);
