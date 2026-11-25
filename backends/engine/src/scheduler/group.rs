@@ -265,7 +265,7 @@ mod tests {
             _: GroupId,
             _: u32,
             _: runtime::RequestId,
-            _: runtime::Request,
+            _: Option<runtime::Request>,
             _: Completion,
         ) {
         }

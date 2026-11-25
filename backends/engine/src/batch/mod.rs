@@ -471,22 +471,12 @@ pub struct Columns {
     pub page_size: u32,
     /// The attention descriptor's static bound on a sequence's KV length.
     pub max_kv_len: u32,
-    /// `[rows]` the absolute token count after which each row's recurrent state is kept for the
-    /// prefix cache, zero for a row that keeps none; empty for a model that keeps no recurrent
-    /// state. Used by the scheduler to publish completed checkpoints after the batch lands.
-    pub checkpoints: Vec<i32>,
-    /// `[rows]` per-row recurrent-state checkpoint flags passed to device `prepare_inputs`:
-    /// `bit 0` keeps every block boundary (prefill/refill), `bit 1` keeps the exact chunk end
-    /// when no block boundary falls in the chunk (KV transfer tail). Empty when no row sets flags.
-    #[serde(default)]
-    pub state_flags: Vec<u8>,
-    /// Recurrent-state checkpoint interval in tokens (`0` keeps every block boundary), read by
-    /// device `prepare_inputs`.
-    #[serde(default)]
-    pub state_interval: u32,
-    /// The restores of recurrent state this batch needs before its forward: each copies a
-    /// checkpoint of a request's state table into the request's live block
-    /// (`crate::batch::cache::LIVE`), from which its row continues.
+    /// The restores of recurrent state this batch needs before its forward: each copies the
+    /// checkpoint of a request's overwritten contexts at a block boundary into the request's live
+    /// page, from which its row continues (`copy_pages`, picked by the state column of the
+    /// position). Where a step checkpoints its state is the device's (`prepare_inputs` writes
+    /// each row's `checkpoints`), and which checkpoints the cache keeps is the core's
+    /// (`Contexts`' snapshots).
     pub state_copies: Vec<StateCopy>,
     /// The image blocks the batch's prefill rows write, in token order: each block's token rows
     /// carry no id the embedding reads, and the runner writes the encoder output's rows there.
@@ -932,9 +922,9 @@ pub struct NewSlot {
     pub context: Vec<u32>,
 }
 
-/// One restore of a request's recurrent state: the checkpoint at `position` of its state table
-/// copied into its live block before the forward, so a row that resumes from a cached prefix
-/// continues from the state its prefix's last token left.
+/// One restore of a request's recurrent state: the checkpoint at `position` (a block boundary)
+/// of its state table copied into its live page before the forward, so a row that resumes from a
+/// cached prefix continues from the state its prefix's last token left.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateCopy {
     /// The request slot whose tables the runner finds both blocks through.
@@ -1023,8 +1013,7 @@ impl Batch {
     /// - the batch names each request once;
     /// - a token batch carries no media row, one call row per request on distinct slots, and its
     ///   columns follow the three counts of [`Columns`] and fit its shape;
-    /// - its state copies run on slots of its calls, restores before checkpoints and one restore
-    ///   per slot, and one checkpoint per row that keeps its state;
+    /// - its state copies run on slots of its calls, one restore per slot;
     /// - a media batch carries one row per request, no more rows than its shape, an extent unless
     ///   it is an encode or a host call, a read count within each row's results, and one rank for
     ///   all its rows or none;
@@ -1294,10 +1283,8 @@ impl Columns {
         let (tokens, rows, calls) = (self.tokens(), self.rows(), self.calls());
         for (name, actual, expected) in [
             ("targets", self.targets.len(), tokens),
-            ("checkpoints", self.checkpoints.len(), rows),
             ("following", self.following.len(), rows),
             ("penalties", self.penalties.len(), rows),
-            ("state_flags", self.state_flags.len(), rows),
             ("biased", self.biased.len(), rows),
             ("banned", self.banned.len(), rows),
         ] {

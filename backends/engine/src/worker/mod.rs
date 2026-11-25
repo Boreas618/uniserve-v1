@@ -490,7 +490,7 @@ pub(crate) enum Job {
     Map {
         slot: u32,
         id: RequestId,
-        request: Request,
+        request: Option<Request>,
         completion: Completion,
     },
     /// Apply requests to the rank's device block tables ([`BlockTables::apply`]) and return them
@@ -1037,7 +1037,7 @@ impl Worker {
         &self,
         slot: u32,
         id: RequestId,
-        request: Request,
+        request: Option<Request>,
         completion: Completion,
     ) -> Result<Submission> {
         self.queue.submit(Job::Map {

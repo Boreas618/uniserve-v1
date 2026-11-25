@@ -21,44 +21,68 @@ use crate::batch::{Batch, BatchId, BatchOutput, Capacity, Numerics};
 pub(super) const STEPS: &str = "engine::scheduler::steps";
 
 /// The executor of a scheduler's worker groups, as the scheduler drives it (BP §9 and §17, A1
-/// to A4).
+/// to A4): the seam between the scheduler, which decides through the core's machines what each
+/// batch computes and which pages each request holds, and the workers, which run the batches and
+/// keep the device tables.
 ///
-/// - `submit`: the batch's output arrives exactly once as [`Message::Output`].
-/// - `map`: a completion that gives entries (`Attached`, `Allocated`, `Pinned`, `Transferred`,
-///   `Copy`, and the responses to a copy's `Finish`: `Loaded`, `Cloned`, `Duplicate`), with the
-///   request it responds and that request's number, is written into `group`'s device block tables
-///   at the positions the request names, under `slot` (the slot row of the request's owner on
-///   that group; for a group that reads a class it does not write, the slot of the request's own
-///   owner there), or its copies are queued, before the group's next batch launches. The entries
-///   of a `Load` or a `Clone` appear with the response to its `Finish`, read-only for a `Load` and
-///   writable for a `Clone`. The executor writes no entry from any other source. A queued copy
-///   runs with the group's next batch, and its `Finish { copy, ok, after }`, with the group's
-///   stamp, returns in [`Message::Submit`].
-/// - `stamp`: `Release`, `Detach`, `Commit` and `Transfer`, and the `Finish { ok: false }` that
-///   gives a copy up, are applied to `group`'s device block tables (the entries a `Release`, a
-///   `Detach` or a `Transfer` names are removed, the entry a `Commit` names is marked read-only; a
-///   given-up copy joins no further batch and is dropped if it has not started), stamped with
-///   the sequence of the last batch the group launched in their `after`, and every one of them
-///   returns in [`Message::Submit`]. A given-up copy that has started is covered by that stamp
-///   and gets no `Finish` of its own.
-/// - A batch writes only entries that came from `Allocated` or `Cloned` and that no `Commit` has
+/// - `submit`: the batch's output arrives exactly once as [`Message::Output`]. Each call row of
+///   a token batch ([`crate::batch::Row`]) is one row of a step the core launched
+///   (`evoserve_core::serving::LaunchRow`): its request's slot on the group, its function, and
+///   its rows in the batch's columns; a staged row (a prompt chunk) states its tokens' ids,
+///   rotary positions and cache positions, a progress row continues at its slot's length on the
+///   device. The runner derives the device row record `prepare_inputs` reads (`[rows, 6]`: slot,
+///   first token, tokens, extent, a staged row's first draw and cache position, `u32::MAX` to
+///   continue at the slot's length) from these columns alone.
+/// - `map`: the device tables' only writer. A completion of the buffer pool that places, moves or
+///   frees pages, with the request it responds (`None` for a completion that responds to no
+///   request) and that request's number, is applied to `group`'s device tables before the
+///   group's next batch launches, under `slot` (the slot row of the request's owner on that
+///   group; `u32::MAX` for a completion that names no owner):
+///   - `Attach` / `Attached`: the owner holds `slot`;
+///   - `Grow` / `Place { owner, blocks }`: each new block `(class, position, pages)` is entered in
+///     the owner's per-layer page tables of its class (an appended context: one page per layer
+///     at the block's index; an overwritten one: its live page or the checkpoint column of the
+///     block), writable;
+///   - `Pin` / `Pinned { blocks }`: each shared block is entered read-only from block `at`;
+///   - `Import` / `Imported { pages }` and `Replicate` / `Replicated { pages }`: the pages of a
+///     handoff or a replica are entered at the positions the request names;
+///   - `None` / `Move { id, page, to, after }`: once the batches `after` ended the page is copied
+///     to `to` (`copy_pages`), every table entry naming it is repointed, and
+///     `Request::Moved { id, ok, after }`, with the group's stamp, returns in
+///     [`Message::Submit`];
+///   - `None` / `Freed { pages }`: no table names these pages any more (the tables check it);
+///   - `Copy` and the responses to a copy's `Finish` (`Loaded`, `Cloned`, `Duplicate`): as before,
+///     the copy is queued, and its `Finish { copy, ok, after }` returns in [`Message::Submit`].
+///
+///   A table entry is a page's index in the device arena at its class's alignment, `u32::MAX`
+///   for none; the per-layer tables are `[layers, slots + 1, width]`, the state tables
+///   `[slots + 1, fields, columns]` (column 0 the live page). The executor writes no entry from
+///   any other source.
+/// - `stamp`: `Release`, `Detach`, `Commit`, `Lend`, `Replicate`, `Moved` and the
+///   `Finish { ok: false }` that gives a copy up are applied to `group`'s device tables (the
+///   entries a `Release` or a `Detach` names are cleared, the entry a `Commit` names is marked
+///   read-only; a given-up copy joins no further batch and is dropped if it has not started),
+///   stamped with the sequence of the last batch the group launched in their `after`, and every
+///   one of them returns in [`Message::Submit`]. A given-up copy that has started is covered by
+///   that stamp and gets no `Finish` of its own.
+/// - A batch writes only entries that came from `Place` or `Cloned` and that no `Commit` has
 ///   marked, and a copy's destination is written only by that copy.
 pub trait Executor: Send {
     /// Runs a batch on its group.
     fn submit(&self, batch: Batch);
 
-    /// Writes the entries a completion gives into `group`'s device block tables, or queues its
-    /// copies.
+    /// Applies a completion of the buffer pool to `group`'s device tables (the contract above),
+    /// with the request it responds, if any.
     fn map(
         &self,
         group: GroupId,
         slot: u32,
         id: storage::runtime::RequestId,
-        request: storage::runtime::Request,
+        request: Option<storage::runtime::Request>,
         completion: storage::runtime::Completion,
     );
 
-    /// Applies requests to `group`'s device block tables and returns them stamped.
+    /// Applies requests to `group`'s device tables and returns them stamped.
     fn stamp(&self, group: GroupId, requests: Vec<storage::runtime::Request>);
 }
 
