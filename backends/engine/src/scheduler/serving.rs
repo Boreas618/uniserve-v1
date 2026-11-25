@@ -45,6 +45,7 @@ use evoserve::schedule::{Block, BlockId, Group, Shortage};
 use evoserve_core::Machine as _;
 use evoserve_core::decision::Pick;
 use evoserve_core::requests::Stop;
+use evoserve_core::contexts::KeyForm;
 use evoserve_core::serving::{
     Answer, Arrival, End, Event as Emitted, Forget, Grow, Input, Launch, LaunchRow, Map, Output,
     Publish, Reclaim, Release, RowOutcome,
@@ -354,6 +355,9 @@ impl Scheduler {
                     || input.sampling.prompt_logprobs_requested(),
                 // A request whose policy writes no cache publishes nothing it commits.
                 no_write: !input.cache.write,
+                // A migrated request's prompt holds what another engine generated: its blocks
+                // are in the pool, published through that engine's catalogue.
+                continues: !input.generated_token_ids.is_empty(),
                 // P/D: a request whose prompt a prefill replica computed imports the positions
                 // its lend holds.
                 import: input
@@ -715,6 +719,10 @@ impl Scheduler {
                 Output::Forget(forget) => self.forget(&forget),
                 Output::Migrate(migrate) => self.migrate(migrate),
                 Output::Load(load) => self.unasked("load host-tier blocks", load.request()),
+                Output::List(list) => {
+                    self.pair.submit(runtime::Request::List);
+                    self.listing.push_back(list);
+                }
                 Output::Lend(lend) => self.lend(lend),
                 Output::Import(import) => self.import(import),
                 Output::Store(_) => self.unasked("store a block in the host tier", 0),
@@ -2094,6 +2102,43 @@ impl Scheduler {
         )));
     }
 
+    /// The pool's listing of the blocks it holds, the answer to the oldest `List` the machine
+    /// asked: the blocks usable in that list's group, each by the identity the scheduler names
+    /// its key by, its context and its key's form (a snapshot of an overwritten class, a tail
+    /// where it holds fewer positions than a block, else by content or by prefix as its context
+    /// is declared). A refusal lists nothing; the request is admitted either way.
+    fn listed(&mut self, completion: Completion) {
+        let Some(list) = self.listing.pop_front() else {
+            return;
+        };
+        let mut blocks = Vec::new();
+        if let Completion::Listing { keys } = completion {
+            let bit = 1u64.checked_shl(list.group()).unwrap_or(0);
+            let decls = self.serving.contexts().decls().to_vec();
+            for (key, class, tokens, _, held, _) in keys {
+                if held & bit == 0 {
+                    continue;
+                }
+                let Some(context) = self.contexts.iter().position(|of| *of == class) else {
+                    continue;
+                };
+                let form = if self.overwritten.contains(&class) {
+                    KeyForm::Snapshot
+                } else if usize::from(tokens) < self.block_size {
+                    KeyForm::Tail
+                } else if decls.get(context).is_some_and(|decl| decl.by_content) {
+                    KeyForm::Content
+                } else {
+                    KeyForm::Prefix
+                };
+                let digest = evoserve_core::key::Key(key.0);
+                blocks.push((self.blocks.identity(key), digest, context, form));
+            }
+        }
+        self.take(list.listed(blocks));
+        self.perform();
+    }
+
     /// `Forget`: the request's owner is detached and its entry leaves.
     fn forget(&mut self, forget: &Forget) {
         let id = RequestId(forget.request());
@@ -2300,6 +2345,7 @@ impl Scheduler {
             (runtime::Request::Commit { .. }, completion) => {
                 self.committed(&request, &completion);
             }
+            (runtime::Request::List, completion) => self.listed(completion),
             // The lend took effect: the request ends here, naming the lend, and its owner is the
             // lend's from now on.
             (runtime::Request::Lend { owner, .. }, Completion::Done)
