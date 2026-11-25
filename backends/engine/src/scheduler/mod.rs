@@ -1002,14 +1002,20 @@ impl Scheduler {
         // A request behind a warm-up request was never held here: it ends, aborted, computed
         // nothing.
         for (input, _) in std::mem::take(&mut self.behind_warm_up) {
-            let proto::request::Request::Generation(request) = input;
+            let id = input.request_id();
+            let (prompt_tokens, completion_tokens) = match &input {
+                proto::request::Request::Generation(request) => (
+                    request.prompt_token_ids.len(),
+                    request.generated_token_ids.len(),
+                ),
+            };
             let event = Event::Finished {
                 reason: FinishReason::Aborted,
                 stop_reason: None,
-                prompt_tokens: request.prompt_token_ids.len(),
-                completion_tokens: request.generated_token_ids.len(),
+                prompt_tokens,
+                completion_tokens,
             };
-            let _ = self.output.send(Output::Events(vec![(request.request_id, event)]));
+            let _ = self.output.send(Output::Events(vec![(id, event)]));
         }
         self.pair.flush(self.executor.as_ref());
         let _ = self.pair.post();

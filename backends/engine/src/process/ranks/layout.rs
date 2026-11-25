@@ -125,62 +125,43 @@ pub(crate) fn layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> 
         StepRunner::slot_bytes(&text.config, text.model.as_ref())? / u64::from(slots.max(1));
     let images = first.model_runner.image_rows(text.model.as_ref());
     let vision = (images > 0).then_some((text.model.as_ref(), images));
-    // The host tier's parts are made as the session opens, before the warm-up, whose
-    // graphs this process's ranks capture then, each holding its template and executable
-    // in host memory: cap automatic sizing at a quarter of available memory beside graphs
-    // so concurrent epochs across layout-changing hot-updates keep ample host headroom.
-    let available = platform::host::available_memory()
-        .context("reading the host's available memory, which bounds the host tier")?;
-    let graphs: u64 = ranks
-        .iter()
-        .map(|rank| rank.model_runner.bucket_count())
-        .sum();
-    let host = available.saturating_sub(graphs.saturating_mul(GRAPH_HOST_BYTES)) / 4;
     text_layout(
         launch,
         (&cache, text.units, text.unit),
         tensor,
         (slots, slot_bytes),
         vision,
-        host,
     )
 }
-
-/// The host memory one captured graph holds at the most: the driver's template and executable of
-/// each of its segments and the base's launch table. Measured on GB200 over a start of
-/// Qwen3.6-35B-A3B: 1.6 MB a draft step, 12 MB a prefill, 14 to 21 MB a verification and 18 MB a
-/// prefill that scores its prompt.
-const GRAPH_HOST_BYTES: u64 = 24 << 20;
 
 /// The layout of a text deployment's session ([`layout`]), for ranks of the deployment's one
 /// configuration whose caches are laid out as `cache` with `units` units, the padding unit
 /// included, whose worker groups are `tensor` ranks wide, whose groups each hold `slots`
 /// request slots, each taking `slot_bytes` of one rank's device memory, and, when the engine
 /// admits images, whose model with a vision tower and the most rows of an image it encodes are
-/// `vision` (`ModelRunner::image_rows`; `None` otherwise), on a host whose host tier may take
-/// `host` bytes:
+/// `vision` (`ModelRunner::image_rows`; `None` otherwise):
 ///
-/// - **Regions.** Per scheduler, the device region of its KV units, the same units on every rank
-///   and group of it, named by the layout alone (`units_region`) and numbered `units`. It
-///   states no segment and asks for no unit: its memory is the segments its ranks map or create
-///   once the session is open, which the head grants, and its scheduler then grows it into them
-///   by `Resize`. A region an earlier epoch named keeps that epoch's numbering, which the response
-///   states. Per class of a cache group, when the deployment keeps a host tier, the host region
-///   of its pages, one page a unit. Per worker group, the region of its slot rows, numbered from
-///   1, the engine's own, named by its launch generation (a standby's are not the serving
-///   engine's of the same epoch). A unit's bytes are summed over the ranks of the group that
-///   hold a part of it: its tensor ranks, pipeline stages or sequence members, each a part of the
-///   same size. A model that keeps a recurrent state keeps
-///   it in the same region: a block of the state group is units of it. The host regions of the
-///   cache groups whose pages have host copies share the host tier's pages between them.
+/// - **Regions.** Per scheduler, the device region of its arena, the same on every rank and group
+///   of it, named by the layout alone (`units_region`) and numbered `units`: every page of its
+///   context classes lies in it, at the offset the queue pair's allocator chose. It states no
+///   segment and asks for no unit: its memory is the segments its ranks map or create once the
+///   session is open, which the head grants, and its scheduler then grows it into them by
+///   `Resize`. A region an earlier epoch named keeps that epoch's numbering, which the response
+///   states. Per worker group, the region of its slot rows, numbered from 1, the engine's own,
+///   named by its launch generation (a standby's are not the serving engine's of the same
+///   epoch). A unit's bytes are summed over the ranks of the group that hold a part of it: its
+///   tensor ranks, pipeline stages or sequence members, each a part of the same size. No context
+///   class has a host region: its pages lie in the arena alone.
 /// - **Encoder outputs.** When a group encodes images (a group that prefills, of a model with a
 ///   vision tower, [`encodes`]): per such group, the region of its encoder outputs, the engine's
 ///   own memory of its ranks, the same units on every rank of it (the tower is whole on each,
 ///   and each holds every output whole), sized by `VisionRunner::region_units`; and the host
 ///   region of encoder outputs ([`host_encoders`]), numbered for the outputs of every request
 ///   slot of each such group, and as many again for requests that resume.
-/// - **Classes**, in the numbering the worker uses: cache group `g` is class `g`, each of its
-///   pages' units of the KV region (a state block's units for the state group), then the class of encoder outputs when a group encodes images, sized per
+/// - **Classes**, in the numbering the worker uses: the model's context `c` is class `c`, its pages
+///   placed in the arena (an appended context's a block of positions each, an overwritten
+///   context's its live value and checkpoints), then the class of encoder outputs when a group
+///   encodes images, sized per
 ///   request, with its host copies in the host region of encoder outputs; then the class of
 ///   stored trajectories, which every session states. A text deployment holds no product (no
 ///   pipeline declares any) and stores no trajectory: that class names no region.
@@ -202,13 +183,11 @@ pub fn text_layout(
     tensor: u32,
     (slots, slot_bytes): (u32, u64),
     vision: Option<(&crate::package::PackageModel, u32)>,
-    host: u64,
 ) -> Result<Open> {
     let config = &launch.engine_config;
     let groups = &config.parallel.worker_groups;
     let (numbers, schedulers) = group_numbers(groups, config.parallel.data_parallel_size.get())?;
     let tensor = u64::from(tensor.max(1));
-    let kv = &config.kv_cache;
 
     let mut regions: Vec<Region> = Vec::new();
     let region_index = |regions: &Vec<Region>| -> Result<u8> {
@@ -239,7 +218,6 @@ pub fn text_layout(
 
     // A context class's pages lie in the arena alone: the buffer pool places no host copy of them.
     let host_regions: Vec<Option<u8>> = vec![None; cache.classes.len()];
-    let _ = (host, kv);
 
     // The host region of encoder outputs: the outputs of every request slot of each group that
     // encodes images, and as many again for requests that resume.

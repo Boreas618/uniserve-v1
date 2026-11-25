@@ -374,11 +374,6 @@ impl ModelRunner {
         Ok(Some(compiled))
     }
 
-    /// The number of buckets this rank captures.
-    pub(super) fn bucket_count(&self) -> u64 {
-        self.buckets.iter().len() as u64
-    }
-
     /// Batches the rank's worker group keeps in flight: the group's `queue_depth`, which the
     /// rank-layout shorthand takes from `device_config.queue_depth`. A change of it reaches the
     /// schedulers at their next step (`proto::config::Tuning::queue_depths`).
