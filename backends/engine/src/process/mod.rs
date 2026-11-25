@@ -619,6 +619,15 @@ pub fn run(launch: EngineArgs) -> Result<()> {
     unsafe { libc::_exit(0) };
 }
 
+/// States the NCCL files this process's communicators keep linked in `/dev/shm` to its daemon,
+/// which removes them once it reaped the process if the process ended without destroying the
+/// communicators (`service::shared_memory`); a statement that fails leaves them to the host.
+fn state_shared_memory() {
+    if let Err(error) = service::shared_memory::state() {
+        tracing::warn!(%error, "the NCCL shared memory of this process could not be stated");
+    }
+}
+
 /// How the control thread ended when its epoch failed: why, and the started epoch as the failure
 /// left it.
 ///
@@ -2371,6 +2380,8 @@ impl MainProcess {
             worker.on_fault(&faulted);
         }
         self.engine = Some(engine);
+        // The start formed every communicator of the epoch, those the packages open included.
+        state_shared_memory();
         // An engine that failed while it started is left as it is when the control thread ends.
         if self.lifecycle != Lifecycle::Starting {
             return;
@@ -2439,6 +2450,9 @@ impl MainProcess {
             self.warm_up();
             self.warmed = true;
         }
+        // Admission opened over the epoch's communicators, whose first collectives may have
+        // connected more of NCCL's transports since the start ended.
+        state_shared_memory();
         self.lifecycle = Lifecycle::Serving;
         self.announce(true);
         self.report(lifecycle::serving(self.launch.engine, self.generation));

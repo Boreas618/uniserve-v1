@@ -47,18 +47,26 @@ fn launch(directory: &Path) -> EngineArgs {
 }
 
 /// The engine process, killed when the test ends before it exited, with its pidfd, which is
-/// readable once the process exited.
+/// readable once the process exited, and the shared memory file it inherited, as its daemon
+/// holds it (`service::shared_memory`).
 struct Engine {
     child: Child,
     exit: OwnedFd,
+    shared: OwnedFd,
 }
 
 impl Engine {
-    /// Starts `command` as the engine process.
+    /// Starts `command` as the engine process, which inherits a shared memory file of its own.
     fn spawn(command: &mut Command) -> Self {
+        let shared = service::shared_memory::create().unwrap();
+        service::shared_memory::inherit(command, &shared);
         let child = command.spawn().unwrap();
         let exit = pidfd_open(Pid::from_child(&child), PidfdFlags::empty()).unwrap();
-        Self { child, exit }
+        Self {
+            child,
+            exit,
+            shared,
+        }
     }
 
     /// The process's exit status, once it exited within `bound`.
@@ -191,6 +199,9 @@ fn started(
         .arg(proto::ENGINE_COMMAND)
         .arg(proto::LAUNCH_OPTION)
         .arg(launch_file.as_raw_fd().to_string())
+        // The environment a daemon gives every engine it spawns: among it, NCCL connects every
+        // transport of a communicator as it forms.
+        .envs(proto::ENGINE_RUNTIME_ENV)
         .env("CARGO", cargo_stub(directory));
     service::inherit(
         &mut command,
@@ -988,28 +999,68 @@ fn an_engine_on_a_device_shut_down_while_asleep_exits_in_order() {
     );
 }
 
-/// This build's `evoserve` as the program a Storage Server runs its Transfer Server from, the
-/// allocator of the device storage an engine on a GPU loads into, as a daemon's server runs it.
-fn transfer_program() -> storage_server::Program {
-    storage_server::Program::open(
-        Path::new(env!("CARGO_BIN_EXE_evoserve")),
-        vec!["--log-level".into(), "warn".into(), "storage-server".into()],
-    )
-    .unwrap()
-}
-
-/// An engine serving the released Qwen3-30B-A3B with its attention on GPU 0 and its routed
-/// experts on a dedicated expert group on GPU 1, the two ranks members of one expert union, ends
-/// in order when it is shut down: the workers release the union's exchange transport, whose
-/// package opens an NCCL communicator over the members (`deepep`, the selection of the
-/// `expert_exchange` keys), so none of the NCCL shared memory the serving process mapped is left
-/// in `/dev/shm` (`docs/architecture.md`, the orderly close).
+/// An engine of the dedicated expert group of [`dedicated_experts`] that is killed while it
+/// serves leaves none of NCCL's shared memory once its daemon reaped it: the union's exchange
+/// communicator keeps its files linked in `/dev/shm` while it lives, the kill ends the process
+/// before any communicator is destroyed, and the daemon removes the files the process stated it
+/// maps, which no process maps once it is gone (`service::shared_memory`, `docs/architecture.md`,
+/// the orderly close).
 #[test]
 #[ignore = "needs GPUs 0 and 1 and the released Qwen3-30B-A3B"]
-fn an_engine_of_a_dedicated_expert_group_releases_its_exchange_when_it_shuts_down() {
+fn an_engine_killed_while_it_serves_leaves_no_nccl_shared_memory_once_reaped() {
     let directory = tempfile::tempdir().unwrap();
     let storage = StorageServer::with_transfer_server(transfer_program());
-    let mut launch = launch(directory.path());
+    let launch = dedicated_experts(directory.path());
+    let Daemon {
+        mut engine,
+        mut requests,
+        processes: _processes,
+        _claim: _held,
+        token: _,
+    } = started(directory.path(), &launch, &storage, &[]);
+    until(&mut requests, DEVICE_BOUND, |kind| match kind {
+        from_engine::Kind::State(state) if state.state == wire::EngineState::Serving as i32 => {
+            Some(())
+        }
+        _ => None,
+    });
+    let linked: Vec<PathBuf> = nccl_shared_memory(engine.child.id())
+        .into_iter()
+        .filter(|path| path.exists())
+        .collect();
+    assert!(
+        !linked.is_empty(),
+        "the serving engine keeps no NCCL shared memory linked"
+    );
+
+    engine.child.kill().unwrap();
+    let status = engine.exited(DEVICE_BOUND);
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(rustix::process::Signal::KILL.as_raw()),
+        "the engine exited with {status}"
+    );
+    // Nothing removes the files of communicators a killed process never destroyed but its daemon.
+    let killed: Vec<&PathBuf> = linked.iter().filter(|path| path.exists()).collect();
+    assert_eq!(
+        killed.len(),
+        linked.len(),
+        "the kill left {killed:?} of {linked:?}"
+    );
+
+    service::shared_memory::release(&engine.shared);
+    let left: Vec<&PathBuf> = linked.iter().filter(|path| path.exists()).collect();
+    assert!(
+        left.is_empty(),
+        "the killed engine's daemon left NCCL's shared memory {left:?}"
+    );
+}
+
+/// The launch of an engine serving the released Qwen3-30B-A3B with its attention group on GPU 0
+/// and its routed experts on a dedicated expert group on GPU 1, the two ranks members of one
+/// expert union; its daemon's sockets are in `directory`.
+fn dedicated_experts(directory: &Path) -> EngineArgs {
+    let mut launch = launch(directory);
     launch.engine_config.device.device = proto::config::DeviceKind::Cuda;
     launch.engine_config.model.model = testkit::assets::QWEN3_30B_A3B
         .snapshot()
@@ -1045,6 +1096,31 @@ fn an_engine_of_a_dedicated_expert_group_releases_its_exchange_when_it_shuts_dow
     launch.group = "attention".to_owned();
     launch.devices = vec![0, 1];
     launch.world_size = 2;
+    launch
+}
+
+/// This build's `evoserve` as the program a Storage Server runs its Transfer Server from, the
+/// allocator of the device storage an engine on a GPU loads into, as a daemon's server runs it.
+fn transfer_program() -> storage_server::Program {
+    storage_server::Program::open(
+        Path::new(env!("CARGO_BIN_EXE_evoserve")),
+        vec!["--log-level".into(), "warn".into(), "storage-server".into()],
+    )
+    .unwrap()
+}
+
+/// An engine serving the released Qwen3-30B-A3B with its attention on GPU 0 and its routed
+/// experts on a dedicated expert group on GPU 1, the two ranks members of one expert union, ends
+/// in order when it is shut down: the workers release the union's exchange transport, whose
+/// package opens an NCCL communicator over the members (`deepep`, the selection of the
+/// `expert_exchange` keys), so none of the NCCL shared memory the serving process mapped is left
+/// in `/dev/shm` (`docs/architecture.md`, the orderly close).
+#[test]
+#[ignore = "needs GPUs 0 and 1 and the released Qwen3-30B-A3B"]
+fn an_engine_of_a_dedicated_expert_group_releases_its_exchange_when_it_shuts_down() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = StorageServer::with_transfer_server(transfer_program());
+    let launch = dedicated_experts(directory.path());
 
     // The process interface and the claim stay open until the engine exits, as its daemon's do.
     let Daemon {
