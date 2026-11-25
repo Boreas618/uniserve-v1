@@ -2396,15 +2396,17 @@ impl Scheduler {
         if freed >= needed {
             return;
         }
-        // Every running request of the group can give way: one with a step in flight is
+        // Every running request of the group can give way, the short one too unless it runs
+        // alone there (its own pages are all it would free): one with a step in flight is
         // preempted once that step ends ([`Scheduler::preempt_yielding`]).
+        let alone = self.groups.get(index).is_some_and(|group| group.held <= 1);
         let preempted_now = self.serving.preempted();
         let mut lent: Vec<(RequestId, usize)> = self
             .homes
             .iter()
             .filter(|(request, home)| {
                 **home == index
-                    && **request != id
+                    && !(alone && **request == id)
                     && !self.yielding.contains(request)
                     && !preempted_now.contains(&request.0)
                     && self.serving.view(request.0).is_some()
@@ -2431,7 +2433,6 @@ impl Scheduler {
             .collect();
         // Alone on its group, a request no cached block can give way to has the whole cache:
         // it ends there rather than wait for room nothing will free.
-        let alone = self.groups.get(index).is_some_and(|group| group.held <= 1);
         if lent.is_empty() && blocks.is_empty() {
             if alone && decoding {
                 self.end_at_capacity(id);
@@ -2479,7 +2480,8 @@ impl Scheduler {
                             self.yielding.insert(request);
                             yielding = true;
                         }
-                        freed += blocks;
+                        // The short request giving way itself needs no room any more.
+                        freed = if request == id { needed } else { freed + blocks };
                     }
                 }
             }

@@ -162,3 +162,42 @@ fn requests_of_one_prefix_served_in_turn_reclaim_what_the_earlier_ones_left() {
         );
     }
 }
+
+/// Two requests that each fit the arena alone but not together, of which the later arrival,
+/// whose longer prompt reaches its blocks first, is the one short: the schedule names the latest
+/// arrival to give way, which is the short request itself, and the earlier one runs on. The
+/// later one is preempted, resumed once there is room and computes the rest of its record again;
+/// each is sent every token of its budget once.
+#[test]
+fn the_short_request_gives_way_itself_when_the_schedule_names_it() {
+    // Eight blocks of four positions; the requests reach 5 + 20 and 7 + 20 positions.
+    let mut harness = Deployment::tokens().kv_units(8).build();
+    let first = token(1, 5, 20);
+    let mut second = token(2, 7, 20);
+    second.prompt_token_ids = (101..=107).collect();
+    let ids = [harness.submit(first), harness.submit(second)];
+    harness.settle(800);
+
+    for id in ids {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(id).len(), 20);
+    }
+    // A request that computes its record again after it decoded was preempted.
+    let restarted: Vec<_> = ids
+        .into_iter()
+        .filter(|id| {
+            let functions: Vec<String> = harness
+                .batches_of(*id)
+                .iter()
+                .map(|batch| batch.function.to_string())
+                .collect();
+            let first_decode = functions.iter().position(|function| function == "decode");
+            first_decode.is_some_and(|first| functions[first..].iter().any(|f| f == "prefill"))
+        })
+        .collect();
+    assert_eq!(restarted, [ids[1]], "the latest arrival gave way");
+}
