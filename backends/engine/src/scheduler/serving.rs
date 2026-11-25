@@ -1713,6 +1713,16 @@ impl Scheduler {
         }
     }
 
+    /// Asks the pool again to evict the blocks it kept ([`Scheduler::kept`]); a key still
+    /// retained is kept again and waits for the next completed batch.
+    fn evict_kept(&mut self) {
+        if self.kept.is_empty() {
+            return;
+        }
+        let keys = std::mem::take(&mut self.kept);
+        self.pair.submit(runtime::Request::Evict { keys });
+    }
+
     /// `Reclaim`: a granted block is evicted under its key.
     fn reclaimed(&mut self, reclaim: &Reclaim) {
         if !reclaim.granted() {
@@ -2220,18 +2230,34 @@ impl Scheduler {
                 }
             }
             (runtime::Request::Evict { keys: asked }, Completion::Evicted { keys }) => {
-                // The machine forgot every key it granted; a key the pool kept (a page of its
-                // block still held, or no copy cached) keeps its pages out of every grow.
-                if keys.len() < asked.len() {
-                    let kept: Vec<_> = asked.iter().filter(|key| !keys.contains(key)).collect();
-                    tracing::warn!(
-                        asked = asked.len(),
-                        evicted = keys.len(),
-                        ?kept,
-                        "the buffer pool kept blocks the machine gave up"
-                    );
-                }
+                // The machine forgot every key it granted. A key the pool kept is still retained
+                // by a release that waits for the batches it was stamped behind: it is evicted
+                // again once they complete, so that its pages return to the grows.
+                let kept: Vec<storage::Key> = asked
+                    .iter()
+                    .filter(|key| !keys.contains(key))
+                    .copied()
+                    .collect();
                 self.count_evicted(keys.len());
+                if !kept.is_empty() {
+                    self.kept.extend(kept);
+                    let idle = self.groups.iter().all(|group| group.in_flight == 0);
+                    if idle && !self.kept_asked_idle {
+                        // Nothing is in flight: every stamp a release waits for has completed,
+                        // and the pool reads the groups' completed words before the requests of
+                        // its next turn, so the eviction asked again finds the releases done.
+                        self.kept_asked_idle = true;
+                        self.evict_kept();
+                    } else if idle {
+                        // Kept again with every release retired: something other than a release
+                        // holds the block, and asking again changes nothing.
+                        let kept = std::mem::take(&mut self.kept);
+                        tracing::warn!(
+                            ?kept,
+                            "the buffer pool kept blocks the machine gave up with nothing in flight"
+                        );
+                    }
+                }
             }
             (runtime::Request::Resize { arena, .. }, Completion::Resized { bytes }) => {
                 self.allocator.resized(*arena, bytes);
@@ -2646,6 +2672,9 @@ impl Scheduler {
             group.in_flight = group.in_flight.saturating_sub(1);
             self.submit_queued(index);
         }
+        // A batch that completed may be the stamp a kept block's release waited for.
+        self.kept_asked_idle = false;
+        self.evict_kept();
         let Some((key, positions)) = self.batches.remove(&batch.id) else {
             return;
         };
