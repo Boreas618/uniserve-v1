@@ -498,19 +498,19 @@ fn a_store_reads_no_block_of_another_layout_s_region() {
     assert_eq!(from, vec![page(unit)]);
 }
 
-/// A `Listing` states a group as holding a key's device copy only when the group may pin it: in
-/// the group's own region, valid in the memory the group reads it in. Two epochs of different
-/// layouts on one device each keep blocks in a region of their own, valid in the same memory;
-/// neither session's listing states the other's block as a device copy of its groups, which
-/// could neither pin it nor evict it by their orders.
+/// A `Listing` states a group as holding a key's device copy when the group may pin it: valid in
+/// the memory the group reads it in and visible to its session. A context class's pages lie in
+/// arenas that one mapping of the device addresses, so a block another epoch wrote in its own
+/// arena of the same memory is a device copy of the group's as well: each session's listing
+/// states both blocks as held by its group.
 #[test]
-fn a_listing_states_no_group_holding_a_block_of_another_layout_s_region() {
+fn a_listing_states_a_group_holding_a_block_of_another_epoch_s_arena_on_its_memory() {
     let mut fixture = Fixture::new();
     fixture.cached(1, 7);
-    // The other layout's KV arena, over a memory space of its own on the same device.
+    // The other epoch's KV arena, a range of its own on the same device.
     fixture.pool.grant(8, 0, 1 << 20);
     let other = fixture.pool.open_region(
-        "units of another layout",
+        "units of another epoch",
         Medium::Device,
         8,
         (PAGE, PAGE),
@@ -557,20 +557,20 @@ fn a_listing_states_no_group_holding_a_block_of_another_layout_s_region() {
     let committed = numbers.last().copied().unwrap();
     assert_eq!(fixture.response(committed), Some(Completion::Committed));
 
-    // Each session lists its own block as held by its group and the other's as no device copy:
-    // with no host copy, not at all.
+    // Each session lists both blocks as held by its group on that memory.
     let held = |listing: Vec<(Key, u8, u16, u8, Groups, Groups)>| -> Vec<(Key, u8, Groups)> {
         let listed = listing.into_iter();
         listed
             .map(|(key, _, _, tiers, held, _)| (key, tiers, held))
             .collect()
     };
-    assert_eq!(held(fixture.listing()), [(key(7), 1, PREFILL.bit())]);
+    let both = [(key(7), 1, PREFILL.bit()), (key(8), 1, PREFILL.bit())];
+    assert_eq!(held(fixture.listing()), both);
     let listed = fixture.submit(queue, Request::List);
     let Some(Completion::Listing { keys }) = fixture.response(listed) else {
         panic!("no listing")
     };
-    assert_eq!(held(keys), [(key(8), 1, 1)]);
+    assert_eq!(held(keys), both);
 }
 
 #[test]
