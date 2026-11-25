@@ -121,3 +121,37 @@ fn a_sliding_window_gives_up_its_blocks_behind_the_window_and_never_one_a_later_
         }
     }
 }
+
+/// A model with a recurrent state holds, beside its appended blocks, the state's live page and,
+/// for a request that writes the cache, the checkpoint after each whole block its positions
+/// cross, which its commits snapshot. A prompt whose pages with those checkpoints outnumber the
+/// arena's units is refused its pages before it computes anything, while a request of the same
+/// prompt that writes nothing takes no checkpoint and runs (SD §3.4 "Recurrent-state
+/// checkpoints", §4.3 "Writing").
+#[test]
+fn a_recurrent_state_s_checkpoints_count_toward_the_pages_a_prompt_needs() {
+    // Five blocks of prompt and one live page fit ten units; with five checkpoints they do not.
+    let recurrent = [
+        (ContextPolicy::append(), BLOCK),
+        (ContextPolicy::overwrite(), BLOCK),
+    ];
+    let mut harness = Deployment::tokens().cache(&recurrent).kv_units(10).build();
+    let refused = harness.submit(token(1, 5 * BLOCK, 2));
+    harness.settle(50);
+    assert!(
+        harness.finished_with(refused, FinishReason::Error),
+        "{:?}",
+        harness.events(refused)
+    );
+    assert!(harness.batches_of(refused).is_empty());
+
+    let mut unwritten = token(2, 5 * BLOCK, 2);
+    unwritten.cache.write = false;
+    let unwritten = harness.submit(unwritten);
+    harness.settle(100);
+    assert!(
+        harness.finished_with(unwritten, FinishReason::MaxTokens),
+        "{:?}",
+        harness.events(unwritten)
+    );
+}
