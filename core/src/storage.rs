@@ -857,11 +857,13 @@ pub enum Request {
     /// The step of group `group` whose batch `stamp` writes the pages it needs: each item is an
     /// owner and its reaches, each a context class and the position after the last one the step
     /// needs placed in it (the contexts of one model reach different positions: one that reads
-    /// ahead of the step's tokens reaches past the others). The pool asks the queue pair's
-    /// allocator for the pages of the blocks they reach that the owner does not hold, each item's
-    /// placed whole or not at all, and responds to each item with `Place`, or with `Shortage`
-    /// once the allocator found no room after migrating. A context class an item names no reach
-    /// of grows no block.
+    /// ahead of the step's tokens reaches past the others). The reach of an overwritten class
+    /// names instead the checkpoint the step writes, the state after that many blocks at that
+    /// position of the class's table, or 0 for none; its live page (position 0) is placed with
+    /// it. The pool asks the queue pair's allocator for the pages of the blocks they reach that
+    /// the owner does not hold, each item's placed whole or not at all, and responds to each item
+    /// with `Place`, or with `Shortage` once the allocator found no room after migrating. A
+    /// context class an item names no reach of grows no block.
     // NAME-PENDING: `Grow`; `AllocExtend` (SGLang `TokenToKVPoolAllocator.alloc_extend`), `AppendSlots` (vLLM v0 `BlockSpaceManager.append_slots`).
     // NAME-PENDING: reach `(class, through)`; `ExtendRange` (SGLang `extend_seq_lens` per request), `Reservation` (Linux hugetlb `struct resv_map`).
     Grow {
@@ -968,8 +970,8 @@ pub enum Completion {
         held: Option<Vec<Page>>,
     },
     /// The pages of a `Grow` item: every block of each context class up to the position the item
-    /// reaches in it is placed, `through` is the furthest of those positions, and `blocks` states
-    /// the new blocks as `(class, position, pages)`.
+    /// reaches in it is placed, `through` is the furthest of the positions its appended classes
+    /// reach, and `blocks` states the new blocks as `(class, position, pages)`.
     // NAME-PENDING: `Place`; `Map` (L4 `map` operation, Liedtke 1995; seL4 `seL4_ARM_Page_Map`).
     Place {
         owner: OwnerId,

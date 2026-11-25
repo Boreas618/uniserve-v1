@@ -224,8 +224,9 @@ fn reach_of(reaches: &[(u8, u32)], class: u8) -> (res: Option<u32>)
     None
 }
 
-/// The furthest position a `Grow` item reaches in any of its classes, 0 when it reaches none.
-fn reaches_top(reaches: &Vec<(u8, u32)>) -> u32 {
+/// The furthest position a `Grow` item reaches in any of its appended classes, 0 when it reaches
+/// none. An overwritten class's reach names a checkpoint, not a position of the request.
+fn reaches_top(shapes: &Vec<Shape>, reaches: &Vec<(u8, u32)>) -> u32 {
     let mut top: u32 = 0;
     let mut i: usize = 0;
     while i < reaches.len()
@@ -233,7 +234,22 @@ fn reaches_top(reaches: &Vec<(u8, u32)>) -> u32 {
             0 <= i <= reaches@.len(),
         decreases reaches@.len() - i,
     {
-        if reaches[i].1 > top {
+        let mut appends = false;
+        let mut s: usize = 0;
+        while s < shapes.len()
+            invariant
+                0 <= s <= shapes@.len(),
+                i < reaches@.len(),
+            decreases shapes@.len() - s,
+        {
+            if shapes[s].class == reaches[i].0 {
+                if let Context::Appended { .. } = shapes[s].context {
+                    appends = true;
+                }
+            }
+            s = s + 1;
+        }
+        if appends && reaches[i].1 > top {
             top = reaches[i].1;
         }
         i = i + 1;
@@ -294,6 +310,16 @@ fn appended(last: Option<u32>, positions: u32, through: u32) -> (u64, u64) {
     }
     let need = (through as u64 + positions as u64 - 1) / (positions as u64);
     (held, need)
+}
+
+/// The pages an overwritten context lacks for a `Grow` reach `checkpoint`, as
+/// `(live, checkpoint)`: its live page (position 0) when the owner holds none, and the checkpoint
+/// `checkpoint` (the state after that many blocks, which the step writes as it crosses their end)
+/// when it is not 0 and the owner holds none there.
+fn overwritten(table: &Vec<(u32, Held)>, checkpoint: u32) -> (bool, bool) {
+    let live = table_get(table, 0).is_none();
+    let saved = checkpoint > 0 && table_get(table, checkpoint).is_none();
+    (live, saved)
 }
 
 /// The bytes of one block of `pages`, saturating.
@@ -901,8 +927,10 @@ impl BufferPool {
     /// item's owner must be attached to the group and settled, and need no more bytes than its
     /// arena holds; then each item becomes one page set of the blocks its owner does not hold up
     /// to its positions (an appended context's blocks past the last it holds, an overwritten
-    /// context's one block), asked of the queue pair's ledger in item order, each placed whole or
-    /// not at all. An item that needs no block is placed at once.
+    /// context's live page and the checkpoint its reach names), asked of the queue pair's ledger
+    /// in item order, each placed whole or not at all. An item that needs no block is placed at
+    /// once. A checkpoint is a required page of its set like any other: the step writes it, and
+    /// its `Commit` then finds it.
     pub(crate) fn grow(
         &mut self,
         queue: QueueId,
@@ -957,34 +985,45 @@ impl BufferPool {
             {
                 let shape = &shapes[s];
                 let reach = reach_of(reaches, shape.class);
-                let (held, need) = if reach.is_none() {
-                    (0, 0)
-                } else if (shape.class as usize) < self.owners.val_at(oidx).tables.len() {
-                    let through = match reach { Some(t) => t, None => 0 };
-                    let table = &self.owners.val_at(oidx).tables[shape.class as usize];
-                    match shape.context {
-                        Context::Appended { positions } => appended(last_position(table), positions, through),
-                        Context::Overwritten => {
-                            if table_get(table, 0).is_some() { (0, 0) } else { (0, 1) }
+                let through = match reach { Some(t) => t, None => 0 };
+                let tabled = (shape.class as usize) < self.owners.val_at(oidx).tables.len();
+                match shape.context {
+                    Context::Appended { positions } => {
+                        let (held, need) = if reach.is_some() && tabled {
+                            let table = &self.owners.val_at(oidx).tables[shape.class as usize];
+                            appended(last_position(table), positions, through)
+                        } else {
+                            (0, 0)
+                        };
+                        let bytes = block_bytes(&shape.pages);
+                        let fits = if bytes > 0 { self.arena_bytes(shape.region) / bytes } else { u64::MAX };
+                        if need > held && need - held > fits {
+                            return Err(Cause::Size);
                         }
-                    }
-                } else {
-                    (0, 0)
-                };
-                if let Context::Appended { .. } = shape.context {
-                    let bytes = block_bytes(&shape.pages);
-                    let fits = if bytes > 0 { self.arena_bytes(shape.region) / bytes } else { u64::MAX };
-                    if need > held && need - held > fits {
-                        return Err(Cause::Size);
-                    }
-                }
-                // A position a copy writes for is not grown into (R1).
-                if need > held {
-                    if need > u32::MAX as u64
-                        || !self.free_positions(client, owner, shape.class, held as u32, (need - held) as u32)
-                    {
-                        return Err(Cause::Position);
-                    }
+                        // A position a copy writes for is not grown into (R1).
+                        if need > held {
+                            if need > u32::MAX as u64
+                                || !self.free_positions(client, owner, shape.class, held as u32, (need - held) as u32)
+                            {
+                                return Err(Cause::Position);
+                            }
+                        }
+                    },
+                    Context::Overwritten => {
+                        let (live, saved) = if reach.is_some() && tabled {
+                            overwritten(&self.owners.val_at(oidx).tables[shape.class as usize], through)
+                        } else {
+                            (false, false)
+                        };
+                        // Neither the live page nor the checkpoint is grown into where a copy
+                        // writes (R1).
+                        if live && !self.free_positions(client, owner, shape.class, 0, 1) {
+                            return Err(Cause::Position);
+                        }
+                        if saved && !self.free_positions(client, owner, shape.class, through, 1) {
+                            return Err(Cause::Position);
+                        }
+                    },
                 }
                 s = s + 1;
             }
@@ -1003,7 +1042,7 @@ impl BufferPool {
             decreases items@.len() - i,
         {
             let owner = items[i].0;
-            let through = reaches_top(&items[i].1);
+            let through = reaches_top(&shapes, &items[i].1);
             let set = self.next_set;
             self.next_set = if self.next_set < usize::MAX { self.next_set + 1 } else { 0 };
             let blocks = self.grow_item(queue, owner, group, &shapes, set, &items[i].1, &mut demands);
@@ -1027,7 +1066,8 @@ impl BufferPool {
     /// The blocks one `Grow` item makes for `owner`, in each context class up to the position the
     /// item reaches in it (none in a class it names no reach of), each listed private in the
     /// owner's table and held by the placement too; their demands are appended to `demands` as
-    /// page set `set`.
+    /// page set `set`. An overwritten class grows its live page and the checkpoint its reach
+    /// names, each only where the owner holds none.
     fn grow_item(
         &mut self,
         queue: QueueId,
@@ -1061,73 +1101,110 @@ impl BufferPool {
         {
             let shape = &shapes[s];
             let class = shape.class;
-            let region = shape.region;
-            let pages = &shape.pages;
             let oidx = match self.owners_find(client, owner) {
                 Some(i) => i,
                 None => return blocks,
             };
             let reach = reach_of(reaches.as_slice(), class);
             let through = match reach { Some(t) => t, None => 0 };
-            let (first, end) = if reach.is_none() {
-                (0, 0)
-            } else if (class as usize) < self.owners.val_at(oidx).tables.len() {
-                let table = &self.owners.val_at(oidx).tables[class as usize];
-                match shape.context {
-                    Context::Appended { positions } => appended(last_position(table), positions, through),
-                    Context::Overwritten => {
-                        if table_get(table, 0).is_some() { (0, 0) } else { (0, 1) }
+            let tabled = (class as usize) < self.owners.val_at(oidx).tables.len();
+            let valid = Validity::In(self.lies_in(shape.region, memory));
+            match shape.context {
+                Context::Appended { positions } => {
+                    let (first, end) = if reach.is_some() && tabled {
+                        appended(last_position(&self.owners.val_at(oidx).tables[class as usize]), positions, through)
+                    } else {
+                        (0, 0)
+                    };
+                    let mut position = first;
+                    while position < end && position <= u32::MAX as u64
+                        invariant
+                            self.inv(),
+                            keeps_outputs(*old(self), *self),
+                            self.now == old(self).now,
+                            self.regions@.len() == old(self).regions@.len(),
+                        decreases end - position,
+                    {
+                        self.grow_block(client, owner, shape, set, through, valid, position as u32, demands, &mut blocks);
+                        position = position + 1;
                     }
-                }
-            } else {
-                (0, 0)
-            };
-            let valid = Validity::In(self.lies_in(region, memory));
-            let mut position = first;
-            while position < end && position <= u32::MAX as u64
-                invariant
-                    self.inv(),
-                    keeps_outputs(*old(self), *self),
-                    self.now == old(self).now,
-                    self.regions@.len() == old(self).regions@.len(),
-                decreases end - position,
-            {
-                let paged = Paged { ledger: shape.ledger, arena: region, set, pages: Vec::new() };
-                // The owner's table and the placement each hold the block.
-                let bid = self.alloc_paged_block(class, valid, paged);
-                if let Some(oidx) = self.owners_find(client, owner) {
-                    let mut found = super::Owner { group: GroupId(0), slot: 0, tables: Vec::new(), moving: false };
-                    self.owners.swap_val(oidx, &mut found);
-                    if (class as usize) < found.tables.len() {
-                        let _ = table_insert(&mut found.tables[class as usize], position as u32, Held::Private(bid));
+                },
+                Context::Overwritten => {
+                    let (live, saved) = if reach.is_some() && tabled {
+                        overwritten(&self.owners.val_at(oidx).tables[class as usize], through)
+                    } else {
+                        (false, false)
+                    };
+                    if live {
+                        self.grow_block(client, owner, shape, set, through, valid, 0, demands, &mut blocks);
                     }
-                    self.owners.swap_val(oidx, &mut found);
-                }
-                let mut k: usize = 0;
-                while k < pages.len()
-                    invariant
-                        0 <= k <= pages@.len(),
-                    decreases pages@.len() - k,
-                {
-                    demands.push(arena::Demand {
-                        block: set,
-                        owner,
-                        context: class as u32,
-                        position: through,
-                        arena: region as u32,
-                        bytes: pages[k].0,
-                        align: pages[k].1,
-                        optional: false,
-                        copy_of: None,
-                    });
-                    k = k + 1;
-                }
-                blocks.push((bid, class, position as u32, pages.len() as u32));
-                position = position + 1;
+                    if saved {
+                        self.grow_block(client, owner, shape, set, through, valid, through, demands, &mut blocks);
+                    }
+                },
             }
             s = s + 1;
         }
         blocks
+    }
+
+    /// One block of a `Grow` item: a block of `shape`'s class at `position` of the owner's table,
+    /// private to the owner and held by the placement too, whose page demands are appended to
+    /// `demands` as page set `set` (the item reaching `through` in the class) and which is listed
+    /// in `blocks` with its class, position and number of pages.
+    fn grow_block(
+        &mut self,
+        client: ClientId,
+        owner: OwnerId,
+        shape: &Shape,
+        set: usize,
+        through: u32,
+        valid: Validity,
+        position: u32,
+        demands: &mut Vec<arena::Demand>,
+        blocks: &mut Vec<(BlockId, u8, u32, u32)>,
+    )
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let class = shape.class;
+        let pages = &shape.pages;
+        let paged = Paged { ledger: shape.ledger, arena: shape.region, set, pages: Vec::new() };
+        // The owner's table and the placement each hold the block.
+        let bid = self.alloc_paged_block(class, valid, paged);
+        if let Some(oidx) = self.owners_find(client, owner) {
+            let mut found = super::Owner { group: GroupId(0), slot: 0, tables: Vec::new(), moving: false };
+            self.owners.swap_val(oidx, &mut found);
+            if (class as usize) < found.tables.len() {
+                let _ = table_insert(&mut found.tables[class as usize], position, Held::Private(bid));
+            }
+            self.owners.swap_val(oidx, &mut found);
+        }
+        let mut k: usize = 0;
+        while k < pages.len()
+            invariant
+                0 <= k <= pages@.len(),
+            decreases pages@.len() - k,
+        {
+            demands.push(arena::Demand {
+                block: set,
+                owner,
+                context: class as u32,
+                position: through,
+                arena: shape.region as u32,
+                bytes: pages[k].0,
+                align: pages[k].1,
+                optional: false,
+                copy_of: None,
+            });
+            k = k + 1;
+        }
+        blocks.push((bid, class, position, pages.len() as u32));
     }
 
     /// The ledger that holds arena region `region`, if any.
