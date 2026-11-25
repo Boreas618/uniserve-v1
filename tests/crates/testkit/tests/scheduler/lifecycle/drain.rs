@@ -1,21 +1,15 @@
 //! Drain (SD §8.1): leaving the engine (SD §3.8). A drain admits nothing; the requests that wait
 //! leave at once as migratable, and those that run end by themselves or leave as migratable at
-//! the deadline, a video request at a step boundary; the daemon resubmits a migrated request with
-//! what it generated, and it continues its budget and its usage from the blocks it committed.
-//! With `shrink` (a drain to an epoch of another layout), the scheduler gives its device memory
-//! back by `Resize` as requests end, installing the whole of its eviction order, reports each
-//! `Resized` as `Output::Shrunk`, and responds to the drain once no request remains and every device
-//! region responded to a `Resize` taken after the last `Detach`.
+//! the deadline; the daemon resubmits a migrated request with what it generated, and it continues
+//! its budget and its usage from the blocks it committed.
 //!
 //! A drain's reply is the engine's signal that the epoch is drained; after it the scheduler forms
 //! no batch until `Resume`. Every step of every case checks the scheduler's side of A1 to A4.
 
-use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use engine::batch::cache::ContextPolicy;
 use engine::batch::{Batch, ErrorCode};
-use engine::scheduler::{Message, Output};
+use engine::scheduler::Message;
 use proto::request::{Event, FinishReason, GenerationRequest, MigrationCause, RequestId};
 use storage::Key;
 use storage::runtime::{Completion, Request};
@@ -63,7 +57,7 @@ fn waiting_requests_leave_at_once_and_running_ones_at_the_deadline() {
     assert!(harness.events(waiting).is_empty(), "one slot: it waits");
 
     let deadline = Instant::now() + Duration::from_millis(300);
-    let replied = harness.drain(deadline, false);
+    let replied = harness.drain(deadline);
     let events = harness.events(waiting);
     assert!(events.len() == 1 && drained(events.first()), "{events:?}");
 
@@ -112,7 +106,7 @@ fn requests_that_end_before_the_deadline_end_on_this_engine() {
         ids.iter().all(|id| !harness.tokens(*id).is_empty())
     });
 
-    let replied = harness.drain(Instant::now() + Duration::from_secs(60), false);
+    let replied = harness.drain(Instant::now() + Duration::from_secs(60));
     for _ in 0..100 {
         if ids.iter().all(|id| harness.terminal(*id).is_some()) {
             break;
@@ -142,22 +136,21 @@ fn requests_that_end_before_the_deadline_end_on_this_engine() {
 /// The tokens a migrated request may generate in all.
 const BUDGET: usize = 12;
 
-/// Request 1 of a prompt of `prompt` tokens, under stop strings, which the daemon's decoder has
-/// passed nothing of: it runs until its group's queue depth of outputs (two) waits for the
-/// decoder, with no call in flight; a drain then ends it at once as migratable, its blocks holding
-/// the prompt and its first generated token. Returns the request and the tokens it generated,
-/// with admission open again (`Resume`).
+/// Request 1 of a prompt of `prompt` tokens runs until it was sent two tokens; a drain whose
+/// deadline has passed then ends it as migratable, its blocks holding the prompt and its first
+/// generated token. Returns the request and the tokens it generated, with admission open again
+/// (`Resume`).
 fn migrated(harness: &mut Harness, prompt: u32) -> (GenerationRequest, Vec<u32>) {
     let request = token(1, prompt, BUDGET);
     let id = harness.submit(request.clone());
     harness.run_until(20, |harness| harness.tokens(id).len() >= 2);
 
-    let replied = harness.drain(Instant::now(), false);
+    let replied = harness.drain(Instant::now());
     assert!(replied_within(harness, &replied, 10));
     assert!(drained(harness.events(id).last()));
     let generated = harness.tokens(id);
 
-    // Its tails' `Commit`s and its `Detach` reach the buffer pool once the workers stamped them.
+    // Its `Detach` reaches the buffer pool once the workers stamped it.
     harness.run_until(10, |harness| {
         let taken = harness.taken();
         taken
@@ -186,8 +179,7 @@ fn resubmitted(
 }
 
 /// The resumed request `id` was not charged its generated tokens again, and its usage counts its
-/// original prompt and every token of both lives; its first call, a decode of the last token its
-/// first life generated, wrote `positions`.
+/// original prompt and every token of both lives; its first prefill wrote `positions`.
 fn continued(harness: &Harness, id: RequestId, prompt: u32, batches: &[Batch], positions: &[i32]) {
     let Some(Event::Finished {
         reason,
@@ -210,26 +202,22 @@ fn continued(harness: &Harness, id: RequestId, prompt: u32, batches: &[Batch], p
         "it generates what its budget had left"
     );
 
-    let first = batches
+    let prefill = batches
         .iter()
-        .find(|batch| {
-            (batch.function == "prefill" || batch.function == "decode")
-                && batch.requests.contains(&id)
-        })
+        .find(|batch| batch.function == "prefill" && batch.requests.contains(&id))
         .unwrap();
-    assert_eq!(first.function, "decode");
-    assert_eq!(first.columns.rows.cache_positions, positions);
+    assert_eq!(prefill.columns.rows.cache_positions, positions);
 }
 
 /// A request that leaves as migratable is resubmitted by the daemon with the tokens it generated:
 /// it is not charged them again, its usage counts the original prompt and every token of both
 /// lives, and it reuses the blocks it committed, those of its generated tokens included, so that
-/// its first call is a decode of the last token of its context, as its first life would have
-/// computed it (SD §3.6, §4.4 "The hit", §7.2 "A resumed token request"). Its blocks end at a block boundary: it pins them all.
+/// its prefill computes only the last token of its context (SD §3.6, §4.4 "The hit", §7.2 "A
+/// resumed token request"). Its blocks end at a block boundary: it pins them all.
 #[test]
 fn a_migrated_request_continues_its_budget_and_usage_from_its_committed_blocks() {
     // A prompt of seven tokens and one generated token written: two full blocks. The resubmitted
-    // context is nine tokens, whose last its first decode computes.
+    // context is nine tokens, whose last its prefill computes.
     let mut harness = Deployment::tokens().build();
     let (request, generated) = migrated(&mut harness, 7);
     let id = request.request_id;
@@ -245,262 +233,6 @@ fn a_migrated_request_continues_its_budget_and_usage_from_its_committed_blocks()
         });
     assert_eq!(pinned, Some((2, 2)), "its admission pins its two blocks");
     continued(&harness, id, 7, &batches, &[8]);
-}
-
-/// A migrated request whose blocks end inside a block commits that partial block under its tail
-/// key with the tokens it holds, and the resubmitted request clones it, so that its first call
-/// is a decode of the last token of its context (SD §3.7 `free`, §4.3 "tails", §4.4 "The hit").
-#[test]
-fn a_migrated_request_clones_its_committed_tail_and_continues_from_it() {
-    // A prompt of six tokens and one generated token written: one full block and three tokens.
-    // The resubmitted context is eight tokens, whose last its first decode computes.
-    let mut harness = Deployment::tokens().build();
-    let (request, generated) = migrated(&mut harness, 6);
-    let id = request.request_id;
-    let tails: Vec<(u32, u16)> = harness
-        .taken()
-        .into_iter()
-        .filter_map(|request| match request {
-            Request::Commit { at, tokens, .. } if u32::from(tokens) < BLOCK => Some((at, tokens)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        tails,
-        [(1, 3)],
-        "its partial last block is committed under its tail key"
-    );
-
-    let batches = resubmitted(&mut harness, request, generated);
-    let cloned = harness.responses().into_iter().any(|response| {
-        matches!(
-            response,
-            (Request::Finish { ok: true, .. }, Completion::Cloned)
-        )
-    });
-    assert!(cloned, "its admission clones its tail");
-    continued(&harness, id, 6, &batches, &[7]);
-}
-
-/// The committed keys whose `Commit` the buffer pool responded to with `Committed`.
-fn committed(harness: &Harness) -> HashSet<Key> {
-    let responses = harness.responses().into_iter();
-    responses
-        .filter_map(|response| match response {
-            (Request::Commit { key, .. }, Completion::Committed) => Some(key),
-            _ => None,
-        })
-        .collect()
-}
-
-/// A deployment where three requests committed ten full blocks each and ended: thirty blocks no
-/// request holds, more than the head of the eviction order a step installs (the blocks one step's
-/// tokens can take), and a fourth request running. Returns the committed keys and the running
-/// request.
-fn cached_and_running(harness: &mut Harness) -> (HashSet<Key>, RequestId) {
-    for id in 1..=3 {
-        harness.submit(token(id, 40, 2));
-    }
-    harness.settle(100);
-    let cached = committed(harness);
-    assert_eq!(cached.len(), 30);
-
-    let running = harness.submit(token(4, 6, 30));
-    harness.run_until(20, |harness| !harness.tokens(running).is_empty());
-    (cached, running)
-}
-
-/// The keys of each `Victims` of region `region` among `requests`, in order.
-fn installed(requests: &[Request], region: u8) -> Vec<Vec<Key>> {
-    let victims = requests.iter().filter_map(|request| match request {
-        Request::Victims { region: of, keys } if *of == region => Some(keys.clone()),
-        _ => None,
-    });
-    victims.collect()
-}
-
-/// Steps until the drain is responded to; returns how many completions the buffer pool had written
-/// by then.
-///
-/// # Panics
-///
-/// When the drain is not responded to within 200 steps.
-fn responded_after(harness: &mut Harness, replied: &crossbeam_channel::Receiver<()>) -> usize {
-    for _ in 0..200 {
-        harness.step();
-        if replied.try_recv().is_ok() {
-            return harness.pool.completions().len();
-        }
-    }
-    panic!("the drain was not responded to: {}", harness.summary());
-}
-
-/// A drain to an epoch of another layout gives the device memory back as requests end (SD §3.8
-/// "A drain to an epoch of another layout"): the whole eviction order is installed and the shrink
-/// evicts it; each device region is asked to keep only what live requests hold, and again after
-/// the running request's `Detach`; every `Resized` is reported as `Output::Shrunk` with the units
-/// the region reached; and the drain is responded to once no request remains and every device region
-/// responded to a `Resize` taken after the last `Detach`, by which time each region holds nothing.
-#[test]
-fn a_shrinking_drain_gives_the_device_memory_back_as_requests_end() {
-    let mut harness = Deployment::tokens().build();
-    let regions = ["kv-0", "slots-0", "buffers"].map(|name| harness.region(name));
-    let kv = regions[0];
-    let (cached, running) = cached_and_running(&mut harness);
-    let heads = installed(&harness.taken(), kv);
-    assert!(
-        heads.iter().all(|keys| keys.len() < cached.len()),
-        "a step installs the head of the order"
-    );
-
-    // At its deadline the running request leaves once its call in flight returned.
-    let from = harness.taken().len();
-    let replied = harness.drain(Instant::now(), true);
-    let responded_at = responded_after(&mut harness, &replied);
-    assert!(drained(harness.events(running).last()));
-
-    // The whole order was installed, and the shrink evicted it.
-    let whole = installed(&harness.taken()[from..], kv)
-        .into_iter()
-        .any(|keys| cached.iter().all(|key| keys.contains(key)));
-    assert!(
-        whole,
-        "the whole order is installed while the drain shrinks"
-    );
-    let evicted: HashSet<Key> = harness
-        .responses()
-        .into_iter()
-        .filter_map(|response| match response {
-            (Request::Resize { .. }, Completion::Resized { evicted, .. }) => Some(evicted),
-            _ => None,
-        })
-        .flatten()
-        .collect();
-    assert!(cached.is_subset(&evicted), "the shrink evicts the order");
-
-    // Every `Resized` is reported, with the units the region reached.
-    let resized: Vec<(u8, u32)> = harness
-        .responses()
-        .into_iter()
-        .filter_map(|response| match response {
-            (Request::Resize { region, .. }, Completion::Resized { units, .. }) => {
-                Some((region, units))
-            }
-            _ => None,
-        })
-        .collect();
-    let shrunk: Vec<(u8, u32)> = harness
-        .outputs()
-        .iter()
-        .filter_map(|output| match output {
-            Output::Shrunk(region, units) => Some((*region, *units)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(shrunk, resized);
-    for region in regions {
-        let last = shrunk.iter().rev().find(|(of, _)| *of == region);
-        assert_eq!(
-            last,
-            Some(&(region, 0)),
-            "region {region} gives back everything once no request remains"
-        );
-    }
-
-    // The reply waited for a `Resize` of every device region taken after the last `Detach`, and
-    // for its response.
-    let numbered = harness.pool.requests().to_vec();
-    let last_detach = numbered
-        .iter()
-        .filter(|(_, _, request)| matches!(request, Request::Detach { .. }))
-        .map(|(_, number, _)| number.0)
-        .max()
-        .unwrap();
-    let responded: HashSet<u64> = harness.pool.completions()[..responded_at]
-        .iter()
-        .map(|(_, number, _)| number.0)
-        .collect();
-    for region in regions {
-        let after = numbered.iter().any(|(_, number, request)| {
-            matches!(request, Request::Resize { region: of, .. } if *of == region)
-                && number.0 > last_detach
-                && responded.contains(&number.0)
-        });
-        assert!(
-            after,
-            "region {region} responded no `Resize` taken after the last `Detach` before the reply"
-        );
-    }
-}
-
-/// A request running when a drain to an epoch of another layout begins steps on to its end, as
-/// the shrink gives back only what no live request holds: the serving scheduler keeps stepping its
-/// running requests until they end or the deadline, no request fails for the shrink, and one that
-/// needs units waits for capacity. The drain is responded once it ended.
-#[test]
-fn a_request_running_through_a_shrinking_drain_steps_on_to_its_end() {
-    let mut harness = Deployment::tokens().build();
-    let (_, running) = cached_and_running(&mut harness);
-    let replied = harness.drain(Instant::now() + Duration::from_secs(60), true);
-    responded_after(&mut harness, &replied);
-
-    let Some(Event::Finished {
-        reason,
-        completion_tokens,
-        ..
-    }) = harness.terminal(running)
-    else {
-        panic!("{:?}", harness.events(running));
-    };
-    assert_eq!((reason, completion_tokens), (FinishReason::MaxTokens, 30));
-}
-
-/// A request running through a shrinking drain steps on to its end when the capacity words read
-/// with a `Resized` predate it (SD §3.8): the Storage Server writes a turn's completions before
-/// its capacity words, so a shrink's response can arrive with words that still show free the units
-/// it just took. What the shrink gives back stays within what the region holds beyond the blocks
-/// the running request asked for and those it is still to take.
-#[test]
-fn a_shrinking_drain_keeps_what_a_running_request_takes_when_the_words_predate_its_resized() {
-    // Blocks of sixteen tokens: the running request fills none, and so gives nothing back, while
-    // the first shrink is responded to.
-    const WIDE_BLOCK: u32 = 16;
-    const UNITS: u32 = 256;
-    let mut harness = Deployment::tokens()
-        .cache(&[(ContextPolicy::append(), WIDE_BLOCK)])
-        .kv_units(UNITS)
-        .build();
-    let kv = harness.region("kv-0");
-
-    // One block of prompt and thirty tokens to decode: three blocks at its end and the low
-    // watermark's, of which its admission asks for two.
-    let running = harness.submit(token(1, 6, 30));
-    harness.run_until(20, |harness| !harness.tokens(running).is_empty());
-
-    // The drain asks for the request's four units; the next step writes the `Resize`, and the one
-    // after it takes it, with words that still show free every unit but the request's two.
-    let replied = harness.drain(Instant::now() + Duration::from_secs(60), true);
-    harness.step();
-    harness.pool.set_capacity(kv, Some((UNITS - 2, 0, 0)));
-    harness.step();
-    harness.pool.set_capacity(kv, None);
-    let shrunk = harness.outputs().iter().any(
-        |output| matches!(output, Output::Shrunk(region, units) if *region == kv && *units < UNITS),
-    );
-    assert!(shrunk, "the first shrink was responded to");
-    let generated = harness.tokens(running).len() as u32;
-    assert!(6 + generated < WIDE_BLOCK, "it filled a block: {generated}");
-
-    responded_after(&mut harness, &replied);
-    let Some(Event::Finished {
-        reason,
-        completion_tokens,
-        ..
-    }) = harness.terminal(running)
-    else {
-        panic!("{:?}", harness.events(running));
-    };
-    assert_eq!((reason, completion_tokens), (FinishReason::MaxTokens, 30));
 }
 
 /// The keys of the `Commit`s of request `id`'s owner on the deployment's group the buffer pool
@@ -537,7 +269,7 @@ fn a_drained_request_whose_chunk_failed_commits_nothing_of_it() {
     );
     harness.fail_calls(id, Some((ErrorCode::ResourceError, None)));
 
-    let replied = harness.drain(Instant::now(), false);
+    let replied = harness.drain(Instant::now());
     harness.fake.resume();
     assert!(replied_within(&mut harness, &replied, 10));
     harness.run(10);
@@ -547,38 +279,4 @@ fn a_drained_request_whose_chunk_failed_commits_nothing_of_it() {
         landed,
         "nothing of the failed chunk is committed"
     );
-}
-
-/// A request that continues another epoch's state, under that epoch's seed, leaves as migratable
-/// without committing its tails: its keys name the other epoch's kernels, which did not compute
-/// the blocks it holds here, so no block of it becomes a shared block under such a key. A request
-/// under this epoch's own seeds commits its tails as it leaves
-/// (`a_migrated_request_clones_its_committed_tail_and_continues_from_it`).
-#[test]
-fn a_request_continuing_another_epochs_state_commits_no_tail_as_it_leaves() {
-    let mut harness = Deployment::tokens().build();
-    let mut request = token(1, 6, BUDGET);
-    request.cache.state_seeds = vec![[7; 32]];
-    let id = harness.submit(request);
-    harness.run_until(20, |harness| harness.tokens(id).len() >= 2);
-
-    let replied = harness.drain(Instant::now(), false);
-    assert!(replied_within(&mut harness, &replied, 10));
-    assert!(drained(harness.events(id).last()));
-    harness.run_until(10, |harness| {
-        harness
-            .taken()
-            .iter()
-            .any(|request| matches!(request, Request::Detach { .. }))
-    });
-
-    let committed: Vec<Key> = harness
-        .taken()
-        .into_iter()
-        .filter_map(|request| match request {
-            Request::Commit { key, .. } => Some(key),
-            _ => None,
-        })
-        .collect();
-    assert!(committed.is_empty(), "committed {committed:?}");
 }

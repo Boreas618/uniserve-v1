@@ -175,7 +175,7 @@ fn a_warm_up_request_is_served_with_its_events_dropped() {
     assert_eq!(harness.batches_of(id).len(), batches, "it ended");
 
     // A warm-up request has no terminal event, so the steps end with the request after it.
-    let after = harness.submit(token(id.0 + 1, 10, 3));
+    let after = harness.submit(token(1, 10, 3));
     harness.run_until(100, |harness| {
         harness.terminal(after).is_some() && harness.held() == 0
     });

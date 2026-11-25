@@ -18,6 +18,13 @@
 //! 5. the completions that are due are written, in order, as far as each completion queue has
 //!    room, the rest staying in order for the next turn.
 //!
+//! As the Storage Server does, the pool's questions to a queue pair's allocator and the moves it
+//! asks for are written under request number 0 (`Completion::Ask`, `Completion::Move`), and
+//! their tokens are held until the scheduler's reply (`Request::Answer`, `Request::Moved`)
+//! consumes one: a reply is an input of the pool, never a request it responds to, and a reply
+//! that names no token held for its queue pair is dropped. Places freed reach the allocator as
+//! `Completion::Freed`, under number 0 too.
+//!
 //! The fake executor of each queue pair is told each request the pool takes and each completion
 //! it writes, which is how it checks what the scheduler hands it ([`crate::executor`]).
 //!
@@ -31,7 +38,9 @@ use std::sync::atomic::Ordering;
 
 use storage::runtime::{self, Cause, Completion, GroupId, Open, Opened, Registers, Request};
 use storage::{Key, QueuePair, ServerSettings};
-use storage_server::buffer_pool::{self, BufferPool, ClientId, QueueId};
+use storage_server::buffer_pool::{
+    self, Allocate, BufferPool, ClientId, Input, Migrate, Move, Output, QueueId,
+};
 
 use crate::executor::FakeExecutor;
 
@@ -40,6 +49,12 @@ type Withhold = Box<dyn Fn(&Request, &Completion) -> bool>;
 
 /// Which requests to refuse, and the cause each is refused for.
 type Refuse = Box<dyn Fn(&Request) -> Option<Cause>>;
+
+/// A question the pool asked a queue pair's allocator, held until its answer.
+enum Question {
+    Allocate(Allocate),
+    Migrate(Migrate),
+}
 
 /// A completion produced and not yet written: due at a turn, or withheld until released.
 struct Delayed {
@@ -78,6 +93,11 @@ pub struct InProcessPool {
     /// The keys the remote store holds, with the tokens of each.
     remote: HashMap<Key, u16>,
 
+    /// The tokens of the questions and of the moves no reply consumed yet, by queue pair and
+    /// number.
+    questions: HashMap<(QueueId, u64), Question>,
+    moves: HashMap<(QueueId, u64), Move>,
+
     requests: HashMap<(QueueId, u64), Request>,
     taken: Vec<(QueueId, runtime::RequestId, Request)>,
     written: Vec<(QueueId, runtime::RequestId, Completion)>,
@@ -103,6 +123,8 @@ impl InProcessPool {
             stopped: false,
             fail_tasks: false,
             remote: HashMap::new(),
+            questions: HashMap::new(),
+            moves: HashMap::new(),
             requests: HashMap::new(),
             taken: Vec::new(),
             written: Vec::new(),
@@ -202,6 +224,8 @@ impl InProcessPool {
         self.pool.end(client);
         self.queues.retain(|served| served.queue.0 != client);
         self.delayed.retain(|delayed| delayed.queue.0 != client);
+        self.questions.retain(|(queue, _), _| queue.0 != client);
+        self.moves.retain(|(queue, _), _| queue.0 != client);
         true
     }
 
@@ -259,23 +283,82 @@ impl InProcessPool {
         while let Some((queue, id, completion)) = self.pool.next_completion() {
             self.produced(queue, id, completion);
         }
+        while let Some(output) = self.pool.next_asked() {
+            self.asked(output);
+        }
         self.write();
 
         Ok(())
     }
 
-    /// Takes one request of the queue pair at `index`.
+    /// Takes one request of the queue pair at `index`: a reply consumes the token it names, and
+    /// any other request is the pool's to respond to.
     fn take(&mut self, index: usize, id: runtime::RequestId, request: Request) {
         let served = &self.queues[index];
         served.executor.taken(id, &request);
         self.requests.insert((served.queue, id.0), request.clone());
         self.taken.push((served.queue, id, request.clone()));
-        // A refused request changes nothing.
         let queue = served.queue;
+        if matches!(request, Request::Answer { .. } | Request::Moved { .. }) {
+            return self.reply(queue, request);
+        }
+        // A refused request changes nothing.
         if let Some(cause) = self.refuse.as_ref().and_then(|refuse| refuse(&request)) {
             return self.produced(queue, id, Completion::Refused { cause });
         }
         self.pool.take(queue, id, request);
+    }
+
+    /// A scheduler's reply on `queue`: the pool's input made by consuming the token it names, an
+    /// answer to a question or the end of a move. A reply of no token held is dropped.
+    fn reply(&mut self, queue: QueueId, request: Request) {
+        let input = match request {
+            Request::Answer {
+                question,
+                offsets,
+                moves,
+            } => match self.questions.remove(&(queue, question)) {
+                Some(Question::Allocate(asked)) => asked.answer(offsets),
+                Some(Question::Migrate(asked)) => asked.answer(moves),
+                None => return,
+            },
+            Request::Moved { id, ok, after } => match self.moves.remove(&(queue, id)) {
+                Some(moved) => moved.finished(ok, after),
+                None => return,
+            },
+            _ => return,
+        };
+        if let Input::Answer(answer) = input {
+            self.pool.answered(answer);
+        }
+    }
+
+    /// An output the pool gave for a queue pair's allocator, stated to its scheduler under
+    /// request number 0: a question or a move, whose token is held until its reply, or places
+    /// freed. Values the pool refused of an allocator are its own record.
+    fn asked(&mut self, output: Output) {
+        let (queue, completion) = match output {
+            Output::Allocate(question) => {
+                let (queue, stated) = (question.owner(), question.stated());
+                self.questions
+                    .insert((queue, question.id()), Question::Allocate(question));
+                (queue, stated)
+            }
+            Output::Migrate(question) => {
+                let (queue, stated) = (question.owner(), question.stated());
+                self.questions
+                    .insert((queue, question.id()), Question::Migrate(question));
+                (queue, stated)
+            }
+            Output::Move(moved) => {
+                let (queue, stated) = (moved.owner(), moved.stated());
+                self.moves.insert((queue, moved.id()), moved);
+                (queue, stated)
+            }
+            Output::Freed { queue, pages } => (queue, Completion::Freed { pages }),
+            _ => return,
+        };
+        self.produced(queue, runtime::RequestId(0), completion);
     }
 
     /// Runs a task the pool started to its end: a crossing or an import copies everything, a
@@ -512,7 +595,8 @@ mod tests {
             epoch: 1,
             trial: false,
             regions: vec![
-                region("units", Medium::Device, 64, 1, 8),
+                // An arena region reserves no unit: a page's offset counts from its first byte.
+                region("units", Medium::Device, 64, 0, 8),
                 region("rows a", Medium::Device, 8, 1, 4),
                 region("rows b", Medium::Device, 8, 1, 4),
                 region("host", Medium::Host, 64, 0, 4),
@@ -540,6 +624,12 @@ mod tests {
         opened: Opened,
         messages: Receiver<Message>,
         number: u64,
+        /// The questions the pool asked the allocator (`Completion::Ask`) that the bench has not
+        /// answered, in order.
+        questions: Vec<Completion>,
+        /// The lowest unit [`Bench::ask`] answered a question with: it answers each page with
+        /// the unit below, from the arena's end down.
+        lowest: u64,
     }
 
     fn bench(ring_bytes: usize) -> Bench {
@@ -554,6 +644,8 @@ mod tests {
             opened,
             messages,
             number: 0,
+            questions: Vec::new(),
+            lowest: 8,
         }
     }
 
@@ -567,21 +659,65 @@ mod tests {
             written
         }
 
-        /// Every completion the completion queue holds, in order.
+        /// Every completion the completion queue holds that responds to a request, in order. A
+        /// question to the allocator is kept for the bench to answer, and one that asks for
+        /// nothing is answered at once with nothing, as an allocator does; places freed are the
+        /// allocator's to learn, which the bench keeps no record of.
         fn read(&mut self) -> Vec<(u64, Completion)> {
             let (mut record, mut read) = (Vec::new(), Vec::new());
             while self.engine.next_completion(&mut record).unwrap() {
                 let (id, completion) = Completion::decode(&record).unwrap();
-                read.push((id.0, completion));
+                match completion {
+                    Completion::Ask {
+                        question, demands, ..
+                    } if demands.is_empty() => {
+                        assert!(self.submit(&Request::Answer {
+                            question,
+                            offsets: Vec::new(),
+                            moves: Vec::new(),
+                        }));
+                    }
+                    asked @ Completion::Ask { .. } => self.questions.push(asked),
+                    Completion::Freed { .. } => {}
+                    completion => read.push((id.0, completion)),
+                }
             }
             read
         }
 
-        /// Submits `request`, turns once, and maps its one completion on `group` under `slot`.
+        /// Submits `request`, turns once, and maps its one completion on `group` under `slot`. A
+        /// request whose pages the pool asks the allocator for (an import) has the question
+        /// answered with the arena's last units not yet given, one a page, and is responded to
+        /// within the turns that follow.
         fn ask(&mut self, group: GroupId, slot: u32, request: Request) -> Completion {
             assert!(self.submit(&request));
             self.pool.turn().unwrap();
             let mut read = self.read();
+            for _ in 0..4 {
+                if !read.is_empty() {
+                    break;
+                }
+                for asked in std::mem::take(&mut self.questions) {
+                    let Completion::Ask {
+                        question, demands, ..
+                    } = asked
+                    else {
+                        unreachable!("only questions are kept");
+                    };
+                    let mut offsets = Vec::with_capacity(demands.len());
+                    for _ in &demands {
+                        self.lowest -= 1;
+                        offsets.push(Some(self.lowest * 64));
+                    }
+                    assert!(self.submit(&Request::Answer {
+                        question,
+                        offsets,
+                        moves: Vec::new(),
+                    }));
+                }
+                self.pool.turn().unwrap();
+                read.extend(self.read());
+            }
             assert_eq!(read.len(), 1, "{read:?}");
             let (id, completion) = read.remove(0);
             if !matches!(completion, Completion::Done) {
@@ -609,16 +745,16 @@ mod tests {
                 items: vec![(OwnerId(owner), vec![(KV, blocks * 4)])],
             };
             assert!(self.submit(&request));
+            let id = self.number;
             self.pool.turn().unwrap();
-            let mut read = self.read();
-            assert_eq!(read.len(), 1, "{read:?}");
-            let (number, asked) = read.remove(0);
-            assert_eq!(number, 0, "the pool asks its allocator under number 0");
+            let read = self.read();
+            assert!(read.is_empty(), "{read:?}");
+            assert_eq!(self.questions.len(), 1, "{:?}", self.questions);
             let Completion::Ask {
                 question, demands, ..
-            } = asked
+            } = self.questions.remove(0)
             else {
-                panic!("the pool asked {asked:?}");
+                unreachable!("only questions are kept");
             };
             let offsets = (0..demands.len() as u64)
                 .map(|at| Some((first + at) * 64))
@@ -628,7 +764,6 @@ mod tests {
                 offsets,
                 moves: Vec::new(),
             }));
-            let id = self.number - 1;
             self.pool.turn().unwrap();
             let mut read = self.read();
             read.retain(|(number, _)| *number == id);
@@ -796,6 +931,7 @@ mod tests {
         let stamped = bench.stamped();
         assert!(matches!(&stamped[0], Request::Commit { after, .. } if *after == vec![(A, 1)]));
         assert!(bench.submit(&stamped[0]));
+        let number = bench.number;
         bench.pool.turn().unwrap();
         assert!(bench.read().is_empty(), "the commit waits for the batch");
 
@@ -803,7 +939,7 @@ mod tests {
         bench.pool.turn().unwrap();
         let completed = bench.opened.registers[0].completed[0] as usize;
         assert_eq!(bench.engine.register(completed).load(Ordering::Acquire), 1);
-        assert_eq!(bench.read(), vec![(4, Completion::Committed)]);
+        assert_eq!(bench.read(), vec![(number, Completion::Committed)]);
         assert!(
             bench.fake.violations().is_empty(),
             "{:?}",

@@ -2,11 +2,10 @@
 //! scheduler over the fake executors of its groups and the in-process buffer pool, a step that
 //! moves all three as the engine's loop would, and readers of what the scheduler reported.
 //!
-//! - [`Deployment`] states the worker groups (their roles and phases), the cache groups of the
-//!   model, speculation, chat images or video, and the sizes of the session; [`Deployment::build`]
-//!   opens the session at the buffer pool, builds the scheduler with the built-in schedule this tree
-//!   builds (which the scheduler instantiates on its own snapshot, which states the phases its
-//!   groups serve), and responds to its startup `List`.
+//! - [`Deployment`] states the worker groups (their roles and functions), the cache groups of the
+//!   model, speculation, chat images, and the sizes of the session; [`Deployment::build`] opens the
+//!   session at the buffer pool and builds the scheduler with the built-in schedule this tree
+//!   builds, whose allocator answers the buffer pool's first question.
 //! - [`Harness::step`] is one pass: the buffer pool's turn (it takes the requests the last pass
 //!   wrote, and writes the completions that are due), every message of the scheduler's inbox
 //!   applied (the outputs of the batches the workers ran, the requests they stamped), then the
@@ -17,16 +16,15 @@
 //! - The pace of the buffer pool: [`InProcessPool::delay`] and [`InProcessPool::withhold`] on
 //!   [`Harness::pool`], and [`Harness::reorder`] for completions reordered within a window.
 //!
-//! The session's layout, by region index: per group `g` its KV units (`kv-g`) and its slot rows
+//! The session's layout, by region index: per group `g` its KV arena (`kv-g`) and its slot rows
 //! (`slots-g`); the device buffers every group shares, which hold the sized classes (encoder
-//! outputs and media products); the host's KV pool when the deployment has a host tier; the host
-//! latent pool of stored trajectories. Its classes, in order: one per cache group of the model
-//! (class `c` is cache group `c`), each block one unit of its group's KV units, or for a model
-//! that keeps a recurrent state its state class's blocks of several units there; the encoder
-//! outputs, one per media product kind, and the stored trajectories.
+//! outputs); the host latent pool of stored trajectories. Its classes, in order: one context
+//! class per cache group of the model (class `c` is cache group `c`), each block one page of a
+//! KV unit placed in its group's arena by the queue pair's allocator; the encoder outputs, and
+//! the stored trajectories.
 
 use engine::batch::Generations;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -48,8 +46,8 @@ use proto::request::{
     ImageEncoderInput, ImageInput, MigrationCause, RequestId,
 };
 use service::lock;
-use storage::runtime::{self, Class, Completion, GroupId, Medium, OwnerId, Region};
-use storage::{Key, QueuePair};
+use storage::Key;
+use storage::runtime::{self, Class, Completion, Context, GroupId, Medium, OwnerId, Region};
 use testkit::executor::output_of;
 use testkit::text::scored;
 use testkit::{FakeExecutor, InProcessPool};
@@ -72,8 +70,10 @@ pub(crate) const EOS: u32 = testkit::EOS;
 /// The bytes of one token of a chat image's encoder output.
 const FEATURE_BYTES: u32 = 64;
 
-/// The bytes of a unit of each kind of region.
-const KV_UNIT: u64 = 4096;
+/// The bytes of a unit of each kind of region. A KV unit is one page of a block, and one slab of
+/// the built-in allocator (`slab::SLAB`), which cuts an arena into slabs of its bytes: an arena
+/// of `n` units holds `n` blocks.
+pub(crate) const KV_UNIT: u64 = slab::SLAB;
 const BUFFER_UNIT: u64 = 256;
 const LATENT_UNIT: u64 = 4096;
 
@@ -87,9 +87,8 @@ pub(crate) struct Deployment {
     cache: Vec<(ContextPolicy, u32)>,
     /// The drafts a verification carries; 0 for a deployment that does not speculate.
     drafts: u32,
-    /// The KV units of each group's region, and of the host's KV pool (0: no host tier).
+    /// The KV units of each group's arena.
     kv_units: u32,
-    host_units: u32,
     /// The units of the host latent pool.
     latent_units: u32,
     /// The request slots of each group.
@@ -105,18 +104,10 @@ pub(crate) struct Deployment {
     /// The bound of the waiting queue the step values state.
     queued: Option<usize>,
     queue_depth: usize,
-    /// How long a running request may go without progress before it starves; the default
-    /// bound when `None`.
-    starvation: Option<std::time::Duration>,
     /// The deployment's module, whose schedule covers the built-in one; `None` for the built-in.
     schedule: Option<registry::Module>,
     /// The bytes of each ring of the queue pair.
     ring_bytes: usize,
-    /// Whether the deployment keeps its host copies in the remote store.
-    remote: bool,
-    /// The identity of the weights the groups that encode state for their encoder outputs
-    /// (`Capacity::encoder_identity`); empty: none.
-    encoder_identity: String,
     /// Blocks of the groups' configurations: per entry the group's index, the block's name and
     /// the block.
     blocks: Vec<(usize, String, BlockConfig)>,
@@ -128,7 +119,7 @@ pub(crate) struct Deployment {
 impl Deployment {
     /// A token deployment: group [`A`] of the `Model` role serving prefills and decodes, over a
     /// model of one full-attention cache group of [`BLOCK`] tokens; 256 KV units, 8 slots, buckets
-    /// of 8 rows and 64 tokens, chunks of 64 tokens, queue depth 2, no host tier.
+    /// of 8 rows and 64 tokens, chunks of 64 tokens, queue depth 2.
     pub(crate) fn tokens() -> Self {
         Self {
             groups: vec![(
@@ -138,7 +129,6 @@ impl Deployment {
             cache: vec![(ContextPolicy::append(), BLOCK)],
             drafts: 0,
             kv_units: 256,
-            host_units: 0,
             latent_units: 1 << 12,
             slots: 8,
             rows: 8,
@@ -147,11 +137,8 @@ impl Deployment {
             states_budget: true,
             queued: None,
             queue_depth: 2,
-            starvation: None,
             schedule: None,
             ring_bytes: 1 << 16,
-            remote: false,
-            encoder_identity: String::new(),
             blocks: Vec::new(),
             ranks: Vec::new(),
         }
@@ -222,29 +209,9 @@ impl Deployment {
         self
     }
 
-    /// The identity of the weights that compute encoder outputs, which every group that encodes
-    /// states.
-    pub(crate) fn encoder_identity(mut self, identity: &str) -> Self {
-        self.encoder_identity = identity.to_owned();
-        self
-    }
-
-    /// The KV units of each group's region.
+    /// The KV units of each group's arena: the blocks it holds.
     pub(crate) fn kv_units(mut self, units: u32) -> Self {
         self.kv_units = units;
-        self
-    }
-
-    /// A host tier of `units` KV units: committed full-attention blocks are stored there.
-    pub(crate) fn host(mut self, units: u32) -> Self {
-        self.host_units = units;
-        self
-    }
-
-    /// A remote store beside the host tier: every block stored on the host is stored on to it,
-    /// and an admission prefetches from it what it holds beyond the host.
-    pub(crate) fn remote(mut self) -> Self {
-        self.remote = true;
         self
     }
 
@@ -286,12 +253,6 @@ impl Deployment {
         self
     }
 
-    /// A running request starves after `timeout` without progress.
-    pub(crate) fn starving_after(mut self, timeout: std::time::Duration) -> Self {
-        self.starvation = Some(timeout);
-        self
-    }
-
     /// The deployment's module `module` registers the schedule every step calls.
     pub(crate) fn schedule(mut self, module: registry::Module) -> Self {
         self.schedule = Some(module);
@@ -305,8 +266,8 @@ impl Deployment {
     }
 
     /// Opens the session at a new in-process buffer pool, builds the scheduler over the fake
-    /// executors of its groups with the built-in schedule, and responds to the scheduler's startup `List`
-    /// (an empty buffer pool lists nothing).
+    /// executors of its groups with the built-in schedule, and steps until the scheduler's
+    /// allocator answered the question the buffer pool asks it at its first turn.
     ///
     /// # Panics
     ///
@@ -343,10 +304,9 @@ impl Deployment {
             .map(|index| (self.config(index), self.capacity(index)))
             .collect();
         let (output, outputs) = unbounded();
-        let config = self.scheduler_config();
         let tuning = Arc::new(ArcSwap::from_pointee(self.tuning()));
         let scheduler = Scheduler::new(
-            config.clone(),
+            self.scheduler_config(),
             limits(),
             &layout,
             &opened,
@@ -367,7 +327,6 @@ impl Deployment {
 
         let mut harness = Harness {
             scheduler,
-            config,
             tuning,
             pool,
             fake,
@@ -378,11 +337,10 @@ impl Deployment {
             submitted: Vec::new(),
             window: None,
             steps: 0,
-            layout,
-            other: None,
         };
-        // The scheduler writes its `List` at its first step, and reads its `Listing` at its
-        // second: every case starts with the startup responded.
+        // The buffer pool asks the queue pair's allocator at its first turn, the scheduler answers
+        // at its first step, and the pool takes the answer at its second turn: every case starts
+        // with the question answered.
         harness.step();
         harness.step();
         harness
@@ -408,7 +366,8 @@ impl Deployment {
                 format!("kv-{index}"),
                 Medium::Device,
                 KV_UNIT,
-                1,
+                // A page's offset counts from the arena's first byte: an arena reserves no unit.
+                0,
                 self.kv_units,
             ));
             regions.push(region(
@@ -427,16 +386,6 @@ impl Deployment {
             0,
             1 << 16,
         ));
-        let host = (self.host_units > 0).then(|| {
-            regions.push(region(
-                "host".into(),
-                Medium::Host,
-                KV_UNIT,
-                0,
-                self.host_units,
-            ));
-            index(regions.len() - 1)
-        });
         let latents = index(regions.len());
         regions.push(region(
             "latents".into(),
@@ -446,22 +395,39 @@ impl Deployment {
             self.latent_units,
         ));
 
-        // A KV block is one unit of its region, a recurrent state's block too; a sized block
-        // states its units when it is asked for.
-        let class = |units, host| Class {
-            units,
-            host,
-            tensors: [0; 32],
-            encoding: [0; 32],
-        };
+        // Each cache group is a context class whose block is one page of a KV unit, placed in its
+        // group's arena by the queue pair's allocator: a KV region of `kv_units` units holds
+        // that many blocks. A sized block (an encoder output, a trajectory) states its units
+        // when it is asked for.
         let mut classes: Vec<Class> = self
             .cache
             .iter()
-            .map(|_| class(1, host.map(|host| (host, 1))))
+            .map(|(policy, positions)| Class {
+                units: 0,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: Some(if policy.is_overwrite() {
+                    Context::Overwritten
+                } else {
+                    Context::Appended {
+                        positions: *positions,
+                    }
+                }),
+                pages: vec![(KV_UNIT, KV_UNIT)],
+            })
             .collect();
+        let sized = |host| Class {
+            units: 0,
+            host,
+            tensors: [0; 32],
+            encoding: [0; 32],
+            context: None,
+            pages: Vec::new(),
+        };
         // The class of encoder outputs and the trajectory class.
-        classes.push(class(0, None));
-        classes.push(class(0, Some((latents, 0))));
+        classes.push(sized(None));
+        classes.push(sized(Some((latents, 0))));
         let trajectory = index(classes.len() - 1);
 
         let groups = (0..self.groups.len())
@@ -606,15 +572,7 @@ impl Deployment {
             slots: self.slots,
             kv_cache: tokens.then(|| KvCacheConfig {
                 block_size: self.block_size(),
-                host_tier: self.host_units > 0,
-                mooncake: self.remote.then(|| storage::connector::Settings {
-                    master: "localhost:50051".parse().unwrap(),
-                    metadata: storage::connector::Metadata::P2pHandshake,
-                    transport: storage::connector::Transport::Tcp,
-                    device: String::new(),
-                    segment_gib: 0,
-                    events: None,
-                }),
+                host_tier: false,
                 ..KvCacheConfig::default()
             }),
             cache_groups: if tokens {
@@ -633,11 +591,6 @@ impl Deployment {
                 FEATURE_BYTES
             } else {
                 0
-            },
-            encoder_identity: if ["encode_image", "encode_latent"].into_iter().any(serves) {
-                self.encoder_identity.clone()
-            } else {
-                String::new()
             },
             call_window: 2,
             ..Capacity::default()
@@ -674,9 +627,7 @@ impl Deployment {
             block_tokens: self
                 .block_size()
                 .map_or(proto::config::DEFAULT_BLOCK_SIZE, NonZeroU32::get),
-            starvation_timeout: self
-                .starvation
-                .unwrap_or(proto::config::DEFAULT_STARVATION_TIMEOUT),
+            starvation_timeout: proto::config::DEFAULT_STARVATION_TIMEOUT,
             ..SchedulerConfig::default()
         }
     }
@@ -700,12 +651,11 @@ impl Deployment {
             report_period: proto::config::DEFAULT_REPORT_PERIOD,
             watchdog_timeout: proto::config::DEFAULT_WATCHDOG_TIMEOUT,
             compare_timeout: proto::config::DEFAULT_COMPARE_TIMEOUT,
+            compare_tolerance: proto::config::DEFAULT_COMPARE_TOLERANCE,
             nvtx_ranges: false,
             kv_events: Default::default(),
             // Each step takes the bound of its step values, so they state the deployment's.
-            starvation_timeout: self
-                .starvation
-                .unwrap_or(proto::config::DEFAULT_STARVATION_TIMEOUT),
+            starvation_timeout: proto::config::DEFAULT_STARVATION_TIMEOUT,
             prefetch_min_tokens: proto::config::DEFAULT_PREFETCH_MIN_TOKENS,
             schedule_fuel: proto::config::DEFAULT_SCHEDULE_FUEL,
             prefetch_timeout_base: proto::config::DEFAULT_PREFETCH_TIMEOUT_BASE,
@@ -819,8 +769,6 @@ fn drafts_of(batch: &Batch, index: usize) -> Vec<u32> {
 /// record of everything the scheduler reported.
 pub(crate) struct Harness {
     pub(crate) scheduler: Scheduler,
-    /// The configuration the scheduler was built with.
-    pub(crate) config: SchedulerConfig,
     /// The step values the scheduler reads at every step, as its engine shares them.
     tuning: Arc<ArcSwap<Tuning>>,
     pub(crate) pool: InProcessPool,
@@ -838,12 +786,6 @@ pub(crate) struct Harness {
     window: Option<u64>,
     /// The steps taken.
     pub(crate) steps: u64,
-    /// The session's layout.
-    layout: runtime::Open,
-    /// Another engine epoch's session, of the same layout opened at its first use
-    /// ([`Harness::elsewhere`]) or of another layout ([`Harness::beside`]): its end of its queue
-    /// pair and the last number it drew.
-    other: Option<(QueuePair, u64)>,
 }
 
 impl Harness {
@@ -947,12 +889,13 @@ impl Harness {
                 events.last()
             ));
         }
-        let owed = self.pool.requests().iter().filter(|(_, id, _)| {
-            !self
-                .pool
-                .completions()
-                .iter()
-                .any(|(_, responded, _)| responded == id)
+        let owed = self.pool.requests().iter().filter(|(_, id, request)| {
+            responded_to(request)
+                && !self
+                    .pool
+                    .completions()
+                    .iter()
+                    .any(|(_, responded, _)| responded == id)
         });
         let owed: Vec<String> = owed.map(|(_, _, request)| format!("{request:?}")).collect();
         lines.push(format!("owed by the buffer pool: {owed:#?}"));
@@ -1042,119 +985,8 @@ impl Harness {
         }
     }
 
-    /// Submits `requests` on the queue pair of another engine epoch of the same layout (epoch 2,
-    /// whose session is opened at the first use), takes one turn of the buffer pool, and returns
-    /// the completions that turn wrote for them, in order: what another epoch does to the blocks
-    /// the two share, which this scheduler learns only from the responses to its own requests (SD
-    /// §4.5). The turn serves this scheduler's queue pair too, as a turn between two of its steps.
-    /// The other epoch's workers stamp nothing: a request it submits names `after` itself.
-    ///
-    /// # Panics
-    ///
-    /// When the buffer pool refuses the session, or a request finds no room in its queue.
-    pub(crate) fn elsewhere(&mut self, requests: &[runtime::Request]) -> Vec<Completion> {
-        if self.other.is_none() {
-            let layout = runtime::Open {
-                epoch: 2,
-                ..self.layout.clone()
-            };
-            let groups: Vec<GroupId> = layout.groups.iter().map(|group| group.id).collect();
-            let (inbox, _) = unbounded();
-            let executor = FakeExecutor::new(&groups, Vec::new(), inbox);
-            let (_, mut ends) = self
-                .pool
-                .open(&layout, vec![executor])
-                .unwrap_or_else(|refusal| panic!("the buffer pool refuses epoch 2: {refusal}"));
-            self.other = Some((ends.remove(0), 0));
-        }
-        let Some((queue, number)) = self.other.as_mut() else {
-            unreachable!("the other epoch's session is open");
-        };
-
-        let mut record = Vec::new();
-        for request in requests {
-            *number += 1;
-            record.clear();
-            request.encode(runtime::RequestId(*number), &mut record);
-            assert!(queue.submit(&record).unwrap(), "epoch 2's queue is full");
-        }
-        self.pool.turn().unwrap();
-        let mut completions = Vec::new();
-        while queue.next_completion(&mut record).unwrap() {
-            completions.push(Completion::decode(&record).unwrap().1);
-        }
-        completions
-    }
-
-    /// Opens the session of an engine epoch of another layout (epoch 2) beside this scheduler's,
-    /// as an epoch update's target of another layout starts: its region of the memory space of
-    /// this session's region `name` is a region of its own, `{name}-beside`, which takes `units`
-    /// units of that space at its opening, as far as the space's free memory goes, and its slot
-    /// rows lie in regions of its own (`slots-g-beside`, in memory of their own). Returns the
-    /// number of `{name}-beside`; [`Harness::elsewhere`] submits on this epoch's queue pair from
-    /// then on.
-    ///
-    /// # Panics
-    ///
-    /// When the session's layout states no region `name`, or the buffer pool refuses the session.
-    pub(crate) fn beside(&mut self, name: &str, units: u32) -> u8 {
-        self.open_target(name, units, false)
-    }
-
-    /// [`Harness::beside`] with the target's region `{name}-beside` over a memory space of its
-    /// own, which holds `units` units from its opening: the target's groups state the memories of
-    /// this session's, so a block of the target is valid in the memory of a group of this
-    /// session, but none of its units lies in a region of this session.
-    ///
-    /// # Panics
-    ///
-    /// When the session's layout states no region `name`, or the buffer pool refuses the session.
-    pub(crate) fn apart(&mut self, name: &str, units: u32) -> u8 {
-        self.open_target(name, units, true)
-    }
-
-    /// Opens the session of [`Harness::beside`], its region `{name}-beside` over the space of
-    /// `name` or, with `own_space`, over a space of its own.
-    fn open_target(&mut self, name: &str, units: u32, own_space: bool) -> u8 {
-        let renamed = format!("{name}-beside");
-        let mut layout = runtime::Open {
-            epoch: 2,
-            ..self.layout.clone()
-        };
-        for slots in layout
-            .regions
-            .iter_mut()
-            .filter(|region| region.name.starts_with("slots-") && region.name != name)
-        {
-            let own = format!("{}-beside", slots.name);
-            slots.space.clone_from(&own);
-            slots.name = own;
-        }
-        let region = layout
-            .regions
-            .iter_mut()
-            .find(|region| region.name == name)
-            .unwrap_or_else(|| panic!("the layout states no region {name}"));
-        // Over the same space, the two epochs' regions share its memory.
-        region.name.clone_from(&renamed);
-        region.units = units;
-        if own_space {
-            region.space.clone_from(&renamed);
-        }
-
-        let groups: Vec<GroupId> = layout.groups.iter().map(|group| group.id).collect();
-        let (inbox, _) = unbounded();
-        let executor = FakeExecutor::new(&groups, Vec::new(), inbox);
-        let (_, mut ends) = self
-            .pool
-            .open(&layout, vec![executor])
-            .unwrap_or_else(|refusal| panic!("the buffer pool refuses epoch 2: {refusal}"));
-        self.other = Some((ends.remove(0), 0));
-        self.region(&renamed)
-    }
-
     /// The number the buffer pool gives the session's region `name` (`kv-0`, `slots-0`,
-    /// `buffers`, `host`, `latents`), which `Message::Resize` and the capacity words name.
+    /// `buffers`, `latents`), which `Message::Resize` names.
     pub(crate) fn region(&mut self, name: &str) -> u8 {
         self.pool.region_number(name).unwrap()
     }
@@ -1180,22 +1012,6 @@ impl Harness {
     /// Every output the scheduler sent, in order.
     pub(crate) fn outputs(&self) -> &[Output] {
         &self.record
-    }
-
-    /// The handoffs the scheduler asked the KV program about (`Output::Handoff`), with their
-    /// requests, in the order it asked.
-    pub(crate) fn handoffs(&self) -> Vec<(RequestId, evoserve::kv::Handoff)> {
-        let asked = self.record.iter().filter_map(|output| match output {
-            Output::Handoff(id, handoff) => Some((*id, handoff.clone())),
-            _ => None,
-        });
-        asked.collect()
-    }
-
-    /// Responds request `id`'s handoff with the path the KV program chose, as the engine does
-    /// (`Message::Path`).
-    pub(crate) fn route(&mut self, id: RequestId, path: evoserve::kv::Path) {
-        self.apply(Message::Path(id, path));
     }
 
     /// Every event the scheduler sent, with its request, in the order it sent them.
@@ -1251,19 +1067,6 @@ impl Harness {
         reports.collect()
     }
 
-    /// Takes steps until the scheduler sent its next statistics report, which it sends once a
-    /// second has passed since the last, and returns the calls it left out of a step because
-    /// their blocks had not arrived (`calls_without_blocks`), over every report it sent.
-    ///
-    /// # Panics
-    ///
-    /// When no report is sent within five seconds.
-    pub(crate) fn calls_without_blocks(&mut self) -> u64 {
-        self.next_report();
-        let reports = self.reports().into_iter();
-        reports.map(|report| report.calls_without_blocks).sum()
-    }
-
     /// Takes steps, 100 ms apart, until the scheduler sent its next statistics report, which it
     /// sends once a second has passed since the last, and returns that report.
     ///
@@ -1283,19 +1086,6 @@ impl Harness {
         }
         let reports = self.reports();
         reports[sent].clone()
-    }
-
-    /// The requests the buffer pool took whose completions it has not written: what the
-    /// scheduler is owed.
-    pub(crate) fn outstanding(&self) -> usize {
-        let written: HashSet<u64> = self
-            .pool
-            .completions()
-            .iter()
-            .map(|(_, id, _)| id.0)
-            .collect();
-        let taken = self.pool.requests().iter();
-        taken.filter(|(_, id, _)| !written.contains(&id.0)).count()
     }
 
     /// The batches the scheduler passed to the executor, in order.
@@ -1364,15 +1154,14 @@ impl Harness {
             })
     }
 
-    /// Sends `Message::Drain` for `MigrationCause::Drain`, as the engine drains its serving epoch,
-    /// with `deadline` and `shrink` (give the device memory back), and returns the receiver of
-    /// its reply.
-    pub(crate) fn drain(&mut self, deadline: Instant, shrink: bool) -> Receiver<()> {
+    /// Sends `Message::Drain` for `MigrationCause::Drain`, as the engine drains its serving epoch
+    /// to one of the same layout, with `deadline`, and returns the receiver of its reply.
+    pub(crate) fn drain(&mut self, deadline: Instant) -> Receiver<()> {
         let (reply, replied) = crossbeam_channel::bounded(1);
         self.apply(Message::Drain(
             MigrationCause::Drain,
             Some(deadline),
-            shrink,
+            false,
             reply,
         ));
         replied
@@ -1390,23 +1179,6 @@ impl Harness {
         commits.collect()
     }
 
-    /// The first cache position request `id`'s first prefill or decode after its `skip` earlier
-    /// batches wrote: where the computation of that life of it started, its prefix hit.
-    pub(crate) fn first_written(&self, id: RequestId, skip: usize) -> Option<i32> {
-        let batches = self.batches_of(id).into_iter().skip(skip);
-        let first = batches
-            .into_iter()
-            .find(|batch| batch.function == "prefill" || batch.function == "decode")?;
-        let row = first.requests.iter().position(|of| *of == id)?;
-        let rows = &first.columns.rows;
-        let first = *rows
-            .query_offsets
-            .get(rows.calls.get(row)?.rows.start as usize)?;
-        rows.cache_positions
-            .get(usize::try_from(first).ok()?)
-            .copied()
-    }
-
     /// Whether request `id`'s life ended with `Finished` for `reason`.
     pub(crate) fn finished_with(&self, id: RequestId, reason: FinishReason) -> bool {
         matches!(self.terminal(id), Some(Event::Finished { reason: of, .. }) if of == reason)
@@ -1417,6 +1189,15 @@ impl Harness {
     pub(crate) fn held(&mut self) -> u32 {
         self.pool.held_blocks()
     }
+}
+
+/// Whether the buffer pool responds to `request`: every request but a reply to what it asked
+/// (`Answer`, `Moved`), which consumes its question or move and is responded to by nothing.
+fn responded_to(request: &runtime::Request) -> bool {
+    !matches!(
+        request,
+        runtime::Request::Answer { .. } | runtime::Request::Moved { .. }
+    )
 }
 
 /// The span of request `id`'s row in token batch `batch`, in the batch's token columns: its
@@ -1443,8 +1224,9 @@ pub(crate) fn row_positions(batch: &Batch, id: RequestId) -> Vec<i32> {
 /// The prompt of request `id` of `tokens` tokens: ids below the fake's sampled window, which no
 /// other request's prompt of that length shares.
 pub(crate) fn prompt(id: u64, tokens: u32) -> Vec<u32> {
+    // Wrapping: a warm-up request's id lies at the top of the id space.
     (0..tokens)
-        .map(|at| 10 + (id as u32 * 97 + at) % 900)
+        .map(|at| 10 + (id as u32).wrapping_mul(97).wrapping_add(at) % 900)
         .collect()
 }
 

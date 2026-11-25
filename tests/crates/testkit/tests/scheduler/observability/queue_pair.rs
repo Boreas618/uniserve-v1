@@ -1,24 +1,22 @@
 //! Queue pair (SD §8.1): the scheduler's end of its queue pair with the buffer pool (SD §3.1,
-//! §3.5, §4.1; the architecture documentation, §11). Admissions that wait for responses let later ones
-//! pass; a request whose blocks have not arrived is left out; requests are held and merged when
-//! the queues have no room; each completion is matched to its request by its number, dropped when
-//! its owner is gone or its entries were given up, and passed to the executor before a batch
-//! reads it; requests that name entries reach the buffer pool only with every stamp; copies end
-//! with one `Finish`; refusals and `Full` responses are applied by kind.
+//! §3.5, §4.1; the architecture documentation, §11). Requests are held when the queues have no
+//! room; each completion is matched to its request by its number, dropped when its owner is
+//! gone, and passed to the executor before a batch reads it; a `Commit` outlives its owner's
+//! `Detach`; a refusal of a request's pages fails that request; and every question the pool asks
+//! the queue pair's allocator is answered once.
 //!
-//! The case of completions delayed, reordered and withheld with every request ending is L6's
-//! (`l6.rs`). Every step of every case checks the scheduler's side of A1 to A4.
+//! The case of completions delayed and reordered with every request ending is L6's (`l6.rs`).
+//! Every step of every case checks the scheduler's side of A1 to A4.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use engine::batch::cache::ContextPolicy;
 use engine::scheduler::Message;
-use proto::request::{Event, FinishReason, GenerationRequest, MigrationCause, RequestId};
-use storage::Key;
-use storage::runtime::{Cause, Completion, Medium, OwnerId, Request};
+use proto::request::{Event, FinishReason, GenerationRequest, RequestId};
+use storage::runtime::{Cause, Completion, Request};
 
-use crate::harness::{A, B, BLOCK, Deployment, Harness, chat_image, prompt, token};
+use crate::harness::{BLOCK, Deployment, Harness, prompt, token};
 
 /// The requests the buffer pool took, each with its number, in the order taken.
 fn numbered(harness: &Harness) -> Vec<(u64, Request)> {
@@ -45,283 +43,11 @@ fn sharing(id: u64, of: u64, tokens: u32, max: usize) -> GenerationRequest {
     }
 }
 
-/// The first cache position request `id`'s first prefill wrote: where its computation started.
-fn first_written(harness: &Harness, id: RequestId) -> Option<i32> {
-    let prefill = harness
-        .batches_of(id)
-        .into_iter()
-        .find(|batch| batch.function == "prefill")?;
-    let row = prefill.requests.iter().position(|of| *of == id)?;
-    let rows = &prefill.columns.rows;
-    let call = rows.calls.get(row)?;
-    let first = *rows.query_offsets.get(call.rows.start as usize)?;
-    rows.cache_positions
-        .get(usize::try_from(first).ok()?)
-        .copied()
-}
-
-/// The cache positions the rows of request `id` wrote, over its batches in order.
-fn row_positions(harness: &Harness, id: RequestId) -> Vec<i32> {
-    let mut positions = Vec::new();
-    for batch in harness.batches_of(id) {
-        let Some(row) = batch.requests.iter().position(|of| *of == id) else {
-            continue;
-        };
-        let rows = &batch.columns.rows;
-        let Some(call) = rows.calls.get(row) else {
-            continue;
-        };
-        let start = rows.query_offsets[call.rows.start as usize] as usize;
-        let end = rows.query_offsets[call.rows.end as usize] as usize;
-        positions.extend_from_slice(&rows.cache_positions[start..end]);
-    }
-    positions
-}
-
-/// Sends `Message::Resize` of the session's region `name` to `units` and steps until its reply.
-fn resize(harness: &mut Harness, name: &str, units: u32) {
-    let region = harness.region(name);
-    let (reply, replied) = crossbeam_channel::bounded(1);
-    harness.apply(Message::Resize(region, units, reply));
-    harness.run_until(20, |_| replied.try_recv().is_ok());
-}
-
-/// A deployment with a host tier where request 1, of a prompt of 5 tokens, committed its one
-/// full block and stored it on the host, whose device copy a shrink of the KV region then
-/// evicted: a request of the same prompt finds that block on the host alone.
-fn host_hit() -> Harness {
-    let mut harness = Deployment::tokens().host(64).build();
-    harness.submit(token(1, 5, 1));
-    harness.settle(100);
-    let stored = |harness: &Harness| {
-        harness.responses().iter().any(|response| {
-            matches!(
-                response,
-                (Request::Finish { ok: true, .. }, Completion::Stored { .. })
-            )
-        })
-    };
-    harness.run_until(20, |harness| stored(harness));
-    resize(&mut harness, "kv-0", 0);
-    resize(&mut harness, "kv-0", 256);
-    harness
-}
-
-/// The number the buffer pool took request `id`'s first `Load` under.
-fn load_of(harness: &Harness, owner: Option<OwnerId>) -> Option<u64> {
-    numbered(harness)
-        .into_iter()
-        .find_map(|(number, request)| match request {
-            Request::Load { owner: of, .. } if owner.is_none_or(|owner| owner == of) => {
-                Some(number)
-            }
-            _ => None,
-        })
-}
-
+/// While the buffer pool takes nothing, its submission queue fills: the scheduler holds the
+/// requests it has no room for and forms no step whose pages are not placed; once the buffer
+/// pool serves again, it writes what it held and every request runs to its end (SD §3.1; BP §10).
 #[test]
-fn a_later_request_is_admitted_past_one_waiting_for_its_pinned() {
-    let mut harness = Deployment::tokens().build();
-    harness.submit(token(1, 12, 2));
-    harness.settle(100);
-
-    // Request 2 reads request 1's two blocks within its reuse limit: its round pins them.
-    harness
-        .pool
-        .withhold(|request, _| matches!(request, Request::Pin { .. }));
-    let waiting = harness.submit(sharing(2, 1, 12, 3));
-    harness.run_until(10, |harness| harness.pool.withheld() == 1);
-    let passing = harness.submit(token(3, 6, 3));
-    harness.run_until(50, |harness| harness.terminal(passing).is_some());
-    assert!(
-        harness.events(waiting).is_empty(),
-        "its `Pinned` is withheld"
-    );
-
-    harness.pool.release();
-    harness.settle(100);
-    assert_eq!(harness.tokens(waiting).len(), 3);
-    assert_eq!(
-        first_written(&harness, waiting),
-        Some(8),
-        "it runs from its hit"
-    );
-}
-
-/// A `Full` to an admission returns the request to the waiting queue at its place, placed
-/// nowhere and detached: its owner's `Detach` reaches the buffer pool, its next admission draws a
-/// new owner, and it is admitted before a request that arrived after it (SD §3.5 `Full`).
-#[test]
-fn a_full_to_an_admission_returns_the_request_to_its_place_detached() {
-    // A queue three batches deep keeps room for steps beside the batches held on the device: a
-    // step whose groups' queues are all full asks the policy nothing (SD §3.4).
-    let mut harness = Deployment::tokens().kv_units(10).queue_depth(3).build();
-    let kv = harness.region("kv-0");
-
-    // Request 1 holds seven of the ten units while its prefill is on the device.
-    harness.fake.hold();
-    let first = harness.submit(token(1, 20, 2));
-    harness.run_until(10, |harness| harness.fake.held() >= 1);
-
-    // The capacity words say the region has room; the buffer pool has not.
-    harness.pool.set_capacity(kv, Some((100, 0, 0)));
-    harness.step();
-    let returned = harness.submit(token(2, 12, 2));
-    harness.step();
-    harness.pool.set_capacity(kv, None);
-    let full = |harness: &Harness| {
-        harness
-            .responses()
-            .into_iter()
-            .find_map(|response| match response {
-                (Request::Allocate { owner, .. }, Completion::Full { .. }) => Some(owner),
-                _ => None,
-            })
-    };
-    harness.run_until(10, |harness| full(harness).is_some());
-    let owner = full(&harness).unwrap();
-    // Request 3 needs as many units as request 2, which the region holds beside it.
-    let later = harness.submit(token(3, 12, 2));
-    harness.run(5);
-    assert!(harness.events(returned).is_empty());
-
-    harness.fake.resume();
-    harness.settle(200);
-    let taken = numbered(&harness);
-    let detached = taken
-        .iter()
-        .any(|(_, request)| matches!(request, Request::Detach { owner: of, .. } if *of == owner));
-    assert!(detached, "the returned admission's owner is detached");
-    let owners: Vec<OwnerId> = taken
-        .iter()
-        .filter_map(|(_, request)| match request {
-            Request::Attach { owner, .. } => Some(*owner),
-            _ => None,
-        })
-        .collect();
-    let unique: HashSet<OwnerId> = owners.iter().copied().collect();
-    assert_eq!(
-        unique.len(),
-        owners.len(),
-        "every admission draws a new owner"
-    );
-    assert!(owners.len() >= 4, "request 2 was admitted again");
-
-    let scheduled = |id: RequestId| {
-        harness
-            .sent()
-            .position(|(of, event)| *of == id && matches!(event, Event::Scheduled { .. }))
-    };
-    assert!(scheduled(returned) < scheduled(later), "it keeps its place");
-    assert!(harness.terminal(first).is_some());
-    for id in [returned, later] {
-        assert_eq!(harness.tokens(id).len(), 2, "{}", harness.summary());
-    }
-}
-
-/// A running request whose `Allocate` has not been responded to is left out of the steps once its
-/// blocks no longer cover its next call, while another request runs; it is scheduled again once
-/// its `Allocated` arrives, from the position it stopped at.
-#[test]
-fn a_request_whose_blocks_have_not_arrived_is_left_out_until_its_allocated_arrives() {
-    let mut harness = Deployment::tokens().build();
-    let starved = harness.submit(token(1, 5, 30));
-    let other = harness.submit(token(2, 5, 30));
-    harness.run_until(20, |harness| harness.tokens(starved).len() >= 2);
-    let owner = harness.owner(starved, A).unwrap();
-    harness.pool.withhold(
-        move |request, _| matches!(request, Request::Allocate { owner: of, .. } if *of == owner),
-    );
-
-    let mut left_out = 0;
-    for _ in 0..40 {
-        let before = harness.batches().len();
-        harness.step();
-        let formed = harness.batches().split_off(before);
-        let carries = |id| formed.iter().any(|batch| batch.requests.contains(&id));
-        if carries(starved) {
-            left_out = 0;
-        } else if carries(other) {
-            left_out += 1;
-        }
-        if left_out == 5 {
-            break;
-        }
-    }
-    assert_eq!(left_out, 5, "left out while the other request ran");
-    let stopped = row_positions(&harness, starved).last().copied().unwrap();
-
-    let before = row_positions(&harness, starved).len();
-    harness.pool.release();
-    harness.run_until(10, |harness| row_positions(harness, starved).len() > before);
-    let resumed = row_positions(&harness, starved).split_off(before);
-    assert_eq!(resumed[0], stopped + 1, "it continues where it stopped");
-    harness.settle(200);
-    assert_eq!(harness.tokens(starved).len(), 30);
-    assert_eq!(harness.tokens(other).len(), 30);
-}
-
-/// Each class's blocks asked for cover a running request's next call and one block beyond it,
-/// and no more than that (SD §4.4 "The low watermark", §3.4 `allocate_ahead`): after every step,
-/// the `Allocate`s of each class the buffer pool took cover the next call of the request's last
-/// decode and one block, and asked for one more block only when they did not.
-#[test]
-fn allocates_keep_each_class_one_block_ahead_of_the_next_call() {
-    let window = ContextPolicy::windowed(8);
-    let mut harness = Deployment::tokens()
-        .cache(&[(ContextPolicy::append(), BLOCK), (window, BLOCK)])
-        .queue_depth(1)
-        .build();
-    let id = harness.submit(token(1, 6, 24));
-    harness.run_until(10, |harness| !harness.batches_of(id).is_empty());
-    let owner = harness.owner(id, A).unwrap();
-
-    // Per class, the end of the positions asked for, from the `Allocate`s the buffer pool took.
-    let asked = |harness: &Harness, class: u8| {
-        let taken = numbered(harness).into_iter();
-        taken
-            .filter_map(|(_, request)| match request {
-                Request::Allocate {
-                    owner: of,
-                    class: asked,
-                    at,
-                    count,
-                    ..
-                } if of == owner && asked == class => Some(at + count),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0)
-    };
-    while harness.terminal(id).is_none() {
-        let written = harness.batches_of(id).into_iter().last().unwrap();
-        let last = *written.columns.rows.cache_positions.last().unwrap() as u32;
-        let decoding = written.function == "decode" && harness.tokens(id).len() < 23;
-        // The step that formed the batch asked; the next turn takes what it asked.
-        harness.step();
-        harness.step();
-        if decoding {
-            // The next call writes `last + 1`: its blocks, and one block beyond them.
-            let cover = (last + 2).div_ceil(BLOCK) + 1;
-            for class in [0, 1] {
-                assert_eq!(
-                    asked(&harness, class),
-                    cover,
-                    "class {class} after position {last}"
-                );
-            }
-        }
-    }
-    harness.settle(100);
-    assert_eq!(harness.tokens(id).len(), 24);
-}
-
-/// While the buffer pool takes nothing, its submission queue fills: the scheduler keeps
-/// stepping its requests within the blocks they hold and holds its requests, merging a further
-/// need of an owner and class into its held `Allocate`; once the buffer pool serves again, at
-/// most one `Allocate` of an owner and class is ever without a response (SD §3.1; BP §10, F5).
-#[test]
-fn a_full_submission_queue_holds_requests_with_one_allocate_per_owner_and_class() {
+fn a_stopped_pool_holds_the_requests_and_every_request_ends_once_it_serves_again() {
     let mut harness = Deployment::tokens().ring_bytes(256).build();
     let ids: Vec<RequestId> = (1..=4).map(|id| harness.submit(token(id, 5, 40))).collect();
     harness.run_until(30, |harness| {
@@ -330,48 +56,16 @@ fn a_full_submission_queue_holds_requests_with_one_allocate_per_owner_and_class(
 
     harness.pool.stop(true);
     let taken = harness.pool.requests().len();
-    let batches = harness.batches().len();
     harness.run(30);
     assert_eq!(
         harness.pool.requests().len(),
         taken,
         "a stopped pool takes nothing"
     );
-    assert!(harness.batches().len() > batches, "the steps went on");
+    assert_eq!(harness.failure(), None);
 
     harness.pool.stop(false);
-    let restarted = harness.pool.requests().len();
-    let without_response = |harness: &Harness| {
-        let written: HashSet<u64> = harness
-            .pool
-            .completions()
-            .iter()
-            .map(|(_, id, _)| id.0)
-            .collect();
-        let mut open: HashMap<(OwnerId, u8), u32> = HashMap::new();
-        for (number, request) in numbered(harness) {
-            if let Request::Allocate { owner, class, .. } = request
-                && !written.contains(&number)
-            {
-                *open.entry((owner, class)).or_default() += 1;
-            }
-        }
-        open
-    };
-    for _ in 0..300 {
-        if ids.iter().all(|id| harness.terminal(*id).is_some()) {
-            break;
-        }
-        harness.step();
-        let open = without_response(&harness);
-        assert!(open.values().all(|count| *count <= 1), "{open:?}");
-    }
-    harness.settle(100);
-    let merged = numbered(&harness)
-        .into_iter()
-        .skip(restarted)
-        .any(|(_, request)| matches!(request, Request::Allocate { count, .. } if count > 1));
-    assert!(merged, "a further need raised a held `Allocate`");
+    harness.settle(400);
     for id in &ids {
         assert_eq!(harness.tokens(*id).len(), 40);
     }
@@ -390,25 +84,29 @@ fn nothing_is_written_while_the_completion_queue_lacks_room_for_every_response()
         harness.submit(token(id, 5, 4));
     }
     harness.run(10);
-    let outstanding: Vec<(u64, Request)> = numbered(&harness).split_off(before);
+    // An allocator's answer consumes the pool's question and is responded to by nothing.
+    let mut outstanding: Vec<(u64, Request)> = numbered(&harness).split_off(before);
+    outstanding.retain(|(_, request)| !matches!(request, Request::Answer { .. }));
     assert!(!outstanding.is_empty());
     assert!(
         outstanding.len() < 16,
-        "eight admissions of two requests each were not all written"
+        "eight admissions of an `Attach` and a `Grow` each were not all written"
     );
 
-    // The responses withheld fall due together at the next turn.
+    // The responses withheld fall due together at the next turn; a `Grow`'s waits for the
+    // allocator's answer, which the scheduler writes at its next step.
     harness.pool.release();
     harness.pool.turn().unwrap();
     let bytes: usize = outstanding
         .iter()
-        .map(|(number, _)| {
-            let completion = response_to(&harness, *number).unwrap();
+        .filter_map(|(number, _)| {
+            let completion = response_to(&harness, *number)?;
             let mut record = Vec::new();
             completion.encode(storage::runtime::RequestId(*number), &mut record);
-            record.len() + 8
+            Some(record.len() + 8)
         })
         .sum();
+    assert!(bytes > 0);
     assert!(
         bytes <= RING,
         "{bytes} bytes of responses in a ring of {RING}"
@@ -443,7 +141,8 @@ fn a_completion_for_a_forgotten_owner_is_dropped() {
         .mapped()
         .into_iter()
         .any(|(.., request, _)| match request {
-            Request::Attach { owner: of, .. } | Request::Allocate { owner: of, .. } => of == owner,
+            Request::Attach { owner: of, .. } => of == owner,
+            Request::Grow { items, .. } => items.iter().any(|(of, _)| *of == owner),
             _ => false,
         });
     assert!(
@@ -460,47 +159,6 @@ fn a_completion_for_a_forgotten_owner_is_dropped() {
     harness.settle(100);
     assert_eq!(harness.tokens(next).len(), 4);
     assert_eq!(harness.failure(), None);
-}
-
-/// A request placed on two groups is attached to each by an owner of its own, and each group's
-/// batches name the request by the slot its `Attached` gave there.
-#[test]
-fn each_placed_group_gets_an_owner_and_the_slot_its_attached_gave() {
-    let mut harness = Deployment::tokens().encoder().build();
-    let id = harness.submit(chat_image(1, 12, 6, 3));
-    harness.settle(100);
-
-    let slots: HashMap<storage::runtime::GroupId, (OwnerId, u32)> = harness
-        .fake
-        .mapped()
-        .into_iter()
-        .filter_map(
-            |(group, _, _, request, completion)| match (request, completion) {
-                (Request::Attach { owner, group: of }, Completion::Attached { slot })
-                    if of == group =>
-                {
-                    Some((group, (owner, slot)))
-                }
-                _ => None,
-            },
-        )
-        .collect();
-    assert_eq!(slots.len(), 2, "{slots:?}");
-    assert_ne!(slots[&A].0, slots[&B].0, "one owner per group");
-
-    for batch in harness.batches_of(id) {
-        let row = batch.requests.iter().position(|of| *of == id).unwrap();
-        let slot = match batch.function.as_ref() {
-            "encode_image" | "encode_latent" => batch.media[row].slot,
-            _ => batch.columns.rows.calls[row].slot,
-        };
-        assert_eq!(
-            slot, slots[&batch.group].1,
-            "{} on group {}",
-            batch.function, batch.group.0
-        );
-    }
-    assert_eq!(harness.tokens(id).len(), 3);
 }
 
 /// Every completion is matched to its request by its number, whatever the order the buffer pool
@@ -613,11 +271,16 @@ fn every_completion_with_entries_is_mapped_before_a_batch_reads_them() {
         .map(|(_, _, id, request, completion)| (id.0, format!("{request:?} {completion:?}")))
         .collect();
     for (number, request) in numbered(&harness) {
+        if matches!(request, Request::Answer { .. }) {
+            continue;
+        }
         let completion = response_to(&harness, number).unwrap();
-        if matches!(
-            completion,
-            Completion::Attached { .. } | Completion::Allocated { .. } | Completion::Pinned { .. }
-        ) {
+        let gives = match &completion {
+            Completion::Attached { .. } | Completion::Pinned { .. } => true,
+            Completion::Place { blocks, .. } => !blocks.is_empty(),
+            _ => false,
+        };
+        if gives {
             assert!(
                 mapped.contains(&(number, format!("{request:?} {completion:?}"))),
                 "{request:?} was responded to {completion:?} and not mapped"
@@ -626,678 +289,110 @@ fn every_completion_with_entries_is_mapped_before_a_batch_reads_them() {
     }
 }
 
-/// `Release`, `Detach`, `Commit` and `Finish` reach the buffer pool with the stamp of every group
-/// whose tables hold their entries: a chat request's encoder output, written by the encoding group
-/// and read by the token group, is committed and given up with a stamp of each; its token blocks
-/// with the token group's alone (SD §3.1, §4.2; BP §9, obligation 2).
-#[test]
-fn stamped_requests_carry_the_stamp_of_every_group_holding_their_entries() {
-    let mut harness = Deployment::tokens().encoder().build();
-    let id = harness.submit(chat_image(1, 12, 6, 3));
-    harness.settle(100);
-    assert_eq!(harness.tokens(id).len(), 3);
-
-    let owners: HashMap<storage::runtime::GroupId, OwnerId> = harness
-        .taken()
-        .into_iter()
-        .filter_map(|request| match request {
-            Request::Attach { owner, group } => Some((group, owner)),
-            _ => None,
-        })
-        .collect();
-    let groups = |after: &storage::runtime::Stamps| {
-        let mut groups: Vec<u8> = after.iter().map(|(group, _)| group.0).collect();
-        groups.sort_unstable();
-        groups
-    };
-    // The token group holds entries of both owners: its own, and the encoder output it reads;
-    // the encoding group holds the encoder output's.
-    let mut encoder_output = 0;
-    let mut detached = HashSet::new();
-    for request in harness.taken() {
-        let (owner, after) = match &request {
-            Request::Detach { owner, after } | Request::Commit { owner, after, .. } => {
-                (*owner, after)
-            }
-            Request::Release { owner, after, .. } => (*owner, after),
-            _ => continue,
-        };
-        let stamps = groups(after);
-        assert!(stamps.contains(&A.0), "{request:?}");
-        if owner == owners[&B] {
-            assert_eq!(stamps, [A.0, B.0], "{request:?}");
-            encoder_output += 1;
-        }
-        if let Request::Detach { owner, .. } = request {
-            detached.insert(owner);
-        }
-    }
-    assert_eq!(detached, owners.values().copied().collect::<HashSet<_>>());
-    assert_eq!(
-        encoder_output, 2,
-        "the encoder output's `Commit` and its owner's `Detach`"
-    );
-}
-
-/// An admission whose hit is shallower than `cache` expected gives up, by `Release`, the
-/// read-only entries beyond the hit its responses support, and asks for those positions again
-/// with an `Allocate` that the buffer pool takes after that `Release` (SD §3.1, §4.4). Here the
-/// recurrent state's checkpoint at the prompt's boundary is gone, so the hit is empty.
-#[test]
-fn an_allocate_at_positions_a_release_frees_is_taken_after_that_release() {
-    let mut harness = Deployment::tokens()
-        .cache(&[
-            (ContextPolicy::append(), BLOCK),
-            (ContextPolicy::overwrite(), BLOCK),
-        ])
-        .build();
-    harness.submit(token(1, 9, 1));
-    harness.settle(100);
-    let checkpoint = harness
-        .taken()
-        .into_iter()
-        .find_map(|request| match request {
-            Request::Commit { class: 1, key, .. } => Some(key),
-            _ => None,
-        });
-    let evicted = harness.elsewhere(&[Request::Evict {
-        keys: vec![checkpoint.unwrap()],
-    }]);
-    assert!(matches!(&evicted[..], [Completion::Evicted { keys }] if keys.len() == 1));
-
-    let id = harness.submit(sharing(2, 1, 9, 3));
-    harness.settle(100);
-    let taken = numbered(&harness);
-    let owner = harness.owner(id, A).unwrap();
-    let released = taken.iter().position(|(_, request)| {
-        matches!(request, Request::Release { owner: of, class: 0, at: 0, .. } if *of == owner)
-    });
-    let allocated = taken.iter().position(|(_, request)| {
-        matches!(request, Request::Allocate { owner: of, class: 0, at: 0, .. } if *of == owner)
-    });
-    assert!(released.is_some() && released < allocated, "{taken:#?}");
-    assert_eq!(first_written(&harness, id), Some(0));
-    assert_eq!(harness.tokens(id).len(), 3);
-}
-
-/// A `Commit` the buffer pool takes while it waits for its stamps, followed by its request's
-/// `Detach`, still commits the block (BP §9, R6): a later request of the same prompt finds it.
+/// A `Commit` followed by its request's `Detach` still commits the block (BP §9, R6): the
+/// buffer pool takes the commit before the detach, answers it `Committed`, and a later request
+/// of a prompt that continues the block's computes from after it.
 #[test]
 fn a_commit_followed_by_its_requests_detach_still_commits() {
-    // A queue three batches deep keeps room for steps beside the batches held on the device.
-    let mut harness = Deployment::tokens().queue_depth(3).build();
-    harness.fake.hold();
+    let mut harness = Deployment::tokens().build();
     // Request 1's prompt fills one block; it ends with the token its prefill samples.
     let first = harness.submit(token(1, 4, 1));
-    harness.run_until(10, |harness| harness.fake.held() >= 1);
-    // A later batch is still on the device when request 1's commit and detach are stamped.
-    harness.submit(token(2, 6, 1));
-    harness.run_until(10, |harness| harness.fake.held() >= 2);
-    harness.fake.release(1);
-    harness.run_until(10, |harness| harness.terminal(first).is_some());
-
-    let commit = |harness: &Harness| {
-        numbered(harness)
-            .into_iter()
-            .find_map(|(number, request)| match request {
-                Request::Commit { key, .. } => Some((number, key)),
-                _ => None,
-            })
-    };
-    let detach = |harness: &Harness| {
-        numbered(harness).into_iter().find_map(|(number, request)| {
-            matches!(request, Request::Detach { .. }).then_some(number)
-        })
-    };
-    harness.run_until(10, |harness| {
-        commit(harness).is_some() && detach(harness).is_some()
-    });
-    let (number, key) = commit(&harness).unwrap();
-    assert!(
-        detach(&harness) > Some(number),
-        "the detach is taken after the commit"
-    );
-    assert_eq!(
-        response_to(&harness, number),
-        None,
-        "the commit waits for its stamp"
-    );
-
-    harness.fake.resume();
     harness.settle(100);
-    assert_eq!(response_to(&harness, number), Some(Completion::Committed));
+    assert!(harness.finished_with(first, FinishReason::MaxTokens));
+
+    let taken = numbered(&harness);
+    let commit = taken.iter().find_map(|(number, request)| match request {
+        Request::Commit { .. } => Some(*number),
+        _ => None,
+    });
+    let detach = taken
+        .iter()
+        .find_map(|(number, request)| matches!(request, Request::Detach { .. }).then_some(*number));
+    let (Some(commit), Some(detach)) = (commit, detach) else {
+        panic!("{taken:#?}");
+    };
+    assert!(commit < detach, "the detach is taken after the commit");
+    assert_eq!(response_to(&harness, commit), Some(Completion::Committed));
+
     // The reader's prompt continues request 1's: its reuse limit reaches the full block.
     let mut reader = token(3, 9, 2);
     reader.prompt_token_ids = prompt(1, 4).into_iter().chain(prompt(3, 5)).collect();
+    let skip = harness.batches().len();
     let reader = harness.submit(reader);
     harness.settle(100);
-    let pinned = harness
-        .responses()
-        .into_iter()
-        .any(|response| match response {
-            (Request::Pin { keys, .. }, Completion::Pinned { blocks, .. }) => {
-                keys.first() == Some(&key) && blocks.len() == 1
-            }
-            _ => false,
-        });
-    assert!(pinned, "the committed block is found");
+    let batches = harness.batches().into_iter().skip(skip);
+    let mut prefills = batches.filter(|batch| batch.requests.contains(&reader));
+    let prefill = prefills.next().expect("a prefill of the reader");
+    assert_eq!(crate::harness::row_positions(&prefill, reader)[0], 4);
     assert_eq!(harness.tokens(reader).len(), 2);
 }
 
-/// Every `Copy` is responded to with a `Finish`: the stores the write policy asks for, run by the
-/// group's workers with its next batch, end with the workers' `Finish { ok: true }` (SD §3.5
-/// `responded`; BP §11).
+/// A refusal of a request's pages ends that request with an error naming the cause, and the
+/// scheduler serves on: a later request whose pages the pool places runs to its end (SD §3.5
+/// `Refused`).
 #[test]
-fn every_copy_ends_with_the_workers_finish() {
-    let harness = host_hit();
-    let copies: Vec<u64> = harness
+fn a_refused_grow_fails_its_request_with_the_cause() {
+    let mut harness = Deployment::tokens().build();
+    let refusing = Arc::new(AtomicBool::new(true));
+    let refuses = Arc::clone(&refusing);
+    harness.pool.refuse(move |request| {
+        let refused = refuses.load(Ordering::Relaxed) && matches!(request, Request::Grow { .. });
+        refused.then_some(Cause::Position)
+    });
+    let id = harness.submit(token(1, 5, 4));
+    harness.run_until(10, |harness| harness.terminal(id).is_some());
+    let events = harness.events(id);
+    let [
+        ..,
+        Event::Error { message },
+        Event::Finished {
+            reason: FinishReason::Error,
+            ..
+        },
+    ] = &events[..]
+    else {
+        panic!("{events:?}");
+    };
+    assert!(message.contains("Position"), "{message}");
+    assert!(harness.batches_of(id).is_empty());
+
+    refusing.store(false, Ordering::Relaxed);
+    let next = harness.submit(token(2, 5, 4));
+    harness.settle(100);
+    assert_eq!(harness.tokens(next).len(), 4);
+    assert_eq!(harness.failure(), None);
+}
+
+/// Every question the buffer pool asks the queue pair's allocator (`Completion::Ask`) is answered
+/// once, by an `Answer` naming it (BP: the queue pair's allocator).
+#[test]
+fn every_question_the_pool_asks_is_answered_once() {
+    let mut harness = Deployment::tokens().build();
+    let ids: Vec<RequestId> = (1..=3).map(|id| harness.submit(token(id, 9, 6))).collect();
+    harness.settle(200);
+    for id in &ids {
+        assert_eq!(harness.tokens(*id).len(), 6);
+    }
+
+    let asked: Vec<u64> = harness
         .pool
         .completions()
         .iter()
-        .filter(|(_, _, completion)| matches!(completion, Completion::Copy { .. }))
-        .map(|(_, id, _)| id.0)
+        .filter_map(|(_, _, completion)| match completion {
+            Completion::Ask { question, .. } => Some(*question),
+            _ => None,
+        })
         .collect();
-    assert!(
-        !copies.is_empty(),
-        "the stores were responded to with `Copy`"
-    );
-    for copy in copies {
-        assert!(
-            finished(&harness, copy, true),
-            "copy {copy} was not finished"
-        );
+    assert!(!asked.is_empty());
+    let mut answered: HashMap<u64, usize> = HashMap::new();
+    for (_, request) in numbered(&harness) {
+        if let Request::Answer { question, .. } = request {
+            *answered.entry(question).or_default() += 1;
+        }
     }
-}
-
-/// Whether the buffer pool took a `Finish` of copy `copy` with `ok`.
-fn finished(harness: &Harness, copy: u64, ok: bool) -> bool {
-    harness.taken().into_iter().any(|request| {
-        matches!(request, Request::Finish { copy: of, ok: was, .. } if of.0 == copy && was == ok)
-    })
-}
-
-/// The `Copy` of a request cancelled while it was withheld is given up with `Finish { ok: false }`
-/// through the executor, and the request's owner is detached (SD §3.5 `responded`; BP §11
-/// "Deadlines").
-#[test]
-fn a_dropped_copy_is_given_up_with_a_finish_that_fails_it() {
-    let mut harness = host_hit();
-    // Request 2's `Load` of the block on the host is responded to with `Copy` after it was cancelled.
-    harness
-        .pool
-        .withhold(|request, _| matches!(request, Request::Load { .. }));
-    let cancelled = harness.submit(sharing(2, 1, 5, 2));
-    harness.run_until(10, |harness| harness.pool.withheld() == 1);
-    harness.apply(Message::Cancel(cancelled, FinishReason::Cancelled));
-    harness.pool.release();
-    harness.settle(100);
-
-    let load = load_of(&harness, None).unwrap();
-    assert!(matches!(
-        response_to(&harness, load),
-        Some(Completion::Copy { .. })
-    ));
-    // The give-up is stamped by the copy's workers first (SD §3.1), so it reaches the buffer
-    // pool a pass or two after the request ended.
-    harness.run_until(5, |harness| finished(harness, load, false));
-    let stamped = harness.fake.stamps().into_iter().any(|(group, request)| {
-        group == A && matches!(request, Request::Finish { copy, ok: false, .. } if copy.0 == load)
-    });
-    assert!(stamped, "the give-up passed through the copy's group");
-    let next = harness.submit(token(3, 6, 2));
-    harness.settle(100);
-    assert_eq!(harness.tokens(next).len(), 2);
-}
-
-/// A `Load` refused with the cause `class` (the host copy was written by a layout whose encoding
-/// describes other tensors) is a miss: the request computes the block (SD §3.5 `Refused`).
-#[test]
-fn a_refused_class_of_a_load_is_taken_as_a_miss() {
-    let mut harness = host_hit();
-    harness
-        .pool
-        .refuse(|request| matches!(request, Request::Load { .. }).then_some(Cause::Class));
-    let id = harness.submit(sharing(2, 1, 5, 3));
-    harness.settle(100);
-    assert!(harness.responses().into_iter().any(|response| {
-        matches!(
-            response,
-            (
-                Request::Load { .. },
-                Completion::Refused {
-                    cause: Cause::Class
-                }
-            )
-        )
-    }));
-    assert_eq!(
-        first_written(&harness, id),
-        Some(0),
-        "it computes the block"
-    );
-    assert_eq!(harness.tokens(id).len(), 3);
-    assert_eq!(harness.failure(), None);
-}
-
-/// A `Clone` refused with the cause `key` (the partial block `cache` believed held is gone) is a
-/// miss: a resumed request computes from its full blocks' end (SD §3.5 `Refused`, §4.4). The
-/// request it continues left as migratable with no call in flight (its stop strings held its
-/// decodes back), so its committed tail is the one the resumed request's hit can reach.
-#[test]
-fn a_refused_key_of_a_clone_is_taken_as_a_miss() {
-    let mut harness = Deployment::tokens().build();
-    let mut request = token(1, 6, 20);
-    let id = harness.submit(request.clone());
-    harness.run_until(20, |harness| harness.tokens(id).len() >= 2);
-
-    // The drain ends the request as migratable: its partial last block is committed under its
-    // tail key.
-    let (reply, _replied) = crossbeam_channel::bounded(1);
-    harness.apply(Message::Drain(
-        MigrationCause::Drain,
-        Some(std::time::Instant::now()),
-        false,
-        reply,
-    ));
-    harness.settle(100);
-    assert!(matches!(
-        harness.terminal(id),
-        Some(Event::Migratable { .. })
-    ));
-    let generated = harness.tokens(id);
-    harness.apply(Message::Resume);
-
-    harness
-        .pool
-        .refuse(|request| matches!(request, Request::Clone { .. }).then_some(Cause::Key));
-    request.generated_token_ids = generated.clone();
-    let full = (6 + generated.len() as u32 - 1) / BLOCK * BLOCK;
-    let before = harness.batches().len();
-    harness.submit(request);
-    harness.run_until(200, |harness| {
-        matches!(harness.terminal(id), Some(Event::Finished { .. }))
-    });
-    assert!(harness.responses().into_iter().any(|response| {
-        matches!(
-            response,
-            (
-                Request::Clone { .. },
-                Completion::Refused { cause: Cause::Key }
-            )
-        )
-    }));
-    let prefill = harness
-        .batches()
-        .split_off(before)
-        .into_iter()
-        .find(|batch| batch.function == "prefill" && batch.requests.contains(&id));
-    let first = prefill.unwrap().columns.rows.cache_positions[0];
-    assert_eq!(first as u32, full, "it computes from its full blocks' end");
-    let resumed = harness.tokens(id).len() - generated.len();
-    assert_eq!(
-        resumed,
-        20 - generated.len(),
-        "it generates what it had left"
-    );
-}
-
-/// A refusal that names nothing `cache` can be wrong about (here an `Allocate`'s position, which
-/// the scheduler chose from its own counts) is the scheduler's defect: it fails with the buffer
-/// pool's error naming the cause (SD §3.5 `Refused`, §3.7).
-#[test]
-fn any_other_refusal_fails_the_scheduler() {
-    let mut harness = Deployment::tokens().build();
-    harness
-        .pool
-        .refuse(|request| matches!(request, Request::Allocate { .. }).then_some(Cause::Position));
-    let id = harness.submit(token(1, 5, 4));
-    harness.run_until(10, |harness| harness.failure().is_some());
-    let failure = harness.failure().unwrap();
-    assert!(failure.starts_with("the buffer pool failed: "), "{failure}");
-    assert!(failure.contains("Position"), "{failure}");
-    assert!(matches!(
-        harness.terminal(id),
-        Some(Event::Migratable {
-            cause: MigrationCause::Loss,
-            ..
-        })
-    ));
-}
-
-/// The scheduler gives a copy up at its bound while the workers' own `Finish` of it is on its
-/// way: the buffer pool responds to the first `Finish` it takes and refuses the second with the cause
-/// `copy`, which the scheduler drops; the copy ends once (SD §3.5 `Refused`; BP §11 "Deadlines").
-#[test]
-fn a_give_up_crossing_the_workers_finish_ends_the_copy_once() {
-    let mut harness = host_hit();
-    // The empty batch that runs the load's copy stays on the device past the copy's bound.
-    harness.fake.hold();
-    let id = harness.submit(sharing(2, 1, 5, 3));
-    harness.run_until(10, |harness| harness.fake.held() == 1);
-    std::thread::sleep(Duration::from_millis(1_100));
-
-    // The batch ends and the workers' `Finish` is on its way when the step gives the copy up.
-    harness.fake.release(1);
-    harness.scheduler.step();
-    harness.fake.resume();
-    harness.settle(200);
-
-    let load = load_of(&harness, None).unwrap();
-    let finishes: Vec<(bool, Completion)> = numbered(&harness)
-        .into_iter()
-        .filter_map(|(number, request)| match request {
-            Request::Finish { copy, ok, .. } if copy.0 == load => {
-                Some((ok, response_to(&harness, number).unwrap()))
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        finishes,
-        [
-            (true, Completion::Loaded),
-            (false, Completion::Refused { cause: Cause::Copy })
-        ]
-    );
-    assert_eq!(
-        first_written(&harness, id),
-        Some(4),
-        "it runs from the loaded block"
-    );
-    assert_eq!(harness.tokens(id).len(), 3);
-    assert_eq!(harness.failure(), None);
-}
-
-/// A `Store` to the host responded to with `Full` leaves its blocks where they are: the request ends as
-/// any other, and a later request of the same prompt finds the blocks on the device (SD §3.5
-/// `Full`, §4.4 "The write policy").
-#[test]
-fn a_full_to_a_store_leaves_its_blocks_on_the_device() {
-    let mut harness = Deployment::tokens().host(1).build();
-    let id = harness.submit(token(1, 13, 2));
-    harness.settle(100);
-    assert_eq!(harness.tokens(id).len(), 2);
-    let full = harness.responses().into_iter().any(|response| {
-        matches!(
-            response,
-            (
-                Request::Store {
-                    tier: Medium::Host,
-                    ..
-                },
-                Completion::Full { .. }
-            )
-        )
-    });
-    assert!(full, "the host region holds one block of three");
-
-    let reader = harness.submit(sharing(2, 1, 13, 2));
-    harness.settle(100);
-    let pinned = harness
-        .responses()
-        .into_iter()
-        .find_map(|response| match response {
-            (Request::Pin { keys, .. }, Completion::Pinned { blocks, .. }) => {
-                Some((keys.len(), blocks.len()))
-            }
-            _ => None,
-        });
-    assert_eq!(
-        pinned,
-        Some((3, 3)),
-        "every block within the reuse limit is on the device"
-    );
-    assert_eq!(first_written(&harness, reader), Some(12));
-}
-
-/// A `Load` responded to with `Full` returns the admission to the waiting queue, detached; it is admitted
-/// again once the region has room (SD §3.5 `Full`).
-#[test]
-fn a_full_to_a_load_returns_the_admission_detached() {
-    let mut harness = host_hit();
-    let kv = harness.region("kv-0");
-    // Request 3 holds the five units the region keeps while its prefill is on the device: its
-    // prompt's three blocks, and two more ahead of it.
-    resize(&mut harness, "kv-0", 5);
-    // It caches nothing, so its blocks are free once it ends.
-    harness.fake.hold();
-    let mut holding = token(3, 12, 1);
-    holding.cache.write = false;
-    let holding = harness.submit(holding);
-    harness.run_until(10, |harness| harness.fake.held() >= 1);
-    // The capacity words say the region has room; the buffer pool has none.
-    harness.pool.set_capacity(kv, Some((100, 0, 0)));
-    let id = harness.submit(sharing(2, 1, 5, 3));
-    harness.run_until(10, |harness| {
-        harness
-            .responses()
-            .into_iter()
-            .any(|response| matches!(response, (Request::Load { .. }, Completion::Full { .. })))
-    });
-    harness.pool.set_capacity(kv, None);
-    harness.fake.resume();
-    harness.settle(200);
-    assert_eq!(harness.tokens(holding).len(), 1, "{}", harness.summary());
-    assert_eq!(harness.tokens(id).len(), 3);
-    let owners: Vec<OwnerId> = harness
-        .taken()
-        .into_iter()
-        .filter_map(|request| match request {
-            Request::Attach { owner, .. } => Some(owner),
-            _ => None,
-        })
-        .collect();
-    assert!(owners.len() >= 4, "request 2 was admitted again");
-}
-
-/// When the responses to an admission show a shallower hit than `cache` expected (another epoch
-/// evicted a block it held), the admission takes one more round for the positions the hit lost
-/// and computes from the hit (SD §3.5, §4.4; BP §10 "Admission").
-#[test]
-fn a_shallower_hit_than_cache_expected_costs_one_more_round() {
-    let mut harness = Deployment::tokens().build();
-    harness.submit(token(1, 13, 1));
-    harness.settle(100);
-    let second = harness
-        .taken()
-        .into_iter()
-        .find_map(|request| match request {
-            Request::Commit { at: 1, key, .. } => Some(key),
-            _ => None,
-        });
-    let evicted = harness.elsewhere(&[Request::Evict {
-        keys: vec![second.unwrap()],
-    }]);
-    assert!(matches!(&evicted[..], [Completion::Evicted { keys }] if keys.len() == 1));
-
-    let id = harness.submit(sharing(2, 1, 13, 3));
-    harness.settle(100);
-    let pinned = harness
-        .responses()
-        .into_iter()
-        .find_map(|response| match response {
-            (Request::Pin { keys, .. }, Completion::Pinned { blocks, .. }) => {
-                Some((keys.len(), blocks.len()))
-            }
-            _ => None,
-        });
-    assert_eq!(
-        pinned,
-        Some((3, 1)),
-        "`cache` expected three blocks; one is held"
-    );
-    assert_eq!(
-        first_written(&harness, id),
-        Some(4),
-        "it computes from the hit"
-    );
-    assert_eq!(harness.tokens(id).len(), 3);
-}
-
-/// A copy that has not finished by its bound is given up with `Finish { ok: false }`; the
-/// positions it was to fill are missing, and the request computes those tokens again (SD §4.4
-/// "The bound of a copy").
-#[test]
-fn a_copy_given_up_at_its_bound_computes_its_tokens_again() {
-    let mut harness = host_hit();
-    // The empty batch that runs the load's copy stays on the device past the copy's bound.
-    harness.fake.hold();
-    let id = harness.submit(sharing(2, 1, 5, 3));
-    harness.run_until(10, |harness| harness.fake.held() == 1);
-    std::thread::sleep(Duration::from_millis(1_100));
-    let load = load_of(&harness, None).unwrap();
-    harness.run_until(10, |harness| {
-        harness.taken().into_iter().any(
-            |request| matches!(request, Request::Finish { copy, ok: false, .. } if copy.0 == load),
-        )
-    });
-    harness.fake.resume();
-    harness.settle(200);
-
-    let loaded = harness
-        .responses()
-        .into_iter()
-        .any(|response| matches!(response, (_, Completion::Loaded)));
-    assert!(!loaded, "the copy was given up");
-    assert_eq!(
-        first_written(&harness, id),
-        Some(0),
-        "it computes the block again"
-    );
-    assert_eq!(harness.tokens(id).len(), 3);
-}
-
-/// When a region's `evictable` word counts more unpinned units than the scheduler's view
-/// accounts for (another epoch committed blocks this scheduler does not know of), the scheduler
-/// submits one `List`, and the next `Victims` of the region installs what it learned (SD §4.5).
-#[test]
-fn evictable_beyond_the_schedulers_order_leads_to_one_list() {
-    let mut harness = Deployment::tokens().build();
-    let lists = |harness: &Harness| {
-        let taken = harness.taken().into_iter();
-        taken
-            .filter(|request| matches!(request, Request::List))
-            .count()
-    };
-    assert_eq!(lists(&harness), 1, "the startup `List`");
-
-    let owner = OwnerId(1);
-    let key = Key([7; 32]);
-    let responses = harness.elsewhere(&[
-        Request::Attach { owner, group: A },
-        Request::Allocate {
-            owner,
-            class: 0,
-            at: 0,
-            count: 1,
-            units: 0,
-        },
-        Request::Commit {
-            owner,
-            class: 0,
-            at: 0,
-            key,
-            tokens: BLOCK as u16,
-            after: vec![(A, 0)],
-        },
-        Request::Detach {
-            owner,
-            after: vec![(A, 0)],
-        },
-    ]);
-    assert!(responses.contains(&Completion::Committed), "{responses:?}");
-
-    harness.run(10);
-    assert_eq!(lists(&harness), 2, "one more `List`");
-    let installed = harness
-        .taken()
-        .into_iter()
-        .any(|request| matches!(request, Request::Victims { keys, .. } if keys.contains(&key)));
-    assert!(
-        installed,
-        "the next `Victims` installs the block it learned"
-    );
-}
-
-/// An epoch of another layout on the same device keeps its blocks in a region of its own, valid
-/// in the memory of this scheduler's group (SD §3.8, §4.5; the architecture documentation `List`):
-/// once their host copies lead this scheduler to list the cache, it learns them as host copies
-/// alone, which its host region's order installs, and no `Victims` of its KV region names one, so
-/// its `available` counts no unit of theirs as one its allocations or its shrink could take.
-#[test]
-fn a_listing_puts_no_block_of_another_layout_s_region_in_the_kv_region_s_order() {
-    let mut harness = Deployment::tokens().host(64).build();
-    let (kv, host) = (harness.region("kv-0"), harness.region("host"));
-
-    // The other epoch commits sixteen blocks in its own region and stores them to the host.
-    harness.apart("kv-0", 16);
-    let owner = OwnerId(1);
-    let after = vec![(A, 0)];
-    let keys: Vec<Key> = (0..16).map(|at| Key([100 + at; 32])).collect();
-    let mut asks = vec![
-        Request::Attach { owner, group: A },
-        Request::Allocate {
-            owner,
-            class: 0,
-            at: 0,
-            count: 16,
-            units: 0,
-        },
-    ];
-    for (at, &key) in (0u32..).zip(&keys) {
-        asks.push(Request::Commit {
-            owner,
-            class: 0,
-            at,
-            key,
-            tokens: BLOCK as u16,
-            after: after.clone(),
-        });
+    let asked_once: HashSet<u64> = asked.iter().copied().collect();
+    assert_eq!(asked_once.len(), asked.len(), "each question is asked once");
+    for question in asked {
+        assert_eq!(answered.get(&question), Some(&1), "question {question}");
     }
-    asks.push(Request::Store {
-        group: A,
-        keys: keys.clone(),
-        tier: Medium::Host,
-    });
-    let responses = harness.elsewhere(&asks);
-    let committed = responses
-        .iter()
-        .filter(|response| **response == Completion::Committed)
-        .count();
-    assert_eq!(committed, 16, "{responses:?}");
-    // The `Store` is the last request of the other epoch's queue pair, which numbers them from 1.
-    let store = storage::runtime::RequestId(asks.len() as u64);
-    let responses = harness.elsewhere(&[Request::Finish {
-        copy: store,
-        ok: true,
-        after,
-    }]);
-    assert!(
-        responses
-            .iter()
-            .any(|response| matches!(response, Completion::Stored { .. })),
-        "{responses:?}"
-    );
-
-    let from = harness.taken().len();
-    harness.run(10);
-    let taken = harness.taken().split_off(from);
-    assert!(
-        taken.contains(&Request::List),
-        "the host copies lead to a `List`"
-    );
-    let names = |region: u8| {
-        taken.iter().any(|request| match request {
-            Request::Victims {
-                region: of,
-                keys: named,
-            } => *of == region && named.iter().any(|key| keys.contains(key)),
-            _ => false,
-        })
-    };
-    assert!(
-        names(host),
-        "the host region's order installs their host copies"
-    );
-    assert!(!names(kv), "the KV region's order names no block of theirs");
 }
