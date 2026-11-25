@@ -1347,6 +1347,8 @@ impl Pools {
                 session: client,
                 // `admit` refused a layout of no common version, so this is the agreement.
                 version: open.agree(storage::runtime::VERSIONS).ok(),
+                // The server states its transports ([`super::Sessions::open`]).
+                transports: Vec::new(),
             },
             descriptors,
         ))

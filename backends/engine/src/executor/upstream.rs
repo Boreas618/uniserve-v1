@@ -750,6 +750,7 @@ mod tests {
             registers: Vec::new(),
             session: 0,
             version: None,
+            transports: Vec::new(),
         };
         let created = vec![(
             "kv 0 ab".to_owned(),

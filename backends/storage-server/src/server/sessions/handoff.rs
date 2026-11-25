@@ -88,6 +88,12 @@ impl<'a> RunIndex<'a> {
         fields
     }
 
+    /// The bytes one unit of `field` holds, as its first run states them; `None` for a field
+    /// no run holds.
+    pub(super) fn unit_bytes(&self, field: &str) -> Option<u64> {
+        self.by_field.get(field)?.first().map(|run| run.bytes)
+    }
+
     pub(super) fn find(&self, field: &str, unit: u32) -> Option<&'a UnitRun> {
         let runs = self.by_field.get(field)?;
         let pos = runs.partition_point(|run| run.first <= unit);
@@ -392,7 +398,7 @@ fn tensor(cell: &Cell) -> Region {
 
 /// `placed` with each span that continues the one before it joined to it: the same storages
 /// and hosts, the next rows at the same pitches, or the next bytes of a plain copy.
-fn merge(placed: Vec<Span>) -> Vec<Span> {
+pub(super) fn merge(placed: Vec<Span>) -> Vec<Span> {
     let mut merged: Vec<Span> = Vec::with_capacity(placed.len());
     for next in placed {
         if let Some(span) = merged.last_mut()

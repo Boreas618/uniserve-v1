@@ -22,17 +22,17 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::mpsc;
 
+use evoserve::kv::Transport;
 use storage::protocol::{Lent, LentRank, Region, Span};
 use storage::runtime::OwnerId;
 use storage::{Client, Result};
-use evoserve::kv::Transport;
 
 use super::handoff::{self, Page, Rank};
 use super::hosts::Here;
 use super::polling::{Notice, Notifier};
 use super::{Dispatch, PoolTask, Running, Session, Sessions};
 use crate::ClientId;
-use crate::buffer_pool::{ImportWork, NamedRun};
+use crate::buffer_pool::{ImportWork, NamedPage, NamedRun};
 use crate::server::peers::Secrets;
 use crate::server::{Handling, invalid, resource};
 
@@ -42,8 +42,10 @@ type Tasks = BTreeMap<Option<String>, Vec<(Span, Here)>>;
 /// The lender's ranks of each region its lent blocks lie in, by part.
 type Sources = BTreeMap<String, BTreeMap<u32, Rank>>;
 
-/// One page of an import: its class, the lender's runs and the importing owner's.
-type ImportPage = (u8, Vec<NamedRun>, Vec<NamedRun>);
+/// One page of an import: its class, the lender's pages and the importing owner's, and the
+/// lender's runs of whole units when its pages cover whole units, which a resharded class
+/// reads.
+type ImportPage = (u8, Vec<NamedPage>, Vec<NamedPage>, Option<Vec<NamedRun>>);
 
 impl Sessions {
     /// An import of the pool task `task` of `session` starts ([`ImportWork`]).
@@ -76,6 +78,16 @@ impl Sessions {
                 }
             },
             Some(endpoint) => {
+                let transport = storage::runtime::transport_from_code(work.transport);
+                if !self.transports.contains(&transport) {
+                    let reason = format!(
+                        "the import crosses hosts by {transport:?}, which this host's \
+                         `storage_config.handoff_transports` does not list"
+                    );
+                    tracing::warn!(deployment = session.0, %reason, "a handoff's import cannot run");
+                    self.end_pool_task(number, false);
+                    return None;
+                }
                 if let Err(reason) = self.borrow_remote(&session, number, endpoint, work) {
                     tracing::warn!(deployment = session.0, %reason, "a handoff's import cannot run");
                     self.end_pool_task(number, false);
@@ -100,13 +112,17 @@ impl Sessions {
             .as_deref()
             .ok_or("the lender's owner is gone")?;
         let deployment = session.0.as_str();
-        let mut pages: Vec<(u8, Vec<NamedRun>, Vec<NamedRun>)> = Vec::with_capacity(work.pages.len());
-        for (class, _, destination, source) in &work.pages {
-            pages.push((*class, self.runs(deployment, source)?, self.runs(deployment, destination)?));
-        }
+        let pages: Vec<ImportPage> = work
+            .pages
+            .iter()
+            .map(|(class, _, destination, source)| {
+                let runs = self.runs(deployment, source).ok();
+                (*class, source.clone(), destination.clone(), runs)
+            })
+            .collect();
         let mut source: Sources = BTreeMap::new();
-        for (_, runs, _) in &pages {
-            let region = region_of(std::iter::once(runs))?;
+        for (_, from, ..) in &pages {
+            let region = region_of(from)?;
             let ranks = self
                 .ranks(&session.0, &region, memory)
                 .into_iter()
@@ -157,16 +173,27 @@ impl Sessions {
                 return Ok(None);
             }
             let wanted = |class: u8, position: u32| {
+                lent.pages
+                    .iter()
+                    .find(|(of, at, _)| *of == class && *at == position)
+                    .map(|(.., pages)| pages.clone())
+            };
+            let units = |class: u8, position: u32| {
                 lent.blocks
                     .iter()
                     .find(|(of, at, _)| *of == class && *at == position)
                     .map(|(.., runs)| runs.clone())
             };
-            let mut pages = Vec::with_capacity(work.pages.len());
+            let mut pages: Vec<ImportPage> = Vec::with_capacity(work.pages.len());
             for (class, position, destination, _) in &work.pages {
                 let source = wanted(*class, *position)
                     .ok_or_else(|| format!("the lend holds no page {position} of class {class}"))?;
-                pages.push((*class, source, self.runs(&session.0, destination)?));
+                pages.push((
+                    *class,
+                    source,
+                    destination.clone(),
+                    units(*class, *position),
+                ));
             }
             // A rank the lender's server states without a host is that server's.
             let mut source: Sources = BTreeMap::new();
@@ -212,23 +239,24 @@ impl Sessions {
     ///
     /// The pages of each pair of regions are copied by what the importer's ranks state of them.
     /// An attention class its layout states is resharded by heads between the two layouts
-    /// ([`handoff::spans`]). A class it does not state, a recurrent state's blocks of several
-    /// units in the KV region, is copied unit by unit from the lender's rank of the same part,
-    /// which holds the same partition of the state when the two replicas share their layout;
-    /// another count of ranks, or units of other sizes, refuse the import.
+    /// ([`handoff::spans`]), over the whole units its pages cover. A class it does not state (a
+    /// page of an arena region, which no unit layout describes: an attention block's plane or a
+    /// recurrent state's checkpoint) is copied byte for byte from the lender's rank of the same
+    /// part, which holds the same partition of it when the two replicas share their layout;
+    /// another count of ranks, or pages of other sizes, refuse the import.
     fn import_tasks(
         &self,
         session: &Session,
         work: &ImportWork,
         source: &Sources,
-        pages: &[(u8, Vec<NamedRun>, Vec<NamedRun>)],
+        pages: &[ImportPage],
         lender: Option<&str>,
     ) -> std::result::Result<Tasks, String> {
         // The pages of each pair of regions, the lender's and the importer's.
         let mut regions: BTreeMap<(String, String), Vec<&ImportPage>> = BTreeMap::new();
         for page in pages {
-            let from = region_of(std::iter::once(&page.1))?;
-            let to = region_of(std::iter::once(&page.2))?;
+            let from = region_of(&page.1)?;
+            let to = region_of(&page.2)?;
             regions.entry((from, to)).or_default().push(page);
         }
 
@@ -258,12 +286,18 @@ impl Sessions {
             if !resharded.is_empty() {
                 let resharded: Vec<Page> = resharded
                     .iter()
-                    .map(|(class, source, destination)| Page {
-                        class: *class,
-                        source: units(source),
-                        destination: units(destination),
+                    .map(|(class, _, destination, source)| {
+                        let source = source.as_deref().ok_or_else(|| {
+                            format!("a page of class {class} of the lend covers no whole units")
+                        })?;
+                        let destination = self.runs(&session.0, destination)?;
+                        Ok(Page {
+                            class: *class,
+                            source: units(source),
+                            destination: units(&destination),
+                        })
                     })
-                    .collect();
+                    .collect::<std::result::Result<_, String>>()?;
                 placed.extend(handoff::spans(
                     from_ranks,
                     &to_ranks,
@@ -271,12 +305,15 @@ impl Sessions {
                     storage::runtime::transport_from_code(work.transport),
                 )?);
             }
-            for (_, source, destination) in whole {
-                placed.extend(unit_spans(
+            let whole: Vec<(&[NamedPage], &[NamedPage])> = whole
+                .iter()
+                .map(|(_, source, destination, _)| (source.as_slice(), destination.as_slice()))
+                .collect();
+            if !whole.is_empty() {
+                placed.extend(page_spans(
                     from_ranks,
                     &to_ranks,
-                    source,
-                    destination,
+                    &whole,
                     storage::runtime::transport_from_code(work.transport),
                 )?);
             }
@@ -340,15 +377,17 @@ impl Sessions {
                 "no lend of owner {owner} of session {session} stands"
             )));
         };
-        // The other host's server places the lent pages by the units this host's ranks state.
-        let blocks = blocks
-            .into_iter()
-            .map(|(class, position, pages)| Ok((class, position, self.runs(deployment, &pages)?)))
+        // The other host's server places the lent pages by their bytes in the places this host's
+        // ranks state, and a page of whole units by those units too, which a resharded class
+        // reads. A block of a page inside a unit (an arena region's) states no units.
+        let units = blocks
+            .iter()
+            .map(|(class, position, pages)| Ok((*class, *position, self.runs(deployment, pages)?)))
             .collect::<std::result::Result<Vec<_>, String>>()
-            .map_err(|reason| invalid(&reason))?;
+            .unwrap_or_default();
         let regions: std::collections::BTreeSet<String> = blocks
             .iter()
-            .flat_map(|(.., runs)| runs.iter().map(|(region, ..)| region.clone()))
+            .flat_map(|(.., pages)| pages.iter().map(|(region, ..)| region.clone()))
             .collect();
         let ranks = regions
             .iter()
@@ -367,7 +406,11 @@ impl Sessions {
             .collect();
         Ok(Handling::Response(
             storage::protocol::Response::Borrowed {
-                lent: Lent { blocks, ranks },
+                lent: Lent {
+                    blocks: units,
+                    ranks,
+                    pages: blocks,
+                },
             },
             Vec::new(),
         ))
@@ -392,89 +435,132 @@ impl Sessions {
     }
 }
 
-/// The spans that copy one page whose class the importer's layout does not state, unit by
-/// unit: from each of the lender's ranks `from` to the importer's rank of the same part in `to`,
-/// the page's units `source` into `destination`, byte for byte, each end of another host
-/// reached over `transport`. Both sides must have the same parts and hold the page in the same
-/// number of units.
-fn unit_spans(
+/// The spans that copy pages whose class the importer's layout does not state, byte for byte:
+/// from each of the lender's ranks `from` to the importer's rank of the same part in `to`, each
+/// page of `pages` (the lender's, then the importer's) into the other, each end of another host
+/// reached over `transport`. Both sides must have the same parts and pages of the same bytes.
+///
+/// A page is stated in one rank's part of its region: its bytes lie in the rank's one field of
+/// the region (an arena region's storage), unit `offset / unit bytes` at byte
+/// `offset % unit bytes`, and on into the next units for a page longer than what is left of its
+/// first. Spans that continue one another are joined.
+fn page_spans(
     from: &BTreeMap<u32, Rank>,
     to: &BTreeMap<u32, Rank>,
-    source: &[NamedRun],
-    destination: &[NamedRun],
+    pages: &[(&[NamedPage], &[NamedPage])],
     transport: Transport,
 ) -> std::result::Result<Vec<Span>, String> {
     if from.keys().ne(to.keys()) {
         return Err(format!(
-            "the lender holds a recurrent state over {} ranks and the importer over {}",
+            "the lender holds its pages over {} ranks and the importer over {}",
             from.len(),
             to.len()
         ));
     }
-    let (source, destination) = (units(source), units(destination));
-    if source.len() != destination.len() {
-        return Err(format!(
-            "a page of {} units would fill one of {}",
-            source.len(),
-            destination.len()
-        ));
-    }
-    // Coalesce adjacent `(source, destination)` unit pairs so contiguous state blocks emit one
-    // stretch per segment instead of one span per unit, and index each rank's runs once.
-    let mut pairs: Vec<(u32, u32, u32)> = Vec::new();
-    for (&read, &write) in source.iter().zip(&destination) {
-        match pairs.last_mut() {
-            Some((from_first, to_first, count))
-                if *from_first + *count == read && *to_first + *count == write =>
-            {
-                *count += 1;
-            }
-            _ => pairs.push((read, write, 1)),
-        }
-    }
-
     let mut placed = Vec::new();
     for (part, to_rank) in to {
         let from_rank = &from[part];
+        let (source_field, destination_field) = (sole_field(from_rank)?, sole_field(to_rank)?);
         let from_runs = handoff::RunIndex::new(&from_rank.runs);
         let to_runs = handoff::RunIndex::new(&to_rank.runs);
-        for &(read, write, count) in &pairs {
-            for span in super::spans_indexed(&from_runs, &to_runs, (read, write), count)? {
-                placed.push(Span {
-                    source: handoff::region_at(
-                        from_rank.endpoint.as_deref(),
-                        span.source,
-                        transport,
-                    ),
-                    destination: handoff::region_at(
-                        to_rank.endpoint.as_deref(),
-                        span.destination,
-                        transport,
-                    ),
-                    ..span
-                });
+        for (source, destination) in pages {
+            if source.len() != destination.len() {
+                return Err(format!(
+                    "a block of {} pages would fill one of {}",
+                    source.len(),
+                    destination.len()
+                ));
+            }
+            for ((_, read, bytes), (_, write, written)) in source.iter().zip(destination.iter()) {
+                if bytes != written {
+                    return Err(format!(
+                        "a page of {bytes} bytes would fill one of {written}: the replicas hold \
+                         their pages in other shapes"
+                    ));
+                }
+                let mut done = 0;
+                while done < *bytes {
+                    let (source_at, source_left) = byte_at(&from_runs, source_field, read + done)?;
+                    let (destination_at, destination_left) =
+                        byte_at(&to_runs, destination_field, write + done)?;
+                    let stretch = (bytes - done).min(source_left).min(destination_left);
+                    placed.push(Span {
+                        source: handoff::region_at(
+                            from_rank.endpoint.as_deref(),
+                            source_at.0,
+                            transport,
+                        ),
+                        source_offset: source_at.1,
+                        destination: handoff::region_at(
+                            to_rank.endpoint.as_deref(),
+                            destination_at.0,
+                            transport,
+                        ),
+                        destination_offset: destination_at.1,
+                        bytes: stretch,
+                        rows: 1,
+                        source_pitch: 0,
+                        destination_pitch: 0,
+                    });
+                    done += stretch;
+                }
             }
         }
     }
-    Ok(placed)
+    Ok(handoff::merge(placed))
 }
 
-/// The one region the runs of `blocks` lie in.
-fn region_of<'a>(
-    mut blocks: impl Iterator<Item = &'a Vec<NamedRun>>,
-) -> std::result::Result<String, String> {
+/// The one field a rank's units of an arena region hold, which its pages lie in.
+fn sole_field(rank: &Rank) -> std::result::Result<&str, String> {
+    let mut fields = rank.runs.iter().map(|run| run.field.as_str());
+    let first = fields
+        .next()
+        .ok_or("a rank of the handoff placed no unit of its region")?;
+    if fields.any(|field| field != first) {
+        return Err(format!(
+            "a rank holds its units in fields {first} and others with no layout of its pages: a \
+             page's bytes name no one of them"
+        ));
+    }
+    Ok(first)
+}
+
+/// Where byte `byte` of a rank's part of a region lies in `runs`' field `field`: the storage
+/// and the byte's offset in it, and the bytes left of its unit from there.
+fn byte_at(
+    runs: &handoff::RunIndex<'_>,
+    field: &str,
+    byte: u64,
+) -> std::result::Result<((Region, u64), u64), String> {
+    let unit_bytes = runs
+        .unit_bytes(field)
+        .filter(|bytes| *bytes > 0)
+        .ok_or_else(|| format!("no run of the rank holds {field}"))?;
+    let unit = u32::try_from(byte / unit_bytes)
+        .map_err(|_| format!("byte {byte} lies past every unit of the rank"))?;
+    let run = runs
+        .find(field, unit)
+        .ok_or_else(|| format!("unit {unit}'s {field} lies in no run of its rank"))?;
+    let within = byte % unit_bytes;
+    let storage = Region::Tensor {
+        key: run.key,
+        at: Some(run.location),
+    };
+    let offset = run.offset + u64::from(unit - run.first) * run.bytes + within;
+    Ok(((storage, offset), run.bytes - within))
+}
+
+/// The one region the pages of a block lie in.
+fn region_of(pages: &[NamedPage]) -> std::result::Result<String, String> {
     let mut region: Option<&str> = None;
-    blocks.try_for_each(|runs| {
-        for (name, ..) in runs {
-            match region {
-                Some(held) if held != name => {
-                    return Err(format!("a handoff's pages lie in {held} and {name}"));
-                }
-                _ => region = Some(name),
+    for (name, ..) in pages {
+        match region {
+            Some(held) if held != name => {
+                return Err(format!("a handoff's pages lie in {held} and {name}"));
             }
+            _ => region = Some(name),
         }
-        Ok(())
-    })?;
+    }
     region
         .map(str::to_owned)
         .ok_or_else(|| "a handoff's pages lie in no region".to_owned())
@@ -552,4 +638,155 @@ fn borrow_at(
             notifier.send(Notice::Returned { number, returned });
         })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use evoserve::kv::Transport;
+    use storage::protocol::{Region, Span, UnitRun};
+    use storage::{Key, Location};
+
+    use super::{Rank, page_spans};
+    use crate::buffer_pool::NamedPage;
+
+    /// The bytes of one unit of the arena region, in one rank's part.
+    const UNIT: u64 = 1 << 20;
+
+    /// A rank of `side` whose part of the arena region is one field in two storages of
+    /// `UNIT`-byte units: units 0 to 3 in the first, 4 to 7 in the second.
+    fn rank(side: u8, part: u32, endpoint: Option<&str>) -> Rank {
+        let run = |storage: u8, first: u32| UnitRun {
+            field: "arena".to_owned(),
+            key: key(side, part, storage),
+            location: Location::Host { numa_node: None },
+            first,
+            count: 4,
+            offset: 0,
+            bytes: UNIT,
+        };
+        Rank {
+            endpoint: endpoint.map(str::to_owned),
+            runs: vec![run(0, 0), run(1, 4)],
+            layout: None,
+        }
+    }
+
+    fn key(side: u8, part: u32, storage: u8) -> Key {
+        let mut key = [0; 32];
+        key[0] = side;
+        key[1] = part as u8;
+        key[2] = storage;
+        Key(key)
+    }
+
+    fn page(offset: u64, bytes: u64) -> NamedPage {
+        ("kv".to_owned(), offset, bytes)
+    }
+
+    fn tensor(side: u8, part: u32, storage: u8) -> Region {
+        Region::Tensor {
+            key: key(side, part, storage),
+            at: Some(Location::Host { numa_node: None }),
+        }
+    }
+
+    fn copy(source: (Region, u64), destination: (Region, u64), bytes: u64) -> Span {
+        Span {
+            source: source.0,
+            source_offset: source.1,
+            destination: destination.0,
+            destination_offset: destination.1,
+            bytes,
+            rows: 1,
+            source_pitch: 0,
+            destination_pitch: 0,
+        }
+    }
+
+    fn sides(parts: u32) -> (BTreeMap<u32, Rank>, BTreeMap<u32, Rank>) {
+        (
+            (0..parts).map(|part| (part, rank(1, part, None))).collect(),
+            (0..parts).map(|part| (part, rank(2, part, None))).collect(),
+        )
+    }
+
+    /// Pages inside units, at offsets their allocator chose, copy byte for byte from each
+    /// lender's rank into the importer's rank of the same part, where each lies in its storage;
+    /// consecutive pages join into one copy.
+    #[test]
+    fn pages_inside_units_copy_byte_for_byte_from_the_rank_of_the_same_part() {
+        let (from, to) = sides(2);
+        let lent = [page(UNIT + 4096, 4096), page(UNIT + 8192, 4096)];
+        let imported = [page(5 * UNIT + 65536, 4096), page(5 * UNIT + 69632, 4096)];
+
+        let spans = page_spans(&from, &to, &[(&lent, &imported)], Transport::Nixl).unwrap();
+
+        let expected: Vec<Span> = (0..2)
+            .map(|part| {
+                copy(
+                    (tensor(1, part, 0), UNIT + 4096),
+                    (tensor(2, part, 1), UNIT + 65536),
+                    8192,
+                )
+            })
+            .collect();
+        assert_eq!(spans, expected);
+    }
+
+    /// A page that runs past the end of its first unit continues in the next unit's storage.
+    #[test]
+    fn a_page_across_a_unit_boundary_copies_into_each_unit_s_storage() {
+        let (from, to) = sides(1);
+        let lent = [page(3 * UNIT + UNIT / 2, UNIT)];
+        let imported = [page(0, UNIT)];
+
+        let spans = page_spans(&from, &to, &[(&lent, &imported)], Transport::Nixl).unwrap();
+
+        assert_eq!(
+            spans,
+            [
+                copy(
+                    (tensor(1, 0, 0), 3 * UNIT + UNIT / 2),
+                    (tensor(2, 0, 0), 0),
+                    UNIT / 2
+                ),
+                copy((tensor(1, 0, 1), 0), (tensor(2, 0, 0), UNIT / 2), UNIT / 2),
+            ]
+        );
+    }
+
+    /// A lender on another host is reached over the import's transport.
+    #[test]
+    fn a_lender_of_another_host_is_read_over_the_transport() {
+        let from: BTreeMap<u32, Rank> = [(0, rank(1, 0, Some("lender:7070")))].into();
+        let to: BTreeMap<u32, Rank> = [(0, rank(2, 0, None))].into();
+        let lent = [page(0, 4096)];
+        let imported = [page(4096, 4096)];
+
+        let spans = page_spans(&from, &to, &[(&lent, &imported)], Transport::Mooncake).unwrap();
+
+        assert_eq!(
+            spans[0].source,
+            Region::Remote {
+                endpoint: "lender:7070".to_owned(),
+                region: Box::new(tensor(1, 0, 0)),
+                transport: Transport::Mooncake,
+            }
+        );
+        assert_eq!(spans[0].destination, tensor(2, 0, 0));
+    }
+
+    /// Replicas that split their pages differently share no copy: another count of ranks, or
+    /// pages of other sizes, refuse the import.
+    #[test]
+    fn pages_of_other_shapes_or_parts_refuse_the_import() {
+        let (from, to) = sides(2);
+        let one: BTreeMap<u32, Rank> = [(0, rank(2, 0, None))].into();
+        let lent = [page(0, 8192)];
+
+        assert!(page_spans(&from, &one, &[(&lent, &[page(0, 8192)])], Transport::Nixl).is_err());
+        assert!(page_spans(&from, &to, &[(&lent, &[page(0, 4096)])], Transport::Nixl).is_err());
+    }
 }

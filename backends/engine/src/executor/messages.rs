@@ -848,6 +848,7 @@ mod link_tests {
             }],
             session: 0,
             version: None,
+            transports: Vec::new(),
         };
         (open, opened)
     }

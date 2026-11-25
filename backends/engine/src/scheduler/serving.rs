@@ -1665,6 +1665,18 @@ impl Scheduler {
             return;
         };
         let trace = entry.input.trace;
+        // The pages are read over the first transport the session's Storage Server crosses
+        // hosts by; a server that states none imports nothing, and the request computes its
+        // prompt here.
+        let Some(&transport) = self.transports.first() else {
+            tracing::warn!(
+                request = id.0,
+                "the Storage Server states no handoff transport: the request computes its \
+                 prompt here"
+            );
+            self.take(import.failed());
+            return;
+        };
         let (base, top) = import.positions();
         let block = self.block_size.max(1);
         let mut tables: Vec<(u8, u32, u32)> = Vec::new();
@@ -1689,10 +1701,9 @@ impl Scheduler {
                 session: lend.session,
                 owner: OwnerId(lend.owner),
             },
-            // The importer reads the lent pages over the transfer path every Storage Server
-            // starts with (`storage_config.handoff_transports`' default, NIXL).
+            // The importer's host reads the lent pages (a device copy on one host).
             push: false,
-            transport: runtime::transport_code(evoserve::kv::Transport::Nixl),
+            transport,
             trace,
         });
         self.importing.insert(owner, import);

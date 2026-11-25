@@ -438,13 +438,22 @@ impl PageLayout {
 }
 
 /// The blocks a lent owner holds ([`Request::Borrow`]) and where the ranks of its group hold
-/// their units: per class and position, the block's runs by the names of their regions; per
-/// rank part, its place of the region those runs lie in.
+/// their units: per class and position, the block's runs by the names of their regions, for a
+/// block whose pages cover whole units; per class and position, the block's pages by the names
+/// of their regions (`pages`, from version 41); per rank part, its place of the region those
+/// pages lie in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lent {
     pub blocks: Vec<(u8, u32, Vec<NamedRun>)>,
     pub ranks: Vec<LentRank>,
+    #[serde(default)]
+    pub pages: Vec<(u8, u32, Vec<NamedPage>)>,
 }
+
+/// A page by the name of its region: the region, its first byte and its bytes, counted in one
+/// rank's part of the region (a page of an arena region lies inside a unit, at any offset its
+/// allocator chose).
+pub type NamedPage = (String, u64, u64);
 
 /// A run of units by the name of its region: the region, the first unit and the count.
 pub type NamedRun = (String, u32, u32);

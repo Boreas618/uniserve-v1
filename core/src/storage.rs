@@ -612,6 +612,11 @@ pub struct Opened {
     pub session: u32,
     #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
     pub version: Option<u32>,
+    /// The transports the Storage Server's Transfer Server crosses hosts by in a handoff, the
+    /// first preferred, as its `storage_config.handoff_transports` lists them; none from a
+    /// server that states none.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
+    pub transports: Vec<TransportCode>,
 }
 
 impl Open {

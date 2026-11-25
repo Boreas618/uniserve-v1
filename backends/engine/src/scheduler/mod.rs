@@ -143,6 +143,10 @@ pub struct Scheduler {
     /// The machine's `Import` of each owner whose import the pool has not answered: P/D's
     /// borrower.
     importing: HashMap<OwnerId, evoserve_core::serving::Import>,
+    /// The transports the session's Storage Server crosses hosts by in a handoff, the first
+    /// preferred, as it stated them when the session opened (`storage_config.handoff_transports`):
+    /// an import reads the lent pages over the first.
+    transports: Vec<runtime::TransportCode>,
     /// The scheduler's session with the buffer pool, which a lend names to its importer.
     session: u32,
     /// The moves between groups under way, by the new owner (`Migrate`).
@@ -451,6 +455,7 @@ impl Scheduler {
             next_owner: (rank << 48) + 1,
             lending: HashMap::new(),
             importing: HashMap::new(),
+            transports: opened.transports.clone(),
             session: opened.session,
             moving: HashMap::new(),
             offers: Vec::new(),
