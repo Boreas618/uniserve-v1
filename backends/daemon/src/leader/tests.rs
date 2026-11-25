@@ -117,6 +117,182 @@ async fn a_route_naming_a_scheduler_that_serves_no_more_is_routed_again() {
     engine.shutdown().await.expect("shutdown replicas");
 }
 
+/// A scripted engine's events for a token request: its scheduling, then every token it has yet
+/// to generate up to its limit, and a finish that charges the request's whole usage.
+fn generate_rest(arrival: crate::test_support::Arrival<'_>) -> Vec<Event> {
+    let crate::test_support::Arrival::Submitted(Request::Generation(request)) = arrival else {
+        return Vec::new();
+    };
+    let generated = request.generated_token_ids.len();
+    let mut events = vec![Event::Scheduled {
+        queued_at: 1.0,
+        scheduled_at: 2.0,
+        cached_tokens: 0,
+    }];
+    events.extend(
+        (generated..request.max_und_tokens).map(|position| Event::TextToken {
+            id: u32::from(b'a') + position as u32 % 26,
+            logprob: None,
+        }),
+    );
+    events.push(Event::Finished {
+        reason: FinishReason::MaxTokens,
+        stop_reason: None,
+        prompt_tokens: 4,
+        completion_tokens: request.max_und_tokens,
+    });
+    events
+}
+
+/// Stops `client`'s engine as a lost engine ends: its requests in flight end as migratable
+/// (`MigrationCause::Loss`), and it serves no more.
+async fn lose(client: &Arc<crate::engine::client::EngineClient>) {
+    let mut states = client.states();
+    let stopping = Arc::clone(client);
+    tokio::task::spawn_blocking(move || stopping.shutdown())
+        .await
+        .unwrap();
+    while *states.borrow_and_update() != EngineState::Stopped {
+        states.changed().await.expect("the client states its end");
+    }
+}
+
+/// The token ids of `stream`'s events up to its terminal one, which it returns.
+async fn read_to_end(stream: &mut crate::leader::migration::RequestEvents) -> (Vec<u32>, Event) {
+    let mut tokens = Vec::new();
+    loop {
+        match stream.recv().await {
+            Some(Event::TextToken { id, .. }) => tokens.push(id),
+            Some(event) if event.is_terminal() => return (tokens, event),
+            Some(_) => {}
+            None => panic!("the request ended without a terminal event"),
+        }
+    }
+}
+
+/// Of two replicas, the one a request generates on loses its engine, whose replacement does not
+/// start: the request continues on the replica that serves, from the tokens it generated, and
+/// its consumer reads one stream to the finish. A lost replica's requests do not wait for its
+/// relaunch while another replica serves.
+#[tokio::test]
+async fn a_lost_replicas_request_continues_on_the_replica_that_serves() {
+    let (c0, e0) = scripted_client(1, generate_rest);
+    // The second replica's engine schedules the request and generates one token, then holds it.
+    let (c1, _e1) = scripted_client(1, |_| {
+        vec![
+            Event::Scheduled {
+                queued_at: 1.0,
+                scheduled_at: 2.0,
+                cached_tokens: 0,
+            },
+            Event::TextToken {
+                id: u32::from(b'a'),
+                logprob: None,
+            },
+        ]
+    });
+    let clients = vec![Arc::new(c0), Arc::new(c1)];
+    let engine = leader_over("sim-model".into(), clients.clone());
+
+    let mut request = text_request();
+    let Request::Generation(generation) = &mut request;
+    generation.max_und_tokens = 4;
+    let (mut stream, (replica, _)) = engine.submit(request).await.expect("submit");
+    assert_eq!(
+        replica, 1,
+        "the schedule routes the request to the second replica"
+    );
+    assert!(matches!(stream.recv().await, Some(Event::Scheduled { .. })));
+    assert!(matches!(
+        stream.recv().await,
+        Some(Event::TextToken { id, .. }) if id == u32::from(b'a')
+    ));
+
+    lose(&clients[1]).await;
+    let (tokens, end) = read_to_end(&mut stream).await;
+    assert!(
+        matches!(
+            end,
+            Event::Finished {
+                completion_tokens: 4,
+                ..
+            }
+        ),
+        "{end:?}"
+    );
+    assert_eq!(tokens, b"bcd".map(u32::from));
+
+    // The serving replica continued the request from the token the lost one generated.
+    let Ok(Request::Generation(continued)) = e0.submitted.try_recv() else {
+        panic!("the serving replica took no continuation");
+    };
+    assert_eq!(continued.generated_token_ids, [u32::from(b'a')]);
+    engine.shutdown().await.expect("shutdown replicas");
+}
+
+/// A request routed to compute its prompt on one replica and generate on another, whose decode
+/// replica is lost before the handoff, continues where the deployment's schedule routes it then:
+/// on the replica that serves, with the KV the prefill replica lent.
+#[tokio::test]
+async fn a_handoff_to_a_lost_replica_continues_where_the_schedule_routes_it() {
+    let lend = proto::request::Lend {
+        endpoint: Some("10.0.0.2:7000".to_owned()),
+        session: 3,
+        owner: 9,
+        tokens: 4,
+        stored: 0,
+    };
+    let lent = lend.clone();
+    // The prefill replica samples the first token and lends the KV; a continuation it is given
+    // generates the rest.
+    let (c0, e0) = scripted_client(1, move |arrival| match arrival {
+        crate::test_support::Arrival::Submitted(Request::Generation(request))
+            if request.lend.is_some() =>
+        {
+            generate_rest(arrival)
+        }
+        _ => vec![
+            Event::TextToken {
+                id: u32::from(b'a'),
+                logprob: None,
+            },
+            Event::Migratable {
+                cause: proto::request::MigrationCause::Handoff,
+                denoised_steps: 0,
+                stored_layout: Vec::new(),
+                lend: Some(lent.clone()),
+            },
+        ],
+    });
+    let (c1, _e1) = scripted_client(1, generate_rest);
+    let clients = vec![Arc::new(c0), Arc::new(c1)];
+    let engine = leader_over("sim-model".into(), clients.clone());
+
+    let mut request = text_request();
+    let Request::Generation(generation) = &mut request;
+    generation.max_und_tokens = 3;
+    let (mut stream, _) = engine
+        .submit_routed(request, Some((0, 0)), Some((1, 0)))
+        .await
+        .expect("submit");
+    lose(&clients[1]).await;
+
+    let (tokens, end) = read_to_end(&mut stream).await;
+    assert!(matches!(end, Event::Finished { .. }), "{end:?}");
+    assert_eq!(tokens, b"abc".map(u32::from));
+    let Ok(Request::Generation(prefilled)) = e0.submitted.try_recv() else {
+        panic!("the prefill replica took no request");
+    };
+    assert!(prefilled.transfer);
+    let Ok(Request::Generation(continued)) = e0.submitted.try_recv() else {
+        panic!("the serving replica took no continuation");
+    };
+    assert_eq!(continued.lend, Some(lend));
+    assert_eq!(continued.generated_token_ids, [u32::from(b'a')]);
+    assert!(!continued.transfer);
+    engine.shutdown().await.expect("shutdown replicas");
+}
+
 fn rank_devices(ranks: std::ops::Range<u32>) -> Vec<String> {
     let kind = crate::config::Config::default().device_config.device;
     ranks

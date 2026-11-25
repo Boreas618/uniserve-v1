@@ -17,13 +17,13 @@ use proto::request::{Request, wire};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
-use super::migration::{Migrator, Next, RequestEvents};
+use super::migration::{Migrator, Next, RequestEvents, Target};
 use super::prepare::stats_sink;
 use super::standby::{Action, MainProcess, StandbyOptions, StandbyRoom, Standbys, Storage, rooms};
 use super::updates::{Ended, take};
 use crate::config::Config;
 use crate::engine::client::{
-    EngineClient, EngineOp, EngineState, Program, StateSeeds, SubmitError,
+    EngineClient, EngineOp, EngineReply, EngineState, Program, StateSeeds, SubmitError,
 };
 use crate::engine::control::{EngineControl, LaunchNumbers, NodeOp, NodeReply};
 use crate::engine::hold::{HoldChanges, HoldState, HoldTarget, RequestHold};
@@ -246,6 +246,28 @@ impl StatusChanges {
     }
 }
 
+/// A serving scheduler a route may name.
+struct Candidate {
+    replica: Arc<Replica>,
+    scheduler: u32,
+    slot: Slot,
+}
+
+/// How long a request the deployment's schedule placed nowhere waits before it is routed again.
+const ROUTED_AGAIN: Duration = Duration::from_millis(10);
+
+/// Where the route `(prefill, decode)`, indices into `candidates`, sends a request: the replica
+/// that computes it first and its target, which names a decode replica when that is another one.
+fn target(candidates: &[Candidate], (prefill, decode): (usize, usize)) -> (Arc<Replica>, Target) {
+    let next = |candidate: &Candidate| candidate.replica.next_target(candidate.scheduler);
+    let first = &candidates[prefill];
+    let target = Target {
+        first: next(first),
+        decode: (decode != prefill).then(|| next(&candidates[decode])),
+    };
+    (Arc::clone(&first.replica), target)
+}
+
 /// The serving replica set and its sequential rollout. Replicas keep a
 /// weak reference so an automatic rollback can end the rollout and restore
 /// the deployment's request routing.
@@ -309,36 +331,42 @@ impl Replicas {
     ) -> Arc<Self> {
         let adapters = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
         let updates = Arc::downgrade(updates);
-        let initial: Vec<Arc<Replica>> = clients
-            .into_iter()
-            .enumerate()
-            .map(|(index, client)| {
-                Replica::new_optional(
-                    options,
-                    client,
-                    Arc::clone(&observer),
-                    recorder.clone(),
-                    index,
-                    Arc::clone(&epochs),
-                    std::sync::Weak::clone(&updates),
-                    Arc::clone(&adapters),
-                )
-            })
-            .collect();
-        for replica in &initial {
+        // Each replica's migrator routes the requests a loss or a handoff moves through this
+        // registry ([`Self::route`]), which it refers to without keeping it alive.
+        let replicas = Arc::new_cyclic(|routes: &std::sync::Weak<Self>| {
+            let initial: Vec<Arc<Replica>> = clients
+                .into_iter()
+                .enumerate()
+                .map(|(index, client)| {
+                    Replica::new_optional(
+                        options,
+                        client,
+                        Arc::clone(&observer),
+                        recorder.clone(),
+                        index,
+                        Arc::clone(&epochs),
+                        std::sync::Weak::clone(&updates),
+                        Arc::clone(&adapters),
+                        std::sync::Weak::clone(routes),
+                    )
+                })
+                .collect();
+            Self {
+                serving: watch::Sender::new(initial),
+                replacing: tokio::sync::Mutex::new(()),
+                adapters,
+                updates,
+                epochs,
+                held: AtomicUsize::new(0),
+                split: std::sync::Mutex::new(None),
+            }
+        });
+        for replica in replicas.list() {
             if replica.client().is_some() {
                 replica.monitor();
             }
         }
-        Arc::new(Self {
-            serving: watch::Sender::new(initial),
-            replacing: tokio::sync::Mutex::new(()),
-            adapters,
-            updates,
-            epochs,
-            held: AtomicUsize::new(0),
-            split: std::sync::Mutex::new(None),
-        })
+        replicas
     }
 
     /// Subscribes to changes in the serving replica list.
@@ -368,9 +396,10 @@ impl Replicas {
         self.serving.send_replace(replicas);
     }
 
-    /// Creates a new replica wired into this registry's shared epoch table, updater and adapters.
+    /// Creates a new replica wired into this registry's shared epoch table, updater, adapters and
+    /// routing.
     pub(super) fn create_replica_optional(
-        &self,
+        self: &Arc<Self>,
         options: &Config,
         client: Option<Arc<EngineClient>>,
         observer: Arc<Observer>,
@@ -386,11 +415,12 @@ impl Replicas {
             Arc::clone(&self.epochs),
             std::sync::Weak::clone(&self.updates),
             Arc::clone(&self.adapters),
+            Arc::downgrade(self),
         )
     }
 
     pub(super) fn create_replica(
-        &self,
+        self: &Arc<Self>,
         options: &Config,
         client: Arc<EngineClient>,
         observer: Arc<Observer>,
@@ -530,6 +560,130 @@ impl Replicas {
                 }
             }
         }
+    }
+
+    /// Returns an `EngineClient` for any currently serving replica (falling back to any replica).
+    pub(super) fn any_client(&self) -> Option<Arc<EngineClient>> {
+        self.serving_now()
+            .into_iter()
+            .find_map(|replica| replica.client())
+            .or_else(|| self.list().into_iter().find_map(|replica| replica.client()))
+    }
+
+    /// Waits for a currently serving replica and returns its live `EngineClient`.
+    pub(super) async fn wait_client(&self) -> Result<Arc<EngineClient>, SubmitError> {
+        if let Some(client) = self.any_client().filter(|client| client.is_serving()) {
+            return Ok(client);
+        }
+        let replica = self.wait_ready().await?;
+        replica
+            .client()
+            .filter(|client| client.is_serving())
+            .ok_or_else(|| {
+                SubmitError::Unavailable("serving replica has no engine client".to_owned())
+            })
+    }
+
+    /// Routes a request to the `(prefill, decode)` schedulers its route names, the
+    /// `(replica, scheduler)` coordinates the deployment's `Schedule::pick` chose for it, and
+    /// returns the replica that computes it first with where it goes. A new request and the
+    /// continuation a loss or a handoff moves are routed alike ([`super::migration`]).
+    ///
+    /// The leader makes no routing decision of its own: a route that names no serving scheduler
+    /// (the schedule placed the request nowhere, or the scheduler it named stopped serving) is
+    /// decided again by the deployment's schedule, lent the request and the schedulers serving
+    /// now on a serving engine ([`EngineOp::Route`]). A request the schedule places nowhere waits
+    /// and is routed again, until a deadline the caller sets ends the wait.
+    pub(super) async fn route(
+        &self,
+        request: &Request,
+        mut prefill_slot: Option<(u32, u32)>,
+        mut decode_slot: Option<(u32, u32)>,
+    ) -> Result<(Arc<Replica>, Target), SubmitError> {
+        let candidates_of = |replicas: Vec<Arc<Replica>>| -> Vec<Candidate> {
+            replicas
+                .iter()
+                .flat_map(|replica| {
+                    replica
+                        .scheduler_slots()
+                        .into_iter()
+                        .map(|(scheduler, slot)| Candidate {
+                            replica: Arc::clone(replica),
+                            scheduler,
+                            slot,
+                        })
+                })
+                .collect()
+        };
+        // While an epoch update's targets take a part of the new requests, this request goes to
+        // one side ([`Replicas::excluded`]): a route the schedule chose on the other side is
+        // decided again by the schedule over this side's schedulers.
+        let excluded = self.excluded();
+        let on_side =
+            |replica: &Arc<Replica>| !excluded.iter().any(|other| Arc::ptr_eq(other, replica));
+        loop {
+            self.wait_ready().await?;
+            let mut serving = self.serving_now();
+            if serving.iter().any(&on_side) {
+                serving.retain(&on_side);
+            }
+            let candidates = candidates_of(serving);
+            let find = |pair: (u32, u32)| {
+                candidates
+                    .iter()
+                    .position(|c| c.slot.replica == pair.0 && c.slot.scheduler == pair.1)
+            };
+            if let Some(prefill) = prefill_slot.and_then(find) {
+                let decode = decode_slot.and_then(find).unwrap_or(prefill);
+                return Ok(target(&candidates, (prefill, decode)));
+            }
+
+            (prefill_slot, decode_slot) = self.routed(request, &candidates).await?;
+            if prefill_slot.is_none() {
+                tokio::time::sleep(ROUTED_AGAIN).await;
+            }
+        }
+    }
+
+    /// The route the deployment's schedule chooses for `request` over the serving `candidates`,
+    /// as `(replica, scheduler)` coordinates; `None` where it placed the request nowhere.
+    async fn routed(
+        &self,
+        request: &Request,
+        candidates: &[Candidate],
+    ) -> Result<(Option<(u32, u32)>, Option<(u32, u32)>), SubmitError> {
+        let slots: Vec<proto::request::wire::ReplicaSlot> = candidates
+            .iter()
+            .map(|candidate| proto::request::wire::ReplicaSlot {
+                replica: candidate.slot.replica,
+                scheduler: candidate.slot.scheduler,
+                running: u32::try_from(candidate.slot.running).unwrap_or(u32::MAX),
+                free: candidate.slot.free,
+            })
+            .collect();
+        let client = self.wait_client().await?;
+        let operation = EngineOp::Route {
+            request: request.encode_wire(),
+            slots,
+        };
+        let (prefill, decode) = match client.operate(operation).await {
+            Ok(EngineReply::Routed { prefill, decode }) => (prefill, decode),
+            Ok(other) => {
+                return Err(SubmitError::Unavailable(format!(
+                    "the engine answered a route with {other:?}"
+                )));
+            }
+            Err(error) => {
+                return Err(SubmitError::Unavailable(format!(
+                    "the deployment's schedule did not route the request: {error}"
+                )));
+            }
+        };
+        let coordinates = |slot: Option<u32>| {
+            let candidate = candidates.get(usize::try_from(slot?).ok()?)?;
+            Some((candidate.slot.replica, candidate.slot.scheduler))
+        };
+        Ok((coordinates(prefill), coordinates(decode)))
     }
 
     /// Looks up a loaded LoRA adapter by name.
@@ -697,7 +851,7 @@ impl Replica {
     /// closed so a subsequent live update can recover the replica in place.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the replica's options, engine client, observer, recorder, ordinal, epoch table, updater and adapters"
+        reason = "the replica's options, engine client, observer, recorder, ordinal, epoch table, updater, adapters and the deployment's routing"
     )]
     pub(crate) fn new_optional(
         options: &Config,
@@ -708,13 +862,18 @@ impl Replica {
         epochs: Arc<Epochs>,
         updates: std::sync::Weak<crate::updates::Updater>,
         adapters: Arc<std::sync::Mutex<BTreeMap<String, Adapter>>>,
+        routes: std::sync::Weak<Replicas>,
     ) -> Arc<Self> {
         let hold = Arc::new(RequestHold::new());
         let replica = Arc::new(Self {
             epochs,
             updates,
             ordinal,
-            migrator: Migrator::new(Arc::clone(&hold), options.migration_config.max_migrations),
+            migrator: Migrator::new(
+                Arc::clone(&hold),
+                options.migration_config.max_migrations,
+                routes,
+            ),
             hold: Arc::clone(&hold),
             control: std::sync::OnceLock::new(),
             served: std::sync::Mutex::new(None),
@@ -949,10 +1108,11 @@ impl Replica {
         }
     }
 
-    /// Builds a routing target pointing to this replica (and optional scheduler).
-    pub(super) fn next_target(&self, scheduler: Option<u32>) -> Next {
+    /// Where a route naming this replica's scheduler `scheduler` sends a request.
+    pub(super) fn next_target(&self, scheduler: u32) -> Next {
         Next {
             hold: Arc::clone(&self.hold),
+            replica: u32::try_from(self.ordinal).unwrap_or(u32::MAX),
             scheduler,
         }
     }

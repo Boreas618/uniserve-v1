@@ -26,9 +26,9 @@ use proto::request::Request;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-use self::migration::{RequestEvents, Target};
+use self::migration::RequestEvents;
 use self::prepare::{Checkpoints, epoch_hosts, epoch_launches, prepare_engine};
-use self::replica::{Replicas, Slot};
+use self::replica::Replicas;
 use crate::config::{Config, ModelKind, Stated};
 use crate::engine::client::{EngineClient, EngineOp, EngineReply, SubmitError};
 use crate::engine::control::{EngineControl, LaunchNumbers, NodeOp, NodeReply};
@@ -64,25 +64,6 @@ pub struct Leader {
     jobs: Arc<jobs::Jobs>,
 }
 
-struct Candidate {
-    replica: Arc<Replica>,
-    scheduler: u32,
-    slot: Slot,
-}
-
-/// How long a request the deployment's schedule placed nowhere waits before it is routed again.
-const ROUTED_AGAIN: std::time::Duration = std::time::Duration::from_millis(10);
-
-fn target(candidates: &[Candidate], (prefill, decode): (usize, usize)) -> (Arc<Replica>, Target) {
-    let next = |candidate: &Candidate| candidate.replica.next_target(Some(candidate.scheduler));
-    let first = &candidates[prefill];
-    let target = Target {
-        first: next(first),
-        decode: (decode != prefill).then(|| next(&candidates[decode])),
-    };
-    (Arc::clone(&first.replica), target)
-}
-
 impl Leader {
     /// All replicas currently in the deployment.
     pub(crate) fn replicas(&self) -> Vec<Arc<Replica>> {
@@ -99,27 +80,12 @@ impl Leader {
 
     /// Returns an `EngineClient` for any currently serving replica (falling back to any replica).
     pub(crate) fn any_client(&self) -> Option<Arc<EngineClient>> {
-        self.replicas
-            .serving_now()
-            .into_iter()
-            .find_map(|replica| replica.client())
-            .or_else(|| {
-                self.replicas()
-                    .into_iter()
-                    .find_map(|replica| replica.client())
-            })
+        self.replicas.any_client()
     }
 
     /// Waits for a currently serving replica and returns its live `EngineClient`.
     pub(crate) async fn wait_client(&self) -> Result<Arc<EngineClient>, SubmitError> {
-        if let Some(client) = self.any_client().filter(|client| client.is_serving()) {
-            return Ok(client);
-        }
-        let replica = self.replicas.wait_ready().await?;
-        replica
-            .client()
-            .filter(|client| client.is_serving())
-            .ok_or_else(|| SubmitError::Unavailable("serving replica has no engine client".to_owned()))
+        self.replicas.wait_client().await
     }
 
     /// Snapshots all serving `(replica, scheduler)` slots for engine-hosted `Schedule::pick`
@@ -296,109 +262,6 @@ impl Leader {
             replica.monitor();
         }
         self.replicas.push(replica);
-    }
-
-    /// Routes a new request to the `(prefill, decode)` schedulers its route names, the
-    /// `(replica, scheduler)` coordinates the deployment's `Schedule::pick` chose for it.
-    ///
-    /// The leader makes no routing decision of its own: a route that names no serving scheduler
-    /// (the schedule placed the request nowhere, or the scheduler it named stopped serving) is
-    /// decided again by the deployment's schedule, lent the request and the schedulers serving
-    /// now on a serving engine ([`EngineOp::Route`]). A request the schedule places nowhere waits
-    /// and is routed again, until a deadline the caller sets ends the wait.
-    async fn route_to(
-        &self,
-        request: &Request,
-        mut prefill_slot: Option<(u32, u32)>,
-        mut decode_slot: Option<(u32, u32)>,
-    ) -> Result<(Arc<Replica>, Target), SubmitError> {
-        let candidates_of = |replicas: Vec<Arc<Replica>>| -> Vec<Candidate> {
-            replicas
-                .iter()
-                .flat_map(|replica| {
-                    replica
-                        .scheduler_slots()
-                        .into_iter()
-                        .map(|(scheduler, slot)| Candidate {
-                            replica: Arc::clone(replica),
-                            scheduler,
-                            slot,
-                        })
-                })
-                .collect()
-        };
-        // While an epoch update's targets take a part of the new requests, this request goes to
-        // one side ([`Replicas::excluded`]): a route the schedule chose on the other side is
-        // decided again by the schedule over this side's schedulers.
-        let excluded = self.replicas.excluded();
-        let on_side = |replica: &Arc<Replica>| {
-            !excluded
-                .iter()
-                .any(|other| Arc::ptr_eq(other, replica))
-        };
-        loop {
-            self.replicas.wait_ready().await?;
-            let mut serving = self.replicas.serving_now();
-            if serving.iter().any(&on_side) {
-                serving.retain(&on_side);
-            }
-            let candidates = candidates_of(serving);
-            let find = |pair: (u32, u32)| {
-                candidates
-                    .iter()
-                    .position(|c| c.slot.replica == pair.0 && c.slot.scheduler == pair.1)
-            };
-            if let Some(prefill) = prefill_slot.and_then(find) {
-                let decode = decode_slot.and_then(find).unwrap_or(prefill);
-                return Ok(target(&candidates, (prefill, decode)));
-            }
-
-            (prefill_slot, decode_slot) = self.routed(request, &candidates).await?;
-            if prefill_slot.is_none() {
-                tokio::time::sleep(ROUTED_AGAIN).await;
-            }
-        }
-    }
-
-    /// The route the deployment's schedule chooses for `request` over the serving `candidates`,
-    /// as `(replica, scheduler)` coordinates; `None` where it placed the request nowhere.
-    async fn routed(
-        &self,
-        request: &Request,
-        candidates: &[Candidate],
-    ) -> Result<(Option<(u32, u32)>, Option<(u32, u32)>), SubmitError> {
-        let slots: Vec<proto::request::wire::ReplicaSlot> = candidates
-            .iter()
-            .map(|candidate| proto::request::wire::ReplicaSlot {
-                replica: candidate.slot.replica,
-                scheduler: candidate.slot.scheduler,
-                running: u32::try_from(candidate.slot.running).unwrap_or(u32::MAX),
-                free: candidate.slot.free,
-            })
-            .collect();
-        let client = self.wait_client().await?;
-        let operation = EngineOp::Route {
-            request: request.encode_wire(),
-            slots,
-        };
-        let (prefill, decode) = match client.operate(operation).await {
-            Ok(EngineReply::Routed { prefill, decode }) => (prefill, decode),
-            Ok(other) => {
-                return Err(SubmitError::Unavailable(format!(
-                    "the engine answered a route with {other:?}"
-                )));
-            }
-            Err(error) => {
-                return Err(SubmitError::Unavailable(format!(
-                    "the deployment's schedule did not route the request: {error}"
-                )));
-            }
-        };
-        let coordinates = |slot: Option<u32>| {
-            let candidate = candidates.get(usize::try_from(slot?).ok()?)?;
-            Some((candidate.slot.replica, candidate.slot.scheduler))
-        };
-        Ok((coordinates(prefill), coordinates(decode)))
     }
 
     /// Ends every replica's parked standby.
@@ -779,12 +642,13 @@ impl Leader {
         let trace = request.trace();
         let route = (trace != 0).then(|| enter(Stage::Route, trace));
         let (replica, target) = self
-            .route_to(&request, prefill_slot, decode_slot)
+            .replicas
+            .route(&request, prefill_slot, decode_slot)
             .await?;
         drop(route);
         let submit = (trace != 0).then(|| enter(Stage::Submit, trace));
         let (events, scheduler) = replica
-            .submit(request, target.first.scheduler, target.decode)
+            .submit(request, Some(target.first.scheduler), target.decode)
             .await?;
         drop(submit);
         let served = scheduler.map_or(replica.ordinal() as u32, |scheduler| {

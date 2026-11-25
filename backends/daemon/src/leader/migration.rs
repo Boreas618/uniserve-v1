@@ -7,7 +7,11 @@
 //! denoising step boundary, with the steps of the trajectory the engine
 //! stored. The leader submits every request through its [`Migrator`], which
 //! keeps the facts a continuation needs and, on that event, submits the
-//! request again with them through the hold to the engine that serves next:
+//! request again with them to the engine that serves next: a drain's or a failed
+//! transfer's continuation through the hold of the replica that served it, a loss's
+//! and a handoff's where the deployment's schedule routes it over the replicas
+//! serving then ([`Replicas::route`]), so that a replica's lost engine leaves its
+//! requests to the replicas that serve rather than to a relaunch that may never serve:
 //!
 //! - a token request's generated tokens, every one its engine counted, in
 //!   order (`GenerationRequest::generated_token_ids`);
@@ -48,7 +52,8 @@
 //! A request a prefill replica computed the prompt of migrates by a handoff
 //! (`MigrationCause::Handoff`): the migratable event carries the KV the
 //! replica lent (`Lend`), and the continuation, which names the lend, goes
-//! to the decode replica the request's route named ([`Next`]), whose engine
+//! to the decode replica the request's route named ([`Next`]) while that replica
+//! serves, and otherwise where the schedule routes it then; the engine it goes to
 //! imports the lent pages and generates from them.
 //!
 //! A migration caused by a drain or a handoff is not counted. A request survives
@@ -68,8 +73,8 @@
 //! (`Trajectory::id`) when it is first submitted.
 
 use std::num::NonZeroU64;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, ready};
 use std::time::Instant;
 
@@ -77,15 +82,17 @@ use proto::request::{
     CacheResume, Event, GenerationRequest, Lend, MigrationCause, Request, RequestId,
 };
 
+use super::replica::Replicas;
 use crate::engine::client::{EventStream, StateSeeds, StreamCancelCause, SubmitError};
 use crate::engine::hold::RequestHold;
 
-/// Where a request goes next: the hold of a replica's engine and the scheduler
-/// of it the route names (`None` lets the engine choose).
+/// Where a request goes next: the hold of a replica's engine, and the route's coordinates of the
+/// scheduler it names, the replica and the scheduler's index in its engine.
 #[derive(Clone)]
 pub struct Next {
     pub hold: Arc<RequestHold>,
-    pub scheduler: Option<u32>,
+    pub replica: u32,
+    pub scheduler: u32,
 }
 
 /// Where a request goes: the replica that computes its prompt, and the replica
@@ -101,6 +108,9 @@ pub struct Target {
 /// engines.
 pub struct Migrator {
     hold: Arc<RequestHold>,
+    /// The deployment's replicas, through whose routing a request a loss or a handoff moves
+    /// continues ([`Replicas::route`]); a migrator outlives no deployment it serves.
+    routes: Weak<Replicas>,
     /// Migrations caused by losses or failed transfers a request survives, updated in place when
     /// `migration_config.max_migrations` changes (`Effect::Step`).
     max_migrations: AtomicU32,
@@ -108,10 +118,12 @@ pub struct Migrator {
 
 impl Migrator {
     /// A migrator that submits through `hold`, under which a request survives
-    /// `max_migrations` migrations caused by losses or failed transfers.
-    pub fn new(hold: Arc<RequestHold>, max_migrations: u32) -> Self {
+    /// `max_migrations` migrations caused by losses or failed transfers, and that routes the
+    /// continuations of losses and handoffs over the deployment's replicas `routes`.
+    pub(crate) fn new(hold: Arc<RequestHold>, max_migrations: u32, routes: Weak<Replicas>) -> Self {
         Self {
             hold,
+            routes,
             max_migrations: AtomicU32::new(max_migrations),
         }
     }
@@ -149,6 +161,7 @@ impl Migrator {
             request: Some(record),
             num_computed_tokens: 0,
             hold: Some(Arc::clone(&self.hold)),
+            routes: Weak::clone(&self.routes),
             decode,
             max_migrations: self.max_migrations.load(Ordering::Relaxed),
             counted: 0,
@@ -284,9 +297,12 @@ pub struct RequestEvents {
     /// admission's hit found. The record states it (`CacheResume::num_computed_tokens`) once
     /// the request migrates or crosses an exec.
     num_computed_tokens: u32,
-    /// The hold the request migrates through; `None` for a request this
-    /// process took over, which the engine that serves it admitted.
+    /// The hold of the replica that serves the request now, through which a drain or a failed
+    /// transfer continues it; `None` for a request this process took over without its record,
+    /// which the engine that serves it admitted.
     hold: Option<Arc<RequestHold>>,
+    /// The deployment's replicas, whose routing places a continuation a loss or a handoff moves.
+    routes: Weak<Replicas>,
     /// The decode replica a handoff continues the request on.
     decode: Option<Next>,
     max_migrations: u32,
@@ -343,6 +359,7 @@ impl Migrator {
         RequestEvents {
             stream,
             hold: record.as_ref().map(|_| Arc::clone(&self.hold)),
+            routes: Weak::clone(&self.routes),
             request: record,
             num_computed_tokens,
             decode: None,
@@ -541,42 +558,79 @@ impl RequestEvents {
             }
             self.counted += 1;
         }
-        // A handoff continues on the decode replica its route named, which serves the request
-        // from then on; any other migration on the replica that served it.
-        let (hold, scheduler) = match (cause, self.decode.take()) {
-            (MigrationCause::Handoff, Some(next)) => {
-                *hold = Arc::clone(&next.hold);
-                (next.hold, next.scheduler)
+        // Admission resolves the current owner first. After a daemon handoff that owner supplies
+        // both the engine and the continuation's state. The request waits as every held
+        // submission does (`RequestHold`): until an engine serves, however long the deployment
+        // takes to start one (a relaunch captures every graph again), or until no engine will
+        // serve, which fails it with the reason. Its client bounds the wait too: a disconnect
+        // drops these events and cancels it.
+        let (client, continuation, scheduler) = match cause {
+            // A drain and a failed transfer are the serving replica's own: its engine, or the
+            // one of the epoch it moves to, serves the request next. The continuation names no
+            // scheduler: the next engine's are of another epoch, not the ones the routing program
+            // chose among, and its least loaded takes it.
+            MigrationCause::Drain | MigrationCause::Transfer => {
+                // A request an epoch change moves to an epoch computing other numerics
+                // continues with the state it reached (`in_flight = keep`).
+                let previous_epoch = (cause == MigrationCause::Drain).then(|| self.stream.epoch());
+                let (client, kept) = hold
+                    .ready(previous_epoch)
+                    .await
+                    .map_err(|error| failed(format!("the request could not migrate: {error}")))?;
+                let continuation = continuation(
+                    request,
+                    &migration,
+                    kept,
+                    self.stream.cache_resume(),
+                    self.num_computed_tokens,
+                );
+                (client, continuation, None)
             }
-            (_, decode) => {
-                self.decode = decode;
-                (Arc::clone(hold), None)
+            // A loss and a handoff are routed by the deployment's schedule over the replicas
+            // serving then: a handoff to the decode replica its route named while that one
+            // serves, a loss wherever the schedule places it. A replica that lost its engine
+            // serves nothing until its replacement does, so its requests continue on the replicas
+            // that serve rather than wait for a relaunch that may never serve; with no replica
+            // serving, the route waits until one does.
+            MigrationCause::Loss | MigrationCause::Handoff => {
+                let named = match (cause, self.decode.take()) {
+                    (MigrationCause::Handoff, Some(next)) => Some((next.replica, next.scheduler)),
+                    _ => None,
+                };
+                let mut continuation = continuation(
+                    request,
+                    &migration,
+                    None,
+                    self.stream.cache_resume(),
+                    self.num_computed_tokens,
+                );
+                let routes = self.routes.upgrade().ok_or_else(|| {
+                    failed(
+                        "the request could not migrate: the deployment serves no more".to_owned(),
+                    )
+                })?;
+                let (_replica, target) = routes
+                    .route(&continuation, named, None)
+                    .await
+                    .map_err(|error| failed(format!("the request could not migrate: {error}")))?;
+                drop(routes);
+                // A continuation the schedule routes as a new request (one lost before its first
+                // token) hands its KV off as a new request does when its route names a decode
+                // replica; a continuation carrying tokens or a lend is generated where admitted.
+                let transfer = target.decode.is_some();
+                let Request::Generation(record) = request;
+                record.transfer = transfer;
+                let Request::Generation(submitted) = &mut continuation;
+                submitted.transfer = transfer;
+                *hold = Arc::clone(&target.first.hold);
+                self.decode = target.decode;
+                let (client, _) =
+                    target.first.hold.ready(None).await.map_err(|error| {
+                        failed(format!("the request could not migrate: {error}"))
+                    })?;
+                (client, continuation, Some(target.first.scheduler))
             }
         };
-        // A request an epoch change moves to an epoch computing other
-        // numerics continues with the state it reached (`in_flight = keep`).
-        let previous_epoch = (cause == MigrationCause::Drain).then(|| self.stream.epoch());
-        // Admission resolves the current owner first. After a daemon handoff
-        // that owner supplies both the engine and the continuation's state.
-        // The request waits as every held submission does (`RequestHold`): until
-        // an engine serves, however long the deployment takes to start one (a
-        // relaunch captures every graph again), or until the hold closes because
-        // no engine will serve, which fails it with the reason. Its client bounds
-        // the wait too: a disconnect drops these events and cancels it.
-        let (client, kept) = hold
-            .ready(previous_epoch)
-            .await
-            .map_err(|error| failed(format!("the request could not migrate: {error}")))?;
-        let continuation = continuation(
-            request,
-            &migration,
-            kept,
-            self.stream.cache_resume(),
-            self.num_computed_tokens,
-        );
-        // The continuation of a drain or a loss names no scheduler: the next engine's are of
-        // another epoch, not the ones the routing program chose among, and its least loaded
-        // takes it. A handoff's continuation goes to the decode scheduler its route named.
         let (stream, _scheduler) = client
             .submit(continuation, scheduler)
             .await
@@ -773,6 +827,14 @@ mod tests {
         )
     }
 
+    /// A deployment of one replica whose engine `client` is, and that replica's hold, whose
+    /// target a test changes as the replica's engine is lost and replaced.
+    fn deployment(client: Arc<EngineClient>) -> (crate::leader::Leader, Arc<RequestHold>) {
+        let leader = crate::test_support::leader_over("sim-model".into(), vec![client]);
+        let hold = Arc::clone(&leader.replicas()[0].hold);
+        (leader, hold)
+    }
+
     /// A request whose engine drains goes on on the engine that serves next:
     /// its consumer reads every token it generates, one scheduling event,
     /// and a finish that charges its whole usage.
@@ -791,7 +853,7 @@ mod tests {
             out
         });
         hold.set_target(HoldTarget::Engine(Arc::new(first)));
-        let migrator = Migrator::new(Arc::clone(&hold), 0);
+        let migrator = Migrator::new(Arc::clone(&hold), 0, Weak::new());
         let (mut events, _) = migrator
             .submit(Request::Generation(Box::new(request(200))), None, None)
             .await
@@ -889,7 +951,7 @@ mod tests {
         asking.prompt_token_ids = prompt.clone();
         asking.sampling.return_prompt_logprobs = true;
         asking.sampling.n_prompt_logprobs = 2;
-        let migrator = Migrator::new(Arc::clone(&hold), 0);
+        let migrator = Migrator::new(Arc::clone(&hold), 0, Weak::new());
         let (mut events, _) = migrator
             .submit(Request::Generation(Box::new(asking)), None, None)
             .await
@@ -972,7 +1034,7 @@ mod tests {
         let mut asking = request(2);
         asking.prompt_token_ids = prompt;
         asking.sampling.return_prompt_logprobs = true;
-        let migrator = Migrator::new(Arc::clone(&hold), 0);
+        let migrator = Migrator::new(Arc::clone(&hold), 0, Weak::new());
         let (mut events, _) = migrator
             .submit(Request::Generation(Box::new(asking)), None, None)
             .await
@@ -1009,11 +1071,9 @@ mod tests {
     /// to put a generated token in.
     #[tokio::test]
     async fn a_resumed_stream_keeps_the_scheduling_its_consumer_never_read() {
-        let hold = Arc::new(RequestHold::new());
-        hold.set_target(HoldTarget::Engine(migrating(1, MigrationCause::Loss)));
-        let migrator = Migrator::new(Arc::clone(&hold), 1);
-        let (mut events, _) = migrator
-            .submit(Request::Generation(Box::new(request(1))), None, None)
+        let (leader, hold) = deployment(migrating(1, MigrationCause::Loss));
+        let (mut events, _) = leader
+            .submit(Request::Generation(Box::new(request(1))))
             .await
             .unwrap();
 
@@ -1048,11 +1108,9 @@ mod tests {
     /// and by the hold closing, never by a clock of its own.
     #[tokio::test]
     async fn a_lost_engines_request_waits_through_a_slow_relaunch() {
-        let hold = Arc::new(RequestHold::new());
-        hold.set_target(HoldTarget::Engine(migrating(1, MigrationCause::Loss)));
-        let migrator = Migrator::new(Arc::clone(&hold), 3);
-        let (mut events, _) = migrator
-            .submit(Request::Generation(Box::new(request(8))), None, None)
+        let (leader, hold) = deployment(migrating(1, MigrationCause::Loss));
+        let (mut events, _) = leader
+            .submit(Request::Generation(Box::new(request(8))))
             .await
             .unwrap();
         hold.set_target(HoldTarget::Holding);
@@ -1103,7 +1161,7 @@ mod tests {
         for cause in [MigrationCause::Loss, MigrationCause::Transfer] {
             let hold = Arc::new(RequestHold::new());
             hold.set_target(HoldTarget::Engine(migrating(1, cause)));
-            let migrator = Migrator::new(Arc::clone(&hold), 0);
+            let migrator = Migrator::new(Arc::clone(&hold), 0, Weak::new());
             let (mut events, _) = migrator
                 .submit(Request::Generation(Box::new(request(8))), None, None)
                 .await
@@ -1126,7 +1184,7 @@ mod tests {
             Arrival::TakenOver(_) | Arrival::Submitted(_) => Vec::new(),
         });
         let stream = client.take_over(RequestId(5), 0).unwrap();
-        let migrator = Migrator::new(Arc::new(RequestHold::new()), 0);
+        let migrator = Migrator::new(Arc::new(RequestHold::new()), 0, Weak::new());
         let mut events = migrator.take_over(stream, 0, None);
         assert!(matches!(events.recv().await, Some(Event::Error { .. })));
     }
@@ -1144,7 +1202,6 @@ mod tests {
             id: u32::from(letter),
             logprob: None,
         };
-        let hold = Arc::new(RequestHold::new());
         let (first, _) = scripted_client(1, move |_| {
             vec![
                 scheduling(),
@@ -1156,12 +1213,11 @@ mod tests {
                 migratable(MigrationCause::Loss, 0, &[]),
             ]
         });
-        hold.set_target(HoldTarget::Engine(Arc::new(first)));
+        let (leader, hold) = deployment(Arc::new(first));
         let mut seeded = request(4);
         seeded.sampling.seed = Some(17);
-        let migrator = Migrator::new(Arc::clone(&hold), 1);
-        let (mut events, _) = migrator
-            .submit(Request::Generation(Box::new(seeded)), None, None)
+        let (mut events, _) = leader
+            .submit(Request::Generation(Box::new(seeded)))
             .await
             .unwrap();
         let (next, next_engine) =
@@ -1226,7 +1282,7 @@ mod tests {
             num_computed_tokens: 4,
         });
         let hold = Arc::new(RequestHold::new());
-        let migrator = Migrator::new(Arc::clone(&hold), 0);
+        let migrator = Migrator::new(Arc::clone(&hold), 0, Weak::new());
         let mut events = migrator.take_over(stream, 1, Some(Request::Generation(Box::new(record))));
         let (next, next_engine) = scripted_client(2, |_| vec![finished(2)]);
         hold.set_target(HoldTarget::Engine(Arc::new(next)));
@@ -1272,7 +1328,6 @@ mod tests {
             id: u32::from(letter),
             logprob: None,
         };
-        let prefill = Arc::new(RequestHold::new());
         let (first, first_engine) = scripted_client(1, move |_| {
             vec![
                 token(b'a'),
@@ -1284,19 +1339,20 @@ mod tests {
                 },
             ]
         });
-        prefill.set_target(HoldTarget::Engine(Arc::new(first)));
-        let decode = Arc::new(RequestHold::new());
         let (second, second_engine) =
             scripted_client(1, move |_| vec![token(b'b'), token(b'c'), finished(3)]);
-        decode.set_target(HoldTarget::Engine(Arc::new(second)));
+        let leader = crate::test_support::leader_over(
+            "sim-model".into(),
+            vec![Arc::new(first), Arc::new(second)],
+        );
 
-        let migrator = Migrator::new(Arc::clone(&prefill), 0);
-        let next = Next {
-            hold: Arc::clone(&decode),
-            scheduler: Some(0),
-        };
-        let (mut events, _) = migrator
-            .submit(Request::Generation(Box::new(request(3))), None, Some(next))
+        // The route computes the prompt on replica 0 and generates the tokens on replica 1.
+        let (mut events, _) = leader
+            .submit_routed(
+                Request::Generation(Box::new(request(3))),
+                Some((0, 0)),
+                Some((1, 0)),
+            )
             .await
             .unwrap();
         let mut tokens = Vec::new();
