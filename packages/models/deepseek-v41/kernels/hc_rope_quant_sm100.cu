@@ -1626,33 +1626,19 @@ extern "C" __global__ void __launch_bounds__(256) quantize_sm100(
 #endif
 
 #ifdef EVOSERVE_KERNEL_SPLIT_Q_KV_NORM_COMMIT
-__device__ __forceinline__ int32_t dsv41_find_request(
-    const int32_t* __restrict__ offsets,
-    int32_t requests,
-    int32_t token) {
-    int32_t lo = 0;
-    int32_t hi = requests - 1;
-    while (lo < hi) {
-        const int32_t mid = (lo + hi + 1) >> 1;
-        if (offsets[mid] <= token) {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    return lo;
-}
-
 // Fused `split_q_kv_norm` + `commit` (Q_DIM = 1280, KV_DIM = 512, ROPE = 64).
 // Grid: [tokens, 1, 1], Block: 224 threads (warps 0..4 = Q norm+quant, warps 5..6 = KV norm+RoPE+commit).
+//
+// A token writes its row of each plane at its cache slot `slots[tok]` (`page · page_size +
+// offset`, -1 for none), the base's slot of the token's own position, which the base computed
+// from the row's table where its block is writable: the kernel derives no row of its own from
+// the tables, so it writes no block the base did not give the token.
 extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
     const __nv_bfloat16* __restrict__ q_kv_ptr,
     const __nv_bfloat16* __restrict__ q_norm_ptr,
     const __nv_bfloat16* __restrict__ kv_norm_ptr,
     const int32_t* __restrict__ positions_ptr,
-    const int32_t* __restrict__ offsets_ptr,
     const int32_t* __restrict__ slots_ptr,
-    const int32_t* __restrict__ tables_ptr,
     const float* __restrict__ freq_ptr,
     const float* __restrict__ proj_ptr,
     uint8_t* __restrict__ qr_codes_ptr,
@@ -1660,9 +1646,7 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
     __nv_bfloat16* __restrict__ win_plane_ptr,
     __nv_bfloat16* __restrict__ pool_kv_plane_ptr,
     __nv_bfloat16* __restrict__ pool_sc_plane_ptr,
-    int64_t requests,
     int64_t width,
-    int64_t pitch,
     int64_t page_size,
     int64_t page_stride,
     int64_t window_off,
@@ -1734,7 +1718,8 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
         const int ktid = tid - 160;
         const int kw = ktid >> 5;
         const int c8 = ktid * 8;
-        if (__ldg(slots_ptr + tok) < 0) return;
+        const int32_t slot = __ldg(slots_ptr + tok);
+        if (slot < 0) return;
 
         const uint4 rx = *reinterpret_cast<const uint4*>(row + 1280 + c8);
         const __nv_bfloat162* bx = reinterpret_cast<const __nv_bfloat162*>(&rx);
@@ -1758,7 +1743,6 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
         const uint4 rg = __ldg(reinterpret_cast<const uint4*>(kv_norm_ptr + c8));
         const __nv_bfloat162* bg = reinterpret_cast<const __nv_bfloat162*>(&rg);
         const int32_t raw_pos = __ldg(positions_ptr + tok);
-        const int32_t pos = max(raw_pos, 0);
         float y[8];
         float amax = 1e-4f;
         if (ktid >= 56) {
@@ -1813,11 +1797,8 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
             pk[j] = dsv41_pack_e4m3x2(y[2 * j] * inv, y[2 * j + 1] * inv);
         }
 
-        const int32_t req =
-            dsv41_find_request(offsets_ptr, static_cast<int32_t>(requests), static_cast<int32_t>(tok));
-        const int64_t pg_idx = (page_size == 64) ? (pos >> 6) : (pos / static_cast<int32_t>(page_size));
-        const int64_t pg_off = (page_size == 64) ? (pos & 63) : (pos % static_cast<int32_t>(page_size));
-        const int32_t pg = __ldg(tables_ptr + static_cast<int64_t>(req) * pitch + pg_idx);
+        const int64_t pg = slot / page_size;
+        const int64_t pg_off = slot % page_size;
         // The row's element in each plane: pages lie `page_stride` apart (a field of the
         // context's pages in the device arena), a page's rows `width` apart.
         const int64_t row_idx = static_cast<int64_t>(pg) * page_stride + pg_off * width;

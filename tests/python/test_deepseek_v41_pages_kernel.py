@@ -169,6 +169,43 @@ def step(
     return ints(positions), slots, ints(offsets), lanes
 
 
+def slots_for(
+    positions: torch.Tensor, offsets: torch.Tensor, tables: torch.Tensor
+) -> torch.Tensor:
+    """Each token's cache slot as the base computes it: its request's page of
+    its position, through the request's table row, times ``PAGE`` plus the
+    position's offset in the page.
+    """  # noqa: D205
+    at, spans, rows = positions.tolist(), offsets.tolist(), tables.tolist()
+    slots = [
+        rows[request][at[token] // PAGE] * PAGE + at[token] % PAGE
+        for request in range(len(spans) - 1)
+        for token in range(spans[request], spans[request + 1])
+    ]
+    return torch.tensor(slots, dtype=torch.int32, device="cuda")
+
+
+def past_its_row() -> tuple[torch.Tensor, ...]:
+    """A step whose first token's position lies past its request's table row.
+
+    Two requests of one-page rows (``pitch`` 1): request 0's token at
+    position ``PAGE + 5``, whose page the row does not hold, with the slot
+    the base gave it in its own page 0; request 1's token at position 3 of
+    its page 1. Returns the positions, the offsets, the contiguous tables and
+    the slots of the contiguous layout.
+    """
+
+    def ints(values: list[int]) -> torch.Tensor:
+        return torch.tensor(values, dtype=torch.int32, device="cuda")
+
+    return (
+        ints([PAGE + 5, 3]),
+        ints([0, 1, 2]),
+        ints([[0], [1]]),
+        ints([0 * PAGE + 5, 1 * PAGE + 3]),
+    )
+
+
 def test_commit_writes_each_row_into_its_page_of_every_plane(
     kernel: ModuleType,
 ) -> None:
@@ -191,7 +228,7 @@ def test_commit_writes_each_row_into_its_page_of_every_plane(
             views[1],
             views[2],
             tables,
-            slots,
+            slots_for(positions, offsets, tables),
             positions,
             offsets,
             len(offsets) - 1,
@@ -221,6 +258,53 @@ def test_commit_writes_each_row_into_its_page_of_every_plane(
             mirror[index] = planes.contiguous[p][j]
     assert same_bits(planes.arena, expected)
     assert not same_bits(planes.arena, before), "the step wrote its rows"
+
+
+def test_commit_writes_a_row_at_its_slot_and_none_past_its_table_row(
+    kernel: ModuleType,
+) -> None:
+    # Request 0's token lies at a position past its one-page row: the row the
+    # kernel would read for it from the tables is request 1's. It writes at
+    # the slot the base gave it, and request 1's page keeps every byte but
+    # the row of request 1's own token.
+    planes = Planes.build(count=3, pages=2, seed=51)
+    positions, offsets, tables, slots = past_its_row()
+    tokens, dim = 2, 512
+    codes = finite_bytes(tokens * dim, 52).view(torch.float8_e4m3fn)
+    scales = finite_bytes(tokens * dim // 32, 53)
+    projections = finite_bytes(4 * tokens * 2 * dim, 54).view(torch.float32)
+    before = [plane.clone() for plane in planes.contiguous]
+
+    kernel.commit[(tokens,)](
+        codes,
+        scales,
+        projections,
+        planes.contiguous[0],
+        planes.contiguous[1],
+        planes.contiguous[2],
+        tables,
+        slots,
+        positions,
+        offsets,
+        2,
+        tokens,
+        WIDTH,
+        1,
+        planes.contiguous[0].stride(0),
+        272,
+        RATIO=2,
+        DIM=dim,
+        PAGE=PAGE,
+        REQUESTS=2,
+    )
+    torch.cuda.synchronize()
+
+    for plane, kept in zip(planes.contiguous, before, strict=True):
+        expected = kept.clone()
+        expected[0, 5] = plane[0, 5]
+        expected[1, 3] = plane[1, 3]
+        assert same_bits(plane, expected)
+        assert not same_bits(plane[0, 5], kept[0, 5]), "its slot's row"
 
 
 def test_attend_reads_window_keys_and_entries_through_the_page_stride(
@@ -325,7 +409,7 @@ def test_compress_pools_member_rows_and_writes_its_entry_through_the_stride(
             views[1],
             views[2],
             tables,
-            slots,
+            slots_for(positions, offsets, tables),
             positions,
             offsets,
             len(offsets) - 1,

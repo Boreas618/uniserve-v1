@@ -578,9 +578,7 @@ impl Kernel<SplitQKvNormCommit> for SplitQKvNormCommitKernel {
             && a.qr_scales.dtype() == DType::U8
             && a.projections.dtype() == DType::F32
         {
-            let requests = a.place.offsets.len() - 1;
             let width = a.win_plane.width();
-            let pitch = a.place.tables.width();
             let page_size = a.win_plane.shape()[1];
             let page_stride = shared_stride(&[a.win_plane, a.pool_kv_plane, a.pool_sc_plane])?;
             let (factor, low, high) = a.rotation.yarn.unwrap_or((1.0, 0.0, 1.0));
@@ -597,9 +595,7 @@ impl Kernel<SplitQKvNormCommit> for SplitQKvNormCommitKernel {
                 Arg::Read(a.q_norm),
                 Arg::Read(a.kv_norm),
                 Arg::Read(a.place.positions),
-                Arg::Read(a.place.offsets),
                 Arg::Read(a.place.slots),
-                Arg::Read(a.place.tables),
                 Arg::Read(a.rotation.freq),
                 Arg::Read(a.projections),
                 Arg::Write(a.qr_codes),
@@ -607,9 +603,7 @@ impl Kernel<SplitQKvNormCommit> for SplitQKvNormCommitKernel {
                 Arg::Write(a.win_plane),
                 Arg::Write(a.pool_kv_plane),
                 Arg::Write(a.pool_sc_plane),
-                Arg::from(requests),
                 Arg::from(width),
-                Arg::from(pitch),
                 Arg::from(page_size),
                 Arg::from(page_stride),
                 Arg::from(a.window),

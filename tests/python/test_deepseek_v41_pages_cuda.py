@@ -40,6 +40,7 @@ _layouts = _sibling()
 PAGE, WIDTH = _layouts.PAGE, _layouts.WIDTH
 Planes, finite_bytes = _layouts.Planes, _layouts.finite_bytes
 same_bits, step = _layouts.same_bits, _layouts.step
+slots_for, past_its_row = _layouts.slots_for, _layouts.past_its_row
 
 pytestmark = [
     pytest.mark.unit,
@@ -234,9 +235,7 @@ def test_split_commit_writes_each_row_into_its_page_of_every_plane(
             q_norm_ptr=q_norm,
             kv_norm_ptr=kv_norm,
             positions_ptr=positions,
-            offsets_ptr=offsets,
-            slots_ptr=slots,
-            tables_ptr=tables,
+            slots_ptr=slots_for(positions, offsets, tables),
             freq_ptr=freq,
             proj_ptr=projections,
             qr_codes_ptr=codes,
@@ -244,9 +243,7 @@ def test_split_commit_writes_each_row_into_its_page_of_every_plane(
             win_plane_ptr=views[0],
             pool_kv_plane_ptr=views[1],
             pool_sc_plane_ptr=views[2],
-            requests=len(offsets) - 1,
             width=WIDTH,
-            pitch=pitch,
             page_size=PAGE,
             page_stride=views[0].stride(0),
             window_off=272,
@@ -263,6 +260,59 @@ def test_split_commit_writes_each_row_into_its_page_of_every_plane(
     assert same_bits(contiguous_codes, strided_codes)
     assert same_bits(planes.arena, mirrored(planes, before))
     assert not same_bits(planes.arena, before), "the step wrote its rows"
+
+
+def test_split_commit_writes_a_row_at_its_slot_and_none_past_its_table_row(
+    program,
+) -> None:
+    # Request 0's token lies at a position past its one-page row, whose page
+    # the tables would read from request 1's row: it writes at the slot the
+    # base gave it, and request 1's page keeps every byte but the row of
+    # request 1's own token.
+    kernel = program(
+        "hc_rope_quant_sm100_build",
+        kernel="split_q_kv_norm_commit_sm100",
+        yarn=False,
+        ratio=2,
+    )
+    planes = Planes.build(count=3, pages=2, seed=61)
+    positions, _, _, slots = past_its_row()
+    generator = torch.Generator(device="cuda").manual_seed(63)
+    q_kv = torch.randn(2, 1280 + 512, device="cuda", generator=generator).to(
+        torch.bfloat16
+    )
+    before = [plane.clone() for plane in planes.contiguous]
+
+    kernel(
+        (2, 1, 1),
+        q_kv_ptr=q_kv,
+        q_norm_ptr=torch.ones(1280, device="cuda").to(torch.bfloat16),
+        kv_norm_ptr=torch.ones(512, device="cuda").to(torch.bfloat16),
+        positions_ptr=positions,
+        slots_ptr=slots,
+        freq_ptr=torch.rand(32, device="cuda", generator=generator),
+        proj_ptr=torch.randn(2, 2 * 512, device="cuda", generator=generator),
+        qr_codes_ptr=torch.zeros(2, 1280, dtype=torch.uint8, device="cuda"),
+        qr_scales_ptr=torch.zeros(2, 40, dtype=torch.uint8, device="cuda"),
+        win_plane_ptr=planes.contiguous[0],
+        pool_kv_plane_ptr=planes.contiguous[1],
+        pool_sc_plane_ptr=planes.contiguous[2],
+        width=WIDTH,
+        page_size=PAGE,
+        page_stride=planes.contiguous[0].stride(0),
+        window_off=272,
+        eps=1e-6,
+        factor=1.0,
+        low=0.0,
+        high=1.0,
+    )
+
+    for plane, kept in zip(planes.contiguous, before, strict=True):
+        expected = kept.clone()
+        expected[0, 5] = plane[0, 5]
+        expected[1, 3] = plane[1, 3]
+        assert same_bits(plane, expected)
+        assert not same_bits(plane[0, 5], kept[0, 5]), "its slot's row"
 
 
 @pytest.mark.parametrize(
