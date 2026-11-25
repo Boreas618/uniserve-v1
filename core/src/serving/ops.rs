@@ -29,7 +29,7 @@ use crate::contexts::{
     spec_reclaim, spec_short, spec_stutter, spec_upper, spec_withdraw, spec_withdraw_enabled,
     spec_preempt, spec_move, spec_replace, spec_replace_enabled, decls_view, spec_fault,
     spec_fault_enabled, spec_same_record, spec_store, spec_load, spec_demote,
-    spec_reserve, spec_import, spec_import_enabled,
+    spec_reserve, spec_import, spec_import_enabled, spec_keep_tail,
     spec_dev_n, spec_dev_rec, spec_ran_count, spec_placed_count, spec_trim, commit_rest,
 };
 #[cfg(verus_keep_ghost)]
@@ -283,15 +283,15 @@ impl Serving {
             decreases n - i,
         {
             match self.contexts.take_output() {
-                Some(CtxOutput::Admitted { prefix, mapped, live, .. }) => {
-                    self.emit(Output::Map(Map { request: id, slot, group, prefix, blocks: mapped, live }));
+                Some(CtxOutput::Admitted { prefix, mapped, live, cloned, .. }) => {
+                    self.emit(Output::Map(Map { request: id, slot, group, prefix, blocks: mapped, live, cloned }));
                 },
                 Some(CtxOutput::Picked { base, top, reserve, .. }) => {
                     drained.picked.push((base, top, reserve));
                 },
                 Some(CtxOutput::Committed { committed_pos, published, mapped, released, .. }) => {
                     if published.len() > 0 {
-                        self.emit(Output::Publish(Publish { request: id, slot, group, blocks: published }));
+                        self.emit(Output::Publish(Publish { request: id, slot, group, blocks: published, tokens: None }));
                     }
                     if mapped.len() > 0 {
                         self.emit(
@@ -303,6 +303,7 @@ impl Serving {
                                     prefix: committed_pos,
                                     blocks: mapped,
                                     live: Vec::new(),
+                                    cloned: Vec::new(),
                                 },
                             ),
                         );
@@ -328,6 +329,11 @@ impl Serving {
                         }
                     } else if released.len() > 0 {
                         self.emit(Output::Release(Release { request: id, slot, group, cells: released }));
+                    }
+                },
+                Some(CtxOutput::TailKept { tokens, published, .. }) => {
+                    if published.len() > 0 {
+                        self.emit(Output::Publish(Publish { request: id, slot, group, blocks: published, tokens: Some(tokens) }));
                     }
                 },
                 Some(CtxOutput::Preempted { released, .. }) => {
@@ -2208,15 +2214,36 @@ impl Serving {
         }
     }
 
+    /// The running request in `slot` keeps the partial last block of each context as a tail
+    /// ([`CtxInput::KeepTail`]) before it leaves: the request that continues it on the engine that
+    /// serves next clones the tail instead of computing those positions again. Its cells, record
+    /// and steps are unchanged; the tails leave as a [`Publish`] with their token count.
+    fn keep_tail(&mut self, slot: usize, id: RequestId, group: GroupId)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+            spec_same_links(*old(self), *final(self)),
+    {
+        let ghost before = *self;
+        self.contexts.take(CtxInput::KeepTail { request: slot });
+        let mut none: Vec<(usize, usize)> = Vec::new();
+        let _ = self.drain_contexts(id, slot, group, 0, &mut none);
+        proof {
+            reveal(spec_keep_tail);
+            lemma_same_links(before, *self, Set::empty());
+        }
+    }
+
     /// Ends the request in `slot` as evicted when its record has not ended (with `waiting`,
-    /// only when it is preempted).
+    /// only when it is preempted). A running request keeps its partial last blocks as tails
+    /// first.
     fn evict(&mut self, slot: usize, waiting: bool)
         requires
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
     {
-        let ghost pre = *self;
         if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
             return;
         }
@@ -2242,6 +2269,14 @@ impl Serving {
             },
             None => return,
         }
+        if !preempted {
+            let group = match &self.entries[slot] {
+                Some(e) => e.group,
+                None => return,
+            };
+            self.keep_tail(slot, id, group);
+        }
+        let ghost pre = *self;
         proof {
             assert(pre.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
             lemma_except(pre, Set::empty(), slot as int);
