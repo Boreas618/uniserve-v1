@@ -383,6 +383,12 @@ LResize ==
     /\ Resize
     /\ UNCHANGED leaseVars
 
+(* The pool reads a word again at the end of an input that gave pages up:  *)
+(* the retired ranges whose readers' stamp is reached return (`Return`).   *)
+LReturn ==
+    /\ Return
+    /\ UNCHANGED leaseVars
+
 (* The pool is resumed from its image (a Storage Server's exec): the       *)
 (* tokens of the moves in flight are held again, each for the principal   *)
 (* whose allocator named the move, which the image states; with            *)
@@ -397,7 +403,7 @@ Resume ==
 
 LNext ==
     \/ \E p \in Principals : Open(p) \/ Lease(p) \/ Close(p) \/ LStep(p) \/ Pin(p) \/ Unpin(p)
-    \/ LAnswer \/ LMigrated \/ LFinish \/ LRelease \/ LAdvance \/ LResize \/ Resume
+    \/ LAnswer \/ LMigrated \/ LFinish \/ LRelease \/ LAdvance \/ LReturn \/ LResize \/ Resume
 
 LSpec == LInit /\ [][LNext]_allVars
 

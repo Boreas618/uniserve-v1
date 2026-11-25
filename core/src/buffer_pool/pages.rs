@@ -19,7 +19,7 @@
 //! | an answer made by consuming [`Allocate`] or [`Migrate`], a move's end by consuming [`Move`] | the ledger's own [`arena::Allocate::answer`], [`arena::Migrate::answer`], [`arena::Move::finished`] |
 //! | the drop of a paged block's last reference ([`BufferPool::reclaim`]) | [`arena::Input::Release`] of its pages, its readers having ended |
 //! | `Advance` of any group | [`arena::Input::Advance`] to every ledger: a shared page's readers may be of another session |
-//! | the end of an input that gives up pages (a request, a tick, a task's end, a borrow's end, a roll-back) | [`arena::Input::Advance`] of the pool's first group's word again ([`BufferPool::return_due`]): the pages given up under stamps already reached return to the allocator before the next input |
+//! | the end of an input that gives up pages (a request, a tick, a task's end, a borrow's end, a roll-back, a session's end) | [`arena::Input::Advance`] of the pool's first group's word again, or with no group open of each ledger's own first word ([`BufferPool::return_due`]): the pages given up under stamps already reached return to the allocator before the next input |
 //! | `Instance` | [`arena::Input::Instance`] to the ledger the queue pair holds the lease of |
 //! | `Resize` | [`arena::Input::Resize`], with the arena region's units, from the lessee alone |
 //!
@@ -1715,9 +1715,9 @@ impl BufferPool {
     }
 
     /// Returns to their allocators the retired bytes no step can read any more: every ledger
-    /// reads the word of the pool's first group again, which raises no word (a word of 0 a
-    /// ledger does not hold yet is no batch's end) and returns each retirement whose readers are
-    /// all reached.
+    /// reads the word of the pool's first group again, or with no group one of its own words,
+    /// which raises no word (a word of 0 a ledger does not hold yet is no batch's end) and
+    /// returns each retirement whose readers are all reached.
     ///
     /// A handler that gives up a block's last reference (a release, an eviction, a detach, a
     /// lend whose lease passes) retires its pages under stamps already reached
@@ -1738,7 +1738,39 @@ impl BufferPool {
             let (client, group) = *self.groups.key_at(0);
             let completed = self.groups.val_at(0).completed;
             self.advance_ledgers(client, group, completed);
+            return;
         }
+        // No session is open (a lost engine's import gave up its pages after every session
+        // closed): each ledger reads one of its own words again, which raises none.
+        let mut words: Vec<(QueueId, arena::Stamp)> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.ledgers.len()
+            invariant
+                self.inv(),
+                0 <= i,
+            decreases self.ledgers.keys_spec().len() - i,
+        {
+            if let Some(word) = self.ledgers.val_at(i).first_word() {
+                words.push((*self.ledgers.key_at(i), word));
+            }
+            i = i + 1;
+        }
+        let mut k: usize = 0;
+        while k < words.len()
+            invariant
+                self.inv(),
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= k <= words@.len(),
+            decreases words@.len() - k,
+        {
+            let (queue, (client, group, completed)) = words[k];
+            let effects = self.ledger_take(queue, arena::Input::Advance { client, group, completed });
+            self.apply(effects);
+            k = k + 1;
+        }
+        self.retire_ledgers(None);
     }
 
     /// The ledgers that leave: of a closed session, or of `client` as its session closes, each

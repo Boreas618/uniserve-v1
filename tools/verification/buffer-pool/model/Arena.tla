@@ -15,8 +15,8 @@
 (* With a name in `Hazards`, a check of the ledger is left out:            *)
 (*   "NoFit"      an offset is accepted inside its arena, whatever it      *)
 (*                meets (I1 is not checked);                               *)
-(*   "EarlyFree"  an Advance returns every retired range, its readers'     *)
-(*                stamp reached or not (I2 is not checked);                *)
+(*   "EarlyFree"  an Advance or a Return returns every retired range, its  *)
+(*                readers' stamp reached or not (I2 is not checked);       *)
 (*   "EarlyMove"  a move's destination becomes its block's page when the   *)
 (*                move starts (I3's repointing on its end is not kept);    *)
 (*   "EarlyShrink" a resize takes its size whatever reaches past it (the   *)
@@ -265,6 +265,18 @@ Advance ==
        ELSE UNCHANGED <<question, nextId>>
     /\ UNCHANGED <<writers, flights, size, reached>>
 
+(* The pool reads a word the ledger holds again, at the end of an input   *)
+(* that gave pages up (`BufferPool::return_due`): no word rises, every     *)
+(* retired range whose readers' stamp is reached returns, and nothing is   *)
+(* asked of the allocator. A page given up under stamps already reached   *)
+(* (no batch reads it) returns at once, not at the next batch's end.      *)
+Return ==
+    /\ LET due(r) == r.hold.kind = "retired" /\ ("EarlyFree" \in Hazards \/ r.hold.at <= completed)
+       IN /\ \E a \in Arenas : \E r \in held[a] : due(r)
+          /\ held' = [a \in Arenas |-> {r \in held[a] : ~due(r)}]
+          /\ freed' = UNION {{PlaceOf(a, r) : r \in {x \in held[a] : due(x)}} : a \in Arenas}
+    /\ UNCHANGED <<completed, writers, flights, question, nextId, size, reached>>
+
 (* The quota of an arena changed: it takes the new size when no range it   *)
 (* holds reaches past it, and keeps its size otherwise.                    *)
 Resize ==
@@ -275,7 +287,7 @@ Resize ==
     /\ freed' = {}
     /\ UNCHANGED <<held, completed, writers, flights, question, nextId, reached>>
 
-Next == Step \/ Answer \/ Migrated \/ Finish \/ Release \/ Advance \/ Resize
+Next == Step \/ Answer \/ Migrated \/ Finish \/ Release \/ Advance \/ Return \/ Resize
 
 Spec == Init /\ [][Next]_vars
 

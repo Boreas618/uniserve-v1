@@ -3053,6 +3053,22 @@ impl Arenas {
         self.lessee
     }
 
+    /// A word the ledger holds, if any: the first of its table of `completed` words. Reading it
+    /// again raises no word.
+    pub fn first_word(&self) -> (res: Option<Stamp>)
+        ensures
+            match res {
+                Some(w) => self.view().completed.len() > 0 && w == self.view().completed[0],
+                None => self.view().completed.len() == 0,
+            },
+    {
+        if self.completed.len() > 0 {
+            Some(self.completed[0])
+        } else {
+            None
+        }
+    }
+
     /// The arenas, in the order they were stated.
     pub fn arenas(&self) -> (arenas: &[Arena])
         ensures
