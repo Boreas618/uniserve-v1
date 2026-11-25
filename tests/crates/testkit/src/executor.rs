@@ -42,15 +42,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crossbeam_channel::Sender;
 use engine::Error;
-use engine::batch::cache::LIVE;
-use engine::batch::{
-    Batch, BatchOutput, CallOutput, CallStatus, ErrorCode, Rows, TimingCounters,
-};
+use engine::batch::{Batch, BatchOutput, CallOutput, CallStatus, ErrorCode, Rows, TimingCounters};
 use engine::executor::Executor;
 use engine::scheduler::Message;
 use proto::request::RequestId;
 use service::lock;
-use storage::runtime::{self, Completion, GroupId, OwnerId, Request, Run, Stamps};
+use storage::runtime::{self, Completion, GroupId, Location, OwnerId, Page, Request, Stamps};
 
 use crate::text::{EOS, EndOfText, SAMPLED, draw_token, scored};
 
@@ -65,10 +62,11 @@ pub type Place = (u32, u8, u32);
 /// One entry of a group's device block tables.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
-    /// The runs of the entry's block: one, or one per backing rank of a product.
-    pub runs: Vec<Run>,
-    /// Whether a batch may write it: it came from `Allocated`, `Cloned` or a private block of
-    /// `Transferred`, and no `Commit` has marked it.
+    /// The pages of the entry's block, one per page shape of its class, in the arena of its
+    /// group.
+    pub pages: Vec<Page>,
+    /// Whether a batch may write it: it came from `Place`, `Cloned` or `Imported`, and no
+    /// `Commit` has marked it.
     pub writable: bool,
     /// The owner the completion's request named.
     pub owner: OwnerId,
@@ -82,12 +80,12 @@ pub struct Entry {
 #[derive(Clone)]
 pub struct FakeExecutor(Arc<Mutex<State>>);
 
-/// A copy `map` queued: the request responded to with `Copy` and its number, the destination runs, the
+/// A copy `map` queued: the request responded to with `Copy` and its number, the destination pages, the
 /// sequence of the batch that started it, and whether it ended or was given up.
 struct Copying {
     id: runtime::RequestId,
     request: Request,
-    to: Vec<Run>,
+    to: Vec<Page>,
     started: Option<u64>,
     ended: bool,
     given_up: bool,
@@ -178,9 +176,9 @@ impl FakeExecutor {
         lock(&self.0)
     }
 
-    /// A row's recurrent state lies in blocks of `class`, whose blocks hold `tokens` tokens: its
-    /// live block at `LIVE`, which every row writes, and the checkpoint a row keeps at
-    /// `checkpoint / tokens - 1`.
+    /// A row's recurrent state lies in pages of `class`, whose checkpoints hold `tokens` tokens:
+    /// its live page at position 0 of the class's table, which every row writes, and a restored
+    /// checkpoint at the position its `StateCopy` names.
     #[must_use]
     pub fn with_checkpoints(self, class: u8, tokens: u32) -> Self {
         self.lock().checkpoints = Some((class, tokens));
@@ -517,31 +515,73 @@ impl State {
                     ));
                 }
             }
+            // Every row of a model that keeps a recurrent state reads and writes its live page,
+            // position 0 of the state class's table.
             for call in &rows.calls {
-                let (slot, row) = (call.slot, call.rows.start as usize);
-                if !writable(slot, class, LIVE) {
+                if !writable(call.slot, class, 0) {
                     breaches.push(format!(
-                        "batch {} writes the live block of slot {slot}, which the slot does not \
-                         hold writable",
-                        batch.id.0
-                    ));
-                }
-                let kept = batch.columns.checkpoints.get(row).copied().unwrap_or(0);
-                let position = (kept as u32).saturating_sub(1) / tokens.max(1);
-                if kept > 0 && !writable(slot, class, position) {
-                    breaches.push(format!(
-                        "batch {} keeps a checkpoint at position {position} of slot {slot}, which \
-                         the slot does not hold writable",
-                        batch.id.0
+                        "batch {} writes the live page of slot {}, which the slot does not hold \
+                         writable",
+                        batch.id.0, call.slot
                     ));
                 }
             }
+            let _ = tokens;
         }
         breaches
     }
 
+    /// A completion of the pool that responds to no request: a `Move` repoints every entry that
+    /// names its page to its destination and returns `Moved` with the group's stamp; a `Freed`
+    /// states pages no entry may name any more.
+    fn unsolicited(&mut self, group: GroupId, completion: Completion) {
+        let Some(tables) = self.groups.get_mut(&group) else {
+            return self.violate(format!(
+                "group {} is not this executor's, which cannot apply {completion:?}",
+                group.0
+            ));
+        };
+        match completion {
+            Completion::Move { id, page, to, .. } => {
+                if let Location::Page(to) = to {
+                    for entry in tables.entries.values_mut() {
+                        for held in &mut entry.pages {
+                            if *held == page {
+                                *held = to;
+                            }
+                        }
+                    }
+                }
+                let moved = Request::Moved {
+                    id,
+                    ok: true,
+                    after: vec![(group, tables.launched)],
+                };
+                self.send(Message::Submit(vec![moved]));
+            }
+            Completion::Freed { pages } => {
+                let named = tables
+                    .entries
+                    .iter()
+                    .filter(|(_, entry)| entry.pages.iter().any(|page| pages.contains(page)))
+                    .map(|(place, _)| *place)
+                    .collect::<Vec<_>>();
+                for place in named {
+                    self.violate(format!(
+                        "group {} is told the pages of entry {place:?} are free while it names them",
+                        group.0
+                    ));
+                }
+            }
+            other => self.violate(format!(
+                "group {} is passed {other:?} with no request",
+                group.0
+            )),
+        }
+    }
+
     /// The entries `request`'s `completion` gives, with the owner and the number of the request
-    /// that named their positions: `(class, position, runs, writable)` each. `None` for a
+    /// that named their positions: `(class, position, pages, writable)` each. `None` for a
     /// completion that gives none; the copies of a `Copy` are queued here.
     #[expect(
         clippy::type_complexity,
@@ -553,23 +593,14 @@ impl State {
         id: runtime::RequestId,
         request: &Request,
         completion: &Completion,
-    ) -> Option<(OwnerId, runtime::RequestId, Vec<(u8, u32, Vec<Run>, bool)>)> {
+    ) -> Option<(OwnerId, runtime::RequestId, Vec<(u8, u32, Vec<Page>, bool)>)> {
         let tables = self.groups.get_mut(&group)?;
         match (request, completion) {
-            (
-                Request::Allocate {
-                    owner,
-                    class,
-                    at,
-                    count,
-                    ..
-                },
-                Completion::Allocated { runs, .. },
-            ) => {
-                // Each block has the same number of runs, one per backing rank.
-                let each = (runs.len() / (*count).max(1) as usize).max(1);
-                let blocks = runs.chunks(each).zip(*at..);
-                let entries = blocks.map(|(runs, at)| (*class, at, runs.to_vec(), true));
+            // A step's new blocks, writable, at the positions of their classes' tables.
+            (Request::Grow { .. }, Completion::Place { owner, blocks, .. }) => {
+                let entries = blocks
+                    .iter()
+                    .map(|(class, position, pages)| (*class, *position, pages.clone(), true));
                 Some((*owner, id, entries.collect()))
             }
             (
@@ -579,24 +610,24 @@ impl State {
                 Completion::Pinned { blocks, .. },
             ) => {
                 let entries = blocks.iter().zip(*at..);
-                let entries = entries.map(|(runs, at)| (*class, at, runs.clone(), false));
+                let entries = entries.map(|(pages, at)| (*class, at, pages.clone(), false));
                 Some((*owner, id, entries.collect()))
             }
-            // The crossing's runs, read-only: the block is valid in the group's memories.
+            // The crossing's pages, read-only: the block is valid in the group's memories.
             (
                 Request::Replicate {
                     owner, class, at, ..
                 },
-                Completion::Replicated { runs, .. },
-            ) => Some((*owner, id, vec![(*class, *at, runs.clone(), false)])),
-            // An import's blocks, a run each in the order of its tables, writable.
-            (Request::Import { owner, tables, .. }, Completion::Imported { runs, .. }) => {
+                Completion::Replicated { pages },
+            ) => Some((*owner, id, vec![(*class, *at, pages.clone(), false)])),
+            // An import's blocks, a page each in the order of its tables, writable.
+            (Request::Import { owner, tables, .. }, Completion::Imported { pages }) => {
                 let positions = tables
                     .iter()
                     .flat_map(|&(class, at, count)| (at..at + count).map(move |at| (class, at)));
                 let entries = positions
-                    .zip(runs)
-                    .map(|((class, at), run)| (class, at, vec![*run], true));
+                    .zip(pages)
+                    .map(|((class, at), page)| (class, at, vec![*page], true));
                 Some((*owner, id, entries.collect()))
             }
             (_, Completion::Copy { to, .. }) => {
@@ -625,7 +656,7 @@ impl State {
                         owner, class, at, ..
                     } => {
                         let entries = copying.to.iter().zip(at..);
-                        let entries = entries.map(|(run, at)| (class, at, vec![*run], false));
+                        let entries = entries.map(|(page, at)| (class, at, vec![*page], false));
                         Some((owner, copying.id, entries.collect()))
                     }
                     Request::Clone {
@@ -681,10 +712,13 @@ impl Executor for FakeExecutor {
         group: GroupId,
         slot: u32,
         id: runtime::RequestId,
-        request: Request,
+        request: Option<Request>,
         completion: Completion,
     ) {
         let mut state = self.lock();
+        let Some(request) = request else {
+            return state.unsolicited(group, completion);
+        };
         state
             .mapped
             .push((group, slot, id, request.clone(), completion.clone()));
@@ -713,7 +747,7 @@ impl Executor for FakeExecutor {
 
         let mut breaches = Vec::new();
         if let Some(tables) = state.groups.get_mut(&group) {
-            for (class, position, runs, writable) in entries {
+            for (class, position, pages, writable) in entries {
                 // A1: a stamped request that names the entry and was taken after this completion's
                 // request, or is not taken yet, makes the completion stale.
                 let stale = tables.applied.iter().any(|(applied, number)| {
@@ -744,7 +778,7 @@ impl Executor for FakeExecutor {
                     ));
                 }
                 let entry = Entry {
-                    runs,
+                    pages,
                     writable,
                     owner,
                     from,
@@ -943,8 +977,8 @@ fn offset(rows: &Rows, row: u32) -> usize {
 }
 
 /// Whether `request` names the entry of `owner` at `position` of `class`: a `Release` its
-/// positions, a `Commit` and a `Replicate` its one, a `Detach` and a `Transfer` every entry of
-/// the owner.
+/// positions, a `Commit` and a `Replicate` its one, a `Detach` and a `Lend` every entry of the
+/// owner.
 fn names(request: &Request, owner: OwnerId, class: u8, position: u32) -> bool {
     match *request {
         Request::Release {
@@ -1090,7 +1124,7 @@ mod tests {
     /// Plays the scheduler: the pool responded to request `id`, and the response is mapped on `A`.
     fn mapped(fake: &FakeExecutor, id: u64, request: Request, completion: Completion) {
         respond(fake, id, &request, &completion);
-        fake.map(A, SLOT, runtime::RequestId(id), request, completion);
+        fake.map(A, SLOT, runtime::RequestId(id), Some(request), completion);
     }
 
     /// The owner attached in `SLOT`, holding writable blocks at positions 0 and 1 (units 5 and 6)
@@ -1101,18 +1135,17 @@ mod tests {
             group: A,
         };
         mapped(fake, 1, attach, Completion::Attached { slot: SLOT });
-        let allocate = Request::Allocate {
+        let grow = Request::Grow {
+            group: A,
+            stamp: 1,
+            items: vec![(OWNER, vec![(KV, 8)])],
+        };
+        let place = Completion::Place {
             owner: OWNER,
-            class: KV,
-            at: 0,
-            count: 2,
-            units: 0,
+            through: 8,
+            blocks: vec![(KV, 0, vec![page(0, 5)]), (KV, 1, vec![page(0, 6)])],
         };
-        let allocated = Completion::Allocated {
-            runs: vec![(0, 5, 1), (0, 6, 1)],
-            evicted: Vec::new(),
-        };
-        mapped(fake, 2, allocate, allocated);
+        mapped(fake, 2, grow, place);
         let pin = Request::Pin {
             owner: OWNER,
             class: KV,
@@ -1120,10 +1153,19 @@ mod tests {
             keys: vec![Key([1; 32])],
         };
         let pinned = Completion::Pinned {
-            blocks: vec![vec![(0, 7, 1)]],
+            blocks: vec![vec![page(0, 7)]],
             host: 0,
         };
         mapped(fake, 3, pin, pinned);
+    }
+
+    /// The 128 KiB page at index `at` of arena `arena`.
+    fn page(arena: u32, at: u64) -> Page {
+        Page {
+            arena,
+            offset: at << 17,
+            bytes: 1 << 17,
+        }
     }
 
     /// The stamps a request carries.
@@ -1145,11 +1187,7 @@ mod tests {
     fn a_call_samples_its_last_rows_draw_and_text_ends_where_it_is_told() {
         let (fake, messages) = fake();
         let fake = fake.with_end(EndOfText::at(20));
-        let mut decode = batch(
-            1,
-            "decode",
-            &[(1, 1, vec![9], 10), (2, 2, vec![19], 20)],
-        );
+        let mut decode = batch(1, "decode", &[(1, 1, vec![9], 10), (2, 2, vec![19], 20)]);
         fake.submit(decode.clone());
 
         let (_, responded) = output(&messages);
@@ -1199,11 +1237,7 @@ mod tests {
         let (fake, messages) = fake();
         let refusal = Some((ErrorCode::InputError, Some("bad image".to_owned())));
         fake.fail_calls(RequestId(2), refusal);
-        let decode = batch(
-            1,
-            "decode",
-            &[(1, 1, Vec::new(), 1), (2, 2, Vec::new(), 1)],
-        );
+        let decode = batch(1, "decode", &[(1, 1, Vec::new(), 1), (2, 2, Vec::new(), 1)]);
         fake.submit(decode.clone());
 
         let responded = output(&messages).1.unwrap();
@@ -1223,7 +1257,7 @@ mod tests {
         attached(&fake);
         let entries = fake.entries(A);
         let expected = |unit, writable, from| Entry {
-            runs: vec![(0, unit, 1)],
+            pages: vec![page(0, unit)],
             writable,
             owner: OWNER,
             from: runtime::RequestId(from),
@@ -1271,9 +1305,8 @@ mod tests {
         let copy = Completion::Copy {
             group: A,
             keys: vec![Key([1; 32]), Key([2; 32])],
-            from: vec![(3, 0, 1), (3, 1, 1)],
-            to: vec![(0, 8, 1), (0, 9, 1)],
-            evicted: Vec::new(),
+            from: vec![page(3, 0), page(3, 1)],
+            to: vec![page(0, 8), page(0, 9)],
             encodings: None,
             parts: Vec::new(),
         };
@@ -1294,8 +1327,8 @@ mod tests {
 
         mapped(&fake, 11, finish, Completion::Loaded);
         let entries = fake.entries(A);
-        assert_eq!(entries[&(SLOT, KV, 4)].runs, vec![(0, 8, 1)]);
-        assert_eq!(entries[&(SLOT, KV, 5)].runs, vec![(0, 9, 1)]);
+        assert_eq!(entries[&(SLOT, KV, 4)].pages, vec![page(0, 8)]);
+        assert_eq!(entries[&(SLOT, KV, 5)].pages, vec![page(0, 9)]);
         assert!(entries.values().all(|entry| !entry.writable));
         assert!(fake.violations().is_empty(), "{:?}", fake.violations());
     }
@@ -1313,9 +1346,8 @@ mod tests {
         let copy = Completion::Copy {
             group: A,
             keys: vec![Key([1; 32])],
-            from: vec![(0, 2, 1)],
-            to: vec![(0, 8, 1)],
-            evicted: Vec::new(),
+            from: vec![page(0, 2)],
+            to: vec![page(0, 8)],
             encodings: None,
             parts: Vec::new(),
         };
@@ -1383,27 +1415,39 @@ mod tests {
     fn a_completion_is_mapped_only_as_the_pool_responded_to_it_and_never_stale() {
         let (fake, messages) = fake();
         attached(&fake);
-        let allocate = |at| Request::Allocate {
-            owner: OWNER,
-            class: KV,
-            at,
-            count: 1,
-            units: 0,
+        // A grow of the block at position `at`, and its place at `unit`.
+        let allocate = |at: u32| Request::Grow {
+            group: A,
+            stamp: 1,
+            items: vec![(OWNER, vec![(KV, (at + 1) * 4)])],
         };
-        let allocated = |unit| Completion::Allocated {
-            runs: vec![(0, unit, 1)],
-            evicted: Vec::new(),
+        let allocated = |at: u32, unit| Completion::Place {
+            owner: OWNER,
+            through: (at + 1) * 4,
+            blocks: vec![(KV, at, vec![page(0, unit)])],
         };
 
         // A completion the buffer pool did not write.
-        fake.map(A, SLOT, runtime::RequestId(30), allocate(9), allocated(12));
+        fake.map(
+            A,
+            SLOT,
+            runtime::RequestId(30),
+            Some(allocate(9)),
+            allocated(9, 12),
+        );
         assert_eq!(fake.violations().len(), 1);
 
         // A response mapped after a release of its position was passed to the group.
-        respond(&fake, 31, &allocate(7), &allocated(10));
+        respond(&fake, 31, &allocate(7), &allocated(7, 10));
         fake.stamp(A, vec![release(7)]);
         submitted(&messages);
-        fake.map(A, SLOT, runtime::RequestId(31), allocate(7), allocated(10));
+        fake.map(
+            A,
+            SLOT,
+            runtime::RequestId(31),
+            Some(allocate(7)),
+            allocated(7, 10),
+        );
         assert_eq!(fake.violations().len(), 2);
         assert!(fake.violations()[1].contains("after a request that names position 7"));
 
@@ -1411,7 +1455,7 @@ mod tests {
         fake.stamp(A, vec![release(6)]);
         let stamped = submitted(&messages);
         fake.taken(runtime::RequestId(32), &stamped[0]);
-        mapped(&fake, 33, allocate(6), allocated(11));
+        mapped(&fake, 33, allocate(6), allocated(6, 11));
         assert_eq!(fake.violations().len(), 2, "{:?}", fake.violations());
     }
 
@@ -1421,11 +1465,7 @@ mod tests {
         let fake = fake.with_text_len(2);
         let mut tokens = Vec::new();
         for position in 10..13 {
-            fake.submit(batch(
-                position,
-                "decode",
-                &[(1, 1, Vec::new(), position)],
-            ));
+            fake.submit(batch(position, "decode", &[(1, 1, Vec::new(), position)]));
             tokens.extend(output(&messages).1.unwrap().calls[0].tokens.clone());
         }
         let drawn = |position| draw_token(DrawAddress { key: 1, position });
@@ -1443,11 +1483,7 @@ mod tests {
         let fake = fake.with_token(97).with_text_len(2);
         let mut tokens = Vec::new();
         for position in 10..13 {
-            fake.submit(batch(
-                position,
-                "decode",
-                &[(1, 1, Vec::new(), position)],
-            ));
+            fake.submit(batch(position, "decode", &[(1, 1, Vec::new(), position)]));
             tokens.extend(output(&messages).1.unwrap().calls[0].tokens.clone());
         }
         assert_eq!(tokens, vec![97, 97, EOS]);
@@ -1466,9 +1502,8 @@ mod tests {
             let copy = Completion::Copy {
                 group: A,
                 keys: vec![Key([1; 32])],
-                from: vec![(3, 0, 1)],
-                to: vec![(0, 8, 1)],
-                evicted: Vec::new(),
+                from: vec![page(3, 0)],
+                to: vec![page(0, 8)],
                 encodings: None,
                 parts: Vec::new(),
             };
@@ -1497,7 +1532,7 @@ mod tests {
     }
 
     #[test]
-    fn a_kept_checkpoint_requires_writable_live_and_state_blocks() {
+    fn a_row_requires_its_slots_writable_live_page() {
         const STATE: u8 = 2;
         let (fake, _messages) = fake();
         let fake = fake.with_checkpoints(STATE, 4);
@@ -1507,14 +1542,10 @@ mod tests {
         };
         mapped(&fake, 1, attach, Completion::Attached { slot: SLOT });
 
-        // A decode of a slot that holds no live block, which keeps a checkpoint at a state
-        // position the slot does not hold.
-        let mut decode = batch(2, "decode", &[(1, SLOT, Vec::new(), 4)]);
-        decode.columns.checkpoints = vec![4];
-        fake.submit(decode);
+        // A decode of a slot that holds no live page of its recurrent state.
+        fake.submit(batch(2, "decode", &[(1, SLOT, Vec::new(), 4)]));
         let violations = fake.violations();
-        assert_eq!(violations.len(), 2, "{violations:?}");
-        assert!(violations[0].contains("live block"));
-        assert!(violations[1].contains("keeps a checkpoint at position 0"));
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert!(violations[0].contains("live page"));
     }
 }
