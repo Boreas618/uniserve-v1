@@ -427,9 +427,21 @@ impl Scheduler {
         self.take(Input::Tick { now: self.step });
         self.perform();
         let (requests, groups) = self.serving.candidates();
+        // A request is judged for starvation only while it is ready and a group has room.
+        self.passed_over
+            .retain(|request, _| !groups.is_empty() && requests.contains(&request.0));
         if requests.is_empty() || groups.is_empty() {
             return;
         }
+        let reached = |serving: &evoserve_core::serving::Serving, id: u64| {
+            serving
+                .view(id)
+                .map(|view| view.computed.saturating_add(view.in_flight))
+        };
+        let before: Vec<(u64, Option<usize>)> = requests
+            .iter()
+            .map(|&id| (id, reached(&self.serving, id)))
+            .collect();
 
         let inputs = self.inputs();
         self.schedule.serve(inputs);
@@ -520,6 +532,18 @@ impl Scheduler {
             None => self.schedule.decided(),
         }
         self.perform();
+
+        // A request the decision reserved positions for (or admitted) made progress; one it
+        // passed over keeps the instant since which every decision has.
+        let now = Instant::now();
+        for (id, reached_before) in before {
+            if reached(&self.serving, id) != reached_before {
+                self.passed_over.remove(&RequestId(id));
+            } else {
+                self.passed_over.entry(RequestId(id)).or_insert(now);
+            }
+        }
+        self.judge_starvation(now);
         for (request, group) in moves {
             if self
                 .cache
@@ -529,6 +553,25 @@ impl Scheduler {
                 self.take(Input::MoveGroup { request, group });
                 self.perform();
             }
+        }
+    }
+
+    /// The starvation bound (`starvation_timeout`): a ready request every decision has passed
+    /// over, while a group had room, for longer than the bound is the serving schedule's fault
+    /// (`Fault::Stalled`): a schedule on trial rolls back, and a committed one is unregistered, so
+    /// that the schedule it covered (the built-in `arrival`) decides from the next step. Every
+    /// request's clock starts over under it.
+    fn judge_starvation(&mut self, now: Instant) {
+        let timeout = self.config.starvation_timeout;
+        let starved = self
+            .passed_over
+            .iter()
+            .filter(|(_, since)| now.saturating_duration_since(**since) > timeout)
+            .map(|(id, _)| *id)
+            .min_by_key(|id| id.0);
+        if let Some(id) = starved {
+            self.passed_over.clear();
+            self.schedule_failed(Fault::Stalled(id));
         }
     }
 
@@ -591,6 +634,21 @@ fn salt(input: &proto::request::GenerationRequest) -> Vec<u8> {
     reason = "the base lends the machine's candidates to the schedule package as views at their \
               positions, and maps the package's positions back to the picks"
 )]
+/// The serving schedule's fault for a value the serving machine refused, stated as the
+/// router states the same value of a request it routes.
+fn illegal(fault: &evoserve_core::fault::Fault) -> Fault {
+    match fault {
+        evoserve_core::fault::Fault::BeyondPending {
+            request,
+            tokens,
+            pending,
+        } => Fault::Illegal(format!(
+            "{tokens} tokens of request {request}, which has {pending} pending"
+        )),
+        other => Fault::Illegal(format!("{other:?}")),
+    }
+}
+
 fn split<T>(candidates: evoserve_core::decision::Candidates<'_, T>) -> Vec<(Pick<'_, T>, T)> {
     candidates.split()
 }
@@ -658,9 +716,7 @@ impl Scheduler {
                 Output::Import(import) => self.import(import),
                 Output::Store(_) => self.unasked("store a block in the host tier", 0),
                 Output::Prefetch(_) => self.unasked("prefetch host-tier blocks", 0),
-                Output::Fault(fault) => {
-                    self.schedule_failed(Fault::Illegal(format!("{fault:?}")));
-                }
+                Output::Fault(fault) => self.schedule_failed(illegal(&fault)),
             }
         }
         self.grow(grows);
