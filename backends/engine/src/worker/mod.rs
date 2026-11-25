@@ -429,6 +429,12 @@ impl Drop for PassGuard {
     }
 }
 
+/// The streams of each kind a worker makes for each runner (and each group's side streams) at
+/// its start for the generation updates beside serving to take ([`Worker::spawn`]): an update's
+/// profile instances, its model's instance and the capture instances its commit renews take a
+/// stream each beside the ones the worker's start made.
+const STREAMS_RESERVED: usize = 4;
+
 /// One job of a worker's queue.
 pub(crate) enum Job {
     /// Execute one batch through the runner that serves its phase. `sequence` is the batch's
@@ -505,11 +511,16 @@ pub(crate) enum Job {
     /// Roll the generation of this number back, on trial or prepared and never switched to: its
     /// graphs are released, and after a trial the generation it replaced serves again.
     Rollback(u64),
-    /// Call `operation` with the runners, once the device has passed everything they issued.
+    /// Call `operation` with the runners between two jobs; when `quiesce` is set, only once the
+    /// device has passed everything they issued.
     Control {
         /// What the operation does, for a stall report and a failure.
         label: String,
         operation: Operation,
+        /// Whether the device quiesces first: an operation that changes what the device reads
+        /// (the cache's segments, the weights) waits for the runners' work in flight; one that
+        /// only reads or builds host state does not, so the steps in flight keep the device busy.
+        quiesce: bool,
     },
 }
 
@@ -791,6 +802,19 @@ impl Worker {
             if !groups.iter().any(|held| Arc::ptr_eq(held, &group)) {
                 groups.push(group);
             }
+        }
+
+        // The streams an update makes beside serving (the graphs of its instances and their
+        // groups' side streams) are taken from streams made here, before serving, and each is
+        // kept for reuse when its graphs are released (`platform::Stream::reserve`), so no
+        // thread of the worker waits for the driver to make one beside serving.
+        if let Some(device) = device {
+            platform::Stream::reserve(device, 0, STREAMS_RESERVED * runners.len()).map_err(
+                |error| Error::transport_source("reserving the update's streams", error),
+            )?;
+            ops::Group::reserve_side_streams(device, STREAMS_RESERVED * groups.len()).map_err(
+                |error| Error::transport_source("reserving the update's streams", error),
+            )?;
         }
 
         let readiness = Arc::new(Readiness::default());
@@ -1280,6 +1304,7 @@ impl Worker {
         self.queue.submit(Job::Control {
             label: label.into(),
             operation,
+            quiesce: true,
         })
     }
 
@@ -1317,8 +1342,10 @@ impl Worker {
         })
     }
 
-    /// Runs `operation` as a control operation ([`Worker::control`]), waits for it and returns
-    /// its value. A work thread's call, never the control thread's.
+    /// Runs `operation` between two jobs of the worker, without quiescing the device, waits for
+    /// it and returns its value: what reads the runners' host state, or builds instances, graphs
+    /// and measures beside them, and so changes nothing the steps in flight read. A work
+    /// thread's call, never the control thread's.
     ///
     /// # Errors
     ///
@@ -1329,14 +1356,15 @@ impl Worker {
         operation: impl FnOnce(&mut [Box<dyn Runner>]) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let (value, produced) = crossbeam_channel::bounded(1);
-        let submission = self.control(
-            label,
-            Box::new(move |runners| {
+        let submission = self.queue.submit(Job::Control {
+            label: label.into(),
+            operation: Box::new(move |runners| {
                 // A caller that stopped waiting has nothing to be told.
                 let _ = value.send(operation(runners)?);
                 Ok(())
             }),
-        )?;
+            quiesce: false,
+        })?;
 
         returned(&submission, &produced)
     }

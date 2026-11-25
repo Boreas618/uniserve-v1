@@ -77,12 +77,36 @@ unsafe impl Send for Stream {}
 // handles only to thread-safe driver calls.
 unsafe impl Sync for Stream {}
 
-/// A driver stream this process created, destroyed on drop.
+/// A driver stream this process created, destroyed on drop, or kept for reuse when it was made
+/// by [`Stream::with_priority`].
 struct OwnedStream {
     raw: Handle,
     /// Keeps the stream's context alive until the stream is destroyed.
     _retention: Retention,
+    /// The device and the priority the stream was asked for, when its drop keeps it in the
+    /// process's idle streams ([`IDLE`]) rather than destroying it.
+    reuse: Option<(DeviceId, i32)>,
 }
+
+/// A created stream no handle holds, kept for the next [`Stream::with_priority`] of its device
+/// and priority: `cuStreamCreateWithPriority` takes the driver's resource-manager lock, which a
+/// thread of a serving process must not wait for, so a stream once made beside serving is reused
+/// rather than made again ([`Stream::reserve`] makes them ahead).
+struct Idle {
+    raw: Handle,
+    retention: Retention,
+}
+
+// SAFETY: as for `OwnedStream`: an idle stream is only handed to the next owner.
+unsafe impl Send for Idle {}
+
+/// The process's idle streams by device and asked priority ([`Idle`]). A stream kept here may
+/// still have work queued from its last owner: the next owner's work follows it, as work on one
+/// stream does.
+static IDLE: std::sync::LazyLock<Mutex<IdleStreams>> = std::sync::LazyLock::new(Mutex::default);
+
+/// The idle streams of each device and asked priority ([`IDLE`]).
+type IdleStreams = std::collections::HashMap<(DeviceId, i32), Vec<Idle>>;
 
 // SAFETY: as for `Stream`; the driver accepts `cuStreamDestroy` from any host
 // thread.
@@ -96,6 +120,16 @@ impl OwnedStream {
         Some(Arc::new(Self {
             raw,
             _retention: retention.clone(),
+            reuse: None,
+        }))
+    }
+
+    /// A stream whose drop keeps it for reuse as a stream of `device` asked at `priority`.
+    fn reused(raw: Handle, retention: &Retention, reuse: (DeviceId, i32)) -> Option<Arc<Self>> {
+        Some(Arc::new(Self {
+            raw,
+            _retention: retention.clone(),
+            reuse: Some(reuse),
         }))
     }
 }
@@ -103,6 +137,13 @@ impl OwnedStream {
 impl Drop for OwnedStream {
     fn drop(&mut self) {
         if crate::reclaim::discarding() {
+            return;
+        }
+        if let Some(key) = self.reuse {
+            lock(&IDLE).entry(key).or_default().push(Idle {
+                raw: self.raw,
+                retention: self._retention.clone(),
+            });
             return;
         }
         if let Ok(driver) = driver() {
@@ -122,8 +163,23 @@ impl Stream {
     }
 
     /// Creates a non-blocking stream with a CUDA priority (lower is higher
-    /// priority; the driver clamps values outside the device's range).
+    /// priority; the driver clamps values outside the device's range), or takes
+    /// one an earlier stream of the same device and priority left idle ([`Idle`]):
+    /// its last handle's drop keeps it for the next.
     pub fn with_priority(device: DeviceId, priority: i32) -> Result<Self> {
+        let idle = lock(&IDLE).get_mut(&(device, priority)).and_then(Vec::pop);
+        if let Some(Idle { raw, retention }) = idle {
+            let Retention::Primary { _context: context } = &retention;
+            let context = context.raw();
+            return Ok(Self {
+                raw,
+                device,
+                context,
+                _created: OwnedStream::reused(raw, &retention, (device, priority)),
+                retention,
+            });
+        }
+
         let context = PrimaryContext::retain(device)?;
         let mut raw = std::ptr::null_mut();
         in_context(context.raw(), |driver| {
@@ -146,9 +202,24 @@ impl Stream {
             raw,
             device,
             context: context_handle,
-            _created: OwnedStream::new(raw, &retention),
+            _created: OwnedStream::reused(raw, &retention, (device, priority)),
             retention,
         })
+    }
+
+    /// Makes `count` streams of `device` at `priority` and leaves them idle for later
+    /// [`Stream::with_priority`] calls: what a process makes at its start, before it serves, so
+    /// that the streams later work beside serving makes and releases are reused, never made.
+    ///
+    /// # Errors
+    ///
+    /// When a stream cannot be created.
+    pub fn reserve(device: DeviceId, priority: i32, count: usize) -> Result<()> {
+        let made = (0..count)
+            .map(|_| Self::with_priority(device, priority))
+            .collect::<Result<Vec<_>>>()?;
+        drop(made);
+        Ok(())
     }
 
     /// Creates a non-blocking stream of the greatest priority `device`'s
