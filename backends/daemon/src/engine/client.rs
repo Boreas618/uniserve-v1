@@ -148,10 +148,12 @@ pub enum EngineOp {
     /// later.
     Series(Vec<wire::SeriesMetric>),
     /// Routes `request` (prost-encoded `wire::Request` bytes) over the serving `slots` by the
-    /// deployment's `Schedule::pick`, as `HandleBytes` routes a request it lowers.
+    /// deployment's `Schedule::pick`, as `HandleBytes` routes a request it lowers; `waiter` is
+    /// the leader's number for the request while it asks again (`wire::Route::waiter`).
     Route {
         request: Vec<u8>,
         slots: Vec<wire::ReplicaSlot>,
+        waiter: u64,
     },
 }
 
@@ -1164,7 +1166,11 @@ impl EngineClient {
                 self.handle_bytes(handle, store).await
             }
             EngineOp::FormatEvents { session, events } => self.format_events(session, events).await,
-            EngineOp::Route { request, slots } => self.route(request, slots).await,
+            EngineOp::Route {
+                request,
+                slots,
+                waiter,
+            } => self.route(request, slots, waiter).await,
             EngineOp::Notify {
                 session,
                 events_json,
@@ -1226,9 +1232,17 @@ impl EngineClient {
         &self,
         request: Vec<u8>,
         slots: Vec<wire::ReplicaSlot>,
+        waiter: u64,
     ) -> Result<EngineReply, String> {
         match self
-            .ask(move |id| wire::engine_command::Kind::Route(wire::Route { id, request, slots }))
+            .ask(move |id| {
+                wire::engine_command::Kind::Route(wire::Route {
+                    id,
+                    request,
+                    slots,
+                    waiter,
+                })
+            })
             .await?
         {
             Some(wire::operated::Reports::Routed(routed)) => Ok(EngineReply::Routed {

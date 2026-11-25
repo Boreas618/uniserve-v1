@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -282,6 +282,9 @@ pub(crate) struct Replicas {
     epochs: Arc<Epochs>,
     /// The new requests that wait for a replica to accept them.
     held: AtomicUsize,
+    /// The next waiter number ([`Self::route`]): each request the deployment's schedule is asked
+    /// to route takes one, under which the router counts its wait for a route.
+    waiters: AtomicU64,
     /// The part share of the epoch update in flight, while its targets serve beside the replicas
     /// they replace ([`Split`]).
     split: std::sync::Mutex<Option<Split>>,
@@ -358,6 +361,7 @@ impl Replicas {
                 updates,
                 epochs,
                 held: AtomicUsize::new(0),
+                waiters: AtomicU64::new(1),
                 split: std::sync::Mutex::new(None),
             }
         });
@@ -621,6 +625,9 @@ impl Replicas {
         let excluded = self.excluded();
         let on_side =
             |replica: &Arc<Replica>| !excluded.iter().any(|other| Arc::ptr_eq(other, replica));
+        // The request's waiter number, the same in each ask while this call holds it; taken at
+        // its first ask, so a request whose route stands takes none.
+        let mut waiter = None;
         loop {
             self.wait_ready().await?;
             let mut serving = self.serving_now();
@@ -638,7 +645,9 @@ impl Replicas {
                 return Ok(target(&candidates, (prefill, decode)));
             }
 
-            (prefill_slot, decode_slot) = self.routed(request, &candidates).await?;
+            let waiter =
+                *waiter.get_or_insert_with(|| self.waiters.fetch_add(1, Ordering::Relaxed));
+            (prefill_slot, decode_slot) = self.routed(request, &candidates, waiter).await?;
             if prefill_slot.is_none() {
                 tokio::time::sleep(ROUTED_AGAIN).await;
             }
@@ -646,11 +655,13 @@ impl Replicas {
     }
 
     /// The route the deployment's schedule chooses for `request` over the serving `candidates`,
-    /// as `(replica, scheduler)` coordinates; `None` where it placed the request nowhere.
+    /// as `(replica, scheduler)` coordinates; `None` where it placed the request nowhere. `waiter`
+    /// is the request's waiter number, under which the router counts its wait.
     async fn routed(
         &self,
         request: &Request,
         candidates: &[Candidate],
+        waiter: u64,
     ) -> Result<(Option<(u32, u32)>, Option<(u32, u32)>), SubmitError> {
         let slots: Vec<proto::request::wire::ReplicaSlot> = candidates
             .iter()
@@ -665,6 +676,7 @@ impl Replicas {
         let operation = EngineOp::Route {
             request: request.encode_wire(),
             slots,
+            waiter,
         };
         let (prefill, decode) = match client.operate(operation).await {
             Ok(EngineReply::Routed { prefill, decode }) => (prefill, decode),
