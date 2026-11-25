@@ -364,14 +364,15 @@ impl Scheduler {
             let prompt = arrival.prompt.len();
             let writes = !arrival.no_write;
             self.take(Input::Arrived(arrival));
-            // A prompt whose pages the group's arenas cannot hold at once ends with an error
-            // before it computes anything, as the pool refuses pages past an arena's size.
+            // A prompt whose pages the group's arenas cannot hold at once, even through the growth
+            // they have outstanding, ends with an error before it computes anything, as the pool
+            // refuses pages past an arena's size; one within that growth waits for the room.
             if let Some((arena, need, size)) = self.shortfall(home, prompt, writes) {
                 self.refuse(
                     id,
                     format!(
                         "the arenas of worker group {home} cannot hold the pages of a \
-                         {prompt}-token context ({need} bytes of arena {arena}, which holds \
+                         {prompt}-token context ({need} bytes of arena {arena}, which reaches \
                          {size}): {:?}",
                         runtime::Cause::Size
                     ),
@@ -2116,10 +2117,24 @@ impl Scheduler {
                 }
             }
             (runtime::Request::Grow { items, .. }, Completion::Refused { cause }) => {
+                let mut short = Vec::new();
                 for (owner, _) in items {
                     if let Some(grow) = self.growing.remove(owner) {
                         let id = RequestId(grow.request());
+                        let (_, top) = grow.positions();
+                        let index = grow.group() as usize;
                         self.take(grow.short());
+                        // The pool refuses pages past what an arena holds now: a context within
+                        // the growth the arena has outstanding waits for the room, as a shortage
+                        // does; with none outstanding, it ends.
+                        let writes = self
+                            .cache
+                            .get(&id)
+                            .is_none_or(|entry| entry.input.cache.write);
+                        if cause == runtime::Cause::Size && self.fits(index, top, writes) {
+                            short.push((id, index, top));
+                            continue;
+                        }
                         self.refuse(
                             id,
                             format!("the buffer pool refused the request's pages: {cause:?}"),
@@ -2127,6 +2142,9 @@ impl Scheduler {
                     }
                 }
                 self.perform();
+                for (id, index, top) in short {
+                    self.relieve(id, index, top);
+                }
             }
             // A pin that holds fewer blocks than it named leaves the request's prefix without
             // the values the machine maps there: the request cannot run on it.
@@ -2416,10 +2434,12 @@ impl Scheduler {
     }
 
     /// Request `id`'s reservation through `top` on group `index` found no room. A request whose
-    /// contexts need more pages through `top` than the group's arenas hold at all can never be
-    /// placed: one whose prompt does ends with an error, as a pool refuses pages past its size,
-    /// and one whose decode outgrew the cache ends where it is full (`CacheCapacity`), as does a
-    /// decoding request alone on its group that nothing gives way to. Otherwise the
+    /// contexts need more pages through `top` than the group's arenas reach
+    /// ([`Scheduler::reach`]) can never be placed: one whose prompt does ends with an error, as a pool refuses
+    /// pages past its size, and one whose decode outgrew the cache ends where it is full
+    /// (`CacheCapacity`), as does a decoding request alone on its group that nothing gives way
+    /// to while no growth is outstanding (with growth outstanding it waits for the room).
+    /// Otherwise the
     /// schedule's `preempt`, lent the group's requests that can give way
     /// (`Serving::preemptible`) and the published blocks, names what gives way, in its order,
     /// until the blocks they free cover the shortage: a block is offered to the machine
@@ -2446,7 +2466,7 @@ impl Scheduler {
                 id,
                 format!(
                     "the arenas of worker group {index} cannot hold the pages of a \
-                     {top}-position context ({need} bytes of arena {arena}, which holds \
+                     {top}-position context ({need} bytes of arena {arena}, which reaches \
                      {size}): {:?}",
                     runtime::Cause::Size
                 ),
@@ -2480,12 +2500,16 @@ impl Scheduler {
         // alone there (its own pages are all it would free): one with a step in flight is
         // preempted once that step ends ([`Scheduler::preempt_yielding`]).
         let alone = self.groups.get(index).is_some_and(|group| group.held <= 1);
+        // While the group's arena has growth outstanding, the growth brings the room: no running
+        // request gives way for it, only cached blocks no request holds.
+        let growing = self.below_reach(index);
         let preempted_now = self.serving.preempted();
         let mut lent: Vec<(RequestId, usize)> = self
             .homes
             .iter()
             .filter(|(request, home)| {
-                **home == index
+                !growing
+                    && **home == index
                     && !(alone && **request == id)
                     && !self.yielding.contains(request)
                     && !preempted_now.contains(&request.0)
@@ -2499,23 +2523,43 @@ impl Scheduler {
             .blocks
             .keys
             .iter()
-            .map(|(&id, (key, published))| {
+            .filter_map(|(&id, (key, published))| {
                 let at = evoserve::time::Instant::from_nanos(registry::clock::at(*published));
                 let holders = holders.get(&key.0).copied().unwrap_or(0);
+                if growing && holders > 0 {
+                    return None;
+                }
                 let lent = Block::new(
                     BlockId(id as u64),
                     holders,
                     at,
                     u32::try_from(self.block_size).unwrap_or(u32::MAX),
                 );
-                (id, lent)
+                Some((id, lent))
             })
             .collect();
-        // Alone on its group, a request no cached block can give way to has the whole cache:
-        // it ends there rather than wait for room nothing will free.
+        // Nothing gives way. With growth outstanding the request waits for the room it brings.
+        // Otherwise a request alone on its group has the whole cache, and what it lacks is held
+        // outside it (another epoch's memory, which no growth is coming from): a decoding one
+        // ends where the cache is full, and a prompt is refused for size, rather than wait for
+        // room nothing will free.
         if lent.is_empty() && blocks.is_empty() {
-            if alone && decoding {
-                self.end_at_capacity(id);
+            // A shortage answered before the arena grew, which finds room now, asks again.
+            if alone && !growing && !self.free_holds(index, top, writes) {
+                if decoding {
+                    self.end_at_capacity(id);
+                } else {
+                    self.refuse(
+                        id,
+                        format!(
+                            "the arenas of worker group {index} hold no room for a \
+                             {top}-position context, nothing gives way and no growth is \
+                             outstanding: {:?}",
+                            runtime::Cause::Size
+                        ),
+                    );
+                    self.perform();
+                }
             }
             return;
         }
@@ -2685,7 +2729,8 @@ impl Scheduler {
     }
 
     /// Whether group `index`'s arenas hold the pages a request's contexts need through `top`
-    /// positions, were nothing else placed there: each appended context's blocks through `top`
+    /// positions at their reach ([`Scheduler::reach`]), were nothing else placed there:
+    /// each appended context's blocks through `top`
     /// (a sliding window's only those its window reads, and the block it writes), each
     /// overwritten context's live page and, for a request that `writes` the cache, the
     /// checkpoint after each whole block its positions cross, summed per arena.
@@ -2697,6 +2742,24 @@ impl Scheduler {
     /// request that `writes` the cache or not ([`Scheduler::fits`]), with the bytes those pages
     /// need and the bytes the arena holds; `None` when every arena holds them.
     fn shortfall(&self, index: usize, top: usize, writes: bool) -> Option<(u32, u64, u64)> {
+        self.shortfall_of(self.needs(index, top, writes)?)
+    }
+
+    /// Whether the free bytes of group `index`'s arenas, what they hold now less what is held
+    /// there, take the pages of a `top`-position context of a request that `writes` the cache or
+    /// not: a shortage answered before the arena grew finds room once it did.
+    fn free_holds(&self, index: usize, top: usize, writes: bool) -> bool {
+        self.needs(index, top, writes).is_some_and(|needs| {
+            needs.into_iter().all(|(arena, need)| {
+                let (held, bytes) = self.allocator.usage(arena);
+                need <= bytes.saturating_sub(held)
+            })
+        })
+    }
+
+    /// The bytes the pages of a `top`-position context of a request that `writes` the cache or
+    /// not take in each arena of group `index` ([`Scheduler::fits`]); `None` for no such group.
+    fn needs(&self, index: usize, top: usize, writes: bool) -> Option<HashMap<u32, u64>> {
         let group = self.groups.get(index)?;
         let block = self.block_size.max(1);
         let mut needs: HashMap<u32, u64> = HashMap::new();
@@ -2728,17 +2791,43 @@ impl Scheduler {
             let need = needs.entry(self.arena(arena)).or_default();
             *need = need.saturating_add(bytes.saturating_mul(blocks as u64));
         }
-        self.shortfall_of(needs)
+        Some(needs)
     }
 
-    /// The first arena of `needs` (bytes by arena) that holds fewer bytes than needed, as
-    /// `(arena, needed, held)`: what a refusal for size states.
+    /// The first arena of `needs` (bytes by arena) that reaches fewer bytes than needed, as
+    /// `(arena, needed, reach)`: what a refusal for size states. An arena with growth outstanding
+    /// holds fewer bytes now than it reaches: a context within its reach waits for the room
+    /// ([`Scheduler::reach`]).
     fn shortfall_of(&self, needs: HashMap<u32, u64>) -> Option<(u32, u64, u64)> {
         let mut needs: Vec<(u32, u64)> = needs.into_iter().collect();
         needs.sort_unstable();
         needs.into_iter().find_map(|(arena, need)| {
-            let size = self.allocator.usage(arena).1;
-            (need > size).then_some((arena, need, size))
+            let reach = self.reach(arena);
+            (need > reach).then_some((arena, need, reach))
+        })
+    }
+
+    /// The bytes arena `arena` reaches: what it holds now, or, while it has growth outstanding
+    /// (`Message::Growing`), what that growth brings it to when that is more. Growth is finite and
+    /// known: the engine creating segments, or the memory of the deployment's other epochs
+    /// returning to the quota as they drain; an arena below its numbering with none, as after a
+    /// warm give-back that stays, reaches what it holds.
+    fn reach(&self, arena: u32) -> u64 {
+        let held = self.allocator.usage(arena).1;
+        self.growth.get(&arena).copied().unwrap_or(held).max(held)
+    }
+
+    /// Whether an arena of group `index` holds fewer bytes now than it reaches through growth
+    /// outstanding ([`Scheduler::reach`]): a request it cannot hold now waits for the room.
+    fn below_reach(&self, index: usize) -> bool {
+        let Some(group) = self.groups.get(index) else {
+            return false;
+        };
+        self.contexts.iter().any(|&class| {
+            group.regions(class).first().is_some_and(|&region| {
+                let arena = self.arena(region);
+                self.allocator.usage(arena).1 < self.reach(arena)
+            })
         })
     }
 

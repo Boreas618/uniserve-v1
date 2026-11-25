@@ -209,6 +209,12 @@ pub enum Message {
     /// `Resize { region, units }` at the buffer pool, the region by its number; the reply, sent at
     /// its `Resized`, is the units the region reached, which a shrink and a grow may stop short of.
     Resize(u8, u32, Sender<u32>),
+    /// The region (by number) has growth outstanding toward `Some(units)`: the engine creates
+    /// its segments now, or memory the deployment's other epochs hold returns to its quota as
+    /// they drain and a `Grow` creates them then. A request the region does not hold yet, which
+    /// it holds at those units, waits for the growth; `None` once no growth is outstanding, when
+    /// such a request ends as one the region can never hold.
+    Growing(u8, Option<u32>),
     /// `Resize { region, units }` at the buffer pool, the region by its number, which bounds the
     /// region to `units` as `Resize` does; the reply is sent once a `Resized` states that the
     /// region holds no more than `units`, which it reaches as the requests holding units past

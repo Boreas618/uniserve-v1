@@ -227,6 +227,12 @@ pub struct Scheduler {
     region_numbers: Vec<u8>,
     /// The part bytes of each region, by number: what a region's units are stated in.
     part_bytes: HashMap<u32, u64>,
+    /// The bytes each arena with growth outstanding reaches through it, by number
+    /// (`Message::Growing`): a target's arena after an epoch switch while the serving epoch's
+    /// memory returns, an arena whose segments the engine creates. A context the arena does not
+    /// hold yet and holds at that size waits; once no growth is outstanding the arena reaches
+    /// what it holds, and a context past it is refused for size or ends at capacity.
+    growth: HashMap<u32, u64>,
     /// Each `Resize` outstanding, by arena, with the reply owed at its `Resized`.
     resizing: Vec<(u32, Sender<u32>)>,
 
@@ -491,6 +497,7 @@ impl Scheduler {
             layout_regions: layout.regions.iter().map(|region| region.tier).collect(),
             region_numbers,
             part_bytes,
+            growth: HashMap::new(),
             resizing: Vec::new(),
             schedule,
             step_times: HashMap::new(),
@@ -729,6 +736,20 @@ impl Scheduler {
             }
             Message::Resize(region, units, reply) | Message::Bound(region, units, reply) => {
                 self.resize(region, units, reply);
+            }
+            Message::Growing(region, units) => {
+                // The region by the pool's number, as `Resize` names it.
+                let arena = u32::from(region);
+                match units {
+                    Some(units) => {
+                        let part = self.part_bytes.get(&arena).copied().unwrap_or(0);
+                        self.growth
+                            .insert(arena, u64::from(units).saturating_mul(part));
+                    }
+                    None => {
+                        self.growth.remove(&arena);
+                    }
+                }
             }
             // The host tier is not served: a region without one demotes nothing.
             Message::Demote(_, _, reply) => {
