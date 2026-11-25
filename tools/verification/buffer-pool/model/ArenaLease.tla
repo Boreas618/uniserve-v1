@@ -9,8 +9,12 @@
 (* it, or the first after the lessee's session closed, is granted the      *)
 (* lease at its admission; another takes it by `Lease` (a promotion: a     *)
 (* standby after the serving engine, a target at its switch, the previous *)
-(* epoch at a rollback). Only the lessee's steps ask for pages and only    *)
-(* its allocator answers. `Lease` revokes the previous lessee's loan: its  *)
+(* epoch at a rollback). Only the lessee's allocator answers: a step of   *)
+(* any principal that maps the arena asks the ledger, which asks the       *)
+(* lessee's allocator, and a block a step of another principal asks pages *)
+(* for is unmovable, since that principal's tables name its pages (the    *)
+(* previous lessee steps its running requests while it drains). `Lease`   *)
+(* revokes the previous lessee's loan: its                                 *)
 (* open question is withdrawn (its demands end short, a later answer to it *)
 (* names no question open), and every block live at that moment becomes  *)
 (* unmovable: another principal's tables may name its pages, and only the *)
@@ -30,7 +34,9 @@
 (*                   when it took the lease;                               *)
 (*   "KeepQuestion"  `Lease` leaves the previous lessee's question open,   *)
 (*                   and the previous lessee's allocator may still answer  *)
-(*                   it.                                                   *)
+(*                   it;                                                   *)
+(*   "ForeignStep"   a block a step of a principal that does not hold the  *)
+(*                   lease asks pages for is not made unmovable.           *)
 EXTENDS Arena
 
 CONSTANTS Principals  \* the sessions' queue pairs that may name the arena
@@ -137,18 +143,22 @@ Close(p) ==
     /\ UNCHANGED <<completed, writers, question, nextId, size, reached, lessee, asker, answerer>>
 
 (* A step of principal `p`'s group: its batch writes its pages, and it    *)
-(* asks pages for a block when no question is open. Only the lessee asks; *)
-(* with "SecondLedger", any open principal asks its own allocator.        *)
+(* asks pages for a block when no question is open. The ledger asks the   *)
+(* lessee's allocator; a block of another principal's step is unmovable   *)
+(* from now on. With "SecondLedger", a principal that does not hold the   *)
+(* lease asks its own allocator.                                           *)
 LStep(p) ==
     /\ p \in opened
-    /\ p = lessee \/ "SecondLedger" \in Hazards
     /\ Step
     /\ IF question' # question
        THEN /\ asker' = p
-            /\ answerer' = p
+            /\ answerer' = IF "SecondLedger" \in Hazards THEN p ELSE lessee
             /\ \A b \in Blocks : question'.block = b => ownerOf[b] \in {NONE, p}
-       ELSE UNCHANGED <<asker, answerer>>
-    /\ UNCHANGED <<lessee, opened, ownerOf, named, unmovable>>
+            /\ unmovable' = IF p # lessee /\ "ForeignStep" \notin Hazards /\ "SecondLedger" \notin Hazards
+                            THEN unmovable \cup {question'.block}
+                            ELSE unmovable
+       ELSE UNCHANGED <<asker, answerer, unmovable>>
+    /\ UNCHANGED <<lessee, opened, ownerOf, named>>
 
 (* The allocator of the principal the open question was asked of answers  *)
 (* it, while that principal's session is open. Its offsets are checked     *)
