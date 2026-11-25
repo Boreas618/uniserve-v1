@@ -23,7 +23,7 @@ use std::path::Path;
 use storage::protocol::Key;
 use storage::runtime::{GroupId, Lender, OwnerId, Request, RequestId, Stamps, Medium};
 
-use super::replay::{SessionNames, apply, copies_asked, stated_input};
+use super::replay::{Held, SessionNames, apply, copies_asked, stated_input};
 use evoserve_core::{Machine, harness};
 use super::trace::Input;
 use super::{BufferPool, Class, Group, Memories};
@@ -368,7 +368,6 @@ const SHAPES: [Shape; 13] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     Attach(u64, u8),
-    Allocate(u64),
     Pin(u64),
     Clone(u64),
     Load(u64),
@@ -408,6 +407,8 @@ enum Step {
     /// The n-th task's next key is done, or the task has ended with a result.
     Done(usize),
     Ended(usize, bool),
+    /// The n-th task's executor is lost before it reports the task's end.
+    Lost(usize),
 }
 
 /// Numbers the memories of a shape as admission numbers a layout's: the device memories of its
@@ -466,12 +467,16 @@ impl Driver {
                 host: Some((host, 1)),
                 tensors: [0; 32],
                 encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
             },
             Class {
                 units: 0,
                 host: Some((host, 0)),
                 tensors: [1; 32],
                 encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
             },
         ];
         let mut pool = BufferPool::new((1_000, 1_000));
@@ -557,34 +562,15 @@ impl Driver {
             );
         }
 
-        // The key may be evicted for an allocation, as the model evicts a
-        // shared block without a pin when its region has no free unit.
         let mut names = SessionNames::default();
         names.update(&pool.open_sessions());
-        let mut driver = Self {
+        let driver = Self {
             shape,
             pool,
             names,
             number: 0,
             copies: 0,
         };
-        let queues: &[(u32, u16)] = if shape.beside {
-            &[QUEUE, TARGET_QUEUE]
-        } else {
-            &[QUEUE]
-        };
-        for &queue in queues {
-            for region in [UNITS, host] {
-                let victims = driver.request_on(
-                    queue,
-                    Request::Victims {
-                        region,
-                        keys: vec![key()],
-                    },
-                );
-                driver.act(&victims)?;
-            }
-        }
         Ok(driver)
     }
 
@@ -604,12 +590,16 @@ impl Driver {
                     host: Some((host, 1)),
                     tensors: [0; 32],
                     encoding: [0; 32],
+                    context: None,
+                    pages: Vec::new(),
                 },
                 Class {
                     units: 0,
                     host: Some((host, 0)),
                     tensors: [1; 32],
                     encoding: [0; 32],
+                    context: None,
+                    pages: Vec::new(),
                 },
             ]
         };
@@ -682,23 +672,13 @@ impl Driver {
 
         let mut names = SessionNames::default();
         names.update(&pool.open_sessions());
-        let mut driver = Self {
+        let driver = Self {
             shape,
             pool,
             names,
             number: 0,
             copies: 0,
         };
-        for (queue, region) in [(QUEUE, UNITS), (TARGET_QUEUE, TARGET_UNITS)] {
-            let victims = driver.request_on(
-                queue,
-                Request::Victims {
-                    region,
-                    keys: vec![key()],
-                },
-            );
-            driver.act(&victims)?;
-        }
         Ok(driver)
     }
 }
@@ -737,13 +717,12 @@ impl Driver {
     /// Acts on an input as the buffer pool's thread does, and counts the
     /// copies its completions ask for.
     fn act(&mut self, input: &Input) -> Result<(), String> {
-        self.act_with(&mut Vec::new(), input)
+        self.act_with(&mut Held::default(), input)
     }
 
-    /// [`Self::act`], with the revocations the pool asked and no input answered yet in
-    /// `revoking`.
-    fn act_with(&mut self, revoking: &mut Vec<super::Revoke>, input: &Input) -> Result<(), String> {
-        apply(&mut self.pool, revoking, input)?;
+    /// [`Self::act`], with the revocations the pool asked and no input answered yet in `held`.
+    fn act_with(&mut self, held: &mut Held, input: &Input) -> Result<(), String> {
+        apply(&mut self.pool, held, input)?;
         self.names.update(&self.pool.open_sessions());
         while let Some((_, _, completion)) = self.pool.next_completion() {
             self.copies += copies_asked(&completion);
@@ -779,7 +758,7 @@ impl Driver {
                 continue;
             }
             steps.extend((0..shape.groups).map(|group| Step::Attach(owner, group)));
-            steps.extend([Step::Allocate(owner), Step::Pin(owner)]);
+            steps.push(Step::Pin(owner));
             if room {
                 steps.extend([
                     Step::Clone(owner),
@@ -887,8 +866,11 @@ impl Driver {
             }
         }
         for (index, task) in self.in_flight(true).into_iter().enumerate() {
-            // An import's task copies no keys: it ends.
-            if !self.pool.has_import(&task) {
+            // An import's task copies no keys: it ends, or its executor is lost first (the
+            // model's `ImportLost`; its end after the loss is `LostEnd`).
+            if self.pool.has_import(&task) {
+                steps.push(Step::Lost(index));
+            } else if !self.pool.lost_import(&task) {
                 steps.push(Step::Done(index));
             }
             steps.extend([Step::Ended(index, true), Step::Ended(index, false)]);
@@ -903,7 +885,6 @@ impl Driver {
         // number there.
         let named = match step {
             Step::Attach(o, _)
-            | Step::Allocate(o)
             | Step::Pin(o)
             | Step::Clone(o)
             | Step::Load(o)
@@ -931,13 +912,7 @@ impl Driver {
                 owner: owner(o),
                 group: GroupId(group),
             },
-            Step::Allocate(o) => Request::Allocate {
-                owner: owner(o),
-                class: KV,
-                at: 0,
-                count: 1,
-                units: 0,
-            },
+
             Step::Pin(o) => Request::Pin {
                 owner: owner(o),
                 class: KV,
@@ -1032,12 +1007,12 @@ impl Driver {
             // The peer's connection closes: the pool holds each borrow for its revocation,
             // which nothing here reads past, so each is answered at once, in the one step.
             Step::ReleaseBorrows(None) => {
-                let mut revoking = Vec::new();
+                let mut held = Held::default();
                 let gone = Input::BorrowerGone(PEER);
-                self.act_with(&mut revoking, &gone)?;
-                let lends: Vec<_> = revoking.iter().map(|revoke| revoke.lend()).collect();
+                self.act_with(&mut held, &gone)?;
+                let lends: Vec<_> = held.revoking.iter().map(|revoke| revoke.lend()).collect();
                 for lend in lends {
-                    self.act_with(&mut revoking, &Input::Revoked(PEER, lend))?;
+                    self.act_with(&mut held, &Input::Revoked(PEER, lend))?;
                 }
                 return Ok(gone);
             }
@@ -1065,7 +1040,14 @@ impl Driver {
                     .unwrap_or(0);
                 return self.acted(Input::Completed(client, GroupId(group), completed + 1));
             }
-            Step::Resize(region, units) => Request::Resize { region, units },
+            Step::Resize(region, units) => {
+                // The shapes' unit regions have units of 64 bytes, their slot regions rows of 8.
+                let part = if matches!(region, UNITS | TARGET_UNITS) { 64 } else { 8 };
+                Request::Resize {
+                    arena: u32::from(region),
+                    bytes: u64::from(units) * part,
+                }
+            }
             Step::Publish => return self.acted(Input::Publish(2)),
             Step::Close(client) => return self.acted(Input::Close(client)),
             Step::RollBack => return self.acted(Input::RollBack(2)),
@@ -1074,6 +1056,7 @@ impl Driver {
             Step::Ended(task, ok) => {
                 return self.acted(Input::Ended(self.in_flight(true)[task], ok));
             }
+            Step::Lost(task) => return self.acted(Input::Lost(self.in_flight(true)[task])),
         };
         let input = self.request_on(queue, request);
         self.acted(input)
@@ -1114,7 +1097,6 @@ impl Driver {
     fn forged() -> Result<String, String> {
         let mut driver = Self::new(SHAPES[0])?;
         driver.apply(Step::Attach(1, 0))?;
-        driver.apply(Step::Allocate(1))?;
         let before = driver.state();
 
         // The commit waits for the stamp 1 of the group; it is made due with
@@ -1161,7 +1143,7 @@ impl Driver {
                 match self.driver.apply(step) {
                     Ok(input) => {
                         let text = match pre_pool.and_then(|bytes| super::serde_image::from_slice(&bytes).ok()) {
-                            Some(pool) => stated_input(&pool, &pre_names, &input),
+                            Some((pool, _)) => stated_input(&pool, &pre_names, &input),
                             None => pre_text(&self.driver, &input),
                         };
                         self.last_input = Some(text);
@@ -1207,7 +1189,8 @@ impl Driver {
             shape: m.driver.shape,
         };
         let rebuild = |s: &Snapshot, _path: &[Step]| {
-            let pool = super::serde_image::from_slice(&s.image).unwrap_or_else(|_| BufferPool::new((1_000, 1_000)));
+            let pool = super::serde_image::from_slice(&s.image)
+                .map_or_else(|_| BufferPool::new((1_000, 1_000)), |(pool, _)| pool);
             StepMachine {
                 driver: Driver {
                     shape: s.shape,

@@ -291,21 +291,10 @@ fn lent_extents(lent: &Lent) -> Vec<Extent> {
     extents
 }
 
-/// Whether `prefill` is given `count` units for owner `owner` now: `false` when the pool has
-/// fewer free ones, which it refuses as full.
+/// Whether `prefill`'s owner `owner` is placed `count` KV pages now: `false` when the arena has
+/// fewer free ones and the pool responds with a shortage.
 fn allocates(prefill: &mut Scheduler, owner: u64, count: u32) -> bool {
-    let allocate = Request::Allocate {
-        owner: OwnerId(owner),
-        class: KV,
-        at: 0,
-        count,
-        units: 0,
-    };
-    match prefill.ask(allocate) {
-        Completion::Allocated { .. } => true,
-        Completion::Full { .. } => false,
-        other => panic!("an allocation was answered {other:?}"),
-    }
+    prefill.grow(owner, PREFILL, 1, count * 64).is_some()
 }
 
 /// Sends `signal` to the process `pid`.

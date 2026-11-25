@@ -20,14 +20,19 @@ use crate::key::Key;
 #[cfg(verus_keep_ghost)]
 use crate::storage::spec_encode_completion;
 use crate::storage::{
-    Class, Completion, GroupId, Lender, Medium, OwnerId, RequestId, Segment, Segments,
-    TransportCode,
+    Class, Completion, Context, GroupId, Lender, Location, Medium, OwnerId, RequestId, Segment,
+    Segments, TransportCode,
 };
 
 #[cfg(verus_keep_ghost)]
 use super::blocks_disjoint;
 use super::lends::Import;
 use super::machine::{Output, SpanEvent};
+pub use super::arena::{ImageArena, ImageLedger};
+use super::arena::{Arenas, LedgerState};
+#[cfg(verus_keep_ghost)]
+use super::arena::ledger_state;
+use super::pages::{Continuation, Paged, Placing};
 use super::region::{Region, Run, runs_overlap};
 use super::util::{Queue, clone_vec_vec_u8, push_u64};
 #[cfg(verus_keep_ghost)]
@@ -38,7 +43,7 @@ use super::{
 };
 
 /// The formats of the images this build reads, of which it writes the newest.
-pub const FORMATS: crate::storage::Versions = crate::storage::Versions::one(10);
+pub const FORMATS: crate::storage::Versions = crate::storage::Versions::one(11);
 
 verus! {
 
@@ -69,7 +74,8 @@ pub enum ImageMedium {
     Remote,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct ImageClass {
@@ -77,6 +83,23 @@ pub struct ImageClass {
     pub host: Option<(u8, u32)>,
     pub tensors: [u8; 32],
     pub encoding: [u8; 32],
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
+    pub context: Option<Context>,
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
+    pub pages: Vec<(u64, u64)>,
+}
+
+/// Where a paged block's pages lie: the queue pair of its ledger, its arena region, its page
+/// set, and its pages.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+pub struct ImagePaged {
+    pub ledger: QueueId,
+    pub arena: u8,
+    pub set: u64,
+    pub pages: Vec<Location>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,7 +146,6 @@ pub struct ImageRegion {
     pub units: u32,
     pub span: (u32, u32),
     pub returned: Vec<u32>,
-    pub orders: Vec<(QueueId, Vec<ImageKey>)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,12 +162,15 @@ pub enum ImageValidity {
     In(ImageMemories),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct ImageBlock {
     pub class: Option<u8>,
     pub runs: Vec<ImageRun>,
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
+    pub paged: Option<ImagePaged>,
     pub valid: ImageValidity,
 }
 
@@ -313,7 +338,32 @@ pub struct ImageImport {
     pub lender: ImageLender,
     pub push: bool,
     pub transport: ImageTransportCode,
-    pub evicted: Vec<ImageKey>,
+}
+
+/// What a page set's placement completes, as an image states it: a `Copy` completion by its
+/// record under request number 0 (`Completion::encode`).
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+pub enum ImageContinuation {
+    Grow { through: u32 },
+    Copy { completion: Vec<u8> },
+    Task,
+}
+
+/// A page set asked of a ledger and not yet placed or short: its blocks by their numbers in the
+/// image.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+pub struct ImagePlacing {
+    pub queue: QueueId,
+    pub request: u64,
+    pub owner: u64,
+    pub blocks: Vec<(u32, u8, u32, u32)>,
+    pub then: ImageContinuation,
 }
 
 /// Complete portable snapshot of a [`BufferPool`]. Maps keyed by more than a number are lists of
@@ -349,14 +399,21 @@ pub struct PoolImage {
     pub lends: Vec<(ClientId, u64, u64)>,
     pub imports: Vec<(QueueId, u64, ImageImport)>,
     pub borrows: Vec<(u64, ClientId, u64, Vec<u32>)>,
+    /// The ledger of every queue pair that owns arenas.
+    pub ledgers: Vec<ImageLedger>,
+    /// The page sets asked of a ledger and not yet placed or short, by number.
+    pub placing: Vec<(u64, ImagePlacing)>,
+    /// The paged block that holds each place `(arena, offset)`, by its number in the image.
+    pub places: Vec<((u32, u64), u32)>,
+    /// The number of the next page set.
+    pub next_set: u64,
 }
 
 // -------------------------------------------------------------------------
 // The state an image states, and the state of a pool
 // -------------------------------------------------------------------------
 
-/// What a region is, without the counts the pool derives from its holders (`free_units`,
-/// `evictable`, `retiring`, and the units of each installed order).
+/// What a region is, without the count the pool derives from its runs (`free_units`).
 pub ghost struct RegionState {
     pub id: u8,
     pub name: Seq<char>,
@@ -371,14 +428,14 @@ pub ghost struct RegionState {
     pub units: u32,
     pub span: (u32, u32),
     pub returned: Seq<u32>,
-    pub orders: Seq<(QueueId, Seq<Key>)>,
 }
 
 /// What a block is, without the counts the pool derives from its holders (`cached`, `owned`,
-/// `counted`, `refs`).
+/// `refs`).
 pub ghost struct BlockState {
     pub class: Option<u8>,
     pub runs: Seq<ImageRun>,
+    pub paged: Option<(QueueId, u8, usize, Seq<Location>)>,
     pub valid: Validity,
 }
 
@@ -458,7 +515,23 @@ pub ghost struct ImportState {
     pub lender: OwnerId,
     pub push: bool,
     pub transport: TransportCode,
-    pub evicted: Seq<Key>,
+}
+
+/// What a page set's placement completes: a `Copy` completion by its record under request
+/// number 0.
+pub ghost enum ContinuationState {
+    Grow { through: u32 },
+    Copy { completion: Seq<u8> },
+    Task,
+}
+
+/// A page set asked of a ledger and not yet placed or short.
+pub ghost struct PlacingState {
+    pub queue: QueueId,
+    pub request: RequestId,
+    pub owner: OwnerId,
+    pub blocks: Seq<(usize, u8, u32, u32)>,
+    pub then: ContinuationState,
 }
 
 /// The state of a pool: its tables, regions, blocks, queues and words, without the counts the
@@ -467,7 +540,7 @@ pub ghost struct ImportState {
 /// It is the abstraction a restart in place hands over: an image states it
 /// ([`PoolImage::state`]) and [`BufferPool::from_image`] restores it.
 pub ghost struct PoolState {
-    pub classes: Map<ClientId, (Seq<Class>, u8)>,
+    pub classes: Map<ClientId, (Seq<ClassState>, u8)>,
     pub regions: Seq<RegionState>,
     pub spaces: Seq<Seq<char>>,
     pub memories: Seq<(Seq<char>, Option<u32>)>,
@@ -479,7 +552,6 @@ pub ghost struct PoolState {
     pub groups: Map<(ClientId, GroupId), GroupState>,
     pub copies: Map<(QueueId, RequestId), Seq<CopyState>>,
     pub responses: Map<(QueueId, RequestId), Seq<Key>>,
-    pub evictions: Map<(QueueId, RequestId), Seq<Key>>,
     pub sessions: Map<ClientId, u64>,
     pub trial: Map<u64, bool>,
     pub numbers: Map<QueueId, (u64, u64)>,
@@ -495,6 +567,10 @@ pub ghost struct PoolState {
     pub traces: Map<(QueueId, RequestId), u64>,
     pub spans: Seq<SpanEvent>,
     pub responses_out: Seq<Output>,
+    pub ledgers: Map<QueueId, LedgerState>,
+    pub placing: Map<u64, PlacingState>,
+    pub places: Map<(u32, u64), u64>,
+    pub next_set: usize,
 }
 
 /// The map a list of pairs states: a later pair of a key replaces an earlier one.
@@ -540,8 +616,43 @@ pub open(crate) spec fn validity_of(v: ImageValidity) -> Validity {
     }
 }
 
-pub open(crate) spec fn class_of(c: ImageClass) -> Class {
-    Class { units: c.units, host: c.host, tensors: c.tensors, encoding: c.encoding }
+/// A class as the state an image states it: its page shapes as a sequence.
+pub ghost struct ClassState {
+    pub units: u32,
+    pub host: Option<(u8, u32)>,
+    pub tensors: [u8; 32],
+    pub encoding: [u8; 32],
+    pub context: Option<Context>,
+    pub pages: Seq<(u64, u64)>,
+}
+
+pub open(crate) spec fn class_of(c: ImageClass) -> ClassState {
+    ClassState {
+        units: c.units,
+        host: c.host,
+        tensors: c.tensors,
+        encoding: c.encoding,
+        context: c.context,
+        pages: c.pages@,
+    }
+}
+
+pub open(crate) spec fn class_state(c: Class) -> ClassState {
+    ClassState {
+        units: c.units,
+        host: c.host,
+        tensors: c.tensors,
+        encoding: c.encoding,
+        context: c.context,
+        pages: c.pages@,
+    }
+}
+
+pub open(crate) spec fn paged_of(p: Option<ImagePaged>) -> Option<(QueueId, u8, usize, Seq<Location>)> {
+    match p {
+        Some(q) => Some((q.ledger, q.arena, q.set as usize, q.pages@)),
+        None => None,
+    }
 }
 
 pub open(crate) spec fn held_of(h: ImageHeld) -> (bool, usize) {
@@ -579,14 +690,13 @@ impl ImageRegion {
             units: self.units,
             span: self.span,
             returned: self.returned@,
-            orders: self.orders@.map_values(|o: (QueueId, Vec<ImageKey>)| (o.0, keys_of(o.1@))),
         }
     }
 }
 
 impl ImageBlock {
     pub open(crate) spec fn state(&self) -> BlockState {
-        BlockState { class: self.class, runs: self.runs@, valid: validity_of(self.valid) }
+        BlockState { class: self.class, runs: self.runs@, paged: paged_of(self.paged), valid: validity_of(self.valid) }
     }
 }
 
@@ -703,7 +813,6 @@ impl ImageImport {
             lender: OwnerId(self.lender.owner),
             push: self.push,
             transport: TransportCode(self.transport.0),
-            evicted: keys_of(self.evicted@),
         }
     }
 }
@@ -711,7 +820,7 @@ impl ImageImport {
 /// The tables, sequences and words an image states, each in the terms of [`PoolState`]: a
 /// table as its list of pairs in the image's order.
 impl PoolImage {
-    pub open(crate) spec fn classes_pairs(&self) -> Seq<(ClientId, (Seq<Class>, u8))> {
+    pub open(crate) spec fn classes_pairs(&self) -> Seq<(ClientId, (Seq<ClassState>, u8))> {
         self.classes@.map_values(
             |c: (ClientId, Vec<ImageClass>, u8)| (c.0, (c.1@.map_values(|k: ImageClass| class_of(k)), c.2)),
         )
@@ -816,7 +925,6 @@ impl PoolImage {
             groups: pairs_map(self.groups_pairs()),
             copies: pairs_map(self.copies_pairs()),
             responses: pairs_map(self.responses_pairs()),
-            evictions: Map::empty(),
             sessions: pairs_map(self.sessions@),
             trial: pairs_map(self.trial@),
             numbers: pairs_map(self.numbers@),
@@ -832,6 +940,44 @@ impl PoolImage {
             traces: Map::empty(),
             spans: Seq::empty(),
             responses_out: Seq::empty(),
+            ledgers: pairs_map(self.ledgers_pairs()),
+            placing: pairs_map(self.placing_pairs()),
+            places: pairs_map(self.places_pairs()),
+            next_set: self.next_set as usize,
+        }
+    }
+
+    pub open(crate) spec fn ledgers_pairs(&self) -> Seq<(QueueId, LedgerState)> {
+        self.ledgers@.map_values(|l: ImageLedger| (l.owner, l.state()))
+    }
+
+    pub open(crate) spec fn placing_pairs(&self) -> Seq<(u64, PlacingState)> {
+        self.placing@.map_values(|p: (u64, ImagePlacing)| (p.0, p.1.state()))
+    }
+
+    pub open(crate) spec fn places_pairs(&self) -> Seq<((u32, u64), u64)> {
+        self.places@.map_values(|p: ((u32, u64), u32)| (p.0, p.1 as u64))
+    }
+}
+
+impl ImageContinuation {
+    pub open(crate) spec fn state(&self) -> ContinuationState {
+        match self {
+            ImageContinuation::Grow { through } => ContinuationState::Grow { through: *through },
+            ImageContinuation::Copy { completion } => ContinuationState::Copy { completion: completion@ },
+            ImageContinuation::Task => ContinuationState::Task,
+        }
+    }
+}
+
+impl ImagePlacing {
+    pub open(crate) spec fn state(&self) -> PlacingState {
+        PlacingState {
+            queue: self.queue,
+            request: RequestId(self.request),
+            owner: OwnerId(self.owner),
+            blocks: self.blocks@.map_values(|b: (u32, u8, u32, u32)| (b.0 as usize, b.1, b.2, b.3)),
+            then: self.then.state(),
         }
     }
 }
@@ -866,14 +1012,25 @@ impl Region {
             units: self.units,
             span: self.span,
             returned: self.returned@,
-            orders: self.orders@.map_values(|o: ((u32, u16), Vec<Key>)| (o.0, o.1@)),
         }
+    }
+}
+
+pub(crate) open spec fn paged_state(p: Option<Paged>) -> Option<(QueueId, u8, usize, Seq<Location>)> {
+    match p {
+        Some(q) => Some((q.ledger, q.arena, q.set, q.pages@)),
+        None => None,
     }
 }
 
 impl Block {
     pub(crate) open spec fn state(&self) -> BlockState {
-        BlockState { class: self.class, runs: self.runs@.map_values(|r: Run| r.state()), valid: self.valid }
+        BlockState {
+            class: self.class,
+            runs: self.runs@.map_values(|r: Run| r.state()),
+            paged: paged_state(self.paged),
+            valid: self.valid,
+        }
     }
 }
 
@@ -998,7 +1155,6 @@ impl Import {
             lender: self.lender.owner,
             push: self.push,
             transport: self.transport,
-            evicted: self.evicted@,
         }
     }
 }
@@ -1018,8 +1174,8 @@ pub(crate) open spec fn regions_state(regions: Seq<Region>) -> Seq<RegionState> 
     regions.map_values(|r: Region| r.state())
 }
 
-pub(crate) open spec fn classes_state(m: Map<ClientId, (Vec<Class>, u8)>) -> Map<ClientId, (Seq<Class>, u8)> {
-    m.map_values(|v: (Vec<Class>, u8)| (v.0@, v.1))
+pub(crate) open spec fn classes_state(m: Map<ClientId, (Vec<Class>, u8)>) -> Map<ClientId, (Seq<ClassState>, u8)> {
+    m.map_values(|v: (Vec<Class>, u8)| (v.0@.map_values(|c: Class| class_state(c)), v.1))
 }
 
 pub(crate) open spec fn cache_state(m: Map<Key, Entry>) -> Map<Key, EntryState> {
@@ -1080,6 +1236,34 @@ pub(crate) open spec fn segments_state(s: Seq<Segments>) -> Seq<Seq<(Segment, u3
     s.map_values(|x: Segments| x@)
 }
 
+pub(crate) open spec fn ledgers_state(m: Map<QueueId, Arenas>) -> Map<QueueId, LedgerState> {
+    m.map_values(|a: Arenas| ledger_state(a.view()))
+}
+
+pub(crate) open spec fn continuation_state(c: Continuation) -> ContinuationState {
+    match c {
+        Continuation::Grow { through } => ContinuationState::Grow { through },
+        Continuation::Copy { completion } => ContinuationState::Copy {
+            completion: spec_encode_completion(RequestId(0), completion),
+        },
+        Continuation::Task => ContinuationState::Task,
+    }
+}
+
+pub(crate) open spec fn placing_state(p: Placing) -> PlacingState {
+    PlacingState {
+        queue: p.queue,
+        request: p.request,
+        owner: p.owner,
+        blocks: p.blocks@,
+        then: continuation_state(p.then),
+    }
+}
+
+pub(crate) open spec fn placing_table_state(m: Map<u64, Placing>) -> Map<u64, PlacingState> {
+    m.map_values(|p: Placing| placing_state(p))
+}
+
 impl BufferPool {
     /// The pool's [`PoolState`].
     pub open(crate) spec fn state(&self) -> PoolState {
@@ -1096,7 +1280,6 @@ impl BufferPool {
             groups: groups_state(self.groups.map_view()),
             copies: copies_state(self.copies.map_view()),
             responses: keys_table_state(self.responses.map_view()),
-            evictions: keys_table_state(self.evictions.map_view()),
             sessions: self.sessions.map_view(),
             trial: self.trial.map_view(),
             numbers: self.numbers.map_view(),
@@ -1112,11 +1295,15 @@ impl BufferPool {
             traces: self.traces.map_view(),
             spans: self.spans.view(),
             responses_out: self.responses_out.view(),
+            ledgers: ledgers_state(self.ledgers.map_view()),
+            placing: placing_table_state(self.placing.map_view()),
+            places: self.places.map_view(),
+            next_set: self.next_set,
         }
     }
 
-    /// Two pools that differ at most in the counts derived from their holders and in
-    /// `touched` have the same state.
+    /// Two pools that differ at most in the counts derived from their holders have the same
+    /// state.
     pub open(crate) spec fn same_state_as(&self, other: &BufferPool) -> bool {
         &&& blocks_state(self.blocks@) == blocks_state(other.blocks@)
         &&& self.blocks@.len() == other.blocks@.len()
@@ -1131,7 +1318,6 @@ impl BufferPool {
         &&& self.groups == other.groups
         &&& self.copies == other.copies
         &&& self.responses == other.responses
-        &&& self.evictions == other.evictions
         &&& self.sessions == other.sessions
         &&& self.trial == other.trial
         &&& self.numbers == other.numbers
@@ -1147,12 +1333,15 @@ impl BufferPool {
         &&& self.traces == other.traces
         &&& self.spans == other.spans
         &&& self.responses_out == other.responses_out
+        &&& self.ledgers == other.ledgers
+        &&& self.placing == other.placing
+        &&& self.places == other.places
+        &&& self.next_set == other.next_set
     }
 }
 
 /// Two pools that differ at most in the counts derived from their holders (a block's `cached`,
-/// `owned`, `counted` and `refs`, a region's `free_units`, `evictable`, `retiring` and the units
-/// of its installed orders) and in `touched`.
+/// `owned` and `refs`, a region's `free_units`).
 pub open(crate) spec fn same_state(a: BufferPool, b: BufferPool) -> bool {
     a.same_state_as(&b)
 }
@@ -1343,21 +1532,81 @@ fn deadline_from_image(d: ImageDeadline) -> (res: Deadline)
 
 fn classes_from_image(v: &Vec<ImageClass>) -> (res: Vec<Class>)
     ensures
-        res@ =~= v@.map_values(|k: ImageClass| class_of(k)),
+        res@.map_values(|c: Class| class_state(c)) =~= v@.map_values(|k: ImageClass| class_of(k)),
 {
     let mut out: Vec<Class> = Vec::with_capacity(v.len());
     let mut i: usize = 0;
     while i < v.len()
         invariant
             0 <= i <= v@.len(),
-            out@ =~= v@.map_values(|k: ImageClass| class_of(k)).subrange(0, i as int),
+            out@.map_values(|c: Class| class_state(c)) =~= v@.map_values(|k: ImageClass| class_of(k)).subrange(0, i as int),
         decreases v@.len() - i,
     {
-        let c = v[i];
-        out.push(Class { units: c.units, host: c.host, tensors: c.tensors, encoding: c.encoding });
+        let c = &v[i];
+        let class = Class {
+            units: c.units,
+            host: c.host,
+            tensors: c.tensors,
+            encoding: c.encoding,
+            context: c.context,
+            pages: super::util::clone_shapes(&c.pages),
+        };
+        let ghost before = out@;
+        out.push(class);
+        proof {
+            assert(out@ =~= before.push(class));
+            assert(class_state(class) == class_of(v@[i as int]));
+            assert(out@.map_values(|c: Class| class_state(c))
+                =~= before.map_values(|c: Class| class_state(c)).push(class_state(class)));
+            assert(v@.map_values(|k: ImageClass| class_of(k)).subrange(0, i as int + 1)
+                =~= v@.map_values(|k: ImageClass| class_of(k)).subrange(0, i as int).push(class_of(v@[i as int])));
+        }
         i = i + 1;
     }
+    proof {
+        assert(v@.map_values(|k: ImageClass| class_of(k)).subrange(0, v@.len() as int)
+            =~= v@.map_values(|k: ImageClass| class_of(k)));
+    }
     out
+}
+
+fn locations_from_image(v: &Vec<Location>) -> (res: Vec<Location>)
+    ensures
+        res@ == v@,
+{
+    let mut out: Vec<Location> = Vec::with_capacity(v.len());
+    let mut i: usize = 0;
+    while i < v.len()
+        invariant
+            0 <= i <= v@.len(),
+            out@ == v@.subrange(0, i as int),
+        decreases v@.len() - i,
+    {
+        out.push(v[i]);
+        proof {
+            assert(out@ =~= v@.subrange(0, i as int + 1));
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(v@.subrange(0, v@.len() as int) =~= v@);
+    }
+    out
+}
+
+fn paged_from_image(p: &Option<ImagePaged>) -> (res: Option<Paged>)
+    ensures
+        paged_state(res) == paged_of(*p),
+{
+    match p {
+        Some(q) => Some(Paged {
+            ledger: q.ledger,
+            arena: q.arena,
+            set: q.set as usize,
+            pages: locations_from_image(&q.pages),
+        }),
+        None => None,
+    }
 }
 
 fn segments_from_image(v: &Vec<(ImageSegment, u32, u32)>) -> (res: Segments)
@@ -1407,26 +1656,6 @@ fn region_from_image(r: &ImageRegion, index: usize) -> (res: Result<Region, Stri
     }
     let free = runs_from_image(&r.free);
     let outside = runs_from_image(&r.outside);
-    let mut orders: Vec<((u32, u16), Vec<Key>)> = Vec::with_capacity(r.orders.len());
-    let mut i: usize = 0;
-    while i < r.orders.len()
-        invariant
-            0 <= i <= r.orders@.len(),
-            orders@.map_values(|o: ((u32, u16), Vec<Key>)| (o.0, o.1@)) =~= r.orders@.map_values(
-                |o: (QueueId, Vec<ImageKey>)| (o.0, keys_of(o.1@)),
-            ).subrange(0, i as int),
-        decreases r.orders@.len() - i,
-    {
-        let order = (r.orders[i].0, keys_from_image(&r.orders[i].1));
-        let ghost before = orders@;
-        orders.push(order);
-        proof {
-            assert(orders@ =~= before.push(order));
-            let image_orders = r.orders@.map_values(|o: (QueueId, Vec<ImageKey>)| (o.0, keys_of(o.1@)));
-            assert(image_orders.subrange(0, i + 1) =~= image_orders.subrange(0, i as int).push(image_orders[i as int]));
-        }
-        i = i + 1;
-    }
     let returned = r.returned.clone();
     match Region::from_image(
         r.id,
@@ -1442,13 +1671,11 @@ fn region_from_image(r: &ImageRegion, index: usize) -> (res: Result<Region, Stri
         r.units,
         r.span,
         returned,
-        orders,
     ) {
         Some(region) => {
             proof {
                 assert(region.state().free =~= r.state().free);
                 assert(region.state().outside =~= r.state().outside);
-                assert(region.state().orders =~= r.state().orders);
                 assert(region.state() == r.state());
             }
             Ok(region)
@@ -1800,7 +2027,6 @@ fn import_from_image(i: &ImageImport) -> (res: Import)
         lender: Lender { endpoint, session: i.lender.session, owner: OwnerId(i.lender.owner) },
         push: i.push,
         transport: TransportCode(i.transport.0),
-        evicted: keys_from_image(&i.evicted),
     }
 }
 
@@ -2082,7 +2308,7 @@ fn classes_table_from_image(image: &PoolImage) -> (res: DenseMap<ClientId, (Vec<
         let value = (classes, image.classes[i].2);
         let key = image.classes[i].0;
         let ghost before = map.map_view();
-        let ghost projected = (value.0@, value.1);
+        let ghost projected = (value.0@.map_values(|c: Class| class_state(c)), value.1);
         let _ = map.insert(key, value);
         proof {
             lemma_pairs_map_push(image.classes_pairs(), i as int);
@@ -2462,6 +2688,195 @@ fn borrows_from_image(image: &PoolImage, blocks: usize) -> (res: Result<DenseMap
     Ok(map)
 }
 
+/// The ledgers of an image, each restored only when it holds the ledger's invariant
+/// ([`Arenas::restore`]).
+fn ledgers_from_image(image: &PoolImage) -> (res: Result<DenseMap<QueueId, Arenas>, String>)
+    ensures
+        match res {
+            Ok(map) => {
+                &&& map.wf()
+                &&& forall|q: QueueId| #[trigger] map.dom_spec().contains(q) ==> map.map_view()[q].wf()
+                &&& ledgers_state(map.map_view()) == pairs_map(image.ledgers_pairs())
+            },
+            Err(_) => true,
+        },
+{
+    let mut map: DenseMap<QueueId, Arenas> = DenseMap::new();
+    let mut i: usize = 0;
+    while i < image.ledgers.len()
+        invariant
+            0 <= i <= image.ledgers@.len(),
+            map.wf(),
+            forall|q: QueueId| #[trigger] map.dom_spec().contains(q) ==> map.map_view()[q].wf(),
+            ledgers_state(map.map_view()) =~= pairs_map(image.ledgers_pairs().subrange(0, i as int)),
+        decreases image.ledgers@.len() - i,
+    {
+        let ledger = match Arenas::restore(&image.ledgers[i]) {
+            Some(ledger) => ledger,
+            None => {
+                return Err("the image's ledger of an allocator's arenas breaks its invariant".to_owned());
+            },
+        };
+        let key = image.ledgers[i].owner;
+        let ghost before = map.map_view();
+        let ghost value = ledger;
+        let _ = map.insert(key, ledger);
+        proof {
+            lemma_pairs_map_push(image.ledgers_pairs(), i as int);
+            assert(ledgers_state(map.map_view()) =~= ledgers_state(before).insert(key, ledger_state(value.view())));
+            assert forall|q: QueueId| #[trigger] map.dom_spec().contains(q) implies map.map_view()[q].wf() by {
+                if q != key {
+                    assert(before.dom().contains(q));
+                }
+            };
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(image.ledgers_pairs().subrange(0, image.ledgers@.len() as int) =~= image.ledgers_pairs());
+    }
+    Ok(map)
+}
+
+/// The blocks of a page set of an image, by their numbers in the pool: each must be a block the
+/// image holds.
+fn placing_blocks_from_image(blocks: &Vec<(u32, u8, u32, u32)>, held: usize) -> (res: Option<Vec<(BlockId, u8, u32, u32)>>)
+    ensures
+        match res {
+            Some(out) => out@ == blocks@.map_values(|b: (u32, u8, u32, u32)| (b.0 as usize, b.1, b.2, b.3)),
+            None => true,
+        },
+{
+    let mut out: Vec<(BlockId, u8, u32, u32)> = Vec::with_capacity(blocks.len());
+    let mut i: usize = 0;
+    while i < blocks.len()
+        invariant
+            0 <= i <= blocks@.len(),
+            out@ =~= blocks@.subrange(0, i as int).map_values(|b: (u32, u8, u32, u32)| (b.0 as usize, b.1, b.2, b.3)),
+        decreases blocks@.len() - i,
+    {
+        let (block, class, position, count) = blocks[i];
+        if block as usize >= held {
+            return None;
+        }
+        out.push((block as usize, class, position, count));
+        i = i + 1;
+    }
+    proof {
+        assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);
+    }
+    Some(out)
+}
+
+/// What a page set's placement completes, from an image: a `Copy` completion must read back
+/// under request number 0.
+fn continuation_from_image(then: &ImageContinuation) -> (res: Option<Continuation>)
+    ensures
+        match res {
+            Some(c) => continuation_state(c) == then.state(),
+            None => true,
+        },
+{
+    match then {
+        ImageContinuation::Grow { through } => Some(Continuation::Grow { through: *through }),
+        ImageContinuation::Copy { completion } => match Completion::decode(completion.as_slice()) {
+            Ok((request, decoded)) => {
+                if request.0 == 0 {
+                    proof {
+                        assert(request == RequestId(0));
+                    }
+                    Some(Continuation::Copy { completion: decoded })
+                } else {
+                    None
+                }
+            },
+            Err(_) => None,
+        },
+        ImageContinuation::Task => Some(Continuation::Task),
+    }
+}
+
+fn placing_from_image(image: &PoolImage, held: usize) -> (res: Result<DenseMap<u64, Placing>, String>)
+    ensures
+        match res {
+            Ok(map) => map.wf() && placing_table_state(map.map_view()) == pairs_map(image.placing_pairs()),
+            Err(_) => true,
+        },
+{
+    let mut map: DenseMap<u64, Placing> = DenseMap::new();
+    let mut i: usize = 0;
+    while i < image.placing.len()
+        invariant
+            0 <= i <= image.placing@.len(),
+            map.wf(),
+            placing_table_state(map.map_view()) =~= pairs_map(image.placing_pairs().subrange(0, i as int)),
+        decreases image.placing@.len() - i,
+    {
+        let stated = &image.placing[i].1;
+        let blocks = match placing_blocks_from_image(&stated.blocks, held) {
+            Some(blocks) => blocks,
+            None => return Err("the image's page set names a block it does not hold".to_owned()),
+        };
+        let then = match continuation_from_image(&stated.then) {
+            Some(then) => then,
+            None => return Err("the image's page set completes a record that does not read back".to_owned()),
+        };
+        let placing = Placing {
+            queue: stated.queue,
+            request: RequestId(stated.request),
+            owner: OwnerId(stated.owner),
+            blocks,
+            then,
+        };
+        let key = image.placing[i].0;
+        let ghost before = map.map_view();
+        let ghost value = placing;
+        let _ = map.insert(key, placing);
+        proof {
+            lemma_pairs_map_push(image.placing_pairs(), i as int);
+            assert(placing_state(value) == image.placing@[i as int].1.state());
+            assert(placing_table_state(map.map_view()) =~= placing_table_state(before).insert(key, placing_state(value)));
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(image.placing_pairs().subrange(0, image.placing@.len() as int) =~= image.placing_pairs());
+    }
+    Ok(map)
+}
+
+fn places_from_image(image: &PoolImage, held: usize) -> (res: Result<DenseMap<(u32, u64), u64>, String>)
+    ensures
+        match res {
+            Ok(map) => map.wf() && map.map_view() == pairs_map(image.places_pairs()),
+            Err(_) => true,
+        },
+{
+    let mut map: DenseMap<(u32, u64), u64> = DenseMap::new();
+    let mut i: usize = 0;
+    while i < image.places.len()
+        invariant
+            0 <= i <= image.places@.len(),
+            map.wf(),
+            map.map_view() =~= pairs_map(image.places_pairs().subrange(0, i as int)),
+        decreases image.places@.len() - i,
+    {
+        let (place, block) = image.places[i];
+        if block as usize >= held {
+            return Err("the image's place is held by a block it does not hold".to_owned());
+        }
+        let _ = map.insert(place, block as u64);
+        proof {
+            lemma_pairs_map_push(image.places_pairs(), i as int);
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(image.places_pairs().subrange(0, image.places@.len() as int) =~= image.places_pairs());
+    }
+    Ok(map)
+}
+
 impl BufferPool {
     /// Reconstructs a pool from its [`PoolImage`]: the restored pool holds the representation
     /// invariant and its state is the image's ([`PoolImage::state`]); the counts the pool
@@ -2499,7 +2914,8 @@ impl BufferPool {
             decreases num_blocks - i,
         {
             let ib = &image.blocks[i];
-            let block = Block::new(ib.class, runs_from_image(&ib.runs), validity_from_image(ib.valid), 0, 1);
+            let mut block = Block::new(ib.class, runs_from_image(&ib.runs), validity_from_image(ib.valid), 0, 1);
+            block.paged = paged_from_image(&ib.paged);
             proof {
                 assert(block.state().runs =~= ib.state().runs);
             }
@@ -2617,6 +3033,9 @@ impl BufferPool {
         let lends = lends_from_image(&image);
         let imports = imports_from_image(&image);
         let borrows = borrows_from_image(&image, num_blocks)?;
+        let ledgers = ledgers_from_image(&image)?;
+        let placing = placing_from_image(&image, num_blocks)?;
+        let places = places_from_image(&image, num_blocks)?;
 
         let mut completions: Queue<(QueueId, RequestId, Completion)> = Queue::new();
         let mut c: usize = 0;
@@ -2680,7 +3099,6 @@ impl BufferPool {
             groups,
             copies,
             responses,
-            evictions: DenseMap::new(),
             sessions,
             trial,
             numbers,
@@ -2693,7 +3111,11 @@ impl BufferPool {
             lends,
             imports,
             borrows,
-            touched: Vec::new(),
+            ledgers,
+            placing,
+            places,
+            next_set: image.next_set as usize,
+            asked: FifoQueue::new(),
             spans: FifoQueue::new(),
             responses_out: FifoQueue::new(),
             traces: DenseMap::new(),
@@ -2708,7 +3130,6 @@ impl BufferPool {
             assert(image.completions_records().subrange(0, image.completions@.len() as int) =~= image.completions_records());
             assert(image.started_tasks().subrange(0, image.started@.len() as int) =~= image.started_tasks());
             assert(image.stopped_tasks().subrange(0, image.stopped@.len() as int) =~= image.stopped_tasks());
-            assert(keys_table_state(pool.evictions.map_view()) =~= Map::empty());
             assert(pool.state() == image.state());
             assert(pool.inv());
         }
@@ -2847,11 +3268,6 @@ fn to_image_region(r: &Region) -> ImageRegion {
         units: r.units(),
         span: r.span(),
         returned: r.returned_slice().to_vec(),
-        orders: r
-            .orders_slice()
-            .iter()
-            .map(|(q, ks)| (*q, ks.iter().copied().map(to_image_key).collect()))
-            .collect(),
     }
 }
 
@@ -2886,6 +3302,12 @@ impl BufferPool {
                         count: r.count(),
                     })
                     .collect(),
+                paged: block.paged.as_ref().map(|paged| ImagePaged {
+                    ledger: paged.ledger,
+                    arena: paged.arena,
+                    set: paged.set as u64,
+                    pages: paged.pages.clone(),
+                }),
                 valid: to_image_validity(block.valid),
             });
         }
@@ -3081,6 +3503,52 @@ impl BufferPool {
             borrows.push((*peer, *client, owner.0, mapped));
         }
 
+        // The allocators' questions and moves are tokens the backend takes as they leave: an image
+        // is made once it took them, and states the questions and moves open in the ledgers.
+        if self.asked.iter().next().is_some() {
+            return Err("outputs for the backend wait to be taken".to_owned());
+        }
+        let mut ledgers = Vec::with_capacity(self.ledgers.len());
+        for (_, ledger) in self.ledgers.iter() {
+            ledgers.push(
+                ledger
+                    .stated()
+                    .ok_or_else(|| "a ledger's outputs wait to be taken".to_owned())?,
+            );
+        }
+        let mut placing = Vec::with_capacity(self.placing.len());
+        for (set, waiting) in self.placing.iter() {
+            let mut blocks = Vec::with_capacity(waiting.blocks.len());
+            for &(bid, class, position, count) in &waiting.blocks {
+                blocks.push((name(bid)?, class, position, count));
+            }
+            let then = match &waiting.then {
+                Continuation::Grow { through } => ImageContinuation::Grow { through: *through },
+                Continuation::Copy { completion } => {
+                    let mut record = Vec::new();
+                    completion.encode(RequestId(0), &mut record);
+                    ImageContinuation::Copy { completion: record }
+                }
+                Continuation::Task => ImageContinuation::Task,
+            };
+            placing.push((
+                *set,
+                ImagePlacing {
+                    queue: waiting.queue,
+                    request: waiting.request.0,
+                    owner: waiting.owner.0,
+                    blocks,
+                    then,
+                },
+            ));
+        }
+        placing.sort_unstable_by_key(|(set, _)| *set);
+        let mut places = Vec::with_capacity(self.places.len());
+        for (place, bid) in self.places.iter() {
+            places.push((*place, name(*bid as BlockId)?));
+        }
+        places.sort_unstable_by_key(|(place, _)| *place);
+
         let completions: Vec<(QueueId, Vec<u8>)> = self
             .completions
             .active_slice()
@@ -3114,6 +3582,8 @@ impl BufferPool {
                                 host: c.host,
                                 tensors: c.tensors,
                                 encoding: c.encoding,
+                                context: c.context,
+                                pages: c.pages.clone(),
                             })
                             .collect(),
                         *traj,
@@ -3194,12 +3664,30 @@ impl BufferPool {
                             },
                             push: imp.push,
                             transport: ImageTransportCode(imp.transport.0),
-                            evicted: imp.evicted.iter().copied().map(to_image_key).collect(),
                         },
                     )
                 })
                 .collect(),
             borrows,
+            ledgers,
+            placing,
+            places,
+            next_set: self.next_set as u64,
         })
+    }
+
+    /// Reconstructs a pool from its [`PoolImage`] for a backend that goes on from the one that
+    /// made it ([`Self::from_image`]), with the tokens of every question its ledgers have open
+    /// and every move they have in flight ([`Arenas::outstanding`]): the backend holds them in
+    /// place of those its predecessor held, whose completions were written before the image was
+    /// made, and states them to no queue pair again.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::from_image`] does.
+    pub fn resume(image: PoolImage) -> Result<(Self, Vec<Output>), String> {
+        let pool = Self::from_image(image)?;
+        let outstanding = pool.outstanding();
+        Ok((pool, outstanding))
     }
 }

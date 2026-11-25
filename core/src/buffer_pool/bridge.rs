@@ -635,14 +635,10 @@ impl BufferPool {
                 reg_dom,
                 |r: u8| self.regions@[r as int].free_units_spec() as nat,
             ),
-            cap_evictable: Map::new(
-                reg_dom,
-                |r: u8| self.regions@[r as int].evictable as nat,
-            ),
-            cap_retiring: Map::new(
-                reg_dom,
-                |r: u8| self.regions@[r as int].retiring as nat,
-            ),
+            // A region keeps no words of evictable or retired units: eviction is the schedule's
+            // `Evict`, and retired bytes are the arena ledgers'.
+            cap_evictable: Map::new(reg_dom, |r: u8| 0nat),
+            cap_retiring: Map::new(reg_dom, |r: u8| 0nat),
             now: self.now,
         }
     }

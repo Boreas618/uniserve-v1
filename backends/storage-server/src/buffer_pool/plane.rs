@@ -112,13 +112,17 @@ fn fields(input: &Input) -> Option<Value> {
         } => {
             json!({ "k": "lend", "o": owner(o.0), "lease": lease })
         }
-        Request::Allocate {
-            owner: o,
-            class,
-            at,
-            count,
-            ..
-        } => json!({ "k": "allocate", "o": owner(o.0), "c": class, "at": at, "n": count }),
+        Request::Grow {
+            group,
+            stamp,
+            items,
+        } => {
+            let items: Vec<(String, u32)> = items
+                .iter()
+                .map(|(o, through)| (owner(o.0), *through))
+                .collect();
+            json!({ "k": "grow", "g": group.0, "stamp": stamp, "items": items })
+        }
         Request::Pin {
             owner: o,
             class,
@@ -182,7 +186,7 @@ fn real_time(clock: Option<(u64, u64)>, now: u64) -> Option<u64> {
 pub fn observe(inputs: &Path, out: &mut dyn Write) -> Result<u64, String> {
     let bytes = std::fs::read(inputs).map_err(|error| format!("{}: {error}", inputs.display()))?;
     let mut pool = BufferPool::new((0, 0));
-    let mut revoking = Vec::new();
+    let mut held = super::replay::Held::default();
     let mut names = SessionNames::default();
     let mut before: BTreeMap<&'static str, BTreeMap<String, String>> = BTreeMap::new();
     // The real-time clock the last clock record states, against the pool's clock it states.
@@ -214,13 +218,14 @@ pub fn observe(inputs: &Path, out: &mut dyn Write) -> Result<u64, String> {
         let input = Input::decode(kind, body)
             .map_err(|error| format!("the input at byte {at}: {error}"))?;
         let text = stated_input(&pool, &names, &input);
-        apply(&mut pool, &mut revoking, &input)
+        apply(&mut pool, &mut held, &input)
             .map_err(|error| format!("the input at byte {at}: {error}"))?;
         names.update(&pool.open_sessions());
         replayed += 1;
         // The tasks the pool started and stopped are the Transfer Server's: the view reads the
         // copies they keep, not the transfer.
         while pool.next_completion().is_some() {}
+        held.asked.clear();
         while pool.next_started().is_some() {}
         while pool.next_stopped().is_some() {}
 

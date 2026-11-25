@@ -16,6 +16,8 @@ use super::util::{
     sat_sub_u32, sat_sub_usize, segment_eq, sort_task_keys, str_eq, versions_agree,
 };
 use super::{BufferPool, Class, ClientId, Deferred, Group, Memories, Validity};
+#[cfg(verus_keep_ghost)]
+use super::QueueId;
 
 verus! {
 
@@ -814,7 +816,6 @@ impl BufferPool {
             ci = ci + 1;
         }
         self.close_region_and_return_quota(region);
-        self.settle_counts();
     }
 
     /// Admits session `client` with layout `open`.
@@ -1003,6 +1004,7 @@ impl BufferPool {
             gi = gi + 1;
         }
         self.open(client, open.epoch, open.trial, (classes, open.trajectory), groups);
+        self.open_ledgers(client, open, numbers.as_slice());
 
         let mut out: Vec<(u8, u32)> = Vec::with_capacity(numbers.len());
         let mut oi: usize = 0;
@@ -1385,11 +1387,309 @@ impl BufferPool {
     }
 
     /// Validates whether layout `open` fits the pool.
+    /// The arena regions of the layout's context classes, each with the scheduler whose
+    /// allocator answers for it: every group a scheduler lists holds each context class in one
+    /// region, which no other scheduler's group names for a context class.
+    fn arenas_of(open: &Open) -> (res: Result<Vec<(u8, u16)>, String>) {
+        let mut arenas: Vec<(u8, u16)> = Vec::new();
+        let mut s: usize = 0;
+        while s < open.schedulers.len() && s < 65536
+            invariant
+                0 <= s,
+            decreases open.schedulers@.len() - s,
+        {
+            let listed = &open.schedulers[s];
+            let mut l: usize = 0;
+            while l < listed.len()
+                invariant
+                    0 <= l <= listed@.len(),
+                decreases listed@.len() - l,
+            {
+                let mut g: usize = 0;
+                while g < open.groups.len()
+                    invariant
+                        0 <= g <= open.groups@.len(),
+                        l < listed@.len(),
+                    decreases open.groups@.len() - g,
+                {
+                    let group = &open.groups[g];
+                    if group.id.0 == listed[l].0 {
+                        let mut c: usize = 0;
+                        while c < open.classes.len()
+                            invariant
+                                0 <= c <= open.classes@.len(),
+                            decreases open.classes@.len() - c,
+                        {
+                            if open.classes[c].context.is_some() {
+                                if c >= group.regions.len() || group.regions[c].len() != 1 {
+                                    let mut msg = "a context class has no single region on group ".to_owned();
+                                    push_u64(&mut msg, group.id.0 as u64);
+                                    return Err(msg);
+                                }
+                                let region = group.regions[c][0];
+                                let mut known = false;
+                                let mut a: usize = 0;
+                                while a < arenas.len()
+                                    invariant
+                                        0 <= a <= arenas@.len(),
+                                    decreases arenas@.len() - a,
+                                {
+                                    if arenas[a].0 == region {
+                                        if arenas[a].1 != s as u16 {
+                                            let mut msg = "arena region ".to_owned();
+                                            push_u64(&mut msg, region as u64);
+                                            msg.push_str(" is named by two schedulers");
+                                            return Err(msg);
+                                        }
+                                        known = true;
+                                    }
+                                    a = a + 1;
+                                }
+                                if !known {
+                                    arenas.push((region, s as u16));
+                                }
+                            }
+                            c = c + 1;
+                        }
+                    }
+                    g = g + 1;
+                }
+                l = l + 1;
+            }
+            s = s + 1;
+        }
+        Ok(arenas)
+    }
+
+    /// The layout's context classes state their pages: a class appended to grows by a positive
+    /// number of positions a block, every page has bytes and an alignment, and the arena regions
+    /// are memory of a device or a host that no session's ledger holds and no class of a region
+    /// takes units of.
+    fn contexts_fit(&self, open: &Open) -> (res: Result<(), String>)
+        requires
+            self.inv(),
+    {
+        let mut c: usize = 0;
+        while c < open.classes.len()
+            invariant
+                0 <= c <= open.classes@.len(),
+            decreases open.classes@.len() - c,
+        {
+            let class = &open.classes[c];
+            if let Some(context) = class.context {
+                let grows = match context {
+                    crate::storage::Context::Appended { positions } => positions > 0,
+                    crate::storage::Context::Overwritten => true,
+                };
+                let mut shaped = class.pages.len() > 0;
+                let mut p: usize = 0;
+                while p < class.pages.len()
+                    invariant
+                        0 <= p <= class.pages@.len(),
+                    decreases class.pages@.len() - p,
+                {
+                    if class.pages[p].0 == 0 || class.pages[p].1 == 0 {
+                        shaped = false;
+                    }
+                    p = p + 1;
+                }
+                if !grows || !shaped {
+                    let mut msg = "context class ".to_owned();
+                    push_u64(&mut msg, c as u64);
+                    msg.push_str(" states no page shape");
+                    return Err(msg);
+                }
+            }
+            c = c + 1;
+        }
+        let arenas = match Self::arenas_of(open) {
+            Ok(a) => a,
+            Err(msg) => return Err(msg),
+        };
+        let mut a: usize = 0;
+        while a < arenas.len()
+            invariant
+                self.inv(),
+                0 <= a <= arenas@.len(),
+            decreases arenas@.len() - a,
+        {
+            let stated = arenas[a].0 as usize;
+            if stated >= open.regions.len() || medium_eq(open.regions[stated].tier, Medium::Remote) {
+                return Err("an arena region is no memory of a device or a host".to_owned());
+            }
+            // A page's offset is its place from the arena region's first byte: unit `u` of the
+            // region holds the offsets of `u` times its part bytes, so no unit is reserved.
+            if open.regions[stated].reserved != 0 {
+                return Err("an arena region reserves no units".to_owned());
+            }
+            if let Some(num) = self.region_number(open.regions[stated].name.as_str()) {
+                if self.arena_ledger(num).is_some() {
+                    let mut msg = "arena region ".to_owned();
+                    msg.push_str(open.regions[stated].name.as_str());
+                    msg.push_str(" is held by another session's ledger");
+                    return Err(msg);
+                }
+            }
+            let mut g: usize = 0;
+            while g < open.groups.len()
+                invariant
+                    0 <= g <= open.groups@.len(),
+                    a < arenas@.len(),
+                decreases open.groups@.len() - g,
+            {
+                let group = &open.groups[g];
+                let mut k: usize = 0;
+                while k < group.regions.len() && k < open.classes.len()
+                    invariant
+                        0 <= k,
+                        a < arenas@.len(),
+                    decreases group.regions@.len() - k,
+                {
+                    if open.classes[k].context.is_none() && contains_u8(group.regions[k].as_slice(), arenas[a].0) {
+                        return Err("a class of a region takes units of an arena region".to_owned());
+                    }
+                    k = k + 1;
+                }
+                g = g + 1;
+            }
+            a = a + 1;
+        }
+        Ok(())
+    }
+
+    /// The ledger of each scheduler's arenas: the regions of its groups' context classes, of the
+    /// bytes of their units, which its allocator answers for.
+    fn open_ledgers(&mut self, client: ClientId, open: &Open, numbers: &[u8])
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let arenas = match Self::arenas_of(open) {
+            Ok(a) => a,
+            Err(_) => return,
+        };
+        let mut s: usize = 0;
+        while s < open.schedulers.len() && s < 65536
+            invariant
+                self.inv(),
+                super::keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+            decreases open.schedulers@.len() - s,
+        {
+            let mut owned: Vec<(u32, Medium, u64)> = Vec::new();
+            let mut a: usize = 0;
+            while a < arenas.len()
+                invariant
+                    self.inv(),
+                    0 <= a <= arenas@.len(),
+                decreases arenas@.len() - a,
+            {
+                if arenas[a].1 == s as u16 && (arenas[a].0 as usize) < numbers.len() {
+                    let region = numbers[arenas[a].0 as usize];
+                    let medium = if (region as usize) < self.regions.len() { self.regions[region as usize].tier } else { Medium::Device };
+                    owned.push((region as u32, medium, self.arena_bytes(region)));
+                }
+                a = a + 1;
+            }
+            if owned.len() > 0 {
+                let queue = (client, s as u16);
+                if let Some(ledger) = super::arena::Arenas::new(queue, &owned) {
+                    let ghost before = self.ledgers.map_view();
+                    let _ = self.ledgers.insert(queue, ledger);
+                    proof {
+                        assert forall|q: QueueId| #[trigger] self.ledgers.dom_spec().contains(q) implies self.ledgers.map_view()[q].wf() by {
+                            if q != queue {
+                                assert(before.dom().contains(q));
+                            }
+                        };
+                    }
+                }
+            }
+            s = s + 1;
+        }
+    }
+
+    /// The session's ledgers go: the page sets it asked for and has not placed are given up, every
+    /// ledger learns that the session's batches all ended, and its own ledgers leave once they
+    /// hold nothing ([`Self::retire_ledgers`]).
+    fn close_ledgers(&mut self, client: ClientId, groups: &Vec<GroupId>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let mut sets: Vec<u64> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.placing.len()
+            invariant
+                self.inv(),
+                0 <= i,
+            decreases self.placing.keys_spec().len() - i,
+        {
+            if self.placing.val_at(i).queue.0 == client {
+                sets.push(*self.placing.key_at(i));
+            }
+            i = i + 1;
+        }
+        let mut k: usize = 0;
+        while k < sets.len()
+            invariant
+                self.inv(),
+                super::keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= k <= sets@.len(),
+            decreases sets@.len() - k,
+        {
+            if let Some(placing) = self.placing.remove(&sets[k]) {
+                let mut b: usize = 0;
+                while b < placing.blocks.len()
+                    invariant
+                        self.inv(),
+                        super::keeps_outputs(*old(self), *self),
+                        self.now == old(self).now,
+                        self.regions@.len() == old(self).regions@.len(),
+                        0 <= b <= placing.blocks@.len(),
+                    decreases placing.blocks@.len() - b,
+                {
+                    self.reclaim(placing.blocks[b].0);
+                    b = b + 1;
+                }
+            }
+            k = k + 1;
+        }
+        let mut g: usize = 0;
+        while g < groups.len()
+            invariant
+                self.inv(),
+                super::keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= g <= groups@.len(),
+            decreases groups@.len() - g,
+        {
+            self.advance_ledgers(client, groups[g], u64::MAX);
+            g = g + 1;
+        }
+        self.retire_ledgers(Some(client));
+    }
+
     fn fits(&self, open: &Open) -> Result<(), String>
         requires
             self.inv(),
     {
         if let Err(msg) = versions_agree(open.oldest, open.newest) {
+            return Err(msg);
+        }
+        if let Err(msg) = self.contexts_fit(open) {
             return Err(msg);
         }
         if let Err(msg) = self.segments_fit(open) {
@@ -1996,7 +2296,6 @@ impl BufferPool {
             if run_by_worker {
                 let _ = self.finished(task.0, task.1, false);
             } else if self.responses_remove(task).is_some() {
-                let _ = self.evictions_remove(task);
                 self.stopped.push_back(task);
             }
             mi = mi + 1;
@@ -2119,7 +2418,7 @@ impl BufferPool {
             oj = oj + 1;
         }
 
-        self.region_uninstall_all(client);
+        self.close_ledgers(client, &group_ids);
         self.numbers_remove_client(client);
         self.lends_remove_client(client);
         let ghost before = *self;
@@ -2136,7 +2435,6 @@ impl BufferPool {
         self.classes_remove(client);
         self.sweep();
         self.settle();
-        self.settle_counts();
         proof {
             assert(super::keeps_outputs(dropped, *self));
         }
@@ -2216,7 +2514,6 @@ impl BufferPool {
                 let _ = self.trial.remove_at(idx);
             }
             self.sweep();
-            self.settle_counts();
         }
     }
 }
