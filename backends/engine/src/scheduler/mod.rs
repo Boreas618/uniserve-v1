@@ -158,6 +158,9 @@ pub struct Scheduler {
     block_events: bool,
     /// The runs of shared blocks maps named that wait for their keys' commits at the pool.
     pinning: Vec<Pinning>,
+    /// The releases of each request stated while a pin of it was at the pool, submitted once
+    /// its pins' answers are read ([`Scheduler::release_behind_pins`]).
+    behind_pins: HashMap<RequestId, Vec<runtime::Request>>,
     /// Reservations the pool placed while the scheduler was paused, given to the machine at
     /// `Resume`: their answer launches no batch before then.
     deferred_places: Vec<Grow>,
@@ -494,6 +497,7 @@ impl Scheduler {
             offers: Vec::new(),
             block_events: false,
             pinning: Vec::new(),
+            behind_pins: HashMap::new(),
             layout_regions: layout.regions.iter().map(|region| region.tier).collect(),
             region_numbers,
             part_bytes,

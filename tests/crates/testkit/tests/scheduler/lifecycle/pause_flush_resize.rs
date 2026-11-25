@@ -371,3 +371,43 @@ fn a_change_of_numerics_withdraws_the_answer_a_pause_split_the_placements_of() {
         assert_eq!(harness.tokens(id).len(), 20);
     }
 }
+
+/// A request whose pin of another request's published blocks is still at the buffer pool when
+/// the numerics change is preempted by the replacement: its release waits for the pin's answer,
+/// so the blocks the pin enters in the executor's tables leave them again, and the request
+/// resumes, computes its record again under the new numerics and runs to its end (the fake
+/// device checks that no completion reaches the tables after a request that gave up its
+/// positions).
+#[test]
+fn a_change_of_numerics_releases_a_request_after_its_pin_in_flight_is_answered() {
+    let mut harness = Deployment::tokens().build();
+    let first = harness.submit(token(1, 13, 30));
+    harness.run_until(80, |harness| harness.tokens(first).len() >= 3);
+    // The second request's pin of the first one's blocks waits at the pool.
+    harness
+        .pool
+        .withhold(|request, _| matches!(request, Request::Pin { .. }));
+    let second = harness.submit(sharing(2, 1, 13, 30));
+    harness.step();
+
+    let (reply, replied): (_, Receiver<()>) = bounded(1);
+    harness.apply(Message::Pause(reply));
+    harness.run_until(40, |_| !replied.is_empty());
+    let (reply, renumbered) = bounded(1);
+    let changed = engine::batch::Numerics(storage::key::Digest::new(b"other numerics").key());
+    harness.apply(Message::Numerics(changed, reply));
+    renumbered.try_recv().unwrap();
+    harness.pool.release();
+    harness.apply(Message::Resume);
+    harness.settle(400);
+
+    assert_eq!(harness.failure(), None);
+    for id in [first, second] {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(id).len(), 30);
+    }
+}
