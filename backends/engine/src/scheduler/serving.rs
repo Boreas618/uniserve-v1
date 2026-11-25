@@ -1704,10 +1704,12 @@ impl Scheduler {
     fn import(&mut self, import: evoserve_core::serving::Import) {
         let id = RequestId(import.request());
         let Some(entry) = self.cache.get(&id) else {
+            self.count_import(None);
             self.take(import.failed());
             return;
         };
         let (Some((owner, _)), Some(lend)) = (entry.owner, entry.input.lend.clone()) else {
+            self.count_import(None);
             self.take(import.failed());
             return;
         };
@@ -1721,6 +1723,7 @@ impl Scheduler {
                 "the Storage Server states no handoff transport: the request computes its \
                  prompt here"
             );
+            self.count_import(None);
             self.take(import.failed());
             return;
         };
@@ -2096,14 +2099,17 @@ impl Scheduler {
                     });
                 }
             }
-            (runtime::Request::Import { owner, .. }, Completion::Imported { .. }) => {
+            (runtime::Request::Import { owner, tables, .. }, Completion::Imported { .. }) => {
                 if let Some(import) = self.importing.remove(owner) {
                     let id = RequestId(import.request());
                     let (_, top) = import.positions();
                     let record = self.cache.get(&id).map_or(0, |entry| entry.prompt.len());
+                    let blocks = tables.iter().map(|(_, _, count)| u64::from(*count)).sum();
                     let input = if top < record {
+                        self.count_import(Some(blocks));
                         import.imported(Vec::new())
                     } else {
+                        self.count_import(None);
                         import.failed()
                     };
                     self.take(input);
@@ -2142,6 +2148,7 @@ impl Scheduler {
                         request = import.request(),
                         "the import of a lend failed: the request computes its prompt here"
                     );
+                    self.count_import(None);
                     self.take(import.failed());
                     self.perform();
                 }
