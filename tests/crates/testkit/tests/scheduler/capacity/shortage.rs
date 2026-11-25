@@ -85,7 +85,11 @@ fn a_shortage_preempts_a_running_request_which_resumes_once_there_is_room() {
     harness.settle(600);
 
     for id in ids {
-        assert!(harness.finished_with(id, FinishReason::MaxTokens), "{}", harness.summary());
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
         assert_eq!(harness.tokens(id).len(), 20);
     }
 
@@ -137,6 +141,100 @@ fn a_request_that_outgrows_the_whole_cache_alone_ends_at_its_capacity() {
     );
     let tokens = harness.tokens(id).len();
     assert!((1..40).contains(&tokens), "{tokens}");
+}
+
+/// An arena held below the units its region numbers, as one a warm give-back left that stays so,
+/// has no growth outstanding: a request alone whose decode outgrows what it holds ends at its
+/// capacity, as in a cache of that size, rather than wait for units nothing will create.
+#[test]
+fn a_request_outgrowing_an_arena_below_its_numbering_with_no_growth_ends_at_its_capacity() {
+    let mut harness = Deployment::tokens().build();
+    assert_eq!(harness.resize("kv-0", 4), 4);
+    let id = harness.submit(token(1, 6, 40));
+    harness.run_until(200, |harness| harness.terminal(id).is_some());
+
+    assert!(
+        harness.finished_with(id, FinishReason::CacheCapacity),
+        "{:?}",
+        harness.events(id)
+    );
+    let tokens = harness.tokens(id).len();
+    assert!((1..40).contains(&tokens), "{tokens}");
+}
+
+/// A prompt that waits for its arena's growth beside a decoding request takes nothing from it:
+/// the growth brings the room, so the decoding request is never preempted, and both run to
+/// their ends once the arena grew.
+#[test]
+fn a_prompt_waiting_for_growth_preempts_no_running_request() {
+    let mut harness = Deployment::tokens().build();
+    let kv = harness.region("kv-0");
+    assert_eq!(harness.resize("kv-0", 8), 8);
+    let decoding = harness.submit(token(1, 12, 20));
+    harness.run_until(30, |harness| !harness.tokens(decoding).is_empty());
+
+    // Ten blocks of prompt beside the decoding request's: more than the eight units hold. The
+    // arena grows while the decoding request still runs.
+    harness.apply(engine::scheduler::Message::Growing(kv, Some(256)));
+    let waiting = harness.submit(token(2, 40, 2));
+    harness.run(5);
+    assert!(
+        harness.terminal(waiting).is_none(),
+        "{:?}",
+        harness.events(waiting)
+    );
+    assert!(
+        harness.terminal(decoding).is_none(),
+        "{:?}",
+        harness.events(decoding)
+    );
+
+    assert_eq!(harness.resize("kv-0", 256), 256);
+    harness.apply(engine::scheduler::Message::Growing(kv, None));
+    harness.run_until(200, |harness| {
+        harness.terminal(waiting).is_some() && harness.terminal(decoding).is_some()
+    });
+    for id in [decoding, waiting] {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{:?}",
+            harness.events(id)
+        );
+    }
+    harness.next_report();
+    let preempted: u64 = harness
+        .reports()
+        .into_iter()
+        .map(|report| report.preempted_requests)
+        .sum();
+    assert_eq!(preempted, 0);
+}
+
+/// A prompt alone on its group whose pages find no room, with no cached block and no request to
+/// give way and no growth outstanding, is refused for size rather than ask again for room
+/// nothing will free: here a lend holds the rest of the arena for a handoff's import, outside
+/// any request of the scheduler.
+#[test]
+fn a_lone_prompt_nothing_gives_way_to_is_refused_for_size() {
+    let mut harness = Deployment::tokens().kv_units(8).build();
+    // A transferring request lends its prompt's four blocks, which the pool keeps for the lend.
+    let mut lending = token(1, 16, 2);
+    lending.transfer = true;
+    let lending = harness.submit(lending);
+    harness.run_until(50, |harness| harness.terminal(lending).is_some());
+    let (reply, replied) = crossbeam_channel::bounded(1);
+    harness.apply(engine::scheduler::Message::Flush(reply));
+    replied.try_recv().unwrap();
+    harness.run(5);
+
+    // Six blocks of prompt: within the arena's eight units, more than the four the lend leaves.
+    let alone = harness.submit(token(2, 24, 2));
+    harness.run_until(100, |harness| harness.terminal(alone).is_some());
+    assert!(
+        harness.finished_with(alone, FinishReason::Error),
+        "{:?}",
+        harness.events(alone)
+    );
 }
 
 /// Requests whose prompts continue one prompt, served one after another in a cache their cached

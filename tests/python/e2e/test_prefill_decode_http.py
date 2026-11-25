@@ -463,6 +463,35 @@ def test_handoffs_import_from_the_segments_an_epoch_s_cache_grew(
     assert decoded == reference
 
 
+def test_requests_right_after_an_epoch_change_of_another_layout_all_finish(
+    repository: Path,
+    deployments: Deployments,
+    reference: Decoded,
+):
+    """The epoch change of
+    :func:`test_handoffs_import_from_the_segments_an_epoch_s_cache_grew`,
+    whose prompts are asked as soon as it converged, while the targets'
+    caches still grow into the memory the serving epoch released: a prompt
+    the cache does not hold yet, which its full capacity holds, waits for the
+    room rather than ending, so every request finishes with the undivided
+    deployment's tokens and no import fails.
+    """  # noqa: D205
+    with deployments.serve(
+        merged(OPTIONS, _split(None)),
+        calibration=deployments.calibration(),
+        **_schedule(repository),
+    ) as server:
+        slots = admin.current(server).config.get("max_running_requests", 128)
+        admin.revision(
+            admin.change(server, {"max_running_requests": slots // 2})
+        )
+        decoded = _decoded(server.base_url)
+        failed = _failed_imports(server, len(PROMPTS))
+
+    assert failed == 0, "an import failed"
+    assert decoded == reference
+
+
 # The hybrid case's model and the prompts its handoffs carry: prompts of
 # several blocks, whose tokens past the last block boundary the decode replica
 # computes.

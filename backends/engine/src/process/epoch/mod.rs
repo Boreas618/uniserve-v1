@@ -227,20 +227,83 @@ pub(crate) fn grow(
     binding: &WeightBinding,
     held: &AtomicBool,
 ) -> Result<Vec<(u8, u32)>> {
-    let mut round = 1_u32;
-    let mut reached = Vec::new();
-    loop {
-        if held.load(Ordering::Acquire) {
-            tracing::info!("a grow stops: a generation update holds the room it made");
-            return Ok(reached);
+    // The regions below their numbering grow while the rounds run: a request they cannot hold
+    // yet waits for them, and is decided once the grow ended ([`state_growth`]).
+    state_growth(schedulers, head, binding, true)?;
+    let grown = (|| -> Result<Vec<(u8, u32)>> {
+        let mut round = 1_u32;
+        let mut reached = Vec::new();
+        loop {
+            if held.load(Ordering::Acquire) {
+                tracing::info!("a grow stops: a generation update holds the room it made");
+                return Ok(reached);
+            }
+            let created = create_fitting(&mut lock(head), binding, None, Some(round))?;
+            reached = grow_regions(schedulers, head)?;
+            if created == 0 {
+                return Ok(reached);
+            }
+            round = round.saturating_mul(2).min(MAX_GROW_ROUND);
         }
-        let created = create_fitting(&mut lock(head), binding, None, Some(round))?;
-        reached = grow_regions(schedulers, head)?;
-        if created == 0 {
-            return Ok(reached);
-        }
-        round = round.saturating_mul(2).min(MAX_GROW_ROUND);
+    })();
+    let stated = state_growth(schedulers, head, binding, false);
+    let reached = grown?;
+    stated?;
+    Ok(reached)
+}
+
+/// States to each scheduler the growth its device KV regions have outstanding
+/// (`Message::Growing`): a region below the units its numbering holds grows toward them while
+/// `growing` (a grow's rounds run), or while memory the deployment's other epochs hold on a
+/// rank's GPU (`Room::elsewhere`) returns to the quota as they drain, which a `Grow` then
+/// creates the region's segments in; any other region has none, and a request it cannot hold
+/// ends. The growth is finite and known, never a wait on time.
+///
+/// # Errors
+///
+/// A rank's failure to read its room, or a scheduler that stopped.
+pub(crate) fn state_growth(
+    schedulers: &[Sender<Message>],
+    head: &Mutex<StorageClient>,
+    binding: &WeightBinding,
+    growing: bool,
+) -> Result<()> {
+    let regions: Vec<(usize, u8, u32, u32, Vec<GroupId>)> = {
+        let head = lock(head);
+        let (open, opened) = session(&head)?;
+        kv_regions(open)
+            .into_iter()
+            .filter_map(|index| {
+                let stated = open.regions.get(index)?;
+                let &(number, _) = opened.regions.get(index)?;
+                let scheduler = scheduler_of(open, opened, number).ok()?;
+                let numbered = stated.limit.saturating_sub(stated.reserved);
+                Some((
+                    scheduler,
+                    number,
+                    stated.units.min(numbered),
+                    numbered,
+                    groups_of(open, index),
+                ))
+            })
+            .collect()
+    };
+
+    for (scheduler, number, units, numbered, groups) in regions {
+        let outstanding = units < numbered
+            && (growing
+                || binding
+                    .device_rooms(&groups, number)?
+                    .iter()
+                    .any(|(_, room, _)| room.elsewhere > 0));
+        let inbox = schedulers
+            .get(scheduler)
+            .ok_or_else(|| stopped(scheduler))?;
+        inbox
+            .send(Message::Growing(number, outstanding.then_some(numbered)))
+            .map_err(|_| stopped(scheduler))?;
     }
+    Ok(())
 }
 
 /// The ranks' side of a grow ([`grow`]) and of a warm start: the ranks of each device region of
@@ -479,9 +542,13 @@ pub(crate) fn promote(
         .reserve_serving()
         .context("reserving what the ranks hold in their devices' quotas")?;
 
-    // The regions are resized first, so the first request admitted finds what the epoch states.
+    // The regions are resized first, so the first request admitted finds what the epoch states,
+    // and the growth they have outstanding (a target's while the serving epoch's memory returns)
+    // is stated before any request is admitted.
     if let Some(head) = head {
         grow_regions(schedulers, head).context("resizing the promoted engine's regions")?;
+        state_growth(schedulers, head, binding, false)
+            .context("stating the promoted engine's growth outstanding")?;
     }
     resume(schedulers);
     Ok(())

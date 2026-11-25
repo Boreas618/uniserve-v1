@@ -11,7 +11,7 @@ use proto::request::FinishReason;
 use storage::Key;
 use storage::runtime::{Completion, Request};
 
-use crate::harness::{A, Deployment, Harness, KV_UNIT, sharing, token};
+use crate::harness::{A, BLOCK, Deployment, Harness, KV_UNIT, sharing, token};
 
 /// Sends `Flush` and waits for its reply, which the scheduler sends at once.
 fn flush(harness: &mut Harness) {
@@ -116,8 +116,9 @@ fn a_flush_evicts_the_published_blocks_no_request_holds() {
 
 /// `Resize` asks the buffer pool for the arena's quota of `units` of its part bytes and is
 /// responded to at its `Resized`, with the units the arena takes; those units bound the pages
-/// placed from then on: a prompt the smaller arena cannot hold ends with the pool's refusal of
-/// its pages, and the same prompt runs once the arena grows back (SD §2.4 `Resize`).
+/// placed from then on: with no growth outstanding, a prompt the smaller arena cannot hold ends
+/// with an error, computing nothing, and the same prompt runs once the arena grew back
+/// (SD §2.4 `Resize`).
 #[test]
 fn a_resize_is_replied_at_resized_and_bounds_the_pages_placed() {
     let mut harness = Deployment::tokens().build();
@@ -154,6 +155,71 @@ fn a_resize_is_replied_at_resized_and_bounds_the_pages_placed() {
     let admitted = harness.submit(token(2, 40, 2));
     harness.settle(100);
     assert_eq!(harness.tokens(admitted).len(), 2);
+}
+
+/// While its arena has growth outstanding (`Message::Growing`), as a target's arena after an
+/// epoch switch does, a prompt the arena does not hold yet and holds at the growth's units waits,
+/// computing nothing, and runs to its end once the arena grew; a prompt past those units ends
+/// with an error at once.
+#[test]
+fn a_prompt_within_the_growth_outstanding_waits_for_it_and_runs() {
+    let mut harness = Deployment::tokens().build();
+    let kv = harness.region("kv-0");
+    assert_eq!(harness.resize("kv-0", 8), 8);
+    harness.apply(Message::Growing(kv, Some(256)));
+
+    // Ten blocks of prompt: more than the eight units, fewer than the 256 the growth brings.
+    let waiting = harness.submit(token(1, 40, 2));
+    harness.run(50);
+    assert!(
+        harness.terminal(waiting).is_none(),
+        "{:?}",
+        harness.events(waiting)
+    );
+    assert!(harness.batches_of(waiting).is_empty());
+
+    // 257 blocks of prompt, past the units the growth brings.
+    let refused = harness.submit(token(2, 257 * BLOCK, 2));
+    harness.run_until(50, |harness| harness.terminal(refused).is_some());
+    assert!(
+        harness.finished_with(refused, FinishReason::Error),
+        "{:?}",
+        harness.events(refused)
+    );
+
+    assert_eq!(harness.resize("kv-0", 256), 256);
+    harness.apply(Message::Growing(kv, None));
+    harness.run_until(100, |harness| harness.terminal(waiting).is_some());
+    assert!(
+        harness.finished_with(waiting, FinishReason::MaxTokens),
+        "{:?}",
+        harness.events(waiting)
+    );
+    assert_eq!(harness.tokens(waiting).len(), 2);
+}
+
+/// A prompt that waits for an arena's growth is decided when the growth ends short of it: once
+/// no growth is outstanding and the arena still does not hold it, it ends with an error rather
+/// than wait for room nothing will bring.
+#[test]
+fn a_prompt_waiting_for_growth_that_ends_short_of_it_ends() {
+    let mut harness = Deployment::tokens().build();
+    let kv = harness.region("kv-0");
+    assert_eq!(harness.resize("kv-0", 8), 8);
+    harness.apply(Message::Growing(kv, Some(256)));
+    let waiting = harness.submit(token(1, 40, 2));
+    harness.run(50);
+    assert!(harness.terminal(waiting).is_none());
+
+    // The growth ended at the eight units.
+    harness.apply(Message::Growing(kv, None));
+    harness.run_until(50, |harness| harness.terminal(waiting).is_some());
+    assert!(
+        harness.finished_with(waiting, FinishReason::Error),
+        "{:?}",
+        harness.events(waiting)
+    );
+    assert!(harness.batches_of(waiting).is_empty());
 }
 
 /// An arena shrinks only once no page it holds reaches past its new end: a shrink below the
