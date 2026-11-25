@@ -68,7 +68,7 @@ pub use package::{Preparation, Prepared};
 #[cfg(test)]
 pub(crate) use package::{Records, objects};
 use queue::{ClassShape, Pair};
-use serving::{Blocks, Launched, Moving, Publishing};
+use serving::{Blocks, Launched, Moving, Pinning, Publishing};
 pub(crate) use types::Budget;
 use types::Relay;
 pub use types::{Ceilings, Error, Executor, GraphLimits, Message, Output, ceilings};
@@ -147,6 +147,8 @@ pub struct Scheduler {
     offers: Vec<(RequestId, usize, usize, storage::Key)>,
     /// Whether this pass stated a block's event, which a `flush` event then closes.
     block_events: bool,
+    /// The runs of shared blocks maps named that wait for their keys' commits at the pool.
+    pinning: Vec<Pinning>,
     /// Reservations the pool placed while the scheduler was paused, given to the machine at
     /// `Resume`: their answer launches no batch before then.
     deferred_places: Vec<Grow>,
@@ -446,6 +448,7 @@ impl Scheduler {
             moving: HashMap::new(),
             offers: Vec::new(),
             block_events: false,
+            pinning: Vec::new(),
             layout_regions: layout.regions.iter().map(|region| region.tier).collect(),
             region_numbers,
             part_bytes,

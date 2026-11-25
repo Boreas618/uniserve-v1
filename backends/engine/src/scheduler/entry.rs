@@ -91,6 +91,9 @@ pub(super) struct Entry {
     /// The tokens `Requests` committed to its record on this engine, in order: with `prompt`,
     /// its record, which a published block's event states.
     pub(super) generated: Vec<u32>,
+    /// The runs of shared blocks its maps named that wait for their keys' commits: it forms no
+    /// step until they are pinned.
+    pub(super) pins: u32,
 }
 
 impl Entry {
@@ -141,6 +144,7 @@ impl Entry {
             shared: BTreeMap::new(),
             moving: false,
             generated: Vec::new(),
+            pins: 0,
         }
     }
 

@@ -92,6 +92,18 @@ pub(super) struct Publishing {
 /// answer gave it (`Some(None)`: not published; `None`: not answered yet).
 type Committing = (OwnerId, u8, u32, Key, Option<Option<usize>>);
 
+/// A run of shared blocks a `Map` names for a request's owner, from position `at` of `class`,
+/// waiting for the commits of its keys when it cannot be pinned yet; `replaces` for a commit's
+/// map, whose own pages there are released first.
+pub(super) struct Pinning {
+    request: RequestId,
+    owner: OwnerId,
+    class: u8,
+    at: u32,
+    keys: Vec<Key>,
+    replaces: bool,
+}
+
 /// A request's move to another group (`Migrate`) under way: the pool lends its old owner, the
 /// new owner imports every position it holds, and commits the shared blocks the new group did not
 /// know under their keys.
@@ -745,7 +757,7 @@ impl Scheduler {
         };
         // A request whose positions are being copied to another group forms no step until the
         // copy ends.
-        if entry.moving {
+        if entry.moving || entry.pins > 0 {
             return true;
         }
         let issued = view.computed.saturating_add(view.in_flight);
@@ -1217,6 +1229,7 @@ impl Scheduler {
             if moving.commits.iter().all(|commit| commit.3.is_some()) {
                 self.moved(*owner);
             }
+            self.pin_committed();
             return;
         }
         let Some(position) = self.publishing.iter().position(|waiting| {
@@ -1232,7 +1245,12 @@ impl Scheduler {
         }) {
             block.4 = Some(identity);
         }
-        if waiting.blocks.iter().all(|block| block.4.is_some()) {
+        // The maps that waited for this block's commit are pinned now; then every `Publish` whose
+        // commits are all answered learns its blocks' identities.
+        self.pin_committed();
+        while let Some(position) = self.publishing.iter().position(|waiting| {
+            waiting.blocks.iter().all(|block| block.4.is_some())
+        }) {
             let waiting = self.publishing.remove(position);
             let ids: Vec<usize> = waiting
                 .blocks
@@ -1310,24 +1328,99 @@ impl Scheduler {
             }
         }
         for (class, at, keys) in runs {
-            // A commit's map names blocks the request computed whose key its group already
-            // holds: the request's own pages there are released first (stamped behind the
-            // batches that may still read them), so the pin finds the positions free.
-            if !admission {
-                self.pair.submit(runtime::Request::Release {
-                    owner,
-                    class,
-                    at,
-                    count: u32::try_from(keys.len()).unwrap_or(u32::MAX),
-                    after: Vec::new(),
-                });
-            }
-            self.pair.submit(runtime::Request::Pin {
+            let run = Pinning {
+                request: id,
                 owner,
                 class,
                 at,
                 keys,
+                replaces: !admission,
+            };
+            // A block the machine took as published may still be committing at the pool (its
+            // `Commit` waits for the batches that write it): a pin of its key would find no
+            // block there. Such a run waits for those commits, and its request forms no step
+            // meanwhile ([`Scheduler::holds`]).
+            if run.keys.iter().any(|key| self.committing(key)) {
+                if let Some(entry) = self.cache.get_mut(&id) {
+                    entry.pins += 1;
+                }
+                self.pinning.push(run);
+            } else {
+                self.pin(run);
+            }
+        }
+    }
+
+    /// Submits `run`'s pin. A commit's map names blocks the request computed whose key its
+    /// group already holds: the request's own pages there are released first (stamped behind
+    /// the batches that may still read them), so the pin finds the positions free.
+    fn pin(&mut self, run: Pinning) {
+        let Pinning {
+            owner,
+            class,
+            at,
+            keys,
+            replaces,
+            ..
+        } = run;
+        if replaces {
+            self.pair.submit(runtime::Request::Release {
+                owner,
+                class,
+                at,
+                count: u32::try_from(keys.len()).unwrap_or(u32::MAX),
+                after: Vec::new(),
             });
+        }
+        self.pair.submit(runtime::Request::Pin {
+            owner,
+            class,
+            at,
+            keys,
+        });
+    }
+
+    /// Whether a block published under `key` waits for the pool's answer to its `Commit`.
+    fn committing(&self, key: &Key) -> bool {
+        self.publishing
+            .iter()
+            .flat_map(|waiting| &waiting.blocks)
+            .any(|block| block.3 == *key && block.4.is_none())
+            || self
+                .moving
+                .values()
+                .flat_map(|moving| &moving.commits)
+                .any(|commit| commit.2 == *key && commit.3.is_none())
+    }
+
+    /// Submits each waiting pin whose keys committed (or whose request left), and gives a
+    /// request whose pins are all submitted its held answer.
+    fn pin_committed(&mut self) {
+        let waiting = std::mem::take(&mut self.pinning);
+        let mut released = Vec::new();
+        for run in waiting {
+            let gone = self
+                .cache
+                .get(&run.request)
+                .is_none_or(|entry| entry.owner.map(|(owner, _)| owner) != Some(run.owner));
+            if gone {
+                continue;
+            }
+            if run.keys.iter().any(|key| self.committing(key)) {
+                self.pinning.push(run);
+                continue;
+            }
+            let id = run.request;
+            self.pin(run);
+            if let Some(entry) = self.cache.get_mut(&id) {
+                entry.pins = entry.pins.saturating_sub(1);
+                if entry.pins == 0 {
+                    released.push(id);
+                }
+            }
+        }
+        for id in released {
+            self.release_held(id);
         }
     }
 
