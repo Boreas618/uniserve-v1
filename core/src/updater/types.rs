@@ -80,6 +80,10 @@ impl EpochStatus {
 /// target.
 pub const WHOLE: u32 = 1000;
 
+/// The generation every engine starts at, executing its epoch's modules (`Convergence.tla`
+/// `Init`); a prepare names the generation one past its update's number, above it.
+pub const FIRST_GENERATION: u64 = 1;
+
 /// What an epoch update keeps of the previous epoch during its trial.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KeepPrevious {
@@ -346,9 +350,11 @@ pub enum EngineEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EngineCommand {
     /// Each generation command names the update that sends it (`update`), which the reports it
-    /// causes echo.
+    /// causes echo. A prepare names the generation the engine prepares (`generation`): one past
+    /// the update's number, the same for every engine and never another update's.
     Prepare {
         update: u64,
+        generation: u64,
     },
     Switch {
         generation: u64,
@@ -2765,7 +2771,7 @@ impl Command {
         // the loss of an earlier update's command, which ended, as nothing to the update in
         // flight.
         let update = match self.command {
-            EngineCommand::Prepare { update }
+            EngineCommand::Prepare { update, .. }
             | EngineCommand::Switch { update, .. }
             | EngineCommand::Commit { update }
             | EngineCommand::Rollback { update, .. } => Some(update),

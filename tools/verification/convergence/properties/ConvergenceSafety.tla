@@ -61,6 +61,12 @@ NoNewAfterRollback ==
              /\ rolledAt[w] # 0 /\ i > rolledAt[w] => g \notin rolledGens[w]
     /\ ~late
 
+\* C7: after a world's rollback ended, none of its batches runs a generation any world rolled back:
+\* the daemon numbers each update's generation after the update, so a rolled-back generation's
+\* number is no later or committed generation's, in its own world or another.
+NoRunRolledElsewhere ==
+    ~\E x \in ran : \E w \in Worlds : rolledAt[x[1]] # 0 /\ x[2] > rolledAt[x[1]] /\ x[4] \in rolledGens[w]
+
 \* A commit decided: an update of the daemon entered `committed`.
 CommitDecided == decided # {}
 
@@ -119,7 +125,8 @@ TargetsTracked ==
                       \/ replies[i].effect.k = "spawn" /\ replies[i].effect.launch = l
 
 \* C6: a serving engine takes a newer update's prepare: an update that ended without its rollback
-\* reaching the engine (an undelivered switch or rollback) leaves nothing that refuses the next.
+\* reaching the engine (an undelivered switch or rollback) leaves nothing that refuses the next,
+\* and the generation number the daemon gives is above every one the engine prepared.
 PrepareTaken ==
     [][\A l \in Launches :
          /\ cmds[l] # << >> /\ Head(cmds[l]).k = "prepare" /\ Head(cmds[l]).n > eng[l].update

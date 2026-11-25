@@ -225,6 +225,11 @@ LEMMA CmdW ==
   PROVE  WorldOK(Cmd(w, node, kind))
   BY SendW DEF Cmd
 
+LEMMA PrepareCmdW ==
+  ASSUME NEW w, WorldOK(w), NEW node
+  PROVE  WorldOK(PrepareCmd(w, node))
+  BY SendW DEF PrepareCmd
+
 LEMMA SwitchCmdW ==
   ASSUME NEW w, WorldOK(w), NEW node, NEW g
   PROVE  WorldOK(SwitchCmd(w, node, g))
@@ -597,9 +602,9 @@ LEMMA CommitEachW ==
 LEMMA PrepareEachW ==
   ASSUME NEW w, WorldOK(w), NEW ns, IsSeq(ns)
   PROVE  WorldOK(PrepareEach(w, ns))
-  <1> DEFINE Op(x, n) == Cmd(x, n, "prepare")
+  <1> DEFINE Op(x, n) == PrepareCmd(x, n)
   <1>1. \A acc : \A i \in 1..Len(ns) : WorldOK(acc) => WorldOK(Op(acc, ns[i]))
-    BY CmdW
+    BY PrepareCmdW
   <1>2. WorldOK(Fold(ns, w, Op))
     <2> HIDE DEF Op
     <2> QED

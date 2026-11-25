@@ -74,6 +74,19 @@ configurations = ["MC_GenerationUndeliver", "MC_GenerationTwice", "MC_Generation
 violated_by = []
 status = "checked"
 
+[[property]]
+id = "C7"
+file = "ConvergenceSafety.tla"
+name = "A rolled-back generation's number is its own"
+kind = "safety"
+statement = """After a world's rollback ended, none of its batches runs a generation any world \
+rolled back: the daemon numbers each update's generation one past the update's number, so no later \
+or committed generation, in any world, is numbered as a rolled-back one."""
+formulas = ["NoRunRolledElsewhere"]
+configurations = ["MC_GenerationTwice", "MC_GenerationTwiceUndeliver"]
+violated_by = []
+status = "checked"
+
 # The guarantees the data plane's model assumes of convergence
 # (tools/verification/data-plane/README.md).
 

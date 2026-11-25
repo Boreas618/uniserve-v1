@@ -97,7 +97,8 @@ VARIABLES
     hellos,     \* events not yet taken by the daemon: hellos, reports and exits, each in order
     reports,
     exits,
-    eng,        \* each launch: [life, gst, gen, next, numbered, whole, shrink, helloed, update]
+    eng,        \* each launch: [life, gst, gen, next, numbered, whole, shrink, helloed, update];
+                \* `numbered` the highest generation number it prepared or executes
     faults,     \* faults, losses and failed captures still possible
     asks,       \* each executor's effects to carry out, in the order asked
     replies,    \* the ends of effects not yet taken by the daemon, in the order they ended
@@ -232,9 +233,9 @@ DaemonActsOn(input, xs) ==
        /\ cmds' = env.cmds /\ asks' = env.asks /\ served' = env.served /\ retained' = env.retained
        /\ exits' = xs
        /\ rolledAt' = IF ended THEN [w \in Worlds |-> Len(stream[w])] ELSE rolledAt
-       \* Each engine numbers its own generations, and a world's batches run the generations its
-       \* scheduler node numbered: a world's rolled-back generations are those its scheduler node
-       \* prepared for the update.
+       \* A world's batches run the generations its scheduler node prepared, each numbered as the
+       \* daemon numbered its update's: a world's rolled-back generations are those its scheduler
+       \* node prepared for the update.
        /\ rolledGens' = IF ended /\ d.u.form = "generation" /\ ~d.u.program.on
                         THEN [w \in Worlds |-> rolledGens[w] \cup
                                 {d.u.nodes[i].gen : i \in {j \in DOMAIN d.u.nodes : d.u.nodes[j].launch = w}}]
@@ -480,13 +481,20 @@ Receive(l) ==
              \* update ended (the daemon numbers its updates in increasing order and runs one at a
              \* time): a generation it left preparing or prepared, whose rollback did not reach
              \* the engine, is discarded as a rollback discards it, and the newer one prepares.
+             \* The engine prepares the generation the daemon numbered (`m.g`), and refuses a
+             \* number not above every one it numbered (`numbered`), which may name a generation
+             \* it ran or rolled back: the refusal ends the preparation (`prepare_failed`).
              ELSE CASE m.k = "prepare" /\ e.life = "serving"
                        /\ (e.gst = "steady" \/ (e.gst \in {"preparing", "prepared"} /\ m.n > e.update)) ->
+                    IF m.g \in Nat /\ m.g > e.numbered
                     \* The engine keeps the number of the update it prepares for, which every
                     \* report of the generation's preparation, switch and rollback echoes.
-                    /\ eng' = [eng EXCEPT ![l].gst = "preparing", ![l].next = e.numbered + 1,
-                                          ![l].numbered = e.numbered + 1, ![l].update = m.n]
-                    /\ UNCHANGED <<reports, stream, graph, released, switching, pages>>
+                    THEN /\ eng' = [eng EXCEPT ![l].gst = "preparing", ![l].next = m.g,
+                                               ![l].numbered = m.g, ![l].update = m.n]
+                         /\ UNCHANGED <<reports, stream, graph, released, switching, pages>>
+                    ELSE /\ eng' = [eng EXCEPT ![l].gst = "steady", ![l].next = 0]
+                         /\ Report(l, [k |-> "prepare_failed", n |-> m.n])
+                         /\ UNCHANGED <<stream, graph, released, switching, pages>>
                [] m.k = "switch" /\ e.gst = "prepared" /\ e.next = m.g ->
                     IF IsHead(l)
                     THEN /\ eng' = [eng EXCEPT ![l].gst = "switching", ![l].whole = FALSE]
@@ -501,12 +509,15 @@ Receive(l) ==
                \* or failed, and a node on trial its rollback did not reach is stopped first): the
                \* trial is committed, as a commit commits it, and the newer update prepares.
                [] m.k = "prepare" /\ e.life = "serving" /\ e.gst = "trial" /\ m.n > e.update ->
-                    /\ eng' = [eng EXCEPT ![l].gst = "preparing", ![l].gen = e.next,
-                                          ![l].next = e.numbered + 1, ![l].numbered = e.numbered + 1,
-                                          ![l].update = m.n]
+                    /\ IF m.g \in Nat /\ m.g > e.numbered
+                       THEN /\ eng' = [eng EXCEPT ![l].gst = "preparing", ![l].gen = e.next,
+                                                  ![l].next = m.g, ![l].numbered = m.g, ![l].update = m.n]
+                            /\ UNCHANGED reports
+                       ELSE /\ eng' = [eng EXCEPT ![l].gst = "steady", ![l].gen = e.next, ![l].next = 0]
+                            /\ Report(l, [k |-> "prepare_failed", n |-> m.n])
                     /\ IF IsHead(l) /\ "ReleaseAtSwitch" \notin Hazards
                        THEN Job(l, [k |-> "release", g |-> e.gen]) ELSE UNCHANGED stream
-                    /\ UNCHANGED <<reports, graph, released, switching, pages>>
+                    /\ UNCHANGED <<graph, released, switching, pages>>
                [] m.k = "commit" /\ e.gst = "trial" ->
                     /\ eng' = [eng EXCEPT ![l].gst = "steady", ![l].gen = e.next, ![l].next = 0]
                     /\ IF IsHead(l) /\ "ReleaseAtSwitch" \notin Hazards

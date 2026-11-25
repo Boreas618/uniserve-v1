@@ -543,10 +543,13 @@ pub(crate) fn command_from_core(
     target: Option<&Epoch>,
 ) -> process::Command {
     let kind = match cmd {
-        core::EngineCommand::Prepare { update } => command::Kind::Prepare(process::Prepare {
-            graphs: target.map(|t| (&t.engine.graph_options()).into()),
-            update,
-        }),
+        core::EngineCommand::Prepare { update, generation } => {
+            command::Kind::Prepare(process::Prepare {
+                graphs: target.map(|t| (&t.engine.graph_options()).into()),
+                update,
+                generation,
+            })
+        }
         core::EngineCommand::Switch { generation, update } => {
             command::Kind::Switch(process::Switch { generation, update })
         }
@@ -991,8 +994,8 @@ pub(crate) fn retention_json(retention: Option<&core::RetentionModel>) -> Value 
 /// A command to the engine of launch `launch` as the model states it.
 fn engine_command_json(launch: u64, command: &core::EngineCommand) -> Value {
     match command {
-        core::EngineCommand::Prepare { update } => {
-            json!({"k": "prepare", "to": launch, "n": update})
+        core::EngineCommand::Prepare { update, generation } => {
+            json!({"k": "prepare", "to": launch, "n": update, "g": generation})
         }
         core::EngineCommand::Switch { generation, update } => {
             json!({"k": "switch", "to": launch, "g": generation, "n": update})

@@ -111,8 +111,8 @@
 //!     fn perform(&mut self, output: Output) {
 //!         let report = match output {
 //!             Output::Command(command) => match command.command() {
-//!                 EngineCommand::Prepare { update } => EngineReport::Prepared {
-//!                     generation: 2,
+//!                 EngineCommand::Prepare { update, generation } => EngineReport::Prepared {
+//!                     generation: *generation,
 //!                     uncompared: Vec::new(),
 //!                     update: *update,
 //!                 },

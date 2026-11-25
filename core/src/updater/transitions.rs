@@ -2646,6 +2646,14 @@ impl Phases {
             Some(u) => u.number,
             None => 0,
         };
+        // Every engine is told to prepare the generation numbered one past the update's number.
+        // Updates are numbered in increasing order and never twice, so the number is the same for
+        // every rank of a world, above every generation any engine prepared for an earlier update
+        // (a rolled-back one included) or started at (`FIRST_GENERATION`), and used by no other
+        // update: it holds across a restart of the daemon, which keeps no generation of its own.
+        // The last update number is given the largest generation number, as the one before it
+        // is: an engine that prepared that one refuses it.
+        let generation = if update < u64::MAX { update + FIRST_GENERATION } else { update };
         let mut i: usize = 0;
         while i < nodes.len()
             invariant
@@ -2663,7 +2671,7 @@ impl Phases {
             self.emit(Output::Command(Command {
                 host: clone_string(&nodes[i].host),
                 launch: nodes[i].launch,
-                command: EngineCommand::Prepare { update },
+                command: EngineCommand::Prepare { update, generation },
             }));
             i = i + 1;
         }

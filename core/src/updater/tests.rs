@@ -399,19 +399,21 @@ fn a_lost_command_of_an_ended_update_leaves_the_next_update_going() {
     });
     let outputs = drain(&mut u);
     let prepare = command_to(outputs, 4, |c| {
-        matches!(c, EngineCommand::Prepare { update: 2 })
+        matches!(c, EngineCommand::Prepare { update: 2, .. })
     });
-    let prepared = |host: &str, launch: u64| EngineEvent::Report {
+    // Engine 4 was told to prepare generation 2 for update 1, so update 2 numbers its world past
+    // it; engine 5 prepares generation 2.
+    let prepared = |host: &str, launch: u64, generation: u64| EngineEvent::Report {
         host: host.to_owned(),
         launch,
         report: EngineReport::Prepared {
-            generation: 2,
+            generation,
             uncompared: Vec::new(),
             update: 2,
         },
     };
     u.take(Input::Events {
-        events: vec![prepared("host-1", 5)],
+        events: vec![prepared("host-1", 5, 2)],
         now_ns: 40,
     });
     let _ = drain(&mut u);
@@ -429,7 +431,7 @@ fn a_lost_command_of_an_ended_update_leaves_the_next_update_going() {
 
     // Engine 4 prepared update 2's generation: update 2 switches.
     u.take(Input::Events {
-        events: vec![prepared("host-0", 4)],
+        events: vec![prepared("host-0", 4, 3)],
         now_ns: 60,
     });
     let _ = drain(&mut u);
@@ -443,6 +445,78 @@ fn a_lost_command_of_an_ended_update_leaves_the_next_update_going() {
     let _ = command_to(outputs, 5, |c| {
         matches!(c, EngineCommand::Rollback { update: 2, .. })
     });
+}
+
+/// The generations each prepare among `outputs` names, by the launch it is sent to.
+fn prepared_numbers(outputs: &[Output]) -> Vec<(u64, u64)> {
+    outputs
+        .iter()
+        .filter_map(|output| match output {
+            Output::Command(command) => match command.command() {
+                EngineCommand::Prepare { generation, .. } => Some((command.launch(), *generation)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// The generation a prepare names is one past its update's number, the same for every engine,
+/// so a generation rolled back keeps its number: the next update's preparation is numbered past
+/// it, whether the rolled-back preparation reported prepared or not, and an updater that adopts
+/// the deployment anew (a daemon's restart) numbers it alike.
+#[test]
+fn the_generation_after_a_rollback_has_a_larger_number() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+
+    // Update 1 prepares generation 2 on both worlds; engine 4 reports it prepared, and the
+    // operator rolls the update back.
+    u.take(Input::Apply {
+        spec: gen_spec(),
+        now_ns: 10,
+    });
+    let outputs = drain(&mut u);
+    assert_eq!(prepared_numbers(&outputs), vec![(4, 2), (5, 2)]);
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 4,
+            report: EngineReport::Prepared {
+                generation: 2,
+                uncompared: Vec::new(),
+                update: 1,
+            },
+        }],
+        now_ns: 20,
+    });
+    let _ = drain(&mut u);
+    u.take(Input::Rollback {
+        failure: Failure::new(FailureKind::Decision, "the operator".to_owned()),
+        now_ns: 30,
+    });
+    let _ = drain(&mut u);
+    assert!(!u.is_active());
+
+    // Update 2 numbers each world past generation 2, here and on an updater that adopted the
+    // deployment after update 1 ended.
+    let mut spec = gen_spec();
+    spec.number = 2;
+    spec.digest = "d2".to_owned();
+    u.take(Input::Apply {
+        spec: spec.clone(),
+        now_ns: 40,
+    });
+    let outputs = drain(&mut u);
+    assert!(u.check().is_ok());
+    assert_eq!(prepared_numbers(&outputs), vec![(4, 3), (5, 3)]);
+
+    let mut adopted = Updater::new();
+    adopt_serving(&mut adopted);
+    adopted.take(Input::Apply { spec, now_ns: 40 });
+    let outputs = drain(&mut adopted);
+    assert!(adopted.check().is_ok());
+    assert_eq!(prepared_numbers(&outputs), vec![(4, 3), (5, 3)]);
 }
 
 /// A node whose rollback command does not reach it runs the generation rolled back until its
