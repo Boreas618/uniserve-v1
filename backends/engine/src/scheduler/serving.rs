@@ -290,6 +290,7 @@ impl Scheduler {
                 home: u32::try_from(home).unwrap_or(u32::MAX),
                 params: Vec::new(),
                 inputs: Vec::new(),
+                salt: salt(input),
             };
             self.groups[home].held += 1;
             self.homes.insert(id, home);
@@ -446,6 +447,26 @@ impl Scheduler {
             }
         })
     }
+}
+
+/// The isolation key a request's blocks are named under (`Arrival::salt`): its client's cache
+/// isolation key and the weight adapter it computes under, so that requests of different
+/// tenants, or of different adapters, never share a cached block. Empty for a request of neither,
+/// whose blocks every such request shares.
+fn salt(input: &proto::request::GenerationRequest) -> Vec<u8> {
+    if input.cache.isolation_key.is_none() && input.adapter == 0 {
+        return Vec::new();
+    }
+    let mut salt = Vec::with_capacity(13);
+    if let Some(key) = input.cache.isolation_key {
+        salt.push(1);
+        salt.extend_from_slice(&key.to_le_bytes());
+    }
+    if input.adapter != 0 {
+        salt.push(2);
+        salt.extend_from_slice(&input.adapter.to_le_bytes());
+    }
+    salt
 }
 
 /// The candidates a decision lent, each with its pick.
