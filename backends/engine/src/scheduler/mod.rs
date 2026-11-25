@@ -185,6 +185,9 @@ pub struct Scheduler {
     /// each forms no further step, and is preempted once its steps in flight end
     /// ([`Scheduler::preempt_yielding`]).
     yielding: HashSet<RequestId>,
+    /// Since when each ready request has been passed over by every decision lent it while a group
+    /// had room (`SchedulerConfig::starvation_timeout`, [`Scheduler::judge_starvation`]).
+    passed_over: HashMap<RequestId, Instant>,
     /// The context class of each of the model's contexts, by the context's index in the
     /// machine's declarations.
     contexts: Vec<u8>,
@@ -357,8 +360,9 @@ impl Scheduler {
             call_window: window,
         };
         let groups_count = u32::try_from(workers.len()).unwrap_or(u32::MAX);
-        // A ready request is never passed over for good: the schedule's answer is the
-        // scheduler's, and its starvation is the schedule's to avoid.
+        // The machine counts no steps against a ready request: the scheduler bounds how long
+        // the serving schedule may pass one over by time (`starvation_timeout`,
+        // [`Scheduler::judge_starvation`]).
         let stall = u32::MAX;
         let serving = Serving::try_new(
             groups_count,
@@ -463,6 +467,7 @@ impl Scheduler {
             kept: Vec::new(),
             kept_asked_idle: false,
             yielding: HashSet::new(),
+            passed_over: HashMap::new(),
             contexts,
             overwritten,
             windows,
