@@ -1,0 +1,304 @@
+----------------------------- MODULE ArenaLease -----------------------------
+(* The lease of an arena ledger (core/src/buffer_pool/arena.rs, pages.rs,  *)
+(* sessions.rs): one ledger per arena, whichever sessions name it, and the *)
+(* right to place its pages lent to one principal at a time, the lessee.   *)
+(*                                                                         *)
+(* A principal is a session's queue pair. Every principal that opens a     *)
+(* layout naming the arena maps it: its tables name the pages of its own   *)
+(* blocks, which its batches read and write. The first principal to open   *)
+(* it, or the first after the lessee's session closed, is granted the      *)
+(* lease at its admission; another takes it by `Lease` (a promotion: a     *)
+(* standby after the serving engine, a target at its switch, the previous *)
+(* epoch at a rollback). Only the lessee's steps ask for pages and only    *)
+(* its allocator answers. `Lease` revokes the previous lessee's loan: its  *)
+(* open question is withdrawn (its demands end short, a later answer to it *)
+(* names no question open), and every block live at that moment becomes  *)
+(* unmovable: another principal's tables may name its pages, and only the *)
+(* workers of the lessee repoint tables when a move ends. A block is      *)
+(* released by the principal that owns it, whoever holds the lease, and   *)
+(* the close of a session releases its blocks; a closed lessee holds the  *)
+(* lease until another principal opens the arena or takes it.             *)
+(*                                                                         *)
+(* The ledger's own checks are those of `Arena`: every offset against I1,  *)
+(* retired bytes until their readers' stamp, a move's destination until   *)
+(* its end. With a name in `Hazards`, a rule of the lease is left out:     *)
+(*   "SecondLedger"  a principal that opens the arena while another holds  *)
+(*                   its lease gets a ledger of its own over the same      *)
+(*                   bytes: its steps ask its own allocator, whose offsets *)
+(*                   are checked against its own blocks alone;             *)
+(*   "ForeignMove"   the lessee may move the page of a block that was live *)
+(*                   when it took the lease;                               *)
+(*   "KeepQuestion"  `Lease` leaves the previous lessee's question open,   *)
+(*                   and the previous lessee's allocator may still answer  *)
+(*                   it.                                                   *)
+EXTENDS Arena
+
+CONSTANTS Principals  \* the sessions' queue pairs that may name the arena
+
+VARIABLES lessee,     \* the principal whose allocator answers, or NONE before any opened
+          opened,     \* the principals whose sessions are open and name the arena
+          ownerOf,    \* each block's principal: whose tables name its pages
+          named,      \* per principal, the <<block, place>> pairs its tables name
+          unmovable,  \* the blocks live when the lessee took the lease
+          asker,      \* the principal whose step asked the open question
+          answerer    \* the principal whose allocator answers the open question
+
+leaseVars == <<lessee, opened, ownerOf, named, unmovable, asker, answerer>>
+allVars == <<vars, leaseVars>>
+
+LTypeOK ==
+    /\ TypeOK
+    /\ lessee \in Principals \cup {NONE}
+    /\ opened \subseteq Principals
+    /\ ownerOf \in [Blocks -> Principals \cup {NONE}]
+    /\ unmovable \subseteq Blocks
+    /\ asker \in Principals \cup {NONE}
+    /\ answerer \in Principals \cup {NONE}
+
+LInit ==
+    /\ Init
+    /\ lessee = NONE
+    /\ opened = {}
+    /\ ownerOf = [b \in Blocks |-> NONE]
+    /\ named = [p \in Principals |-> {}]
+    /\ unmovable = {}
+    /\ asker = NONE
+    /\ answerer = NONE
+
+(* A principal's own blocks: their ranges are the ones its ledger checks  *)
+(* an offset against when it has a ledger of its own ("SecondLedger").     *)
+OwnHeld(p, a) == {r \in held[a] : r.hold.kind = "live" /\ ownerOf[r.hold.block] = p}
+
+(* The pages the answer `offs` places, as `Accepted` states them, checked *)
+(* against `against[a]` in each arena `a`.                                 *)
+RECURSIVE AcceptedIn(_, _, _, _)
+AcceptedIn(pages, offs, i, against) ==
+    IF i = 0 THEN {}
+    ELSE LET before == AcceptedIn(pages, offs, i - 1, against)
+             a == pages[i][1]
+             l == pages[i][2]
+             o == offs[i]
+             prior == {r[2] : r \in {x \in before : x[1] = a}}
+         IN IF Within(a, o, l) /\ (\A r \in against[a] : Apart(r, o, l)) /\ (\A r \in prior : Apart(r, o, l))
+            THEN before \cup {<<a, Range(o, l, NONE)>>}
+            ELSE before
+
+(* The lease passes to `p`: the previous lessee's open question is         *)
+(* withdrawn, its demands short (an answer to it names no question open   *)
+(* from now on), and every block live now is unmovable from now on.       *)
+Handover(p) ==
+    /\ lessee' = p
+    /\ unmovable' = {b \in Blocks : LiveOf(b) # {}}
+    /\ IF "KeepQuestion" \in Hazards
+       THEN UNCHANGED <<question, asker, answerer>>
+       ELSE /\ question' = Idle
+            /\ asker' = NONE
+            /\ answerer' = NONE
+
+(* A session opens a layout naming the arena. It is granted the lease when *)
+(* no principal held it or the lessee's session closed (the evidence of   *)
+(* its end); otherwise it maps the arena and places nothing.              *)
+Open(p) ==
+    /\ p \notin opened
+    /\ opened' = opened \cup {p}
+    /\ IF lessee = NONE \/ lessee \notin opened
+       THEN Handover(p)
+       ELSE UNCHANGED <<lessee, unmovable, question, asker, answerer>>
+    /\ freed' = {}
+    /\ UNCHANGED <<held, completed, writers, flights, nextId, size, reached, ownerOf, named>>
+
+(* `Lease`: an open principal that maps the arena takes the lease (a      *)
+(* promotion), from a lessee whose session is open or closed.              *)
+Lease(p) ==
+    /\ p \in opened
+    /\ p # lessee
+    /\ Handover(p)
+    /\ freed' = {}
+    /\ UNCHANGED <<held, completed, writers, flights, nextId, size, reached, opened, ownerOf, named>>
+
+(* A session closes: every block it owns is released under the last batch *)
+(* stated (its batches all ended with it, and the readers' stamp is still *)
+(* waited for), and its tables are gone. A lessee that closes keeps the   *)
+(* lease, which no allocator answers until another principal opens the    *)
+(* arena or takes it.                                                      *)
+Close(p) ==
+    /\ p \in opened
+    /\ opened' = opened \ {p}
+    /\ LET mine == {b \in Blocks : ownerOf[b] = p}
+       IN /\ held' = [a \in Arenas |->
+                {IF r.hold.kind = "live" /\ r.hold.block \in mine /\ Place(a, r.off, r.len) \notin Sources
+                 THEN Range(r.off, r.len, Retired(writers)) ELSE r : r \in held[a]}]
+          /\ flights' = {IF f.block \in mine /\ f.released = Unreleased
+                         THEN [f EXCEPT !.released = writers] ELSE f : f \in flights}
+          /\ ownerOf' = [b \in Blocks |-> IF b \in mine THEN NONE ELSE ownerOf[b]]
+          /\ unmovable' = unmovable \ mine
+    /\ named' = [named EXCEPT ![p] = {}]
+    /\ freed' = {}
+    /\ UNCHANGED <<completed, writers, question, nextId, size, reached, lessee, asker, answerer>>
+
+(* A step of principal `p`'s group: its batch writes its pages, and it    *)
+(* asks pages for a block when no question is open. Only the lessee asks; *)
+(* with "SecondLedger", any open principal asks its own allocator.        *)
+LStep(p) ==
+    /\ p \in opened
+    /\ p = lessee \/ "SecondLedger" \in Hazards
+    /\ Step
+    /\ IF question' # question
+       THEN /\ asker' = p
+            /\ answerer' = p
+            /\ \A b \in Blocks : question'.block = b => ownerOf[b] \in {NONE, p}
+       ELSE UNCHANGED <<asker, answerer>>
+    /\ UNCHANGED <<lessee, opened, ownerOf, named, unmovable>>
+
+(* The allocator of the principal the open question was asked of answers  *)
+(* it, while that principal's session is open. Its offsets are checked     *)
+(* against the arena's ledger, which holds every principal's ranges; with *)
+(* "SecondLedger", the asker's own ledger holds its own ranges alone. The  *)
+(* placed block is the asker's: its tables name the new pages.             *)
+LAnswer ==
+    /\ question.kind = "allocate"
+    /\ answerer \in opened
+    /\ \E offs \in [1 .. Len(question.pages) -> 0 .. Cells] :
+         LET against == IF "SecondLedger" \in Hazards
+                        THEN [a \in Arenas |-> OwnHeld(asker, a)]
+                        ELSE held
+             acc == AcceptedIn(question.pages, offs, Len(question.pages), against)
+             whole == Cardinality(acc) = Len(question.pages)
+             b == question.block
+             places == {Place(x[1], x[2].off, x[2].len) : x \in acc}
+         IN /\ held' = IF whole
+                       THEN [a \in Arenas |-> held[a] \cup
+                               {Range(x[2].off, x[2].len, Live(b)) : x \in {y \in acc : y[1] = a}}]
+                       ELSE held
+            /\ freed' = IF whole THEN {} ELSE places
+            /\ ownerOf' = IF whole THEN [ownerOf EXCEPT ![b] = asker] ELSE ownerOf
+            /\ named' = IF whole THEN [named EXCEPT ![asker] = @ \cup {<<b, pl>> : pl \in places}] ELSE named
+            /\ IF whole \/ question.second
+               THEN /\ question' = Idle /\ UNCHANGED nextId
+                    /\ asker' = NONE /\ answerer' = NONE
+               ELSE /\ nextId <= MaxId
+                    /\ question' = [kind |-> "migrate", id |-> nextId, block |-> b,
+                                    pages |-> question.pages]
+                    /\ nextId' = nextId + 1
+                    /\ UNCHANGED <<asker, answerer>>
+    /\ UNCHANGED <<completed, writers, flights, size, reached, lessee, opened, unmovable>>
+
+(* The lessee's allocator answers the open `migrate` question with at most *)
+(* one move of a live page that does not move and is not unmovable (with  *)
+(* "ForeignMove", of any live page). The move is carried out by the       *)
+(* workers of the principal that answered: they repoint its tables.       *)
+LMigrated ==
+    /\ question.kind = "migrate"
+    /\ answerer \in opened
+    /\ \E accept \in BOOLEAN :
+         \/ /\ ~accept
+            /\ UNCHANGED <<held, flights, nextId>>
+            /\ IF question.block = NONE
+               THEN question' = Idle /\ asker' = NONE /\ answerer' = NONE
+               ELSE /\ question' = [kind |-> "allocate", id |-> question.id, block |-> question.block,
+                                    pages |-> question.pages, second |-> TRUE]
+                    /\ UNCHANGED <<asker, answerer>>
+         \/ /\ accept
+            /\ nextId <= MaxId
+            /\ \E src \in Arenas, r \in UNION {held[x] : x \in Arenas},
+                  to \in (Arenas \X (0 .. Cells - 1)) \cup {<<"tier", 0>>} :
+                 /\ r \in held[src]
+                 /\ r.hold.kind = "live"
+                 /\ "ForeignMove" \in Hazards \/ r.hold.block \notin unmovable
+                 /\ Place(src, r.off, r.len) \notin Sources
+                 /\ to[1] # "tier" => Within(to[1], to[2], r.len) /\ Free(to[1], to[2], r.len, {})
+                 /\ LET f == [id |-> nextId, block |-> r.hold.block,
+                              from |-> PlaceOf(src, r),
+                              to |-> IF to[1] = "tier" THEN Tier ELSE Place(to[1], to[2], r.len),
+                              after |-> writers, released |-> Unreleased, by |-> answerer]
+                    IN /\ flights' = flights \cup {f}
+                       /\ held' = IF to[1] = "tier" THEN held
+                                  ELSE [held EXCEPT ![to[1]] = @ \cup {Range(to[2], r.len, Moving(nextId))}]
+                 /\ nextId' = nextId + 1
+            /\ IF question.block = NONE
+               THEN question' = Idle /\ asker' = NONE /\ answerer' = NONE
+               ELSE /\ question' = [kind |-> "waiting", block |-> question.block,
+                                    pages |-> question.pages, flight |-> nextId]
+                    /\ UNCHANGED <<asker, answerer>>
+    /\ freed' = {}
+    /\ UNCHANGED <<completed, writers, size, reached, lessee, opened, ownerOf, named, unmovable>>
+
+(* A move ends. The workers that carried it out repoint their own tables  *)
+(* when it ended well (to its destination, or to none for a tier); no      *)
+(* other principal's tables change.                                        *)
+LFinish ==
+    /\ \E f \in flights :
+         /\ Finish
+         /\ f \notin flights'
+         /\ LET src == Range(f.from.off, f.from.len, Live(f.block))
+                moved == {x \in named[f.by] : x[1] = f.block /\ x[2] = f.from}
+                arrived == IF f.to # Tier /\ moved # {} THEN {<<f.block, f.to>>} ELSE {}
+            IN named' = IF src \in held'[f.from.arena]
+                        THEN named
+                        ELSE [named EXCEPT ![f.by] = (@ \ moved) \cup arrived]
+    /\ UNCHANGED <<lessee, opened, ownerOf, unmovable, asker, answerer>>
+
+(* The principal that owns a block releases it, whoever holds the lease:  *)
+(* its tables name its pages no more.                                      *)
+LRelease ==
+    /\ \E b \in Blocks, after \in writers .. MaxStamp :
+         /\ LiveOf(b) # {}
+         /\ ownerOf[b] \in opened
+         /\ held' = [a \in Arenas |->
+              {IF r.hold = Live(b) /\ Place(a, r.off, r.len) \notin Sources
+               THEN Range(r.off, r.len, Retired(after)) ELSE r : r \in held[a]}]
+         /\ flights' = {IF f.block = b /\ f.released = Unreleased THEN [f EXCEPT !.released = after] ELSE f
+                        : f \in flights}
+         /\ named' = [named EXCEPT ![ownerOf[b]] = {x \in @ : x[1] # b}]
+         /\ ownerOf' = [ownerOf EXCEPT ![b] = NONE]
+         /\ unmovable' = unmovable \ {b}
+    /\ freed' = {}
+    /\ UNCHANGED <<completed, writers, question, nextId, size, reached, lessee, opened, asker, answerer>>
+
+(* A batch ends: every retired range whose readers' stamp it reaches      *)
+(* returns; with no question open and an open lessee, the lessee's        *)
+(* allocator is asked for its moves.                                       *)
+LAdvance ==
+    /\ completed < writers
+    /\ completed' = completed + 1
+    /\ LET due(r) == r.hold.kind = "retired" /\ r.hold.at <= completed + 1
+       IN /\ held' = [a \in Arenas |-> {r \in held[a] : ~due(r)}]
+          /\ freed' = UNION {{PlaceOf(a, r) : r \in {x \in held[a] : due(x)}} : a \in Arenas}
+    /\ IF IsIdle /\ nextId <= MaxId /\ lessee \in opened
+       THEN /\ question' = [kind |-> "migrate", id |-> nextId, block |-> NONE, pages |-> <<>>]
+            /\ nextId' = nextId + 1
+            /\ asker' = lessee
+            /\ answerer' = lessee
+       ELSE UNCHANGED <<question, nextId, asker, answerer>>
+    /\ UNCHANGED <<writers, flights, size, reached, lessee, opened, ownerOf, named, unmovable>>
+
+LResize ==
+    /\ Resize
+    /\ UNCHANGED leaseVars
+
+LNext ==
+    \/ \E p \in Principals : Open(p) \/ Lease(p) \/ Close(p) \/ LStep(p)
+    \/ LAnswer \/ LMigrated \/ LFinish \/ LRelease \/ LAdvance \/ LResize
+
+LSpec == LInit /\ [][LNext]_allVars
+
+---------------------------------------------------------------------------
+(* Isolation: every place a principal's tables name for one of its blocks *)
+(* is that block's live page in the ledger. A principal's batches read    *)
+(* and write only bytes that no other block holds and that no allocator   *)
+(* may place again.                                                        *)
+TablesHeld ==
+    \A p \in Principals : \A x \in named[p] :
+        \E r \in held[x[2].arena] :
+            r.off = x[2].off /\ r.len = x[2].len /\ r.hold = Live(x[1])
+
+(* Conservation: a block's pages are named by the tables of the one       *)
+(* principal that owns it.                                                 *)
+OneTable ==
+    \A p, q \in Principals : \A x \in named[p] :
+        p # q => \A y \in named[q] : x[1] # y[1]
+
+(* Only the lessee's allocator answers a question the ledger has open.     *)
+AnsweredByLessee ==
+    question.kind \in {"allocate", "migrate"} => answerer = lessee
+=============================================================================
