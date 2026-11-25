@@ -489,6 +489,47 @@ pub(crate) fn serve_a_session(server: &Running) {
     );
 }
 
+/// Bytes a detached owner gave up return before the next step is placed though no batch completes
+/// after the detach: a group that one request's step fills, whose last batch completed, places
+/// the next request's step in the same bytes.
+#[test]
+fn an_idle_group_places_the_next_step_in_the_bytes_a_detached_owner_gave_up() {
+    let server = Running::with_children(None);
+    let (_daemon, claim) = claimed(&server.socket, &[0]);
+    let mut engine = engine_head(&server.socket, 0, claim);
+    let (opened, descriptors) = engine.open_pool(layout(0)).unwrap();
+    let mut schedulers = Scheduler::all(&opened, descriptors);
+    let prefill = &mut schedulers[0];
+
+    // Owner 1's step, batch 1, fills the prefill arena's eight units, a block of 64 positions
+    // each, and completes.
+    let attach = |owner| Request::Attach {
+        owner: OwnerId(owner),
+        group: PREFILL,
+    };
+    assert_eq!(prefill.ask(attach(1)), Completion::Attached { slot: 1 });
+    let filled = prefill
+        .grow(1, PREFILL, 1, 8 * 64)
+        .map(|blocks| blocks.len());
+    assert_eq!(filled, Some(8));
+    prefill.complete_batches(0, 1);
+    let detach = Request::Detach {
+        owner: OwnerId(1),
+        after: Vec::new(),
+    };
+    assert_eq!(prefill.ask(detach), Completion::Done);
+
+    // No batch completes from here on: owner 2's step, batch 2, is placed in the bytes owner 1
+    // gave up.
+    assert_eq!(prefill.ask(attach(2)), Completion::Attached { slot: 1 });
+    let placed = prefill
+        .grow(2, PREFILL, 2, 8 * 64)
+        .map(|blocks| blocks.len());
+    assert_eq!(placed, Some(8));
+
+    engine.close_pool().unwrap();
+}
+
 /// The operator's `list` prints each deployment's buffer pool as the architecture documentation states
 /// it, a line each: the blocks of each region and class in each observed state, each worker group's `completed` word with the stamps of what waits on it,
 /// and each request whose copies are in flight.
