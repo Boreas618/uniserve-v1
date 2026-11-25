@@ -1,0 +1,141 @@
+//! The execution cache: what the scheduler keeps of each request beside the serving machine, to
+//! perform its effects (`evoserve_core::serving::Admit` inserts an entry, `Forget` removes it).
+//!
+//! An entry holds what the daemon submitted, which is immutable (the prompt, the sampling
+//! parameters, the stop facts, the event window), the request's owner at the buffer pool, and the
+//! bookkeeping of the effects in progress: the model's question held for the consumer's credit,
+//! the scores of the tokens a row returned until their `Emit`, the clocks the statistics and
+//! probes read. It holds no progress: what a request computed, holds and generated is the
+//! machine's ([`evoserve_core::serving::Serving::view`], `Requests`' record), and nothing here
+//! decides what a request computes next.
+
+use std::collections::VecDeque;
+use std::time::Instant;
+
+use proto::request::{
+    CacheResume, Event, FinishReason, GenerationRequest, RequestId, TokenLogprob,
+};
+use storage::runtime::{GroupId, OwnerId};
+
+/// The events a request's window keeps free for its terminal events (SD §7.1).
+pub(super) const TERMINAL_RESERVE: u32 = 2;
+
+/// A request's entry in the execution cache, from its arrival to its `Forget`.
+pub(super) struct Entry {
+    /// What the daemon submitted: prompt, sampling, limits, priority, cache policy, and what a
+    /// resumed request generated. Immutable.
+    pub(super) input: GenerationRequest,
+    /// The prompt as the machine records it: the prompt's tokens, then those a resumed request
+    /// generated before it came here.
+    pub(super) prompt: Vec<u32>,
+    pub(super) arrival: Instant,
+    /// When the machine admitted it.
+    pub(super) admitted: Option<Instant>,
+    /// When its last token was sent.
+    pub(super) emitted: Instant,
+    /// Its owner at the buffer pool and the group it is attached to, from its `Admit` on.
+    pub(super) owner: Option<(OwnerId, GroupId)>,
+    /// Whether the group's slot started the request's sampling state (`NewSlot`).
+    pub(super) seen: bool,
+    /// The positions its admission found cached (`Map::prefix`).
+    pub(super) cached: u32,
+    /// The checkpoint of its overwritten contexts to restore before its first row, by its
+    /// position in the request's state table, when its admission mapped a cached prefix.
+    pub(super) restore: Option<u32>,
+    /// Events the consumer can still take, and the most it holds.
+    pub(super) credit: u32,
+    pub(super) window: u32,
+    /// The model's question about the request with the model's answer, held while its
+    /// consumer's window lacks room for the events its next step may add; answered once credit
+    /// returns.
+    pub(super) held: Option<(evoserve_core::serving::Next, Option<(u32, u32)>)>,
+    /// The function the model stated for its next step, by its number in the function table.
+    pub(super) function: Option<u32>,
+    /// The scores of the tokens its last finished row returned, in order, taken as `Emit` sends
+    /// the tokens `Requests` committed.
+    pub(super) scores: VecDeque<Vec<TokenLogprob>>,
+    /// The tokens committed and not yet sent: sent at the end of the pass that committed them, the
+    /// last one judged against the end that follows it.
+    pub(super) unsent: Vec<u32>,
+    /// Tokens sent to the client on this engine.
+    pub(super) sent: u32,
+    /// Whether its `Scheduled` event was sent.
+    pub(super) scheduled: bool,
+    /// The reason a cancellation stated, which its end reports.
+    pub(super) cancelled: Option<FinishReason>,
+    /// The terminal the scheduler chose for it in place of the machine's end: a request a
+    /// prerequisite of whose step the pool refused, or a drain's migration.
+    pub(super) terminal: Option<Event>,
+    /// Whether its terminal was sent.
+    pub(super) ended: bool,
+    /// A warm-up request of the engine: its events are dropped (SD §3.2).
+    pub(super) warm_up: bool,
+}
+
+impl Entry {
+    /// The entry of `input`, which arrived at `arrival` under the event window `window`: a request
+    /// that arrives without a continuation is named for one under `epoch`.
+    pub(super) fn new(
+        mut input: GenerationRequest,
+        epoch: u64,
+        arrival: Instant,
+        window: u32,
+        warm_up: bool,
+    ) -> Self {
+        if input.cache.resume.is_none() {
+            input.cache.resume = Some(CacheResume {
+                epoch,
+                request_id: input.request_id.0,
+                num_computed_tokens: 0,
+            });
+        }
+        let mut prompt = input.prompt_token_ids.clone();
+        prompt.extend_from_slice(&input.generated_token_ids);
+        Self {
+            input,
+            prompt,
+            arrival,
+            admitted: None,
+            emitted: arrival,
+            owner: None,
+            seen: false,
+            cached: 0,
+            restore: None,
+            credit: window,
+            window,
+            held: None,
+            function: None,
+            scores: VecDeque::new(),
+            unsent: Vec::new(),
+            sent: 0,
+            scheduled: false,
+            cancelled: None,
+            terminal: None,
+            ended: false,
+            warm_up,
+        }
+    }
+
+    /// The request's id.
+    pub(super) fn id(&self) -> RequestId {
+        self.input.request_id
+    }
+
+    /// The events one token may add: the token, and its scores when the request asks for them.
+    pub(super) fn events_per_token(&self) -> u32 {
+        if self.input.sampling.generated_logprobs_requested() {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Whether the consumer's window holds the events of `tokens` more tokens beside the terminal
+    /// events.
+    pub(super) fn has_room(&self, tokens: u32) -> bool {
+        let needed = tokens
+            .saturating_mul(self.events_per_token())
+            .saturating_add(TERMINAL_RESERVE);
+        self.credit >= needed
+    }
+}

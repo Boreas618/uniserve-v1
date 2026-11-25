@@ -39,26 +39,26 @@
 //! A switch hands the serving schedule's soft state to the one that replaces it
 //! (`Schedule::save`, `Schedule::restore`); a side that ends holds nothing in its name.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use proto::request::RequestId;
-use registry::{Access, Binding, Module, MountTable, Objects, Registry};
-use service::lock;
-use evoserve::model::Forward;
 use evoserve::decision::Brand;
 use evoserve::interface::Stub;
+use evoserve::model::Forward;
 use evoserve::objects::{ClockObject, QueueObject, RequestStoreObject};
 use evoserve::options::Options;
-use evoserve::request::{Request as View, RequestId as ViewId};
-use evoserve::schedule::{Block, BlockId, Bucket, Budget, Group, Schedule as _, Shortage};
+use evoserve::request::Request as View;
+use evoserve::schedule::{Block, Bucket, Budget, Group, Schedule as _, Shortage};
+use registry::{Access, Binding, Module, MountTable, Objects, Registry};
+use service::lock;
 
 use crate::package::{Next, Waiting};
 
+use super::Scheduler;
 use super::cost::{Boundary, Decision};
-use super::{Request, RequestStatus, Scheduler};
+use super::entry::Entry;
 
 /// The interface a schedule is registered under, and the key the scheduler calls.
 const INTERFACE: &str = "Schedule";
@@ -79,16 +79,8 @@ impl From<evoserve::Error> for Fault {
     }
 }
 
-/// A shared block or a running request that gives way in a shortage, as the schedule's
-/// `preempt` named it among the candidates lent ([`Scheduler::victims`]).
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Victim {
-    Request(ViewId),
-    Block(BlockId),
-}
-
 /// A step's answer: each batch's group and work by the positions their candidates were lent at.
-type Answered = Vec<(usize, Vec<(usize, NonZeroU32)>)>;
+pub(super) type Answered = Vec<(usize, Vec<(usize, NonZeroU32)>)>;
 
 /// The fields of a request record a schedule reads (`evoserve::base::RequestField`, in its
 /// order): priority, arrival, last output, generated tokens, pending tokens, the positions
@@ -109,7 +101,7 @@ struct Fields {
 /// The inputs the base serves a schedule's calls from during one call: the fields of every request
 /// the queue states, the options that serve, and per group the positions of a request it holds.
 #[derive(Debug, Default)]
-pub(super) struct Inputs {
+pub(crate) struct Inputs {
     /// The instant of the step on the base's clock (`registry::clock`), as every instant the
     /// fields state: nanoseconds since the UNIX epoch. `None` before the scheduler's first step
     /// (a module's `main`), where a schedule reads the base's clock as it runs.
@@ -250,6 +242,12 @@ impl Schedule {
             calls: 0,
             boundary: Boundary::default(),
         })
+    }
+
+    /// What every registry's host serves its calls from, which the allocator's registry reads
+    /// too.
+    pub(super) fn records(&self) -> Records {
+        self.records.clone()
     }
 
     /// The account of the decisions asked since the scheduler's last report, which the report
@@ -473,9 +471,7 @@ impl Schedule {
                 }
             }
             // The kept side, or a fresh instance, replaces the serving one.
-            self.mount_table
-                .unmount(INTERFACE, KEY)
-                .map_err(refused)?;
+            self.mount_table.unmount(INTERFACE, KEY).map_err(refused)?;
             serves = false;
         }
 
@@ -556,7 +552,7 @@ impl Schedule {
 
     /// What the serving module's model says a request computes next (`Model::next`); `None`
     /// when the scheduler asks no model.
-    fn next(&mut self, waiting: Waiting) -> Option<Result<Option<Forward>, Fault>> {
+    pub(super) fn next(&mut self, waiting: Waiting) -> Option<Result<Option<Forward>, Fault>> {
         let model = self.binding.serving_mut().model.as_mut()?;
         let started = Instant::now();
         // What the model's registry ran before (its `open`) is not this decision's fuel.
@@ -572,7 +568,7 @@ impl Schedule {
     /// Responds the schedule's calls from `inputs`, the fields of the queue they are asked on,
     /// until the next `serve`: what every `reject`, `pick` and `preempt` reads its requests
     /// through.
-    fn serve(&mut self, inputs: Inputs) {
+    pub(super) fn serve(&mut self, inputs: Inputs) {
         *lock(&self.records.0) = inputs;
     }
 
@@ -623,7 +619,7 @@ impl Schedule {
 
     /// `reject` of the serving schedule, lent `requests`, its fields responded from the inputs
     /// last served: the positions of the requests it ends among those lent.
-    fn reject(&mut self, requests: Vec<View>) -> Result<Vec<usize>, Fault> {
+    pub(super) fn reject(&mut self, requests: Vec<View>) -> Result<Vec<usize>, Fault> {
         self.accounted(Decision::Reject, |schedule| {
             Brand::new(|brand| {
                 let rejected = schedule.reject(brand.lend(requests));
@@ -638,7 +634,7 @@ impl Schedule {
     /// `pick` of the serving schedule, lent `requests` and `groups` within `budget`, its fields
     /// responded from the inputs last served: each batch's group and work by the positions they
     /// were lent at.
-    fn pick(
+    pub(super) fn pick(
         &mut self,
         requests: Vec<View>,
         groups: Vec<Group>,
@@ -664,14 +660,14 @@ impl Schedule {
 
     /// The serving schedule decided a step within the interface: a fault from here on can be
     /// recovered from again.
-    fn decided(&mut self) {
+    pub(super) fn decided(&mut self) {
         self.recovering = false;
     }
 
     /// `preempt` of the serving schedule, lent the running `requests` and the shared `blocks` in
     /// `shortage`, its fields responded from the inputs last served: each victim by the position
     /// it was lent at, a request's `Ok` and a block's `Err`.
-    fn preempt(
+    pub(super) fn preempt(
         &mut self,
         requests: Vec<View>,
         blocks: Vec<Block>,
@@ -740,11 +736,7 @@ impl Preparation {
     /// # Errors
     ///
     /// A module's `main` fails or registers what does not link, or the model does not open.
-    pub fn prepare(
-        &self,
-        builtins: Module,
-        module: Option<Module>,
-    ) -> Result<Prepared, Fault> {
+    pub fn prepare(&self, builtins: Module, module: Option<Module>) -> Result<Prepared, Fault> {
         let served = served(
             (builtins, module),
             &self.records,
@@ -832,121 +824,21 @@ fn served(
     })
 }
 
-/// The extra field a schedule reads of `request` (`Request::extra`): the isolation key of its
+/// The extra fields a schedule reads of `entry` (`Request::extra`): the isolation key of its
 /// cache, which names its tenant, in decimal.
-fn extras(inputs: &mut Inputs, request: &Request) {
-    let key = request
-        .generation()
-        .and_then(|input| input.cache.isolation_key);
-    if let Some(key) = key {
-        inputs
-            .extras
-            .insert(request.id.0, vec![(ISOLATION_KEY.to_owned(), key.to_string())]);
+fn extras(inputs: &mut Inputs, entry: &Entry) {
+    if let Some(key) = entry.input.cache.isolation_key {
+        inputs.extras.insert(
+            entry.id().0,
+            vec![(ISOLATION_KEY.to_owned(), key.to_string())],
+        );
     }
 }
 
 /// The extra field of a request that states the isolation key of its cache.
 pub(crate) const ISOLATION_KEY: &str = "isolation_key";
 
-/// One piece of a step's work as the scheduler applies it: the request, the group by its index
-/// in the scheduler's groups, and the tokens.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Work {
-    pub request: RequestId,
-    pub group: usize,
-    pub tokens: u32,
-}
-
-/// What a step's candidates state beside their views: the requests in the order they are lent,
-/// the scheduler's index of each group the step numbers, and the fields of each request.
-pub(super) struct Stated {
-    /// The requests, in the order the step lends them: the running ones, then the waiting ones.
-    requests: Vec<RequestId>,
-    /// By the step's group number, the index of the group in the scheduler's groups.
-    groups: Vec<usize>,
-    /// The requests that run, with the step's number of the group that holds each.
-    running: HashMap<RequestId, Option<usize>>,
-    /// The waiting requests whose admission is under way: the step that names them again asks
-    /// their next round, and they are past rejection.
-    admitting: HashSet<RequestId>,
-    fields: HashMap<u64, Fields>,
-}
-
-/// `answer`, a schedule's answer to a step that stated `stated`, its groups and requests by the
-/// positions they were lent at, held to what no type states: a running request computes on the
-/// group that holds it; no work computes more tokens than the request's `pending()`; the tokens of
-/// the running requests' work are within `budget.tokens` and that work within `budget.requests`.
-/// A waiting request's work starts its admission, which computes nothing in this step, so the
-/// budget does not count it. The work, the batches' in turn: the first of every batch in the
-/// order of the batches, then the second of every batch, and so on, so that the order a schedule
-/// iterates in holds across groups, the admissions' among them.
-///
-/// Every position is one the step lent and none is named twice: the answer is made of picks
-/// (`evoserve::decision`).
-///
-/// # Errors
-///
-/// [`Fault::Illegal`] naming the first value the interface does not allow.
-pub(super) fn checked(
-    answer: Answered,
-    stated: &Stated,
-    budget: &Budget,
-) -> Result<Vec<Work>, Fault> {
-    let illegal = |reason: String| Err(Fault::Illegal(reason));
-    let mut work = Vec::new();
-    let (mut tokens, mut computed) = (0u64, 0usize);
-
-    for (number, (group, entries)) in answer.into_iter().enumerate() {
-        let index = stated.groups[group];
-        for (position, (request, count)) in entries.into_iter().enumerate() {
-            let id = stated.requests[request];
-            let runs = match stated.running.get(&id) {
-                Some(&held) if held != Some(group) => {
-                    return illegal(format!(
-                        "request {} in group {group}, which runs on group {held:?}",
-                        id.0
-                    ));
-                }
-                Some(_) => true,
-                None => false,
-            };
-            let pending = stated.fields.get(&id.0).map_or(0, |fields| fields.pending);
-            if count.get() > pending {
-                return illegal(format!(
-                    "{count} tokens of request {}, which has {pending} pending",
-                    id.0
-                ));
-            }
-            if runs {
-                tokens += u64::from(count.get());
-                computed += 1;
-            }
-            let work_of = Work {
-                request: id,
-                group: index,
-                tokens: count.get(),
-            };
-            work.push(((position, number), work_of));
-        }
-    }
-
-    if tokens > u64::from(budget.tokens) {
-        return illegal(format!(
-            "{tokens} tokens in a step whose budget is {}",
-            budget.tokens
-        ));
-    }
-    if computed > budget.requests as usize {
-        return illegal(format!(
-            "{computed} requests in a step whose budget is {}",
-            budget.requests
-        ));
-    }
-    work.sort_by_key(|(place, _)| *place);
-    Ok(work.into_iter().map(|(_, work)| work).collect())
-}
-
-/// The step's queue and budget, and the schedule's calls on them.
+/// The schedule's inputs and budget, and its faults.
 impl Scheduler {
     /// Whether the `main` of `builtins`, a generation's built-in packages' module, and of
     /// `module`, its deployment's, register what links: what a generation checks before its
@@ -960,204 +852,60 @@ impl Scheduler {
         Schedule::new(builtins.clone(), module.cloned(), fuel).map(drop)
     }
 
-    /// The groups a schedule sees: those whose workers serve an ingest function (falling back to
-    /// any group serving a function when none serves an ingest function, such as a decode-only
-    /// test fixture), by their index in the scheduler's groups.
-    fn scheduled_groups(&self) -> Vec<usize> {
-        let primary: Vec<usize> = (0..self.groups.len())
-            .filter(|&index| self.groups[index].capacity.ingest_function().is_some())
-            .collect();
-        if !primary.is_empty() {
-            return primary;
-        }
-        (0..self.groups.len())
-            .filter(|&index| !self.groups[index].capacity.functions.is_empty())
-            .collect()
-    }
-
-    /// The tokens `request`'s next call computes, as the schedule reads them (`pending()`): the
-    /// prompt left for an ingest call, one for a decode, one and its drafts for a verification,
-    /// one for an image encoding; none while the step cannot form its call (its blocks or its
-    /// consumer's window, [`Request::callable`]) or it has no call ready.
-    fn pending(&self, request: &Request) -> u32 {
-        let prompt_left = request
-            .num_prompt_tokens
-            .saturating_sub(request.num_computed_tokens.max(request.num_cached_tokens));
-
-        if request.queued {
-            return prompt_left.max(1);
-        }
-        // A request that waits for its transfer computes nothing.
-        if request.status != RequestStatus::Running || !request.callable {
-            return 0;
-        }
-        let Some(function) = request.ready_functions(&self.groups).next() else {
-            return 0;
-        };
-        let group = request
-            .groups
-            .get(function)
-            .and_then(|id| self.group(*id));
-        match group {
-            Some(group) if group.capacity.is_ingest(function) => prompt_left.max(1),
-            Some(group) if group.capacity.is_verify(function) => 1 + request.drafts(),
-            // A decode or an image encoding.
-            _ => 1,
-        }
-    }
-
-    /// The fields of `request` a schedule reads: its `pending()` the tokens the base can compute
-    /// of it this step, within those the model's `next` said wait.
-    fn fields(&self, request: &Request) -> Fields {
-        let pending = match self.next.get(&request.id) {
-            Some((_, Some(call))) => self.pending(request).min(call.positions()),
-            _ => self.pending(request),
-        };
-        let (computed, in_flight) = self.progress_of(request);
-        Fields {
-            priority: request.input.priority(),
-            arrived_at: registry::clock::at(request.arrival),
-            emitted_at: registry::clock::at(request.last_progress),
-            generated: request.generated(),
-            pending,
-            computed,
-            in_flight,
-            // A waiting request leaves `Waiting` when its admission's first round starts.
-            admitting: request.queued && request.status != RequestStatus::Waiting,
-        }
-    }
-
-    /// The queue number of the group that holds running `request`: the group of its ingest
-    /// function, falling back to any placed group.
-    fn holder(request: &Request, groups: &[usize], all: &[super::WorkerGroup]) -> Option<usize> {
-        if let Some(held) = request.groups.iter().find_map(|(function, &group)| {
-            all.iter()
-                .any(|entry| entry.id() == group && entry.capacity.is_ingest(function))
-                .then_some(group)
-        }) && let Some(position) = groups.iter().position(|&index| all[index].id() == held)
-        {
-            return Some(position);
-        }
-        request
-            .groups
-            .values()
-            .find_map(|held| groups.iter().position(|&index| all[index].id() == *held))
-    }
-
-    /// The positions `group`'s free device memory still holds: the units its first cache class's
-    /// regions have available, at the class's block size; unbounded for a group that holds no
-    /// cache.
-    fn free_positions(&self, group: &super::WorkerGroup) -> u32 {
-        let units = self.kv.block_units(0, 0).unwrap_or(0).max(1);
-        group
-            .regions(0)
-            .iter()
-            .map(|&region| self.kv.available(usize::from(region)) / units)
-            .min()
-            .map_or(u32::MAX, |blocks| {
-                blocks.saturating_mul(self.config.block_tokens.max(1))
-            })
-    }
-
-    /// Whether the scheduler has room to admit waiting `request` now, as it states its room to
-    /// the schedule: its running requests and admissions under way are fewer than
-    /// `max_running_requests`, and a group the schedule sees has free positions (`Group::free`)
-    /// for the request's `pending()`. Only while it has is a schedule that leaves the request out
-    /// at fault for its wait (`Scheduler::update_stats_wait`).
-    pub(super) fn admissible(&self, request: &Request) -> bool {
-        let admitted = self.running.len().saturating_add(self.admitting());
-        if admitted >= self.config.max_running_requests {
-            return false;
-        }
-
-        let pending = self.fields(request).pending;
-        self.scheduled_groups()
-            .into_iter()
-            .any(|index| self.free_positions(&self.groups[index]) >= pending)
-    }
-
-    /// The step's candidates (its running requests, each on the group that holds it, then its
-    /// waiting ones, each in arrival order; and its groups, numbered from zero), what they state,
-    /// and what the schedule's calls are responded to from.
-    pub(super) fn queue(&self) -> (Vec<View>, Vec<Group>, Stated, Inputs) {
-        let groups = self.scheduled_groups();
+    /// What the schedule's and the allocator's calls read of the requests: the fields of every
+    /// request the scheduler holds, the machine's record of each it admitted, the options and
+    /// the step's instant.
+    pub(super) fn inputs(&self) -> Inputs {
         let mut inputs = Inputs {
+            now: Some(registry::clock::now()),
             options: evoserve::abi::encode(&self.options()).unwrap_or_default(),
             ..Inputs::default()
         };
-        let mut stated = Stated {
-            requests: Vec::new(),
-            groups: groups.clone(),
-            running: HashMap::new(),
-            admitting: HashSet::new(),
-            fields: HashMap::new(),
-        };
-
-        let mut running: Vec<&Request> = self
-            .running
-            .iter()
-            .filter_map(|id| self.requests.get(id))
-            .filter(|request| request.status != RequestStatus::Finished)
-            .collect();
-        running.sort_by_key(|request| (request.arrival, request.id.0));
-        // A waiting request whose admission is under way waits too: the step that names it again
-        // asks its next round.
-        let waiting: Vec<&Request> = self
-            .waiting
-            .iter()
-            .filter_map(|id| self.requests.get(id))
-            .filter(|request| request.queued && request.status != RequestStatus::Finished)
-            .collect();
-
-        let mut held: Vec<Vec<View>> = groups.iter().map(|_| Vec::new()).collect();
-        let mut views = Vec::with_capacity(running.len());
-        for request in running {
-            let group = Self::holder(request, &groups, &self.groups);
-            stated.running.insert(request.id, group);
-            let fields = self.fields(request);
-            stated.fields.insert(request.id.0, fields);
-            extras(&mut inputs, request);
-            if let Some(group) = group {
-                held[group].push(View::new(ViewId(request.id.0), Some(group)));
-                // The positions a running request reads that its group holds: what it computed.
-                let positions = request.num_computed_tokens.max(request.num_cached_tokens);
-                inputs.hits.insert((group as u32, request.id.0), positions);
+        for (id, entry) in &self.cache {
+            let view = self.serving.view(id.0);
+            let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
+            let prompt = count(entry.prompt.len());
+            let (computed, in_flight, generated) = view.map_or((0, 0, 0), |view| {
+                (
+                    count(view.computed),
+                    count(view.in_flight),
+                    count(view.generated),
+                )
+            });
+            let pending = match view {
+                Some(_) => self.serving.stated(id.0).unwrap_or(0),
+                None => prompt,
+            };
+            inputs.fields.insert(
+                id.0,
+                Fields {
+                    priority: entry.input.priority,
+                    arrived_at: registry::clock::at(entry.arrival),
+                    emitted_at: registry::clock::at(entry.emitted),
+                    generated,
+                    pending,
+                    computed,
+                    in_flight,
+                    admitting: false,
+                },
+            );
+            extras(&mut inputs, entry);
+            // The positions of a request its group holds: what it computed.
+            if let Some(&home) = self.homes.get(id) {
+                inputs
+                    .hits
+                    .insert((u32::try_from(home).unwrap_or(u32::MAX), id.0), computed);
             }
-            views.push(View::new(ViewId(request.id.0), group));
-            stated.requests.push(request.id);
         }
-        let mut queued = Vec::with_capacity(waiting.len());
-        for request in waiting {
-            let fields = self.fields(request);
-            if fields.admitting {
-                stated.admitting.insert(request.id);
-            }
-            stated.fields.insert(request.id.0, fields);
-            extras(&mut inputs, request);
-            queued.push(View::new(ViewId(request.id.0), None));
-            stated.requests.push(request.id);
-        }
-        inputs.fields.clone_from(&stated.fields);
-
-        let groups: Vec<Group> = groups
-            .iter()
-            .zip(held)
-            .enumerate()
-            .map(|(number, (&index, running))| {
-                Group::new(number, self.free_positions(&self.groups[index]), running)
-            })
-            .collect();
-        inputs.now = Some(registry::clock::now());
-        views.extend(queued);
-        (views, groups, stated, inputs)
+        inputs
     }
 
-    /// The shapes the groups a schedule sees serve, as the runners' warm-up returned them
+    /// The shapes the groups' runners serve, as the runners' warm-up returned them
     /// (`Capacity::buckets`), each once, smallest first; their step times unmeasured.
     fn served_shapes(&self) -> Vec<Bucket> {
         let mut shapes: Vec<Bucket> = Vec::new();
-        for index in self.scheduled_groups() {
-            for shape in &self.groups[index].capacity.buckets {
+        for group in &self.groups {
+            for shape in &group.capacity.buckets {
                 let Some(shape) = crate::runner::policy::batch_shape(shape) else {
                     continue;
                 };
@@ -1169,7 +917,6 @@ impl Scheduler {
                 }
             }
         }
-
         shapes.sort_by(|one, other| {
             (one.function.as_ref(), one.tokens, one.requests).cmp(&(
                 other.function.as_ref(),
@@ -1181,10 +928,8 @@ impl Scheduler {
     }
 
     /// Takes in the device time of `batch`, which `output` measured, as the step time of the
-    /// smallest shape its groups' runners serve that holds it: the shape its step ran at. The
-    /// step time of a shape is smoothed over its batches, a quarter of the weight to each new
-    /// one, so one slow batch moves it little. A batch of no runner function (a media call, a
-    /// refill, an expert join) or one that measured nothing is not taken in.
+    /// smallest shape its groups' runners serve that holds it, smoothed over its batches (a
+    /// quarter of the weight to each new one).
     pub(super) fn measure_step(
         &mut self,
         batch: &crate::batch::Batch,
@@ -1197,7 +942,6 @@ impl Scheduler {
         if measured == 0 || output.calls.is_empty() {
             return;
         }
-
         let call = evoserve::model::Forward::named(
             batch.function.as_ref().to_owned(),
             batch.columns.tokens() as u32,
@@ -1206,24 +950,14 @@ impl Scheduler {
         let Some(shape) = Bucket::fit(&self.served_shapes(), &call, requests) else {
             return;
         };
-
         let key = (shape.function.into_owned(), shape.tokens, shape.requests);
-        if !self.step_times.contains_key(&key) {
-            tracing::info!(
-                function = %key.0,
-                tokens = key.1,
-                requests = key.2,
-                micros = measured,
-                "a served shape's step time is measured"
-            );
-        }
         let time = self.step_times.entry(key).or_insert(measured);
         *time = (*time * 3 + measured) / 4;
     }
 
-    /// Asks the model of `checkpoint` (as the deployment's family reads it) what each request
-    /// computes next, from the next step on: the model the deployment's module registers for the checkpoint's
-    /// architecture, or the built-in package's, which switches with the schedule's module.
+    /// Asks the model of `checkpoint` what each request computes next, from the next step on: the
+    /// model the deployment's module registers for the checkpoint's architecture, or the built-in
+    /// package's.
     ///
     /// # Errors
     ///
@@ -1261,12 +995,7 @@ impl Scheduler {
         let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
         Options {
             model: String::new(),
-            max_model_len: self
-                .groups
-                .iter()
-                .map(|group| group.capacity.max_model_len)
-                .max()
-                .unwrap_or(0),
+            max_model_len: count(self.max_len),
             max_num_batched_tokens: self.budget.tokens,
             max_running_requests: count(self.config.max_running_requests),
             chunked_prefill_size: self.budget.chunk,
@@ -1276,298 +1005,22 @@ impl Scheduler {
         }
     }
 
-    /// Asks the model the scheduler serves what each request computes next, of every request that
-    /// arrived or computed a step since it was last asked: a
-    /// request's `pending()` is what `next` says waits, within what the base can compute of it
-    /// this step, and a request `next` ends is finished as stopped. A scheduler that asks no
-    /// model leaves its requests unasked.
-    ///
-    /// # Errors
-    ///
-    /// The model's fault, which faults the serving schedule's registry.
-    pub(super) fn ask_next(&mut self) -> Result<(), Fault> {
-        let requests = &self.requests;
-        self.next.retain(|id, _| requests.contains_key(id));
-
-        let unasked: Vec<RequestId> = self
-            .running
-            .iter()
-            .chain(self.waiting.iter())
-            .copied()
-            .filter(|id| {
-                self.requests.get(id).is_some_and(|request| {
-                    request.status != RequestStatus::Finished
-                        && self.next.get(id).is_none_or(|(asked, _)| {
-                            *asked != (request.computed(), self.progress_of(request))
-                        })
-                })
-            })
-            .collect();
-
-        let mut ended = Vec::new();
-        for id in unasked {
-            let Some(request) = self.requests.get(&id) else {
-                continue;
-            };
-            let progress = self.progress_of(request);
-            let asked = (request.computed(), progress);
-            let waiting = Waiting {
-                prompt: request.num_prompt_tokens,
-                generated: if request.queued {
-                    0
-                } else {
-                    request.generated()
-                },
-                computed: progress.0,
-                in_flight: progress.1,
-                uncomputed: self.uncomputed(request),
-                extra: HashMap::new(),
-            };
-            let Some(next) = self.schedule.next(waiting) else {
-                return Ok(());
-            };
-            let next = next?;
-
-            if next.is_none() {
-                ended.push(id);
-            }
-            self.next.insert(id, (asked, next));
-        }
-
-        for id in ended {
-            let terminal = self.finished(id, proto::request::FinishReason::Stop, None);
-            self.finish(id, terminal);
-        }
-        Ok(())
-    }
-
-    /// `(computed, in_flight)` of `request` as the core's record states them: the positions whose
-    /// results reached the host, and those its steps on the device may still commit. A request
-    /// the core does not hold yet (one waiting for its admission) has computed what it landed and
-    /// has nothing in flight.
-    fn progress_of(&self, request: &Request) -> (u32, u32) {
-        self.core
-            .progress(request.id)
-            .unwrap_or((request.landed_tokens(), request.num_tokens_in_flight))
-    }
-
-    /// The tokens of `request` the base has not computed: the rest of its prompt, or the token it
-    /// sampled last with the drafts that follow it.
-    fn uncomputed(&self, request: &Request) -> u32 {
-        let prompt_left = request
-            .num_prompt_tokens
-            .saturating_sub(request.num_computed_tokens.max(request.num_cached_tokens));
-        if prompt_left > 0 {
-            return prompt_left;
-        }
-
-        1 + request.drafts()
-    }
-
-    /// The step's work: the schedule's `reject`, lent the waiting requests whose admission has
-    /// not started, whose picks end with `RejectionKind::Rejected`; then its `pick`, lent the
-    /// step's requests without them and its groups, checked. The candidates are formed again only
-    /// when a request was rejected.
-    ///
-    /// # Errors
-    ///
-    /// The schedule's fault. A failed `reject` ends no request and asks no `pick`.
-    pub(super) fn pick(&mut self) -> Result<Vec<Work>, Fault> {
-        self.ask_next()?;
-        let (mut requests, mut groups, mut stated, inputs) = self.views();
-        self.schedule.serve(inputs);
-
-        // Only a waiting request whose admission has not started may be rejected.
-        let (rejectable, ids): (Vec<View>, Vec<RequestId>) = requests
-            .iter()
-            .zip(&stated.requests)
-            .filter(|(_, id)| !stated.running.contains_key(id) && !stated.admitting.contains(id))
-            .map(|(view, &id)| (view.clone(), id))
-            .unzip();
-        let rejected: Vec<RequestId> = self
-            .schedule
-            .reject(rejectable)?
-            .into_iter()
-            .map(|position| ids[position])
-            .collect();
-        if !rejected.is_empty() {
-            self.reject_named(&rejected);
-            let inputs;
-            (requests, groups, stated, inputs) = self.views();
-            self.schedule.serve(inputs);
-        }
-
-        let budget = self.step_budget();
-        let answer = self.schedule.pick(requests, groups, budget.clone())?;
-        let started = Instant::now();
-        let work = checked(answer, &stated, &budget);
-        self.schedule.boundary.add(Decision::Answers, 0, started);
-        let work = work?;
-        self.schedule.decided();
-        Ok(work)
-    }
-
-    /// [`Self::queue`], its time charged to the boundary's views (`cost::Decision::Views`).
-    fn views(&self) -> (Vec<View>, Vec<Group>, Stated, Inputs) {
-        let started = Instant::now();
-        let views = self.queue();
-        self.schedule.boundary.add(Decision::Views, 0, started);
-        views
-    }
-
-    /// The victims of a shortage of `positions` positions of the group at `group` (its index in
-    /// the scheduler's groups) over the shared blocks `blocks` no request holds: the schedule's
-    /// `preempt`, lent the running requests and `blocks`.
-    ///
-    /// # Errors
-    ///
-    /// The schedule's fault.
-    pub(super) fn victims(
-        &mut self,
-        group: usize,
-        positions: u32,
-        blocks: Vec<Block>,
-    ) -> Result<Vec<Victim>, Fault> {
-        let (requests, _, stated, inputs) = self.views();
-        let number = stated
-            .groups
-            .iter()
-            .position(|&index| index == group)
-            .unwrap_or(0);
-        let (running, ids): (Vec<View>, Vec<RequestId>) = requests
-            .into_iter()
-            .zip(&stated.requests)
-            .filter(|(_, id)| stated.running.contains_key(id))
-            .map(|(view, &id)| (view, id))
-            .unzip();
-        let named: Vec<BlockId> = blocks.iter().map(Block::id).collect();
-        self.schedule.serve(inputs);
-
-        let victims = self
-            .schedule
-            .preempt(running, blocks, Shortage::new(number, positions))?;
-        Ok(victims
-            .into_iter()
-            .map(|victim| match victim {
-                Ok(request) => Victim::Request(ViewId(ids[request].0)),
-                Err(block) => Victim::Block(named[block]),
-            })
-            .collect())
-    }
-
     /// A fault of the serving schedule (SD §5.2 "Faults"): the schedule a trial kept serves again,
     /// or with none kept a fresh instance of the serving one, and the engine is told; a fault of
     /// a fresh instance before it completed a `pick`, or one whose recovery faults, fails the
-    /// scheduler.
-    ///
-    /// A value the interface refused is counted (`SchedulerStats::schedule_refusals`) and leaves
-    /// the instance whole: the step formed nothing of it, and outside a trial the serving schedule
-    /// is asked again at the next step; on trial the schedule it replaced serves again.
+    /// scheduler. A value the interface refused is counted and, outside a trial, leaves the
+    /// instance serving.
     pub(super) fn schedule_failed(&mut self, fault: Fault) {
         tracing::warn!(scheduler = self.index, %fault, "the schedule faulted");
         if matches!(fault, Fault::Illegal(_)) {
             self.stats.schedule_refusals = self.stats.schedule_refusals.saturating_add(1);
-        }
-        self.schedule_refused(fault);
-    }
-
-    /// The tail of [`Self::schedule_failed`] for a fault already counted: a refused value leaves
-    /// the serving schedule in place outside a trial, and on trial the schedule it replaced serves
-    /// again; any other fault recovers the schedule or fails the scheduler.
-    pub(super) fn schedule_refused(&mut self, fault: Fault) {
-        if matches!(fault, Fault::Illegal(_)) && !self.schedule.on_trial() {
-            return;
+            if !self.schedule.on_trial() {
+                return;
+            }
         }
         if self.schedule.recoverable() && self.schedule.recover().is_ok() {
             return self.emit(super::Output::ScheduleRolledBack(fault.to_string()));
         }
         self.fail(super::Error::Schedule(fault));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Requests 1 and 2 run on the step's groups 0 and 1 (the scheduler's 0 and 2); request 3
-    /// waits, and so does request 4, whose admission is under way. They are lent in that order.
-    fn stated() -> Stated {
-        let fields = |pending| Fields {
-            pending,
-            ..Fields::default()
-        };
-        Stated {
-            requests: [1, 2, 3, 4].map(RequestId).to_vec(),
-            groups: vec![0, 2],
-            running: HashMap::from([(RequestId(1), Some(0)), (RequestId(2), Some(1))]),
-            admitting: HashSet::from([RequestId(4)]),
-            fields: HashMap::from([
-                (1, fields(1)),
-                (2, fields(5)),
-                (3, fields(100)),
-                (4, fields(100)),
-            ]),
-        }
-    }
-
-    /// The batch of the step's group `group`, its work by the requests' positions as lent.
-    fn batch(group: usize, work: &[(usize, u32)]) -> (usize, Vec<(usize, NonZeroU32)>) {
-        let work = work
-            .iter()
-            .map(|&(request, tokens)| (request, NonZeroU32::new(tokens).unwrap()))
-            .collect();
-        (group, work)
-    }
-
-    fn budget(tokens: u32, requests: u32) -> Budget {
-        Budget {
-            tokens,
-            requests,
-            buckets: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn a_step_within_the_interface_is_its_work_in_order() {
-        let answer = vec![batch(0, &[(0, 1), (2, 64)]), batch(1, &[(1, 5)])];
-
-        // The waiting request's tokens are not the step's: 6 tokens of a budget of 6.
-        let work = checked(answer, &stated(), &budget(6, 2)).unwrap();
-
-        let entries: Vec<(u64, usize, u32)> = work
-            .iter()
-            .map(|work| (work.request.0, work.group, work.tokens))
-            .collect();
-        // The batches in turn: the first of each, then the second.
-        assert_eq!(entries, [(1, 0, 1), (2, 2, 5), (3, 0, 64)]);
-    }
-
-    #[test]
-    fn what_no_type_states_outside_the_interface_is_the_packages_fault() {
-        let refused = [
-            ("tokens beyond pending", vec![batch(1, &[(1, 6)])]),
-            (
-                "a running request on another group",
-                vec![batch(1, &[(0, 1)])],
-            ),
-            (
-                "more tokens than the budget",
-                vec![batch(1, &[(1, 5)]), batch(0, &[(0, 1)])],
-            ),
-        ];
-        for (what, answer) in refused {
-            let result = checked(answer, &stated(), &budget(5, 2));
-            assert!(
-                matches!(result, Err(Fault::Illegal(_))),
-                "{what}: {result:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_running_requests_stay_within_the_budget_of_requests() {
-        let answer = vec![batch(0, &[(0, 1), (2, 1)]), batch(1, &[(1, 1)])];
-        let result = checked(answer, &stated(), &budget(100, 1));
-        assert!(matches!(result, Err(Fault::Illegal(_))), "{result:?}");
     }
 }
