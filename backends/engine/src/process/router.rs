@@ -22,7 +22,10 @@
 //! with no room waits for room, and its wait starts over. A request that keeps waiting with room
 //! past `starvation_timeout` is the schedule's fault: the deployment's registration is taken down
 //! in the router's registry, and the schedule it covered (the built-in one) routes the request
-//! and every request after it, until the generation changes.
+//! and every request after it, until the generation changes. Each wait is the wait of one
+//! request, under the waiter number the leader gives the request for as long as it holds it
+//! (`wire::Route::waiter`): a request has no identifier before its submission, so requests that
+//! wait at once are told apart by their waiter numbers alone.
 //!
 //! Maintains an approximate per-scheduler prefix page table (`Prefixes`) so `cache-aware` routes
 //! repeated prompts to the replica whose prefix cache holds them.
@@ -220,7 +223,7 @@ pub(super) struct Router {
     served: Option<Served>,
     host: Host,
     prefixes: HashMap<(u32, u32), Prefixes>,
-    /// By request id, the requests whose routing answers routed nothing so far.
+    /// By the leader's waiter number, the requests whose routing answers routed nothing so far.
     waits: HashMap<u64, Wait>,
     /// The routing answers the interface refused since [`Self::take_refusals`] last took them.
     refusals: u64,
@@ -293,12 +296,18 @@ impl Router {
     /// deployment's registration is taken down and the schedule it covered routes the request in
     /// this call. A refused or faulting decision of the generating replica
     /// generates the request where its prompt is computed.
+    ///
+    /// `waiter` is the number the leader gives the request while it holds it and asks again,
+    /// distinct among the requests it routes, under which the request's wait is counted. `None`
+    /// asks once (the route a request's lowering proposes): an answer that leaves the request
+    /// unrouted starts no wait, which the leader's asks count from their first.
     pub(super) fn route(
         &mut self,
         config: &EngineConfig,
         packages: (&Package, Option<&Package>),
         request: &GenerationRequest,
         slots: &[Slot],
+        waiter: Option<u64>,
     ) -> Option<(usize, usize)> {
         if slots.is_empty() {
             return None;
@@ -345,12 +354,17 @@ impl Router {
             }
             // The request waits at the leader, routed nowhere; once it has waited with room past
             // the starvation bound, the schedule it covered decides in its place.
+            let Some(waiter) = waiter else {
+                return None;
+            };
             let bound = config.scheduler.starvation_timeout;
-            if !self.starved(id, bound, room(slots, prompt)) || !self.take_down(id) {
+            if !self.starved(waiter, bound, room(slots, prompt)) || !self.take_down(waiter) {
                 return None;
             }
         };
-        self.waits.remove(&id);
+        if let Some(waiter) = waiter {
+            self.waits.remove(&waiter);
+        }
 
         let decode = if continues {
             first
@@ -392,24 +406,25 @@ impl Router {
         }
     }
 
-    /// Whether request `id`, which a decision just left unrouted while a slot had `room` for it or
-    /// not, has waited with room past `bound` since the first answer that left it so. The first
+    /// Whether the request of waiter number `waiter`, which a decision just left unrouted while a
+    /// slot had `room` for it or not, has waited with room past `bound` since the first answer
+    /// that left it so. The first
     /// such answer starts its wait; an answer while no slot has room ends it, as the request then
     /// waits for room, which no schedule can give it. A wait the leader has not asked about for
     /// longer than `bound` is forgotten: its request no longer waits for a route (it was answered
     /// or ended), as the leader asks about a request it holds every few milliseconds.
-    fn starved(&mut self, id: u64, bound: std::time::Duration, room: bool) -> bool {
+    fn starved(&mut self, waiter: u64, bound: std::time::Duration, room: bool) -> bool {
         // The base's clock, monotone within the process, on which every wait is stated.
         let now = registry::clock::now();
         let bound = u64::try_from(bound.as_nanos()).unwrap_or(u64::MAX);
         self.waits
-            .retain(|&waiting, wait| waiting == id || now.saturating_sub(wait.asked) <= bound);
+            .retain(|&waiting, wait| waiting == waiter || now.saturating_sub(wait.asked) <= bound);
         if !room {
-            self.waits.remove(&id);
+            self.waits.remove(&waiter);
             return false;
         }
 
-        match self.waits.entry(id) {
+        match self.waits.entry(waiter) {
             Entry::Vacant(entry) => {
                 entry.insert(Wait {
                     since: now,
@@ -425,11 +440,12 @@ impl Router {
         }
     }
 
-    /// The starvation bound's fault of the deployment's schedule, which left request `id`
-    /// unrouted past it: its registration is taken down in the router's registry, so the schedule
-    /// it covered decides from now on, and every wait starts over under it. `false` when no
-    /// registration of the deployment's serves, which leaves the request waiting.
-    fn take_down(&mut self, id: u64) -> bool {
+    /// The starvation bound's fault of the deployment's schedule, which left the request of
+    /// waiter number `waiter` unrouted past it: its registration is taken down in the router's
+    /// registry, so the schedule it covered decides from now on, and every wait starts over under
+    /// it. `false` when no registration of the deployment's serves, which leaves the request
+    /// waiting.
+    fn take_down(&mut self, waiter: u64) -> bool {
         let Some(served) = self.served.as_mut() else {
             return false;
         };
@@ -440,9 +456,9 @@ impl Router {
         }
 
         warn!(
-            request = id,
-            "the deployment's schedule faulted on the request path: it left request {id} \
-             unrouted past starvation_timeout; the schedule it covered routes"
+            waiter,
+            "the deployment's schedule faulted on the request path: it left the request of \
+             waiter {waiter} unrouted past starvation_timeout; the schedule it covered routes"
         );
         self.waits.clear();
         true
@@ -728,14 +744,28 @@ mod tests {
         let packages = (&config.builtins, None);
 
         let idle: Vec<Option<(usize, usize)>> = (1..=4)
-            .map(|id| router.route(&config, packages, &request(id, 40), &slots(&[0, 0])))
+            .map(|id| {
+                router.route(
+                    &config,
+                    packages,
+                    &request(id, 40),
+                    &slots(&[0, 0]),
+                    Some(id),
+                )
+            })
             .collect();
         assert_eq!(
             idle,
             [Some((0, 0)), Some((1, 1)), Some((0, 0)), Some((1, 1))]
         );
 
-        let busy = router.route(&config, packages, &request(9, 40), &slots(&[3, 1, 2]));
+        let busy = router.route(
+            &config,
+            packages,
+            &request(9, 40),
+            &slots(&[3, 1, 2]),
+            Some(9),
+        );
         assert_eq!(busy, Some((1, 1)));
     }
 
@@ -751,7 +781,13 @@ mod tests {
         let packages = (&config.builtins, None);
         let prompt = budget(&config).tokens * 2;
 
-        let routed = router.route(&config, packages, &request(1, prompt), &slots(&[0, 1]));
+        let routed = router.route(
+            &config,
+            packages,
+            &request(1, prompt),
+            &slots(&[0, 1]),
+            Some(1),
+        );
         assert_eq!(routed, Some((0, 0)));
     }
 
@@ -796,22 +832,25 @@ mod tests {
         excess.priority = -2;
 
         config.scheduler.starvation_timeout = std::time::Duration::from_secs(3600);
-        let routed = router.route(&config, packages, &request(1, 40), &loaded);
+        let routed = router.route(&config, packages, &request(1, 40), &loaded, Some(1));
         assert_eq!(routed, Some((0, 0)), "the deployment's schedule routes");
         assert_eq!(router.take_refusals(), 0);
 
         // Within the bound, every answer naming the request is refused and counted.
         for _ in 0..2 {
-            assert_eq!(router.route(&config, packages, &excess, &loaded), None);
+            assert_eq!(
+                router.route(&config, packages, &excess, &loaded, Some(2)),
+                None
+            );
         }
         assert_eq!(router.take_refusals(), 2);
 
         // Past the bound, the built-in schedule routes the request, and the requests after it.
         config.scheduler.starvation_timeout = std::time::Duration::ZERO;
-        let starved = router.route(&config, packages, &excess, &loaded);
+        let starved = router.route(&config, packages, &excess, &loaded, Some(2));
         assert_eq!(starved, Some((1, 1)), "the built-in schedule routes");
         assert_eq!(router.take_refusals(), 1);
-        let next = router.route(&config, packages, &request(3, 40), &loaded);
+        let next = router.route(&config, packages, &request(3, 40), &loaded, Some(3));
         assert_eq!(next, Some((1, 1)));
         assert_eq!(router.take_refusals(), 0);
     }
@@ -841,15 +880,15 @@ mod tests {
 
         // Within the bound the request is placed nowhere, asked again and again.
         for _ in 0..2 {
-            let routed = router.route(&config, packages, &request(1, 40), &slots(&[0, 0]));
+            let routed = router.route(&config, packages, &request(1, 40), &slots(&[0, 0]), Some(1));
             assert_eq!(routed, None);
         }
 
         // Past it, the request is routed, and so is the next one at once.
         std::thread::sleep(std::time::Duration::from_millis(250));
-        let starved = router.route(&config, packages, &request(1, 40), &slots(&[0, 0]));
+        let starved = router.route(&config, packages, &request(1, 40), &slots(&[0, 0]), Some(1));
         assert!(starved.is_some());
-        let next = router.route(&config, packages, &request(2, 40), &slots(&[0, 0]));
+        let next = router.route(&config, packages, &request(2, 40), &slots(&[0, 0]), Some(2));
         assert!(next.is_some());
     }
 
@@ -869,19 +908,19 @@ mod tests {
         }];
 
         assert_eq!(
-            router.route(&config, packages, &request(7, 40), &full),
+            router.route(&config, packages, &request(7, 40), &full, Some(7)),
             None
         );
         std::thread::sleep(std::time::Duration::from_millis(150));
         assert_eq!(
-            router.route(&config, packages, &request(7, 40), &full),
+            router.route(&config, packages, &request(7, 40), &full, Some(7)),
             None
         );
 
         // Once a slot has room, the request's wait counts from then on.
         let roomy = slots(&[0]);
         assert_eq!(
-            router.route(&config, packages, &request(7, 40), &roomy),
+            router.route(&config, packages, &request(7, 40), &roomy, Some(7)),
             None
         );
     }
@@ -905,8 +944,54 @@ mod tests {
         }];
         let prompt = request(7, 4 * page);
 
-        assert_eq!(router.route(&config, packages, &prompt, &short), None);
+        assert_eq!(
+            router.route(&config, packages, &prompt, &short, Some(7)),
+            None
+        );
         std::thread::sleep(std::time::Duration::from_millis(150));
-        assert_eq!(router.route(&config, packages, &prompt, &short), None);
+        assert_eq!(
+            router.route(&config, packages, &prompt, &short, Some(7)),
+            None
+        );
+    }
+
+    /// Requests that wait at once are held to the starvation bound each by its own wait: a
+    /// request that arrives while another has waited with room past the bound is not at fault for
+    /// it, and the deployment's schedule keeps deciding it; the request that waited past the
+    /// bound gives way to the schedule it covered. Neither request has an identifier, as no
+    /// request has one before its submission: the leader's waiter numbers tell them apart.
+    #[test]
+    fn each_waiting_request_is_held_to_the_bound_by_its_own_wait() {
+        let mut router = Router::default();
+        let mut config = testkit::serving::launch().engine_config;
+        config.scheduler.starvation_timeout = std::time::Duration::from_millis(200);
+        let deployment = starvation();
+        let packages = (&config.builtins, Some(&deployment));
+        let roomy = slots(&[0]);
+        let (waiting, arriving) = (request(0, 40), request(0, 40));
+
+        // The first request waits with room past the bound, asked again within it.
+        assert_eq!(
+            router.route(&config, packages, &waiting, &roomy, Some(1)),
+            None
+        );
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert_eq!(
+            router.route(&config, packages, &waiting, &roomy, Some(1)),
+            None
+        );
+        std::thread::sleep(std::time::Duration::from_millis(120));
+
+        // The one that arrives now starts its own wait.
+        assert_eq!(
+            router.route(&config, packages, &arriving, &roomy, Some(2)),
+            None
+        );
+        // The first one starved: the built-in schedule routes it.
+        assert!(
+            router
+                .route(&config, packages, &waiting, &roomy, Some(1))
+                .is_some()
+        );
     }
 }

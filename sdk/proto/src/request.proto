@@ -653,6 +653,12 @@ message Route {
   // Prost-encoded `wire::Request` bytes.
   bytes request = 2;
   repeated ReplicaSlot slots = 3;
+  // The leader's number for the request it routes: the same in every `Route`
+  // of the request while the leader holds it and asks again, distinct among
+  // the requests the leader routes. A request has no identifier before its
+  // submission, so the router counts each request's wait for a route under
+  // this number.
+  uint64 waiter = 4;
 }
 
 // Indices into `Route.slots` chosen by the deployment's `Schedule::pick`:

@@ -1691,11 +1691,15 @@ impl MainProcess {
                             req.slots.iter().map(router::Slot::from).collect();
                         let mut return_logprobs = false;
                         let mut prepare = |lowered: chat::LoweredChatRequest| {
+                            // The route the lowering proposes is asked once: a request it leaves
+                            // unrouted waits at the leader, which counts its wait under the
+                            // waiter number it gives it.
                             let route = service::lock(&router_slot).route(
                                 &engine_config,
                                 (&builtins, package.as_ref()),
                                 &lowered.generation,
                                 &slots,
+                                None,
                             );
                             let (prefill_slot, decode_slot) = match route {
                                 Some((prefill, decode)) => {
@@ -1901,6 +1905,7 @@ impl MainProcess {
                             (&builtins, package.as_ref()),
                             request,
                             &slots,
+                            Some(req.waiter),
                         ),
                     proto::request::Request::Media(_) => None,
                 };
