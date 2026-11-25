@@ -34,11 +34,20 @@
 //! its backend (`evoserve_core::machine::run`): the backend reads each group's `completed`
 //! register and gives the pool its value; takes the requests of each submission queue in order
 //! (a record that cannot be read is responded to `Refused { cause: Request }` where its number
-//! can be read, and dropped otherwise); tells the pool the host's monotonic clock; and carries
-//! out every output the pool gives after each input: a completion is written to its queue pair,
-//! one that finds no room staying pending in order (the scheduler keeps room for everything
-//! outstanding, so that is the engine's fault and never a reason to wait), and the tasks to start
-//! and to stop are sent once the turn ends.
+//! can be read, and dropped otherwise), each request that gives up blocks followed by a
+//! `completed` word the pool holds, given again; tells the pool the host's monotonic clock; and
+//! carries out every output the pool gives after each input: a completion is written to its
+//! queue pair, one that finds no room staying pending in order (the scheduler keeps room for
+//! everything outstanding, so that is the engine's fault and never a reason to wait), and the
+//! tasks to start and to stop are sent once the turn ends.
+//!
+//! A block whose last reference a request drops (a `Detach`, a `Release` or an `Evict` of a block
+//! no batch reads any more) gives its pages to the ledger of its arena, which returns their bytes
+//! at its next `Advance` (`evoserve_core::buffer_pool`). That `Advance` is a word the pool holds,
+//! given again right after the request: a group whose last batch completed before the request
+//! moves its word no more, and what follows the request would otherwise find the bytes held
+//! until a batch completes: the next request of an arena one request fills waits for a batch
+//! only its own placement can start, and a drain's shrink of the arena keeps them.
 //!
 //! The pool's questions to a queue pair's allocator and the moves it asks for leave as tokens
 //! ([`Outstanding`]): each is written to its queue pair as a completion under request number 0
@@ -681,6 +690,7 @@ impl Deployment {
             record: Vec::new(),
             late: None,
             busy: false,
+            again: None,
             started: Vec::new(),
             stopped: Vec::new(),
             ledger: &mut self.ledger,
@@ -840,6 +850,9 @@ struct Turn<'a> {
     late: Option<bool>,
     /// A request was taken or a `completed` word moved.
     busy: bool,
+    /// The request taken last gave up blocks: the words are read again next ([`Turn::again`]),
+    /// `Some(true)` while a word the pool holds may still be given again when none moved.
+    again: Option<bool>,
     /// The tasks to start and to stop, sent once the turn ends.
     started: Vec<(QueueId, RequestId)>,
     stopped: Vec<(QueueId, RequestId)>,
@@ -898,6 +911,55 @@ impl Turn<'_> {
         None
     }
 
+    /// The `completed` words read again after a request that gave up blocks: each word that moved
+    /// since the pool last took it, or when none moved, one word the pool holds, given again as it
+    /// took it. The bytes of the blocks the request gave up return at this `Advance` once no batch
+    /// reads them (module documentation); every ledger takes any group's `Advance`, so one word
+    /// is enough when none moved, and none is given while the pool holds no word (no batch of the
+    /// deployment completed yet). `None` once the words are given; `held_too` is whether a word
+    /// that did not move may still be given.
+    fn again(&mut self, held_too: bool) -> Option<PoolInput> {
+        let deployment = self.to.deployment;
+        let mut held = None;
+        let mut moved = None;
+        'queues: for id in &self.order {
+            let Some(served) = self.to.queues.get_mut(id) else {
+                continue;
+            };
+            if served.broken {
+                continue;
+            }
+            for (named, register, last) in &mut served.completed {
+                let completed = served.pair.register(*register).load(Ordering::Acquire);
+                if completed != *last {
+                    *last = completed;
+                    moved = Some((id.0, *named, completed));
+                    break 'queues;
+                }
+                if held.is_none() && *last > 0 {
+                    held = Some((id.0, *named, *last));
+                }
+            }
+        }
+        let (client, group, completed) = match moved {
+            // The words are read again at the next input, until none moved.
+            Some(word) => {
+                self.busy = true;
+                self.again = Some(false);
+                word
+            }
+            None if held_too => held?,
+            None => return None,
+        };
+        self.watch
+            .acted(deployment, || Input::Completed(client, group, completed));
+        Some(PoolInput::Advance {
+            client,
+            group,
+            completed,
+        })
+    }
+
     /// The next request of the queue pair `queue` the pool takes: a reply consumes the token
     /// it names, and one that names nothing held is dropped.
     fn request(&mut self, queue: usize) -> Option<PoolInput> {
@@ -934,6 +996,11 @@ impl Turn<'_> {
                     );
                 }
                 Ok((number, request)) => {
+                    self.again = matches!(
+                        request,
+                        Request::Detach { .. } | Request::Release { .. } | Request::Evict { .. }
+                    )
+                    .then_some(true);
                     return Some(PoolInput::Request {
                         queue: id,
                         id: number,
@@ -996,9 +1063,14 @@ impl Backend<BufferPool> for Turn<'_> {
 
 impl Turn<'_> {
     /// The turn's next input: the `completed` words that moved, the requests on the submission
-    /// queues, then the clock.
+    /// queues, each that gave up blocks followed by a word given again, then the clock.
     fn next_input(&mut self) -> Option<PoolInput> {
         self.settle();
+        if let Some(held_too) = self.again.take()
+            && let Some(input) = self.again(held_too)
+        {
+            return Some(input);
+        }
         loop {
             match self.phase {
                 Phase::Registers { queue, group } => {
