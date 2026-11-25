@@ -111,3 +111,21 @@ fn a_shortage_preempts_a_running_request_which_resumes_once_there_is_room() {
     });
     assert!(short, "its pages found no room");
 }
+
+/// A request alone whose decode outgrows the whole cache ends where the cache is full, with the
+/// finish reason `cache_capacity`, its tokens sent: its next step needs a block the whole cache
+/// lacks, and no other request or cached block can give way (`FinishReason::CacheCapacity`).
+#[test]
+fn a_request_that_outgrows_the_whole_cache_alone_ends_at_its_capacity() {
+    let mut harness = Deployment::tokens().kv_units(4).build();
+    let id = harness.submit(token(1, 6, 40));
+    harness.settle(200);
+
+    assert!(
+        harness.finished_with(id, FinishReason::CacheCapacity),
+        "{:?}",
+        harness.events(id)
+    );
+    let tokens = harness.tokens(id).len();
+    assert!((1..40).contains(&tokens), "{tokens}");
+}
