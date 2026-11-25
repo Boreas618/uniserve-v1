@@ -33,9 +33,10 @@ __device__ __forceinline__ int32_t warp_max_i32(int32_t v) {
 }
 
 // The draft group's cache slot of position `kv_pos` of a row whose table is `table`, or no slot:
-// a position past the table, an entry naming no unit, and an entry whose writable bit is clear
-// (`writable`, the base's bits of the same row: a shared block, or one committed or replicated)
-// write nothing, so a draft never writes a block the step may only read.
+// a position past the table, an entry naming no page (`kNoSlot`; an entry is a page's index in
+// the device arena at its alignment, and index 0 is a page like any other), and an entry whose
+// writable bit is clear (`writable`, the base's bits of the same row: a shared block, or one
+// committed or replicated) write nothing, so a draft never writes a block the step may only read.
 __device__ __forceinline__ uint32_t resolve_slot(
     const uint32_t* __restrict__ table,
     const uint32_t* __restrict__ writable,
@@ -51,11 +52,14 @@ __device__ __forceinline__ uint32_t resolve_slot(
   if (pg < 0 || pg >= max_pages) {
     return kNoSlot;
   }
-  const uint32_t unit = table[pg];
-  if (unit == 0u || writable[pg] == 0u) {
+  const uint32_t index = table[pg];
+  if (index == kNoSlot || writable[pg] == 0u) {
     return kNoSlot;
   }
-  return static_cast<uint32_t>(static_cast<int64_t>(unit) * page + off);
+  // The host sizes the arena so every page's slots lie below `kNoSlot`; one past them writes
+  // nothing.
+  const int64_t slot = static_cast<int64_t>(index) * page + off;
+  return slot < static_cast<int64_t>(kNoSlot) ? static_cast<uint32_t>(slot) : kNoSlot;
 }
 
 // The logits row of token `token` among the step's `count` logits rows, or -1 when the step

@@ -1,145 +1,130 @@
-//! The copies of a context's rows between blocks (`evoserve::context::CopyRowsBatch`): one CUDA
-//! launch moves the rows of up to [`VIEWS`] fields at once, each block a row's bytes in
-//! vectorized 16-byte words.
+//! The copies of an overwritten context's pages inside the device arena
+//! (`evoserve::context::CopyPages`): one Triton launch copies the pages of every layer field, each
+//! program one row's page of one field, or a chunk of it, in 32-bit words.
 
 use evoserve::compute::{self, Arg, Grid, Source, Value};
-use evoserve::context::{CopyRowsBatch, CopyRowsBatchArgs};
+use evoserve::context::{CopyPages, CopyPagesArgs};
 use evoserve::kernel::Kernel;
-use evoserve::tensor::{DType, Tensor};
+use evoserve::tensor::DType;
 use evoserve::{Error, Result, kernel_file, register};
 
-const COPY_ROWS: Source = Source::Cuda {
-    files: &[
-        kernel_file!("copy_rows_build.py", "sequence/rows/copy_rows_build.py"),
-        kernel_file!("copy_rows_cuda.cu", "sequence/rows/copy_rows_cuda.cu"),
-    ],
-    module: "copy_rows_build",
+use crate::triton::contiguous_strides;
+
+const COPY_PAGES: Source = Source::Triton {
+    files: &[kernel_file!("copy_pages.py", "sequence/rows/copy_pages.py")],
+    module: "copy_pages",
+    kernel: "copy_pages",
 };
 
-/// The views one launch copies the rows of: the program's pointer parameters.
-const VIEWS: usize = 32;
+/// The words one program copies: 64 KiB, so a 2 MiB state spreads over 32 programs.
+const CHUNK: usize = 16 * 1024;
 
-/// The most bytes one block of a row moves: a row is split over at most sixteen blocks.
-/// 64 KiB covers a 32 KiB page frame in one CTA (256 threads x 8 unrolled `uint4`s/thread),
-/// halving CTA launch count on recurrent-state verification copies.
-const BLOCK_BYTES: usize = 64 * 1024;
+/// The words one pass of a program copies.
+const TILE: usize = 1024;
 
 fn refused(reason: String) -> Error {
-    Error::new(format!("copy_rows_batch: {reason}"))
+    Error::new(format!("copy_pages: {reason}"))
 }
 
-/// The bytes of one row of `view`, a row-major `[rows, columns]` tensor.
-fn row_bytes(view: &Tensor) -> Result<usize> {
-    let (shape, strides) = (view.shape(), view.strides());
-    let [_, columns] = shape[..] else {
-        return Err(refused(format!("a view is [rows, columns], not {shape:?}")));
-    };
-    if strides[1] != 1 && columns > 1 || strides[0] != columns {
-        return Err(refused(format!(
-            "views are row-major; found strides {strides:?} over {shape:?}"
-        )));
+/// A pointer of the launch to elements of `name`, which the program reads unaligned.
+fn pointer(name: &'static str) -> Value {
+    Value::Type {
+        name,
+        aligned: false,
     }
-    Ok(columns * view.dtype().size())
 }
 
-/// The fewest rows any of `views`, row-major `[rows, columns]` tensors, holds.
-fn rows_of<'a>(views: impl Iterator<Item = &'a Tensor>) -> usize {
-    views.map(|view| view.shape()[0]).min().unwrap_or(0)
-}
+/// The launch type of a 64-bit integer argument.
+const INTEGER: Value = Value::Type {
+    name: "i64",
+    aligned: false,
+};
 
-/// `copy_rows_batch` on its CUDA program.
-struct CopyRowsCuda;
+/// `copy_pages` on its Triton program.
+struct CopyPagesTriton;
 
-impl Kernel<CopyRowsBatch> for CopyRowsCuda {
-    fn launch(&self, args: CopyRowsBatchArgs<'_>) -> Result<()> {
-        let Some(first) = args.destinations.first() else {
-            return Ok(());
+impl Kernel<CopyPages> for CopyPagesTriton {
+    fn launch(&self, args: CopyPagesArgs<'_>) -> Result<()> {
+        let [fields, rows] = args.into.shape()[..] else {
+            return Err(refused(format!(
+                "the receiving pages are {:?}, [fields, rows] expected",
+                args.into.shape()
+            )));
         };
-        let count = args.into.len();
-        for (name, indices) in [("destination", args.into), ("source", args.from)] {
-            if indices.shape() != [count] || indices.dtype() != DType::I32 {
+        let sources = match args.from.shape()[..] {
+            [held, sources] if held == fields => sources,
+            _ => {
                 return Err(refused(format!(
-                    "the {name} rows are {} {:?}, [{count}] i32 expected",
-                    indices.dtype().name(),
-                    indices.shape()
+                    "the source pages are {:?}, [{fields}, sources] expected",
+                    args.from.shape()
+                )));
+            }
+        };
+        let columns = [
+            ("receiving pages", args.into, DType::I64, vec![fields, rows]),
+            ("source pages", args.from, DType::I64, vec![fields, sources]),
+            ("picks", args.pick, DType::I32, vec![rows]),
+            ("page sizes", args.bytes, DType::I64, vec![fields]),
+        ];
+        for (name, tensor, dtype, shape) in columns {
+            let contiguous = tensor.strides() == contiguous_strides(&shape);
+            if tensor.dtype() != dtype || tensor.shape() != shape || !contiguous {
+                return Err(refused(format!(
+                    "the {name} are {} {:?}, contiguous {} {shape:?} expected",
+                    tensor.dtype().name(),
+                    tensor.shape(),
+                    dtype.name()
                 )));
             }
         }
-        if !args.sources.is_empty() && args.sources.len() != args.destinations.len() {
+        if args.arena.dtype() != DType::U8 || args.arena.shape().len() != 1 {
             return Err(refused(format!(
-                "{} sources for {} destinations",
-                args.sources.len(),
-                args.destinations.len()
+                "the arena is {} {:?}, [bytes] u8 expected",
+                args.arena.dtype().name(),
+                args.arena.shape()
             )));
         }
-        let width = row_bytes(first)?;
-        for view in args
-            .destinations
-            .iter()
-            .map(|view| &**view)
-            .chain(args.sources.iter().copied())
-        {
-            let bytes = row_bytes(view)?;
-            if bytes != width {
-                return Err(refused(format!(
-                    "a row of {bytes} bytes beside rows of {width}"
-                )));
-            }
-        }
-        if count == 0 || width == 0 {
+        if rows == 0 || fields == 0 || sources == 0 {
             return Ok(());
         }
 
-        // The rows every view of a side holds: the program copies no row an index names past
-        // them, whatever the indices, which the device computes.
-        let into_rows = rows_of(args.destinations.iter().map(|view| &**view));
-        let from_rows = match args.sources.is_empty() {
-            true => into_rows,
-            false => rows_of(args.sources.iter().copied()),
-        };
-
-        let blocks = width.div_ceil(BLOCK_BYTES).clamp(1, 16);
+        // The page sizes are on the device: each (row, field) takes `LANES` programs, which
+        // stride over the page's chunks whatever its size.
         let module = compute::module(
-            COPY_ROWS,
-            &[("KERNEL", Value::Text("evoserve_copy_rows_batch32_bytes"))],
+            COPY_PAGES,
+            &[
+                ("arena", pointer("*u8")),
+                ("into", pointer("*i64")),
+                ("source", pointer("*i64")),
+                ("pick", pointer("*i32")),
+                ("sizes", pointer("*i64")),
+                ("rows", INTEGER),
+                ("sources", INTEGER),
+                ("CHUNK", Value::from(CHUNK)),
+                ("TILE", Value::from(TILE)),
+                ("num_warps", Value::Integer(4)),
+            ],
         )?;
-
-        // A destination copies within itself when the call passes no sources.
-        let in_place = args.sources.is_empty();
-        let (mut destinations, sources) = (args.destinations, args.sources);
-        for start in (0..destinations.len()).step_by(VIEWS) {
-            let end = (start + VIEWS).min(destinations.len());
-            let views = end - start;
-            let mut arguments: Vec<Arg<'_>> = Vec::with_capacity(2 * VIEWS + 5);
-            // An absent view is a null pointer, which the program never dereferences.
-            arguments.extend(
-                destinations[start..end]
-                    .iter_mut()
-                    .map(|view| Arg::Write(view)),
-            );
-            arguments.extend((views..VIEWS).map(|_| Arg::from(0_u64)));
-            match in_place {
-                // A null source view reads its destination, which the launch passes once.
-                true => arguments.extend((0..VIEWS).map(|_| Arg::from(0_u64))),
-                false => {
-                    arguments.extend(sources[start..end].iter().map(|view| Arg::Read(view)));
-                    arguments.extend((views..VIEWS).map(|_| Arg::from(0_u64)));
-                }
-            }
-            arguments.push(Arg::Read(args.from));
-            arguments.push(Arg::Read(args.into));
-            arguments.push(Arg::from(count));
-            arguments.push(Arg::from(width));
-            arguments.push(Arg::from(views));
-            arguments.push(Arg::from(from_rows));
-            arguments.push(Arg::from(into_rows));
-            compute::launch(&module, Grid::new([count, blocks, views]), &mut arguments)?;
-        }
-        Ok(())
+        compute::launch(
+            &module,
+            Grid::new([rows, fields, LANES]),
+            &mut [
+                Arg::Write(args.arena),
+                Arg::Read(args.into),
+                Arg::Read(args.from),
+                Arg::Read(args.pick),
+                Arg::Read(args.bytes),
+                Arg::from(rows),
+                Arg::from(sources),
+            ],
+        )
     }
 }
 
-/// Registers the copies of a context's rows.
+/// The programs one row's page of one field spreads over: a 2 MiB page is one chunk each.
+const LANES: usize = 32;
+
+/// Registers the copies of a context's pages.
 pub(crate) fn register() {
-    register::kernel::<CopyRowsBatch>("", CopyRowsCuda);
+    register::kernel::<CopyPages>("", CopyPagesTriton);
 }

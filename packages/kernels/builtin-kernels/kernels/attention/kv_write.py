@@ -3,8 +3,8 @@
 One program writes one tile of one token's cache row into the page the scheduler
 assigned it, and raises the page's initialization flag on the tile that starts
 the row. A slot of ``-1`` writes nothing and initializes nothing, and neither
-does a slot past the layer's ``pages`` pages: the layers' planes lie one after
-another in one storage, so such a slot would write another layer's keys.
+does a slot past the cache's ``pages`` pages, which lies outside the device
+arena the cache is a view of.
 
 The cache may hold another dense type than the keys (BF16 keys into an FP16
 cache, FP32 keys into a BF16 one): each element is rounded once into the
@@ -27,6 +27,7 @@ from evoserve_kernels import dependent_launch
         "value_row_stride",
         "page",
         "pages",
+        "page_stride",
         "heads",
         "head_dim",
     ]
@@ -44,6 +45,7 @@ def _kv_write_kernel(
     value_row_stride,
     page,
     pages,
+    page_stride,
     heads,
     head_dim,
     TILE: tl.constexpr,
@@ -53,10 +55,13 @@ def _kv_write_kernel(
 
     ``key`` and ``value`` are ``[tokens, heads, head_dim]`` with token strides
     ``key_row_stride`` and ``value_row_stride`` (contiguous within each token's
-    ``heads · head_dim`` slice), the caches ``[pages, page, heads, head_dim]``,
-    ``slots`` the flat ``page · page_size + offset`` of each token (``-1`` skips
-    it) and the flags ``[pages, 1, 1, 1]`` u8, one byte per page. Grid:
-    ``[tokens, ceil(heads · head_dim / TILE), 1]``.
+    ``heads · head_dim`` slice), the caches ``[pages, page, heads, head_dim]``
+    with ``page_stride`` elements between two pages and each page's rows
+    contiguous: views of the device arena, where one page of a layer holds its
+    keys and then its values, so the two caches share the stride and differ
+    by the keys' part of a page. ``slots`` is the flat ``page · page_size +
+    offset`` of each token (``-1`` skips it) and the flags u8, one byte per
+    page. Grid: ``[tokens, ceil(heads · head_dim / TILE), 1]``.
     """
     dependent_launch.prologue(PDL)
 
@@ -75,9 +80,9 @@ def _kv_write_kernel(
 
     key_source = token * key_row_stride + columns
     value_source = token * value_row_stride + columns
-    # The page is a [page, heads, head_dim] block of the cache; the token's
-    # offset inside it picks the row.
-    target = (page_of * page + offset_of) * row + columns
+    # The page is a [page, heads, head_dim] block of the cache, `page_stride`
+    # elements from the one before; the token's offset inside it picks the row.
+    target = page_of * page_stride.to(tl.int64) + offset_of * row + columns
     # One rounding into the cache's element type, Triton's default for a
     # narrowing cast: to nearest even. A cast between two 16-bit types passes
     # through FP32, which holds both exactly, so the rounding is of the source

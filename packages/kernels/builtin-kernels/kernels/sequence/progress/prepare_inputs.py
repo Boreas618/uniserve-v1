@@ -9,23 +9,30 @@ them, and the rotary and sampling positions of the first (``logical``,
 step:
 
 - a row whose ids the host staged (a prompt chunk) takes them, a chain of
-  parents, the staged rotary positions and cache slots, and draws from the
-  row's staged draw position;
+  parents, the staged rotary positions, and draws from the row's staged draw
+  position;
 - any other row takes its slot's future tokens, each one's parent (``-1`` for
   the first) and the rotary and draw positions of the first plus the token's
   depth along the parents; a token past the slot's future tokens embeds id 0
   and continues the chain;
-- a token of a row on the device takes the cache position ``length + t`` and
-  its cache slot through the row's page table, where the entry's writable bit
-  (``writable``) is set: a position past the table, without a page, or whose
-  page a batch may not write takes no cache slot, and its row is refused
+- every token of a row takes the cache position ``length + t`` and, in each
+  layer of the context, its cache slot through that layer's page table where
+  the entry names a page and its writable bit (``writable``, one bit a block,
+  shared by the block's layers) is set: ``index · page_tokens + position %
+  page_tokens``, the entry being the page's index in the device arena at the
+  page's alignment. A position past the table, without a page, or whose page a
+  batch may not write takes no cache slot (``NONE``) in that layer; a token of
+  a row on the device that takes none in some layer refuses its row
   (``refused``), so the device writes no block the host's ledger does not give
-  the row to write; every token up to its row's count takes two draws of its
-  request's stream at its draw position: stage
-  0 chooses the token after it, stage 1 accepts a proposal there. A draw is
-  Philox4x32-10 at the counter ``[position, 0, stage, 0]`` under the request's
-  key, its first word's high 24 bits as a uniform in ``[0, 1)``: the base's
-  ``philox`` addressing, so a draw does not depend on the batch or the step;
+  the row to write. A staged token's entry the host has checked when it staged
+  the row, and one it may not write (a recomputed token of a shared block)
+  writes nothing without refusing the row;
+- every token up to its row's count takes two draws of its request's stream at
+  its draw position: stage 0 chooses the token after it, stage 1 accepts a
+  proposal there. A draw is Philox4x32-10 at the counter ``[position, 0, stage,
+  0]`` under the request's key, its first word's high 24 bits as a uniform in
+  ``[0, 1)``: the base's ``philox`` addressing, so a draw does not depend on
+  the batch or the step;
 - every token states the token after it (``following``, which a context
   whose entry at a position embeds the next token reads): for a staged token
   the next staged token of its row, for a staged row's last token the prompt
@@ -36,17 +43,29 @@ step:
   from;
 - a row's tokens past its count, up to its extent in the step's layout, are
   padding: id 0, no parent, position 0, no cache slot, draws 0, no following
-  token, draw position 0.
+  token, draw position 0;
+- every row states the pages of its recurrent state, one a layer field of the
+  overwritten context: its state table ``state_tables[r, f]`` holds, for field
+  ``f``, the live page in column 0 and in column ``k >= 1`` the page that keeps
+  the state after position ``k · page_tokens``, each as the page's index at the
+  field's alignment ``state_aligns[f]`` (``NONE`` for none). The row's live
+  pages go to ``state_pages[f, r]`` and, when the step crosses a page boundary
+  ``b`` in ``(length, length + count]`` whose column holds a page of every
+  field, the last such ``b`` goes to ``checkpoints[r]`` and its pages to
+  ``checkpoint_pages[f, r]``; ``checkpoints[r]`` is 0 and every checkpoint
+  page none otherwise. A page is stated as its byte offset in the arena,
+  ``index · align``, and ``NO_PAGE`` (-1 as an int64) for none.
 
 ``rows[r] = (slot, first, count, extent, draw, start)``: the row's slot (its
 row of the slot tables), its first token in the step, its tokens, the tokens it
 takes in the step's layout, and, for a staged row, the draw and cache positions
 of its first token; a row whose ``start`` is ``NONE`` continues at its slot's
 length. A row's ``length + count`` is the keys its last token sees.
-``tables[r]`` is row ``r``'s page table, the call's own, and ``writable[r]``
-its writable bits, nonzero where a batch may write the entry. ``refused[r]``
-is 1 when a token of row ``r`` that the device places would write an entry it
-may not, 0 otherwise; the host fails the row's call on it.
+``tables[l, r]`` is row ``r``'s page table in layer ``l``, the call's own, and
+``writable[r]`` its writable bits, nonzero where a batch may write the entry's
+block. ``refused[r]`` is 1 when a token of row ``r`` that the device places
+would write an entry it may not, 0 otherwise; the host fails the row's call on
+it.
 """
 
 import triton
@@ -54,11 +73,15 @@ import triton.language as tl
 from triton.language.random import philox_impl
 
 # The id of a token a row does not stage, of a future column that holds no
-# proposal, and of a cache slot no entry has.
+# proposal, of a cache slot no entry has, and of a table entry that names no
+# page.
 NONE = tl.constexpr(0xFFFFFFFF)
 
+# A page column's value that names no page: `u64::MAX`, read as an int64.
+NO_PAGE = tl.constexpr(-1)
+
 # The fields of a row of `rows`.
-FIELDS = tl.constexpr(8)
+FIELDS = tl.constexpr(6)
 
 
 @triton.jit
@@ -73,6 +96,77 @@ def _uniform(key0, key1, position, stage):
 
 
 @triton.jit
+def _state_pages(
+    row,
+    rows_count,
+    length,
+    count,
+    state_tables,
+    state_aligns,
+    checkpoints,
+    state_pages,
+    checkpoint_pages,
+    fields,
+    columns,
+    page_tokens: tl.constexpr,
+    FIELD_BLOCK: tl.constexpr,  # noqa: N803
+):
+    """Row ``row``'s live and checkpoint pages of every layer field.
+
+    ``state_tables`` is ``[rows, fields, columns]``: the table of row ``row``
+    and field ``f`` begins at ``(row · fields + f) · columns``. A boundary ``b``
+    is kept when ``length < b <= length + count``, its column ``b /
+    page_tokens`` lies inside the table and holds a page of every field: the
+    placement of a checkpoint is all or nothing, so a column some field lacks
+    is a checkpoint the step does not keep.
+    """
+    table = state_tables + row.to(tl.int64) * fields * columns
+    end = length + count
+
+    # The last boundary crossed, then each one below it down to the first past
+    # `length`; the highest whose column every field holds wins.
+    first_column = length // page_tokens + 1
+    last_column = tl.minimum(end // page_tokens, columns - 1)
+    kept = first_column * 0
+    for column in range(first_column, last_column + 1):
+        every = column >= 0
+        for start in range(0, fields, FIELD_BLOCK):
+            f = start + tl.arange(0, FIELD_BLOCK)
+            inside = f < fields
+            entry = tl.load(
+                table + f.to(tl.int64) * columns + column,
+                mask=inside,
+                other=0,
+            )
+            missing = inside & (entry == NONE)
+            every = every & (tl.max(missing.to(tl.int32), axis=0) == 0)
+        kept = tl.where(every, column, kept)
+
+    checkpoint = kept * page_tokens
+    tl.store(checkpoints + row, checkpoint.to(tl.uint32))
+
+    # Each field's live page (column 0) and the kept checkpoint's page, as
+    # byte offsets: `index · align` in int64, `NO_PAGE` for none.
+    for start in range(0, fields, FIELD_BLOCK):
+        f = start + tl.arange(0, FIELD_BLOCK)
+        inside = f < fields
+        align = tl.load(state_aligns + f, mask=inside, other=0).to(tl.int64)
+        live = tl.load(
+            table + f.to(tl.int64) * columns, mask=inside, other=NONE
+        )
+        held = tl.load(
+            table + f.to(tl.int64) * columns + kept,
+            mask=inside & (kept > 0),
+            other=NONE,
+        )
+        live_page = tl.where(live == NONE, NO_PAGE, live.to(tl.int64) * align)
+        held_page = tl.where(held == NONE, NO_PAGE, held.to(tl.int64) * align)
+        at = f.to(tl.int64) * rows_count + row
+        tl.store(state_pages + at, live_page, mask=inside)
+        tl.store(checkpoint_pages + at, held_page, mask=inside)
+
+
+@triton.jit
 def prepare_inputs(
     lengths,  # *i32 [slots]
     future,  # *u32 [slots, width]
@@ -82,41 +176,43 @@ def prepare_inputs(
     rows,  # *u32 [rows, FIELDS]
     staged,  # *u32 [tokens]
     staged_positions,  # *i32 [tokens]
-    staged_slots,  # *u32 [tokens]
-    tables,  # *u32 [rows, pages]
+    tables,  # *u32 [layers, rows, pages]
     writable,  # *u32 [rows, pages]
     seeds,  # *u32 [rows, 2]
-    state_tables,  # *u32 [rows, state_pages]
+    state_tables,  # *u32 [rows, fields, columns]
+    state_aligns,  # *u32 [fields]
     staged_following,  # *u32 [rows]
     ids,  # *u32 [tokens]
     parents,  # *i32 [tokens]
     positions,  # *i32 [tokens]
-    slots,  # *u32 [tokens]
+    slots,  # *u32 [layers, tokens]
     draws,  # *f32 [2, tokens]
     seq_lens,  # *u32 [rows]
     checkpoints,  # *u32 [rows]
-    checkpoint_blocks,  # *u32 [rows]
+    state_pages,  # *i64 [fields, rows]
+    checkpoint_pages,  # *i64 [fields, rows]
     refused,  # *u32 [rows]
     following,  # *u32 [tokens]
     drawn,  # *i32 [tokens]
-    tokens,  # the step's tokens: the stride between two stages of `draws`
+    tokens,  # the step's tokens: the stride of `draws` and of `slots`
+    layers,  # the layers of `tables` and `slots`
     pages,  # columns per row of `tables`
-    state_pages,  # columns per row of `state_tables`
-    state_page,  # tokens per state checkpoint page (0: no device checkpoints)
+    fields,  # the layer fields of `state_tables`
+    columns,  # columns per field of `state_tables`
     width: tl.constexpr,
     page_tokens: tl.constexpr,
     block: tl.constexpr,
+    FIELD_BLOCK: tl.constexpr,  # noqa: N803
 ):
     row = tl.program_id(0)
-    fields = rows + row * FIELDS
-    slot = tl.load(fields).to(tl.int64)
-    first = tl.load(fields + 1).to(tl.int64)
-    count = tl.load(fields + 2).to(tl.int32)
-    extent = tl.load(fields + 3).to(tl.int32)
-    staged_draw = tl.load(fields + 4).to(tl.int64)
-    staged_start = tl.load(fields + 5)
-    state_flags = tl.load(fields + 6)
-    state_interval = tl.load(fields + 7).to(tl.int32)
+    rows_count = tl.num_programs(0)
+    fields_of_row = rows + row * FIELDS
+    slot = tl.load(fields_of_row).to(tl.int64)
+    first = tl.load(fields_of_row + 1).to(tl.int64)
+    count = tl.load(fields_of_row + 2).to(tl.int32)
+    extent = tl.load(fields_of_row + 3).to(tl.int32)
+    staged_draw = tl.load(fields_of_row + 4).to(tl.int64)
+    staged_start = tl.load(fields_of_row + 5)
     key0 = tl.load(seeds + row * 2)
     key1 = tl.load(seeds + row * 2 + 1)
     length = tl.where(
@@ -127,6 +223,8 @@ def prepare_inputs(
     rotary_base = tl.load(logical + slot)
     draw_base = tl.load(sampling + slot).to(tl.int64)
     future_row = slot * width
+    # Row `row`'s table of layer `l` begins at `(l · rows + row) · pages`.
+    layer_stride = rows_count.to(tl.int64) * pages
     table = tables + row.to(tl.int64) * pages
     allowed_row = writable + row.to(tl.int64) * pages
     # The prompt token after a staged row's last, `NONE` for a row that ends
@@ -136,38 +234,21 @@ def prepare_inputs(
     end_pos = length + count
     tl.store(seq_lens + row, end_pos.to(tl.uint32))
 
-    # Recurrent-state checkpoint calculation directly on the device from
-    # `length` and `state_tables`.
-    has_state_page = state_page > 0
-    state_page_i32 = state_page.to(tl.int32)
-    safe_state_page = tl.where(has_state_page, state_page_i32, 1)
-    boundary = (end_pos // safe_state_page) * safe_state_page
-    keep_every = (state_flags & 1) != 0
-    keep_exact = (state_flags & 2) != 0
-    safe_interval = tl.where(state_interval > 0, state_interval, 1)
-    interval_hit = (state_interval == 0) | ((boundary % safe_interval) == 0)
-    cp = tl.where(
-        has_state_page
-        & (count > 0)
-        & (boundary > length)
-        & (keep_every | interval_hit),
-        boundary,
-        0,
+    _state_pages(
+        row,
+        rows_count,
+        length,
+        count,
+        state_tables,
+        state_aligns,
+        checkpoints,
+        state_pages,
+        checkpoint_pages,
+        fields,
+        columns,
+        page_tokens,
+        FIELD_BLOCK,
     )
-    cp = tl.where(
-        has_state_page & (count > 0) & (cp == 0) & keep_exact, end_pos, cp
-    )
-    safe_cp = tl.maximum(cp, 1)
-    state_idx = ((safe_cp - 1) // safe_state_page).to(tl.int64)
-    state_table = state_tables + row.to(tl.int64) * state_pages
-    cb = tl.load(
-        state_table + state_idx,
-        mask=has_state_page & (cp > 0) & (state_idx < state_pages),
-        other=NONE,
-    )
-    cp = tl.where(cb != NONE, cp, 0)
-    tl.store(checkpoints + row, cp.to(tl.uint32))
-    tl.store(checkpoint_blocks + row, cb.to(tl.uint32))
 
     # Whether a token the device places names an entry it may not write.
     denied_any = tl.zeros([block], dtype=tl.int32)
@@ -227,29 +308,33 @@ def prepare_inputs(
             draw_base + depth.to(tl.int64),
         )
 
-        # The cache slot of the token's entry: its page's unit, through the
-        # row's page table, and its offset in the page, for an entry whose
-        # writable bit is set. Any other token the device places writes nothing
-        # and refuses its row: a page past the table, a page without a unit, a
-        # page a batch may not write (a shared block).
+        # The cache slot of the token's entry in each layer: its page's index,
+        # through the layer's page table, and its offset in the page, for an
+        # entry that names a page and whose writable bit is set. Any other
+        # token the device places writes nothing and refuses its row: a page
+        # past the table, an entry without a page, a page a batch may not
+        # write (a shared block). A staged token that may not write is a
+        # recomputed one: it writes nothing and refuses nothing.
         cache = length + t
         page = (cache // page_tokens).to(tl.int64)
+        within = (cache % page_tokens).to(tl.int64)
         in_table = real & (page < pages)
-        unit = tl.load(table + page, mask=in_table, other=0)
-        unit = unit.to(tl.int64)
         allowed = tl.load(allowed_row + page, mask=in_table, other=0)
-        writes = (unit != 0) & (allowed != 0)
-        entry = tl.where(
-            writes,
-            unit * page_tokens + (cache % page_tokens).to(tl.int64),
-            NONE,
-        )
-        held_slot = tl.load(
-            staged_slots + at, mask=real & is_staged, other=NONE
-        )
-        entry = tl.where(is_staged, held_slot.to(tl.int64), entry)
-        denied = real & (held == NONE) & (~writes)
-        denied_any = tl.maximum(denied_any, denied.to(tl.int32))
+        for layer in range(layers):
+            index = tl.load(
+                table + layer * layer_stride + page, mask=in_table, other=NONE
+            ).to(tl.int64)
+            entry = index * page_tokens + within
+            # A slot is a u32 below `NONE`; the host sizes the arena so every
+            # page's slots are, and an entry past them writes nothing.
+            writes = (index != NONE) & (allowed != 0) & (entry < NONE)
+            tl.store(
+                slots + layer * tokens + at,
+                tl.where(writes, entry, NONE).to(tl.uint32),
+                mask=inside,
+            )
+            denied = real & (~is_staged) & (~writes)
+            denied_any = tl.maximum(denied_any, denied.to(tl.int32))
 
         # The token after each token: a staged token's next staged token
         # within the row, the row's last the prompt token after the chunk; a
@@ -269,9 +354,6 @@ def prepare_inputs(
         )
         tl.store(
             positions + at, tl.where(real, rotary, 0).to(tl.int32), mask=inside
-        )
-        tl.store(
-            slots + at, tl.where(real, entry, NONE).to(tl.uint32), mask=inside
         )
         tl.store(draws + at, tl.where(real, sample, 0.0), mask=inside)
         tl.store(draws + tokens + at, tl.where(real, accept, 0.0), mask=inside)
