@@ -343,7 +343,8 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
     let kv = regions[0];
 
     // Once admission opened, a successor epoch of the layout finds the region holding every unit
-    // past the padding unit, over the segments the start's rank created and its head granted.
+    // past those it reserves (an arena reserves none), over the segments the start's rank created
+    // and its head granted.
     open_admission(&engine);
     let mut successor = launch.clone();
     successor.epoch = 2;
@@ -353,7 +354,10 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
     let _pairs = next.open(next_open).unwrap();
     let (_, next_opened) = next.session().unwrap();
     let limit = open.regions[kv].limit;
-    assert_eq!(next_opened.regions[kv], (opened.regions[kv].0, limit - 1));
+    assert_eq!(
+        next_opened.regions[kv],
+        (opened.regions[kv].0, limit - open.regions[kv].reserved)
+    );
     let units: u32 = next_opened.segments[kv]
         .iter()
         .map(|(_, _, units)| units)
