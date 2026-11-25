@@ -127,7 +127,9 @@ def _state_pages(
     # `length`; the highest whose column every field holds wins.
     first_column = length // page_tokens + 1
     last_column = tl.minimum(end // page_tokens, columns - 1)
-    kept = first_column * 0
+    # The kept column in int64 whatever the arguments' widths: the loop's bounds take the
+    # widest of `length`, `count` and `columns`, which Triton specializes by their values.
+    kept = first_column.to(tl.int64) * 0
     for column in range(first_column, last_column + 1):
         every = column >= 0
         for start in range(0, fields, FIELD_BLOCK):
@@ -140,7 +142,7 @@ def _state_pages(
             )
             missing = inside & (entry == NONE)
             every = every & (tl.max(missing.to(tl.int32), axis=0) == 0)
-        kept = tl.where(every, column, kept)
+        kept = tl.where(every, column.to(tl.int64), kept)
 
     checkpoint = kept * page_tokens
     tl.store(checkpoints + row, checkpoint.to(tl.uint32))
