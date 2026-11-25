@@ -888,6 +888,27 @@ fn a_session_admitted_after_the_lessee_closed_is_granted_the_lease() {
     assert_eq!(placed(fixture.response(id)), [2]);
 }
 
+/// A session that maps an arena keeps its ledger when the lessee's session closes holding no
+/// page there (a lost engine whose blocks were all given up): it takes the lease, and its
+/// allocator places its steps from then on.
+#[test]
+fn a_ledger_stays_while_a_session_that_maps_its_arena_is_open() {
+    let mut fixture = paged_fixture();
+    admit_beside(&mut fixture, 2, 2).unwrap();
+    let survivor = (2, 0);
+    let attach = Request::Attach {
+        owner: OwnerId(1),
+        group: GroupId(0),
+    };
+    fixture.submit(survivor, attach);
+    fixture.pool.close(SERVING);
+    fixture.checked();
+
+    fixture.lease(survivor);
+    let id = fixture.submit(survivor, grow_of(&fixture, 2, 1, 1));
+    assert_eq!(placed(fixture.response(id)), [1]);
+}
+
 /// A move the serving queue pair's allocator named before the lease passed is carried out by the
 /// serving workers, whose tables name the page: a pool resumed from its image (a Storage Server
 /// passing itself on) holds the move's token for them, not for the new lessee, and their end of
