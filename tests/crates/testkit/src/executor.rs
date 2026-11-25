@@ -35,7 +35,11 @@
 //!   with the stamp of every group that applied it; a `Finish` with the stamp of the group that
 //!   ran or gave up its copy;
 //! - a token row writes cache positions, and a checkpoint row keeps state, only in blocks its
-//!   slot holds writable.
+//!   slot holds writable;
+//! - a token row reads every earlier position of a class whose whole history it attends
+//!   ([`FakeExecutor::with_history`]) only through entries its slot holds, as a rank reads a
+//!   row's keys through its slot's table (`engine::runner::step::wiring`'s `history`): a missing
+//!   entry there reads pages that hold another block's values.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -115,6 +119,8 @@ struct State {
     cache: Vec<(u8, u32)>,
     /// The class of recurrent-state blocks, with its block's tokens.
     checkpoints: Option<(u8, u32)>,
+    /// The classes whose every earlier position a token row reads, each with its block's tokens.
+    history: Vec<(u8, u32)>,
 
     end: Option<EndOfText>,
     /// The one token every call samples in place of its draw's.
@@ -153,6 +159,7 @@ impl FakeExecutor {
                 .collect(),
             cache,
             checkpoints: None,
+            history: Vec::new(),
             end: None,
             token: None,
             text_len: None,
@@ -182,6 +189,14 @@ impl FakeExecutor {
     #[must_use]
     pub fn with_checkpoints(self, class: u8, tokens: u32) -> Self {
         self.lock().checkpoints = Some((class, tokens));
+        self
+    }
+
+    /// A token row reads every position before its first of each class of `classes`, each with
+    /// its block's tokens: the classes of a full-history attention, which no window bounds.
+    #[must_use]
+    pub fn with_history(self, classes: Vec<(u8, u32)>) -> Self {
+        self.lock().history = classes;
         self
     }
 
@@ -531,6 +546,44 @@ impl State {
         breaches
     }
 
+    /// The breaches of A1's reading side in `batch`: a token row whose earlier positions of a
+    /// full-history class lie in a block its slot holds no entry for. A rank reads those keys
+    /// through the slot's table at launch, so the entries must be there when the batch is
+    /// submitted.
+    fn unheld(&self, batch: &Batch) -> Vec<String> {
+        let Some(tables) = self.groups.get(&batch.group) else {
+            return Vec::new();
+        };
+        let rows = &batch.columns.rows;
+
+        let mut breaches = Vec::new();
+        for call in &rows.calls {
+            // The call's first cache position: every position before it is history it reads.
+            let first = (offset(rows, call.rows.start)..offset(rows, call.rows.end))
+                .filter_map(|token| rows.cache_positions.get(token))
+                .filter_map(|position| u32::try_from(*position).ok())
+                .min();
+            let Some(first) = first.filter(|first| *first > 0) else {
+                continue;
+            };
+            for &(class, tokens) in &self.history {
+                let blocks = first.div_ceil(tokens.max(1));
+                let missing = (0..blocks)
+                    .find(|block| !tables.entries.contains_key(&(call.slot, class, *block)));
+                if let Some(block) = missing {
+                    breaches.push(format!(
+                        "batch {} reads position {} of slot {} in block {block} of class \
+                         {class}, which the slot holds no entry for",
+                        batch.id.0,
+                        block * tokens,
+                        call.slot
+                    ));
+                }
+            }
+        }
+        breaches
+    }
+
     /// A completion of the pool that responds to no request: a `Move` repoints every entry that
     /// names its page to its destination and returns `Moved` with the group's stamp; a `Freed`
     /// states pages no entry may name any more.
@@ -677,6 +730,8 @@ impl Executor for FakeExecutor {
     fn submit(&self, batch: Batch) {
         let mut state = self.lock();
         let breaches = state.unwritable(&batch);
+        state.violations.extend(breaches);
+        let breaches = state.unheld(&batch);
         state.violations.extend(breaches);
         state.submitted.push(batch.clone());
 

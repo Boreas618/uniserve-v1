@@ -297,7 +297,7 @@ impl Deployment {
         let ids: Vec<GroupId> = (0..self.groups.len()).map(group_id).collect();
 
         let (inbox, messages) = unbounded();
-        let fake = FakeExecutor::new(&ids, self.written(), inbox);
+        let fake = FakeExecutor::new(&ids, self.written(), inbox).with_history(self.history());
         let fake = match self.class_of(|kind| kind.is_overwrite()) {
             Some(class) => fake.with_checkpoints(class, BLOCK),
             None => fake,
@@ -508,6 +508,14 @@ impl Deployment {
         let classes = (0..).zip(&self.cache);
         let written = classes.filter(|(_, (kind, _))| !kind.is_overwrite());
         written.map(|(class, (_, block))| (class, *block)).collect()
+    }
+
+    /// The classes whose every earlier position a token row reads: the full-history appended
+    /// ones, each with its block's tokens.
+    fn history(&self) -> Vec<(u8, u32)> {
+        let classes = (0..).zip(&self.cache);
+        let full = classes.filter(|(_, (kind, _))| kind.is_full_history());
+        full.map(|(class, (_, block))| (class, *block)).collect()
     }
 
     /// The class of the first cache group of a kind.

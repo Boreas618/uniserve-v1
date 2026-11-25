@@ -94,6 +94,10 @@ pub(super) struct Entry {
     /// The runs of shared blocks its maps named that wait for their keys' commits: it forms no
     /// step until they are pinned.
     pub(super) pins: u32,
+    /// Its `Pin`s submitted whose answers have not been read: the executor's tables do not hold
+    /// the blocks they map yet (a commit's map has released its own pages there), so no batch
+    /// of it reaches the executor until they are read ([`super::Scheduler::submit_queued`]).
+    pub(super) unanswered: u32,
 }
 
 impl Entry {
@@ -145,6 +149,7 @@ impl Entry {
             moving: false,
             generated: Vec::new(),
             pins: 0,
+            unanswered: 0,
         }
     }
 
