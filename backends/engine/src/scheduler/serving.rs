@@ -736,12 +736,26 @@ impl Scheduler {
             None => None,
         };
         let home = self.homes.get(&id).copied().unwrap_or(0);
+        // A request that resumed (a handoff's import, or a continuation whose admission found
+        // its blocks) with every position but its last sampled token computed, and that has made
+        // no call here, feeds that token to a decode as the engine that sampled it would have:
+        // the same numerical path, not a one-token ingest of the prompt kernels, whose other
+        // rounding changes every later token's logits. A speculating group still ingests it:
+        // the call that ends a prompt proposes the drafts its first verification reads.
+        let resumed = drafts == 0
+            && view.in_flight == 0
+            && view.computed.saturating_add(1) == view.prompt
+            && self.cache.get(&id).is_some_and(|entry| {
+                !entry.input.generated_token_ids.is_empty() && !entry.seen
+            });
         let capacity = &self.groups.get(home)?.capacity;
         // The group's batch function of a step of the request now: its ingest function while
         // prompt positions are left, then its verification when the deployment drafts, else
         // its progress function.
         let step = || {
-            if issued < view.prompt {
+            if resumed {
+                capacity.progress_function()
+            } else if issued < view.prompt {
                 capacity.ingest_function()
             } else if drafts > 0 {
                 capacity
@@ -757,12 +771,15 @@ impl Scheduler {
             // one of the group's own batch functions.
             Some(Some(forward)) => {
                 let named = forward.function();
-                let function = if capacity.is_ingest(named) || capacity.is_progress(named) {
+                let function = if resumed {
+                    step()?
+                } else if capacity.is_ingest(named) || capacity.is_progress(named) {
                     named
                 } else {
                     step()?
                 };
-                Some((function.to_owned(), forward.positions()))
+                let positions = if resumed { 1 } else { forward.positions() };
+                Some((function.to_owned(), positions))
             }
             Some(None) => return None,
             None if issued < view.prompt => {
