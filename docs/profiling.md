@@ -231,6 +231,8 @@ target/release/evoserve-profile trace "$CAPTURE.sqlite"
 target/release/evoserve-profile trace "$CAPTURE.sqlite" --json
 ```
 
+The capture holds the daemon, its engines and the processes they start, except the toolchain children: the confined `cargo` builds of the deployment's modules and the kernels' compile jobs (`backends/compile/src/child.rs`) start without the injection Nsight Systems hands down (`LD_PRELOAD` entries of its target directory, `CUDA_INJECTION64_PATH`, and the `NSYS_` and `QUADD_` variables). Their confinement keeps them from the profiler's agent, so an injected child would fail as it starts; they run no device work the capture is for.
+
 The reader uses the Nsight Systems 2025.4 SQLite export schema. It opens the file read-only. `--scope PREFIX` selects synchronous NVTX ranges by name, defaulting to `evoserve.`; repeated `--rule NAME` options select individual rules. Hints do not cause a failing exit status. Invalid inputs or unreadable exports do.
 
 | Rule | Execution expectation | Evidence and interpretation |
