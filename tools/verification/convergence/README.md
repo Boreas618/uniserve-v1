@@ -1,6 +1,6 @@
 # Configuration convergence's model
 
-The model of how a deployment moves to its next package while it serves (`specs/updates.md`, `specs/configuration.md` §8): applying a package over several nodes, an update in its forms (a generation inside the serving engines, switched bucket by bucket; a program swapped in place on every replica; an epoch started beside the serving one per replica, which then drains; a recovery that starts closed replicas again at a new epoch), its trial, commit and rollback, the retention of closed epochs' weights, role switches, and the revisions of the deployment's state directory, each a stored package, under a leader that may crash. Nothing here needs a device.
+The model of how a deployment moves to its next package while it serves ([Updates](../../../docs/admin.md#updates), [Revisions](../../../docs/configuration.md#revisions)): applying a package over several nodes, an update in its forms (a generation inside the serving engines, switched bucket by bucket; a program swapped in place on every replica; an epoch started beside the serving one per replica, which then drains; a recovery that starts closed replicas again at a new epoch), its trial, commit and rollback, the retention of closed epochs' weights, role switches, and the revisions of the deployment's state directory, each a stored package, under a leader that may crash. Nothing here needs a device.
 
 ## Layout
 

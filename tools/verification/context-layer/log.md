@@ -43,7 +43,7 @@ Each entry is written before the run it names and is not edited afterwards; the 
 - **Scope:**
   1. Unbounded TLAPS safety proof of `Contexts.tla` across all 5 proof modules (`ContextProof`, `ContextStep1`, `ContextStep2`, `ContextStep3`, `ContextStep`) covering `Coherent`, `Retained`, `Keyed`, `Snapshotted`, `Isolated`, `Bounded`, `HandoffKeeps`, and `FaultKeeps` under `Assumptions == Design /\ Sizes`.
   2. Full TLC suite regression check (`design` + `hazards` + `witnesses`, 31 checks) after rewriting `Contexts.tla` set comprehensions for TLAPS compatibility.
-  3. Unbounded pure-Rust Verus proof in `verus/contexts.rs` (`#![forbid(unsafe_code)]`, `RequestState::{Waiting, Running, Done}` with zero `Phase` identifiers per `specs/core.md` §1/§9) aligned 1:1 with `Contexts.tla` across all 11 operations (`new`, `add_request`, `admit`, `pick`, `forward`, `commit`, `preempt`, `reclaim`, `replace`, `fault`, `move_group`).
+  3. Unbounded pure-Rust Verus proof in `verus/contexts.rs` (`#![forbid(unsafe_code)]`, `RequestState::{Waiting, Running, Done}` with zero `Phase` identifiers) aligned 1:1 with `Contexts.tla` across all 11 operations (`new`, `add_request`, `admit`, `pick`, `forward`, `commit`, `preempt`, `reclaim`, `replace`, `fault`, `move_group`).
 - **Commands:**
   - TLAPS: `TLAPS_THREADS=8 tools/verification/context-layer/scripts/prove.sh`
   - TLC: `TLC_WORKERS=12 TLC_HEAP=24g tools/verification/context-layer/scripts/suite.sh design` and `TLC_WORKERS=12 TLC_HEAP=24g tools/verification/context-layer/scripts/suite.sh hazards witnesses`
