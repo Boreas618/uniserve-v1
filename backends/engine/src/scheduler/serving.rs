@@ -140,7 +140,11 @@ impl Scheduler {
             self.behind_warm_up.push((input, window));
             return;
         }
-        let proto::request::Request::Generation(request) = input;
+        // Every kind of request the daemon routes is matched here: a kind the driver serves no
+        // path for (a media request, until its driver lands) is refused with its reason.
+        let request = match input {
+            proto::request::Request::Generation(request) => request,
+        };
         let mut entry = Entry::new(*request, self.epoch, Instant::now(), window.get(), warm_up);
         let refusal = if let Some(drain) = &self.draining {
             // A drain admits nothing: the request continues elsewhere, having computed nothing.
