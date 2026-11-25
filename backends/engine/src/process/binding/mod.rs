@@ -241,11 +241,13 @@ pub(crate) struct Rank {
     /// The graphs part of the rank's standing update room: the device bytes the instantiations
     /// of every graph its runners serve take (`Graphs::update_bytes`), measured once the start
     /// instantiated them. A generation update that keeps the runners' shapes instantiates its
-    /// graphs beside the serving ones in it. The rank's process reserves it in its GPU's quota
-    /// beside what it holds, so the KV cache never grows into it and an update finds it
-    /// without giving back a segment ([`Self::update_rooms`]). The room's other part, the
-    /// rehearsal region, is device memory the process holds from the worker's start
-    /// (`Graphs::rehearsal`), which the measurement of the process counts.
+    /// graphs beside the serving ones in it. The driver holds it from the warm-up on, which
+    /// instantiates every graph a second time and releases the copies, whose memory the driver
+    /// keeps for later instantiations (`Graphs::instantiate`): the measurement of the process
+    /// counts it, so the KV cache never grows into it and an update finds it without giving
+    /// back a segment ([`Self::update_rooms`]). The room's other part, the rehearsal region, is
+    /// device memory the process holds from the worker's start (`Graphs::rehearsal`), which the
+    /// measurement counts too.
     pub update_reserve: u64,
     /// How the rank loads its model.
     pub model: Arc<dyn ModelLoad>,
@@ -1085,12 +1087,12 @@ impl WeightBinding {
     }
 
     /// The pools of this process's ranks on each of their devices, with the bytes of those
-    /// ranks' communicators that NVML attributes to no process, their process-owned writable
+    /// ranks' communicators that NVML attributes to no process and their process-owned writable
     /// tables (which `Storage::retainable` includes in `platform::created_bytes` even though they
-    /// are not published to the Storage Server) and their standing update rooms' graphs part
-    /// (`Rank::update_reserve`), which the process reserves before an update instantiates into
-    /// it: what every measurement of the process on the device takes out of NVML's figure and
-    /// adds back to it ([`measure`]).
+    /// are not published to the Storage Server): what every measurement of the process on the
+    /// device takes out of NVML's figure and adds back to it ([`measure`]). The standing update
+    /// rooms' graphs part (`Rank::update_reserve`) is in NVML's figure already: the driver holds
+    /// it from the warm-up on (`Graphs::instantiate`).
     fn device_pools(&self) -> BTreeMap<DeviceId, DevicePools> {
         let mut devices: BTreeMap<DeviceId, DevicePools> = BTreeMap::new();
         for rank in &self.ranks {
@@ -1099,8 +1101,7 @@ impl WeightBinding {
             pools.push(Arc::clone(&rank.graphs));
             *unattributed = unattributed
                 .saturating_add(rank.unattributed)
-                .saturating_add(rank.weights.table_bytes())
-                .saturating_add(rank.update_reserve);
+                .saturating_add(rank.weights.table_bytes());
         }
         devices
     }

@@ -942,6 +942,25 @@ impl Graphs {
                 Self::refresh_executable(device, executable, &mut graph.costs)?;
             }
         }
+
+        // A second executable of every graph, held together and then destroyed: the driver
+        // keeps the memory of a destroyed executable for its next instantiations, so the
+        // graphs a generation instantiates beside serving take memory the driver holds already
+        // rather than allocating it while the serving thread issues, which held the serving
+        // thread's driver calls for 75 to 1,160 ms in a process's first preparation. The memory
+        // is the standing update room's graphs part, which the measurement of the process then
+        // counts (`process::binding::Rank::update_reserve`).
+        let copies = state
+            .graphs
+            .values()
+            .filter_map(|graph| graph.executable.as_ref())
+            .map(|executable| {
+                let mut copy = executable.clone_templates()?;
+                copy.instantiate()?;
+                Ok(copy)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        drop(copies);
         Ok(())
     }
 
