@@ -23,6 +23,9 @@ use crate::worker::{Error, Result};
 /// [`Upstream`] materializes it into a typed [`OperatedReply`] before framing [`FromPeer`].
 pub type Operate = Box<dyn FnMut(DataOperation) -> std::result::Result<Vec<u8>, String> + Send>;
 
+/// A data plane's operation, with the number of the request that carried it.
+type Operation = (u64, DataOperation);
+
 /// Expected [`OperatedReply`] variant for a [`DataOperation`], recorded before dispatching the
 /// operation so the handler's bytes decode directly into the typed wire enum.
 #[derive(Clone, Copy)]
@@ -148,13 +151,16 @@ impl Upstream {
     /// ranks, running each data plane's operation with `operate`; a close of the connection
     /// marks `liveness` lost, and the scheduler node's orderly close marks it closed.
     ///
-    /// Four threads: the link, which owns the connection and hands every job to the ranks in
+    /// Five threads: the link, which owns the connection and hands every job to the ranks in
     /// the order it arrived; the responder, which waits for each job in that order (each worker
     /// takes its jobs in that order) and gives its response to the link, with the group's ended
     /// sequence as this process knows it then; the readiness responder, which waits in the same
     /// way for each question whether a generation's buckets are ready
-    /// ([`MainProcessRequest::Ready`]), which no job's response waits behind; and the operations
-    /// thread, which runs the data plane's operations one at a time in the order they arrived.
+    /// ([`MainProcessRequest::Ready`]), which no job's response waits behind; the shadow
+    /// responder, which waits so for each shadow batch ([`MainProcessRequest::Shadow`]), whose
+    /// paired forward the ranks' shadow threads compute beside the jobs after it; and the
+    /// operations thread, which runs the data plane's operations one at a time in the order
+    /// they arrived.
     ///
     /// # Errors
     ///
@@ -168,6 +174,7 @@ impl Upstream {
         let (responses, responded) = crossbeam_channel::unbounded::<FromPeer>();
         let (waiting, awaited) = crossbeam_channel::unbounded::<Awaited>();
         let (readying, readiness) = crossbeam_channel::unbounded::<Awaited>();
+        let (shadowing, shadowed) = crossbeam_channel::unbounded::<Awaited>();
         let (operations, operating) = crossbeam_channel::unbounded::<(u64, DataOperation)>();
         let closing = Arc::new(AtomicBool::new(false));
         let wake = channel.wake();
@@ -181,6 +188,12 @@ impl Upstream {
         let readiness = respond(
             "peer-readiness",
             readiness,
+            (responses.clone(), wake.clone()),
+            Arc::clone(&route),
+        )?;
+        let shadows = respond(
+            "peer-shadows",
+            shadowed,
             (responses.clone(), wake.clone()),
             Arc::clone(&route),
         )?;
@@ -218,7 +231,7 @@ impl Upstream {
                     upstream_link(
                         channel,
                         route.as_ref(),
-                        (&waiting, &readying, &operations),
+                        (&waiting, &readying, &shadowing, &operations),
                         &responded,
                         &liveness,
                         &closing,
@@ -231,7 +244,7 @@ impl Upstream {
             closing,
             wake,
             link: Mutex::new(Some(link)),
-            threads: Mutex::new(vec![responder, readiness, operator]),
+            threads: Mutex::new(vec![responder, readiness, shadows, operator]),
             held: Mutex::new(None),
         })
     }
@@ -326,10 +339,11 @@ fn respond(
 fn upstream_link(
     mut channel: Connection,
     route: &Route,
-    (waiting, readying, operations): (
+    (waiting, readying, shadowing, operations): (
         &Sender<Awaited>,
         &Sender<Awaited>,
-        &Sender<(u64, DataOperation)>,
+        &Sender<Awaited>,
+        &Sender<Operation>,
     ),
     responded: &Receiver<FromPeer>,
     liveness: &Liveness,
@@ -370,7 +384,19 @@ fn upstream_link(
                     batch,
                 } => (Some(batch.group), route.run(sequence, *batch, pass, false)),
                 MainProcessRequest::Shadow { sequence, batch } => {
-                    (Some(batch.group), route.run(sequence, *batch, false, true))
+                    // Its response waits for its paired forward, which the shadow thread
+                    // computes beside the jobs after it: never in the jobs' order.
+                    let group = batch.group;
+                    match route.run(sequence, *batch, false, true) {
+                        Ok(submission) => {
+                            if shadowing.send((id, Some(group), submission)).is_err() {
+                                failed = Some("the peer's shadow responder ended".into());
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(error) => (Some(group), Err(error)),
+                    }
                 }
                 MainProcessRequest::Map {
                     group,

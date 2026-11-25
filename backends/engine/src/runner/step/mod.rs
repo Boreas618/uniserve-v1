@@ -393,6 +393,13 @@ pub struct StepRunner {
     /// [`StepRunner::prepare_shadow_inputs`] and cleared by every other fill of the input block,
     /// so no capture and no replay computes over the scratch set.
     paired: Cell<bool>,
+    /// Whether this is the instance of a detached paired forward ([`Runner::detached`]): its
+    /// rows' recurrent state was copied into the scratch set when the snapshot was taken, so
+    /// its forward copies none before it computes.
+    detached: bool,
+    /// What the runner's detached paired forwards compute with ([`Runner::detach`]); `None`
+    /// before the worker's start detached it, and for an instance.
+    detachment: Option<Detachment>,
     /// The buckets the runner states: the config's, or their capacity classes and the join
     /// bucket for a member of an expert union. These are the shapes the base prepares; the
     /// runner package captures those it replays ([`Policy`]).
@@ -446,6 +453,31 @@ pub struct StepRunner {
     /// bucket the generation holds), until the generation commits or serves it again on a
     /// rollback ([`Runner::switch_model`]).
     kept_model: Option<(u64, Box<StepRunner>)>,
+}
+
+/// What a runner holds for the detached paired forwards of its shadow batches (module
+/// documentation, "Paired forwards"), made once at its worker's start ([`Runner::detach`]) and
+/// part of the rank's standing update room (`docs/configuration.md`): everything such a forward
+/// reads or writes that a serving forward also does, in memory of its own.
+struct Detachment {
+    /// The slot state a detached paired forward reads, a row per row of the largest bucket
+    /// ([`Slots::snapshot`]), which each snapshot fills ([`Slots::copy_rows`]).
+    slots: Slots,
+    /// The attention workspace of the detached forwards (`Blocks::workspace`): its head holds a
+    /// decode's arrival counters, which a forward clears before its first layer and which two
+    /// forwards on two streams must not share. `None` for graphs that hold no device.
+    workspace: Option<(Arc<crate::memory::allocation::Storage>, Tensor)>,
+    /// The content staging of the detached forwards, whose marks stay clear
+    /// ([`ContentState::apart`]); `None` for a runner of no content context.
+    content: Option<ContentState>,
+    /// For a model that keeps a recurrent state on a device: the frames of each state row's
+    /// live block and of its block of the scratch set, `[2, rows, frames]` U32, which the copy
+    /// of the rows' state reads ([`StepRunner::copy_state_frames`]), and the page-locked memory
+    /// they are copied from on the runner's stream.
+    frames: Option<(
+        Arc<crate::memory::allocation::Storage>,
+        platform::PinnedBuffer,
+    )>,
 }
 
 /// One shape of a runner: what a kernel generation's options fix of it, and the graphs captured
@@ -876,6 +908,8 @@ impl StepRunner {
             scratch: Vec::new(),
             scratch_state: None,
             paired: Cell::new(false),
+            detached: false,
+            detachment: None,
             union: None,
             regions: None,
             stream,
@@ -937,6 +971,49 @@ impl StepRunner {
         model: &crate::package::PackageModel,
     ) -> Result<u64> {
         ContentState::staging_bytes(model, stated(config, model)?.1.tokens())
+    }
+
+    /// The bytes of device memory a runner of `config` computing with `model` holds for its
+    /// detached paired forwards ([`Runner::detach`]): the snapshot of slot state, a row per logits
+    /// row of its largest bucket ([`Slots::snapshot`]); an attention workspace of `workspace`
+    /// bytes, the cache's; the content staging of a runner that stages content (`content`); and
+    /// the frames of the copy of the rows' recurrent state. Zero for a config that states no
+    /// scratch pages, whose runner computes no paired forward. Part of the rank's standing update
+    /// room, which its division counts (`docs/configuration.md`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a config with no bucket.
+    pub(crate) fn detachment_bytes(
+        config: &StepConfig,
+        model: &crate::package::PackageModel,
+        (workspace, content): (u64, bool),
+    ) -> Result<u64> {
+        if config.scratch_pages == 0 {
+            return Ok(0);
+        }
+        let (_, layout) = stated(config, model)?;
+        let rows = layout.logits() as u32;
+        let snapshot = Slots::bytes(
+            rows,
+            model.vocabulary(),
+            rows,
+            layout.width() as u32,
+            model.token_history(),
+        );
+        let content = match content {
+            true => ContentState::staging_bytes(model, layout.tokens())?,
+            false => 0,
+        };
+        let frames = match config.state_class {
+            Some(_) => {
+                2 * layout.rows() as u64
+                    * u64::from(config.state_frames)
+                    * std::mem::size_of::<u32>() as u64
+            }
+            None => 0,
+        };
+        Ok(snapshot + workspace + content + frames)
     }
 
     /// Lends the runner a content buffer state, [`StepRunner::content_bytes`] of device memory it
@@ -1236,9 +1313,9 @@ impl StepRunner {
     }
 
     /// Graphs beside the runner's for an instance of a paired forward: the last of `free`, the
-    /// worker's free list of them made at its start, or new ones when it holds none. A paired
-    /// forward launches on the runner's own context and stream (`Graphs::compare`,
-    /// `Graphs::agreement`), so graphs beside them serve any number of paired forwards in turn,
+    /// worker's free list of them made at its start, or new ones when it holds none. A probe's
+    /// whole-step paired forward launches on the runner's own context and stream
+    /// (`Graphs::agreement`), so graphs beside them serve any number of paired forwards in turn,
     /// and the worker returns them to its free list once the forward ended
     /// (`Forward::into_graphs`): no stream or event is made or destroyed on the serving thread for
     /// a pair.
@@ -1303,6 +1380,8 @@ impl StepRunner {
             scratch: self.scratch.clone(),
             scratch_state: self.scratch_state.clone(),
             paired: Cell::new(false),
+            detached: false,
+            detachment: None,
             buckets,
             policy,
             eager: Cell::new(false),
@@ -1767,6 +1846,83 @@ impl StepRunner {
             .collect()
     }
 
+    /// Copies, on the runner's stream, each state row of the paired forward of `bucket` whose
+    /// columns the input block on the host holds ([`Runner::snapshot_shadow`]) from its live
+    /// block into its block of the scratch set, under `kernels`, the generation being prepared:
+    /// the copy a paired forward computed on the runner's stream makes first
+    /// ([`StepRunner::copy_paired_state`]), with the frames it reads copied from the host block
+    /// into the detachment's memory ahead of it. Nothing for a model that keeps no recurrent
+    /// state, or graphs that hold no device.
+    ///
+    /// # Errors
+    ///
+    /// A block that holds no such columns, or a copy or launch the driver refuses.
+    fn snapshot_state(&mut self, bucket: &Bucket, kernels: &Arc<ops::Generation>) -> Result<()> {
+        let frames = self.config.state_frames as usize;
+        let count = bucket.rows as usize * frames;
+        let mut block = std::mem::take(&mut self.inputs);
+        let read = |block: &mut [u8], column: Column| -> Result<Vec<u32>> {
+            Ok(self.layout.slice_mut::<u32>(block, column, count)?.to_vec())
+        };
+        let frames_of = read(&mut block, Column::LiveFrames)
+            .and_then(|live| Ok((live, read(&mut block, Column::AdvancedFrames)?)));
+        self.inputs = block;
+
+        let (Some(live), Some(scratch), Some(stream)) =
+            (&self.state, &self.scratch_state, &self.stream)
+        else {
+            return Ok(());
+        };
+        let Some((memory, staging)) = self
+            .detachment
+            .as_ref()
+            .and_then(|detachment| detachment.frames.as_ref())
+        else {
+            return Ok(());
+        };
+        let (live_frames, advanced_frames) = frames_of?;
+
+        // The staging is written only while no copy of an earlier snapshot reads it: a runner's
+        // paired forwards are detached one at a time, the next snapshot after the previous
+        // forward ended, long behind its copies on the stream.
+        let bytes = count * std::mem::size_of::<u32>();
+        if 2 * bytes > staging.len() {
+            return Err(Error::Invariant(format!(
+                "the frames of {count} state rows outgrow the detachment's {} bytes",
+                staging.len()
+            )));
+        }
+        // SAFETY: the staging holds both halves, bounded above, and nothing reads it now.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                live_frames.as_ptr().cast::<u8>(),
+                staging.as_ptr(),
+                bytes,
+            );
+            std::ptr::copy_nonoverlapping(
+                advanced_frames.as_ptr().cast::<u8>(),
+                staging.as_ptr().add(bytes),
+                bytes,
+            );
+            platform::memcpy_async(memory.address(), staging.address(), 2 * bytes, stream)?;
+        }
+
+        let shape = (bucket.rows as usize, frames);
+        // SAFETY: both tensors lie inside the detachment's memory, which the runner keeps.
+        let (live_frames, advanced_frames) = unsafe {
+            (
+                memory.external(0, shape, DType::U32)?,
+                memory.external(bytes, shape, DType::U32)?,
+            )
+        };
+        // The base's calls of the copy resolve in the serving model's modules, as a forward's
+        // calls resolve in its model's.
+        let _packages = ops::packages::enter(self.model.packages());
+        self.graphs.launch(kernels, || {
+            self.copy_state_frames((live, scratch), (&live_frames, &advanced_frames))
+        })
+    }
+
     /// Copies the recurrent state of each state row's live block into the block a paired forward
     /// advances in its place.
     pub(super) fn copy_paired_state(
@@ -1777,7 +1933,17 @@ impl StepRunner {
         let frames = self.config.state_frames as usize;
         let live = self.column(Column::LiveFrames, (rows, frames))?;
         let advanced = self.column(Column::AdvancedFrames, (rows, frames))?;
+        self.copy_state_frames((from, into), (&live, &advanced))
+    }
 
+    /// Copies, for each row, the frames `live` names (`[rows, frames]` U32) of the views `from`
+    /// into the frames `advanced` names of the views `into`, field by field, each field's frames
+    /// it spans: the copy of each state row's live block into its block of the scratch set.
+    pub(super) fn copy_state_frames(
+        &self,
+        (from, into): (&StateViews, &StateViews),
+        (live, advanced): (&Tensor, &Tensor),
+    ) -> Result<()> {
         let fields = crate::memory::context::state_layers(&self.model.contexts());
         let mut indices: std::collections::BTreeMap<usize, (Tensor, Tensor)> =
             std::collections::BTreeMap::new();

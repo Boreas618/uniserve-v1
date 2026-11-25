@@ -93,11 +93,12 @@ impl Runner for Stub {
         self.behaviour.scratch
     }
 
-    fn prepare_shadow_inputs(
+    fn snapshot_shadow(
         &mut self,
         batch: &Batch,
-        tables: &BlockTables,
-    ) -> crate::worker::Result<Bucket> {
+        _: &BlockTables,
+        _: &Arc<ops::Generation>,
+    ) -> crate::worker::Result<crate::runner::Snapshot> {
         if self.behaviour.refused_rows == Some(batch.shape.rows) {
             return Err(crate::worker::Error::Unsupported(format!(
                 "rank {} computes no paired forward of {} rows",
@@ -105,7 +106,12 @@ impl Runner for Stub {
             )));
         }
         lock(&self.shadowed).push(batch.id.0);
-        self.prepare_inputs(batch, tables)
+        // A stub holds no device to compute a paired forward on: its snapshot computes none of
+        // the batch's calls.
+        Ok(crate::runner::Snapshot::Unpaired {
+            bucket: Bucket::decode(batch.shape.rows, batch.shape.mode.greedy),
+            reason: "a stub computes no paired forward".to_owned(),
+        })
     }
 
     fn execute(&mut self, batch: &Batch, _: &BlockTables) -> crate::worker::Result<BatchOutput> {
@@ -510,18 +516,16 @@ fn a_shadow_pass_shadows_each_shape_once_and_responds_once_its_shadow_batches_en
 
     // Generation 2 is prepared beside the serving one.
     let prepared = ranks[0]
-        .prepare(
-            Arc::new(crate::modules::kernels::generation(2)),
-            crate::worker::Change::Kernels,
-        )
+        .prepare(Arc::new(crate::modules::kernels::generation(2)), compared())
         .unwrap();
     assert!(matches!(
         prepared.wait_timeout(LONG),
         Some(Status::Success(_))
     ));
 
-    // The rank is held so that no shadow batch ends before the last batch is passed: the pass
-    // covers all three, and batch 2 has the shape batch 1 has.
+    // The rank is held so that no shadow batch ends before the last batch is passed: batch 2
+    // has the shape batch 1 has, and batch 3 of another shape is not shadowed while the group's
+    // shadow batch 1 is in flight, its ranks computing one paired forward at a time.
     let (reply, replied) = crossbeam_channel::bounded(1);
     lock(&shadow).open(2, reply);
     let release = hold(&ranks[0]);
@@ -531,7 +535,7 @@ fn a_shadow_pass_shadows_each_shape_once_and_responds_once_its_shadow_batches_en
     drop(release);
 
     assert!(matches!(replied.recv_timeout(LONG), Ok(Ok(()))));
-    assert_eq!(*lock(&shadowed), [1, 3]);
+    assert_eq!(*lock(&shadowed), [1]);
 
     // The pass closed with its response: a batch of a new shape is not shadowed.
     groups.submit(decode(4, 4));
@@ -552,16 +556,21 @@ fn a_shadow_pass_shadows_each_shape_once_and_responds_once_its_shadow_batches_en
         })
         .collect();
     assert_eq!(outputs, [1, 2, 3, 4, 5]);
-    assert_eq!(*lock(&shadowed), [1, 3]);
+    assert_eq!(*lock(&shadowed), [1]);
+}
+
+/// Generation 2 of other kernel sources whose paired forwards compare the stubs' function.
+fn compared() -> crate::worker::Change {
+    crate::worker::Change::Sources(Arc::new(crate::worker::Sources {
+        replaced: std::collections::BTreeMap::new(),
+        compared: vec!["decode".to_owned()],
+    }))
 }
 
 /// Rank 0 of `ranks` with generation 2 prepared beside the serving one.
 fn prepared(ranks: &[Arc<crate::worker::Worker>]) {
     let prepared = ranks[0]
-        .prepare(
-            Arc::new(crate::modules::kernels::generation(2)),
-            crate::worker::Change::Kernels,
-        )
+        .prepare(Arc::new(crate::modules::kernels::generation(2)), compared())
         .unwrap();
     assert!(matches!(
         prepared.wait_timeout(LONG),
@@ -722,10 +731,7 @@ fn a_paired_forward_a_rank_fails_refuses_the_update_and_its_batch_is_served() {
     let (groups, messages) = groups(&route, &shadow);
     for rank in &ranks {
         let prepared = rank
-            .prepare(
-                Arc::new(crate::modules::kernels::generation(2)),
-                crate::worker::Change::Kernels,
-            )
+            .prepare(Arc::new(crate::modules::kernels::generation(2)), compared())
             .unwrap();
         assert!(matches!(
             prepared.wait_timeout(LONG),

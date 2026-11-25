@@ -24,7 +24,7 @@
 //!   pool, which the second turn writes out, and a token step the device computes while the
 //!   worker issues the next batch behind it, which the second turn reads;
 //! - a **shadow batch** of the generation being prepared: one paired forward
-//!   ([`Graphs::compare`](crate::runner::graphs::Graphs::compare)) in which every call of a
+//!   ([`Graphs::compare_detached`](crate::runner::graphs::Graphs::compare_detached)) in which every call of a
 //!   function the generation changes is computed by both sides on the same inputs. It reads the
 //!   device block tables, so it takes a number;
 //! - a completion of the buffer pool to **map** into the rank's device block tables, and
@@ -173,6 +173,7 @@ pub mod completion;
 pub use crate::error::{Error, Result};
 pub(crate) mod queue;
 pub(crate) mod sequences;
+pub(crate) mod shadow;
 mod thread;
 pub(crate) mod watchdog;
 
@@ -466,11 +467,23 @@ pub(crate) enum Job {
     },
     /// Run the paired forward of one shadow batch: the generation `batch.kernels` names, which
     /// is being prepared, computes the batch with every call of a changed function computed by
-    /// both sides on the same inputs.
+    /// both sides on the same inputs. While a generation is prepared, the worker takes the
+    /// batch's snapshot and the shadow thread computes the forward ([`shadow`]); the batch's
+    /// remainder then waits as [`Job::Paired`].
     Shadow {
         batch: Arc<Batch>,
         /// The shadow batch's number, as a batch's.
         sequence: u64,
+    },
+    /// The remainder of shadow batch `batch`, numbered `sequence`, whose paired forward runner
+    /// `runner`'s detached graphs compute on the shadow thread: it waits until the snapshot's
+    /// copies passed on the device, when the batch's number ends, and then, `compared` set,
+    /// until the forward ended, when the batch ends with the comparison's outcome.
+    Paired {
+        batch: Arc<Batch>,
+        sequence: u64,
+        runner: usize,
+        compared: bool,
     },
     /// Map `completion`, the buffer pool's response to `request` numbered `id`, into the rank's
     /// device block tables under `slot` ([`BlockTables::map`]).
@@ -530,7 +543,8 @@ impl Job {
         match self {
             Self::Execute { batch, .. }
             | Self::Resume { batch, .. }
-            | Self::Shadow { batch, .. } => Some(batch),
+            | Self::Shadow { batch, .. }
+            | Self::Paired { batch, .. } => Some(batch),
             _ => None,
         }
     }
@@ -548,7 +562,7 @@ impl Job {
     /// The number of the batch whose remainder the job is, which waits for its host work.
     fn waits(&self) -> Option<u64> {
         match self {
-            Self::Resume { sequence, .. } => Some(*sequence),
+            Self::Resume { sequence, .. } | Self::Paired { sequence, .. } => Some(*sequence),
             _ => None,
         }
     }
@@ -561,6 +575,7 @@ impl Job {
             Self::Resume { .. } => c"evoserve.worker.resume",
             Self::Pass { .. } => c"evoserve.worker.pass",
             Self::Shadow { .. } => c"evoserve.worker.shadow",
+            Self::Paired { .. } => c"evoserve.worker.paired",
             Self::Map { .. } => c"evoserve.worker.map",
             Self::Stamp(_) => c"evoserve.worker.stamp",
             Self::Capture => c"evoserve.worker.capture",
@@ -601,6 +616,19 @@ impl std::fmt::Display for Job {
                 formatter,
                 "shadowing generation {} on batch {} of function {:?} ({})",
                 batch.kernels, batch.id.0, batch.function, batch.shape
+            ),
+            Self::Paired {
+                batch, compared, ..
+            } => write!(
+                formatter,
+                "ending shadow batch {} of generation {} once its paired forward {}",
+                batch.id.0,
+                batch.kernels,
+                if *compared {
+                    "ended"
+                } else {
+                    "took its snapshot"
+                }
             ),
             Self::Map { id, .. } => write!(
                 formatter,
@@ -795,6 +823,16 @@ impl Worker {
         }
         let capturer = Capturer::spawn(device, instances, Arc::clone(&queue))?;
 
+        // Each runner's detached paired forwards compute over graphs of their own and a snapshot
+        // of slot state, made here once, before the warm-up, as part of the rank's standing
+        // update room; the shadow thread computes them.
+        let mut runners = runners;
+        let detached = runners
+            .iter_mut()
+            .map(|runner| runner.detach())
+            .collect::<Result<Vec<_>>>()?;
+        let shadows = shadow::Shadows::spawn(device, Arc::clone(&queue))?;
+
         // The communicators the runners issue on, each once: several runners of a rank may share
         // a group.
         let mut groups: Vec<Arc<ops::Group>> = Vec::new();
@@ -843,6 +881,7 @@ impl Worker {
             Arc::clone(&comparison_diffs),
             (Arc::clone(&paired), Arc::clone(&barren)),
             free_lists,
+            (shadows, detached),
             Arc::clone(&fault),
             tables,
             sequences,

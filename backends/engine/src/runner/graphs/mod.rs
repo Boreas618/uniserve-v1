@@ -70,7 +70,7 @@
 //! after a rollback.
 //!
 //! Before the switch, a generation that changes functions runs a paired forward
-//! ([`Graphs::compare`]): every call of a changed function is computed by both sides on the same
+//! ([`Graphs::compare_detached`]): every call of a changed function is computed by both sides on the same
 //! inputs, compared within the update's tolerance.
 //!
 //! ## Without a device
@@ -90,7 +90,7 @@ pub(crate) use self::barrier::LaunchBarrier;
 pub(crate) use self::update::input_bound;
 pub(crate) use self::update::{Chosen, RetargetPlan, Retargeted};
 use self::update::{
-    Cuda, Prepared, Read, State, Update, backend, begin_preparing, bracket, check_prepared_copies,
+    Cuda, Prepared, Read, State, backend, begin_preparing, bracket, check_prepared_copies,
     check_steady_for_next, first_uses, host_rows, host_tokens, needs_generation_capture,
     same_launches, shadowed, split_region,
 };
@@ -106,7 +106,7 @@ use ops::Generation;
 use ops::allocator::ALIGNMENT;
 use ops::breaks::BREAK;
 use ops::{Context, ContextGuard};
-use platform::{DeviceAllocation, DeviceRange, Event, EventFlags, Stream};
+use platform::{DeviceRange, Event, EventFlags, Stream};
 use proto::report::KernelLaunch;
 use tensor::{DType, Device, Shape, Tensor};
 
@@ -423,24 +423,7 @@ impl Graphs {
         let stream = cuda.stream.clone();
         let buffer = InputBuffer::pinned(cuda.stream.device(), self.inputs, values, 1)?;
 
-        // The rehearsals' memory is made once, by the first rehearsal's graphs of these graphs
-        // (the worker's, before its warm-up), and every later one shares it: no generation
-        // allocates or releases it beside the serving graphs (the standing update room's
-        // rehearsal region, `docs/configuration.md`).
-        let memory = {
-            let mut held = cuda.rehearsal.borrow_mut();
-            match held.as_ref() {
-                Some(memory) => Arc::clone(memory),
-                None => {
-                    let memory = Arc::new(DeviceAllocation::linear(
-                        stream.device(),
-                        cuda.region.bytes(),
-                    )?);
-                    *held = Some(Arc::clone(&memory));
-                    memory
-                }
-            }
-        };
+        let memory = self.rehearsal_region()?;
         let rehearsing = Self::build_cuda(
             cuda.launching.beside(stream.clone())?,
             stream,
@@ -464,6 +447,127 @@ impl Graphs {
         // A rehearsal's input values are bounded by the profiled forwards' ([`Graphs::input_peak`]).
         graphs.adopt_profiles(&self.profiles());
         Ok(graphs)
+    }
+
+    /// The runner's rehearsal region (`update::RehearsalRegion`): made once, by the first
+    /// rehearsal's or detached graphs of these graphs (the worker's, before its warm-up), and
+    /// shared by every later one, so no generation allocates or releases it beside the serving
+    /// graphs (the standing update room's rehearsal region, `docs/configuration.md`).
+    ///
+    /// # Errors
+    ///
+    /// Graphs that hold no device, or memory that cannot be allocated.
+    fn rehearsal_region(&self) -> Result<Arc<update::RehearsalRegion>> {
+        let cuda = self.cuda()?;
+        let mut held = cuda.rehearsal.borrow_mut();
+        if let Some(region) = held.as_ref() {
+            return Ok(Arc::clone(region));
+        }
+
+        let region = Arc::new(update::RehearsalRegion::new(
+            cuda.stream.device(),
+            cuda.region.bytes(),
+        )?);
+        *held = Some(Arc::clone(&region));
+        Ok(region)
+    }
+
+    /// Graphs of the runner's detached paired forwards (`docs/architecture.md`, generations):
+    /// their input tensors and allocations lie in the runner's rehearsal region
+    /// ([`update::RehearsalRegion`]), their forwards launch through a context apart from the
+    /// runner's (`ops::Context::apart`), on a stream of their own and through groups over
+    /// communicators of their own, and they hold an input buffer of one slot. A paired forward
+    /// computed under them ([`Graphs::compare_detached`]) therefore writes nothing a serving
+    /// step reads or writes, and its launches and collectives never interleave with the
+    /// serving forwards' on one stream or communicator. Graphs that hold no device give graphs
+    /// that hold none.
+    ///
+    /// Every rank of a group makes them at the same point of its start, in the order of its
+    /// runners: the communicators of their groups are split from the runner's, which every
+    /// member of each group takes part in.
+    ///
+    /// # Errors
+    ///
+    /// When the stream, the input buffer, a group's communicator or the rehearsal region cannot
+    /// be made.
+    pub fn detached(&self) -> Result<Self> {
+        let Some(cuda) = &self.device else {
+            return self.beside();
+        };
+
+        let kernels = Arc::clone(&self.state.borrow().serving);
+        let memory = self.rehearsal_region()?;
+        let range = memory.range();
+        let (base, allocator) = split_region(range, self.inputs)?;
+        let stream = Stream::new(cuda.stream.device())?;
+        let buffer = InputBuffer::pinned(stream.device(), self.inputs, self.input_peak(), 1)?;
+
+        let apart = Self::build_cuda(
+            cuda.launching.apart(stream.clone(), allocator)?,
+            stream.clone(),
+            stream,
+            range,
+        );
+        *apart.rehearsal.borrow_mut() = Some(memory);
+        let graphs = Self {
+            device: Some(apart),
+            profile: Context::meta(None),
+            preparing: Context::meta(Some(allocator)),
+            inputs: self.inputs,
+            slots: 1,
+            rehearses: false,
+            inputs_at: Cell::new(base),
+            launch_barrier: RefCell::new(None),
+            state: RefCell::new(State::new(kernels, Some(buffer))),
+        };
+        self.apply_splits(&graphs)?;
+        graphs.adopt_profiles(&self.profiles());
+        Ok(graphs)
+    }
+
+    /// The comparison of these graphs' paired forwards (`Graphs::set_shadow`); `None` for
+    /// graphs given no shadow region.
+    pub(crate) fn comparison(&self) -> Option<Arc<std::sync::Mutex<ops::Comparison>>> {
+        self.state.borrow().shadow.clone()
+    }
+
+    /// Records an event on these graphs' stream, behind everything issued on it so far, and
+    /// returns it; `None` for graphs that hold no device.
+    ///
+    /// # Errors
+    ///
+    /// When the driver refuses the record.
+    pub(crate) fn mark(&self) -> Result<Option<Event>> {
+        let Some(cuda) = &self.device else {
+            return Ok(None);
+        };
+        let event = Event::new(EventFlags::default());
+        event.record(&cuda.stream)?;
+        Ok(Some(event))
+    }
+
+    /// Runs `launch` under the launching context of these graphs with `kernels` installed, on
+    /// the runner's stream, behind everything issued on it: what a paired forward's snapshot
+    /// issues before the forward is handed off (`Runner::snapshot_shadow`). The context's
+    /// kernels are the serving generation's again afterwards.
+    ///
+    /// # Errors
+    ///
+    /// Graphs that hold no device, or what `launch` fails with.
+    pub(crate) fn launch<T>(
+        &self,
+        kernels: &Arc<Generation>,
+        launch: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let cuda = self.cuda()?;
+        let serving = Arc::clone(&self.state.borrow().serving);
+        cuda.launching.set_kernels(Arc::clone(kernels));
+        let launched = {
+            let _guard = cuda.launching.enter();
+            launch()
+        };
+        cuda.launching.set_kernels(serving);
+        launched
     }
 
     /// Graphs of another shape of the runner, in these graphs' place (`Runner::reshape`): a
@@ -1050,12 +1154,12 @@ impl Graphs {
     /// in place (`ops::call`), and `cache_writes` beside that.
     ///
     /// A paired forward compares each paired call as soon as both kernels ran it, so the region
-    /// holds one call's shadow outputs at a time ([`Graphs::compare`]). A paired call is a call of the
+    /// holds one call's shadow outputs at a time ([`Graphs::compare_detached`]). A paired call is a call of the
     /// profiled forward over other cache pages: `cache_writes` is what a cache write of a
     /// paired forward writes in place beyond what the profiled forward's did, the scratch pages'
     /// planes of one layer (the runner states it), zero for a runner whose paired forwards write
     /// no other pages. A call that needs more compares nothing, and its batch is reported
-    /// uncompared ([`Graphs::compare`]).
+    /// uncompared ([`Graphs::compare_detached`]).
     pub fn shadow_peak(&self, cache_writes: u64) -> u64 {
         let call = self
             .state
@@ -1199,13 +1303,21 @@ impl Graphs {
         Ok(())
     }
 
-    /// Prepares, in place of inputs, a paired forward of `bucket` that is not run, for
-    /// `reason`: its runner cannot compute the shadow batch it was given without writing what a
-    /// serving request reads (its rows need more scratch pages than its set holds). The paired
-    /// forward [`Graphs::compare`] then issues for the bucket runs nothing, and
-    /// [`Graphs::uncompared`] names the bucket with the reason.
-    pub(crate) fn unpaired(&self, bucket: &Bucket, reason: String) {
-        self.state.borrow_mut().prepared = Some(Prepared::Unpaired(bucket.clone(), reason));
+    /// States the changed functions in `bucket` uncompared for `reason`: a shadow batch whose
+    /// paired forward computes none of its calls (`Runner::snapshot_shadow`). [`Graphs::uncompared`]
+    /// names it until the generation ends.
+    pub(crate) fn record_unpaired(&self, bucket: &Bucket, reason: &str) {
+        self.state.borrow_mut().uncompared.push(format!(
+            "the changed functions in bucket {bucket}: {reason}"
+        ));
+    }
+
+    /// Prepares, in place of inputs, a paired forward of `bucket` that is not run: its runner
+    /// cannot compute the shadow batch it was given without writing what a serving request
+    /// reads (its rows need more scratch pages than its set holds). The whole-step forwards
+    /// [`Graphs::agreement`] then issues for the bucket run nothing.
+    pub(crate) fn unpaired(&self, bucket: &Bucket) {
+        self.state.borrow_mut().prepared = Some(Prepared::Unpaired(bucket.clone()));
     }
 
     /// Issues the step [`Graphs::prepare_inputs`] prepared for `bucket`: the batched copy of
@@ -1685,14 +1797,13 @@ impl Graphs {
             return Ok(());
         };
 
-        let (memory, bytes) = cuda
-            .rehearsal
-            .borrow()
-            .as_ref()
-            .map(|held| (held.address(), held.len()))
-            .ok_or(Error::State(
-                "the graphs are not a rehearsal's and hold no memory to rehearse in",
-            ))?;
+        let region = cuda.rehearsal.borrow().clone().ok_or(Error::State(
+            "the graphs are not a rehearsal's and hold no memory to rehearse in",
+        ))?;
+        // The region is the rehearsal's until the device passed what it issued there, which
+        // the wait below covers: a detached paired forward computes in it at no other time.
+        let _lease = service::lock(&region.lease);
+        let (memory, bytes) = (region.memory.address(), region.memory.len());
         let region = DeviceRange::new(platform::DevicePtr::from_address(memory), bytes);
         let (base, allocator) = split_region(region, self.inputs)?;
         self.inputs_at.set(base);
@@ -1875,59 +1986,66 @@ impl Graphs {
         Ok(order)
     }
 
-    /// Runs the step [`Graphs::prepare_inputs`] prepared for `bucket` as a paired forward of
-    /// the functions at the paths `changed`: `forward`, the serving shape computing with the
-    /// prepared model, runs eagerly under the generation being prepared, and each call of a
-    /// changed function is computed by both sides over the same inputs, the reference writing the
-    /// Computes a paired forward of `bucket` whose step was prepared for it, comparing every call
-    /// of a function in `changed` by both sides ([`ops::comparison`]).
-    /// Returns the calls compared and the largest difference among them; `None` for a step
-    /// prepared without paired inputs, which is reported uncompared.
+    /// Computes, on these graphs (the runner's detached graphs, [`Graphs::detached`]), the
+    /// paired forward of `bucket` whose inputs `inputs` are: the bytes of the runner's input
+    /// block a snapshot of a shadow batch filled (`Runner::snapshot_shadow`), its slot state and
+    /// recurrent state already copied where the forward reads them. The forward waits on the
+    /// device for `taken`, the snapshot's event on the runner's stream, and computes `forward`
+    /// with the generation `next` while every call of a function at a path of `changed` is
+    /// computed by both sides on the same inputs, the references under `serving` and every pair
+    /// measured by `judge`'s `difference` kernel ([`ops::comparison`]): the candidate writes
+    /// shadow outputs carved from the comparison's region in place of the tensors the call
+    /// writes, the reference then writes the tensors themselves, which the forward goes on
+    /// with. It computes in the runner's rehearsal region under its lease, and returns once the
+    /// device passed what it issued: the calls compared and the largest difference among them.
     ///
     /// # Errors
     ///
-    /// When no generation is being prepared, no step was prepared for `bucket`, these graphs
-    /// hold no device or shadow region, or the forward fails.
-    pub(crate) fn compare(
+    /// Graphs that hold no device or input buffer, a comparison refusal, or what the forward or
+    /// the driver fails with.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the comparison's sides, generations and inputs are each the caller's"
+    )]
+    pub(crate) fn compare_detached(
         &self,
         (forward, judge): (&dyn Forward, Arc<dyn ops::Packages>),
+        comparison: &Arc<std::sync::Mutex<ops::Comparison>>,
+        (serving, next): (Arc<Generation>, Arc<Generation>),
         bucket: &Bucket,
         changed: &[String],
-    ) -> Result<Option<(usize, f32)>> {
-        let (slot, copy_bytes) = match self.take_step(bucket)? {
-            Prepared::Inputs(_, slot, _, copy_bytes) => (slot, copy_bytes),
-            Prepared::Unpaired(_, reason) => {
-                self.state.borrow_mut().uncompared.push(format!(
-                    "the changed functions in bucket {bucket}: {reason}"
-                ));
-                return Ok(None);
-            }
-        };
+        inputs: &[u8],
+        taken: Option<&Event>,
+    ) -> Result<(usize, f32)> {
         let cuda = self.cuda()?;
-        let (serving, next, comparison) = {
-            let state = self.state.borrow();
-            let Update::Preparing { next, .. } = &state.update else {
-                return Err(Error::State("no generation is being prepared"));
-            };
-            let comparison = state
-                .shadow
-                .clone()
-                .ok_or(Error::State("the graphs were given no shadow region"))?;
-            (Arc::clone(&state.serving), Arc::clone(next), comparison)
-        };
-        ops::comparison::lock(&comparison).begin(changed.to_vec(), Arc::clone(&serving), judge);
+        let region = cuda.rehearsal.borrow().clone().ok_or(Error::State(
+            "detached graphs hold no rehearsal region to compute in",
+        ))?;
+        // The region is this forward's until the device passed it: the wait for the
+        // comparison's differences, and the one below, cover every launch it issued.
+        let _lease = service::lock(&region.lease);
 
+        let bytes = (inputs.len() as u64).min(self.inputs);
+        let slot = self.fill_slot_sized(bytes, |block| {
+            block.copy_from_slice(&inputs[..block.len()]);
+            Ok(())
+        })?;
+        // The snapshot's copies into the scratch set and the slot state precede everything
+        // this forward issues.
+        if let Some(taken) = taken {
+            cuda.stream.wait_event(taken)?;
+        }
         self.with_buffer(|buffer| {
-            buffer.issue(slot, &cuda.stream, self.inputs_at.get(), copy_bytes, &[])
+            buffer.issue(slot, &cuda.stream, self.inputs_at.get(), bytes, &[])
         })?;
         self.lend_values(&cuda.launching, slot)?;
 
-        // A paired forward runs a batch the runner served already, so it counts no expert's
+        ops::comparison::lock(comparison).begin(changed.to_vec(), Arc::clone(&serving), judge);
+        // A paired forward computes a batch the runner served already: it counts no expert's
         // tokens again.
-        let load = cuda.launching.expert_load();
         cuda.launching.set_expert_load(None);
         cuda.launching.set_kernels(next);
-        cuda.launching.set_comparison(Some(Arc::clone(&comparison)));
+        cuda.launching.set_comparison(Some(Arc::clone(comparison)));
         cuda.launching.reset();
         let outputs = {
             let _guard = cuda.launching.enter();
@@ -1935,14 +2053,18 @@ impl Graphs {
         };
         cuda.launching.set_comparison(None);
         cuda.launching.set_kernels(serving);
-        cuda.launching.set_expert_load(load);
 
-        self.with_buffer(|buffer| buffer.release(slot, &cuda.stream))?;
-        cuda.done.record(&cuda.stream)?;
-        outputs?;
+        let released = self.with_buffer(|buffer| buffer.release(slot, &cuda.stream));
+        let recorded = cuda.done.record(&cuda.stream);
         // The comparison reads every compared call's differences once, behind the forward.
-        let compared = ops::comparison::lock(&comparison).finish(&cuda.stream)?;
-        Ok(Some(compared))
+        let compared =
+            outputs.and_then(|_| Ok(ops::comparison::lock(comparison).finish(&cuda.stream)?));
+        let synced = cuda.done.synchronize();
+        let compared = compared?;
+        released?;
+        recorded?;
+        synced?;
+        Ok(compared)
     }
 
     /// What the step of `bucket` chooses over the prepared inputs when each side of an update
