@@ -184,6 +184,19 @@ impl Scheduler {
         add(&mut stats.prefix_cache_stats.base.queries, query);
     }
 
+    /// Counts a handoff's import the buffer pool answered: `Some(blocks)` for one that filled
+    /// `blocks` blocks and that the request continues from, `None` for one that failed or that
+    /// the request cannot continue from, which computes its prompt again.
+    pub(super) fn count_import(&mut self, imported: Option<u64>) {
+        match imported {
+            Some(blocks) => {
+                add(&mut self.stats.imports, 1);
+                add(&mut self.stats.imported_blocks, blocks);
+            }
+            None => add(&mut self.stats.failed_imports, 1),
+        }
+    }
+
     /// Counts `blocks` cached blocks evicted from an arena of this scheduler's.
     pub(super) fn count_evicted(&mut self, blocks: usize) {
         add(&mut self.stats.evicted_blocks, blocks as u64);
