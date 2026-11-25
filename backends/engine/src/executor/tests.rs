@@ -106,7 +106,6 @@ impl Runner for Stub {
         &mut self,
         batch: &Batch,
         _: &BlockTables,
-        _: &Arc<ops::Generation>,
     ) -> crate::worker::Result<crate::runner::Snapshot> {
         if self.behaviour.refused_rows == Some(batch.shape.rows) {
             return Err(crate::worker::Error::Unsupported(format!(

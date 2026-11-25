@@ -579,13 +579,8 @@ pub trait Runner: Forward {
     ///
     /// The default refuses: a runner that states no scratch memory shadows nothing. A batch no
     /// bucket holds, or a copy the driver refuses.
-    fn snapshot_shadow(
-        &mut self,
-        batch: &Batch,
-        tables: &BlockTables,
-        kernels: &Arc<ops::Generation>,
-    ) -> Result<Snapshot> {
-        let _ = (batch, tables, kernels);
+    fn snapshot_shadow(&mut self, batch: &Batch, tables: &BlockTables) -> Result<Snapshot> {
+        let _ = (batch, tables);
         Err(crate::error::Error::Unsupported(
             "this runner takes no snapshot for a paired forward".to_owned(),
         ))

@@ -1132,7 +1132,7 @@ impl Thread {
         // snapshot is taken on the runner's stream ahead of the batch's step, and the shadow
         // thread computes the forward over the runner's detached graphs.
         let runner = &mut self.runners[index];
-        let snapshot = runner.snapshot_shadow(batch, &self.tables, &kernels.1)?;
+        let snapshot = runner.snapshot_shadow(batch, &self.tables)?;
         let (bucket, inputs, taken) = match snapshot {
             crate::runner::Snapshot::Taken {
                 bucket,

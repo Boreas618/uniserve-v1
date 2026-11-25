@@ -1244,7 +1244,7 @@ impl Runner for StepRunner {
             .map(|content| content.apart(&self.model, self.stream.as_ref()))
             .transpose()?;
 
-        let (workspace, slot_rows) = match &self.stream {
+        let (workspace, state_copy) = match &self.stream {
             Some(stream) => {
                 let device = stream.device();
                 // The scratch set's groups share one workspace, the cache's.
@@ -1263,17 +1263,15 @@ impl Runner for StepRunner {
                     }
                     None => None,
                 };
-                let slot_rows = match self.state {
-                    Some(_) => {
-                        let bytes = self.layout.rows() * std::mem::size_of::<u32>();
-                        Some((
-                            crate::memory::allocation::Storage::linear(device, bytes)?,
-                            platform::PinnedBuffer::new(device, bytes)?,
-                        ))
-                    }
+                let state_copy = match &self.state {
+                    Some(state) => Some(super::StateCopy::new(
+                        stream,
+                        self.layout.rows(),
+                        state.aligns.dim(0)?,
+                    )?),
                     None => None,
                 };
-                (workspace, slot_rows)
+                (workspace, state_copy)
             }
             None => (None, None),
         };
@@ -1286,14 +1284,16 @@ impl Runner for StepRunner {
             snapshot = slots.bytes_held(),
             workspace = held(workspace.as_ref().map(|(storage, _)| storage)),
             content = content.as_ref().map_or(0, ContentState::bytes_held),
-            slot_rows = held(slot_rows.as_ref().map(|(storage, _)| storage)),
+            state_copy = state_copy
+                .as_ref()
+                .map_or(0, |copy| copy.rows.bytes() + copy.none.bytes()),
             "a runner holds the memory of its detached paired forwards"
         );
         self.detachment = Some(super::Detachment {
             slots,
             workspace,
             content,
-            slot_rows,
+            state_copy,
         });
         Ok(Some(graphs))
     }
@@ -1302,7 +1302,6 @@ impl Runner for StepRunner {
         &mut self,
         batch: &Batch,
         tables: &BlockTables,
-        kernels: &Arc<ops::Generation>,
     ) -> Result<crate::runner::Snapshot> {
         if self.union.is_some() {
             return Err(Error::Unsupported(
@@ -1375,7 +1374,7 @@ impl Runner for StepRunner {
             hook(PageWork::BeforeShadow(batch, &first, tables))?;
         }
         // ... each state row's live pages into its scratch state pages, ...
-        self.snapshot_state(&bucket, kernels)?;
+        self.snapshot_state(&bucket)?;
         // ... and each row's slot state into the snapshot, which the forward's rows read.
         if let Some(detachment) = &self.detachment {
             let moved = columns::compact_slots(
