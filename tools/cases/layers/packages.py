@@ -59,7 +59,6 @@ START = {
         ]
     ),
     "baseline": None,
-    "state_interval": None,
     "dependencies": {},
     "main": [],
 }
@@ -158,8 +157,15 @@ CHANGES = [
     (
         "07-context",
         "the model's recurrent state checkpointed every 128 tokens instead of "
-        "256 (kv_cache_config.state_interval)",
-        lambda s: {**s, "state_interval": 128},
+        "256: the allocator slab's interval (slab::register)",
+        lambda s: {
+            **s,
+            "dependencies": {
+                **s["dependencies"],
+                "slab": f"{ROOT}/packages/allocators/slab",
+            },
+            "main": s["main"] + ["slab::register(128);"],
+        },
     ),
     (
         "08-weights",
@@ -268,14 +274,6 @@ def cargo_toml(name: str, what: str, s: dict) -> str:
     ]
     if s["baseline"] is not None:
         lines.append(f"baseline = {s['baseline']}")
-    if s["state_interval"] is not None:
-        lines += [
-            "",
-            "[package.metadata.evoserve.kv_cache_config]",
-            "# The decoded tokens between two checkpoints of a request's",
-            "# recurrent state (256 unless stated).",
-            f"state_interval = {s['state_interval']}",
-        ]
     lines += [
         "",
         "[package.metadata.evoserve.storage_config]",
