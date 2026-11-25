@@ -494,7 +494,7 @@ fn imports_across_two_replicas_that_wait_on_each_other_s_lends_end_with_the_leas
         let grow = Request::Grow {
             group: GroupId(0),
             stamp: 1,
-            items: vec![(OwnerId(1), 1)],
+            items: vec![(OwnerId(1), vec![(KV, 1)])],
         };
         assert!(matches!(
             asked(&mut fixture, queue, grow),
@@ -542,7 +542,7 @@ fn imports_across_two_replicas_that_wait_on_each_other_s_lends_end_with_the_leas
         let grow = Request::Grow {
             group: GroupId(0),
             stamp: 1,
-            items: vec![(OwnerId(2), 1)],
+            items: vec![(OwnerId(2), vec![(KV, 1)])],
         };
         assert!(matches!(
             asked(&mut fixture, queue, grow),

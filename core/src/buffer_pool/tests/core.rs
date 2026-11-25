@@ -9,7 +9,12 @@ fn an_owner_gets_the_lowest_slot_row_and_then_the_one_given_up_last() {
         owner: OwnerId(3),
         group: PREFILL,
     });
-    assert_eq!(full, Some(Completion::Shortage { owner: Some(OwnerId(3)) }));
+    assert_eq!(
+        full,
+        Some(Completion::Shortage {
+            owner: Some(OwnerId(3))
+        })
+    );
 
     assert_eq!(fixture.detach(1, Vec::new()), Some(Completion::Done));
     assert_eq!(fixture.attach(4, PREFILL), 1);
@@ -70,7 +75,7 @@ fn a_request_that_names_what_does_not_fit_is_refused_and_changes_nothing() {
     let elsewhere = Request::Grow {
         group: DECODE,
         stamp: 1,
-        items: vec![(OwnerId(5), 3)],
+        items: vec![(OwnerId(5), vec![(KV, 3)])],
     };
     assert_eq!(fixture.ask(elsewhere), refused(Cause::Group));
     assert_eq!(fixture.grow(5, 8), refused(Cause::Size));
@@ -539,7 +544,7 @@ fn a_listing_states_a_group_holding_a_block_of_another_epoch_s_arena_on_its_memo
         Request::Grow {
             group: GroupId(0),
             stamp: 1,
-            items: vec![(owner, 1)],
+            items: vec![(owner, vec![(KV, 1)])],
         },
         Request::Commit {
             owner,
@@ -803,7 +808,7 @@ fn a_load_names_the_encoding_of_the_host_copies_it_reads() {
         Request::Grow {
             group: GroupId(0),
             stamp: 1,
-            items: vec![(OwnerId(1), 1)],
+            items: vec![(OwnerId(1), vec![(KV, 1)])],
         },
         Request::Commit {
             owner: OwnerId(1),
@@ -843,7 +848,12 @@ fn a_load_names_the_encoding_of_the_host_copies_it_reads() {
     // Each key's device block leaves by its own session's eviction: the other layout's block lies
     // in an arena of its own.
     for (queue, name) in [(QUEUE, 7), (other, 8)] {
-        let evict = fixture.submit(queue, Request::Evict { keys: vec![key(name)] });
+        let evict = fixture.submit(
+            queue,
+            Request::Evict {
+                keys: vec![key(name)],
+            },
+        );
         assert_eq!(
             fixture.response(evict),
             Some(Completion::Evicted {
@@ -880,4 +890,86 @@ fn a_load_names_the_encoding_of_the_host_copies_it_reads() {
         panic!("no copy")
     };
     assert_eq!((keys, encodings), (vec![key(8)], Some(([9; 32], [0; 32]))));
+}
+
+/// A `Grow` item reaches each context class by its own bound: a class grows the blocks up to the
+/// position the item reaches in it, and a class it names no reach of grows none. An item that
+/// names a class of no context, or one class twice, is refused and changes nothing.
+#[test]
+fn a_grow_item_grows_each_context_class_to_its_own_reach() {
+    let mut fixture = Fixture::new();
+
+    // A session whose products are a second appended context, of two positions a block, in the
+    // same arena as its KV.
+    fixture.pool.grant(8, 0, 1 << 20);
+    let arena = fixture.pool.open_region(
+        "units of two contexts",
+        Medium::Device,
+        8,
+        (PAGE, PAGE),
+        0,
+        9,
+        9,
+    );
+    let (mut classes, trajectory) = classes();
+    classes[PRODUCT as usize].context = Some(Context::Appended { positions: 2 });
+    classes[PRODUCT as usize].pages = vec![(PAGE, PAGE)];
+    let regions = vec![vec![arena], Vec::new(), vec![arena], Vec::new()];
+    fixture.pool.open(
+        2,
+        2,
+        false,
+        (classes, trajectory),
+        vec![(GroupId(0), group(0, 2, regions, Memories::one(0)))],
+    );
+    fixture.arena((2, 0), arena, 8);
+
+    let queue = (2, 0);
+    let owner = OwnerId(1);
+    let attach = fixture.submit(
+        queue,
+        Request::Attach {
+            owner,
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(
+        fixture.response(attach),
+        Some(Completion::Attached { .. })
+    ));
+    let grow = |stamp, reaches: Vec<(u8, u32)>| Request::Grow {
+        group: GroupId(0),
+        stamp,
+        items: vec![(owner, reaches)],
+    };
+    // The furthest reach and the `(class, position)` of each block a `Place` states.
+    let placed = |completion: Option<Completion>| match completion {
+        Some(Completion::Place {
+            through, blocks, ..
+        }) => {
+            let blocks: Vec<(u8, u32)> = blocks.into_iter().map(|(c, at, _)| (c, at)).collect();
+            (through, blocks)
+        }
+        other => panic!("a grow responded {other:?}"),
+    };
+
+    // KV reaches position 3 (three blocks of one position), products position 2 (one block).
+    let first = fixture.submit(queue, grow(1, vec![(KV, 3), (PRODUCT, 2)]));
+    assert_eq!(
+        placed(fixture.response(first)),
+        (3, vec![(KV, 0), (KV, 1), (KV, 2), (PRODUCT, 0)])
+    );
+
+    // Products alone reach further: KV grows nothing.
+    let second = fixture.submit(queue, grow(2, vec![(PRODUCT, 4)]));
+    assert_eq!(placed(fixture.response(second)), (4, vec![(PRODUCT, 1)]));
+
+    // A class of no context, or a class named twice, is refused and takes no page.
+    let refused = |cause| Some(Completion::Refused { cause });
+    let free = fixture.free(arena);
+    let stray = fixture.submit(queue, grow(3, vec![(KV, 5), (TRAJECTORY, 5)]));
+    assert_eq!(fixture.response(stray), refused(Cause::Class));
+    let twice = fixture.submit(queue, grow(3, vec![(KV, 5), (KV, 6)]));
+    assert_eq!(fixture.response(twice), refused(Cause::Class));
+    assert_eq!(fixture.free(arena), free);
 }

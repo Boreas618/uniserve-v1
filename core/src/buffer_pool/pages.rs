@@ -176,6 +176,84 @@ fn copy_shapes(pages: &Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     out
 }
 
+/// The position a `Grow` item reaches in context class `class`: its reach of the class, `None`
+/// when it names none.
+fn reach_of(reaches: &[(u8, u32)], class: u8) -> (res: Option<u32>)
+    ensures
+        res.is_some() ==> exists|i: int| 0 <= i < reaches@.len() && reaches@[i].0 == class,
+{
+    let mut i: usize = 0;
+    while i < reaches.len()
+        invariant
+            0 <= i <= reaches@.len(),
+        decreases reaches@.len() - i,
+    {
+        if reaches[i].0 == class {
+            return Some(reaches[i].1);
+        }
+        i = i + 1;
+    }
+    None
+}
+
+/// The furthest position a `Grow` item reaches in any of its classes, 0 when it reaches none.
+fn reaches_top(reaches: &Vec<(u8, u32)>) -> u32 {
+    let mut top: u32 = 0;
+    let mut i: usize = 0;
+    while i < reaches.len()
+        invariant
+            0 <= i <= reaches@.len(),
+        decreases reaches@.len() - i,
+    {
+        if reaches[i].1 > top {
+            top = reaches[i].1;
+        }
+        i = i + 1;
+    }
+    top
+}
+
+/// Whether every reach of a `Grow` item names a context class of the group, each class once.
+fn reaches_named(shapes: &Vec<Shape>, reaches: &Vec<(u8, u32)>) -> bool {
+    let mut i: usize = 0;
+    while i < reaches.len()
+        invariant
+            0 <= i <= reaches@.len(),
+        decreases reaches@.len() - i,
+    {
+        let class = reaches[i].0;
+        let mut shaped = false;
+        let mut s: usize = 0;
+        while s < shapes.len()
+            invariant
+                0 <= s <= shapes@.len(),
+            decreases shapes@.len() - s,
+        {
+            if shapes[s].class == class {
+                shaped = true;
+            }
+            s = s + 1;
+        }
+        if !shaped {
+            return false;
+        }
+        let mut j: usize = 0;
+        while j < i
+            invariant
+                0 <= j <= i,
+                i < reaches@.len(),
+            decreases i - j,
+        {
+            if reaches[j].0 == class {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    true
+}
+
 /// The blocks `[held, need)` an appended context of `positions` positions a block lacks up to
 /// position `through`, given the last position it holds.
 fn appended(last: Option<u32>, positions: u32, through: u32) -> (u64, u64) {
@@ -786,7 +864,7 @@ impl BufferPool {
         id: RequestId,
         group: GroupId,
         stamp: u64,
-        items: &[(OwnerId, u32)],
+        items: &[(OwnerId, Vec<(u8, u32)>)],
     ) -> (res: Taken)
         requires
             old(self).inv(),
@@ -812,7 +890,11 @@ impl BufferPool {
                 0 <= v <= items@.len(),
             decreases items@.len() - v,
         {
-            let (owner, through) = items[v];
+            let owner = items[v].0;
+            let reaches = &items[v].1;
+            if !reaches_named(&shapes, reaches) {
+                return Err(Cause::Class);
+            }
             let oidx = match self.settled(client, owner) {
                 Ok(i) => i,
                 Err(cause) => return Err(cause),
@@ -829,7 +911,11 @@ impl BufferPool {
                 decreases shapes@.len() - s,
             {
                 let shape = &shapes[s];
-                let (held, need) = if (shape.class as usize) < self.owners.val_at(oidx).tables.len() {
+                let reach = reach_of(reaches, shape.class);
+                let (held, need) = if reach.is_none() {
+                    (0, 0)
+                } else if (shape.class as usize) < self.owners.val_at(oidx).tables.len() {
+                    let through = match reach { Some(t) => t, None => 0 };
                     let table = &self.owners.val_at(oidx).tables[shape.class as usize];
                     match shape.context {
                         Context::Appended { positions } => appended(last_position(table), positions, through),
@@ -871,10 +957,11 @@ impl BufferPool {
                 0 <= i <= items@.len(),
             decreases items@.len() - i,
         {
-            let (owner, through) = items[i];
+            let owner = items[i].0;
+            let through = reaches_top(&items[i].1);
             let set = self.next_set;
             self.next_set = if self.next_set < usize::MAX { self.next_set + 1 } else { 0 };
-            let blocks = self.grow_item(queue, owner, group, &shapes, set, through, &mut demands);
+            let blocks = self.grow_item(queue, owner, group, &shapes, set, &items[i].1, &mut demands);
             if blocks.len() == 0 {
                 self.complete(queue, id, Completion::Place { owner, through, blocks: Vec::new() });
             } else {
@@ -890,7 +977,8 @@ impl BufferPool {
         Ok(None)
     }
 
-    /// The blocks one `Grow` item makes for `owner` up to `through`, each listed private in the
+    /// The blocks one `Grow` item makes for `owner`, in each context class up to the position the
+    /// item reaches in it (none in a class it names no reach of), each listed private in the
     /// owner's table and held by the placement too; their demands are appended to `demands` as
     /// page set `set`.
     fn grow_item(
@@ -900,7 +988,7 @@ impl BufferPool {
         group: GroupId,
         shapes: &Vec<Shape>,
         set: usize,
-        through: u32,
+        reaches: &Vec<(u8, u32)>,
         demands: &mut Vec<arena::Demand>,
     ) -> (blocks: Vec<(BlockId, u8, u32, u32)>)
         requires
@@ -932,7 +1020,11 @@ impl BufferPool {
                 Some(i) => i,
                 None => return blocks,
             };
-            let (first, end) = if (class as usize) < self.owners.val_at(oidx).tables.len() {
+            let reach = reach_of(reaches.as_slice(), class);
+            let through = match reach { Some(t) => t, None => 0 };
+            let (first, end) = if reach.is_none() {
+                (0, 0)
+            } else if (class as usize) < self.owners.val_at(oidx).tables.len() {
                 let table = &self.owners.val_at(oidx).tables[class as usize];
                 match shape.context {
                     Context::Appended { positions } => appended(last_position(table), positions, through),

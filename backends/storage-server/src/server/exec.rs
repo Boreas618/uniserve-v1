@@ -912,7 +912,7 @@ mod tests {
             Request::Grow {
                 group: GroupId(0),
                 stamp: 1,
-                items: vec![(OwnerId(1), 64)],
+                items: vec![(OwnerId(1), vec![(0, 64)])],
             },
         );
         assert_eq!(
@@ -952,7 +952,7 @@ mod tests {
             Request::Grow {
                 group: GroupId(0),
                 stamp: 2,
-                items: vec![(OwnerId(1), 128)],
+                items: vec![(OwnerId(1), vec![(0, 128)])],
             },
         );
         let (second, held) = asked(&mut pair);

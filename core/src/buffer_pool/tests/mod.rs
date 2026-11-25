@@ -380,7 +380,7 @@ impl Fixture {
         self.ask(Request::Grow {
             group,
             stamp,
-            items: vec![(OwnerId(owner), through)],
+            items: vec![(OwnerId(owner), vec![(KV, through)])],
         })
     }
 

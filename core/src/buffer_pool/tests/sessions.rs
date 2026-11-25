@@ -27,7 +27,7 @@ fn a_copy_made_on_trial_is_visible_to_its_epoch_alone_until_the_update_is_commit
         Request::Grow {
             group: GroupId(0),
             stamp: 1,
-            items: vec![(OwnerId(1), 1)],
+            items: vec![(OwnerId(1), vec![(KV, 1)])],
         },
     );
     let commit = Request::Commit {
@@ -90,7 +90,7 @@ fn a_state_names_each_owner_under_its_session_and_each_epoch_with_its_trial() {
         Request::Grow {
             group: GroupId(0),
             stamp: 1,
-            items: vec![(OwnerId(1), 1)],
+            items: vec![(OwnerId(1), vec![(KV, 1)])],
         },
     );
     let commit = Request::Commit {
@@ -230,7 +230,7 @@ fn what_a_rolled_back_epoch_made_is_evicted() {
         Request::Grow {
             group: GroupId(0),
             stamp: 1,
-            items: vec![(OwnerId(1), 2)],
+            items: vec![(OwnerId(1), vec![(KV, 2)])],
         },
     );
     let commit = Request::Commit {

@@ -184,6 +184,9 @@ struct Backend<'a> {
     completed: u64,
     held: u64,
     measures: Measures,
+    /// The context classes a step grows, the appended one first: the per-request state's too
+    /// when the model keeps one.
+    contexts: Vec<u8>,
 }
 
 /// How a `Grow` of one owner ended.
@@ -248,16 +251,25 @@ impl Backend<'_> {
                     }
                     Output::Allocate(question) => {
                         if let Some(held) = question.held() {
-                            assert!(held.is_empty(), "the arena holds nothing before its first question");
+                            assert!(
+                                held.is_empty(),
+                                "the arena holds nothing before its first question"
+                            );
                         }
-                        let demands: Vec<Demand> =
-                            question.demands().iter().map(|d| demand(&d.stated())).collect();
+                        let demands: Vec<Demand> = question
+                            .demands()
+                            .iter()
+                            .map(|d| demand(&d.stated()))
+                            .collect();
                         let offsets = self.allocator.allocate(&demands);
                         inputs.push_back(question.answer(offsets));
                     }
                     Output::Migrate(question) => {
-                        let unplaced: Vec<Demand> =
-                            question.unplaced().iter().map(|d| demand(&d.stated())).collect();
+                        let unplaced: Vec<Demand> = question
+                            .unplaced()
+                            .iter()
+                            .map(|d| demand(&d.stated()))
+                            .collect();
                         let moves: Vec<_> = self
                             .allocator
                             .migrate(&unplaced)
@@ -266,7 +278,8 @@ impl Backend<'_> {
                             .collect();
                         // The bytes the allocator moves: every move it names, as the comparison
                         // counts them. The pool copies a page moved twice in one answer once.
-                        self.measures.moved_bytes += moves.iter().map(|(page, _)| page.bytes).sum::<u64>();
+                        self.measures.moved_bytes +=
+                            moves.iter().map(|(page, _)| page.bytes).sum::<u64>();
                         inputs.push_back(question.answer(moves));
                     }
                     Output::Move(moved) => inputs.push_back(moved.finished(true, Vec::new())),
@@ -306,10 +319,22 @@ impl Backend<'_> {
         let completions = self.submit(Request::Grow {
             group: GROUP,
             stamp: self.completed + 1,
-            items: vec![(owner, through)],
+            items: vec![(
+                owner,
+                self.contexts
+                    .iter()
+                    .map(|&class| (class, through))
+                    .collect(),
+            )],
         });
         match &completions[..] {
-            [Completion::Place { owner: placed, blocks, .. }] => {
+            [
+                Completion::Place {
+                    owner: placed,
+                    blocks,
+                    ..
+                },
+            ] => {
                 assert_eq!(*placed, owner);
                 self.held += blocks
                     .iter()
@@ -330,7 +355,10 @@ impl Backend<'_> {
     fn attach(&mut self) -> OwnerId {
         self.owner += 1;
         let owner = OwnerId(self.owner);
-        let completions = self.submit(Request::Attach { owner, group: GROUP });
+        let completions = self.submit(Request::Attach {
+            owner,
+            group: GROUP,
+        });
         assert!(
             matches!(completions[..], [Completion::Attached { .. }]),
             "{completions:?}"
@@ -345,7 +373,10 @@ impl Backend<'_> {
             owner,
             after: Vec::new(),
         });
-        assert!(matches!(completions[..], [Completion::Done]), "{completions:?}");
+        assert!(
+            matches!(completions[..], [Completion::Done]),
+            "{completions:?}"
+        );
         self.held -= bytes;
     }
 }
@@ -448,7 +479,11 @@ fn pool(model: &Model, arena: u64) -> BufferPool {
             slots: SLOTS,
             regions: vec![
                 vec![ARENA],
-                if model.per_request.is_empty() { Vec::new() } else { vec![ARENA] },
+                if model.per_request.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![ARENA]
+                },
                 Vec::new(),
             ],
             receives: Vec::new(),
@@ -491,6 +526,11 @@ pub(crate) fn replay(
         completed: 0,
         held: 0,
         measures: Measures::default(),
+        contexts: if model.per_request.is_empty() {
+            vec![0]
+        } else {
+            vec![0, 1]
+        },
     };
 
     // The slot rows enter their region, and the arena takes its bytes.
@@ -498,7 +538,12 @@ pub(crate) fn replay(
         arena: u32::from(SLOTS),
         bytes: u64::from(ROWS),
     });
-    assert_eq!(rows, [Completion::Resized { bytes: u64::from(ROWS) }]);
+    assert_eq!(
+        rows,
+        [Completion::Resized {
+            bytes: u64::from(ROWS)
+        }]
+    );
     let sized = base.submit(Request::Resize {
         arena: u32::from(ARENA),
         bytes: arena,
@@ -590,7 +635,11 @@ pub(crate) fn replay(
         // The step's batch ends: the ledger asks the allocator for the moves it wants on its
         // own, with every page of the step placed.
         base.advance(base.completed + 1);
-        assert_eq!(base.pool.check(), Ok(()), "the pool's records agree with its ledger");
+        assert_eq!(
+            base.pool.check(),
+            Ok(()),
+            "the pool's records agree with its ledger"
+        );
 
         base.measures.steps += 1;
         running_sum += running.len();
