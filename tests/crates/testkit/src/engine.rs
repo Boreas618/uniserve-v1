@@ -39,7 +39,7 @@ use proto::config::EngineArgs;
 use service::Connection;
 use storage::QueuePair;
 use storage::protocol::Segment;
-use storage::runtime::{Open, Opened, Region, Medium};
+use storage::runtime::{Medium, Open, Opened, Region};
 
 use crate::{FakeExecutor, InProcessPool};
 
@@ -344,31 +344,36 @@ fn turn(pool: &mut InProcessPool, ended: &Receiver<()>, pace: Receiver<Pace>) {
 }
 
 /// Grows each device region of the session of `open` that `opened` states [`short`] to its whole
-/// numbering, by a `Resize` to the scheduler of `inboxes` whose queue pair carries the region's
-/// capacity words, and awaits every reply: no unit enters a region before its segment is granted.
+/// numbering, by a `Resize` to the scheduler of `inboxes` whose groups take pages there (the
+/// arena's allocator answers on that scheduler's queue pair), and awaits every reply: no unit
+/// enters a region before its segment is granted.
 ///
 /// # Errors
 ///
 /// When a scheduler stopped, or a region grew short of its numbering.
 fn grow(inboxes: &[Sender<Message>], open: &Open, opened: &Opened) -> Result<()> {
     let mut replies = Vec::new();
-    for (scheduler, registers) in opened.registers.iter().enumerate() {
-        for &(number, _) in &registers.capacity {
-            let Some(index) = opened.regions.iter().position(|&(n, _)| n == number) else {
-                continue;
-            };
-            let Some(target) = short(&open.regions[index], opened.regions[index].1) else {
-                continue;
-            };
-            let inbox = inboxes
-                .get(scheduler)
-                .with_context(|| format!("no inbox of scheduler {scheduler}"))?;
-            let (reply, replied) = crossbeam_channel::bounded(1);
-            inbox
-                .send(Message::Resize(number, target, reply))
-                .map_err(|_| anyhow!("scheduler {scheduler} stopped"))?;
-            replies.push((scheduler, number, target, replied));
-        }
+    for (index, &(number, units)) in opened.regions.iter().enumerate() {
+        let Some(target) = short(&open.regions[index], units) else {
+            continue;
+        };
+        // The scheduler one of whose groups names the region.
+        let scheduler = open.schedulers.iter().position(|groups| {
+            open.groups.iter().any(|group| {
+                groups.contains(&group.id) && group.regions.iter().flatten().any(|r| *r == number)
+            })
+        });
+        let Some(scheduler) = scheduler else {
+            continue;
+        };
+        let inbox = inboxes
+            .get(scheduler)
+            .with_context(|| format!("no inbox of scheduler {scheduler}"))?;
+        let (reply, replied) = crossbeam_channel::bounded(1);
+        inbox
+            .send(Message::Resize(number, target, reply))
+            .map_err(|_| anyhow!("scheduler {scheduler} stopped"))?;
+        replies.push((scheduler, number, target, replied));
     }
 
     for (scheduler, number, target, replied) in replies {
