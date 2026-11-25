@@ -3259,6 +3259,43 @@ impl Serving {
         }
     }
 
+    /// `Input::Withdraw`: the open answer leaves whole, each of its reservations withdrawn,
+    /// placed or not, and each of its requests asked again; nothing of it launches.
+    fn withdraw(&mut self)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        let (_, planned) = match self.pending.take() {
+            Some(p) => p,
+            None => {
+                self.refuse();
+                proof {
+                    lemma_same_links(pre, *self, Set::empty());
+                }
+                return;
+            },
+        };
+        proof {
+            lemma_same_links(pre, *self, Set::empty());
+        }
+        let mut k: usize = 0;
+        while k < planned.len()
+            invariant
+                self.spec_inv(),
+            decreases planned@.len() - k,
+        {
+            self.withdraw_planned(&planned[k]);
+            self.ask_next(planned[k].row.slot);
+            proof {
+                assert(self.spec_linked(Set::empty()));
+            }
+            k += 1;
+        }
+    }
+
     /// Launches the pending answer once the pool placed every reservation it holds: `Requests`
     /// records each work's step in flight, the scheduler launches the answer, and each group's
     /// batch leaves as a [`Launch`]. An answer the scheduler no longer takes, or one of whose rows
@@ -5887,6 +5924,7 @@ impl Machine for Serving {
             Input::MoveGroup { request, group } => self.move_group(request, group),
             Input::Drain { deadline } => self.drain(deadline),
             Input::Uncordon => self.uncordon(),
+            Input::Withdraw => self.withdraw(),
             Input::Migrated(migrated) => self.migrated(migrated),
             Input::Tick { now } => self.tick(now),
             Input::Reclaim { block } => self.reclaim(block),

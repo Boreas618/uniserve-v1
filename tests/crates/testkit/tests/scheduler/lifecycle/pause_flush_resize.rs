@@ -259,3 +259,49 @@ fn a_change_of_numerics_drops_the_pins_a_preempted_request_waited_to_make() {
     }
     assert_eq!(harness.failure(), None);
 }
+
+/// A pause that comes after the pool placed one reservation of the decided answer and before it
+/// placed another holds that answer open, and launches nothing of it: the change of the numerics
+/// at its boundary withdraws the answer whole, its placed reservation too, so no step of the old
+/// numerics launches and the replacement of the declarations is taken; both requests resume and
+/// run to their ends.
+#[test]
+fn a_change_of_numerics_withdraws_the_answer_a_pause_split_the_placements_of() {
+    let mut harness = Deployment::tokens().build();
+    let first = harness.submit(token(1, 9, 20));
+    harness.run_until(40, |harness| harness.tokens(first).len() >= 2);
+    let second = harness.submit(token(2, 9, 20));
+    harness.run_until(20, |harness| harness.owner(second, A).is_some());
+    for _ in 0..2 {
+        harness.step();
+    }
+    // The second request's reservations wait at the pool while the first one's are placed.
+    let owner = harness.owner(second, A);
+    harness.pool.withhold(move |request, _| {
+        matches!(request, Request::Grow { items, .. } if items.iter().any(|(of, _)| Some(*of) == owner))
+    });
+    harness.step();
+    harness.step();
+
+    let (reply, replied): (_, Receiver<()>) = bounded(1);
+    harness.apply(Message::Pause(reply));
+    harness.step();
+    harness.pool.release();
+    harness.run_until(40, |_| !replied.is_empty());
+    let (reply, renumbered) = bounded(1);
+    let changed = engine::batch::Numerics(storage::key::Digest::new(b"other numerics").key());
+    harness.apply(Message::Numerics(changed, reply));
+    renumbered.try_recv().unwrap();
+    harness.apply(Message::Resume);
+    harness.settle(400);
+
+    assert_eq!(harness.failure(), None);
+    for id in [first, second] {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(id).len(), 20);
+    }
+}

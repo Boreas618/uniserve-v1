@@ -385,6 +385,11 @@ pub enum Input {
     Drain { deadline: Option<u64> },
     /// The scheduler admits requests again; a deadline of a drain no longer applies.
     Uncordon,
+    /// The open answer is withdrawn whole: every reservation it holds, placed or not, is
+    /// withdrawn (its positions released) and nothing of it launches; each of its requests is
+    /// asked again. With no open answer it is refused. A scheduler whose pause must leave no
+    /// answer open (a change of declarations at the pause's boundary) gives it.
+    Withdraw,
     /// A request with no step in flight, no reservation and no row on the device moves to
     /// `group`: its later steps run there.
     MoveGroup { request: RequestId, group: GroupId },
