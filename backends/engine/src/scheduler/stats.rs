@@ -197,6 +197,12 @@ impl Scheduler {
         }
     }
 
+    /// Counts a running request preempted for room (SD §3.6): it gave back every page it held
+    /// and waits, with its record, to be resumed.
+    pub(super) fn count_preempted(&mut self) {
+        add(&mut self.stats.preempted_requests, 1);
+    }
+
     /// Counts `blocks` cached blocks evicted from an arena of this scheduler's.
     pub(super) fn count_evicted(&mut self, blocks: usize) {
         add(&mut self.stats.evicted_blocks, blocks as u64);
