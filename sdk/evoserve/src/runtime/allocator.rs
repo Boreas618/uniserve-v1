@@ -80,9 +80,15 @@ pub enum Location {
 }
 
 /// A page a step needs, or a copy the base may keep.
+///
+/// A call names a demand for every page of every request it places (an admission of a long
+/// prompt names thousands), so a demand's message holds only what an allocator reads: its
+/// request crosses the module boundary as its identifier alone ([`request_id`]).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Demand {
-    /// The request whose context grows, or whose page the copy duplicates.
+    /// The request whose context grows, or whose page the copy duplicates: the view of the
+    /// request by its identifier, whose fields the base serves when read ([`Request::pending`]).
+    #[serde(with = "request_id")]
     pub request: Request,
     /// The context, as its index in the model's declaration.
     pub context: usize,
@@ -101,6 +107,35 @@ pub struct Demand {
     pub optional: bool,
     /// What the page copies: `None` for bytes a step computes, else where they are now.
     pub copy_of: Option<Location>,
+}
+
+/// The message of a demand's request: its identifier, which the request's view is made from
+/// again on the other side of the boundary ([`Request::new`]).
+///
+/// The base's ledger records a page's request by its identifier alone, and an allocator reads a
+/// request only through the fields the base serves by it, so the fields a handler states when it
+/// submits a request (its action, extra fields, protocol state, reply-to address) have no value
+/// in a demand. Encoding the request's whole message would decode and drop them for every page
+/// of every call, a cost that grows with every field a handler's request gains.
+mod request_id {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use crate::request::{Request, RequestId};
+
+    pub(super) fn serialize<S: Serializer>(
+        request: &Request,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        request.id().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Request, D::Error> {
+        let id = RequestId::deserialize(deserializer)?;
+
+        Ok(Request::new(id, None))
+    }
 }
 
 /// A page that moves to `to`: the free bytes of a place, or a tier.
@@ -160,7 +195,10 @@ mod tests {
 
     impl Allocator for Echo {
         fn allocate(&mut self, demands: &[Demand]) -> Vec<Option<u64>> {
-            demands.iter().map(|demand| Some(demand.bytes)).collect()
+            demands
+                .iter()
+                .map(|demand| Some(demand.request.id().0 + demand.bytes))
+                .collect()
         }
 
         fn deallocate(&mut self, pages: &[Page]) {
@@ -183,7 +221,8 @@ mod tests {
     }
 
     /// The base calls a registered allocator's methods at the indices `abi::allocator` states,
-    /// with their arguments and replies in the boundary's encoding.
+    /// with their arguments and replies in the boundary's encoding; a demand's request arrives as
+    /// the view of its identifier.
     #[test]
     fn the_base_reaches_each_method_at_its_index() {
         let mut echo = Echo::default();
@@ -218,7 +257,7 @@ mod tests {
         );
         assert_eq!(
             abi::decode::<Vec<Option<u64>>>(&offsets).unwrap(),
-            [Some(4096)]
+            [Some(7 + 4096)]
         );
 
         let moves = call(
