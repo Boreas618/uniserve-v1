@@ -965,7 +965,12 @@ impl Scheduler {
     fn resize(&mut self, region: u8, units: u32, reply: Sender<u32>) {
         let arena = u32::from(region);
         let part = self.part_bytes.get(&arena).copied().unwrap_or(0);
-        self.pair.submit(runtime::Request::Lease { arena });
+        // The arena's ledger is leased to one queue pair at a time: a promotion takes the lease
+        // of the arenas its scheduler's contexts take pages from; a region no ledger holds (the
+        // slot rows) has none to take.
+        if self.context_arenas().contains(&arena) {
+            self.pair.submit(runtime::Request::Lease { arena });
+        }
         self.pair.submit(runtime::Request::Resize {
             arena,
             bytes: u64::from(units).saturating_mul(part),

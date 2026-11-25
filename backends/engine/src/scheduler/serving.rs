@@ -721,19 +721,42 @@ impl Scheduler {
             }
             None => None,
         };
+        let home = self.homes.get(&id).copied().unwrap_or(0);
+        let capacity = &self.groups.get(home)?.capacity;
+        // The group's batch function of a step of the request now: its ingest function while
+        // prompt positions are left, then its verification when the deployment drafts, else
+        // its progress function.
+        let step = || {
+            if issued < view.prompt {
+                capacity.ingest_function()
+            } else if drafts > 0 {
+                capacity
+                    .verify_function()
+                    .or_else(|| capacity.progress_function())
+            } else {
+                capacity.progress_function()
+            }
+        };
         let named = match asked {
-            Some(Some(forward)) => Some((forward.function().to_owned(), forward.positions())),
-            Some(None) => return None,
-            None => {
-                let home = self.homes.get(&id).copied().unwrap_or(0);
-                let capacity = &self.groups.get(home)?.capacity;
-                if issued < view.prompt {
-                    let function = capacity.ingest_function()?.to_owned();
-                    Some((function, count(view.prompt - issued)))
+            // A model names the function of its step (`forward` for a causal model's every
+            // step); the group runs it as the batch function of that step, unless the name is
+            // one of the group's own batch functions.
+            Some(Some(forward)) => {
+                let named = forward.function();
+                let function = if capacity.is_ingest(named) || capacity.is_progress(named) {
+                    named
                 } else {
-                    let function = capacity.progress_function()?.to_owned();
-                    Some((function, 1))
-                }
+                    step()?
+                };
+                Some((function.to_owned(), forward.positions()))
+            }
+            Some(None) => return None,
+            None if issued < view.prompt => {
+                Some((step()?.to_owned(), count(view.prompt - issued)))
+            }
+            None => {
+                let verifies = drafts > 0 && capacity.verify_function().is_some();
+                Some((step()?.to_owned(), if verifies { 1 + drafts } else { 1 }))
             }
         };
         named.map(|(function, positions)| (self.function_number(&function), positions))
