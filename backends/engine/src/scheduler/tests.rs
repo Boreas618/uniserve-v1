@@ -43,7 +43,7 @@ struct Recorded {
         GroupId,
         u32,
         runtime::RequestId,
-        runtime::Request,
+        Option<runtime::Request>,
         Completion,
     )>,
 }
@@ -58,7 +58,7 @@ impl Executor for Recording {
         group: GroupId,
         slot: u32,
         id: runtime::RequestId,
-        request: runtime::Request,
+        request: Option<runtime::Request>,
         completion: Completion,
     ) {
         let mut recorded = self.0.lock().unwrap();
@@ -1559,18 +1559,18 @@ fn an_allocation_responded_after_its_owners_lend_is_stamped_is_not_mapped() {
     let attach = |owner| runtime::Request::Attach { owner, group: A };
     let attached = Completion::Attached { slot: 3 };
     tables
-        .map(3, runtime::RequestId(1), &attach(OWNER_A), &attached)
+        .map(3, runtime::RequestId(1), Some(&attach(OWNER_A)), &attached)
         .unwrap();
     for (_, stamped) in &stamps {
         tables.apply(stamped).unwrap();
     }
     for (_, slot, id, request, completion) in &maps {
-        tables.map(*slot, *id, request, completion).unwrap();
+        tables.map(*slot, *id, request.as_ref(), completion).unwrap();
     }
 
     let next = OwnerId(12);
     tables
-        .map(3, runtime::RequestId(2), &attach(next), &attached)
+        .map(3, runtime::RequestId(2), Some(&attach(next)), &attached)
         .unwrap();
     let reallocated = Completion::Allocated {
         runs: vec![(4, 11, 1)],
@@ -1580,7 +1580,7 @@ fn an_allocation_responded_after_its_owners_lend_is_stamped_is_not_mapped() {
         .map(
             3,
             runtime::RequestId(3),
-            &allocate(next, KV, 0, 1),
+            Some(&allocate(next, KV, 0, 1)),
             &reallocated,
         )
         .unwrap();

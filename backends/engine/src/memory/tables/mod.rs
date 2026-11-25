@@ -435,9 +435,15 @@ impl BlockTables {
         &mut self,
         slot: u32,
         id: RequestId,
-        request: &Request,
+        request: Option<&Request>,
         completion: &Completion,
     ) -> Result<()> {
+        let Some(request) = request else {
+            return Err(Error::Invalid(format!(
+                "request {}: the tables apply no {completion:?} that responds to no request",
+                id.0
+            )));
+        };
         match (request, completion) {
             (Request::Attach { owner, group }, Completion::Attached { slot: stated }) => {
                 self.check_group(*group)?;

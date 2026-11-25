@@ -517,7 +517,7 @@ impl Thread {
                 request,
                 completion,
             } => {
-                self.tables.map(slot, id, &request, &completion)?;
+                self.tables.map(slot, id, request.as_ref(), &completion)?;
                 Ok(done)
             }
             Job::Stamp(requests) => Ok(ControlFlow::Break((

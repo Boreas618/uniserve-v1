@@ -532,7 +532,7 @@ impl Scheduler {
             self.copies.insert(id.0, (*copier, bound));
         }
         self.flush_stamps();
-        self.executor.map(group, slot, id, request, completion);
+        self.executor.map(group, slot, id, Some(request), completion);
     }
 
     /// Gives up the copy that responded to request `copy` with `Finish { copy, ok: false }`, stamped

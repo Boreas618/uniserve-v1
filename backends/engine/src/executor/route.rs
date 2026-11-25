@@ -277,7 +277,7 @@ impl Route {
         group: GroupId,
         slot: u32,
         id: RequestId,
-        request: Request,
+        request: Option<Request>,
         completion: Completion,
     ) -> Result<Submission> {
         let route = self.group(group)?;
@@ -285,7 +285,7 @@ impl Route {
 
         let mut parts = Vec::with_capacity(route.workers.len() + route.remotes.len());
         for (index, remote) in route.remotes.iter().enumerate() {
-            let frame = MainProcessRequest::map(group, slot, id, &request, &completion);
+            let frame = MainProcessRequest::map(group, slot, id, request.as_ref(), &completion);
             let reporting = (&route.sequences, route.workers.len() + index);
             parts.push(remote.send(frame, Some(reporting))?);
         }

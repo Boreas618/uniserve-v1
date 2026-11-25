@@ -84,8 +84,9 @@ pub(crate) enum MainProcessRequest {
         /// The slot under which the request's entries are kept in the group.
         slot: u32,
         /// The request's record (`storage::runtime::Request::encode`), under
-        /// the request's number.
-        request: Vec<u8>,
+        /// the request's number; `None` for a completion that responds to no
+        /// request (`Move`, `Freed`).
+        request: Option<Vec<u8>>,
         /// The completion's record (`storage::runtime::Completion::encode`).
         completion: Vec<u8>,
     },
@@ -156,17 +157,21 @@ impl MainProcessRequest {
         group: GroupId,
         slot: u32,
         id: RequestId,
-        request: &Request,
+        request: Option<&Request>,
         completion: &Completion,
     ) -> Self {
-        let (mut encoded, mut response) = (Vec::new(), Vec::new());
-        request.encode(id, &mut encoded);
+        let request = request.map(|request| {
+            let mut encoded = Vec::new();
+            request.encode(id, &mut encoded);
+            encoded
+        });
+        let mut response = Vec::new();
         completion.encode(id, &mut response);
 
         Self::Map {
             group,
             slot,
-            request: encoded,
+            request,
             completion: response,
         }
     }

@@ -405,7 +405,7 @@ fn upstream_link(
                     completion,
                 } => (
                     Some(group),
-                    mapped(route, group, slot, &request, &completion),
+                    mapped(route, group, slot, request.as_deref(), &completion),
                 ),
                 MainProcessRequest::Stamp { group, requests } => (
                     Some(group),
@@ -506,20 +506,26 @@ fn mapped(
     route: &Route,
     group: GroupId,
     slot: u32,
-    request: &[u8],
+    request: Option<&[u8]>,
     completion: &[u8],
 ) -> Result<Submission> {
     let read = |error| Error::transport_source("reading the records of a map", error);
-    let (id, request) = Request::decode(request).map_err(read)?;
     let (responded, completion) = Completion::decode(completion).map_err(read)?;
-    if responded != id {
-        return Err(Error::transport(format!(
-            "a map carries request {} with the completion of request {}",
-            id.0, responded.0
-        )));
-    }
+    let request = match request {
+        Some(request) => {
+            let (id, request) = Request::decode(request).map_err(read)?;
+            if responded != id {
+                return Err(Error::transport(format!(
+                    "a map carries request {} with the completion of request {}",
+                    id.0, responded.0
+                )));
+            }
+            Some(request)
+        }
+        None => None,
+    };
 
-    route.map(group, slot, id, request, completion)
+    route.map(group, slot, responded, request, completion)
 }
 
 #[cfg(test)]

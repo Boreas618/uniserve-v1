@@ -280,7 +280,7 @@ impl Executor for WorkerExecutor {
         group: GroupId,
         slot: u32,
         id: runtime::RequestId,
-        request: runtime::Request,
+        request: Option<runtime::Request>,
         completion: Completion,
     ) {
         let submission = self.hand(group, |route| {
