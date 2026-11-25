@@ -297,6 +297,31 @@ pub trait Op: 'static {
     }
 }
 
+/// The operators whose kernels compute the base's own accounts on the device: a step's inputs
+/// and cache slots from the requests' progress ([`crate::progress::PrepareInputs`]), the commit
+/// of a step's results into that progress ([`crate::progress::Commit`]), the moves of the
+/// entries a commit compacts ([`crate::progress::CompactEntries`]) and the copies of the
+/// recurrent state a commit keeps ([`crate::context::CopyPages`]).
+///
+/// The base lends these kernels every request slot's progress and the whole arena writable, so
+/// what they compute is trusted as the base's own: only the built-in packages' module registers
+/// a kernel at one of these paths, once, and no registration covers it, at the path or below it.
+pub const RESERVED: [&str; 4] = [
+    crate::progress::PrepareInputs::NAME,
+    crate::progress::Commit::NAME,
+    crate::progress::CompactEntries::NAME,
+    crate::context::CopyPages::NAME,
+];
+
+/// The operator of [`RESERVED`] whose kernels' paths hold `key` (the operator's name, or a path
+/// below it), or `None` for a key of another operator.
+pub fn reserved(key: &str) -> Option<&'static str> {
+    RESERVED.into_iter().find(|operator| {
+        key.strip_prefix(operator)
+            .is_some_and(|below| below.is_empty() || below.starts_with('/'))
+    })
+}
+
 /// Checks and unpacks `N` arguments from a cross-instance [`Op::from_arguments`] list.
 pub fn listed<'a, const N: usize>(operator: &str, arguments: Vec<Arg<'a>>) -> Result<[Arg<'a>; N]> {
     let count = arguments.len();

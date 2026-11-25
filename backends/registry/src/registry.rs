@@ -20,7 +20,7 @@ use crate::{Error, Result};
 
 /// The interface of kernels, whose faults the registry takes down itself: a kernel runs inside
 /// another registration's call or the base's, neither of which can attribute its fault.
-const KERNEL: &str = "Kernel";
+pub(crate) const KERNEL: &str = "Kernel";
 
 /// The unified package registry of one host thread: `evoserve-builtins` layered underneath an
 /// optional deployment module in a single wasmtime `Store`.

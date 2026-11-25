@@ -18,6 +18,7 @@ use wasmtime::{
 
 use crate::mount_table::MountTable;
 use crate::objects::Objects;
+use crate::registry::KERNEL;
 use crate::{EPOCH_TICK_MS, Error, Result};
 
 /// The name of the base's function a rewritten function calls at its entry and exit.
@@ -1584,7 +1585,10 @@ fn register(
             entry,
             dispatch,
         };
-        let fault = state.table.register(interface, key, registered).err();
+        let fault = match reservation(state, interface, key) {
+            Some(fault) => Some(fault),
+            None => state.table.register(interface, key, registered).err(),
+        };
         if fault.is_none() {
             state
                 .registered
@@ -1596,6 +1600,37 @@ fn register(
         return Err(fault_trap(&mut caller, fault));
     }
     Ok(abi::OK)
+}
+
+/// The refusal of a registration of the kernel at `key` that would compute one of the base's own
+/// accounts ([`evoserve::kernel::RESERVED`]), or `None` for a registration the table takes.
+///
+/// The base lends those kernels every request slot's progress and the whole arena writable and
+/// checks nothing they compute, so their code is the base's own: the built-in packages' module
+/// registers each once, its kernel library first in its `main`, and nothing registers at or
+/// below that path after it. A deployment's kernel there, or a second built-in one, would cover
+/// the base's and decide every request's length and every token's cache slot.
+fn reservation(state: &StoreState, interface: &str, key: &str) -> Option<Fault> {
+    if interface != KERNEL {
+        return None;
+    }
+    let operator = evoserve::kernel::reserved(key)?;
+    let refusal = |by: &str| {
+        Fault::Trapped(format!(
+            "{by} registers a kernel at `{key}`, a path of `{operator}`, whose kernel computes \
+             the base's own accounts and is the built-in packages' alone"
+        ))
+    };
+    match state.active_origin {
+        Origin::Deployment => Some(refusal("the deployment's module")),
+        Origin::Builtin => state
+            .registered
+            .iter()
+            .any(|(held, path, _)| {
+                held == KERNEL && evoserve::kernel::reserved(path) == Some(operator)
+            })
+            .then(|| refusal("a second built-in package")),
+    }
 }
 
 /// `object`: calls `method` of the object behind `handle` (an `interface` the instance holds)
