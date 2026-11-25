@@ -956,8 +956,8 @@ pub(crate) mod dispatch_tests {
         type Args<'a> = FillArgs;
     }
 
-    /// A recorded call states the bytes the shadow outputs of the tensors it writes take, each
-    /// from an alignment boundary: what an update's comparison of it carves.
+    /// A recorded call states the bytes an update's comparison of it carves: the pending pairs'
+    /// differences area, then the shadow outputs of the tensors it writes.
     #[test]
     fn a_recorded_call_states_what_its_shadow_outputs_take() {
         let mut packages = TestPackages::new();
@@ -974,14 +974,11 @@ pub(crate) mod dispatch_tests {
         );
         call::<Fill>(FillArgs { out }).unwrap();
 
-        // The shadow output takes the tensor's bytes, and its difference two FP32 numbers from
-        // the next alignment boundary.
+        // The comparison region holds the differences of every pending pair first, and the
+        // shadow output then takes the tensor's bytes after them.
         let table = context.take_launches();
         assert_eq!(table.len(), 1);
-        assert_eq!(
-            table[0].3,
-            (3 * 50 * 2_u64).next_multiple_of(crate::allocator::ALIGNMENT) + 8
-        );
+        assert_eq!(table[0].3, crate::comparison::DIFFERENCES_AREA + 3 * 50 * 2);
     }
 
     struct Touch;
