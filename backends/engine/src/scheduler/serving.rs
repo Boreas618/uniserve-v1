@@ -1793,6 +1793,15 @@ impl Scheduler {
                 tables.push((class, at, count));
             }
         }
+        tracing::info!(
+            request = id.0,
+            lender = ?lend.endpoint,
+            session = lend.session,
+            owner = lend.owner,
+            positions = ?(base, top),
+            transport = ?runtime::transport_from_code(transport),
+            "a handoff's import starts"
+        );
         self.pair.submit(runtime::Request::Import {
             owner,
             tables,
@@ -2103,6 +2112,12 @@ impl Scheduler {
                             stored: 0,
                         });
                     }
+                    tracing::info!(
+                        request = id.0,
+                        owner = owner.0,
+                        tokens,
+                        "a handoff's lend stands"
+                    );
                     self.pair.lent(*owner);
                     self.take(lend.taken());
                     self.perform();
@@ -2156,6 +2171,7 @@ impl Scheduler {
                     let record = self.cache.get(&id).map_or(0, |entry| entry.prompt.len());
                     let blocks = tables.iter().map(|(_, _, count)| u64::from(*count)).sum();
                     let input = if top < record {
+                        tracing::info!(request = id.0, blocks, "a handoff's import landed");
                         self.count_import(Some(blocks));
                         import.imported(Vec::new())
                     } else {
