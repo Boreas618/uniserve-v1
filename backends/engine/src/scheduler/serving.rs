@@ -362,10 +362,11 @@ impl Scheduler {
             self.groups[home].held += 1;
             self.homes.insert(id, home);
             let prompt = arrival.prompt.len();
+            let writes = !arrival.no_write;
             self.take(Input::Arrived(arrival));
             // A prompt whose pages the group's arenas cannot hold at once ends with an error
             // before it computes anything, as the pool refuses pages past an arena's size.
-            if let Some((arena, need, size)) = self.shortfall(home, prompt) {
+            if let Some((arena, need, size)) = self.shortfall(home, prompt, writes) {
                 self.refuse(
                     id,
                     format!(
@@ -2156,11 +2157,15 @@ impl Scheduler {
             .serving
             .view(id.0)
             .is_some_and(|view| view.computed >= view.prompt);
-        if !self.fits(index, top) && decoding {
+        let writes = self
+            .cache
+            .get(&id)
+            .is_none_or(|entry| entry.input.cache.write);
+        if !self.fits(index, top, writes) && decoding {
             self.end_at_capacity(id);
             return;
         }
-        if let Some((arena, need, size)) = self.shortfall(index, top) {
+        if let Some((arena, need, size)) = self.shortfall(index, top, writes) {
             self.refuse(
                 id,
                 format!(
@@ -2344,15 +2349,16 @@ impl Scheduler {
     /// Whether group `index`'s arenas hold the pages a request's contexts need through `top`
     /// positions, were nothing else placed there: each appended context's blocks through `top`
     /// (a sliding window's only those its window reads, and the block it writes), each
-    /// overwritten context's live page, summed per arena.
-    fn fits(&self, index: usize, top: usize) -> bool {
-        self.groups.get(index).is_some() && self.shortfall(index, top).is_none()
+    /// overwritten context's live page and, for a request that `writes` the cache, the
+    /// checkpoint after each whole block its positions cross, summed per arena.
+    fn fits(&self, index: usize, top: usize, writes: bool) -> bool {
+        self.groups.get(index).is_some() && self.shortfall(index, top, writes).is_none()
     }
 
-    /// The arena of group `index` that cannot hold the pages of a `top`-position context, with
-    /// the bytes those pages need and the bytes the arena holds; `None` when every arena holds
-    /// them.
-    fn shortfall(&self, index: usize, top: usize) -> Option<(u32, u64, u64)> {
+    /// The arena of group `index` that cannot hold the pages of a `top`-position context of a
+    /// request that `writes` the cache or not ([`Scheduler::fits`]), with the bytes those pages
+    /// need and the bytes the arena holds; `None` when every arena holds them.
+    fn shortfall(&self, index: usize, top: usize, writes: bool) -> Option<(u32, u64, u64)> {
         let group = self.groups.get(index)?;
         let block = self.block_size.max(1);
         let mut needs: HashMap<u32, u64> = HashMap::new();
@@ -2374,6 +2380,10 @@ impl Scheduler {
                         all.min(window.div_ceil(block) + 1)
                     }
                 }
+                // The live page, and the checkpoints of a request that writes: each commit
+                // that crosses a block's end snapshots the state there in a page the step's
+                // `Grow` placed, and the request holds every snapshot it took while it runs.
+                Some(runtime::Context::Overwritten) if writes => 1 + top / block,
                 Some(runtime::Context::Overwritten) => 1,
                 None => 0,
             };
