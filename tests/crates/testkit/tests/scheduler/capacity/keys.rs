@@ -11,7 +11,9 @@
 //! otherwise. The cases assert that relation through the `Commit`s and `Pin`s the buffer pool
 //! takes, never a key's bytes.
 
-use proto::request::{Event, FinishReason, GenerationRequest, RequestId};
+use engine::batch::cache::ContextPolicy;
+use engine::scheduler::Message;
+use proto::request::{Event, FinishReason, GenerationRequest, MigrationCause, RequestId};
 use storage::Key;
 use storage::runtime::{OwnerId, Request};
 
@@ -373,4 +375,144 @@ fn a_batch_formed_across_a_commit_s_map_reads_the_mapped_blocks() {
         harness.events(unread)
     );
     assert_eq!(harness.tokens(unread).len(), 4);
+}
+
+/// Runs request `id` until it was sent `tokens` tokens, then drains the deployment with a deadline
+/// that has passed, so that the request leaves as migratable, and opens admission again. Returns
+/// the request's owner on group [`A`], the tokens it generated and the positions it wrote.
+fn migrate(harness: &mut Harness, id: RequestId, tokens: usize) -> (OwnerId, Vec<u32>, u32) {
+    harness.run_until(100, |harness| harness.tokens(id).len() >= tokens);
+    let owner = harness.owner(id, A).unwrap();
+    let (reply, paused) = crossbeam_channel::bounded(1);
+    harness.apply(Message::Pause(reply));
+    harness.run_until(10, |_| paused.try_recv().is_ok());
+
+    let (reply, drained) = crossbeam_channel::bounded(1);
+    harness.apply(Message::Drain(
+        MigrationCause::Drain,
+        Some(std::time::Instant::now()),
+        false,
+        reply,
+    ));
+    harness.run_until(50, |_| drained.try_recv().is_ok());
+    harness.apply(Message::Resume);
+    let Some(Event::Migratable { .. }) = harness.terminal(id) else {
+        panic!("{:?}", harness.events(id));
+    };
+
+    let written = harness
+        .batches_of(id)
+        .iter()
+        .flat_map(|batch| row_positions(batch, id))
+        .max()
+        .unwrap();
+    (owner, harness.tokens(id), written as u32 + 1)
+}
+
+/// The `Pin`s, `Load`s and `Clone`s the buffer pool took after the first `skip` requests it took,
+/// in order: what admissions read of the cache.
+fn read_requests(harness: &Harness, skip: usize) -> Vec<Request> {
+    let taken = harness.taken().into_iter().skip(skip);
+    taken
+        .filter(|request| {
+            matches!(
+                request,
+                Request::Pin { .. } | Request::Load { .. } | Request::Clone { .. }
+            )
+        })
+        .collect()
+}
+
+/// A request that leaves as migratable commits, in each full-attention and sliding-window class,
+/// its partial last block under its tail key with its token count, after the full blocks it
+/// committed as they filled: each class's full blocks under keys of their own, and its tail under
+/// a key that names no full block and no other class's tail (SD §4.3 "A tail"; §4.4 "Commit";
+/// §3.7 `free`).
+#[test]
+fn a_migrating_request_commits_its_partial_last_block_of_each_class_under_its_tail_key() {
+    let window = ContextPolicy::windowed(8);
+    let mut harness = Deployment::tokens()
+        .cache(&[(ContextPolicy::append(), BLOCK), (window, BLOCK)])
+        .build();
+    let id = harness.submit(token(1, 6, 20));
+    let (owner, _, written) = migrate(&mut harness, id, 5);
+    let (full, rest) = (written / BLOCK, written % BLOCK);
+    assert!(rest > 0, "{written} tokens end in a partial block");
+    harness.run(5);
+
+    let commits = commits(&harness, owner);
+    let mut tails = Vec::new();
+    for class in [0, 1] {
+        let of_class: Vec<(u8, u32, Key, u16)> = commits
+            .iter()
+            .filter(|commit| commit.0 == class)
+            .copied()
+            .collect();
+        let shape: Vec<(u32, u16)> = of_class.iter().map(|c| (c.1, c.3)).collect();
+        let mut expected: Vec<(u32, u16)> = (0..full).map(|at| (at, BLOCK as u16)).collect();
+        expected.push((full, rest as u16));
+        assert_eq!(shape, expected, "class {class}");
+        tails.push(of_class.last().unwrap().2);
+    }
+    for tail in &tails {
+        let named = commits.iter().filter(|commit| commit.2 == *tail).count();
+        assert_eq!(named, 1, "a tail's key names no other block");
+    }
+}
+
+/// A resumed request whose hit ends in the partial last block the request it continues
+/// committed as it left clones that block under its tail key, at the position after the blocks
+/// it pins, and continues from it (SD §4.4 "The hit": the hit extends to a partial last block
+/// every class holds under its tail key, which the request clones and writes; §8.1 "Keys").
+#[test]
+fn a_resumed_request_clones_the_partial_last_block_its_predecessor_left() {
+    let mut harness = Deployment::tokens().build();
+    let id = harness.submit(token(1, 6, 20));
+    let (owner, generated, written) = migrate(&mut harness, id, 5);
+    let (full, rest) = (written / BLOCK, written % BLOCK);
+    assert!(rest > 0, "{written} tokens end in a partial block");
+    harness.run(5);
+    let commits = commits(&harness, owner);
+    let tail = commits
+        .iter()
+        .find(|commit| commit.1 == full && commit.3 == rest as u16)
+        .map(|commit| commit.2)
+        .expect("the tail's commit");
+
+    let mut resumed = token(1, 6, 20);
+    resumed.generated_token_ids = generated;
+    let skip = (harness.batches().len(), harness.taken().len());
+    harness.submit(resumed);
+    harness.run_until(300, |harness| {
+        matches!(harness.events(id).last(), Some(Event::Finished { .. }))
+    });
+
+    let reads = read_requests(&harness, skip.1);
+    let pinned: Vec<Key> = commits
+        .iter()
+        .filter(|commit| commit.1 < full)
+        .map(|commit| commit.2)
+        .collect();
+    let [
+        Request::Pin {
+            class: 0,
+            at: 0,
+            keys,
+            ..
+        },
+        Request::Clone {
+            class: 0, at, key, ..
+        },
+    ] = &reads[..]
+    else {
+        panic!("{reads:?}");
+    };
+    assert_eq!(keys, &pinned);
+    assert_eq!((*at, *key), (full, tail));
+    assert_eq!(
+        first_written(&harness, id, skip.0),
+        written as i32,
+        "its first call decodes the last token of its context"
+    );
+    assert_eq!(harness.tokens(id).len(), 20, "it continues its budget");
 }
