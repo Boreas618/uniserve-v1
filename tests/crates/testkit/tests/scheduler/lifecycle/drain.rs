@@ -337,3 +337,26 @@ fn a_transferring_request_lends_its_prompt_and_its_continuation_imports_it() {
     );
     continued(&harness, id, PROMPT, &batches, &[PROMPT as i32]);
 }
+
+/// A request a drain evicts leaves as migratable only once the commits of its blocks completed:
+/// the daemon admits it on the engine that serves next as soon as it reads the terminal, and
+/// that admission looks up the blocks the request committed, which the pool publishes only when
+/// each commit takes effect. The drain is responded to after that terminal.
+#[test]
+fn a_drained_request_s_terminal_waits_for_its_commits() {
+    let mut harness = Deployment::tokens().build();
+    // The pool holds back every commit's answer: each block the request fills stays committing.
+    harness
+        .pool
+        .withhold(|request, _| matches!(request, Request::Commit { .. }));
+    let id = harness.submit(token(1, 2 * BLOCK, BUDGET));
+    harness.run_until(20, |harness| harness.tokens(id).len() >= 2);
+
+    let replied = harness.drain(Instant::now());
+    assert!(!replied_within(&mut harness, &replied, 10));
+    assert!(!drained(harness.events(id).last()), "{:?}", harness.events(id));
+
+    harness.pool.release();
+    assert!(replied_within(&mut harness, &replied, 10));
+    assert!(drained(harness.events(id).last()), "{:?}", harness.events(id));
+}

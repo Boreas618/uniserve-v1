@@ -133,6 +133,11 @@ pub struct Scheduler {
     functions: Vec<String>,
     /// The machine's reservations the pool has not answered, by the owner whose pages they grow.
     growing: HashMap<OwnerId, Grow>,
+    /// The `Migratable` terminal of each request that left while commits of its owner were on
+    /// their way to the buffer pool, sent once the last of them completed
+    /// ([`Scheduler::send_migrations`]): the daemon admits the request on the engine that serves
+    /// next as soon as it reads the terminal, and that admission looks up the blocks committed.
+    migrations: HashMap<RequestId, (OwnerId, Event)>,
     /// The machine's `Lend` of each owner whose lend the pool has not answered: P/D's lender.
     lending: HashMap<OwnerId, evoserve_core::serving::Lend>,
     /// The machine's `Import` of each owner whose import the pool has not answered: P/D's
@@ -426,6 +431,7 @@ impl Scheduler {
             homes: HashMap::new(),
             functions: Vec::new(),
             growing: HashMap::new(),
+            migrations: HashMap::new(),
             deferred_places: Vec::new(),
             launched: HashMap::new(),
             batches: HashMap::new(),
@@ -903,7 +909,8 @@ impl Scheduler {
         let Some(drain) = &self.draining else {
             return;
         };
-        if !self.serving.drained() || !self.waiting.is_empty() {
+        // Every terminal is sent before the reply: a migration that waits for its commits too.
+        if !self.serving.drained() || !self.waiting.is_empty() || !self.migrations.is_empty() {
             return;
         }
         if drain.shrink {
@@ -1074,6 +1081,11 @@ impl Scheduler {
                 id,
                 types::migratable(MigrationCause::Loss),
             )]));
+        }
+        // A migration whose commits had not completed leaves too: nothing completes them any
+        // more, and its request continues from what the buffer pool holds.
+        for (id, (_, event)) in self.migrations.drain() {
+            let _ = self.output.send(Output::Events(vec![(id, event)]));
         }
         self.cache.clear();
         self.waiting.clear();
