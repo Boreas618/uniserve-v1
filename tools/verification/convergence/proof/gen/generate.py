@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generates the daemon pass `RouteInvariant.tla` of proof/.
+"""Generates the daemon passes `RouteInvariant.tla` and `RollbackInvariant.tla`.
 
 A daemon pass proves that a predicate over the daemon's world `[d, out]`
 holds after every operator of `Updater.tla`. Each pass is derived from the
@@ -8,7 +8,8 @@ operator stating `WorldOK` after it:
 
 * the typing pass is split into its lemma blocks;
 * every `<Op>W` lemma is renamed to the pass's suffix (`S` for the route
-  pass) and `WorldOK` to the pass's predicate (`WorldS(w)`);
+  pass, `R` for the rollback pass) and `WorldOK` to the pass's predicate
+  (`WorldS(w)`, or `WorldR(w, b)` with the base `b` the input is taken in);
 * the lemmas whose proofs change for the pass are taken from
   `<pass>-lemmas.tla` instead, and the module starts with `<pass>-head.tla`
   (the predicate, its base lemmas and setters).
@@ -17,7 +18,7 @@ Lemmas of the typing pass listed in BASE are replaced by the head's own base
 lemmas. `P` is a constant of `Convergence`, so a step-local `P` is renamed
 `FoldP` (tlapm would rename it silently otherwise).
 
-    generate.py [route]...      (default: every pass)
+    generate.py [route|rollback]...      (default: every pass)
 
 Run it after any change to `UpdaterTypeInvariant.tla` or to the inputs here,
 then parse the modules (scripts/sany.sh) before proving them
@@ -87,6 +88,31 @@ def read_lemmas(path):
     return {m.group(2): m.group(0).rstrip("\n") for m in found}
 
 
+def add_argument(s, name, newname, extra):
+    """Renames each call `name(args)` to `newname(args<extra>)`."""
+    out, i = [], 0
+    while True:
+        k = s.find(name + "(", i)
+        if k < 0:
+            out.append(s[i:])
+            break
+        if k > 0 and (s[k - 1].isalnum() or s[k - 1] == "_"):
+            out.append(s[i : k + len(name) + 1])
+            i = k + len(name) + 1
+            continue
+        out.append(s[i:k])
+        j, depth = k + len(name) + 1, 1
+        while depth > 0:
+            if s[j] == "(":
+                depth += 1
+            elif s[j] == ")":
+                depth -= 1
+            j += 1
+        out.append(newname + "(" + s[k + len(name) + 1 : j - 1] + extra + ")")
+        i = j
+    return "".join(out)
+
+
 def route_rename(s, wnames):
     for n in wnames:
         s = re.sub(r"\b" + n + r"\b", n[:-1] + "S", s)
@@ -101,8 +127,24 @@ def route_rename(s, wnames):
     return s
 
 
+def rollback_rename(s, wnames):
+    for n in wnames:
+        s = re.sub(r"\b" + n + r"\b", n[:-1] + "R", s)
+    s = s.replace("ASSUME NEW w, WorldOK(w)", "ASSUME NEW b, NEW w, WorldOK(w)")
+    s = add_argument(s, "WorldOK", "WorldR", ", b")
+    s = re.sub(r"\bWorldOK\b(?!\()", "WorldR, WorldOK", s)
+    s = re.sub(r"\bWorldFacts\b", "WorldFactsR", s)
+    s = re.sub(r"\bPreviousRecordsSeq\b", "PreviousRecordsSeqR", s)
+    s = re.sub(r"\bRetireStepsSeq\b", "RetireStepsSeqR", s)
+    s = s.replace("UFields, SeqUFields", "UFields, SeqUFields, TrackedU")
+    s = re.sub(r"\bSetContR\b", "SetContR, ContKinds", s)
+    s = re.sub(r"\bActOK\b", "ActR", s)
+    return s
+
+
 PASSES = {
     "route": ("RouteInvariant", "S", route_rename),
+    "rollback": ("RollbackInvariant", "R", rollback_rename),
 }
 
 
