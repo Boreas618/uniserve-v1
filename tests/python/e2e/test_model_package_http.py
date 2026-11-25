@@ -93,7 +93,7 @@ UNCOMPARED = ("id", "created")
 MAIN = "fn main() {\n    qwen3::register();\n}\n"
 
 #: The line the engine writes when a rank serves the deployment's model
-#: package (`crates/engine/src/package/mod.rs`).
+#: package (`backends/engine/src/package/mod.rs`).
 SERVED = "the deployment's model package serves the checkpoint's architecture"
 
 #: How a replacement stands its trial: a quarter of a minute, after which it

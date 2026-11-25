@@ -14,8 +14,8 @@ and zero strides, which a module compiled for ``RANK`` never reads. The
 extent of slot 0 does not travel: only an outermost axis can sit there, and
 a row-major index needs no modulus on its outermost axis. The words are
 ``i64``, packed by the kernels of the built-in kernel package
-(``crates/kernels/src/strided.rs``), which compile a module for the rank a
-call traverses.
+(``packages/kernels/builtin-kernels/src/primitives.rs``), which compile a
+module for the rank a call traverses.
 
 **The computing type.** A half-precision element is widened to FP32 when it
 is loaded and rounded to nearest even once when it is stored; FP32, FP64 and

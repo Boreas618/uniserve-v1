@@ -1,9 +1,9 @@
 """The compile environment: what compiles a kernel source.
 
 Python appears in the system only as the compiler of kernel sources. The
-environment under ``crates/compile/python`` locks the compilers and the
+environment under ``backends/compile/python`` locks the compilers and the
 external packages a kernel source imports; the compile cache
-(``crates/compile``) reads its toolchain description once and runs every
+(``backends/compile``) reads its toolchain description once and runs every
 compile job through it, and a source's build module states what is particular
 to it: which kernel its constants compile, and how.
 

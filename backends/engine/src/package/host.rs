@@ -6,7 +6,8 @@
 //!   lending of the step's tensors (live rows, expert load, sampling record, token history).
 //! - [`ShapeHost`] (`device = "meta"`): wraps strided [`MetaTensor`] views, makes `Module::launch`
 //!   and `Graph::replay` no-ops, and discovers model context/vocab/expert structure by running
-//!   `evoserve-builtins` wasm kernels directly with zero hardcoded operator switches in `crates/`.
+//!   `evoserve-builtins` wasm kernels directly with zero hardcoded operator switches in
+//!   `backends/`.
 
 mod files;
 mod launch;

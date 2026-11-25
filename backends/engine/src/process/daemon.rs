@@ -1,10 +1,10 @@
 //! The daemon's two interfaces, as the main process holds them.
 //!
 //! The daemon has two interfaces and they are two sockets with two vocabularies: the **request
-//! interface** (`crates/proto/src/request.proto`) carries the epoch's requests, their events, the
+//! interface** (`sdk/proto/src/request.proto`) carries the epoch's requests, their events, the
 //! engine's state and its metrics, one connection per daemon front (the daemon that launched the
 //! process, and each daemon that attached since); the **process interface**
-//! (`crates/proto/src/process.proto`) carries the Storage Server claim, every command the daemon
+//! (`sdk/proto/src/process.proto`) carries the Storage Server claim, every command the daemon
 //! sends this engine and the engine's reports.
 //!
 //! Each connection is read by a reader thread of its own ([`read_requests`], [`read_commands`]),

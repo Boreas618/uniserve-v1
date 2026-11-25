@@ -85,7 +85,7 @@ impl NativeCall for LoadCall {
 ///
 /// Triton writes this JSON beside every cubin it compiles, the compile environment's Triton driver
 /// adds the launch signature and the compile-time definitions, and its CUDA driver writes the same
-/// record for a cubin it compiles with nvcc (`crates/compile/python`); `ops` reads those fields
+/// record for a cubin it compiles with nvcc (`backends/compile/python`); `ops` reads those fields
 /// directly rather than defining a manifest of its own, so a module's launch shape travels with
 /// the module. Every field below is required: a record that lacks one is refused at load instead
 /// of launched with a guessed shape. The record's other keys (Triton's compile options, its version, the target) are

@@ -1,7 +1,7 @@
 """The toolchain description the compile cache reads once per process.
 
 The compile cache runs ``evoserve-compile toolchain --json`` and parses
-the object it prints (``Toolchain`` in ``crates/compile/src/environment.rs``),
+the object it prints (``Toolchain`` in ``backends/compile/src/environment.rs``),
 then hands the same object back to every compilation in its request; these
 tests state that behaviour from the program's side.
 """

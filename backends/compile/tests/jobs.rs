@@ -1,7 +1,7 @@
 //! A compile job end to end: a Triton source compiled through the tree's compile environment into
 //! a module of the cache, then found again without compiling.
 //!
-//! It needs the compile environment of this source tree (`crates/compile/python`, which the job
+//! It needs the compile environment of this source tree (`backends/compile/python`, which the job
 //! syncs with uv) and no GPU: Triton compiles for a stated target.
 
 use std::path::Path;
