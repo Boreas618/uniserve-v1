@@ -108,6 +108,17 @@ const KV_WRITE: Source = Source::Triton {
     kernel: "_kv_write_kernel",
 };
 
+/// The base's check of the slots a caller states itself ([`owned`]), a program of the write's
+/// source.
+const OWN_SLOTS: Source = Source::Triton {
+    files: &[kernel_file!("kv_write.py", "attention/kv_write.py")],
+    module: "kv_write",
+    kernel: "_own_slots_kernel",
+};
+
+/// The tokens one program of [`OWN_SLOTS`] checks.
+const OWN_SLOTS_BLOCK: usize = 256;
+
 /// The quantizing write of one plane of E4M3 pages, which derives each page's scale.
 const KV_WRITE_SCALED: Source = Source::Triton {
     files: &[kernel_file!(
@@ -577,6 +588,101 @@ fn write(
             "{operator}: {cache:?} keys and {other:?} values over {dtype:?} projections: a cache \
              is bf16, f16 or f32 in both planes, or E4M3 in both"
         ))),
+    }
+}
+
+/// The slots a write of the step's tokens takes: the lent ones, `keys.slots`, which the base
+/// computed from the rows' tables and writable bits, when the caller states none; otherwise the
+/// caller's `given` slots as the base checks them on the device ([`OWN_SLOTS`]), each token's
+/// kept only where it is the slot the token's row's table gives its position, in a block the
+/// step may write, and `u32::MAX` (no write) elsewhere.
+///
+/// A token's row and position are those its coordinates state: `lengths`, `offsets` and
+/// `queries`, each the caller's where it states them (a drafter's chain step places one token a
+/// row past the step's own) and the lent ones otherwise. Whatever slots and coordinates a model
+/// computes, its tokens thus write only blocks the rows' tables lend the step writable: no block
+/// of a request outside the step, no shared block, nothing past the arena.
+fn owned(
+    operator: &str,
+    given: &Tensor,
+    keys: &Pages,
+    (lengths, offsets, queries): (&Tensor, &Tensor, &Tensor),
+    tokens: usize,
+) -> Result<Tensor> {
+    if !given.is_bound() {
+        return keys.slots.narrow(0, 0, keys.slots.len());
+    }
+    column(operator, "slots", given, tokens)?;
+    let [rows, width] = keys.tables.shape()[..] else {
+        return Err(Error::new(format!(
+            "{operator}: the block tables are {:?}, [rows, width] expected",
+            keys.tables.shape()
+        )));
+    };
+    contiguous(operator, "block tables", &keys.tables, DType::U32)?;
+    contiguous(operator, "writable bits", &keys.writable, DType::U32)?;
+    if keys.writable.shape() != keys.tables.shape() {
+        return Err(Error::new(format!(
+            "{operator}: writable bits {:?} for block tables {:?}: one bit an entry expected",
+            keys.writable.shape(),
+            keys.tables.shape()
+        )));
+    }
+    column(operator, "lengths", lengths, rows)?;
+    column(operator, "offsets", offsets, rows + 1)?;
+    column(operator, "queries", queries, rows)?;
+
+    let mut slots = Tensor::temporary(&[tokens], DType::U32);
+    if tokens == 0 || rows == 0 {
+        return Ok(slots);
+    }
+    let module = compute::module(
+        OWN_SLOTS,
+        &[
+            ("slots_ptr", ptr(DType::U32)),
+            ("tables_ptr", ptr(DType::U32)),
+            ("writable_ptr", ptr(DType::U32)),
+            ("offsets_ptr", ptr(DType::U32)),
+            ("lengths_ptr", ptr(DType::U32)),
+            ("queries_ptr", ptr(DType::U32)),
+            ("owned_ptr", ptr(DType::U32)),
+            ("tokens", I64_ARG),
+            ("rows", I64_ARG),
+            ("width", I64_ARG),
+            ("page", I64_ARG),
+            ("steps", I32_ARG),
+            ("BLOCK", Value::from(OWN_SLOTS_BLOCK)),
+            ("num_warps", Value::Integer(4)),
+        ],
+    )?;
+    // The halvings that bisect `rows` spans down to one: its bit length.
+    let steps = usize::BITS - rows.leading_zeros();
+    compute::launch(
+        &module,
+        Grid::linear(tokens.div_ceil(OWN_SLOTS_BLOCK)),
+        &mut [
+            Arg::Read(given),
+            Arg::Read(&keys.tables),
+            Arg::Read(&keys.writable),
+            Arg::Read(offsets),
+            Arg::Read(lengths),
+            Arg::Read(queries),
+            Arg::Write(&mut slots),
+            Arg::from(tokens),
+            Arg::from(rows),
+            Arg::from(width),
+            Arg::from(keys.page),
+            Arg::from(steps as usize),
+        ],
+    )?;
+    Ok(slots)
+}
+
+/// The column a caller states, `given`, where it is bound, else the lent one.
+fn stated<'t>(given: &'t Tensor, lent: &'t Tensor) -> &'t Tensor {
+    match given.is_bound() {
+        true => given,
+        false => lent,
     }
 }
 
@@ -1213,28 +1319,18 @@ impl Kernel<PagedAttention> for BuiltinPagedAttention {
 
         let mut keys = context::pages(a.present, a.layer, KEYS)?;
         let mut values = context::pages(a.present, a.layer, VALUES)?;
-        let slots = if a.slots.is_bound() {
-            a.slots.narrow(0, 0, a.slots.len())?
-        } else {
-            keys.slots.narrow(0, 0, keys.slots.len())?
-        };
+        let tokens = a.key.shape().first().copied().unwrap_or(0);
+        let placed = (
+            stated(a.lengths, &values.lengths),
+            stated(a.offsets, &values.offsets),
+            stated(a.queries, &values.queries),
+        );
+        let slots = owned(NAME, a.slots, &keys, placed, tokens)?;
         write(NAME, (a.key, a.value), &mut keys, &mut values, &slots)?;
         let coords = Coords {
-            lengths: if a.lengths.is_bound() {
-                a.lengths
-            } else {
-                &values.lengths
-            },
-            offsets: if a.offsets.is_bound() {
-                a.offsets
-            } else {
-                &values.offsets
-            },
-            queries: if a.queries.is_bound() {
-                a.queries
-            } else {
-                &values.queries
-            },
+            lengths: stated(a.lengths, &values.lengths),
+            offsets: stated(a.offsets, &values.offsets),
+            queries: stated(a.queries, &values.queries),
             slots: &slots,
             span: if a.span == DEFAULT_SPAN {
                 keys.span
@@ -1348,6 +1444,12 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
         flags(NAME, "values", &values)?;
         scale_of(NAME, "keys", &keys)?;
         scale_of(NAME, "values", &values)?;
+        let placed = (
+            stated(a.lengths, &values.lengths),
+            stated(a.offsets, &values.offsets),
+            stated(a.queries, &values.queries),
+        );
+        let slots = owned(NAME, a.slots, &keys, placed, tokens)?;
 
         let effective_span = if a.span == DEFAULT_SPAN {
             keys.span
@@ -1418,7 +1520,6 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             let Pages {
                 blocks: ref mut key_blocks,
                 written: ref mut key_written,
-                slots: ref key_slots,
                 ..
             } = keys;
             let Pages {
@@ -1432,12 +1533,7 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             } else {
                 value_queries
             };
-            let slots_col = if a.slots.is_bound() {
-                a.slots
-            } else {
-                key_slots
-            };
-            column(NAME, "slots", slots_col, tokens)?;
+            column(NAME, "slots", &slots, tokens)?;
             compute::launch(
                 &module,
                 Grid::new([tokens, q_heads + kv_heads, 1]),
@@ -1450,7 +1546,7 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
                     Arg::Read(a.cos),
                     Arg::Read(a.sin),
                     Arg::Read(queries_col),
-                    Arg::Read(slots_col),
+                    Arg::Read(&slots),
                     Arg::Write(staged_q),
                     Arg::Write(key_blocks),
                     Arg::Write(value_blocks),
@@ -1493,11 +1589,6 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             eps: a.eps,
             centred: a.centred,
         })?;
-        let slots = if a.slots.is_bound() {
-            a.slots.narrow(0, 0, a.slots.len())?
-        } else {
-            keys.slots.narrow(0, 0, keys.slots.len())?
-        };
         write(NAME, (&k_tmp, a.value), &mut keys, &mut values, &slots)?;
         if stage_span > 1 {
             let queries_col = if a.queries.is_bound() {
