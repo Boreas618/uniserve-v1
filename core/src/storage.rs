@@ -855,15 +855,19 @@ pub enum Request {
         trace: u64,
     },
     /// The step of group `group` whose batch `stamp` writes the pages it needs: each item is an
-    /// owner and the positions its contexts reach in the step. The pool asks the queue pair's
+    /// owner and its reaches, each a context class and the position after the last one the step
+    /// needs placed in it (the contexts of one model reach different positions: one that reads
+    /// ahead of the step's tokens reaches past the others). The pool asks the queue pair's
     /// allocator for the pages of the blocks they reach that the owner does not hold, each item's
     /// placed whole or not at all, and responds to each item with `Place`, or with `Shortage`
-    /// once the allocator found no room after migrating.
+    /// once the allocator found no room after migrating. A context class an item names no reach
+    /// of grows no block.
     // NAME-PENDING: `Grow`; `AllocExtend` (SGLang `TokenToKVPoolAllocator.alloc_extend`), `AppendSlots` (vLLM v0 `BlockSpaceManager.append_slots`).
+    // NAME-PENDING: reach `(class, through)`; `ExtendRange` (SGLang `extend_seq_lens` per request), `Reservation` (Linux hugetlb `struct resv_map`).
     Grow {
         group: GroupId,
         stamp: u64,
-        items: Vec<(OwnerId, u32)>,
+        items: Vec<(OwnerId, Vec<(u8, u32)>)>,
     },
     /// The allocator's answer to the question `question` (`Completion::Ask`): `offsets` to
     /// `allocate`, `moves` to `migrate`. The Storage Server answers the question it holds with it.
@@ -952,8 +956,9 @@ pub enum Completion {
         demands: Vec<Demand>,
         held: Option<Vec<Page>>,
     },
-    /// The pages of a `Grow` item: every block of the owner's contexts up to position `through`
-    /// is placed, and `blocks` states the new ones as `(class, position, pages)`.
+    /// The pages of a `Grow` item: every block of each context class up to the position the item
+    /// reaches in it is placed, `through` is the furthest of those positions, and `blocks` states
+    /// the new blocks as `(class, position, pages)`.
     // NAME-PENDING: `Place`; `Map` (L4 `map` operation, Liedtke 1995; seL4 `seL4_ARM_Page_Map`).
     Place {
         owner: OwnerId,
@@ -1225,13 +1230,35 @@ pub open spec fn spec_encode_moves(moves: Seq<(Page, Location)>) -> Seq<u8> {
     spec_u32_to_le_bytes(moves.len() as u32) + spec_moves_body(moves)
 }
 
-/// Spec encoding of one item of a `Grow`.
-pub open spec fn spec_encode_item(item: (OwnerId, u32)) -> Seq<u8> {
-    spec_u64_to_le_bytes(item.0.0) + spec_u32_to_le_bytes(item.1)
+/// Spec encoding of one reach of a `Grow` item: a context class and the position after the last
+/// one its owner's step needs placed in it.
+pub open spec fn spec_encode_reach(reach: (u8, u32)) -> Seq<u8> {
+    seq![reach.0] + spec_u32_to_le_bytes(reach.1)
+}
+
+/// Spec encoding of a sequence of reaches (without the leading count).
+pub open spec fn spec_reaches_body(reaches: Seq<(u8, u32)>) -> Seq<u8>
+    decreases reaches.len(),
+{
+    if reaches.len() == 0 {
+        Seq::empty()
+    } else {
+        spec_reaches_body(reaches.drop_last()) + spec_encode_reach(reaches.last())
+    }
+}
+
+/// Spec encoding of a length-prefixed reach list.
+pub open spec fn spec_encode_reaches(reaches: Seq<(u8, u32)>) -> Seq<u8> {
+    spec_u32_to_le_bytes(reaches.len() as u32) + spec_reaches_body(reaches)
+}
+
+/// Spec encoding of one item of a `Grow`: its owner and the reach of each of its context classes.
+pub open spec fn spec_encode_item(item: (OwnerId, Vec<(u8, u32)>)) -> Seq<u8> {
+    spec_u64_to_le_bytes(item.0.0) + spec_encode_reaches(item.1@)
 }
 
 /// Spec encoding of a sequence of `Grow` items (without the leading count).
-pub open spec fn spec_items_body(items: Seq<(OwnerId, u32)>) -> Seq<u8>
+pub open spec fn spec_items_body(items: Seq<(OwnerId, Vec<(u8, u32)>)>) -> Seq<u8>
     decreases items.len(),
 {
     if items.len() == 0 {
@@ -1242,7 +1269,7 @@ pub open spec fn spec_items_body(items: Seq<(OwnerId, u32)>) -> Seq<u8>
 }
 
 /// Spec encoding of a length-prefixed item list.
-pub open spec fn spec_encode_items(items: Seq<(OwnerId, u32)>) -> Seq<u8> {
+pub open spec fn spec_encode_items(items: Seq<(OwnerId, Vec<(u8, u32)>)>) -> Seq<u8> {
     spec_u32_to_le_bytes(items.len() as u32) + spec_items_body(items)
 }
 
@@ -1913,7 +1940,38 @@ fn push_moves(out: &mut Vec<u8>, moves: &[(Page, Location)])
     }
 }
 
-fn push_items(out: &mut Vec<u8>, items: &[(OwnerId, u32)])
+fn push_reaches(out: &mut Vec<u8>, reaches: &[(u8, u32)])
+    ensures
+        final(out)@ =~= old(out)@ + spec_encode_reaches(reaches@),
+{
+    let ghost base = old(out)@ + spec_u32_to_le_bytes(reaches@.len() as u32);
+    push_u32_le(out, reaches.len() as u32);
+    let mut i: usize = 0;
+    while i < reaches.len()
+        invariant
+            i <= reaches@.len(),
+            out@ =~= base + spec_reaches_body(reaches@.subrange(0, i as int)),
+        decreases reaches@.len() - i,
+    {
+        let ghost prev = reaches@.subrange(0, i as int);
+        let ghost next = reaches@.subrange(0, (i + 1) as int);
+        out.push(reaches[i].0);
+        push_u32_le(out, reaches[i].1);
+        proof {
+            assert(next.drop_last() =~= prev);
+            assert(next.last() == reaches@[i as int]);
+            assert(spec_reaches_body(next) =~= spec_reaches_body(prev) + spec_encode_reach(reaches@[i as int]));
+            assert((base + spec_reaches_body(prev)) + spec_encode_reach(reaches@[i as int])
+                =~= base + spec_reaches_body(next));
+        }
+        i += 1;
+    }
+    proof {
+        assert(reaches@.subrange(0, reaches@.len() as int) =~= reaches@);
+    }
+}
+
+fn push_items(out: &mut Vec<u8>, items: &[(OwnerId, Vec<(u8, u32)>)])
     ensures
         final(out)@ =~= old(out)@ + spec_encode_items(items@),
 {
@@ -1929,7 +1987,7 @@ fn push_items(out: &mut Vec<u8>, items: &[(OwnerId, u32)])
         let ghost prev = items@.subrange(0, i as int);
         let ghost next = items@.subrange(0, (i + 1) as int);
         push_u64_le(out, items[i].0.0);
-        push_u32_le(out, items[i].1);
+        push_reaches(out, items[i].1.as_slice());
         proof {
             assert(next.drop_last() =~= prev);
             assert(next.last() == items@[i as int]);
@@ -2760,7 +2818,60 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
-    fn items(&mut self) -> (res: Result<Vec<(OwnerId, u32)>, WireError>)
+    fn reaches(&mut self) -> (res: Result<Vec<(u8, u32)>, WireError>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).buf == old(self).buf,
+            match res {
+                Ok(rs) => {
+                    &&& rs@.len() <= u32::MAX
+                    &&& old(self).rem() =~= spec_encode_reaches(rs@) + final(self).rem()
+                }
+                Err(_) => true,
+            },
+    {
+        let count = self.length(5)?;
+        let ghost after_len = self.rem();
+        let mut out: Vec<(u8, u32)> = Vec::with_capacity(count);
+        let mut i: usize = 0;
+        while i < count
+            invariant
+                i <= count,
+                count <= u32::MAX,
+                self.wf(),
+                self.buf == old(self).buf,
+                out@.len() == i,
+                after_len =~= spec_reaches_body(out@) + self.rem(),
+            decreases count - i,
+        {
+            let ghost r0 = self.rem();
+            let class = self.byte()?;
+            let ghost r1 = self.rem();
+            let through = self.word()?;
+            let reach = (class, through);
+            let ghost prev_out = out@;
+            out.push(reach);
+            proof {
+                lemma_seq_step(Seq::empty(), seq![class], r1, r0);
+                lemma_seq_step(seq![class], spec_u32_to_le_bytes(through), self.rem(), r1);
+                assert(Seq::<u8>::empty() + r0 =~= r0);
+                assert(r0 =~= spec_encode_reach(reach) + self.rem());
+                assert(out@.drop_last() =~= prev_out);
+                assert(out@.last() == reach);
+                assert(spec_reaches_body(out@) =~= spec_reaches_body(prev_out) + spec_encode_reach(reach));
+                assert(after_len =~= spec_reaches_body(out@) + self.rem());
+            }
+            i += 1;
+        }
+        proof {
+            assert(old(self).rem() =~= spec_encode_reaches(out@) + self.rem());
+        }
+        Ok(out)
+    }
+
+    fn items(&mut self) -> (res: Result<Vec<(OwnerId, Vec<(u8, u32)>)>, WireError>)
         requires
             old(self).wf(),
         ensures
@@ -2776,7 +2887,7 @@ impl<'a> Reader<'a> {
     {
         let count = self.length(12)?;
         let ghost after_len = self.rem();
-        let mut out: Vec<(OwnerId, u32)> = Vec::with_capacity(count);
+        let mut out: Vec<(OwnerId, Vec<(u8, u32)>)> = Vec::with_capacity(count);
         let mut i: usize = 0;
         while i < count
             invariant
@@ -2788,12 +2899,19 @@ impl<'a> Reader<'a> {
                 after_len =~= spec_items_body(out@) + self.rem(),
             decreases count - i,
         {
+            let ghost r0 = self.rem();
             let owner = OwnerId(self.long()?);
-            let through = self.word()?;
-            let item = (owner, through);
+            let ghost r1 = self.rem();
+            let reaches = self.reaches()?;
+            let ghost encoded = spec_encode_reaches(reaches@);
+            let item = (owner, reaches);
             let ghost prev_out = out@;
             out.push(item);
             proof {
+                lemma_seq_step(Seq::empty(), spec_u64_to_le_bytes(owner.0), r1, r0);
+                lemma_seq_step(spec_u64_to_le_bytes(owner.0), encoded, self.rem(), r1);
+                assert(Seq::<u8>::empty() + r0 =~= r0);
+                assert(r0 =~= spec_encode_item(item) + self.rem());
                 assert(out@.drop_last() =~= prev_out);
                 assert(out@.last() == item);
                 assert(spec_items_body(out@) =~= spec_items_body(prev_out) + spec_encode_item(item));
@@ -5546,7 +5664,7 @@ mod tests {
             Request::Grow {
                 group: GroupId(1),
                 stamp: 9,
-                items: vec![(OwnerId(4), 8192), (OwnerId(5), 64)],
+                items: vec![(OwnerId(4), vec![(0, 8192), (1, 8192)]), (OwnerId(5), vec![(0, 64)])],
             },
             Request::Answer {
                 question: 11,

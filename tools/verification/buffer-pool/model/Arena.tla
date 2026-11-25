@@ -20,7 +20,15 @@
 (*   "EarlyMove"  a move's destination becomes its block's page when the   *)
 (*                move starts (I3's repointing on its end is not kept);    *)
 (*   "EarlyShrink" a resize takes its size whatever reaches past it (the   *)
-(*                arena shrinks under ranges it holds).                    *)
+(*                arena shrinks under ranges it holds);                    *)
+(*   "OneReach"   a step asks pages for a block of any context class up to *)
+(*                the furthest position it reaches in any class, not the   *)
+(*                position it reaches in the block's own class.            *)
+(*                                                                         *)
+(* A block is the block at index `IndexOf[b]` of context class            *)
+(* `ClassOf[b]`. A step states, for each class, the position it reaches   *)
+(* in it (a `Grow` item's reaches), in blocks, and asks pages only for a  *)
+(* block below its own class's reach.                                      *)
 (*                                                                         *)
 (* An arena's size changes when its quota does (`Resize`): it grows freely *)
 (* and shrinks only once no range it holds reaches past its new end.       *)
@@ -33,6 +41,10 @@ CONSTANTS Arenas,    \* the owner's arenas
           Lengths,   \* the lengths of a page, in cells
           MaxStamp,  \* the last batch stamp
           MaxId,     \* the last number of a question or a move
+          Classes,   \* the context classes of the owner's blocks
+          ClassOf,   \* each block's class
+          IndexOf,   \* each block's index in its class
+          MaxReach,  \* the furthest reach, in blocks, a step states for a class
           Hazards
 
 VARIABLES held,       \* per arena, the set of held ranges
@@ -42,9 +54,10 @@ VARIABLES held,       \* per arena, the set of held ranges
           question,   \* the question open, or the episode waiting
           nextId,     \* the next number of a question or a move
           freed,      \* the places the step deallocated (for DeallocFree)
-          size        \* per arena, its cells
+          size,       \* per arena, its cells
+          reached     \* per class, the furthest reach a step stated for it
 
-vars == <<held, completed, writers, flights, question, nextId, freed, size>>
+vars == <<held, completed, writers, flights, question, nextId, freed, size, reached>>
 
 NONE == "none"
 (* A move to a tier: its destination is no place of an arena.              *)
@@ -81,6 +94,7 @@ TypeOK ==
     /\ writers \in 0 .. MaxStamp
     /\ nextId \in 0 .. MaxId + 1
     /\ \A a \in Arenas : size[a] \in Sizes \cup {Cells}
+    /\ reached \in [Classes -> 0 .. MaxReach]
 
 Init ==
     /\ held = [a \in Arenas |-> {}]
@@ -91,24 +105,36 @@ Init ==
     /\ nextId = 0
     /\ freed = {}
     /\ size = [a \in Arenas |-> Cells]
+    /\ reached = [c \in Classes |-> 0]
 
-(* A step of the owner's group: its batch writes the owner's pages; it     *)
-(* asks pages for a block that holds none, when no question is open.       *)
+(* The position, in blocks, up to which a step that reaches `rs` asks     *)
+(* pages of block `b`'s class.                                             *)
+ReachOf(rs, b) ==
+    IF "OneReach" \in Hazards
+    THEN CHOOSE m \in {rs[c] : c \in Classes} : \A c \in Classes : rs[c] <= m
+    ELSE rs[ClassOf[b]]
+
+(* A step of the owner's group: its batch writes the owner's pages, and it *)
+(* states the position it reaches in each class; it asks pages for a block *)
+(* that holds none below its class's reach, when no question is open.     *)
 Step ==
     /\ writers < MaxStamp
     /\ writers' = writers + 1
     /\ freed' = {}
     /\ UNCHANGED <<held, completed, flights, size>>
-    /\ \/ /\ IsIdle
-          /\ nextId <= MaxId
-          /\ \E b \in Blocks, pages \in {<<p>> : p \in Arenas \X Lengths}
-                                       \cup {<<p, q>> : p, q \in Arenas \X Lengths} :
-               /\ LiveOf(b) = {}
-               /\ \A f \in flights : f.block # b
-               /\ question' = [kind |-> "allocate", id |-> nextId, block |-> b,
-                               pages |-> pages, second |-> FALSE]
-               /\ nextId' = nextId + 1
-       \/ UNCHANGED <<question, nextId>>
+    /\ \E rs \in [Classes -> 0 .. MaxReach] :
+         /\ reached' = [c \in Classes |-> Max(reached[c], rs[c])]
+         /\ \/ /\ IsIdle
+               /\ nextId <= MaxId
+               /\ \E b \in Blocks, pages \in {<<p>> : p \in Arenas \X Lengths}
+                                            \cup {<<p, q>> : p, q \in Arenas \X Lengths} :
+                    /\ IndexOf[b] < ReachOf(rs, b)
+                    /\ LiveOf(b) = {}
+                    /\ \A f \in flights : f.block # b
+                    /\ question' = [kind |-> "allocate", id |-> nextId, block |-> b,
+                                    pages |-> pages, second |-> FALSE]
+                    /\ nextId' = nextId + 1
+            \/ UNCHANGED <<question, nextId>>
 
 (* The pages of an answer the ledger accepts, in order: each inside its    *)
 (* arena at its alignment and apart from what the arena holds and what the *)
@@ -148,7 +174,7 @@ Answer ==
                     /\ question' = [kind |-> "migrate", id |-> nextId, block |-> b,
                                     pages |-> question.pages]
                     /\ nextId' = nextId + 1
-    /\ UNCHANGED <<completed, writers, flights, size>>
+    /\ UNCHANGED <<completed, writers, flights, size, reached>>
 
 (* The allocator's moves for the open `migrate` question: at most one, from *)
 (* a live page that does not move, to a tier or to free cells of an arena  *)
@@ -184,7 +210,7 @@ Migrated ==
                            ELSE [kind |-> "waiting", block |-> question.block,
                                  pages |-> question.pages, flight |-> nextId]
     /\ freed' = {}
-    /\ UNCHANGED <<completed, writers, size>>
+    /\ UNCHANGED <<completed, writers, size, reached>>
 
 (* A move ended, `ok` or not, with the stamp of the last batch launched    *)
 (* with the page's old place.                                              *)
@@ -210,7 +236,7 @@ Finish ==
                            THEN [kind |-> "allocate", id |-> question.flight, block |-> question.block,
                                  pages |-> question.pages, second |-> TRUE]
                            ELSE question
-    /\ UNCHANGED <<completed, writers, nextId, size>>
+    /\ UNCHANGED <<completed, writers, nextId, size, reached>>
 
 (* The block gives its pages up; `after` is the stamp of the last batch    *)
 (* that may read them. A page that moves is marked and waits for the move. *)
@@ -223,7 +249,7 @@ Release ==
          /\ flights' = {IF f.block = b /\ f.released = Unreleased THEN [f EXCEPT !.released = after] ELSE f
                         : f \in flights}
     /\ freed' = {}
-    /\ UNCHANGED <<completed, writers, question, nextId, size>>
+    /\ UNCHANGED <<completed, writers, question, nextId, size, reached>>
 
 (* A batch ends: every retired range whose readers' stamp it reaches        *)
 (* returns; with no question open, the allocator is asked for its moves.   *)
@@ -237,7 +263,7 @@ Advance ==
        THEN /\ question' = [kind |-> "migrate", id |-> nextId, block |-> NONE, pages |-> <<>>]
             /\ nextId' = nextId + 1
        ELSE UNCHANGED <<question, nextId>>
-    /\ UNCHANGED <<writers, flights, size>>
+    /\ UNCHANGED <<writers, flights, size, reached>>
 
 (* The quota of an arena changed: it takes the new size when no range it   *)
 (* holds reaches past it, and keeps its size otherwise.                    *)
@@ -247,7 +273,7 @@ Resize ==
                     IF "EarlyShrink" \in Hazards \/ \A r \in held[a] : r.off + r.len <= n
                     THEN n ELSE @]
     /\ freed' = {}
-    /\ UNCHANGED <<held, completed, writers, flights, question, nextId>>
+    /\ UNCHANGED <<held, completed, writers, flights, question, nextId, reached>>
 
 Next == Step \/ Answer \/ Migrated \/ Finish \/ Release \/ Advance \/ Resize
 
@@ -271,6 +297,11 @@ MovesHeld ==
     \A f \in flights :
         /\ Range(f.from.off, f.from.len, Live(f.block)) \in held[f.from.arena]
         /\ f.to # Tier => Range(f.to.off, f.to.len, Moving(f.id)) \in held[f.to.arena]
+
+(* A live page belongs to a block below the reach a step stated for its   *)
+(* class: no class grows past its own reach.                               *)
+WithinReach ==
+    \A b \in Blocks : LiveOf(b) # {} => IndexOf[b] < reached[ClassOf[b]]
 
 (* A `Deallocate` names free places.                                       *)
 DeallocFree == \A p \in freed : FreePlace(p)

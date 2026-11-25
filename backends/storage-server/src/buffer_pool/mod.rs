@@ -171,7 +171,7 @@ mod image_tests {
         let mut pool = roundtrip_pool();
         let q = (1, 0);
         pool.take(q, RequestId(1), Request::Attach { owner: OwnerId(1), group: GroupId(0) });
-        pool.take(q, RequestId(2), Request::Grow { group: GroupId(0), stamp: 1, items: vec![(OwnerId(1), 1)] });
+        pool.take(q, RequestId(2), Request::Grow { group: GroupId(0), stamp: 1, items: vec![(OwnerId(1), vec![(0, 1)])] });
         answer(&mut pool, vec![Some(0)]);
         pool.take(q, RequestId(3), Request::Lend { owner: OwnerId(1), lease: 1_000, after: Vec::new() });
         pool.take(q, RequestId(4), Request::Attach { owner: OwnerId(2), group: GroupId(1) });
@@ -195,7 +195,7 @@ mod image_tests {
         // A third owner's page is asked and the question left open, its token taken by the
         // backend as the image is made.
         pool.take(q, RequestId(6), Request::Attach { owner: OwnerId(3), group: GroupId(0) });
-        pool.take(q, RequestId(7), Request::Grow { group: GroupId(0), stamp: 1, items: vec![(OwnerId(3), 1)] });
+        pool.take(q, RequestId(7), Request::Grow { group: GroupId(0), stamp: 1, items: vec![(OwnerId(3), vec![(0, 1)])] });
         let Some(Output::Allocate(open)) = pool.next_asked() else {
             panic!("the pool asked no allocate");
         };
@@ -233,7 +233,7 @@ mod image_tests {
         let mut pool = roundtrip_pool();
         let q = (1, 0);
         pool.take(q, RequestId(1), Request::Attach { owner: OwnerId(1), group: GroupId(0) });
-        pool.take(q, RequestId(2), Request::Grow { group: GroupId(0), stamp: 1, items: vec![(OwnerId(1), 1)] });
+        pool.take(q, RequestId(2), Request::Grow { group: GroupId(0), stamp: 1, items: vec![(OwnerId(1), vec![(0, 1)])] });
         assert!(serde_image::to_vec(&pool).is_err());
         answer(&mut pool, vec![Some(0)]);
         assert!(serde_image::to_vec(&pool).is_ok());

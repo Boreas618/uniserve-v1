@@ -268,7 +268,7 @@ impl Pool {
         let grown = self.ask(Request::Grow {
             group: GROUP,
             stamp,
-            items: vec![(OwnerId(owner), blocks * POSITIONS)],
+            items: vec![(OwnerId(owner), vec![(KV, blocks * POSITIONS)])],
         });
         self.advance(stamp);
         grown

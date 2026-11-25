@@ -159,7 +159,10 @@ impl FirstFit {
             .iter()
             .map(|demand| {
                 let mut offset = 0;
-                for (&(_, at), &bytes) in self.held.range((demand.arena, 0)..=(demand.arena, u64::MAX)) {
+                for (&(_, at), &bytes) in self
+                    .held
+                    .range((demand.arena, 0)..=(demand.arena, u64::MAX))
+                {
                     if at >= offset + demand.bytes {
                         break;
                     }
@@ -189,6 +192,8 @@ pub(crate) struct Scheduler {
     registers: Registers,
     number: u64,
     allocator: FirstFit,
+    /// The context classes its steps grow ([`Self::grow`]): the KV class unless stated.
+    contexts: Vec<u8>,
 }
 
 impl Scheduler {
@@ -212,6 +217,7 @@ impl Scheduler {
                     bytes: bytes.clone(),
                     held: BTreeMap::new(),
                 },
+                contexts: vec![KV],
             })
             .collect()
     }
@@ -219,6 +225,11 @@ impl Scheduler {
     /// The allocator's arena numbered `number` takes `bytes`.
     pub(crate) fn arena(&mut self, number: u8, bytes: u64) {
         self.allocator.bytes.insert(u32::from(number), bytes);
+    }
+
+    /// The scheduler's steps grow the context classes `classes`.
+    pub(crate) fn contexts(&mut self, classes: Vec<u8>) {
+        self.contexts = classes;
     }
 
     /// Submits `request` under the next number.
@@ -260,7 +271,10 @@ impl Scheduler {
                 },
             ) => {
                 if let Some(held) = held {
-                    assert!(held.is_empty(), "the arenas hold {held:?} before a question");
+                    assert!(
+                        held.is_empty(),
+                        "the arenas hold {held:?} before a question"
+                    );
                 }
                 let offsets = if migrate {
                     Vec::new()
@@ -328,7 +342,13 @@ impl Scheduler {
         let grow = Request::Grow {
             group,
             stamp,
-            items: vec![(OwnerId(owner), through)],
+            items: vec![(
+                OwnerId(owner),
+                self.contexts
+                    .iter()
+                    .map(|&class| (class, through))
+                    .collect(),
+            )],
         };
         match self.ask(grow) {
             Completion::Place { blocks, .. } => Some(blocks),
@@ -895,8 +915,13 @@ pub(crate) fn lend_pages(
     write: impl FnOnce(&[u32]),
 ) -> Lender {
     attach(prefill, 1, PREFILL);
-    let placed = prefill.grow(1, PREFILL, 1, 128).expect("the arena has room");
-    let lent: Vec<u32> = placed.iter().flat_map(|(.., pages)| pages.iter().map(unit)).collect();
+    let placed = prefill
+        .grow(1, PREFILL, 1, 128)
+        .expect("the arena has room");
+    let lent: Vec<u32> = placed
+        .iter()
+        .flat_map(|(.., pages)| pages.iter().map(unit))
+        .collect();
     write(&lent);
     let lend = Request::Lend {
         owner: OwnerId(1),
@@ -1073,6 +1098,7 @@ fn an_import_copies_a_lent_recurrent_state_block_unit_by_unit() {
     let mut engine = engine_head(&server.socket, 0, claim);
     let (opened, descriptors) = engine.open_pool(hybrid_layout(0)).unwrap();
     let mut schedulers = Scheduler::all(&opened, descriptors);
+    schedulers[0].contexts(vec![KV, STATE]);
 
     // The prefill's owner holds two pages and the state block, which its ranks wrote, each part
     // of the block its own bytes, and lends them.
@@ -1196,7 +1222,10 @@ fn an_expired_lend_gives_its_slot_row_again_without_further_requests() {
         if let Completion::Attached { .. } = prefill.ask(attach(owner)) {
             break;
         }
-        assert!(Instant::now() < deadline, "the lends' slot rows were not given again");
+        assert!(
+            Instant::now() < deadline,
+            "the lends' slot rows were not given again"
+        );
         std::thread::sleep(Duration::from_millis(5));
         owner += 1;
     }
@@ -1560,7 +1589,9 @@ pub(crate) fn grow_into_segments(server: &Running) {
         arena: number,
         bytes: units * PART,
     };
-    let resized = |units: u64| Completion::Resized { bytes: units * PART };
+    let resized = |units: u64| Completion::Resized {
+        bytes: units * PART,
+    };
 
     // The arena grows only into units whose segments exist: a grant of
     // the next segment lets it.

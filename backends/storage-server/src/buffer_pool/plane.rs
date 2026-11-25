@@ -117,9 +117,9 @@ fn fields(input: &Input) -> Option<Value> {
             stamp,
             items,
         } => {
-            let items: Vec<(String, u32)> = items
+            let items: Vec<(String, Vec<(u8, u32)>)> = items
                 .iter()
-                .map(|(o, through)| (owner(o.0), *through))
+                .map(|(o, reaches)| (owner(o.0), reaches.clone()))
                 .collect();
             json!({ "k": "grow", "g": group.0, "stamp": stamp, "items": items })
         }

@@ -207,7 +207,11 @@ pub fn stated_request(request: &Request, session: &str, of: &dyn Fn(ClientId) ->
         Request::Grow { group, items, .. } => {
             let owners: Vec<String> = items
 .iter()
-.map(|(owner, through)| format!("{}@{through}", owned(owner)))
+.map(|(owner, reaches)| {
+                    let reached: Vec<String> =
+                        reaches.iter().map(|(class, through)| format!("{class}:{through}")).collect();
+                    format!("{}@{}", owned(owner), reached.join("+"))
+                })
 .collect();
             format!("grow g={session}.g{} os={}", group.0, owners.join(","))
         }
