@@ -665,6 +665,7 @@ fn shares_regions_is_none_without_device_kv_regions_and_reports_peer_segments_ot
         registers: Vec::new(),
         session: 1,
         version: None,
+        transports: Vec::new(),
     };
     assert_eq!(super::shares_regions(&no_kv_open, &empty, 2), None);
     assert_eq!(super::shares_regions(&text_open, &empty, 2), Some(false));

@@ -183,6 +183,12 @@ impl InProcessPool {
                 registers,
                 session: client,
                 version: None,
+                // A Storage Server's default `storage_config.handoff_transports`.
+                transports: ServerSettings::default()
+                    .handoff_transports
+                    .into_iter()
+                    .map(runtime::transport_code)
+                    .collect(),
             },
             ends,
         ))

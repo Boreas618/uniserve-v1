@@ -210,8 +210,10 @@ use crate::runtime::{Open, Opened};
 /// holds the storage's creating handle until the server frees it
 /// ([`Event::StorageReleased`]). In version 40 a quota states the room the stagings the
 /// Transfer Server keeps for the deployment's other hosts may still take on its GPU
-/// ([`Quota::transfer_staging`]). No earlier version is spoken.
-pub const VERSIONS: service::Versions = service::Versions::new(39, 40);
+/// ([`Quota::transfer_staging`]). In version 41 a borrow states the lent blocks' pages by their
+/// bytes ([`Lent::pages`]), which a page of an arena region needs, lying inside a unit. No earlier
+/// version is spoken.
+pub const VERSIONS: service::Versions = service::Versions::new(39, 41);
 
 /// The bytes of a peer's live exposures on one host beyond which the peer exposes nothing more
 /// until one of them ends, unless it has none live ([`Request::Expose`]): the bound of the

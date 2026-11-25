@@ -245,6 +245,10 @@ pub(crate) struct Sessions {
     /// runs one on another host cancels it after that long too, and then
     /// goes on waiting for its end.
     transfer_deadline: Duration,
+    /// The transports this host's Transfer Server crosses hosts by in a handoff, the first
+    /// preferred (`storage_config.handoff_transports`): what every session is told it opens with,
+    /// and the only ones an import crosses hosts by.
+    transports: Vec<evoserve::kv::Transport>,
     /// The deployments' peer secrets, which the server's admission checks, and which every
     /// helper that talks to another host proves there ([`super::peers`]).
     secrets: Secrets,
@@ -355,6 +359,7 @@ impl Sessions {
     /// that run them on other hosts.
     pub(crate) fn configure(&mut self, settings: &ServerSettings) {
         self.transfer_deadline = settings.transfer_deadline();
+        self.transports = settings.handoff_transports.clone();
         let limits = crate::buffer_pool::limits(settings);
         self.thread.send(move |pools| pools.limit(limits));
     }
@@ -482,7 +487,7 @@ impl Sessions {
         pages: &[NamedPage],
     ) -> Vec<(Key, storage::Location, u64, u64)> {
         let Ok(runs) = self.runs(deployment, pages) else {
-            return Vec::new();
+            return self.page_bytes(deployment, memories, pages);
         };
         let mut bytes = Vec::new();
         for ((of, region, memory, _), rank) in &self.places {
@@ -508,6 +513,58 @@ impl Sessions {
                     let start = run.offset + u64::from(from - run.first) * run.bytes;
                     let stop = start + u64::from(to - from) * run.bytes;
                     bytes.push((run.key, run.location, start, stop));
+                }
+            }
+        }
+        bytes
+    }
+
+    /// [`Self::run_bytes`] of pages that lie inside units (an arena region's): per local rank
+    /// that maps each page's region in `memories`, the page's bytes in the rank's one field of
+    /// the region, unit by unit. A rank whose units hold several fields places no page's bytes.
+    fn page_bytes(
+        &self,
+        deployment: &str,
+        memories: &[String],
+        pages: &[NamedPage],
+    ) -> Vec<(Key, storage::Location, u64, u64)> {
+        let mut bytes = Vec::new();
+        for ((of, region, memory, _), rank) in &self.places {
+            if of != deployment
+                || rank.endpoint.is_some()
+                || !(memories.is_empty() || memories.iter().any(|named| named == memory))
+            {
+                continue;
+            }
+            let Some(field) = rank.runs.first().map(|run| run.field.as_str()) else {
+                continue;
+            };
+            if rank.runs.iter().any(|run| run.field != field) {
+                continue;
+            }
+            let runs = handoff::RunIndex::new(&rank.runs);
+            let Some(unit_bytes) = runs.unit_bytes(field).filter(|bytes| *bytes > 0) else {
+                continue;
+            };
+            for (named, offset, length) in pages {
+                if named != region {
+                    continue;
+                }
+                let mut done = 0;
+                while done < *length {
+                    let byte = offset + done;
+                    let within = byte % unit_bytes;
+                    let Some(run) = u32::try_from(byte / unit_bytes)
+                        .ok()
+                        .and_then(|unit| runs.find(field, unit).map(|run| (unit, run)))
+                    else {
+                        break;
+                    };
+                    let (unit, run) = run;
+                    let stretch = (length - done).min(run.bytes - within);
+                    let start = run.offset + u64::from(unit - run.first) * run.bytes + within;
+                    bytes.push((run.key, run.location, start, start + stretch));
+                    done += stretch;
                 }
             }
         }
@@ -560,6 +617,7 @@ impl Sessions {
             rolled: BTreeSet::new(),
             versions: BTreeMap::new(),
             transfer_deadline: settings.transfer_deadline(),
+            transports: settings.handoff_transports.clone(),
             secrets: Secrets::default(),
         })
     }
@@ -715,7 +773,13 @@ impl Sessions {
             .thread
             .call(move |pools| pools.open(&named, &layout))
             .map_err(resource)?;
-        let (pool, opened, descriptors) = opened.map_err(|refusal| invalid(&refusal))?;
+        let (pool, mut opened, descriptors) = opened.map_err(|refusal| invalid(&refusal))?;
+        // The session's scheduler names its imports' transport from these.
+        opened.transports = self
+            .transports
+            .iter()
+            .map(|transport| storage::runtime::transport_code(*transport))
+            .collect();
         // The pool states the version it opened the session in, from the window both speak.
         if let Some(version) = opened.version {
             self.versions.insert(pool, version);
@@ -1576,7 +1640,10 @@ impl Sessions {
                 // The slot row: memory of the ranks' own processes.
                 continue;
             };
-            let (reads, writes) = (self.runs(deployment, reads)?, self.runs(deployment, writes)?);
+            let (reads, writes) = (
+                self.runs(deployment, reads)?,
+                self.runs(deployment, writes)?,
+            );
             for write in &writes {
                 let (region, first, count) = write;
                 let read = match (reads.iter().find(|read| *read == write), reads.as_slice()) {

@@ -121,6 +121,7 @@ mod tests {
             registers: Vec::new(),
             session: 0,
             version,
+            transports: Vec::new(),
         };
         let offered = Versions::new(12, 13);
         assert_eq!(opened(None).agreed(offered), Ok(12));
