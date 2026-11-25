@@ -287,7 +287,11 @@ impl Scheduler {
         self.emit(Output::Stats(report));
     }
 
-    /// The arenas of the scheduler's groups in memory of `medium`, each once, by number.
+    /// The arenas of the scheduler's groups in memory of `medium`, each once, by the number the
+    /// buffer pool gave each one's region ([`Scheduler::arena`]): a group's layout names its
+    /// regions by their positions in the session layout, while the allocator and the part bytes
+    /// know an arena by its number, which differs from its position once the host holds another
+    /// session's regions (P/D's second replica on one host).
     fn arenas(&self, medium: runtime::Medium) -> Vec<u32> {
         let mut arenas: Vec<u32> = self
             .groups
@@ -299,7 +303,7 @@ impl Scheduler {
                     .get(usize::from(region))
                     .is_some_and(|tier| *tier == medium)
             })
-            .map(u32::from)
+            .map(|region| self.arena(region))
             .collect();
         arenas.sort_unstable();
         arenas.dedup();
