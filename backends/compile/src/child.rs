@@ -13,6 +13,9 @@
 //!   reads every file except the base's sealing key ([`crate::seal`]). Landlock enforces both in
 //!   the kernel; a host whose kernel offers no Landlock runs no toolchain child at all
 //!   ([`Error::Unconfined`]).
+//! - **Environment.** The child runs with the base's environment and the changes it is given,
+//!   less the injection a profiler of the base hands down to the processes it starts
+//!   ([`without_profiler`]): a confined child cannot reach the profiler's agent.
 //! - **Time and memory.** The child ends within its wall-clock limit and the resident memory of
 //!   all its processes (the program and every process it starts) stays within its memory limit,
 //!   or every one of them is killed.
@@ -833,14 +836,79 @@ fn resident(pid: u32) -> u64 {
         .map_or(0, |kilobytes| kilobytes.saturating_mul(1024))
 }
 
-/// The child's environment: the base's, with `changes` applied in order.
+/// The child's environment: the base's without a profiler's injection ([`without_profiler`]),
+/// with `changes` applied in order.
 fn environment(changes: &[(OsString, Option<OsString>)]) -> Vec<(OsString, OsString)> {
-    let mut environment: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    let mut environment = without_profiler(std::env::vars_os().collect());
     for (key, value) in changes {
         environment.retain(|(present, _)| present != key);
         if let Some(value) = value {
             environment.push((key.clone(), value.clone()));
         }
+    }
+    environment
+}
+
+/// The prefix of the file names of the injection libraries Nsight Systems preloads into the
+/// processes of its session (`libToolsInjectionProxy64.so`); the other libraries it preloads lie
+/// in the same directory, its target directory.
+const PROFILER_INJECTION: &str = "libToolsInjection";
+
+/// `environment` without the injection a profiler of the base hands down to the processes the
+/// base starts: CUDA's tool injection (`CUDA_INJECTION64_PATH`, the library a CUPTI-based agent is
+/// loaded from), Nsight Systems' session (every `NSYS_` and `QUADD_` variable), and the
+/// `LD_PRELOAD` entries of the profiler's target directory (the directory of an entry named
+/// [`PROFILER_INJECTION`]); the variable is removed when no other entry remains.
+///
+/// A toolchain child runs no device work the base is profiled for, and its confinement keeps it
+/// from the profiler's agent (the session's directory and socket lie outside what the child may
+/// reach), so an injected library would fail the child's program as it starts: a profiled base
+/// could then build no module and compile no kernel.
+fn without_profiler(mut environment: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
+    environment.retain(|(key, _)| {
+        let key = key.as_bytes();
+        !(key == b"CUDA_INJECTION64_PATH"
+            || key.starts_with(b"NSYS_")
+            || key.starts_with(b"QUADD_"))
+    });
+
+    let Some(position) = environment
+        .iter()
+        .position(|(key, _)| key.as_bytes() == b"LD_PRELOAD")
+    else {
+        return environment;
+    };
+    // The loader separates the entries with colons or spaces.
+    let entries: Vec<&Path> = environment[position]
+        .1
+        .as_bytes()
+        .split(|byte| *byte == b':' || *byte == b' ')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| Path::new(OsStr::from_bytes(entry)))
+        .collect();
+    let profiler: Vec<&Path> = entries
+        .iter()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .is_some_and(|name| name.as_bytes().starts_with(PROFILER_INJECTION.as_bytes()))
+        })
+        .filter_map(|entry| entry.parent())
+        .collect();
+    let kept: Vec<&[u8]> = entries
+        .iter()
+        .filter(|entry| {
+            !entry
+                .parent()
+                .is_some_and(|parent| profiler.contains(&parent))
+        })
+        .map(|entry| entry.as_os_str().as_bytes())
+        .collect();
+
+    if kept.is_empty() {
+        environment.remove(position);
+    } else {
+        environment[position].1 = OsString::from_vec(kept.join(&b':'));
     }
     environment
 }
