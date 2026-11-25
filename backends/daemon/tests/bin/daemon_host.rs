@@ -77,6 +77,7 @@ fn main() -> anyhow::Result<()> {
             dist_init_addr,
             socket: PathBuf::from(required(&arguments, "--socket")?),
             join_timeout: daemon::JOIN_TIMEOUT,
+            node_lease: daemon::DEFAULT_NODE_LEASE,
             storage: storage::Settings::default(),
             // The node's engines are the test crate's stand-in engine, beside this binary.
             image: std::env::current_exe()

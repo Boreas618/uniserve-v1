@@ -18,6 +18,7 @@
 
 mod claims;
 pub(crate) mod gpus;
+pub mod lease;
 
 pub(crate) mod processes;
 mod service;
@@ -105,6 +106,7 @@ pub fn daemon_options(
         dist_init_addr: identity.join.clone(),
         socket: instance.join("process.sock"),
         join_timeout: JOIN_TIMEOUT,
+        node_lease: config.admin_config.node_lease,
         storage: storage_settings(config),
         image: PathBuf::from(RUNNING_IMAGE),
     }
@@ -238,6 +240,9 @@ pub struct DaemonOptions {
     pub socket: PathBuf,
     /// How long the leader waits for the members, and a member for the leader's welcome.
     pub join_timeout: Duration,
+    /// The lease the leader grants every member that joins (`admin_config.node_lease`,
+    /// [`lease`]); a member takes the term its leader's welcome states.
+    pub node_lease: Duration,
     /// The settings of the deployment's Storage Server on every node it serves on
     /// (`Config::storage_settings`). The leader gives them to every claim of the
     /// deployment, so the Storage Server a node starts for it serves with them.
@@ -525,7 +530,7 @@ impl Starting {
                 Some((link, egress, awake, table, spoken)),
             )
         } else {
-            let Some((leader, version)) = join_leader(&options, &mut stop)? else {
+            let Some((leader, version, lease)) = join_leader(&options, &mut stop)? else {
                 return Ok(None);
             };
             let address = leader.local_addr().map(|address| address.ip());
@@ -533,7 +538,7 @@ impl Starting {
             let thread = std::thread::Builder::new()
                 .name("daemon".into())
                 .spawn(move || {
-                    let served = service::serve_member(local, leader, version, &mut stop);
+                    let served = service::serve_member(local, leader, version, lease, &mut stop);
                     (served, stop)
                 })
                 .context("starting the daemon's service")?;
@@ -632,7 +637,9 @@ impl Daemon {
 
     /// Goes on with the service the previous image passed on in an exec
     /// ([`Daemon::hand_over`]), on host `host`; `address` is the leader's process socket, `None`
-    /// on a member.
+    /// on a member. A leader grants the nodes that join from now on the lease `node_lease`,
+    /// this image's `admin_config.node_lease`; each node that joined before keeps the lease it
+    /// was granted.
     ///
     /// # Errors
     ///
@@ -640,9 +647,17 @@ impl Daemon {
     pub(crate) fn resume(
         host: String,
         address: Option<String>,
-        service: ServiceHandoff,
+        mut service: ServiceHandoff,
         descriptors: Vec<OwnedFd>,
+        node_lease: Duration,
     ) -> anyhow::Result<Self> {
+        if let ServiceHandoff::Leader {
+            node_lease: granted,
+            ..
+        } = &mut service
+        {
+            *granted = node_lease;
+        }
         let waker = Waker::new().context("creating the daemon's waker")?;
         let wake = waker.wake();
         let requested = Arc::new(AtomicBool::new(false));
@@ -913,7 +928,7 @@ fn join_members(
     };
     tracing::info!(endpoint = %listener.endpoint(), nodes = options.nnodes, "awaiting the deployment's other nodes");
 
-    let mut joins = service::Joins::new(listener);
+    let mut joins = service::Joins::new(listener, options.node_lease);
     let deadline = Instant::now() + options.join_timeout;
     let mut members: Vec<service::Membership> = Vec::new();
     let awaited = |members: &[service::Membership]| {
@@ -980,11 +995,12 @@ fn leader_address(options: &DaemonOptions) -> anyhow::Result<Option<IpAddr>> {
 /// (`dist_init_addr`, from the leader's readiness record), states this node, the address its
 /// connection reaches the leader from and the versions of the engine interface it speaks, and
 /// reads the leader's welcome; `None` once `stop` was requested before the welcome arrived.
-/// Returns the connection and the version the leader agreed on.
+/// Returns the connection, the version the leader agreed on, and the lease the welcome grants
+/// from the instant this node asked to join (none from a leader of an earlier version).
 fn join_leader(
     options: &DaemonOptions,
     stop: &mut Stop,
-) -> anyhow::Result<Option<(Connection, u32)>> {
+) -> anyhow::Result<Option<(Connection, u32, Option<lease::Lease>)>> {
     let address = options
         .dist_init_addr
         .as_ref()
@@ -999,6 +1015,9 @@ fn join_leader(
         .context("a member reaches the leader over TCP")?
         .ip();
     let window = engine_window();
+    // The lease the welcome grants runs from the instant this node asked, which precedes the
+    // leader's hearing of it.
+    let asked = lease::monotonic_ns();
     connection.deliver(&Hello {
         oldest: window.oldest(),
         newest: window.newest(),
@@ -1032,8 +1051,10 @@ fn join_leader(
         return Err(anyhow::Error::new(refusal).context("the leader refused this node"));
     }
     let version = proto::agreed(window, welcome.version).map_err(anyhow::Error::msg)?;
-    tracing::info!(leader = %address, node_rank = options.node_rank, version, "joined the leader");
-    Ok(Some((connection, version)))
+    let lease = (version >= proto::LEASES && welcome.lease_ms > 0)
+        .then(|| lease::Lease::new(Duration::from_millis(welcome.lease_ms), asked));
+    tracing::info!(leader = %address, node_rank = options.node_rank, version, lease_ms = welcome.lease_ms, "joined the leader");
+    Ok(Some((connection, version, lease)))
 }
 
 #[cfg(test)]
@@ -1162,6 +1183,7 @@ mod tests {
                 dist_init_addr: join.as_ref().map(|(_, endpoint)| endpoint.clone()),
                 socket: socket.clone(),
                 join_timeout: JOIN_TIMEOUT,
+                node_lease: lease::DEFAULT_NODE_LEASE,
                 storage: storage::Settings::default(),
                 image: PathBuf::from(RUNNING_IMAGE),
             },
@@ -1211,7 +1233,14 @@ mod tests {
                 // The daemon that passed on ends nothing and leaves its socket.
                 drop(daemon);
                 assert_eq!(socket.exists(), !network);
-                Daemon::resume("localhost".to_owned(), Some(address), handoff, descriptors).unwrap()
+                Daemon::resume(
+                    "localhost".to_owned(),
+                    Some(address),
+                    handoff,
+                    descriptors,
+                    lease::DEFAULT_NODE_LEASE,
+                )
+                .unwrap()
             }
             Resumption::TakenBack => {
                 let (handoff, descriptors) = daemon.hand_over().unwrap();
