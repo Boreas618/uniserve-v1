@@ -1966,7 +1966,9 @@ impl Scheduler {
 
     /// Request `id`'s reservation through `top` on group `index` found no room. A request whose
     /// contexts need more pages through `top` than the group's arenas hold at all can never be
-    /// placed: it ends with an error, as a pool refuses pages past its size. Otherwise the
+    /// placed: one whose prompt does ends with an error, as a pool refuses pages past its size,
+    /// and one whose decode outgrew the cache ends where it is full (`CacheCapacity`), as does a
+    /// decoding request alone on its group that nothing gives way to. Otherwise the
     /// schedule's `preempt`, lent the group's requests that can give way
     /// (`Serving::preemptible`) and the published blocks, names what gives way, in its order,
     /// until the blocks they free cover the shortage: a block is offered to the machine
@@ -1974,6 +1976,16 @@ impl Scheduler {
     /// preempted (`Input::Preempt`), giving every position it holds back, and resumed once its
     /// group has room again ([`Scheduler::resume_preempted`]).
     fn relieve(&mut self, id: RequestId, index: usize, top: usize) {
+        // A request whose decode outgrew the whole cache ends where the cache is full: its next
+        // step needs more pages than the group's arenas hold at all.
+        let decoding = self
+            .serving
+            .view(id.0)
+            .is_some_and(|view| view.computed >= view.prompt);
+        if !self.fits(index, top) && decoding {
+            self.end_at_capacity(id);
+            return;
+        }
         if !self.fits(index, top) {
             self.refuse(
                 id,
@@ -2017,7 +2029,13 @@ impl Scheduler {
                 (id, lent)
             })
             .collect();
+        // Alone on its group, a request no cached block can give way to has the whole cache:
+        // it ends there rather than wait for room nothing will free.
+        let alone = self.groups.get(index).is_some_and(|group| group.held <= 1);
         if lent.is_empty() && blocks.is_empty() {
+            if alone && decoding {
+                self.end_at_capacity(id);
+            }
             return;
         }
 
@@ -2065,6 +2083,31 @@ impl Scheduler {
                 }
             }
         }
+        if freed == 0 && !preempted {
+            // What holds the group's memory when nothing gives way: the arenas' bytes held
+            // against their sizes, the requests the group holds and the published blocks.
+            let arenas: Vec<(u32, u64, u64)> = self
+                .context_arenas()
+                .into_iter()
+                .map(|arena| {
+                    let (held, size) = self.allocator.usage(arena);
+                    (arena, held, size)
+                })
+                .collect();
+            tracing::warn!(
+                request = id.0,
+                group = index,
+                top,
+                held_requests = self.groups.get(index).map_or(0, |group| group.held),
+                published = self.blocks.keys.len(),
+                ?arenas,
+                "a shortage found nothing that gives way"
+            );
+            if alone && decoding {
+                self.end_at_capacity(id);
+                return;
+            }
+        }
         // A preempted request's published blocks are held by no request now: they give way too,
         // so that its resumption finds the room the shortage took rather than its own blocks.
         if preempted {
@@ -2080,6 +2123,16 @@ impl Scheduler {
                 self.reclaim(block);
             }
         }
+        self.perform();
+    }
+
+    /// Ends request `id` where the cache is full (`FinishReason::CacheCapacity`), its committed
+    /// tokens sent.
+    fn end_at_capacity(&mut self, id: RequestId) {
+        if let Some(entry) = self.cache.get_mut(&id) {
+            entry.cancelled = Some(FinishReason::CacheCapacity);
+        }
+        self.take(Input::Cancelled { request: id.0 });
         self.perform();
     }
 
