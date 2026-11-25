@@ -73,14 +73,9 @@ Fits(r, t) ==
         L == Len(DevRec(r))
     IN IF top < L THEN t = 0 ELSE 1 <= t /\ t <= top + 1 - L
 
-\* The block boundary the oldest step of `r` crossed and committed.
-Boundary(r) ==
-    LET s == Head(steps[r])
-        d == (s.m \div B) * B
-    IN IF d > s.base THEN d ELSE 0
-
-\* Snapshots can be taken of overwritten contexts at a crossed boundary only.
-SnapsFit(r, snaps) == snaps \subseteq Overwritten /\ (snaps = {} \/ Boundary(r) > 0)
+\* The base lists overwritten contexts only, and none for a request of
+\* `NoWrite`; a commit that crosses no boundary takes none of them.
+SnapsFit(r, snaps) == snaps \subseteq Overwritten /\ (r \notin NoWrite \/ snaps = {})
 
 \* Whether the model could not take the refused input `m`.
 Refused(m) ==

@@ -12,14 +12,15 @@ use std::sync::Arc;
 
 use crossbeam_channel::bounded;
 use engine::batch::{Batch, Numerics};
-use engine::scheduler::Message;
+use engine::batch::cache::ContextPolicy;
 use engine::batch::philox::DrawAddress;
+use engine::scheduler::Message;
 use proto::request::{Event, RequestId};
 use storage::key::Digest;
 use testkit::executor::output_of;
 use testkit::text::scored;
 
-use crate::harness::{Deployment, Harness, row_span, token};
+use crate::harness::{BLOCK, Deployment, Harness, row_span, token};
 
 /// The drafts a verification carries in these cases' deployments.
 const DRAFTS: u32 = 2;
@@ -180,4 +181,32 @@ fn a_change_of_numerics_while_requests_verify_resumes_each_to_its_length() {
             assert_eq!(harness.tokens(id), model(key, 12, 24), "right {right}");
         }
     }
+}
+
+/// A model with a recurrent state verifies drafts: a verification of `1 + 3` positions whose
+/// drafts the model rejects commits one position, and the request runs on to its length with the
+/// model's tokens (the drafter proposes only wrong tokens here). Every overwritten context is
+/// snapshotted: a verification whose kept position crosses no block boundary takes no snapshot,
+/// though its rejected drafts ran past one.
+#[test]
+fn a_recurrent_verification_whose_drafts_are_rejected_commits_and_runs_on() {
+    let mut harness = Deployment::tokens()
+        .cache(&[
+            (ContextPolicy::append(), BLOCK),
+            (ContextPolicy::overwrite(), BLOCK),
+        ])
+        .speculative(3)
+        .verifying()
+        .build();
+    drafter(&harness, 0);
+    let id = harness.submit(token(1, 10, 24));
+    harness.settle(400);
+
+    assert!(
+        matches!(harness.terminal(id), Some(Event::Finished { .. })),
+        "{:?}",
+        harness.events(id)
+    );
+    let key = stream(&harness, id);
+    assert_eq!(harness.tokens(id), model(key, 10, 24));
 }

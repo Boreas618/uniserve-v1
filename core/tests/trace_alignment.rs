@@ -4123,8 +4123,8 @@ fn export_contexts_traces() {
 
     // Positive 2: a hybrid model (appended and overwritten contexts). A boundary snapshot, a
     // hit on the prefix and the snapshot, a fault before the step ran (kept) and after it
-    // overwrote the value (restarted), a rejected proposal, a snapshot refused at no crossed
-    // boundary, and completion.
+    // overwrote the value (restarted), a rejected proposal past a boundary whose listed snapshot
+    // is not taken, and completion.
     let mut hybrid = ContextsDriver::new(
         "pos_hybrid_snapshots_fault",
         2,
@@ -4152,11 +4152,9 @@ fn export_contexts_traces() {
     hybrid.pick(1, 2);
     hybrid.place(1);
     hybrid.run(1, 0);
-    hybrid.refuse(CtxInput::Commit {
-        request: 1,
-        snapshots: vec![1],
-    });
-    assert_eq!(hybrid.commit(1, Vec::new()), 3);
+    // The step ran past the boundary at 4 but only position 2 stood: the snapshot it lists is
+    // not taken, and the step commits.
+    assert_eq!(hybrid.commit(1, vec![1]), 3);
     assert_eq!(hybrid.step(1, 1, 0, vec![1]), 4);
     hybrid.step(1, 1, 0, Vec::new());
     assert_eq!(hybrid.phase(1), RequestState::Done);

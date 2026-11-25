@@ -55,7 +55,7 @@ MC_NoWrite PublishNoWrite WriteAround
 # configuration and the witnesses it must violate.
 witnesses="
 MC_Text NoHit NoRejected NoDone NoDeduplicated NoReclaimed NoReplaced NoFaultCommit NoOverlapped NoBehind NoLandedBehind NoDiscarded NoWithdrawn NoShort NoLearned
-MC_Hybrid NoSnapshotHit NoFaultCommit
+MC_Hybrid NoSnapshotHit NoFaultCommit NoDraftBoundary
 MC_Window NoWindow NoHit
 MC_Content NoHit
 MC_Handoff NoMovedCommit

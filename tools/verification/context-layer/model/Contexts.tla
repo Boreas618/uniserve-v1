@@ -548,18 +548,21 @@ Commit(r) ==
     /\ phase[r] = "running"
     /\ steps[r] # <<>>
     /\ s.fwd
-    \* The snapshots the base asks the pool for; one under a key the group
-    \* holds is mapped. A request of `NoWrite` takes none.
-    /\ \E snaps \in SUBSET Overwritten :
-        LET snapKey(c) == SnapKey(ver, c, Salt[r], s.inputs, boundary)
+    \* The overwritten contexts the base lists for snapshots, on any commit; a
+    \* request of `NoWrite` lists none. They are taken only when the kept
+    \* positions cross a block boundary: a step that crosses none (a decode
+    \* step inside a block, or one whose drafts past the boundary were all
+    \* rejected) takes none. One under a key the group holds is mapped.
+    /\ \E listed \in SUBSET Overwritten :
+        LET snaps == IF boundary > 0 THEN listed ELSE {}
+            snapKey(c) == SnapKey(ver, c, Salt[r], s.inputs, boundary)
             newSnaps == {c \in snaps : ~Found(g, snapKey(c))}
             t == [c \in Contexts |-> [k \in Indices |->
                     IF c \in snaps /\ k * B = boundary THEN Ref(snapKey(c))
                     ELSE IF c \in Appended THEN newTab(c, k)
                     ELSE tab[r][c][k]]]
         IN
-        /\ boundary > 0 \/ snaps = {}
-        /\ r \notin NoWrite \/ "PublishNoWrite" \in Hazards \/ snaps = {}
+        /\ r \notin NoWrite \/ "PublishNoWrite" \in Hazards \/ listed = {}
         /\ shared' = shared
               \cup {<<g, pubKey(x[1], x[2]), pval[r][x[1]][x[2]]>> : x \in fresh}
               \cup {<<g, snapKey(c),

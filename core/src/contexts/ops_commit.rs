@@ -845,10 +845,11 @@ proof fn lemma_map_at_snapshot(
 impl Contexts {
     /// `Input::Commit`: lands the oldest step of running `request` (`Contexts.tla` `Commit`),
     /// taking a snapshot of each overwritten context `snapshots` lists at the block boundary the
-    /// step crossed, and emits `Output::Committed`. Emits `Output::Rejected` and changes nothing
-    /// else when the request is not running, its oldest step has not run, or `snapshots` lists
-    /// a context that is not overwritten, any while the step crossed no boundary, or any for a
-    /// request that writes nothing.
+    /// step crossed, and emits `Output::Committed`. A step whose kept positions cross no block
+    /// boundary (a short step, or one whose drafts past the boundary were rejected) takes no
+    /// snapshot, whatever `snapshots` lists. Emits `Output::Rejected` and changes nothing else
+    /// when the request is not running, its oldest step has not run, or `snapshots` lists a
+    /// context that is not overwritten, or any for a request that writes nothing.
     pub(crate) fn commit(&mut self, request: usize, snapshots: Vec<usize>)
         requires
             old(self).wf(),
@@ -891,7 +892,7 @@ impl Contexts {
             Some(mask) => mask,
             None => {
                 self.emit(Output::Rejected {
-                    reason: "commit: a listed snapshot is of no overwritten context at a crossed boundary",
+                    reason: "commit: a listed snapshot is of no overwritten context",
                 });
                 return;
             },
@@ -899,10 +900,11 @@ impl Contexts {
         self.land(request, boundary, &mask, Ghost(snapshots@));
     }
 
-    /// The overwritten contexts that take a snapshot at `boundary`, one flag per context: `None`
-    /// when `snapshots` lists a context that is not overwritten, or lists any while the step
-    /// crossed no boundary (`Contexts.tla`: `boundary > 0 \/ snaps = {}`, `snaps \subseteq
-    /// Overwritten`).
+    /// The overwritten contexts that take a snapshot at `boundary`, one flag per context: those
+    /// `snapshots` lists when the step crossed a boundary, none when it crossed none
+    /// (`boundary == 0`); `None` when `snapshots` lists a context that is not overwritten. The
+    /// flags are `Contexts.tla`'s `snaps`, which `boundary > 0 \/ snaps = {}` and `snaps
+    /// \subseteq Overwritten` constrain.
     fn snapshot_mask(&self, boundary: usize, snapshots: &Vec<usize>) -> (res: Option<Vec<bool>>)
         ensures
             match res {
@@ -914,10 +916,6 @@ impl Contexts {
                 None => true,
             },
     {
-        if snapshots.len() > 0 && boundary == 0 {
-            return None;
-        }
-
         let nc = self.decls.len();
         let mut mask: Vec<bool> = Vec::new();
         let mut c: usize = 0;
@@ -933,7 +931,8 @@ impl Contexts {
             c = c + 1;
         }
 
-        // Each listed context is overwritten; the flags are the contexts listed so far.
+        // Each listed context is overwritten; the flags are the contexts listed so far, when the
+        // step crossed a boundary.
         let len = snapshots.len();
         let mut i: usize = 0;
         while i < len
@@ -942,26 +941,25 @@ impl Contexts {
                 len == snapshots@.len(),
                 nc == self.decls@.len(),
                 mask@.len() == nc as int,
-                len > 0 ==> boundary > 0,
                 forall|j: int| 0 <= j < i as int ==> {
                     &&& (#[trigger] snapshots@[j] as int) < nc as int
                     &&& self.decls@[snapshots@[j] as int].kind == Kind::Overwrite
                 },
                 forall|cc: int| 0 <= cc < nc as int ==>
-                    (#[trigger] mask@[cc] <==> snapshots@.subrange(0, i as int).contains(cc as usize)),
+                    (#[trigger] mask@[cc] <==> (snapshots@.subrange(0, i as int).contains(cc as usize) && boundary > 0)),
             decreases len - i,
         {
             let ctx = snapshots[i];
             if ctx >= nc || !matches!(self.decls[ctx].kind, Kind::Overwrite) {
                 return None;
             }
-            mask.set(ctx, true);
+            mask.set(ctx, boundary > 0);
             proof {
                 let before = snapshots@.subrange(0, i as int);
                 let after = snapshots@.subrange(0, i as int + 1);
                 assert(after =~= before.push(ctx));
                 assert forall|cc: int| 0 <= cc < nc as int implies
-                    (#[trigger] mask@[cc] <==> after.contains(cc as usize))
+                    (#[trigger] mask@[cc] <==> (after.contains(cc as usize) && boundary > 0))
                 by {
                     if after.contains(cc as usize) && cc as usize != ctx {
                         let j = choose|j: int| 0 <= j < after.len() && after[j] == cc as usize;

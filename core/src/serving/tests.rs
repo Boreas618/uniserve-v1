@@ -1508,3 +1508,54 @@ fn a_request_that_writes_nothing_publishes_nothing() {
     assert_eq!(published(false), 2);
     assert_eq!(published(true), 0);
 }
+
+/// With every overwritten context snapshotted, a request of a model with a recurrent state
+/// decodes to its length: each step lists the snapshots, the prompt's step takes the one at the
+/// boundary it crosses, and a decode step inside a block takes none and still commits.
+#[test]
+fn a_recurrent_request_decodes_to_its_length_with_snapshots() {
+    let budget = Budget {
+        tokens: 64,
+        requests: 8,
+        queue_depth: 2,
+        call_window: 2,
+    };
+    let decls = vec![
+        ContextDecl::new("kv", Kind::Append, 0, false),
+        ContextDecl::new("state", Kind::Overwrite, 0, false),
+    ];
+    let mut s =
+        Serving::try_new(1, budget, 1000, B, 64, 16, decls, vec![1]).expect("valid parameters");
+    let out = arrive(&mut s, 7, &[1, 2, 3, 4, 5], 4);
+    let _ = answer_next(&mut s, out, 5);
+    let out = decide(&mut s, &[(7, 5)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out)
+        .pop_front()
+        .expect("the prompt step launches");
+    let _ = answer_next(&mut s, out, 1);
+    let mut all = finish(&mut s, launch, &[&[10]]);
+    let out = answer_next(&mut s, std::mem::take(&mut all), 1);
+    all.extend(out);
+
+    for token in [11, 12, 13] {
+        let out = decide(&mut s, &[(7, 1)]);
+        let mut out = place(&mut s, out);
+        let launch = launches(&mut out)
+            .pop_front()
+            .expect("a decode step launches");
+        all.extend(answer_next(&mut s, out, 1));
+        let out = finish(&mut s, launch, &[&[token]]);
+        all.extend(answer_next(&mut s, out, 1));
+    }
+    let tokens: Vec<Token> = told(&all)
+        .into_iter()
+        .filter_map(|(_, event)| match event {
+            Event::Tokens(tokens) => Some(tokens.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(tokens, [10, 11, 12, 13]);
+    assert!(told(&all).contains(&(7, &Event::End(End::Stopped))));
+}
