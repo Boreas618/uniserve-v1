@@ -3,19 +3,18 @@
 //! Architecture (matching the checkpoint's `inference/model.py` `DSparkBlock`):
 //! - Target backbone captures `h` entering `dspark_target_layer_ids = [37, 38, 39]`, averages
 //!   across `hc_mult = 4` streams, concatenates (`[tokens, 3 * 5120]`), and projects via
-//!   `main_norm(main_proj(...)) -> main_x [tokens, 5120]` BF16, kept in `batch.contexts.hidden`.
-//! - During `forward("draft")`:
-//!   - **Step 0** (called once per verify/prefill step with `tokens = bucket.tokens`, `last =
-//!     batch.logits [rows]`):
+//!   `main_norm(main_proj(...)) -> main_x [tokens, 5120]` BF16, a temporary of the same forward.
+//! - Inside the target's own forward of a prompt chunk or a verification (`DeepseekV41::forward`,
+//!   once the target chose its tokens and, in a verification, `Accept` judged which drafts stand),
+//!   `Dspark::propose` runs once per step over the step's `tokens` and `rows`:
 //!     1. Projects `main_x` through each stage's `wkv`, writes MXFP8 context keys into the
 //!        single-plane draft cache (`drafter`, 3 stages × 272 BF16 = 816 <= 1216 BF16).
 //!     2. Builds the `D = 3` draft block `[anchor, noise, noise]` per request and runs all 3
 //!        `DraftBlock`s ONCE with non-causal block attention over `[last 128 context, D block]`.
 //!     3. Projects `target_head(norm(hc_pre(h)))` (`[rows * D, vocab]` FP32) and runs the 3-step
 //!        Markov head chain (`mtp.2.markov_head.{embed, head}`) to produce `(d0, d1, d2)`.
-//!     4. Packs `(d1, d2)` into `carry` at row `last[r]` and returns `Outputs::tokens(d0).hidden(carry)`.
-//!   - **Steps 1 & 2** (the runner's chained draft calls with `rows` entries):
-//!     Pops `d1` / `d2` from `carry` in ~1 µs via `DsparkPopDraft` without recomputing any layer.
+//!     4. Packs `(d0, d1, d2)` into the step's `[rows, 3]` `Proposal`, which the forward
+//!        returns with the target's tokens (`Outputs::propose`).
 
 use layers::nn::{Embedding, RmsNorm};
 use layers::ops::{INDEX_KEYS, IndexSelect, IndexSelectArgs, KvWrite, KvWriteArgs};
