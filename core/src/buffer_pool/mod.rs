@@ -1336,38 +1336,35 @@ impl BufferPool {
     }
 
     /// A block's places, as the queue pairs state them: a paged block's pages that lie in its
-    /// arena, a block of a region its runs.
+    /// arena, then its runs, which a crossing into a group of another memory takes in a region
+    /// that group receives the class in; a block of a region its runs.
     pub(crate) fn block_stated(&self, id: BlockId) -> Vec<Page> {
         let mut out: Vec<Page> = Vec::new();
         if id >= self.blocks.len() {
             return out;
         }
         if let Some(b) = &self.blocks[id] {
-            match &b.paged {
-                Some(paged) => {
-                    let mut i: usize = 0;
-                    while i < paged.pages.len()
-                        invariant
-                            0 <= i <= paged.pages@.len(),
-                        decreases paged.pages@.len() - i,
-                    {
-                        if let crate::storage::Location::Page(p) = paged.pages[i] {
-                            out.push(p);
-                        }
-                        i = i + 1;
+            if let Some(paged) = &b.paged {
+                let mut i: usize = 0;
+                while i < paged.pages.len()
+                    invariant
+                        0 <= i <= paged.pages@.len(),
+                    decreases paged.pages@.len() - i,
+                {
+                    if let crate::storage::Location::Page(p) = paged.pages[i] {
+                        out.push(p);
                     }
+                    i = i + 1;
                 }
-                None => {
-                    let mut i: usize = 0;
-                    while i < b.runs.len()
-                        invariant
-                            0 <= i <= b.runs@.len(),
-                        decreases b.runs@.len() - i,
-                    {
-                        out.push(self.run_page(b.runs[i]));
-                        i = i + 1;
-                    }
-                }
+            }
+            let mut i: usize = 0;
+            while i < b.runs.len()
+                invariant
+                    0 <= i <= b.runs@.len(),
+                decreases b.runs@.len() - i,
+            {
+                out.push(self.run_page(b.runs[i]));
+                i = i + 1;
             }
         }
         out

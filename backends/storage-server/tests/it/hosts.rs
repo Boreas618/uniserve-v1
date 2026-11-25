@@ -161,12 +161,15 @@ const PRODUCT: u8 = 0;
 /// The indices of [`processes`]' product buffers.
 const WRITTEN: usize = 2;
 const RECEIVING: usize = 3;
+/// The index of the reader's arena, which a crossing writes nothing in.
+const READ_PAGES: usize = 4;
 
 /// The layout of an epoch whose main processes lie on two hosts: the
 /// writer's rank backs products in the product buffer of process `a`, and
 /// the reader's ranks, in process `b`, read them there, receiving them in
-/// the product buffer of the reader's rank there. Each buffer is an arena of its group, and
-/// one scheduler's allocator answers for both.
+/// the product buffer of the reader's rank there. Each group has an arena its scheduler's
+/// allocator places pages in; the writer's is its product buffer, and the reader receives a
+/// crossing's copy in units of its own product buffer.
 fn processes() -> Open {
     let region =
         |name: &str, unit_bytes, reserved, units, memory: &str| ::storage::runtime::Region {
@@ -199,6 +202,7 @@ fn processes() -> Open {
             region("rows b", 8, 1, 2, ""),
             region("products a", 256, 0, 4, "process a"),
             region("products b", 256, 0, 4, "process b"),
+            region("pages b", 256, 0, 4, "process b"),
         ],
         classes: vec![Class {
             units: 0,
@@ -221,11 +225,11 @@ fn processes() -> Open {
                 READER,
                 "process b",
                 1,
+                vec![vec![READ_PAGES as u8]],
                 vec![vec![RECEIVING as u8]],
-                Vec::new(),
             ),
         ],
-        schedulers: vec![vec![WRITER, READER]],
+        schedulers: vec![vec![WRITER], vec![READER]],
     }
 }
 
@@ -233,12 +237,11 @@ fn processes() -> Open {
 const UNIT_BYTES: u64 = 256;
 const PRODUCT_BYTES: u64 = 2 * UNIT_BYTES;
 
-/// The writer's scheduler of [`processes`], whose allocator answers for both product buffers of
+/// The writer's scheduler of [`processes`], whose allocator answers for its product buffer of
 /// four units.
-fn product_scheduler(mut schedulers: Vec<Scheduler>, written: u8, receiving: u8) -> Scheduler {
+fn product_scheduler(mut schedulers: Vec<Scheduler>, written: u8) -> Scheduler {
     let mut writer = schedulers.remove(0);
     writer.arena(written, 4 * UNIT_BYTES);
-    writer.arena(receiving, 4 * UNIT_BYTES);
     writer
 }
 
@@ -318,7 +321,7 @@ fn a_crossing_copies_a_product_into_a_main_process_of_another_host_through_that_
         )
         .unwrap();
     let (written, receiving) = (opened.regions[WRITTEN].0, opened.regions[RECEIVING].0);
-    let writer = &mut product_scheduler(Scheduler::all(&opened, descriptors), written, receiving);
+    let writer = &mut product_scheduler(Scheduler::all(&opened, descriptors), written);
 
     // The writer's batch wrote a product of two units in its rank's buffer.
     writer.ask(Request::Attach {
@@ -327,6 +330,7 @@ fn a_crossing_copies_a_product_into_a_main_process_of_another_host_through_that_
     });
     let placed = vec![(PRODUCT, 0, vec![product(written, 0)])];
     assert_eq!(writer.grow(1, WRITER, 1, 1), Some(placed));
+    writer.complete_batches(0, 1);
     let product = pattern(512, 7);
     stored[0].write_all_at(&product, 0).unwrap();
 
@@ -486,7 +490,7 @@ fn writing_for(here: &Running, peer: &str) -> (Scheduler, u8, u8, Vec<Box<dyn st
         )
         .unwrap();
     let (written, receiving) = (opened.regions[WRITTEN].0, opened.regions[RECEIVING].0);
-    let mut writer = product_scheduler(Scheduler::all(&opened, descriptors), written, receiving);
+    let mut writer = product_scheduler(Scheduler::all(&opened, descriptors), written);
     writer.ask(Request::Attach {
         owner: OwnerId(1),
         group: WRITER,
@@ -496,6 +500,8 @@ fn writing_for(here: &Running, peer: &str) -> (Scheduler, u8, u8, Vec<Box<dyn st
         (PRODUCT, 1, vec![product(written, 2)]),
     ];
     assert_eq!(writer.grow(1, WRITER, 1, 2), Some(placed));
+    // The batch that writes them completes, so a crossing reads what it wrote.
+    writer.complete_batches(0, 1);
     let held: Vec<Box<dyn std::any::Any>> =
         vec![Box::new(buffer), Box::new(worker), Box::new(engine)];
     (writer, written, receiving, held)
