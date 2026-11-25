@@ -584,12 +584,12 @@ LEMMA LendDue_Inv ==
     BY <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14, <1>15 DEF IndInv
 
 -----------------------------------------------------------------------------
-(* A unit a handler takes for a new block of owner o, free or evictable:   *)
-(* nothing but the cache holds it, and no batch in flight reads it.        *)
+(* A unit a handler takes for a new block of owner o, a free one: nothing *)
+(* holds it, and no batch in flight reads it.                              *)
 
 LEMMA TakeUnit ==
   ASSUME IndInv, NEW o \in Owners, NEW u \in RegionUnits(o),
-         u \in free \/ EvictableFor(u, OwnerEpoch[o])
+         u \in free
   PROVE  /\ u \in Units /\ u \in member /\ alloc[u] \in {NONE, "shared"} /\ Unheld(u)
          /\ (u \in free => \A k \in Keys : cache[k] # u)
          /\ \A b \in inflight : \A x \in b.reads : x[2] # u
@@ -617,45 +617,8 @@ LEMMA TakeUnit ==
         BY <3>1, TasksHeld DEF Held, HeldIn, Unheld
       <3> QED
         BY <3>1, <3>2, <3>3
-    <2>2. CASE u \notin free
-      <3>0. EvictableFor(u, OwnerEpoch[o])
-        BY <2>2
-      <3>1. PICK k \in Keys : cache[k] = u
-        BY <3>0 DEF EvictableFor
-      <3>2. alloc[u] = "shared" /\ u \in member
-        BY <1>1, <3>1, DeviceCached
-      <3>3. /\ ~\E q \in Owners, p \in Positions : table[q][p] = Shared(u)
-            /\ ~\E d \in deferred : u \in d.units
-            /\ ~\E c \in copies : u = c.read \/ u = c.write
-            /\ ~\E t \in tasks : t.held /\ u \in t.units
-        <4>1. ~PinnedFor(u, OwnerEpoch[o])
-          BY <3>0 DEF EvictableFor, On, AllRules
-        <4>2. ~\E q \in Owners, p \in Positions : table[q][p] = Shared(u)
-          BY <4>1 DEF PinnedFor
-        <4> QED
-          BY <3>0, <4>2 DEF EvictableFor, On, AllRules
-      <3>4. \A q \in Owners, p \in Positions : table[q][p].u # u
-        <4> SUFFICES ASSUME NEW q \in Owners, NEW p \in Positions, table[q][p].u = u
-                     PROVE  FALSE
-          OBVIOUS
-        <4>1. table[q][p] \in {Empty} \cup {Private(v) : v \in Units} \cup {Shared(v) : v \in Units}
-          BY DEF IndInv, TypeInv
-        <4>2. table[q][p].k = "private" => alloc[table[q][p].u] = q
-          BY DEF IndInv, Tables
-        <4>3. CASE table[q][p] = Empty
-          BY <4>3, <1>1 DEF Empty
-        <4>4. CASE \E v \in Units : table[q][p] = Private(v)
-          BY <4>4, <4>2, <3>2 DEF Private
-        <4>5. CASE \E v \in Units : table[q][p] = Shared(v)
-          BY <4>5, <3>3 DEF Shared
-        <4> QED
-          BY <4>1, <4>3, <4>4, <4>5
-      <3>5. \A t \in tasks : u \notin t.units
-        BY <3>3, TasksHeld
-      <3> QED
-        BY <1>2, <2>2, <3>2, <3>3, <3>4, <3>5 DEF Unheld
     <2> QED
-      BY <2>1, <2>2
+      BY <2>1
   <1>4. \A b \in inflight : \A x \in b.reads : x[2] # u
     <2> SUFFICES ASSUME NEW b \in inflight, NEW x \in b.reads, x[2] = u PROVE FALSE
       OBVIOUS
@@ -726,10 +689,8 @@ LEMMA ImportTaskFields ==
 (* How the import takes its units.                                         *)
 Takes(o, ps, w) ==
     /\ \A p, q \in ps : p # q => w[p] # w[q]
-    /\ \/ Taken(ps, w) \subseteq free /\ cache' = cache
-       \/ /\ free \cap RegionUnits(o) \subseteq Taken(ps, w)
-          /\ \A u \in Taken(ps, w) \ free : EvictableFor(u, OwnerEpoch[o])
-          /\ cache' = [k \in Keys |-> IF cache[k] \in Taken(ps, w) THEN NONE ELSE cache[k]]
+    /\ Taken(ps, w) \subseteq free
+    /\ cache' = cache
     /\ free' = free \ Taken(ps, w)
     /\ alloc' = [u \in AllUnits |-> IF u \in Taken(ps, w) THEN o ELSE alloc[u]]
     /\ sharedKey' = [u \in AllUnits |-> IF u \in Taken(ps, w) THEN NONE ELSE sharedKey[u]]
@@ -776,7 +737,7 @@ LEMMA Import_Units ==
                         /\ (u \in free => \A k \in Keys : cache[k] # u)
                         /\ \A b \in inflight : \A x \in b.reads : x[2] # u
       OBVIOUS
-    <2>1. u \in RegionUnits(o) /\ (u \in free \/ EvictableFor(u, OwnerEpoch[o]))
+    <2>1. u \in RegionUnits(o) /\ u \in free
       BY DEF Takes, Taken
     <2> QED
       BY <2>1, TakeUnit

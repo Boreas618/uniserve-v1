@@ -670,7 +670,7 @@ LEMMA AllocatePick ==
   <1>2. ogroup[o] \in Groups /\ GroupEpoch[ogroup[o]] = OwnerEpoch[o] /\ OwnerEpoch[o] \notin lost
     BY <1>1 DEF IndInv, OwnersOk, Live
   <1>3. PICK u \in RegionUnits(o) :
-          /\ Obtain(u, RegionUnits(o), OwnerEpoch[o])
+          /\ Obtain(u)
           /\ free' = free \ {u}
           /\ table' = [table EXCEPT ![o][p] = Private(u)]
           /\ alloc' = [alloc EXCEPT ![u] = o]

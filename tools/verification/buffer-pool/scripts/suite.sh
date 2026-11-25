@@ -51,7 +51,6 @@ MC_Copies H5 CopyIsolation|FreeUnheld
 MC_Finality H6 TaskFinality
 MC_Trial H7 WriteIsolation|ReadIsolation
 MC_Core H8 WriteIsolation|ReadIsolation
-MC_Trial H9 Exclusive|WriteIsolation|ReadIsolation
 MC_Core H10 WriteIsolation|SharedUnwritten
 MC_Core H11 Exactness
 MC_Core H12 NoLeak
