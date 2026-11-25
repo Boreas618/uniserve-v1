@@ -20,9 +20,11 @@
 (* awaited is refused and changes nothing but the count of refusals.      *)
 (* A command that did not reach its engine ends as a "done" of effect     *)
 (* "command", which carries no ticket and is checked against the update's *)
-(* engines instead. `Allowed(d, input)` is the guard of an input the      *)
-(* daemon itself decides (a revision that converges, a start of a stored  *)
-(* revision); every other input is the environment's and always allowed.  *)
+(* engines instead, and, for a generation command, against the update it  *)
+(* names (`n`, 0 for a command of no update's generation).                *)
+(* `Allowed(d, input)` is the guard of an input the daemon itself decides *)
+(* (a revision that converges, a start of a stored revision); every other *)
+(* input is the environment's and always allowed.                         *)
 (* `Convergence.tla` composes this function with engines, nodes, the      *)
 (* leader, batches and blocks; the implementation's transitions are       *)
 (* checked equal to it (scripts/steps.py).                                 *)
@@ -877,11 +879,13 @@ StopEnded(w, launch, proven) ==
 \* to go back by is stopped instead, and its replica serves nothing. A generation update's engine
 \* whose rollback did not reach it runs the generation rolled back until its process ends: the
 \* rollback counts it back only once its exit is observed (`Exit`), not when the stop is asked.
-Undelivered(w, host, launch) ==
+\* A generation command of another update (`n`, 0 when the command names none) is an earlier
+\* update's, which ended: its loss is nothing to the update in flight.
+Undelivered(w, host, launch, n) ==
     LET u == U(w)
         at == NodeOf(u, host, launch)
         i == at.i
-    IN IF ~w.d.active \/ i = 0 THEN w
+    IN IF ~w.d.active \/ i = 0 \/ (n # 0 /\ n # u.n) THEN w
        ELSE IF at.target
             THEN IF u.phase = "preparing" THEN Abandon(w)
                  ELSE IF (u.phase = "switching" /\ ~u.back) \/ u.phase = "trial" THEN RollBack(w, i)
@@ -1196,7 +1200,7 @@ HandleDone(w, input) ==
               [] OTHER -> w0
        ELSE CASE e.k \in {"copy", "spawn", "claim"} -> Reply(w0, t, e, o)
               [] e.k = "keep" -> IF Retains(w0, t) THEN RetentionKept(w0, t, o) ELSE w0
-              [] e.k = "command" -> Settle(Progress(Undelivered(w0, e.host, e.launch)))
+              [] e.k = "command" -> Settle(Progress(Undelivered(w0, e.host, e.launch, e.n)))
               [] e.k = "stop" -> IF Retains(w0, t) THEN RetentionStopped(w0, t, o)
                                  ELSE Settle(Progress(StopEnded(w0, e.launch, o.k = "done")))
               [] e.k = "relaunch" -> Relaunched(w0, e.launch, o)

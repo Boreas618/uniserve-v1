@@ -1220,8 +1220,8 @@ LEMMA StopEndedW ==
   BY ResolveStopsW, ProveExitW DEF StopEnded
 
 LEMMA UndeliveredW ==
-  ASSUME NEW w, WorldOK(w), NEW host, NEW launch
-  PROVE  WorldOK(Undelivered(w, host, launch))
+  ASSUME NEW w, WorldOK(w), NEW host, NEW launch, NEW n
+  PROVE  WorldOK(Undelivered(w, host, launch, n))
   BY AbandonW, RollBackW, StopW, SetUW DEF Undelivered, UFields, SeqUFields
 
 LEMMA EventsW ==
@@ -1639,7 +1639,7 @@ LEMMA HandleDoneW ==
              w0 == IF e.k # "command" THEN [w EXCEPT !.d.asked = @ \ {t}] ELSE w
   <1>1. WorldOK(w0)
     BY DFieldW DEF DFields
-  <1>2. /\ WorldOK(Settle(Progress(Undelivered(w0, e.host, e.launch))))
+  <1>2. /\ WorldOK(Settle(Progress(Undelivered(w0, e.host, e.launch, e.n))))
         /\ WorldOK(Settle(Progress(StopEnded(w0, e.launch, o.k = "done"))))
         /\ WorldOK(Settle(Progress(RevocationDone(w0, e.launch, o))))
     BY <1>1, UndeliveredW, StopEndedW, RevocationDoneW, ProgressW, SettleW

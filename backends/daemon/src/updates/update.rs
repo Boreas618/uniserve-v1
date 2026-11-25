@@ -1088,8 +1088,14 @@ pub(crate) fn done_json(input: &core::Input) -> Value {
     let effect = match done.effect() {
         core::Effect::CopySource { host } => json!({"k": "copy", "host": host}),
         core::Effect::Spawn { launch, .. } => json!({"k": "spawn", "launch": launch}),
-        core::Effect::Command { host, launch } => {
-            json!({"k": "command", "host": host, "launch": launch})
+        // The update a generation command named, 0 for a command of no update's generation, as
+        // the model's command end states it.
+        core::Effect::Command {
+            host,
+            launch,
+            update,
+        } => {
+            json!({"k": "command", "host": host, "launch": launch, "n": update.unwrap_or(0)})
         }
         core::Effect::Stop { launch } => json!({"k": "stop", "launch": launch}),
         core::Effect::Claim { host, epoch } => json!({"k": "claim", "host": host, "epoch": epoch}),

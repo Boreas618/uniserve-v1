@@ -552,7 +552,10 @@ pub struct Room {
 pub enum Effect {
     CopySource { host: String },
     Spawn { index: usize, host: String, launch: u64 },
-    Command { host: String, launch: u64 },
+    /// A command that did not reach its engine; `update` names the update of a generation
+    /// command (prepare, switch, commit, rollback), `None` for a command of no update's
+    /// generation (promote, drain, grow, room).
+    Command { host: String, launch: u64, update: Option<u64> },
     Stop { launch: u64 },
     Claim { host: String, epoch: u64 },
     Publish { host: String, epoch: u64 },
@@ -2758,11 +2761,25 @@ impl Command {
 
     /// The command did not reach the engine, for `reason`.
     pub fn undelivered(self, reason: String, now_ns: u64) -> Input {
+        // A generation command names its update, which its end names in turn: the updater takes
+        // the loss of an earlier update's command, which ended, as nothing to the update in
+        // flight.
+        let update = match self.command {
+            EngineCommand::Prepare { update }
+            | EngineCommand::Switch { update, .. }
+            | EngineCommand::Commit { update }
+            | EngineCommand::Rollback { update, .. } => Some(update),
+            EngineCommand::Promote { .. }
+            | EngineCommand::Drain { .. }
+            | EngineCommand::Grow { .. }
+            | EngineCommand::Room { .. } => None,
+        };
         let effect = Effect::Command {
             host: self.host,
             launch: self.launch,
+            update,
         };
-        // A command's delivery is not awaited, so it carries no identity the updater tracks: the
+        // A command's delivery is not awaited, so it carries no ticket the updater tracks: the
         // updater checks it against the engines of its update instead.
         Done::of(0, effect, Outcome::Failed(reason), now_ns)
     }
