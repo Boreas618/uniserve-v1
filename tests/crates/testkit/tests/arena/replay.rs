@@ -36,6 +36,9 @@ const ALIGN: u64 = 256;
 /// The largest unit the arena's region numbers its memory in: a 2 MiB mapping granule.
 const GRANULE: u64 = 2 << 20;
 
+/// The class of the overwritten context of a model that keeps state per request.
+const OVERWRITTEN: u8 = 1;
+
 /// The session, its one scheduler's queue pair and its one group.
 const CLIENT: u32 = 1;
 const QUEUE: (u32, u16) = (CLIENT, 0);
@@ -314,7 +317,9 @@ impl Backend<'_> {
     }
 
     /// Places the pages of `owner` up to position `through` for the batch of the step that
-    /// starts, after its contexts' pages up to the position it holds.
+    /// starts, after its contexts' pages up to the position it holds: its appended context's
+    /// blocks through `through`, and its overwritten context's live page alone, the reach 0 of
+    /// a step that keeps no checkpoint, as the comparison's requests keep one state each.
     fn grow(&mut self, owner: OwnerId, through: u32) -> Grown {
         let completions = self.submit(Request::Grow {
             group: GROUP,
@@ -323,7 +328,10 @@ impl Backend<'_> {
                 owner,
                 self.contexts
                     .iter()
-                    .map(|&class| (class, through))
+                    .map(|&class| match class {
+                        OVERWRITTEN => (class, 0),
+                        _ => (class, through),
+                    })
                     .collect(),
             )],
         });
@@ -529,7 +537,7 @@ pub(crate) fn replay(
         contexts: if model.per_request.is_empty() {
             vec![0]
         } else {
-            vec![0, 1]
+            vec![0, OVERWRITTEN]
         },
     };
 
