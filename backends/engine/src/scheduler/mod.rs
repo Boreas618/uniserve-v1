@@ -1018,17 +1018,21 @@ impl Scheduler {
     /// compute with `numerics` from the next on. When they differ from the scheduler's, the
     /// machine's declarations are replaced (`Input::Replace`), which renames every key it states
     /// so that no block computed under the earlier numerics is mapped again: the answer whose
-    /// placements a pause held back is dropped first (its steps never launched), every running
-    /// request is preempted by the replacement, and each is resumed in turn and computes its
-    /// record again. A refused replacement would leave blocks of other numerics mappable, so it
+    /// placements a pause held back is withdrawn whole first (none of its steps launched),
+    /// every running request is preempted by the replacement, and each is resumed in turn and
+    /// computes its record again. A refused replacement would leave blocks of other numerics mappable, so it
     /// fails the scheduler.
     fn renumber(&mut self, numerics: Numerics) {
         if self.numerics == numerics {
             return;
         }
         self.numerics = numerics;
-        for grow in std::mem::take(&mut self.deferred_places) {
-            self.take(grow.short());
+        // The open answer leaves whole: some of its reservations may have been placed before the
+        // pause and given to the machine, others after it and held back, and shorting the latter
+        // alone would leave the former all placed and launch them under the old numerics.
+        self.deferred_places.clear();
+        if self.serving.deciding() {
+            self.take(Input::Withdraw);
         }
         self.perform();
 
@@ -1214,7 +1218,7 @@ impl Scheduler {
             Input::Learned(_) => cost::Operation::Learn,
             Input::Preempt { .. } => cost::Operation::Preempt,
             Input::Resume { .. } => cost::Operation::Resume,
-            Input::Drain { .. } | Input::Uncordon => cost::Operation::Drain,
+            Input::Drain { .. } | Input::Uncordon | Input::Withdraw => cost::Operation::Drain,
             Input::MoveGroup { .. } => cost::Operation::Move,
             Input::Migrated(_) => cost::Operation::Migrated,
             Input::Replace { .. } => cost::Operation::Replace,

@@ -383,12 +383,68 @@ fn an_answer_launches_once_a_request_ending_under_it_leaves_its_other_reservatio
 
     s.take(Input::Cancelled { request: 2 });
     let mut out = settled(&mut s);
-    let launched = launches(&mut out).pop_front().expect("request 1's step launches");
+    let launched = launches(&mut out)
+        .pop_front()
+        .expect("request 1's step launches");
     assert_eq!(
-        launched.rows().iter().map(|row| row.request).collect::<Vec<_>>(),
+        launched
+            .rows()
+            .iter()
+            .map(|row| row.request)
+            .collect::<Vec<_>>(),
         vec![1]
     );
     assert!(!s.deciding());
+}
+
+/// The open answer is withdrawn whole: its placed reservation and its unplaced one leave, their
+/// positions are released, nothing launches, the next decision is lent, and the pool's later
+/// placement of the withdrawn reservation is refused; with no open answer, a withdrawal is
+/// refused.
+#[test]
+fn a_withdrawn_answer_launches_nothing_and_releases_every_reservation() {
+    let mut s = serving(2);
+    let out = arrive(&mut s, 1, &[1, 2, 3, 4, 5], 8);
+    let _ = answer_next(&mut s, out, 5);
+    let out = arrive(&mut s, 2, &[11, 12, 13, 14, 15, 16], 8);
+    let _ = answer_next(&mut s, out, 6);
+    let out = decide(&mut s, &[(1, 5), (2, 6)]);
+    let mut grows: Vec<Grow> = out
+        .into_iter()
+        .filter_map(|output| match output {
+            Output::Grow(grow) => Some(grow),
+            _ => None,
+        })
+        .collect();
+    let second = grows.pop().expect("request 2's reservation");
+    let first = grows.pop().expect("request 1's reservation");
+    s.take(first.placed());
+    let _ = settled(&mut s);
+
+    s.take(Input::Withdraw);
+    let out = settled(&mut s);
+    assert!(!contains(&out, |o| matches!(o, Output::Launch(_))));
+    for request in [1, 2] {
+        assert!(contains(
+            &out,
+            |o| matches!(o, Output::Release(r) if r.request() == request)
+        ));
+    }
+    assert!(!s.deciding());
+    assert_eq!(s.contexts.requests()[0].steps.len(), 0);
+    assert_eq!(s.contexts.requests()[1].steps.len(), 0);
+
+    let refused = s.refused;
+    s.take(second.placed());
+    let out = settled(&mut s);
+    assert!(!contains(&out, |o| matches!(o, Output::Launch(_))));
+    assert_eq!(
+        s.refused,
+        refused + 1,
+        "the withdrawn reservation's placement is refused"
+    );
+    s.take(Input::Withdraw);
+    assert_eq!(s.refused, refused + 2, "no answer is open");
 }
 
 /// A shared block a request holds is never reclaimed; once nothing holds it the pool may free it,
