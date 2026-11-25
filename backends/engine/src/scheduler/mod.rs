@@ -217,7 +217,7 @@ pub struct Scheduler {
     allocator: allocator::Allocator,
     /// The counter owners are drawn from: the scheduler's data-parallel rank in the top 16 bits.
     next_owner: u64,
-    /// The medium of each region of the session, by number.
+    /// The medium of each region of the session, by its position in the session layout.
     layout_regions: Vec<runtime::Medium>,
     /// The number the buffer pool gave each region of the session layout, by the region's
     /// position in the layout: the arena a page names, the region a `Resize` names.

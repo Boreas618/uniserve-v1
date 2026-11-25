@@ -113,6 +113,40 @@ fn each_report_counts_its_second_and_states_the_gauges_as_they_are() {
     assert_eq!(last.step_counter, batches.len() as u64);
 }
 
+/// A scheduler whose session the buffer pool opened beside another replica's states the pages of
+/// its own arenas in its reports (SD §7.5), as the same deployment opened alone does: their
+/// capacity, none in use while idle, and a running request's blocks in use. The leader reads a
+/// replica's free positions from these pages when it routes, so P/D's second replica on one host
+/// is offered the prompts its free pages hold.
+#[test]
+fn a_session_opened_beside_another_replica_reports_its_arenas_pages() {
+    let pages = |beside: bool| {
+        let deployment = Deployment::tokens();
+        let deployment = if beside {
+            deployment.beside_another_replica()
+        } else {
+            deployment
+        };
+        let mut harness = deployment.build();
+        let idle = harness.next_report().device_pages;
+
+        let id = harness.submit(token(1, 40, 400));
+        harness.run_until(30, |harness| !harness.tokens(id).is_empty());
+        let busy = harness.next_report();
+        assert_eq!(busy.num_running_reqs, 1);
+        (idle, busy.device_pages)
+    };
+
+    let (alone, alone_busy) = pages(false);
+    let (beside, beside_busy) = pages(true);
+    assert!(alone.capacity > 0);
+    assert_eq!(alone.used, 0);
+    assert_eq!(beside, alone);
+    assert_eq!(beside_busy.capacity, alone.capacity);
+    assert!(beside_busy.used > 0, "{beside_busy:?}");
+    assert_eq!(beside_busy.used, alone_busy.used);
+}
+
 /// The warm-up request the engine hands a scheduler (SD §3.2): the prompt `[bos]`, greedy,
 /// ignoring the end of text, seed 0, cache read and write off, two tokens.
 fn warm_up_request() -> GenerationRequest {
