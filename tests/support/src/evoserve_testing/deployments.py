@@ -325,6 +325,7 @@ class Deployments:
         dependencies: Mapping[str, Any] | None = None,
         main: str | None = None,
         lock: Path | None = None,
+        variables: Mapping[str, str] | None = None,
     ) -> Iterator[Server]:
         """Serve the deployment `name` of the options `config` until the
         block ends, once its readiness record states it serves (with
@@ -361,6 +362,9 @@ class Deployments:
                 dependencies implement.
             lock: The lock file its dependencies resolve by, for a
                 deployment whose dependencies pull registry crates.
+            variables: Environment variables its processes run with
+                beside :meth:`environment`'s, for a case that states one
+                the server reads (``EVOSERVE_MEDIA_BIN``).
 
         The yielded server's ``package`` is the package's directory.
         """  # noqa: D205
@@ -389,7 +393,7 @@ class Deployments:
             server = launch(
                 [str(self.evoserve), "serve", str(package)],
                 self.directory / f"{log or name}.log",
-                self.environment(runtime),
+                {**self.environment(runtime), **(variables or {})},
                 scale=self.settings.time_scale,
             )
             server.package = package
