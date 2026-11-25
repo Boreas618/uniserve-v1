@@ -15,7 +15,10 @@
 //! and the error it ended with as its exit reason: every process inherits an exit reason file of
 //! its own (`service::exit_reason`), which the daemon reads when it reaps the process and carries
 //! in its exit report, so a process that fails before it can report anything (an engine that
-//! cannot read its launch) still says why.
+//! cannot read its launch) still says why. Every process also inherits a shared memory file of its
+//! own (`service::shared_memory`), where it states the NCCL files of `/dev/shm` it maps; once the
+//! daemon reaped it, it removes each of them that no process maps any longer, so an engine that
+//! ended without destroying its communicators (killed, crashed, or ended at once) leaves none.
 //!
 //! The session is the unit a process ends as. A process ends when the daemon stops it, when the
 //! connection that asked for it closes, or by itself; in every case the daemon reports its exit
@@ -38,7 +41,7 @@
 //! and the write end with them, to the daemon's next image
 //! (`Supervisor::hand_over`), which supervises them from then on through
 //! their pidfds (`Supervisor::adopt`): the pipe stays open across it, so no
-//! process ends. Each process's exit reason file goes with it.
+//! process ends. Each process's exit reason and shared memory files go with it.
 //!
 //! An engine starts from its launch, which the spawn carries (`Spawn::launch`): the daemon of the
 //! node it runs on claims the GPUs it names and passes it as a sealed memfd
@@ -430,16 +433,19 @@ impl Supervisor {
 
         // The process runs as the `engine` command of this daemon's image, with the launch
         // inherited, at this daemon's log level, and with its lifeline last on its command line.
-        // It inherits an exit reason file of its own, which this daemon keeps to read when it
-        // reaps the process.
+        // It inherits an exit reason file and a shared memory file of its own, which this daemon
+        // keeps to read when it reaps the process.
         let launch = self.main_process(spawn)?;
         let reason = ::service::exit_reason::create()
             .map_err(|error| format!("creating the process's exit reason file: {error}"))?;
+        let shared = ::service::shared_memory::create()
+            .map_err(|error| format!("creating the process's shared memory file: {error}"))?;
         let mut command = Command::new(&self.image);
         command.arg(proto::ENGINE_COMMAND);
         command.envs(proto::ENGINE_RUNTIME_ENV);
         crate::engine::launch::inherit(&mut command, launch);
         ::service::exit_reason::inherit(&mut command, &reason);
+        ::service::shared_memory::inherit(&mut command, &shared);
         command.args(::service::logging::arguments());
         inherit_lifeline(&mut command, &self.lifeline.read);
         // A worker leads a session, and so a process group, of its own, with every process it
@@ -454,7 +460,11 @@ impl Supervisor {
             }
         }
 
-        let child = Child::spawn(&mut command, reason)
+        let records = Records {
+            reason: Some(reason),
+            shared: Some(shared),
+        };
+        let child = Child::spawn(&mut command, records)
             .map_err(|error| format!("spawning {}: {error}", self.image.display()))?;
         let pid = child.id();
         tracing::info!(group = %spawn.group, rank = spawn.rank, generation = spawn.generation, pid, "started a process");
@@ -738,6 +748,19 @@ impl Supervisor {
                 ..
             } = &ending.key;
             tracing::info!(?owner, %group, rank, generation, %status, %reason, "a process ended");
+            // Nothing of the process's session is left: what it stated of NCCL's shared memory
+            // and no process maps any longer is left by a process that never destroyed its
+            // communicators, and nothing else on the host removes it.
+            let removed = ending.child.release_shared_memory();
+            if !removed.is_empty() {
+                tracing::info!(
+                    %group,
+                    rank,
+                    generation,
+                    ?removed,
+                    "removed the NCCL shared memory a process left"
+                );
+            }
             for stopping in &mut self.stopping {
                 if let Some(at) = stopping.keys.iter().position(|key| *key == ending.key) {
                     stopping.keys.swap_remove(at);
@@ -872,9 +895,10 @@ impl Supervisor {
     /// reservation to this daemon's next in a exec, which goes on with them
     /// ([`Supervisor::adopt`]): their keys, and a pidfd for each process followed by each
     /// reservation's socket, then the lifeline's read and write ends, then the exit reason file
-    /// of each process that has one, in the processes' order, and last the GPU registration's, in
-    /// `descriptors`. The next image that predates the exit reason files takes the descriptors it
-    /// knows by their places from both ends and drops these.
+    /// of each process that has one, in the processes' order, then the shared memory file of each
+    /// process that has one, in the processes' order, and last the GPU registration's, in
+    /// `descriptors`. The next image that predates either kind of file takes the descriptors it
+    /// knows by their places from both ends and drops the ones it does not.
     /// This daemon supervises nothing afterwards.
     ///
     /// # Errors
@@ -886,6 +910,7 @@ impl Supervisor {
         let mut processes = Vec::with_capacity(count);
         let mut descriptors = Vec::with_capacity(count + self.reservations.len());
         let mut reasons = Vec::new();
+        let mut shareds = Vec::new();
         let running = self.children.iter().map(|(key, child)| (key, child, None));
         let ending = self.ending.iter().map(|ending| {
             let handoff = EndingHandoff {
@@ -896,13 +921,17 @@ impl Supervisor {
             (&ending.key, &ending.child, Some(handoff))
         });
         for (key, child, ending) in running.chain(ending) {
-            let (pidfd, reason) = child.hand_over_descriptors()?;
+            let (pidfd, reason, shared) = child.hand_over_descriptors()?;
             descriptors.push(pidfd);
             let mut process = ProcessHandoff::of(key, child.id());
             process.ending = ending;
             if let Some(reason) = reason {
                 reasons.push(reason);
                 process.reason = true;
+            }
+            if let Some(shared) = shared {
+                shareds.push(shared);
+                process.shared_memory = true;
             }
             processes.push(process);
         }
@@ -918,6 +947,7 @@ impl Supervisor {
         descriptors.push(self.lifeline.read.try_clone()?);
         descriptors.push(self.lifeline.write.try_clone()?);
         descriptors.extend(reasons);
+        descriptors.extend(shareds);
         let (gpus, registration) = self.gpus.hand_over()?;
         descriptors.push(registration);
         self.reservations.clear();
@@ -1000,9 +1030,19 @@ impl Supervisor {
             write: next()?,
         };
         let now = Instant::now();
-        for (process, pidfd) in adopted {
-            let reason = if process.reason { Some(next()?) } else { None };
-            let child = Child::adopt(process.pid, pidfd, reason);
+        // The exit reason files come first, in the processes' order, and the shared memory files
+        // after them.
+        let mut reasons = Vec::with_capacity(adopted.len());
+        for (process, _) in &adopted {
+            reasons.push(if process.reason { Some(next()?) } else { None });
+        }
+        for ((process, pidfd), reason) in adopted.into_iter().zip(reasons) {
+            let shared = if process.shared_memory {
+                Some(next()?)
+            } else {
+                None
+            };
+            let child = Child::adopt(process.pid, pidfd, Records { reason, shared });
             tracing::info!(group = %process.group, rank = process.rank, generation = process.generation, pid = process.pid, ending = process.ending.is_some(), "adopted a process");
             let key = Key {
                 owner: process.owner,
@@ -1095,6 +1135,10 @@ pub(crate) struct ProcessHandoff {
     /// previous that predates the files, whose processes state no reason.
     #[serde(default)]
     pub(crate) reason: bool,
+    /// Whether its shared memory file is among the handoff's descriptors: absent from a
+    /// previous that predates the files, whose processes state no shared memory.
+    #[serde(default)]
+    pub(crate) shared_memory: bool,
     /// How the daemon was ending it, when it was.
     #[serde(default)]
     pub(crate) ending: Option<EndingHandoff>,
@@ -1110,6 +1154,7 @@ impl ProcessHandoff {
             generation: key.generation,
             pid,
             reason: false,
+            shared_memory: false,
             ending: None,
         }
     }
@@ -1207,8 +1252,10 @@ fn inherit_listener(command: &mut Command, listener: TcpListener) {
 ///
 /// What a process holds of the host is its own to release: a rank that ends
 /// in order destroys its NCCL communicators and its CUDA contexts, which
-/// removes the shared memory the libraries keep for them. The daemon reaps
-/// and reports; it releases nothing on a rank's behalf.
+/// removes the shared memory the libraries keep for them. The one thing the
+/// daemon releases on a process's behalf is the NCCL shared memory it stated
+/// and left ([`Child::release_shared_memory`]), which nothing else on the
+/// host would.
 pub(crate) struct Child {
     pid: u32,
     /// Names the process whatever process later takes its id; turns readable once it exited,
@@ -1219,12 +1266,24 @@ pub(crate) struct Child {
     exited: Option<ExitStatus>,
     /// The exit reason file the process inherited (`service::exit_reason`).
     reason: Option<OwnedFd>,
+    /// The shared memory file the process inherited (`service::shared_memory`).
+    shared: Option<OwnedFd>,
+}
+
+/// The files a supervised process inherits to state things to its daemon, which the daemon reads
+/// once it reaped the process; `None` for a file a process adopted from an image that predates it
+/// lacks.
+pub(crate) struct Records {
+    /// Its exit reason file (`service::exit_reason`).
+    pub(crate) reason: Option<OwnedFd>,
+    /// Its shared memory file (`service::shared_memory`).
+    pub(crate) shared: Option<OwnedFd>,
 }
 
 impl Child {
-    /// Spawns the process `command` describes, which inherits the exit reason file `reason`
-    /// ([`::service::exit_reason::inherit`]).
-    pub(crate) fn spawn(command: &mut Command, reason: OwnedFd) -> std::io::Result<Self> {
+    /// Spawns the process `command` describes, which inherits the files of `records`
+    /// ([`::service::exit_reason::inherit`], [`::service::shared_memory::inherit`]).
+    pub(crate) fn spawn(command: &mut Command, records: Records) -> std::io::Result<Self> {
         let mut child = command.spawn()?;
         // An unreaped child's id names it alone, so the pidfd is the child's.
         let pidfd = match pidfd_open(child.id()) {
@@ -1240,15 +1299,30 @@ impl Child {
             pid: child.id(),
             pidfd,
             exited: None,
-            reason: Some(reason),
+            reason: records.reason,
+            shared: records.shared,
         })
     }
 
-    /// Clones this child's pidfd and optional exit-reason descriptor for handoff across an exec.
-    fn hand_over_descriptors(&self) -> std::io::Result<(OwnedFd, Option<OwnedFd>)> {
+    /// Clones this child's pidfd and its optional exit reason and shared memory descriptors for
+    /// handoff across an exec.
+    fn hand_over_descriptors(
+        &self,
+    ) -> std::io::Result<(OwnedFd, Option<OwnedFd>, Option<OwnedFd>)> {
         let pidfd = self.pidfd()?;
         let reason = self.reason.as_ref().map(OwnedFd::try_clone).transpose()?;
-        Ok((pidfd, reason))
+        let shared = self.shared.as_ref().map(OwnedFd::try_clone).transpose()?;
+        Ok((pidfd, reason, shared))
+    }
+
+    /// Removes the NCCL shared memory the process stated that no process maps any longer
+    /// ([`::service::shared_memory::release`]); returns what it removed. Call it once the process
+    /// was reaped and nothing of its session is left.
+    fn release_shared_memory(&self) -> Vec<PathBuf> {
+        self.shared
+            .as_ref()
+            .map(::service::shared_memory::release)
+            .unwrap_or_default()
     }
 
     /// What the process stated of its end in its exit reason file; empty when it stated nothing
@@ -1266,13 +1340,14 @@ impl Child {
     }
 
     /// Supervises process `pid`, a child of this process that its image before the exec spawned,
-    /// through its pidfd, with the exit reason file it inherited when the handoff holds it.
-    fn adopt(pid: u32, pidfd: OwnedFd, reason: Option<OwnedFd>) -> Self {
+    /// through its pidfd, with the files it inherited that the handoff holds.
+    fn adopt(pid: u32, pidfd: OwnedFd, records: Records) -> Self {
         Self {
             pid,
             pidfd,
             exited: None,
-            reason,
+            reason: records.reason,
+            shared: records.shared,
         }
     }
 
@@ -1414,7 +1489,11 @@ mod tests {
             .unwrap();
         let pid = spawned.id();
         // The handoff carries the process as its pid and a pidfd; the spawning handle is gone.
-        let mut child = Child::adopt(pid, pidfd_open(pid).unwrap(), None);
+        let records = Records {
+            reason: None,
+            shared: None,
+        };
+        let mut child = Child::adopt(pid, pidfd_open(pid).unwrap(), records);
         drop(spawned);
         assert!(!child.has_exited().unwrap());
 
@@ -1452,7 +1531,13 @@ mod tests {
         generation: u64,
     ) -> u32 {
         lead_session(command);
-        let child = Child::spawn(command, ::service::exit_reason::create().unwrap()).unwrap();
+        let shared = ::service::shared_memory::create().unwrap();
+        ::service::shared_memory::inherit(command, &shared);
+        let records = Records {
+            reason: Some(::service::exit_reason::create().unwrap()),
+            shared: Some(shared),
+        };
+        let child = Child::spawn(command, records).unwrap();
         let pid = child.id();
         supervisor.children.insert(
             Key {
@@ -1613,6 +1698,49 @@ mod tests {
             Some(proto::process::reply::Kind::Stopped(
                 proto::process::Stopped { exited: vec![5] }
             ))
+        );
+    }
+
+    /// A process killed before it destroyed its communicators leaves the NCCL files it stated,
+    /// and the daemon removes them once it reaped the process and reported its exit: nothing
+    /// else on the host would. The stand-in states one file it created as an engine states the
+    /// proxy pools it maps.
+    #[test]
+    fn a_killed_process_leaves_none_of_the_nccl_files_it_stated() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut supervisor = supervisor(dir.path());
+        let marker = dir.path().join("stated");
+        let segment = PathBuf::from(format!(
+            "/dev/shm/nccl-evoserve-supervisor-{}",
+            std::process::id()
+        ));
+        let command = format!(
+            "printf 'x' > {segment}; echo {segment} > /proc/self/fd/${variable}; \
+             echo $$ > {marker}; exec sleep 60",
+            segment = segment.display(),
+            variable = ::service::shared_memory::VARIABLE,
+            marker = marker.display(),
+        );
+        supervise(
+            &mut supervisor,
+            Command::new("sh").args(["-c", &command]),
+            7,
+            5,
+        );
+        let pid = written_pid(&marker);
+        assert!(segment.exists());
+
+        // SAFETY: kills the stand-in this test started, by the id it wrote.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        let exits = exits_within(&mut supervisor, Duration::from_secs(30));
+        let left = segment.exists();
+        let _ = std::fs::remove_file(&segment);
+        assert_eq!(exits.len(), 1, "{exits:?}");
+        assert_eq!(exits[0].1.status, "signal: 9 (SIGKILL)");
+        assert!(
+            !left,
+            "the daemon left the killed process's {}",
+            segment.display()
         );
     }
 

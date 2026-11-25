@@ -32,16 +32,18 @@ pub struct Args {
 /// Serves the engine process `args` describes, logging at `levels`, until its daemon commands it
 /// down.
 ///
-/// Call it first in the process, before any thread exists: it takes its exit reason file. The
-/// error the process ends with is stated as its exit reason, which its daemon's exit report
-/// carries: much of the start (the launch, the families) fails before the process dials its daemon
-/// or starts its log.
+/// Call it first in the process, before any thread exists: it takes its exit reason file and its
+/// shared memory file (`service::shared_memory`), where the main process states the NCCL files
+/// its communicators keep. The error the process ends with is stated as its exit reason, which
+/// its daemon's exit report carries: much of the start (the launch, the families) fails before
+/// the process dials its daemon or starts its log.
 ///
 /// # Errors
 ///
 /// When the launch cannot be read or the epoch fails ([`crate::run`]).
 pub fn run(args: &Args, levels: &logging::Levels) -> Result<()> {
     exit_reason::take();
+    service::shared_memory::take();
     let ended = serve(args, levels);
     if let Err(error) = &ended {
         exit_reason::state(&format!("{error:#}"));

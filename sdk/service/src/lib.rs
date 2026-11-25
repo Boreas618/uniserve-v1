@@ -14,6 +14,8 @@
 //! record beside its socket. A process logs to standard error in the one convention of every
 //! process ([`logging`]) and stops on SIGTERM or SIGINT ([`stop_signals`]), the one stop mechanism every process waits
 //! on. A supervised process states the error it ends with to its supervisor ([`exit_reason`]).
+//! It also states the NCCL shared memory it maps, which its supervisor removes once it reaped the
+//! process ([`shared_memory`]).
 //! A command that must end on an interrupt however it was started restores the signals' default
 //! action ([`default_stop_signals`]), and a process passes descriptors to a child it starts at
 //! their own numbers ([`inherit`]). A supervised process ends as the POSIX session it leads,
@@ -54,6 +56,7 @@ pub mod program;
 mod readiness;
 mod runtime;
 pub mod session;
+pub mod shared_memory;
 pub mod span;
 mod versions;
 
