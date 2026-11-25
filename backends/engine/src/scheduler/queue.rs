@@ -86,6 +86,10 @@ pub(super) struct Pair {
     /// The moves the pool asked for and the executor was not passed yet, in the pool's order
     /// (the allocator's `migrate` order), each with the group of its page's arena.
     moves: VecDeque<(GroupId, u64, Completion)>,
+    /// `Evict`s waiting for the requests that were being stamped when they were submitted: an
+    /// eviction reaches the pool after every release submitted before it, so a block a request
+    /// just gave up is evicted rather than refused as still held.
+    behind_stamps: Vec<(Vec<u64>, runtime::Request)>,
 }
 
 /// A completion as the scheduler applies it: the number and request it responds (number 0 and
@@ -112,6 +116,7 @@ impl Pair {
             arenas,
             classes,
             moves: VecDeque::new(),
+            behind_stamps: Vec::new(),
         }
     }
 
@@ -132,12 +137,15 @@ impl Pair {
 
     /// Whether requests wait for room in the submission queue.
     pub(super) fn holds(&self) -> bool {
-        !self.held.is_empty()
+        !self.held.is_empty() || !self.behind_stamps.is_empty()
     }
 
     /// Whether no request is held, being stamped or outstanding.
     pub(super) fn idle(&self) -> bool {
-        self.held.is_empty() && self.stamping.is_empty() && self.outstanding.is_empty()
+        self.held.is_empty()
+            && self.stamping.is_empty()
+            && self.outstanding.is_empty()
+            && self.behind_stamps.is_empty()
     }
 
     /// The group `owner` is attached to, while it is.
@@ -172,6 +180,11 @@ impl Pair {
         if let runtime::Request::Detach { owner, .. } = &request {
             self.owners.remove(owner);
             self.unmapped.remove(owner);
+        }
+        if matches!(request, runtime::Request::Evict { .. }) && !self.stamping.is_empty() {
+            let waits = self.stamping.keys().copied().collect();
+            self.behind_stamps.push((waits, request));
+            return;
         }
         self.enqueue(request, owner.zip(group));
     }
@@ -278,6 +291,14 @@ impl Pair {
     ///
     /// [`Error::Storage`] when a record exceeds a ring or the queue pair is corrupt.
     pub(super) fn post(&mut self) -> Result<(), Error> {
+        // An eviction whose releases ahead of it were all stamped is held behind them.
+        let stamping = &self.stamping;
+        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.behind_stamps)
+            .into_iter()
+            .partition(|(waits, _)| waits.iter().all(|key| !stamping.contains_key(key)));
+        self.behind_stamps = waiting;
+        self.held.extend(ready.into_iter().map(|(_, request)| request));
+
         let ring = self.queue.max_record() + LENGTH_WORD;
         let mut owed: usize = self
             .outstanding
