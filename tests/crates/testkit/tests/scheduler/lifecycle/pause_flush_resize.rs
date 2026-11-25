@@ -177,3 +177,40 @@ fn a_shrink_below_held_pages_keeps_the_arena_until_they_are_gone() {
     harness.run(5);
     assert_eq!(harness.resize("kv-0", 4), 4);
 }
+
+/// A change of the numerics the batches compute with, at a boundary (a generation's switch),
+/// renames every key the scheduler states: a running request is preempted and resumed, computes
+/// its record again and runs to its end, each token sent once; a request of a prompt a request
+/// committed before the change maps none of those blocks and computes its prompt from the start
+/// (SD §2.4 `Numerics`).
+#[test]
+fn a_change_of_numerics_maps_no_block_computed_before_it() {
+    let mut harness = Deployment::tokens().build();
+    let ended = harness.submit(token(1, 13, 1));
+    harness.settle(100);
+    let running = harness.submit(token(2, 9, 20));
+    harness.run_until(30, |harness| harness.tokens(running).len() >= 2);
+
+    let (reply, replied): (_, Receiver<()>) = bounded(1);
+    harness.apply(Message::Pause(reply));
+    harness.run_until(20, |_| !replied.is_empty());
+    let (reply, renumbered) = bounded(1);
+    let changed = engine::batch::Numerics(storage::key::Digest::new(b"other numerics").key());
+    harness.apply(Message::Numerics(changed, reply));
+    renumbered.try_recv().unwrap();
+    harness.apply(Message::Resume);
+
+    let skip = harness.batches().len();
+    let again = harness.submit(sharing(3, 1, 13, 1));
+    harness.settle(200);
+    assert!(harness.finished_with(ended, FinishReason::MaxTokens));
+    assert!(harness.finished_with(running, FinishReason::MaxTokens));
+    assert_eq!(harness.tokens(running).len(), 20);
+    let first = harness
+        .batches()
+        .into_iter()
+        .skip(skip)
+        .find(|batch| batch.function == "prefill" && batch.requests.contains(&again))
+        .expect("a prefill of the request");
+    assert_eq!(crate::harness::row_positions(&first, again)[0], 0);
+}

@@ -194,6 +194,10 @@ pub struct Scheduler {
     published: Instant,
     /// The kernel and schedule generations batches are stamped with.
     generations: Arc<Generations>,
+    /// The numerics the batches compute with, which every key the machine names covers: a
+    /// change replaces the machine's declarations (`Input::Replace`), so no block computed
+    /// under the earlier numerics is mapped again.
+    numerics: Numerics,
     paused: bool,
     /// Whether the scheduler stopped: it takes no message and no step from then on.
     stopped: bool,
@@ -239,7 +243,7 @@ impl Scheduler {
         scheduler: usize,
         queue: QueuePair,
         groups: Vec<(WorkerGroupConfig, Capacity)>,
-        (builtins, module, _numerics): (registry::Module, Option<registry::Module>, Numerics),
+        (builtins, module, numerics): (registry::Module, Option<registry::Module>, Numerics),
         executor: Box<dyn Executor>,
         output: Sender<Output>,
         generations: Arc<Generations>,
@@ -424,6 +428,7 @@ impl Scheduler {
             stats: stats::empty(),
             published: Instant::now(),
             generations,
+            numerics,
             paused: false,
             stopped: false,
             boundary: Vec::new(),
@@ -633,9 +638,8 @@ impl Scheduler {
             Message::CommitSchedule => {
                 service::logging::timed("commit", || self.schedule.commit());
             }
-            // The machine keys its blocks itself; a generation's replacement of the numerics the
-            // keys are bound to is its `Replace` input, which it does not take yet.
-            Message::Numerics(_, reply) => {
+            Message::Numerics(numerics, reply) => {
+                self.renumber(numerics);
                 let _ = reply.send(());
             }
             Message::SetGraphs(limits, reply) => {
@@ -903,6 +907,46 @@ impl Scheduler {
         arenas
     }
 
+    /// A generation's switch, commit or rollback at a boundary of the scheduler: the batches
+    /// compute with `numerics` from the next on. When they differ from the scheduler's, the
+    /// machine's declarations are replaced (`Input::Replace`), which renames every key it states
+    /// so that no block computed under the earlier numerics is mapped again: the answer whose
+    /// placements a pause held back is dropped first (its steps never launched), every running
+    /// request is preempted by the replacement, and each is resumed in turn and computes its
+    /// record again. A refused replacement would leave blocks of other numerics mappable, so it
+    /// fails the scheduler.
+    fn renumber(&mut self, numerics: Numerics) {
+        if self.numerics == numerics {
+            return;
+        }
+        self.numerics = numerics;
+        for grow in std::mem::take(&mut self.deferred_places) {
+            self.take(grow.short());
+        }
+        self.perform();
+
+        let refused = self.serving.refusals();
+        self.take(Input::Replace {
+            decls: None,
+            snapshots: None,
+        });
+        if self.serving.refusals() > refused {
+            return self.fail(Error::InvalidRequest(
+                "the serving machine refused to replace its declarations at a change of the \
+                 numerics its keys cover"
+                    .into(),
+            ));
+        }
+        self.perform();
+        for request in self.serving.preempted() {
+            let id = RequestId(request);
+            if !self.preempted.contains(&id) {
+                self.preempted.push_back(id);
+            }
+        }
+        self.resume_preempted();
+    }
+
     /// `Flush`: every block the scheduler published that no request holds is reclaimed (the
     /// machine grants each no request of its group holds) and evicted.
     fn flush(&mut self) {
@@ -1055,6 +1099,8 @@ impl Scheduler {
             Input::Drain { .. } | Input::Uncordon => cost::Operation::Drain,
             Input::MoveGroup { .. } => cost::Operation::Move,
             Input::Migrated(_) => cost::Operation::Migrated,
+            Input::Replace { .. } => cost::Operation::Replace,
+            Input::Lost(_) => cost::Operation::Lost,
         };
         let started = Instant::now();
         self.serving.take(input);
