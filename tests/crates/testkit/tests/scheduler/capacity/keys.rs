@@ -185,6 +185,38 @@ fn an_admission_pins_its_hit_within_the_reuse_limit_and_its_prefill_starts_there
     assert_eq!(cached(&harness, longer), 12);
 }
 
+/// A request that computes a block its group already holds under the same key gives up its own
+/// pages there for that block and runs on: it decodes to its budget on the shared block (SD §4.4
+/// "Commit": a commit's mapped blocks release the request's own pages, then pin the group's).
+#[test]
+fn a_request_whose_computed_block_the_group_holds_runs_on_over_that_block() {
+    let mut harness = Deployment::tokens().build();
+    let first = served(&mut harness, token(1, 12, 1));
+    let keys = committed(&harness, first);
+    assert_eq!(keys.len(), 3);
+
+    // Its reuse limit maps two blocks; the third, which its prefill computes, the group holds.
+    let mut same = token(2, 12, 6);
+    same.prompt_token_ids = prompt(1, 12);
+    let skip = harness.taken().len();
+    let same = harness.submit(same);
+    harness.settle(100);
+
+    let pinned = pins(&harness, skip);
+    assert!(
+        pinned
+            .iter()
+            .any(|pin| matches!(pin, Request::Pin { at: 2, keys: of, .. } if of[..] == keys[2..])),
+        "{pinned:?}"
+    );
+    assert!(
+        harness.finished_with(same, FinishReason::MaxTokens),
+        "{:?}",
+        harness.events(same)
+    );
+    assert_eq!(harness.tokens(same).len(), 6);
+}
+
 /// An isolation key roots a chain of its own: a request of the same prompt without it finds
 /// nothing and computes the prompt, and one with it pins the blocks the first committed (SD
 /// §4.3: `page_root(seed, isolation_key)`).
