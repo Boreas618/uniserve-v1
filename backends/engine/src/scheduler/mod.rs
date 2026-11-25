@@ -1052,6 +1052,7 @@ impl Scheduler {
                     request.prompt_token_ids.len(),
                     request.generated_token_ids.len(),
                 ),
+                proto::request::Request::Media(_) => (0, 0),
             };
             let event = Event::Finished {
                 reason: FinishReason::Aborted,

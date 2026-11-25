@@ -60,6 +60,11 @@ use super::types::Error;
 /// The rejection of a waiting request the deployment's schedule named in its `reject`.
 const REJECTED: &str = "the deployment's schedule rejected the request while it waited";
 
+/// The rejection of a media request: the serving machine's driver has no media path yet (calls
+/// as positions, function-to-block placement, the per-call scratch, the diffusion stream).
+const MEDIA_UNSERVED: &str = "this engine's scheduler serves token requests: a media request \
+                              needs the serving driver's media path, which it has not";
+
 /// The rejection of a request that arrives while the waiting queue is at its bound (SD §7.2).
 const QUEUE_FULL: &str = "scheduler waiting queue is full";
 
@@ -144,6 +149,16 @@ impl Scheduler {
         // path for (a media request, until its driver lands) is refused with its reason.
         let request = match input {
             proto::request::Request::Generation(request) => request,
+            proto::request::Request::Media(_) => {
+                if !warm_up {
+                    let refusal = Event::Rejected {
+                        kind: RejectionKind::Invalid,
+                        message: MEDIA_UNSERVED.to_owned(),
+                    };
+                    self.send_unheld(id, refusal);
+                }
+                return;
+            }
         };
         let mut entry = Entry::new(*request, self.epoch, Instant::now(), window.get(), warm_up);
         let refusal = if let Some(drain) = &self.draining {
@@ -696,7 +711,7 @@ impl Scheduler {
             } else {
                 1 + drafts
             },
-            extra: HashMap::new(),
+            media: None,
         };
         let asked = match self.schedule.next(waiting) {
             Some(Ok(forward)) => Some(forward),

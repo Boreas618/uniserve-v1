@@ -14,12 +14,10 @@
 //!    `wasm32-unknown-unknown`).
 
 use std::num::NonZeroU32;
-use std::sync::Arc;
 
 
 use registry::{Budget as WasmBudget, Objects, Registry as WasmRegistry};
 use tensor::{DType, Tensor};
-use evoserve_core::Key;
 use evoserve_core::Machine as _;
 use evoserve_core::connections::{Connections, Input as ConnInput, recorded};
 use evoserve_core::contexts::{ContextDecl, Contexts, Input as CtxInput, Kind, Output as CtxOutput};

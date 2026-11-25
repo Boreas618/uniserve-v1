@@ -40,9 +40,6 @@ use crate::memory::pool::{Blocks, StepCounts, View, meta_arena};
 /// Multiprocessor count of the meta profile fixture's virtual device.
 const PROFILE_MULTIPROCESSORS: u32 = 148;
 
-/// Request slots of the recurrent state's buffers.
-const SLOTS: usize = 8;
-
 /// The index columns of a meta batch of `rows` rows of `tokens` tokens in all, whose rows may
 /// each read `row_pages` pages.
 fn batch(decode: bool, rows: usize, tokens: usize, row_pages: usize) -> nn::TokenBatch {
