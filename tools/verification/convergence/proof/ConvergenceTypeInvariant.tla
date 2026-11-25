@@ -562,7 +562,8 @@ LEMMA TypeInvNext == TypeInv /\ [Next]_vars => TypeInv'
       <3>1. Len(replies) \in Nat
         BY <1>0, IsSeqLen DEF RepliesOK, KindsIn
       <3> DEFINE rep == [k |-> "done", ticket |-> 0,
-                         effect |-> [k |-> "command", host |-> Info[l].host, launch |-> l],
+                         effect |-> [k |-> "command", host |-> Info[l].host, launch |-> l,
+                                     n |-> CmdUpdate(Head(cmds[l]))],
                          outcome |-> Outcome("failed")]
       <3>2. replies' = Append(replies, rep)
         BY <2>7 DEF Undeliver

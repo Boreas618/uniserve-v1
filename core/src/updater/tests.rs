@@ -347,6 +347,104 @@ fn generation_rollback_settles_when_faulted_node_exits_during_rollback() {
     assert_eq!(u.stage_of(1), Some(Stage::RolledBack));
 }
 
+/// The generation command of `kind` sent to the engine of `launch`, among `outputs`.
+fn command_to(outputs: Vec<Output>, launch: u64, kind: fn(&EngineCommand) -> bool) -> Command {
+    outputs
+        .into_iter()
+        .find_map(|output| match output {
+            Output::Command(command) if command.launch() == launch && kind(command.command()) => {
+                Some(command)
+            }
+            _ => None,
+        })
+        .expect("the command is sent")
+}
+
+/// A generation command that did not reach its engine names its update, and the update in
+/// flight takes the loss of an ended update's command as nothing of its own (`Undelivered` of
+/// `Updater.tla`): update 1 prepares engine 4 alone and is rolled back while it prepares;
+/// update 2 prepares engines 4 and 5; update 1's rollback does not reach engine 4. Update 2 goes
+/// on to its switch, and the loss of a command of its own still fails it.
+#[test]
+fn a_lost_command_of_an_ended_update_leaves_the_next_update_going() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+
+    // Update 1 prepares engine 4 and is rolled back while it prepares: it ends at once, its
+    // rollback sent.
+    let mut first = gen_spec();
+    first.nodes.truncate(1);
+    u.take(Input::Apply {
+        spec: first,
+        now_ns: 10,
+    });
+    let _ = drain(&mut u);
+    u.take(Input::Rollback {
+        failure: Failure::new(FailureKind::Decision, "the operator".to_owned()),
+        now_ns: 20,
+    });
+    let outputs = drain(&mut u);
+    let lost = command_to(outputs, 4, |c| {
+        matches!(c, EngineCommand::Rollback { update: 1, .. })
+    });
+    assert!(!u.is_active());
+
+    // Update 2 prepares engines 4 and 5; engine 5 prepared.
+    let mut second = gen_spec();
+    second.number = 2;
+    second.digest = "d2".to_owned();
+    u.take(Input::Apply {
+        spec: second,
+        now_ns: 30,
+    });
+    let outputs = drain(&mut u);
+    let prepare = command_to(outputs, 4, |c| {
+        matches!(c, EngineCommand::Prepare { update: 2 })
+    });
+    let prepared = |host: &str, launch: u64| EngineEvent::Report {
+        host: host.to_owned(),
+        launch,
+        report: EngineReport::Prepared {
+            generation: 2,
+            uncompared: Vec::new(),
+            update: 2,
+        },
+    };
+    u.take(Input::Events {
+        events: vec![prepared("host-1", 5)],
+        now_ns: 40,
+    });
+    let _ = drain(&mut u);
+    assert_eq!(u.in_flight(), Some((2, Stage::Preparing)));
+
+    // Update 1's rollback does not reach engine 4: nothing of update 2 changes.
+    u.take(lost.clone().undelivered("the link closed".to_owned(), 50));
+    let outputs = drain(&mut u);
+    assert!(u.check().is_ok());
+    assert!(
+        outputs.is_empty(),
+        "an ended update's lost command asks nothing: {outputs:?}"
+    );
+    assert_eq!(u.in_flight(), Some((2, Stage::Preparing)));
+
+    // Engine 4 prepared update 2's generation: update 2 switches.
+    u.take(Input::Events {
+        events: vec![prepared("host-0", 4)],
+        now_ns: 60,
+    });
+    let _ = drain(&mut u);
+    assert!(u.check().is_ok());
+    assert_eq!(u.in_flight(), Some((2, Stage::Switching)));
+
+    // The loss of a command of update 2 itself fails it: update 2 rolls back.
+    u.take(prepare.undelivered("the link closed".to_owned(), 70));
+    let outputs = drain(&mut u);
+    assert!(u.check().is_ok());
+    let _ = command_to(outputs, 5, |c| {
+        matches!(c, EngineCommand::Rollback { update: 2, .. })
+    });
+}
+
 /// A node whose rollback command does not reach it runs the generation rolled back until its
 /// process ends: it is stopped, and the rollback ends only once its exit is taken, not when its
 /// stop is asked.

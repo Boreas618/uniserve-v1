@@ -3387,7 +3387,9 @@ impl Phases {
                     self.weights_done(host, outcome);
                 }
             }
-            Effect::Command { host, launch } => self.command_done(host, launch, outcome, now_ns),
+            Effect::Command { host, launch, update } => {
+                self.command_done(host, launch, update, outcome, now_ns)
+            }
             Effect::Stop { launch } => {
                 if self.retains(ticket) {
                     self.retention_stopped(ticket, launch, outcome);
@@ -3489,15 +3491,23 @@ impl Phases {
         }
     }
 
-    /// A command to the engine of `launch` on `host` did not reach it.
-    fn command_done(&mut self, host: String, launch: u64, outcome: Outcome, now_ns: u64)
+    /// A command to the engine of `launch` on `host` did not reach it; `update` names the update
+    /// of a generation command.
+    fn command_done(
+        &mut self,
+        host: String,
+        launch: u64,
+        update: Option<u64>,
+        outcome: Outcome,
+        now_ns: u64,
+    )
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
             spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
     {
-        self.undelivered(host.as_str(), launch, outcome_reason(outcome), now_ns);
+        self.undelivered(host.as_str(), launch, update, outcome_reason(outcome), now_ns);
         self.progress(now_ns);
         self.finish_if_ended(now_ns);
         proof { self.lemma_wf_implies_spec_inv(); }
@@ -3609,8 +3619,16 @@ impl Phases {
     /// A command to the engine of `launch` on `host` did not reach it, for `reason`: the engine
     /// is out of the update's reach. One the update needs to go forward fails the update, as an
     /// engine's fault does; one the update needs to go back by is stopped instead, and its
-    /// replica is reported as unserved.
-    fn undelivered(&mut self, host: &str, launch: u64, reason: String, now_ns: u64)
+    /// replica is reported as unserved. A generation command of another update (`update`) is an
+    /// earlier update's, which ended: its loss changes nothing.
+    fn undelivered(
+        &mut self,
+        host: &str,
+        launch: u64,
+        update: Option<u64>,
+        reason: String,
+        now_ns: u64,
+    )
         requires
             old(self).wf(),
         ensures
@@ -3618,7 +3636,10 @@ impl Phases {
             spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
     {
         let lookup = match &self.active {
-            Some(u) => Self::node_of(u, host, launch),
+            Some(u) => match update {
+                Some(n) if n != u.number => None,
+                _ => Self::node_of(u, host, launch),
+            },
             None => None,
         };
         let (index, is_target) = match lookup {

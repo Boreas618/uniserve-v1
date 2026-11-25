@@ -442,14 +442,20 @@ Perform(x) ==
     /\ UNCHANGED <<daemonVars, cmds, hellos, reports, faults, retained, issued, batchVars,
                    route, served, role, misread, late, rolled>>
 
+\* The update a command names when it is a generation command (prepare, switch, commit, rollback):
+\* its end names that update; 0 for a command of no update's generation (promote, drain, grow, room).
+GenCmdKinds == {"prepare", "switch", "commit", "rollback"}
+CmdUpdate(m) == IF m.k \in GenCmdKinds THEN m.n ELSE 0
+
 \* A command at the head of an engine's queue does not reach it: the daemon learns it as an end
-\* of its own.
+\* of its own, which names the update of a generation command (`Effect::Command::update`).
 Undeliver(l) ==
     /\ l \in Undeliverable /\ cmds[l] # << >> /\ faults > 0 /\ Len(replies) < MaxReplies
     /\ faults' = faults - 1
     /\ cmds' = [cmds EXCEPT ![l] = Tail(@)]
     /\ replies' = Append(replies, [k |-> "done", ticket |-> 0,
-                                   effect |-> [k |-> "command", host |-> Info[l].host, launch |-> l],
+                                   effect |-> [k |-> "command", host |-> Info[l].host, launch |-> l,
+                                               n |-> CmdUpdate(Head(cmds[l]))],
                                    outcome |-> Outcome("failed")])
     /\ UNCHANGED <<daemonVars, hellos, reports, exits, eng, asks, retained, issued, batchVars, blockVars>>
 
