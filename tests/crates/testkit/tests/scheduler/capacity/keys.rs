@@ -349,3 +349,28 @@ fn requests_of_one_prompt_arriving_together_map_the_blocks_the_first_commits() {
         assert_eq!(harness.tokens(id).len(), 12);
     }
 }
+
+/// A request that reads nothing computes a prompt whose blocks its group holds: each commit maps
+/// the group's block in place of the pages it computed, releasing those pages first (SD §4.3,
+/// §4.4 "Commit"). Its next batch, formed while its prefill ran, reads the prompt's positions
+/// through its slot's table, so it reaches the executor only once the table holds the mapped
+/// blocks (the fake reports a read of a block its slot holds no entry for), and the request
+/// decodes to its budget.
+#[test]
+fn a_batch_formed_across_a_commit_s_map_reads_the_mapped_blocks() {
+    let mut harness = Deployment::tokens().build();
+    served(&mut harness, token(1, 13, 1));
+
+    let mut unread = token(2, 13, 4);
+    unread.prompt_token_ids = prompt(1, 13);
+    unread.cache.read = false;
+    let unread = harness.submit(unread);
+    harness.settle(100);
+
+    assert!(
+        harness.finished_with(unread, FinishReason::MaxTokens),
+        "{:?}",
+        harness.events(unread)
+    );
+    assert_eq!(harness.tokens(unread).len(), 4);
+}

@@ -1095,6 +1095,24 @@ impl Scheduler {
             if group.in_flight >= depth {
                 return;
             }
+            // A batch reads its rows' earlier positions through the executor's tables. A row
+            // whose request waits for a pin's answer would read a position the pin has not
+            // entered yet: a commit's map releases the request's own pages there first, and the
+            // release reaches the tables as the next batch is submitted. The group's batches wait
+            // in order until the answer is read ([`Scheduler::responded`]).
+            let waits = group.queued.front().is_some_and(|batch| {
+                batch.requests.iter().any(|id| {
+                    self.cache
+                        .get(id)
+                        .is_some_and(|entry| entry.unanswered > 0)
+                })
+            });
+            if waits {
+                return;
+            }
+            let Some(group) = self.groups.get_mut(index) else {
+                return;
+            };
             let Some(batch) = group.queued.pop_front() else {
                 return;
             };
@@ -1353,15 +1371,17 @@ impl Scheduler {
 
     /// Submits `run`'s pin. A commit's map names blocks the request computed whose key its
     /// group already holds: the request's own pages there are released first (stamped behind
-    /// the batches that may still read them), so the pin finds the positions free.
+    /// the batches that may still read them), so the pin finds the positions free. The
+    /// request's batches formed meanwhile reach the executor only once the pin's answer is read
+    /// ([`Entry::unanswered`]).
     fn pin(&mut self, run: Pinning) {
         let Pinning {
+            request,
             owner,
             class,
             at,
             keys,
             replaces,
-            ..
         } = run;
         if replaces {
             self.pair.submit(runtime::Request::Release {
@@ -1378,6 +1398,9 @@ impl Scheduler {
             at,
             keys,
         });
+        if let Some(entry) = self.cache.get_mut(&request) {
+            entry.unanswered += 1;
+        }
     }
 
     /// Whether a block published under `key` waits for the pool's answer to its `Commit`.
@@ -1776,6 +1799,15 @@ impl Scheduler {
         let Some(request) = request else {
             return self.unsolicited(completion);
         };
+        // A pin's answer, whatever it is, ends the wait of its request's queued batches: the
+        // executor's tables now hold what the pin gave (a refusal ends the request instead).
+        let pinned = match &request {
+            runtime::Request::Pin { owner, .. } => self.request_of(*owner),
+            _ => None,
+        };
+        if let Some(entry) = pinned.and_then(|id| self.cache.get_mut(&id)) {
+            entry.unanswered = entry.unanswered.saturating_sub(1);
+        }
         match (&request, completion) {
             (runtime::Request::Grow { .. }, Completion::Place { owner, .. }) => {
                 if let Some(grow) = self.growing.remove(&owner) {
@@ -1995,6 +2027,11 @@ impl Scheduler {
                 tracing::warn!(?request, ?cause, "the buffer pool refused a request");
             }
             _ => {}
+        }
+        if pinned.is_some() {
+            for index in 0..self.groups.len() {
+                self.submit_queued(index);
+            }
         }
     }
 
