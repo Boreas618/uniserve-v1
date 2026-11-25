@@ -1726,6 +1726,16 @@ impl Scheduler {
         // record again when it resumes, and its next `Grow` places the live page anew.
         let released = self.cells(cells.iter().copied());
         let preempted = self.serving.preempted().contains(&id.0);
+        if preempted {
+            // The runs of shared blocks its maps named that wait for their commits are the
+            // preempted request's no more: the machine took back every cell they would enter,
+            // and a pin submitted once the commit lands would map those blocks into the slot
+            // again, under the positions its resumption places anew.
+            self.pinning.retain(|run| run.request != id);
+            if let Some(entry) = self.cache.get_mut(&id) {
+                entry.pins = 0;
+            }
+        }
         let mut strays: Vec<(u8, u32)> = Vec::new();
         if let Some(entry) = self.cache.get_mut(&id) {
             for place in released {
