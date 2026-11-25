@@ -447,7 +447,7 @@ proof fn lemma_forward_config(pre: Contexts, post: Contexts, r: usize, tokens: S
         let e = post.entry(g, d);
         &&& e.val@.len() == post.block_size as int
         &&& e.val@ =~= key_content(e.spec_key(), post.block_size as nat)
-        &&& (e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot) ==> post.ever@.contains(e.tokens@)
+        &&& e.form != KeyForm::Content ==> post.ever@.contains(e.tokens@)
     } by {
         assert(pre.has(g, d));
     };

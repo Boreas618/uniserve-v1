@@ -1992,7 +1992,7 @@ proof fn lemma_commit_shared_inv(pre: Contexts, post: Contexts, r: int, snaps: S
         let e = post.entry(gg, x);
         &&& e.val@.len() == post.block_size as int
         &&& e.val@ =~= key_content(e.spec_key(), post.block_size as nat)
-        &&& (e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot) ==> post.ever@.contains(e.tokens@)
+        &&& e.form != KeyForm::Content ==> post.ever@.contains(e.tokens@)
     } by {
         if gg == g && !pre.has(g, x) {
             let e = post.entry(g, x);
@@ -2022,8 +2022,7 @@ proof fn lemma_commit_shared_inv(pre: Contexts, post: Contexts, r: int, snaps: S
             }
         } else {
             assert(pre.has(gg, x));
-            assert(post.ever@.contains(pre.entry(gg, x).tokens@) || !(pre.entry(gg, x).form == KeyForm::Prefix
-                || pre.entry(gg, x).form == KeyForm::Snapshot));
+            assert(post.ever@.contains(pre.entry(gg, x).tokens@) || pre.entry(gg, x).form == KeyForm::Content);
         }
     };
 

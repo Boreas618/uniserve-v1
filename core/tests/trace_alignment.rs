@@ -3403,6 +3403,7 @@ impl ModelKey {
             KeyForm::Content => "content",
             KeyForm::Prefix => "prefix",
             KeyForm::Snapshot => "snapshot",
+            KeyForm::Tail => "tail",
         };
         Json::obj(vec![
             ("ver", Json::usize(self.ver)),
@@ -3738,6 +3739,7 @@ impl ContextsDriver {
             ),
             CtxInput::Discard { request } => ("Discard", Json::obj(vec![r(request)])),
             CtxInput::Withdraw { request } => ("Withdraw", Json::obj(vec![r(request)])),
+            CtxInput::KeepTail { request } => ("KeepTail", Json::obj(vec![r(request)])),
             CtxInput::Preempt { request } => ("Preempt", Json::obj(vec![r(request)])),
             CtxInput::Reclaim { block } => {
                 let mut args = vec![
@@ -3832,6 +3834,8 @@ impl ContextsDriver {
                 KeyForm::Prefix => rec[..(index + 1) * b + self.decls[*ctx].after].to_vec(),
                 KeyForm::Content => rec[index * b..(index + 1) * b].to_vec(),
                 KeyForm::Snapshot => rec[..(index + 1) * b].to_vec(),
+                // A tail holds the request's committed positions past its last full block.
+                KeyForm::Tail => rec[..self.machine.requests()[request].n].to_vec(),
             };
             let model = ModelKey {
                 ver: key.ver,
@@ -3860,6 +3864,9 @@ impl ContextsDriver {
         for out in &outputs {
             match out {
                 CtxOutput::Committed {
+                    request, published, ..
+                }
+                | CtxOutput::TailKept {
                     request, published, ..
                 } => self.learn_published(*request, published),
                 CtxOutput::Learned {
@@ -4021,6 +4028,12 @@ fn item_mut(json: &mut Json, index: usize) -> &mut Json {
         Json::Arr(items) => &mut items[index],
         other => panic!("not an array: {other:?}"),
     }
+}
+
+/// Whether a recorded catalogue entry is a tail's.
+fn is_tail(entry: &Json) -> bool {
+    let form = entry.get("key").and_then(|key| key.get("form"));
+    matches!(form, Some(Json::Str(form)) if form == "tail")
 }
 
 /// The state a trace's line `line` records.
@@ -4300,6 +4313,55 @@ fn export_contexts_traces() {
     );
     write_jsonl("context-layer", "pos_window_and_content", &window.lines);
 
+    // Positive: tails. A request whose committed positions end inside a block keeps that block
+    // of each context as a tail, while a step of it that ran is in flight: the tail holds the
+    // committed position alone. A tail is refused to a waiting request and to one whose
+    // positions end at a boundary. A request that continues the same tokens is admitted past
+    // the full block into a private copy of each tail; the tail is then reclaimed while that
+    // request runs on its copy, which a later commit publishes as a full block.
+    let swa = || ContextDecl::new("swa", CtxKind::Append, 2, false);
+    let mut tail = ContextsDriver::new(
+        "pos_tail_keep_clone",
+        2,
+        8,
+        3,
+        2,
+        vec![kv(), swa()],
+        1,
+        vec![(0, vec![1, 2, 3]), (0, vec![1, 2, 3, 3])],
+    );
+    tail.refuse(CtxInput::KeepTail { request: 0 });
+    assert_eq!(tail.admit(0), 0);
+    assert_eq!(tail.step(0, 3, 0, Vec::new()), 3);
+    assert_eq!(tail.machine.requests()[0].rec, vec![1, 2, 3, 3]);
+    // Bound 2 past position 3: one proposal stands, so the device holds five positions.
+    tail.pick(0, 2);
+    tail.place(0);
+    tail.run(0, 1);
+    assert_eq!(tail.machine.dev_n(0), 5);
+    let ahead_rec = tail.machine.dev_rec(0).unwrap_or_default();
+    let tails = match tail.accept(CtxInput::KeepTail { request: 0 }).as_slice() {
+        [CtxOutput::TailKept { published, .. }] => published.clone(),
+        other => panic!("expected TailKept, got {other:?}"),
+    };
+    assert_eq!(tails.len(), 2);
+    let tail_kept = tail.last();
+    tail.accept(CtxInput::Discard { request: 0 });
+    let clone_admit = tail.lines.len();
+    assert_eq!(tail.admit(1), 3);
+    assert_eq!(tail.machine.requests()[1].tab[0][1], Cell::Own);
+    tail.accept(CtxInput::Learned {
+        group: 0,
+        block: 5,
+        key: tails[0].2.clone_key(),
+    });
+    tail.accept(CtxInput::Reclaim { block: 5 });
+    assert_eq!(tail.step(1, 1, 0, Vec::new()), 4);
+    tail.refuse(CtxInput::KeepTail { request: 1 });
+    assert_eq!(tail.step(1, 1, 0, Vec::new()), 5);
+    tail.accept(CtxInput::KeepTail { request: 1 });
+    write_jsonl("context-layer", "pos_tail_keep_clone", &tail.lines);
+
     // Positive 4: two groups. A waiting request moves and back, a move to its own group and
     // one with a step in flight are refused, a running request moves keeping its positions
     // (mapping the block the group holds, copying the snapshot it lacks) and commits there,
@@ -4570,6 +4632,52 @@ fn export_contexts_traces() {
             neg,
             "neg_withdraw_keeps",
             "Withdraw kept the positions of the step it dropped",
+        ),
+    );
+
+    // Admission maps the tail itself instead of cloning it into a private block.
+    let mut neg = tail.lines.clone();
+    let tail_keys: Vec<Json> = {
+        let Json::Arr(shared) = field_mut(state_at(&mut neg, tail_kept), "shared") else {
+            panic!("shared blocks are an array");
+        };
+        shared
+            .iter()
+            .filter(|entry| is_tail(entry))
+            .filter_map(|entry| entry.get("key").cloned())
+            .collect()
+    };
+    assert_eq!(tail_keys.len(), 2);
+    for (ctx, key) in tail_keys.iter().enumerate() {
+        *cell_at(&mut neg, clone_admit, 1, ctx, 1) = Json::obj(vec![("ref", key.clone())]);
+    }
+    write_jsonl(
+        "context-layer",
+        "neg_tail_held",
+        &mark_negative(
+            neg,
+            "neg_tail_held",
+            "Admit mapped a tail instead of cloning it",
+        ),
+    );
+
+    // The tail is kept through the positions the device computed, past the committed ones.
+    let mut neg = tail.lines.clone();
+    for line in tail_kept..clone_admit {
+        let Json::Arr(shared) = field_mut(state_at(&mut neg, line), "shared") else {
+            panic!("shared blocks are an array");
+        };
+        for entry in shared.iter_mut().filter(|entry| is_tail(entry)) {
+            *field_mut(field_mut(entry, "key"), "tokens") = tokens_json(&ahead_rec[..5]);
+        }
+    }
+    write_jsonl(
+        "context-layer",
+        "neg_tail_ahead",
+        &mark_negative(
+            neg,
+            "neg_tail_ahead",
+            "KeepTail kept positions a step in flight computed",
         ),
     );
 

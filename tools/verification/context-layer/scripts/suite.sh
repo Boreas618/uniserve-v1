@@ -17,7 +17,7 @@ results="$TLC_LOGS/suite.txt"; : > "$results"
 
 # The configurations of the design, each searched completely, with the TLC
 # workers each takes.
-design="MC_Text:24 MC_Hybrid:24 MC_Window:12 MC_Content:4 MC_Handoff:12 MC_Groups:24 MC_Mtp:12 MC_Tenants:8 MC_Replace:8 MC_GroupFault:12 MC_Tier:8 MC_Disagg:8 MC_SkipReading:8 MC_NoWrite:8"
+design="MC_Text:24 MC_Hybrid:24 MC_Window:12 MC_Content:4 MC_Handoff:12 MC_Groups:24 MC_Mtp:12 MC_Tenants:8 MC_Replace:8 MC_GroupFault:12 MC_Tier:8 MC_Disagg:8 MC_SkipReading:8 MC_NoWrite:8 MC_Tail:16"
 
 # configuration, hazard switched on, the properties one of which is reported.
 hazards="
@@ -50,6 +50,8 @@ MC_Tier LoadUncompleted Coherent|Isolated
 MC_Tier TierPartial Isolated|Coherent|Retained
 MC_Disagg ImportStated Snapshotted|Keyed
 MC_NoWrite PublishNoWrite WriteAround
+MC_Tail TailHeld Isolated|TailPrivate|Coherent
+MC_Tail TailAhead Published
 "
 
 # configuration and the witnesses it must violate.
@@ -68,6 +70,7 @@ MC_Tier NoStored NoDemoted NoLoaded NoTierHit NoSnapshotHit
 MC_Disagg NoImported NoImportCommit NoImportLost NoHit NoSnapshotHit
 MC_SkipReading NoSkipped NoDeduplicated NoHit
 MC_NoWrite NoUnwritten NoHit NoSnapshotHit
+MC_Tail NoTail NoTailHit NoHit
 "
 
 # Runs one configuration and records whether it ended as `expected`: "none" for

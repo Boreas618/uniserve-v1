@@ -37,7 +37,7 @@ import tool_paths  # noqa: E402  (the verification tools' shared discovery)
 # and the postcondition that the whole run is a behaviour of the model.
 INVARIANTS = (
     "TypeOK Coherent Retained Keyed Snapshotted Isolated Placement Reserved "
-    "Published Released Filled Windowed SaltIsolated TierKeyed"
+    "Published Released Filled Windowed SaltIsolated TierKeyed TailPrivate"
 )
 PROPERTIES = "HandoffKeeps FaultKeeps Recorded"
 

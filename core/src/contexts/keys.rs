@@ -97,6 +97,7 @@ pub open spec fn spec_form_tag(form: KeyForm) -> u64 {
         KeyForm::Content => 0,
         KeyForm::Prefix => 1,
         KeyForm::Snapshot => 2,
+        KeyForm::Tail => 3,
     }
 }
 
@@ -159,6 +160,30 @@ pub open spec fn spec_snap_digest(
     b: nat,
 ) -> Seq<u8> {
     spec_final(ver, c, KeyForm::Snapshot, spec_chain(salt, s, x, (d / (b as int)) as nat, b), Seq::empty())
+}
+
+/// The digest of the tail of an appended context at depth `e` (inside a block) of a request of
+/// isolation key `salt` (`spec::tail_key_spec`): the chain value of the full blocks below `e`,
+/// which carries the salt's root as every block key does, and the tokens and rows of the
+/// partial block `[(e / b) * b, e)`, under the tail's own form, so that it names no block key's
+/// digest and no key is chained from it.
+pub open spec fn spec_tail_digest(
+    ver: nat,
+    c: nat,
+    salt: Seq<u8>,
+    s: Seq<Token>,
+    x: Seq<Placeholder>,
+    e: int,
+    b: nat,
+) -> Seq<u8> {
+    let lo = (e / (b as int)) * (b as int);
+    spec_final(
+        ver,
+        c,
+        KeyForm::Tail,
+        spec_chain(salt, s, x, (e / (b as int)) as nat, b),
+        s.subrange(lo, e) + spec_rows(x, lo, e),
+    )
 }
 
 /// The chain value of a prefix depends on the salt and the prefix (and the placeholders) alone.
@@ -355,6 +380,7 @@ pub(crate) fn final_digest(ver: usize, ctx: usize, form: KeyForm, chain: &Key, t
         KeyForm::Content => 0,
         KeyForm::Prefix => 1,
         KeyForm::Snapshot => 2,
+        KeyForm::Tail => 3,
     };
     let mut digest = Digest::new(b"evoserve-context-key");
     digest.number(ver as u64);
@@ -468,6 +494,38 @@ pub(crate) fn block_digest(
         }
         final_digest(ver, c, KeyForm::Prefix, &chain[k + 1], tail)
     }
+}
+
+/// The digest of the tail at depth `e` of an appended context over the record `s` with
+/// placeholders `x`, whose chain values under `salt` are `chain` (`spec_tail_digest`).
+pub(crate) fn tail_digest(
+    ver: usize,
+    c: usize,
+    Ghost(salt): Ghost<Seq<u8>>,
+    s: &[Token],
+    x: &[Placeholder],
+    chain: &Vec<Key>,
+    e: usize,
+    b: usize,
+) -> (res: Key)
+    requires
+        b >= 1,
+        e <= s@.len(),
+        chain@.len() == (s@.len() as int) / (b as int) + 1,
+        forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(salt, s@, x@, j as nat, b as nat),
+    ensures
+        res.0@ == spec_tail_digest(ver as nat, c as nat, salt, s@, x@, e as int, b as nat),
+{
+    let full = e / b;
+    proof {
+        assert((full as int) <= (s@.len() as int) / (b as int)) by (nonlinear_arith)
+            requires full as int == (e as int) / (b as int), e <= s@.len(), b >= 1;
+        assert((full as int) * (b as int) <= e as int) by (nonlinear_arith)
+            requires full as int == (e as int) / (b as int), b >= 1;
+    }
+    let lo = full * b;
+    let words = block_words(s, x, lo, e);
+    final_digest(ver, c, KeyForm::Tail, &chain[full], words.as_slice())
 }
 
 /// The digest of the snapshot at block-aligned depth `d` of an overwritten context over the

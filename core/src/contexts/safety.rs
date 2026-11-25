@@ -334,7 +334,7 @@ pub(crate) proof fn lemma_shared_inv_frame(a: Contexts, b: Contexts)
         let e = b.entry(g, d);
         &&& e.val@.len() == b.block_size as int
         &&& e.val@ =~= key_content(e.spec_key(), b.block_size as nat)
-        &&& (e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot) ==> b.ever@.contains(e.tokens@)
+        &&& e.form != KeyForm::Content ==> b.ever@.contains(e.tokens@)
     } by {
         assert(a.has(g, d));
     };
@@ -392,7 +392,7 @@ pub(crate) proof fn lemma_shared_inv_same(pre: Contexts, post: Contexts)
         let e = post.entry(g, d);
         &&& e.val@.len() == post.block_size as int
         &&& e.val@ =~= key_content(e.spec_key(), post.block_size as nat)
-        &&& (e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot) ==> post.ever@.contains(e.tokens@)
+        &&& e.form != KeyForm::Content ==> post.ever@.contains(e.tokens@)
     } by {
         assert(pre.has(g, d));
     };
@@ -581,10 +581,10 @@ pub(crate) proof fn lemma_tier_ever(tier: Map<Key, Shared>, e1: Set<Seq<Token>>,
         let e = tier[d];
         &&& e.val@.len() == b as int
         &&& e.val@ =~= key_content(e.spec_key(), b)
-        &&& (e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot) ==> e2.contains(e.tokens@)
+        &&& e.form != KeyForm::Content ==> e2.contains(e.tokens@)
     } by {
         let e = tier[d];
-        if e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot {
+        if e.form != KeyForm::Content {
             assert(e1.contains(e.tokens@));
         }
     };

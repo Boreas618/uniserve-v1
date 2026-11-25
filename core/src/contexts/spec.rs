@@ -91,9 +91,28 @@ pub open(crate) spec fn snap_key_spec(ver: nat, c: nat, s: Seq<Token>, d: int) -
     SpecKey { ver, ctx: c, form: KeyForm::Snapshot, tokens: s.subrange(0, d) }
 }
 
+/// The preimage of the key of the tail at depth `e`, inside a block (`TailKey`): the prefix
+/// through `e`. Only a context with neither `content` nor `after` keeps a tail
+/// (`spec_tail_capable`), so the prefix names every position the tail holds.
+pub open(crate) spec fn tail_key_spec(ver: nat, c: nat, s: Seq<Token>, e: int) -> SpecKey {
+    SpecKey { ver, ctx: c, form: KeyForm::Tail, tokens: s.subrange(0, e) }
+}
+
+/// The positions a tail over `len` tokens holds in its block: `((len - 1) % b) + 1`.
+pub open(crate) spec fn tail_slots(len: int, b: int) -> int {
+    (len - 1) % b + 1
+}
+
+/// What a tail at depth `e` of the record `s` holds, its block starting at `d`: the content of
+/// each position of `[d, e)`, nothing past them.
+pub open(crate) spec fn tail_val(ver: nat, c: nat, s: Seq<Token>, d: int, e: int, b: nat) -> Seq<Option<SpecContent>> {
+    Seq::new(b, |j: int| if j < e - d { Some(pos_content(ver, c, false, 0, s, d + j)) } else { None })
+}
+
 /// What a key names: the content every block under it holds (`KeyContent`). A prefix key's
 /// tokens reach `after` past its block, so slot `j` holds the prefix ending `b - j - 1` tokens
-/// before the key's last.
+/// before the key's last. A tail holds the positions past its last full block, the slots past
+/// them nothing.
 pub open(crate) spec fn key_content(key: SpecKey, b: nat) -> Seq<Option<SpecContent>> {
     Seq::new(
         b,
@@ -108,6 +127,20 @@ pub open(crate) spec fn key_content(key: SpecKey, b: nat) -> Seq<Option<SpecCont
             ),
             KeyForm::Snapshot => if j == 0 {
                 Some(SpecContent { ver: key.ver, ctx: key.ctx, tokens: key.tokens })
+            } else {
+                None
+            },
+            KeyForm::Tail => if j < tail_slots(key.tokens.len() as int, b as int) {
+                Some(
+                    SpecContent {
+                        ver: key.ver,
+                        ctx: key.ctx,
+                        tokens: key.tokens.subrange(
+                            0,
+                            key.tokens.len() - tail_slots(key.tokens.len() as int, b as int) + j + 1,
+                        ),
+                    }
+                )
             } else {
                 None
             },
@@ -796,7 +829,7 @@ impl Contexts {
             let e = self.entry(g, d);
             &&& e.val@.len() == self.block_size as int
             &&& e.val@ =~= key_content(e.spec_key(), self.block_size as nat)
-            &&& (e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot) ==> self.ever@.contains(e.tokens@)
+            &&& e.form != KeyForm::Content ==> self.ever@.contains(e.tokens@)
         }
         &&& forall|g1: int, d1: Key, g2: int, d2: Key|
             #[trigger] self.has(g1, d1) && #[trigger] self.has(g2, d2)
@@ -1127,13 +1160,13 @@ impl Contexts {
             && (#[trigger] self.reqs@[r].steps@[j]).forwarded ==> self.reqs@[r].steps@[j].placed
     }
 
-    /// C10 (`Published`): a shared block of a prefix or a snapshot holds positions some request
-    /// committed (and the record's token after them); no step in flight, nor its `ahead`, is
-    /// published.
+    /// C10 (`Published`): a shared block of a prefix, a snapshot or a tail holds positions some
+    /// request committed (and the record's token after them); no step in flight, nor its
+    /// `ahead`, is published.
     pub open(crate) spec fn published(&self) -> bool {
         forall|g: int, d: Key|
             #[trigger] self.has(g, d)
-            && (self.entry(g, d).form == KeyForm::Prefix || self.entry(g, d).form == KeyForm::Snapshot) ==>
+            && self.entry(g, d).form != KeyForm::Content ==>
             self.ever@.contains(self.entry(g, d).tokens@)
     }
 
@@ -1338,8 +1371,33 @@ pub open(crate) spec fn spec_all_reach(s: Contexts, r: int, g: int, d: int) -> b
     forall|c: int| 0 <= c < s.decls@.len() ==> #[trigger] spec_reaches(s, r, g, c, d)
 }
 
-/// `Contexts.tla` `Admit(r)`: maps the deepest block-aligned prefix every context reaches and
-/// gives each overwritten context a private copy-on-write value.
+/// Whether every context the layer declares keeps a tail (`TailContexts = Contexts`): each is
+/// appended, with neither `content` nor `after`. Only then can a request start inside a block.
+pub open(crate) spec fn spec_tail_capable(s: Contexts) -> bool {
+    forall|c: int| 0 <= c < s.decls@.len() ==> {
+        let d = #[trigger] s.decls@[c];
+        &&& d.kind == Kind::Append
+        &&& !d.by_content
+        &&& d.after == 0
+    }
+}
+
+/// Whether request `r` can start at depth `e` (inside a block) in group `g` from tails
+/// (`TailEnds`): every context keeps a tail, the request reads the prefix cache, and the group
+/// knows a tail of every context under the digest of the request's own tail key at `e`.
+pub open(crate) spec fn spec_tail_hit(s: Contexts, r: int, g: int, e: int) -> bool {
+    let p = s.reqs@[r];
+    &&& spec_tail_capable(s)
+    &&& !p.skip_reading_prefix_cache
+    &&& forall|c: int| 0 <= c < s.decls@.len() ==>
+        s.found(g, #[trigger] spec_tail_digest(s.ver as nat, c as nat, p.salt@, p.rec@, p.inputs@, e, s.block_size as nat))
+}
+
+/// `Contexts.tla` `Admit(r)`: maps the deepest block-aligned prefix `d` every context reaches,
+/// gives each overwritten context a private copy-on-write value, and continues to the deepest
+/// depth `e` inside the next block at which every context's group holds a tail of the request's
+/// own tokens: each context's block at `d` becomes a private copy of that tail (a clone), and the
+/// request holds `e` positions. A window holds the blocks it reads at `e`.
 #[verifier::opaque]
 pub open(crate) spec fn spec_admit(pre: Contexts, post: Contexts, r: usize) -> bool {
     let b = pre.block_size as int;
@@ -1357,28 +1415,36 @@ pub open(crate) spec fn spec_admit(pre: Contexts, post: Contexts, r: usize) -> b
         let p = pre.reqs@[r as int];
         let q = post.reqs@[r as int];
         let g = p.group as int;
-        let d = q.n as int;
+        let e = q.n as int;
+        let d = (e / b) * b;
         // `d == Start(r, g)`: block-aligned, inside the record, reached by every context, the
         // deepest such depth, or 0 for a request that skips reading the prefix cache.
+        &&& 0 <= d
         &&& d < p.rec@.len()
         &&& d < pre.max_len as int
-        &&& d % b == 0
         &&& spec_all_reach(pre, r as int, g, d)
         &&& p.skip_reading_prefix_cache ==> d == 0
-        &&& !p.skip_reading_prefix_cache ==> forall|e: int| d < e < p.rec@.len() && e % b == 0
-            ==> !#[trigger] spec_all_reach(pre, r as int, g, e)
+        &&& !p.skip_reading_prefix_cache ==> forall|f: int| d < f < p.rec@.len() && f % b == 0
+            ==> !#[trigger] spec_all_reach(pre, r as int, g, f)
+        // `e`: the deepest tail end past `d` within its block and the record's last token, or
+        // `d` when there is none.
+        &&& e < p.rec@.len()
+        &&& e < pre.max_len as int
+        &&& e > d ==> spec_tail_hit(pre, r as int, g, e)
+        &&& forall|f: int| e < f < d + b && f < p.rec@.len() ==> !#[trigger] spec_tail_hit(pre, r as int, g, f)
         &&& q.state == RequestState::Running
         &&& spec_same_record(q, p)
         &&& q.steps@.len() == 0
-        &&& q.pval@ == p.pval@
         &&& spec_req_shape(q, nc, ni, pre.block_size as nat)
         &&& forall|c: int, k: int| 0 <= c < nc && 0 <= k < ni ==> {
             let decl = pre.decls@[c];
             let cell = #[trigger] q.tab@[c]@[k];
             if decl.kind == Kind::Append {
-                if (k + 1) * b <= d && (decl.window == 0 || (k + 1) * b + (decl.window as int) > d) {
+                if (k + 1) * b <= d && (decl.window == 0 || (k + 1) * b + (decl.window as int) > e) {
                     exists|x: Key| cell == Cell::Shared(x) && x.0@ == spec_block_digest(
                         pre.ver as nat, c as nat, decl.by_content, decl.after as nat, p.salt@, p.rec@, p.inputs@, k, b as nat)
+                } else if e > d && k * b == d {
+                    cell == Cell::Own
                 } else {
                     cell == Cell::Empty
                 }
@@ -1388,6 +1454,10 @@ pub open(crate) spec fn spec_admit(pre: Contexts, post: Contexts, r: usize) -> b
                 cell == Cell::Empty
             }
         }
+        // The clone holds what the tail under the digest of the request's own tail key holds:
+        // the content of the request's positions `[d, e)` (H1).
+        &&& forall|c: int, k: int| 0 <= c < nc && 0 <= k < ni ==> #[trigger] q.pval@[c][k] ==
+            if e > d && k * b == d { tail_val(pre.ver as nat, c as nat, p.rec@, d, e, b as nat) } else { p.pval@[c][k] }
         &&& forall|c: int| 0 <= c < nc ==> (#[trigger] q.live@[c]) == (pre.decls@[c].kind == Kind::Overwrite)
         &&& forall|c: int| 0 <= c < nc ==> #[trigger] q.lval@[c] == if pre.decls@[c].kind == Kind::Overwrite {
             Some(state_at(pre.ver as nat, c as nat, p.rec@, d))
@@ -1395,6 +1465,55 @@ pub open(crate) spec fn spec_admit(pre: Contexts, post: Contexts, r: usize) -> b
             None
         }
     })
+}
+
+/// Whether `KeepTail(r)` is enabled: `r` runs, writes, its committed positions end inside a
+/// block, and every context keeps a tail.
+pub open(crate) spec fn spec_keep_tail_enabled(pre: Contexts, r: usize) -> bool {
+    &&& (r as int) < pre.reqs@.len()
+    &&& pre.reqs@[r as int].state == RequestState::Running
+    &&& !pre.reqs@[r as int].no_write
+    &&& (pre.reqs@[r as int].n as int) % (pre.block_size as int) != 0
+    &&& spec_tail_capable(pre)
+}
+
+/// The tail entry `KeepTail` adds for context `c` of request `p`, holding its first `n`
+/// positions' last partial block.
+pub open(crate) spec fn keep_tail_entry(pre: Contexts, p: Request, c: int, e: Shared) -> bool {
+    let b = pre.block_size as int;
+    let n = p.n as int;
+    &&& e.ver == pre.ver
+    &&& e.ctx as int == c
+    &&& e.form == KeyForm::Tail
+    &&& e.id.is_none()
+    &&& e.tokens@ == p.rec@.subrange(0, n)
+    &&& e.val@ == tail_val(pre.ver as nat, c as nat, p.rec@, (n / b) * b, n, b as nat)
+}
+
+/// The digest of the tail of context `c` of request `p` at its committed positions.
+pub open(crate) spec fn keep_tail_digest(pre: Contexts, p: Request, c: int) -> Seq<u8> {
+    spec_tail_digest(pre.ver as nat, c as nat, p.salt@, p.rec@, p.inputs@, p.n as int, pre.block_size as nat)
+}
+
+/// `Contexts.tla` `KeepTail(r)`: running request `r` publishes the partial last block of each
+/// context its group does not know under the digest of its tail key at its committed positions.
+/// Its cells, record and steps are unchanged; its committed prefix is recorded as committed (it
+/// is: the request committed those positions).
+#[verifier::opaque]
+pub open(crate) spec fn spec_keep_tail(pre: Contexts, post: Contexts, r: usize) -> bool {
+    let p = pre.reqs@[r as int];
+    let g = p.group as int;
+    &&& spec_same_config(pre, post)
+    &&& post.ver == pre.ver
+    &&& post.reqs@ == pre.reqs@
+    &&& spec_keep_tail_enabled(pre, r)
+    &&& post.ever@ == pre.ever@.insert(p.rec@.subrange(0, p.n as int))
+    &&& spec_shared_same_except(pre, post, g)
+    &&& forall|x: Key| #[trigger] post.has(g, x) <==>
+        (pre.has(g, x) || exists|c: int| 0 <= c < pre.decls@.len() && x.0@ == #[trigger] keep_tail_digest(pre, p, c))
+    &&& forall|x: Key| pre.has(g, x) ==> #[trigger] post.entry(g, x) == pre.entry(g, x)
+    &&& forall|x: Key| #[trigger] post.has(g, x) && !pre.has(g, x) ==>
+        exists|c: int| 0 <= c < pre.decls@.len() && x.0@ == keep_tail_digest(pre, p, c) && #[trigger] keep_tail_entry(pre, p, c, post.entry(g, x))
 }
 
 /// Whether `Pick(r, bound)` is enabled: `r` runs with room in its window, and `bound` is within
@@ -1986,7 +2105,7 @@ pub open(crate) spec fn tier_inv(tier: Map<Key, Shared>, ever: Set<Seq<Token>>, 
         let e = tier[d];
         &&& e.val@.len() == b as int
         &&& e.val@ =~= key_content(e.spec_key(), b)
-        &&& (e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot) ==> ever.contains(e.tokens@)
+        &&& e.form != KeyForm::Content ==> ever.contains(e.tokens@)
     }
 }
 

@@ -3,8 +3,8 @@
 (* The inductive invariant of the context layer's design (no hazard):      *)
 (* IndInv holds initially, is kept by every step of Next, and implies      *)
 (* Safety (Coherent, Retained, Keyed, Snapshotted, Isolated, Placement,    *)
-(* Reserved, Published, Released, Filled, Windowed, SaltIsolated of        *)
-(* ContextSafety).                                                         *)
+(* Reserved, Published, Released, Filled, Windowed, SaltIsolated and      *)
+(* TailPrivate of ContextSafety).                                          *)
 (* Filled and Windowed are inductive as stated: a commit publishes the     *)
 (* private blocks its kept positions fill and drops the blocks its window  *)
 (* passes. HandoffKeeps, FaultKeeps, and Recorded are action properties    *)
@@ -90,12 +90,12 @@ TypeInv ==
 
 -----------------------------------------------------------------------------
 (* The catalogue of shared blocks: each holds what its key names, and a    *)
-(* prefix or snapshot key, of a block known or of one a request published, *)
-(* names tokens some request committed.                                    *)
+(* prefix, snapshot or tail key, of a block known or of one a request      *)
+(* published, names tokens some request committed.                        *)
 CatalogInv ==
     /\ Keyed
     /\ Published
-    /\ \A key \in pubs : key[3] \in {"prefix", "snapshot"} => key[4] \in ever
+    /\ \A key \in pubs : key[3] \in {"prefix", "snapshot", "tail"} => key[4] \in ever
 
 -----------------------------------------------------------------------------
 (* Requests: one that does not run holds nothing; one that runs holds its  *)
@@ -185,6 +185,15 @@ RetainedInv ==
     \A r \in Running : \A c \in Appended, i \in 1 .. n[r] :
         Reads(r, c, i) => tab[r][c][BlockOf(i)] # None
 
+(* The committed positions of a running request of a declaration that     *)
+(* keeps tails are a prefix some request committed: a tail it keeps names  *)
+(* committed tokens (Published). Admission starts at a block boundary a    *)
+(* prefix key of a tail context names, or at a tail; a commit records the  *)
+(* prefixes it commits. Proved over IndInv alongside it (`Inv`).           *)
+TailEver ==
+    \A r \in Running :
+        (n[r] > 0 /\ Contexts # {} /\ TailContexts = Contexts) => Prefix(rec[r], n[r]) \in ever
+
 -----------------------------------------------------------------------------
 (* The inductive invariant and the state-invariant safety conjunction.     *)
 
@@ -216,5 +225,6 @@ Safety ==
     /\ Filled
     /\ Windowed
     /\ SaltIsolated
+    /\ TailPrivate
 
 =============================================================================

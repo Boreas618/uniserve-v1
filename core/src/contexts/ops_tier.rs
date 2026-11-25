@@ -79,7 +79,7 @@ proof fn lemma_tier_insert(pre: Contexts, g: int, x: Key)
         let e = t[d];
         &&& e.val@.len() == b as int
         &&& e.val@ =~= key_content(e.spec_key(), b)
-        &&& (e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot) ==> pre.ever@.contains(e.tokens@)
+        &&& e.form != KeyForm::Content ==> pre.ever@.contains(e.tokens@)
     } by {
         if d == x {
             assert(tier_copy(pre.entry(g, x)).spec_key() == pre.entry(g, x).spec_key());

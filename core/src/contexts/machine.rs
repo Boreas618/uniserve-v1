@@ -101,6 +101,7 @@ impl Machine for Contexts {
             Input::Commit { request, snapshots } => spec_commit(pre, post, request, snapshots@),
             Input::Discard { request } => spec_discard(pre, post, request),
             Input::Withdraw { request } => spec_withdraw(pre, post, request),
+            Input::KeepTail { request } => spec_keep_tail(pre, post, request),
             Input::Preempt { request } => spec_preempt(pre, post, request),
             Input::Reclaim { block } => spec_reclaim(pre, post, block),
             Input::Learned { group, block, key } =>
@@ -131,6 +132,7 @@ impl Machine for Contexts {
             Input::Commit { request, snapshots } => self.commit(request, snapshots),
             Input::Discard { request } => self.discard(request),
             Input::Withdraw { request } => self.withdraw(request),
+            Input::KeepTail { request } => self.keep_tail(request),
             Input::Preempt { request } => self.preempt(request),
             Input::Reclaim { block } => self.reclaim(block),
             Input::Learned { group, block, key } => self.learned(group, block, key),

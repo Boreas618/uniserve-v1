@@ -508,7 +508,7 @@ proof fn lemma_shared_same_inv(pre: Contexts, post: Contexts)
         let e = post.entry(g, d);
         &&& e.val@.len() == post.block_size as int
         &&& e.val@ =~= key_content(e.spec_key(), post.block_size as nat)
-        &&& (e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot) ==> post.ever@.contains(e.tokens@)
+        &&& e.form != KeyForm::Content ==> post.ever@.contains(e.tokens@)
     } by {
         assert(pre.has(g, d));
         assert(post.entry(g, d) == pre.entry(g, d));
@@ -1161,7 +1161,7 @@ proof fn lemma_move_preserves(pre: Contexts, post: Contexts, r: usize, group: us
         let e = post.entry(g, d);
         &&& e.val@.len() == post.block_size as int
         &&& e.val@ =~= key_content(e.spec_key(), post.block_size as nat)
-        &&& (e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot) ==> post.ever@.contains(e.tokens@)
+        &&& e.form != KeyForm::Content ==> post.ever@.contains(e.tokens@)
     } by {
         if g == g2 && !pre.has(g2, d) {
             assert(pre.holds(ri, d));
