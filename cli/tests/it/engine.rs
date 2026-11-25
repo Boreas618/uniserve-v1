@@ -1056,6 +1056,81 @@ fn an_engine_killed_while_it_serves_leaves_no_nccl_shared_memory_once_reaped() {
     );
 }
 
+/// An engine of the released Qwen3-30B-A3B at tensor degree 2 on GPUs 0 and 1 whose start fails
+/// once its tensor group's communicators formed leaves none of NCCL's shared memory once its
+/// daemon reaped it. Its checkpoint lacks a weight file its index names: each rank forms the
+/// group while it reads the checkpoint's headers beside it, and the read fails with the group
+/// formed. The communicators keep files linked in `/dev/shm`, the failed epoch ends the process
+/// without destroying them, and the daemon removes the files the process stated as the group
+/// formed, which no process maps once it is gone (`service::shared_memory`, `docs/architecture.md`,
+/// the orderly close).
+#[test]
+#[ignore = "needs GPUs 0 and 1 and the released Qwen3-30B-A3B"]
+fn an_engine_whose_start_fails_after_its_group_formed_leaves_no_nccl_shared_memory_once_reaped() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = StorageServer::with_transfer_server(transfer_program());
+
+    // The release's files but its last weight file, which its index names.
+    let release = testkit::assets::QWEN3_30B_A3B.snapshot();
+    let checkpoint = directory.path().join("checkpoint");
+    std::fs::create_dir(&checkpoint).unwrap();
+    for entry in std::fs::read_dir(&release).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_owned();
+        if name != "model-00016-of-00016.safetensors" {
+            std::os::unix::fs::symlink(&path, checkpoint.join(name)).unwrap();
+        }
+    }
+
+    let mut launch = launch(directory.path());
+    launch.engine_config.device.device = proto::config::DeviceKind::Cuda;
+    launch.engine_config.model.model = checkpoint.to_string_lossy().into_owned();
+    launch.devices = vec![0, 1];
+    let parallel = &mut launch.engine_config.parallel;
+    parallel.tensor_parallel_size = std::num::NonZeroUsize::new(2).unwrap();
+    parallel.worker_groups = vec![WorkerGroupConfig::placed(
+        &["localhost".to_owned()],
+        proto::config::DeviceKind::Cuda,
+        2,
+        2,
+        WorkerGroupConfig::single_block(proto::config::DEFAULT_BLOCK, 2),
+    )];
+
+    // NCCL's files of other processes of the host, which this case neither owns nor judges.
+    let before = nccl_files();
+    let Daemon {
+        mut engine,
+        requests: _requests,
+        processes: _processes,
+        _claim: _held,
+        token: _,
+    } = started(directory.path(), &launch, &storage, &[]);
+    let status = engine.exited(DEVICE_BOUND);
+    assert_eq!(status.code(), Some(1), "the engine exited with {status}");
+
+    // A new file no process maps is the failed engine's: nothing but its daemon removes it.
+    let unmapped = || -> Vec<PathBuf> {
+        let mapped = nccl_files_mapped();
+        nccl_files()
+            .difference(&before)
+            .filter(|path| !mapped.contains(*path))
+            .cloned()
+            .collect()
+    };
+    let failed = unmapped();
+    assert!(
+        !failed.is_empty(),
+        "the failed start left no NCCL shared memory linked"
+    );
+
+    service::shared_memory::release(&engine.shared);
+    let left: Vec<PathBuf> = failed.into_iter().filter(|path| path.exists()).collect();
+    assert!(
+        left.is_empty(),
+        "the failed engine's daemon left NCCL's shared memory {left:?}"
+    );
+}
+
 /// The launch of an engine serving the released Qwen3-30B-A3B with its attention group on GPU 0
 /// and its routed experts on a dedicated expert group on GPU 1, the two ranks members of one
 /// expert union; its daemon's sockets are in `directory`.
@@ -1159,6 +1234,35 @@ fn an_engine_of_a_dedicated_expert_group_releases_its_exchange_when_it_shuts_dow
         left.is_empty(),
         "the engine's close left NCCL's shared memory {left:?}"
     );
+}
+
+/// The files of NCCL's host shared memory (`/dev/shm/nccl-*`) that exist now, linked.
+fn nccl_files() -> std::collections::BTreeSet<PathBuf> {
+    std::fs::read_dir("/dev/shm")
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.to_string_lossy().starts_with("/dev/shm/nccl-"))
+        .collect()
+}
+
+/// The files of NCCL's host shared memory that any process of the host maps now, of every
+/// process this user may read the mappings of ([`nccl_shared_memory`]).
+fn nccl_files_mapped() -> std::collections::BTreeSet<PathBuf> {
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .flat_map(|pid| {
+            std::fs::read_to_string(format!("/proc/{pid}/maps"))
+                .map(|maps| {
+                    maps.lines()
+                        .filter_map(|line| line.split_whitespace().nth(5))
+                        .filter(|path| path.starts_with("/dev/shm/nccl-"))
+                        .map(PathBuf::from)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+        .collect()
 }
 
 /// The files of NCCL's host shared memory (`/dev/shm/nccl-*`) that process `pid` maps: what its
