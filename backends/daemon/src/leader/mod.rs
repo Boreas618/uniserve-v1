@@ -27,7 +27,7 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 use self::migration::RequestEvents;
-use self::prepare::{Checkpoints, epoch_hosts, epoch_launches, prepare_engine};
+use self::prepare::{Checkpoints, epoch_hosts, epoch_launches, installed_media, prepare_engine};
 use self::replica::Replicas;
 use crate::config::{Config, ModelKind, Stated};
 use crate::engine::client::{EngineClient, EngineOp, EngineReply, SubmitError};
@@ -389,7 +389,7 @@ impl Leader {
 
         // The revision's checkpoints were resolved before it began, and its launch carries what
         // they resolved to: nothing is resolved again here.
-        let engine_config = prepare_engine(config, stated, checkpoints)?;
+        let engine_config = prepare_engine(config, stated, checkpoints, installed_media)?;
         let hosts = epoch_hosts(&engine_config)?;
         info!(parallel = ?engine_config.parallel, "starting the engine process");
 
