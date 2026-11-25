@@ -99,7 +99,19 @@ impl Scheduler {
         let mut written: Vec<u32> = record.prompt.clone();
         written.extend_from_slice(&record.generated);
 
-        let (start, end) = (row.base, row.base.checked_add(row.bound)?);
+        // A row continued from the device starts where the request's progress stands when it
+        // runs: past the positions the machine counts committed and on the device before it.
+        // The machine states the base it picked the step at, which a verification picked
+        // before an earlier one landed with drafts rejected has passed: the landing takes the
+        // later steps back to the committed positions, and the device writes from there.
+        let start = match row.staged {
+            Some(_) => row.base,
+            None => self.serving.view(row.request).map_or(row.base, |view| {
+                let progress = view.computed.saturating_add(view.in_flight);
+                progress.saturating_sub(row.bound).min(row.base)
+            }),
+        };
+        let end = start.checked_add(row.bound)?;
         let (ids, rotary): (Vec<i32>, Vec<i32>) = match row.staged {
             // A prompt chunk stages its tokens at their positions.
             Some((from, to)) => {

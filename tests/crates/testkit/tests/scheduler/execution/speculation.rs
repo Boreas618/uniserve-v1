@@ -117,3 +117,27 @@ fn a_deployment_that_verifies_in_place_of_decoding_serves_token_requests() {
     assert_eq!(harness.tokens(id), model(key, 6, 20));
     assert!(!verifications(&harness, id).is_empty());
 }
+
+/// A verification formed while the one before it was on the device is stated where the device
+/// writes it: when the one before commits fewer tokens than it verified (its drafts rejected), the
+/// landing takes the later steps back to the committed positions and releases the blocks past
+/// what they then reserve, and the device continues from the slot's progress there. The row writes
+/// only blocks its slot holds (the fake reports a write to any other), and the request generates
+/// the model's tokens to its length whatever its drafter proposes.
+#[test]
+fn a_verification_behind_one_whose_drafts_were_rejected_writes_the_blocks_it_holds() {
+    for right in [0, 1] {
+        let mut harness = Deployment::tokens().speculative(3).verifying().build();
+        drafter(&harness, right);
+        let id = harness.submit(token(1, 12, 24));
+        harness.settle(400);
+
+        assert!(
+            matches!(harness.terminal(id), Some(Event::Finished { .. })),
+            "right {right}: {:?}",
+            harness.events(id)
+        );
+        let key = stream(&harness, id);
+        assert_eq!(harness.tokens(id), model(key, 12, 24), "right {right}");
+    }
+}
