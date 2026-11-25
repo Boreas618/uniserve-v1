@@ -11,8 +11,8 @@
 //! | `Next` | the model's `next` over the request's view | `Next::answer` |
 //! | `Grow` | `Request::Grow` of the owner's reaches, stamped with the batch that writes them | `Place` → `placed`, `Shortage` → `short` |
 //! | `Launch` | one token batch per function of the group's rows ([`Scheduler::token_batch`]) | every part's output → `finished` |
-//! | `Publish` | `Request::Commit` per block | the identities of the blocks committed → `learned` |
-//! | `Map` | `Request::Pin` per run of consecutive blocks (a commit's: after a `Release` of the request's own pages there); a restore of the live state | — |
+//! | `Publish` | `Request::Commit` per block (a tail's with its token count) | the identities of the blocks committed → `learned` |
+//! | `Map` | `Request::Pin` per run of consecutive blocks (a commit's: after a `Release` of the request's own pages there); `Request::Clone` of each tail an admission continues from; a restore of the live state | — |
 //! | `Release` | `Request::Release` per run of consecutive blocks | — |
 //! | `Reclaim` | granted: `Request::Evict` of the block's key | — |
 //! | `Emit` | the client's events, the tokens being `Requests`' committed ones | — |
@@ -94,7 +94,8 @@ type Committing = (OwnerId, u8, u32, Key, Option<Option<usize>>);
 
 /// A run of shared blocks a `Map` names for a request's owner, from position `at` of `class`,
 /// waiting for the commits of its keys when it cannot be pinned yet; `replaces` for a commit's
-/// map, whose own pages there are released first.
+/// map, whose own pages there are released first. A tail an admission continues from is a run
+/// of one key that is cloned into the owner's own pages there (`clone`) rather than pinned.
 pub(super) struct Pinning {
     request: RequestId,
     owner: OwnerId,
@@ -102,6 +103,7 @@ pub(super) struct Pinning {
     at: u32,
     keys: Vec<Key>,
     replaces: bool,
+    clone: bool,
 }
 
 /// A request's move to another group (`Migrate`) under way: the pool lends its old owner, the
@@ -1271,9 +1273,14 @@ impl Scheduler {
             self.take(publish.learned(Vec::new()));
             return;
         };
-        let tokens = u16::try_from(self.block_size).unwrap_or(u16::MAX);
+        // A tail holds the request's positions past its last full block; it stays the request's
+        // own cell, so it names no checkpoint, no shared cell of the request and no offer.
+        let tail = publish.tokens();
+        let tokens = u16::try_from(tail.unwrap_or(self.block_size)).unwrap_or(u16::MAX);
         let snapshots = self.cells(publish.blocks().iter().map(|(c, k, _)| (*c, *k)));
-        if let Some(entry) = self.cache.get_mut(&id) {
+        if tail.is_none()
+            && let Some(entry) = self.cache.get_mut(&id)
+        {
             for place in snapshots {
                 entry.checkpoints.remove(&place);
             }
@@ -1284,7 +1291,8 @@ impl Scheduler {
                     .map(|(context, index, key)| ((*context, *index), Key(key.digest.0))),
             );
         }
-        if Self::block_events_observed()
+        if tail.is_none()
+            && Self::block_events_observed()
             && let Some(first) = self.first_appended()
         {
             self.offers.extend(
@@ -1485,7 +1493,18 @@ impl Scheduler {
                 _ => runs.push((class, at, vec![key])),
             }
         }
-        for (class, at, keys) in runs {
+        // Each tail the admission continues from is cloned into the owner's own pages at the
+        // block where its prefix ends: the request writes its next positions into the copy.
+        let clones = map.cloned().iter().filter_map(|(context, index, key)| {
+            let class = *self.contexts.get(*context)?;
+            Some((class, self.position(class, *index), vec![Key(key.0)], true))
+        });
+        let runs: Vec<(u8, u32, Vec<Key>, bool)> = runs
+            .into_iter()
+            .map(|(class, at, keys)| (class, at, keys, false))
+            .chain(clones)
+            .collect();
+        for (class, at, keys, clone) in runs {
             let run = Pinning {
                 request: id,
                 owner,
@@ -1493,6 +1512,7 @@ impl Scheduler {
                 at,
                 keys,
                 replaces: !admission,
+                clone,
             };
             // A block the machine took as published may still be committing at the pool (its
             // `Commit` waits for the batches that write it): a pin of its key would find no
@@ -1522,7 +1542,25 @@ impl Scheduler {
             at,
             keys,
             replaces,
+            clone,
         } = run;
+        // A clone's copy fills the owner's pages at `at` before the request grows past them:
+        // the pool grows no position a copy writes, so the request forms no step until the
+        // copy's `Finish` is answered ([`Scheduler::holds`], [`Scheduler::copied`]).
+        if clone {
+            for key in keys {
+                self.pair.submit(runtime::Request::Clone {
+                    owner,
+                    class,
+                    at,
+                    key,
+                });
+                if let Some(entry) = self.cache.get_mut(&request) {
+                    entry.pins += 1;
+                }
+            }
+            return;
+        }
         if replaces {
             self.pair.submit(runtime::Request::Release {
                 owner,
@@ -2096,6 +2134,57 @@ impl Scheduler {
 
 /// The pool's completions.
 impl Scheduler {
+    /// Follows the copy of a tail an admission clones: the pool answers the `Clone` (request
+    /// `number`) with the copy its workers carry out with the next batch of the copy's group
+    /// (a batch of no rows when the group forms none: the request it fills forms no step
+    /// meanwhile), and their `Finish` of that copy with `Cloned` once the owner's pages hold the
+    /// tail; the request forms steps from then on. A refusal, or a copy that failed, leaves its
+    /// prefix without the positions the machine counts as computed, and the request ends.
+    pub(super) fn copied(
+        &mut self,
+        number: runtime::RequestId,
+        request: Option<&runtime::Request>,
+        completion: &Completion,
+    ) {
+        let (owner, failed) = match (request, completion) {
+            (Some(runtime::Request::Clone { owner, .. }), Completion::Copy { group, .. }) => {
+                self.cloning.insert(number.0, *owner);
+                self.carry(*group);
+                return;
+            }
+            (Some(runtime::Request::Clone { owner, .. }), Completion::Refused { cause }) => (
+                *owner,
+                Some(format!(
+                    "the buffer pool refused the request's tail: {cause:?}"
+                )),
+            ),
+            (Some(runtime::Request::Finish { copy, .. }), completion) => {
+                let Some(owner) = self.cloning.remove(&copy.0) else {
+                    return;
+                };
+                let failed = (*completion != Completion::Cloned)
+                    .then(|| format!("the copy of the request's tail ended {completion:?}"));
+                (owner, failed)
+            }
+            _ => return,
+        };
+        let Some(id) = self.request_of(owner) else {
+            return;
+        };
+        let held = self.cache.get_mut(&id).is_some_and(|entry| {
+            entry.pins = entry.pins.saturating_sub(1);
+            entry.pins > 0
+        });
+        match failed {
+            Some(message) => {
+                self.refuse(id, message);
+                self.perform();
+            }
+            None if !held => self.release_held(id),
+            None => {}
+        }
+    }
+
     /// Applies a completion the queue pair read, after the executor took what it maps.
     pub(super) fn responded(&mut self, request: Option<runtime::Request>, completion: Completion) {
         let Some(request) = request else {
