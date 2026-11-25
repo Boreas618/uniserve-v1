@@ -1756,14 +1756,43 @@ impl Scheduler {
                 _ => runs.push((class, at, 1)),
             }
         }
-        for (class, at, count) in runs {
-            self.pair.submit(runtime::Request::Release {
+        let releases = runs
+            .into_iter()
+            .map(|(class, at, count)| runtime::Request::Release {
                 owner,
                 class,
                 at,
                 count,
                 after: Vec::new(),
             });
+        // A pin of the request at the pool enters its blocks in the executor's tables when its
+        // answer is read, while a release leaves them as it is stamped: a release behind such a
+        // pin waits for its answer, so that the tables do not keep the blocks it gives up.
+        if self
+            .cache
+            .get(&id)
+            .is_some_and(|entry| entry.unanswered > 0)
+        {
+            self.behind_pins.entry(id).or_default().extend(releases);
+        } else {
+            for release in releases {
+                self.pair.submit(release);
+            }
+        }
+    }
+
+    /// Submits the releases of request `id` that waited for its pins' answers
+    /// ([`Scheduler::behind_pins`]), once none is unanswered.
+    fn release_behind_pins(&mut self, id: RequestId) {
+        if self
+            .cache
+            .get(&id)
+            .is_some_and(|entry| entry.unanswered > 0)
+        {
+            return;
+        }
+        for release in self.behind_pins.remove(&id).unwrap_or_default() {
+            self.pair.submit(release);
         }
     }
 
@@ -2038,6 +2067,9 @@ impl Scheduler {
         let Some(entry) = self.cache.remove(&id) else {
             return;
         };
+        // The `Detach` below takes every page of the owner back, those its waiting releases
+        // named too.
+        self.behind_pins.remove(&id);
         // An owner a lend took is the lend's: the pool releases it once its importer returns
         // it or its lease passes.
         if let Some((owner, _)) = entry.owner
@@ -2077,6 +2109,9 @@ impl Scheduler {
         };
         if let Some(entry) = pinned.and_then(|id| self.cache.get_mut(&id)) {
             entry.unanswered = entry.unanswered.saturating_sub(1);
+        }
+        if let Some(id) = pinned {
+            self.release_behind_pins(id);
         }
         match (&request, completion) {
             (runtime::Request::Grow { .. }, Completion::Place { owner, blocks, .. }) => {
