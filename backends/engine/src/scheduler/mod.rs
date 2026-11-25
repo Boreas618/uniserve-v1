@@ -917,10 +917,14 @@ impl Scheduler {
     }
 
     /// `Resize`: the region's arena takes `units` of its part bytes; the reply is the units it
-    /// reached, at its `Resized`.
+    /// reached, at its `Resized`. A promotion resizes the scheduler's arenas: its queue pair first
+    /// takes the lease of the arena's ledger (`Lease`, which changes nothing when it holds it), so
+    /// that the resize is the lessee's and its steps place the arena's pages from now on, as a
+    /// standby's, a target's or, at a rollback, the previous epoch's engine does.
     fn resize(&mut self, region: u8, units: u32, reply: Sender<u32>) {
         let arena = u32::from(region);
         let part = self.part_bytes.get(&arena).copied().unwrap_or(0);
+        self.pair.submit(runtime::Request::Lease { arena });
         self.pair.submit(runtime::Request::Resize {
             arena,
             bytes: u64::from(units).saturating_mul(part),

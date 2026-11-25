@@ -564,7 +564,8 @@ impl Pair {
             | runtime::Request::Commit { .. }
             | runtime::Request::Answer { .. }
             | runtime::Request::Moved { .. }
-            | runtime::Request::Instance => Some(0),
+            | runtime::Request::Instance
+            | runtime::Request::Lease { .. } => Some(0),
             runtime::Request::Attach { .. } => Some(4),
             // `Resized` states the arena's bytes.
             runtime::Request::Resize { .. } => Some(8),
