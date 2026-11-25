@@ -350,6 +350,8 @@ impl Scheduler {
                 // prompt position must be computed to score it), maps no cached prefix.
                 skip_reading_prefix_cache: !input.cache.read
                     || input.sampling.prompt_logprobs_requested(),
+                // A request whose policy writes no cache publishes nothing it commits.
+                no_write: !input.cache.write,
                 // P/D: a request whose prompt a prefill replica computed imports the positions
                 // its lend holds.
                 import: input
@@ -979,8 +981,21 @@ impl Scheduler {
             };
             let parts = functions.get(&index).map_or(1, Vec::len).max(1);
             let stamp = self.groups[index].submitted + parts as u64;
-            let (_, top) = grow.positions();
-            let top = u32::try_from(top).unwrap_or(u32::MAX);
+            let (base, top) = grow.positions();
+            // The checkpoint the step writes: the state after the last whole block it crosses,
+            // which its commit snapshots (the machine's cell `k - 1`, the table's position `k`);
+            // none when it crosses no block's end or the request writes nothing.
+            let block = self.block_size.max(1);
+            let crossed = top / block;
+            let writes = self
+                .cache
+                .get(&id)
+                .is_some_and(|entry| entry.input.cache.write);
+            let checkpoint = if writes && crossed * block > base {
+                u32::try_from(crossed).unwrap_or(u32::MAX)
+            } else {
+                0
+            };
             let mut reaches: Vec<(u8, u32)> = grow
                 .reserve()
                 .iter()
@@ -989,10 +1004,11 @@ impl Scheduler {
                     Some((class, u32::try_from(through).unwrap_or(u32::MAX)))
                 })
                 .collect();
-            // Every overwritten context holds its live page from the request's first step.
+            // Every overwritten context holds its live page from the request's first step, and
+            // the checkpoint the step writes.
             for &class in &self.overwritten {
                 if !reaches.iter().any(|(reached, _)| *reached == class) {
-                    reaches.push((class, top));
+                    reaches.push((class, checkpoint));
                 }
             }
             self.pair.submit(runtime::Request::Grow {
