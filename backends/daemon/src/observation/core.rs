@@ -191,6 +191,13 @@ impl Core {
         *self.appended.borrow()
     }
 
+    pub(super) fn mark_stale(&self, name: &str, before: i64, matches: impl Fn(&Labels) -> bool) {
+        self.stats
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mark_stale(name, before, matches);
+    }
+
     pub(super) fn forget(&self, revision: u64) {
         self.stats
             .lock()
