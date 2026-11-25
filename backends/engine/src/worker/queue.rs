@@ -294,13 +294,6 @@ impl Queue {
         submission.finish(status);
     }
 
-    /// Whether no job is queued, parked, or waiting to resume: true idle when paired with an
-    /// empty `open` set on the worker thread.
-    pub(super) fn is_idle(&self) -> bool {
-        let state = lock(&self.state);
-        state.pending.is_empty() && state.parked.is_empty() && state.resumed.is_empty()
-    }
-
     /// When the worker took the job in flight and the batch the job belongs to; `None` between
     /// two jobs. This is what the watchdog reads.
     pub(crate) fn in_flight(&self) -> Option<(Instant, Option<BatchId>)> {

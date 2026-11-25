@@ -451,6 +451,10 @@ impl Scheduler {
     }
 }
 
+/// What [`declarations`] states: the machine's context declarations, the class of each context,
+/// the overwritten contexts' classes, and the positions of a block.
+type Declared = (Vec<ContextDecl>, Vec<u8>, Vec<u8>, usize);
+
 /// The machine's declarations of the model's contexts: one per context class of the session
 /// (`classes`), in class order, with the retention the workers state for its cache group
 /// (`capacity`); the class of each context, the overwritten contexts' classes, and the positions
@@ -462,7 +466,7 @@ impl Scheduler {
 fn declarations(
     classes: &[runtime::Class],
     capacity: &Capacity,
-) -> Result<(Vec<ContextDecl>, Vec<u8>, Vec<u8>, usize), Error> {
+) -> Result<Declared, Error> {
     let mut decls = Vec::new();
     let mut contexts = Vec::new();
     let mut overwritten = Vec::new();
@@ -596,13 +600,6 @@ impl Scheduler {
             }
             Message::Submit(requests) => self.pair.stamped(requests),
             Message::Failed(error) => self.fail(error),
-            Message::Path(id, _) => {
-                tracing::warn!(
-                    request = id.0,
-                    "a handoff's path names a request this scheduler imports nothing for: the \
-                     serving machine takes no import yet"
-                );
-            }
             Message::Pause(reply) => {
                 self.paused = true;
                 self.boundary.push(reply);

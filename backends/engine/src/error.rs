@@ -303,43 +303,9 @@ impl<C, T: Clone, E: ?Sized> Completion<C, T, E> {
         Some(callbacks)
     }
 
-    /// Cancels an unresolved completion, returning whether it is now cancelled and the callbacks
-    /// to run. This does not stop its producer.
-    pub(crate) fn cancel(&self) -> (bool, Vec<C>) {
-        let mut state = self.state();
-        match state.status {
-            Some(Status::Cancelled) => return (true, Vec::new()),
-            Some(_) => return (false, Vec::new()),
-            None => {}
-        }
-        state.status = Some(Status::Cancelled);
-        let callbacks = std::mem::take(&mut state.callbacks);
-        drop(state);
-        self.ready.notify_all();
-        (true, callbacks)
-    }
 }
 
-impl<C, T: Clone, E> Completion<C, T, E> {
-    /// Records the operation's result, as [`Completion::settle`] does.
-    ///
-    /// # Errors
-    ///
-    /// [`Settled`] when the operation already has a status.
-    pub(crate) fn complete(
-        &self,
-        result: std::result::Result<T, E>,
-    ) -> std::result::Result<Vec<C>, Settled> {
-        let status = match result {
-            Ok(value) => Status::Success(value),
-            Err(error) => Status::Failed(Arc::new(error)),
-        };
-        self.settle(status).ok_or(Settled)
-    }
-}
-
-/// What a completion calls once its status lands
-/// ([`HostTask::on_settled`](crate::runner::thread_pool::HostTask::on_settled)).
+/// What a completion calls once its status lands.
 ///
 /// It runs on the thread that completed the operation (a device's worker thread, a peer
 /// link's thread), so it must only signal: wake a waiter, never do the waiter's work.
@@ -370,7 +336,7 @@ mod tests {
                         observer();
                     }
                 });
-                for observer in completion.complete(Ok(()))? {
+                for observer in completion.settle(Status::Success(())).unwrap_or_default() {
                     observer();
                 }
                 subscriber
@@ -380,8 +346,7 @@ mod tests {
 
             assert_eq!(calls.load(Ordering::Relaxed), 1);
             assert!(matches!(completion.status(), Some(Status::Success(()))));
-            assert!(!completion.cancel().0);
-            assert!(completion.complete(Ok(())).is_err());
+            assert!(completion.settle(Status::Cancelled).is_none());
         }
         Ok(())
     }
@@ -390,17 +355,17 @@ mod tests {
     fn a_failure_and_a_cancellation_are_done_and_not_succeeded() -> Result<()> {
         let failed = Completion::<Waker>::default();
         assert!(failed.status().is_none());
-        failed.complete(Err(Error::transport("device completion unknown")))?;
+        let error = Error::transport("device completion unknown");
+        assert!(failed.settle(Status::Failed(Arc::new(error))).is_some());
         let Some(Status::Failed(error)) = failed.status() else {
             return Err(Error::State("the producer error was lost"));
         };
         assert!(error.to_string().contains("device completion unknown"));
 
         let cancelled = Completion::<Waker>::default();
-        assert!(cancelled.cancel().0);
+        assert!(cancelled.settle(Status::Cancelled).is_some());
         assert!(matches!(cancelled.status(), Some(Status::Cancelled)));
-        assert!(cancelled.cancel().0);
-        assert!(cancelled.complete(Ok(())).is_err());
+        assert!(cancelled.settle(Status::Success(())).is_none());
         Ok(())
     }
 }

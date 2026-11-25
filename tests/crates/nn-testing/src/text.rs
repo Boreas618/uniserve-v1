@@ -21,6 +21,10 @@ pub const WORKSPACE_BYTES: usize = 1 << 20;
 /// `seq_lens`, `query_offsets` and `logits_rows`, in that order, and `ngram` the
 /// tokens' ids and the ids before each row (`TokenBatch::token_history`) for a model that reads
 /// them.
+#[expect(
+    clippy::expect_used,
+    reason = "a test's offsets state at least one row, whose spans they hold"
+)]
 pub fn batch(
     decode: bool,
     columns: [Tensor; 4],

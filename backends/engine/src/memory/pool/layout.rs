@@ -43,7 +43,7 @@ pub const MAX_ALIGN: u64 = 2 << 20;
 /// The alignment of a page of `bytes`: the largest power of two dividing them, at most
 /// [`MAX_ALIGN`]. Zero for a page of no bytes.
 pub fn align_of(bytes: u64) -> u64 {
-    (bytes & bytes.wrapping_neg()).min(MAX_ALIGN)
+    bytes.isolate_lowest_one().min(MAX_ALIGN)
 }
 
 /// One field's part of a page of an appended context: one layer's entries of the field for the

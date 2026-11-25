@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender};
 use proto::config::{SchedulerConfig, Tuning};
@@ -15,9 +15,6 @@ use storage::QueuePair;
 use storage::runtime::{self, GroupId, OwnerId};
 
 use crate::batch::{Batch, BatchId, BatchOutput, Capacity, Numerics};
-
-/// The tracing target of each step's trace line (`schedule.rs`, `mod.rs`).
-pub(super) const STEPS: &str = "engine::scheduler::steps";
 
 /// The executor of a scheduler's worker groups, as the scheduler drives it (BP §9 and §17, A1
 /// to A4): the seam between the scheduler, which decides through the core's machines what each
@@ -177,9 +174,6 @@ pub enum Message {
     /// From the executor: a job of a worker group outside a batch, a `map` or a `stamp`, failed.
     /// The group's device block tables lack what the scheduler counts on, so it fails at once.
     Failed(Error),
-    /// How the full pages of a request that imports a lend arrive, which the KV program chose
-    /// for its [`Output::Handoff`].
-    Path(RequestId, evoserve::kv::Path),
     /// Form no batch; the reply is sent once nothing is in flight.
     Pause(Sender<()>),
     Resume,
@@ -251,10 +245,6 @@ pub enum Output {
     NumericalFault(BatchId, Vec<RequestId>),
     /// A region, by its number, and its units after a shrink of a drain.
     Shrunk(u8, u32),
-    /// A request imports what a prefill replica lent: how its full pages arrive is the KV
-    /// program's to choose, through the engine's Storage Server, and the engine responds with
-    /// [`Message::Path`].
-    Handoff(RequestId, evoserve::kv::Handoff),
     /// The scheduler stopped.
     Failed(Error),
 }
@@ -355,66 +345,6 @@ pub(super) fn migratable(cause: MigrationCause) -> Event {
         stored_layout: Vec::new(),
         lend: None,
     }
-}
-
-/// The one value of `stated`, the statements of a scheduler's groups, that every group stating
-/// one (a value other than the empty default) states; the empty default when none does, `None`
-/// when two differ.
-/// What a refusal of the identities of the weights that compute the encoder outputs names.
-pub(super) const ENCODER_IDENTITIES: &str =
-    "identities of the weights that compute their encoder outputs";
-
-/// The refusal of what the scheduler's groups state differently, `what` naming it.
-pub(super) fn differ(what: &str) -> Error {
-    Error::InvalidRequest(format!("the scheduler's groups state different {what}"))
-}
-
-pub(super) fn agreed<'a, T>(stated: impl IntoIterator<Item = &'a T>) -> Option<T>
-where
-    T: Clone + Default + PartialEq + 'a,
-{
-    let empty = T::default();
-    let mut stated = stated.into_iter().filter(|value| **value != empty);
-    let first = stated.next().cloned().unwrap_or_default();
-    stated.all(|other| *other == first).then_some(first)
-}
-
-/// The scheduler's one reading of the host's monotonic clocks, taken once per process, from
-/// which every instant is placed: an `Instant` and the buffer pool's protocol clock in
-/// nanoseconds at that instant (`storage::runtime::monotonic_nanos`).
-fn clocks() -> (Instant, u64) {
-    static ORIGIN: OnceLock<(Instant, u64)> = OnceLock::new();
-    *ORIGIN.get_or_init(|| (Instant::now(), storage::runtime::monotonic_nanos()))
-}
-
-/// `span` in whole nanoseconds, saturating.
-fn nanos(span: Duration) -> u64 {
-    u64::try_from(span.as_nanos()).unwrap_or(u64::MAX)
-}
-
-/// Nanoseconds of the host's monotonic clock at `at`: the clock of `Cached::last_used` and of a
-/// `Prefetch`'s deadline, which the buffer pool compares with its own reading of the clock in
-/// its own process (`storage::runtime::Request::Prefetch`). A package is lent instants on the
-/// base's clock instead ([`base_nanos`]).
-pub(super) fn monotonic_nanos(at: Instant) -> u64 {
-    let (origin, monotonic) = clocks();
-    if at >= origin {
-        monotonic.saturating_add(nanos(at - origin))
-    } else {
-        monotonic.saturating_sub(nanos(origin - at))
-    }
-}
-
-/// The instant `monotonic` ([`monotonic_nanos`]) on the base's clock, nanoseconds since the UNIX
-/// epoch (`registry::clock`): what a schedule is lent of a block's last use.
-pub(super) fn base_nanos(monotonic: u64) -> u64 {
-    let (origin, at) = clocks();
-    let instant = if monotonic >= at {
-        origin.checked_add(Duration::from_nanos(monotonic - at))
-    } else {
-        origin.checked_sub(Duration::from_nanos(at - monotonic))
-    };
-    instant.map_or(0, registry::clock::at)
 }
 
 /// The base's clock, in seconds since the Unix epoch, at the instant `at` (SD §7.2 "Timestamps
@@ -543,33 +473,6 @@ impl Drop for Relay {
             let _ = thread.join();
         }
     }
-}
-
-/// States a step of the scheduler of data-parallel rank `scheduler` on the step trace
-/// (`STEPS`): `ready`, the running requests ready and with room before the policy was
-/// asked ([`Scheduler::ready_with_room`]); `responded`, whether the policy decided the step (one
-/// that faulted decided nothing, and its step is rolled back or fails); the batches the step
-/// `formed`; and each region's view as [`Kv::observed`] states it.
-/// `tools/verification/scheduler/scripts/steps.py` reads these records and checks them against
-/// the scheduler's model: a step that finds a request ready and with room, and whose policy
-/// decided it, forms a batch; a stale view counts no unit beyond the buffer pool's word; and a
-/// `Full` leaves its region's view stale.
-pub(super) fn trace_view(
-    (scheduler, step): (u32, u64),
-    (ready, responded): (usize, bool),
-    view: &str,
-    batches: &[Batch],
-) {
-    tracing::debug!(
-        target: STEPS,
-        scheduler,
-        step,
-        ready,
-        responded,
-        formed = batches.len(),
-        regions = view,
-        "a step's readiness and view of capacity"
-    );
 }
 
 /// What a scheduler's groups bound its steps to.

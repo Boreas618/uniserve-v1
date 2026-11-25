@@ -1,5 +1,5 @@
 //! The runners: what serves one stage a rank holds, with what they share: [`graphs`],
-//! [`buckets`], the [`sampler`] and the [`thread_pool`]s of host work.
+//! [`buckets`] and the [`sampler`].
 //!
 //! A causal runner owns a `TextModel` and a video stage runner owns a `VideoModel`, calling each
 //! function by name (`VideoModel::forward`), with its input tensors and its [`Graphs`], which hold
@@ -95,7 +95,6 @@ pub mod graphs;
 pub mod model;
 pub(crate) mod policy;
 pub mod step;
-pub(crate) mod thread_pool;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -806,30 +805,6 @@ pub struct Detached {
     )>,
     /// The serving side's packages, whose `difference` kernel measures every pair.
     pub(crate) judge: Arc<dyn ops::Packages>,
-}
-
-/// A rehearsal instance's own device storage when `graphs` rehearses, or the runner's shared
-/// storage otherwise (`Runner::capturer`).
-pub(crate) fn instance_memory(
-    graphs: &Graphs,
-    shared: Option<&std::sync::Arc<crate::memory::allocation::Storage>>,
-    bytes: u64,
-) -> Result<Option<std::sync::Arc<crate::memory::allocation::Storage>>> {
-    let (Some(shared), Some(stream)) = (shared, graphs.stream()) else {
-        return Ok(shared.cloned());
-    };
-    if !graphs.rehearses() {
-        return Ok(Some(std::sync::Arc::clone(shared)));
-    }
-
-    let length = usize::try_from(bytes).map_err(|_| {
-        crate::error::Error::Invalid("a rehearsal's buffers exceed memory".to_owned())
-    })?;
-    let storage = crate::memory::allocation::Storage::linear(stream.device(), length)?;
-    // SAFETY: the range is the whole allocation, which the instance keeps for as long as it
-    // computes over it.
-    unsafe { platform::memset_d8(storage.address(), 0, length, stream) }?;
-    Ok(Some(storage))
 }
 
 /// A copy of device bytes: from an address, to an address, and how many bytes.

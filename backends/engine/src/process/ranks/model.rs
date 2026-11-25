@@ -201,14 +201,6 @@ impl ModelRunner {
         standby(&self.launch)
     }
 
-    /// The launch generation of the engine whose session this rank serves in.
-    pub(super) fn session_engine(&self) -> u64 {
-        self.launch
-            .world
-            .as_ref()
-            .map_or(self.launch.engine, |world| world.scheduler)
-    }
-
     /// This rank's model runner pointed at `target`'s checkpoint, drafts, acceptance rule,
     /// deployment module and built-in packages: the configuration the model it opens reads.
     pub(super) fn aimed(&self, target: &crate::process::binding::Target) -> Result<Self> {

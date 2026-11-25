@@ -1,8 +1,7 @@
 //! How an operation of the worker ended, the completion its waiters share, and the submission of
 //! a job to the workers.
 //!
-//! A host task of a [`ThreadPool`](crate::runner::thread_pool::ThreadPool) ends with a [`Status`]
-//! and is waited for through a [`Completion`]. A job submitted to a worker, or to every rank of a
+//! An operation ends with a [`Status`] and is waited for through a [`Completion`]. A job submitted to a worker, or to every rank of a
 //! worker group, is waited for through a [`Submission`], which completes with what the job returns:
 //! the batch's output, and the requests the workers hand back for the buffer pool's submission
 //! queue (the requests a stamp applied, each with the group's stamp, and the `Finish` of each copy

@@ -140,14 +140,6 @@ impl Pair {
         !self.held.is_empty() || !self.behind_stamps.is_empty()
     }
 
-    /// Whether no request is held, being stamped or outstanding.
-    pub(super) fn idle(&self) -> bool {
-        self.held.is_empty()
-            && self.stamping.is_empty()
-            && self.outstanding.is_empty()
-            && self.behind_stamps.is_empty()
-    }
-
     /// The group `owner` is attached to, while it is.
     pub(super) fn group_of(&self, owner: OwnerId) -> Option<GroupId> {
         self.owners.get(&owner).map(|attached| attached.group)

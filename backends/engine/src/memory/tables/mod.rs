@@ -131,6 +131,9 @@ pub struct PageMove {
     pub possible: bool,
 }
 
+/// A position of the tables: its slot, its class and its position in the class.
+type Position = (u32, u8, u32);
+
 /// The device tables of one rank of a worker group on the host: see the module documentation.
 pub struct BlockTables {
     group: GroupId,
@@ -156,7 +159,7 @@ pub struct BlockTables {
     entries: BTreeMap<(u32, u8, u32), Kept>,
     /// By page `(arena, offset)`, every position whose entry names it: a shared block is named
     /// by every slot that pinned it.
-    named: HashMap<(u32, u64), BTreeSet<(u32, u8, u32)>>,
+    named: HashMap<(u32, u64), BTreeSet<Position>>,
     /// The positions that changed since the tables were last written, each with whether its
     /// entry's pages were placed since then. The latest change of a position replaces the
     /// earlier ones.

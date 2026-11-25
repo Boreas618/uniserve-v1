@@ -2168,7 +2168,6 @@ impl MainProcess {
             }
             Output::NumericalFault(batch, requests) => self.numerical_fault(batch, requests),
             Output::Shrunk(region, units) => self.shrunk(region, units),
-            Output::Handoff(request, handoff) => self.handoff(scheduler, request, handoff),
             Output::Failed(error) => {
                 let reason = format!("scheduler {scheduler} failed: {error}");
                 self.fail(
@@ -3635,24 +3634,6 @@ impl MainProcess {
     /// A scheduler's region `region` shrank to `units`: the segments it no longer covers are
     /// withdrawn and released on the operations thread on every rank that maps it, the peers'
     /// included, and the daemon is told once per host whose devices gave memory back.
-    /// Scheduler `scheduler`'s request `request` imports a lend: replies immediately with the
-    /// default handoff path without a Storage Server round-trip (push over NIXL when a session
-    /// head is present, or read over NIXL otherwise).
-    fn handoff(&mut self, scheduler: usize, request: RequestId, _handoff: evoserve::kv::Handoff) {
-        let Some(engine) = self.engine.as_ref() else {
-            return;
-        };
-        let Some(inbox) = engine.inboxes().into_iter().nth(scheduler) else {
-            return;
-        };
-        let path = if engine.head.is_some() {
-            evoserve::kv::Path::Push(evoserve::kv::Transport::Nixl)
-        } else {
-            evoserve::kv::Path::Read(evoserve::kv::Transport::Nixl)
-        };
-        let _ = inbox.send(crate::scheduler::Message::Path(request, path));
-    }
-
     fn shrunk(&mut self, region: u8, units: u32) {
         // An engine with no session head of its own holds no segment to release.
         let Some((engine, head)) = self

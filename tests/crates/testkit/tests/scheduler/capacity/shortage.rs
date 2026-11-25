@@ -15,7 +15,7 @@ use proto::request::FinishReason;
 use storage::Key;
 use storage::runtime::{Completion, Request};
 
-use crate::harness::{A, Deployment, Harness, row_positions, token};
+use crate::harness::{A, Deployment, Harness, token};
 
 /// The keys of every `Evict` the buffer pool took, in order.
 fn evicted(harness: &Harness) -> Vec<Key> {
