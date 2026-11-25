@@ -18,8 +18,8 @@ tree before the rename. `cargo check` does not build the packages under
 `packages/`, which the engine compiles to WebAssembly: `cargo test -p engine
 --lib process::` builds the built-in packages and the registry's test
 deployment from the renamed tree, under a cache of its own
-(`XDG_CACHE_HOME`). `specs/ownership.md`, which Git ignores, is renamed when
-it is present.
+(`XDG_CACHE_HOME`). An untracked file named in `settings.extra` is renamed
+when it is present.
 
 The mapping (`tools/naming/names.toml` by default) holds the decisions as
 entries, all applied in one deterministic pass over every tracked text file of

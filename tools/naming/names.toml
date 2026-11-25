@@ -14,8 +14,8 @@ exclude = [
     "**/LICENSE*",
     "refs/**",
 ]
-# Untracked design documents that share the vocabulary.
-extra = ["specs/ownership.md"]
+# Untracked files that share the vocabulary, renamed when present.
+extra = []
 # The line limits of the formatters (rustfmt, ruff): a comment or docstring
 # paragraph a rename lengthens past them is filled again.
 line_length = { ".rs" = 100, ".py" = 80 }
@@ -193,17 +193,17 @@ words = { ledger = "permission map", ledgers = "permission maps" }
 id = "v-lend"
 area = "vocabulary"
 prose = true
-paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
 exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
 words = { lend = "lease", lends = "leases", lent = "leased", lending = "leasing", lender = "lessor", lenders = "lessors", loan = "lease", loans = "leases", lendable = "leasable", unlent = "unleased" }
 
 # source: 一方手里对一个资源的整份、份额或只读份额，正是 Boyland 的分数权限和 Verus 的 tracked permission；不选 capability，因为
-# ownership.md §4.11 正是以 capability 可复制、难撤销为理由才改用所有权。
+# docs/ownership.md（Design choices and limits）正是以 capability 可复制、难撤销为理由才改用所有权。
 [[vocab]]
 id = "v-fragment"
 area = "vocabulary"
 prose = true
-paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
 exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
 words = { fragment = "permission", fragments = "permissions" }
 
@@ -214,7 +214,7 @@ words = { fragment = "permission", fragments = "permissions" }
 id = "v-term"
 area = "vocabulary"
 prose = true
-paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
 exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
 protect = ["\\bin terms of\\b", "\\b(long|short|near)-term\\b", "\\bterms? of art\\b", "\\bin [\\w']+ terms\\b", "\\bevery other term\\b"]
 words = { term = "lifetime", terms = "lifetimes" }
@@ -225,7 +225,7 @@ words = { term = "lifetime", terms = "lifetimes" }
 id = "v-holder"
 area = "vocabulary"
 prose = true
-paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
 exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
 words = { holder = "principal", holders = "principals" }
 
@@ -236,7 +236,7 @@ words = { holder = "principal", holders = "principals" }
 id = "v-evidence"
 area = "vocabulary"
 prose = true
-paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
 exclude = ["tests/ownership/defects.toml", "tools/layering/e1*", "tools/ownership/e1*", "tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
 words = { evidence = "completion" }
 
@@ -246,7 +246,7 @@ words = { evidence = "completion" }
 id = "v-watch"
 area = "vocabulary"
 prose = true
-paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
 exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
 words = { watch = "reaper", watches = "reapers" }
 
@@ -256,7 +256,7 @@ words = { watch = "reaper", watches = "reapers" }
 id = "v-fence"
 area = "vocabulary"
 prose = true
-paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
 exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
 words = { fence = "revocation", fences = "revocations", fenced = "revoked", fencing = "revoking" }
 
@@ -274,7 +274,7 @@ words = { element = "carrier", elements = "carriers" }
 id = "v-rearrange"
 area = "vocabulary"
 prose = true
-paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
 exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
 words = { rearrange = "remap", rearranges = "remaps", rearranged = "remapped", rearranging = "remapping", rearrangement = "remapping", rearrangements = "remappings" }
 
@@ -533,7 +533,7 @@ id = "a-ledger-evidence"
 area = "permission-map"
 from = "Evidence"
 to = "Completion"
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: 超时只是报告而非结束凭证，正是 Chandra–Toueg 失效检测器“怀疑”的含义；Timeout/ETIMEDOUT 暗示操作已失败。
 [[rename]]
@@ -541,7 +541,7 @@ id = "a-ledger-timeout"
 area = "permission-map"
 from = "Timeout"
 to = "Suspicion"
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: 词根已定为 remap：Rearrangement → Remapping。
 [[rename]]
@@ -549,7 +549,7 @@ id = "a-ledger-rearrangement"
 area = "permission-map"
 from = "Rearrangement"
 to = "Remapping"
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: 词根已定：Output::Watch → Output::Reaper。
 [[rename]]
@@ -557,7 +557,7 @@ id = "a-ledger-output-watch"
 area = "permission-map"
 from = "Watch"
 to = "Reaper"
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: 词根已定：Output::Fence → Output::Revocation。
 [[rename]]
@@ -565,7 +565,7 @@ id = "a-ledger-output-fence"
 area = "permission-map"
 from = "Fence"
 to = "Revocation"
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: Linux quotactl 的配额正是“上限加已用量”，与 Quota{limit, drawn} 一致；cgroup 是层级控制组，untyped 是内存区域。
 [[kept]]
@@ -578,7 +578,7 @@ id = "a-ledger-is-live"
 area = "permission-map"
 from = "is_live"
 to = "is_alive"
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: 按挂载点保留的词根，被后续挂载遮住的下层挂载在 Linux 中称为 overmounted；beneath 只是 move_mount 的标志名。
 [[rename]]
@@ -588,7 +588,7 @@ from = "covered"
 to = "overmounted"
 when = "call"
 impl = ["Ledger", "PermissionMap"]
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: 参考监视器的访问矩阵中受保护的实体称为 object（Lampson 1971），与 PermissionMap 词根一致；Linux struct resource
 # 专指物理地址区间。
@@ -599,7 +599,7 @@ from = "resources"
 to = "objects"
 when = "call"
 impl = ["Ledger", "PermissionMap"]
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: 与 quota 访问器一致，Linux quotactl 的按 id 配额；cgroups 是层级结构。
 [[kept]]
@@ -612,7 +612,7 @@ id = "a-ledger-loans"
 area = "permission-map"
 from = "loans"
 to = "leases"
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: 词根已定：Loan::holder → Lease::principal。
 [[rename]]
@@ -620,7 +620,7 @@ id = "a-ledger-loan-holder"
 area = "permission-map"
 from = "holder"
 to = "principal"
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: 词根已定：Loan::term → Lease::lifetime。
 [[rename]]
@@ -628,7 +628,7 @@ id = "a-ledger-loan-term"
 area = "permission-map"
 from = "term"
 to = "lifetime"
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: 每项是 (资源, 访问)，即已定词根 Permission；capabilities 属 seL4 的能力模型，与已定词根不一致。
 [[rename]]
@@ -638,7 +638,7 @@ from = "items"
 to = "permissions"
 when = "call"
 impl = ["Loan", "Lease"]
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: NFSv4 的 DELEGRETURN 正是持有者归还委托，与归还全部 Permission 一致；replied 只覆盖 IPC 应答，relinquished
 # 的出处不确定。
@@ -652,7 +652,7 @@ id = "a-ledger-loan-rearranged"
 area = "permission-map"
 from = "rearranged"
 to = "remapped"
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: 词根已定：Loan::rearrange → Lease::remap。
 [[rename]]
@@ -660,7 +660,7 @@ id = "a-ledger-loan-rearrange"
 area = "permission-map"
 from = "rearrange"
 to = "remap"
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # Watch::term → lifetime: the entry of a-ledger-loan-term renames it.
 [[alias]]
@@ -681,7 +681,7 @@ from = "resource"
 to = "object"
 when = "call"
 impl = ["Action"]
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: ENOENT/ZX_ERR_NOT_FOUND 即“所指对象不存在”，加上对象类别以区别 UnknownResource；FailedLookup 指能力空间查找失败。
 [[rename]]
@@ -692,7 +692,7 @@ to = "QuotaNotFound"
 when = "qualified"
 owners = ["Refusal", "Error"]
 def = ["core/src/permission_map/machine.rs"]
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "backends/engine/src/scheduler/package.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "backends/engine/src/scheduler/package.rs"]
 
 # source: ENOENT/ZX_ERR_NOT_FOUND 精确表示所指资源不存在；FailedLookup 指能力槽查找失败。
 [[rename]]
@@ -703,7 +703,7 @@ to = "NotFound"
 when = "qualified"
 owners = ["Refusal", "Error"]
 def = ["core/src/permission_map/machine.rs"]
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "backends/engine/src/scheduler/package.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "backends/engine/src/scheduler/package.rs"]
 
 # source: EEXIST/ZX_ERR_ALREADY_EXISTS 正是“标识已被占用”；seL4_DeleteFirst 指目标槽被占，属能力槽语义。
 [[rename]]
@@ -714,7 +714,7 @@ to = "AlreadyExists"
 when = "qualified"
 owners = ["Refusal", "Error"]
 def = ["core/src/permission_map/machine.rs"]
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "backends/engine/src/scheduler/package.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "backends/engine/src/scheduler/package.rs"]
 
 # source: seL4_RevokeFirst 表示仍有派生能力未撤销，正对应资源部分仍被租出或发布；EBUSY 不说明原因。
 [[rename]]
@@ -725,7 +725,7 @@ to = "RevokeFirst"
 when = "qualified"
 owners = ["Refusal", "Error"]
 def = ["core/src/permission_map/machine.rs"]
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "backends/engine/src/scheduler/package.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "backends/engine/src/scheduler/package.rs"]
 
 # source: 按已定词根 lease 改写：资源不能按所请求的访问或生命周期租出；IllegalOperation/NotSupported 不说明是租出被拒。
 [[rename]]
@@ -736,7 +736,7 @@ to = "NotLeasable"
 when = "qualified"
 owners = ["Refusal", "Error"]
 def = ["core/src/permission_map/machine.rs"]
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "backends/engine/src/scheduler/package.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "backends/engine/src/scheduler/package.rs"]
 
 # source: 挂载点词根保留，原名直接说明“一份租约跨两个挂载点”；CrossDevice(EXDEV) 是同构的领域先例，但会丢失“挂载点”这一已定词。
 [[kept]]
@@ -752,7 +752,7 @@ to = "EmptyLease"
 when = "qualified"
 owners = ["Refusal", "Error"]
 def = ["core/src/permission_map/machine.rs"]
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "backends/engine/src/scheduler/package.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "backends/engine/src/scheduler/package.rs"]
 
 # source: Zircon ZX_ERR_NO_RESOURCES 表示某类内核资源（如句柄编号）耗尽，正是代数或覆盖深度用完；EOVERFLOW 指数值溢出。
 [[rename]]
@@ -763,7 +763,7 @@ to = "NoResources"
 when = "qualified"
 owners = ["Refusal", "Error"]
 def = ["core/src/permission_map/machine.rs"]
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "backends/engine/src/scheduler/package.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "backends/engine/src/scheduler/package.rs"]
 
 # source: 按已定词根：UnknownLoan → UnknownLease；BadHandle/EBADF 是同义先例但不指明租约。
 [[rename]]
@@ -774,7 +774,7 @@ to = "UnknownLease"
 when = "qualified"
 owners = ["Refusal", "Error"]
 def = ["core/src/permission_map/machine.rs"]
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "backends/engine/src/scheduler/package.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "backends/engine/src/scheduler/package.rs"]
 
 # source: seL4_FailedLookup 表示调用者能力空间中找不到对应能力，正是租约不持有该资源的 Permission；NotOwner 已用于会话打开者。
 [[rename]]
@@ -785,7 +785,7 @@ to = "FailedLookup"
 when = "qualified"
 owners = ["Refusal", "Error"]
 def = ["core/src/permission_map/machine.rs"]
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "backends/engine/src/scheduler/package.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "backends/engine/src/scheduler/package.rs"]
 
 # source: EPERM 的原文就是 'Operation not permitted'，原名已是领域术语；AccessDenied/EACCES 指权限位或句柄权限。
 [[kept]]
@@ -801,7 +801,7 @@ to = "WrongLifetime"
 when = "qualified"
 owners = ["Refusal", "Error"]
 def = ["core/src/permission_map/machine.rs"]
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "backends/engine/src/scheduler/package.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "backends/engine/src/scheduler/package.rs"]
 
 # source: Zircon ZX_ERR_BAD_STATE 即“对象当前状态下操作无效”，与内容不是提交/发布/回收所需状态一致；IllegalOperation 指操作对对象类型无效。
 [[rename]]
@@ -812,7 +812,7 @@ to = "BadState"
 when = "qualified"
 owners = ["Refusal", "Error"]
 def = ["core/src/permission_map/machine.rs"]
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "backends/engine/src/scheduler/package.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "backends/engine/src/scheduler/package.rs"]
 
 # source: Zircon ZX_ERR_WRONG_TYPE 正是“对象类型不对”；seL4_InvalidCapability 还包括能力无效等其它情形。
 [[rename]]
@@ -823,7 +823,7 @@ to = "WrongType"
 when = "qualified"
 owners = ["Refusal", "Error"]
 def = ["core/src/permission_map/machine.rs"]
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "backends/engine/src/scheduler/package.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "backends/engine/src/scheduler/package.rs"]
 
 # source: seL4_Untyped_Retype 从 untyped 内存按大小创建对象，与从配额按数量创建资源一致；Charge 只记账不创建对象。
 [[rename]]
@@ -834,7 +834,7 @@ to = "Retype"
 when = "qualified"
 owners = ["Input"]
 def = ["core/src/permission_map/machine.rs"]
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: 挂载点词根保留，umount 叠挂载时露出下层挂载正是本输入；Unbind 指驱动解绑。
 [[kept]]
@@ -847,7 +847,7 @@ id = "a-ledger-input-rearrange"
 area = "permission-map"
 from = "Rearrange"
 to = "Remap"
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # The module, whose file moves to `core/src/permission_map/pcm.rs`.
 # source: 该模块实现 vstd 的 PCM 与 ResourceAlgebra，模块名随 vstd::pcm 最直接；cmra 是 Iris 的步进索引版本，此处没有步进索引。
@@ -857,7 +857,7 @@ area = "vocabulary"
 from = "algebra"
 to = "pcm"
 when = "path"
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: 模块存放定理 1–5 的陈述与证明，Coq/Isabelle 与 seL4 证明都以 theorem 命名；lemmas 应留给辅助引理。
 [[kept]]
@@ -873,7 +873,7 @@ to = "Poisoned"
 when = "qualified"
 owners = ["Content", "Value"]
 def = ["core/src/permission_map/model.rs"]
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: Iris 的 Excl 正是独占整体（可写、释放、复用）；Boyland 的 Full 与 RustBelt 的 Unique 同义，但 Exclusive 与代数里的
 # Excl 一致。
@@ -885,7 +885,7 @@ to = "Exclusive"
 when = "qualified"
 owners = ["Access"]
 def = ["core/src/permission_map/model.rs"]
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # Access::Rearrange → Remap: the entry of a-ledger-input-rearrange renames it.
 [[alias]]
@@ -900,7 +900,7 @@ id = "a-ledger-term"
 area = "vocabulary"
 from = "Term"
 to = "Lifetime"
-paths = ["**/*.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "docs/**"]
+paths = ["**/*.rs", "docs/architecture.md", "docs/configuration.md", "docs/**"]
 
 # source: 按已定词根：Term::CrossHost → Lifetime::CrossHost；Remote 只说远端访问，Lease 会与租约词根重复。
 [[kept]]
@@ -913,7 +913,7 @@ id = "a-ledger-holder"
 area = "permission-map"
 from = "Holder"
 to = "Principal"
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: 按已定词根：Holder::Core → Principal::Core；Kernel/Auth 与参考监视器身份重复或含义不同。
 [[kept]]
@@ -929,7 +929,7 @@ to = "Instance"
 when = "qualified"
 owners = ["Holder", "Principal"]
 def = ["core/src/permission_map/model.rs"]
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: 挂载点词根保留，挂载在挂载点上的实现直接称 Implementation 与 Input::Mount 的字段一致；Driver/Mount 都会引入别的对象类型。
 [[kept]]
@@ -945,7 +945,7 @@ to = "Transfer"
 when = "qualified"
 owners = ["Kind", "ObjectType"]
 def = ["core/src/permission_map/model.rs"]
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: 挂载点词根保留不变。
 [[kept]]
@@ -3021,7 +3021,7 @@ from = "act"
 to = "authorize"
 when = "call"
 impl = ["Loan", "Lease"]
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 receivers = ["loan", "lease", "lent", "leased", "reader", "writer", "copy", "tokens\\.loans\\[i\\]", "tokens\\.leases\\[i\\]"]
 
 # source: Iris 的 big_opM 正是对映射中所有元素做幺半群运算的折叠；fold 不表达交换幺半群的顺序无关性。
@@ -3039,7 +3039,7 @@ id = "ledger-content"
 area = "permission-map"
 from = "Content"
 to = "Value"
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "tests/ownership/tests/audit.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "tests/ownership/tests/audit.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: 词根已定为 Carrier：资源代数的载体集合元素。
 [[rename]]
@@ -3047,7 +3047,7 @@ id = "ledger-element"
 area = "permission-map"
 from = "Element"
 to = "Carrier"
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: 词根已定为 Reaper，示例 Watch::exited → Reaper::exited；POSIX 中 exited 即子进程退出状态。
 [[kept]]
@@ -3107,7 +3107,7 @@ id = "ledger-ids"
 area = "permission-map"
 from = "ResourceId"
 to = "ObjectId"
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: seL4_ObjectType 与 Zircon zx_obj_type_t 都是内核对象的种类枚举，与参考监视器的 object 用词配套；ResourceType
 # 是组件模型的类型声明。
@@ -3116,7 +3116,7 @@ id = "ledger-kind"
 area = "permission-map"
 from = "Kind"
 to = "ObjectType"
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: 按已定词根：LoanView → LeaseView，并沿用 vstd View 约定。
 [[rename]]
@@ -3124,7 +3124,7 @@ id = "ledger-loanview"
 area = "permission-map"
 from = "LoanView"
 to = "LeaseView"
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: Verus vstd 的 View 就是可执行状态的抽象视图，与账本的 ghost 抽象状态一致；State 指 VerusSync 状态机字段，AbstractState
 # 偏理论。
@@ -3133,7 +3133,7 @@ id = "ledger-model"
 area = "permission-map"
 from = "Model"
 to = "View"
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: 定理说的是规格与一个不加约束的环境（插件）组合后的行为，正是 Abadi–Lamport 的开放系统组合；is_behavior 没说明插件参与。
 [[rename]]
@@ -3159,7 +3159,7 @@ id = "ledger-record"
 area = "permission-map"
 from = "Record"
 to = "Auth"
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: seL4_Error 是内核拒绝调用时返回的原因枚举，与参考监视器拒绝输入一致；Errno/Status 是 POSIX/Zircon 的同类名。
 [[rename]]
@@ -3167,7 +3167,7 @@ id = "ledger-refusal"
 area = "permission-map"
 from = "Refusal"
 to = "Error"
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "tests/ownership/tests/audit.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "tests/ownership/tests/audit.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: seL4_Error 是内核拒绝调用时返回的原因枚举，与参考监视器拒绝输入一致；Errno/Status 是 POSIX/Zircon 的同类名。
 [[rename]]
@@ -3201,7 +3201,7 @@ from = "timed_out"
 to = "suspected"
 when = "call"
 impl = ["Watch", "Reaper"]
-paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md"]
 
 # source: Iris 的 auth_both_valid 正是权威元素与片段一起有效（b ≼ a 且 ✓a），与定义 2 一致；单独的 valid 丢失了“与片段映射一起”的含义。
 [[rename]]
@@ -3818,7 +3818,7 @@ paths = ["core/src/device_storage/**"]
 # `permission`, which already names the helper mapping a handle's access to the PermissionMap's
 # (NAME-PENDING, decided in batch 2).
 # source: 一方手里对一个资源的整份、份额或只读份额，正是 Boyland 的分数权限和 Verus 的 tracked permission；不选 capability，因为
-# ownership.md §4.11 正是以 capability 可复制、难撤销为理由才改用所有权。
+# docs/ownership.md（Design choices and limits）正是以 capability 可复制、难撤销为理由才改用所有权。
 [[rename]]
 id = "v-fragment"
 area = "vocabulary"
