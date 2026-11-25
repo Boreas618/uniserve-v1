@@ -1266,7 +1266,12 @@ impl Runner for StepRunner {
                 let state_copy = match &self.state {
                     Some(state) => Some(super::StateCopy::new(
                         stream,
-                        self.layout.rows(),
+                        state
+                            .scratch
+                            .as_ref()
+                            .map_or(self.layout.rows(), |(_, _, absolute)| {
+                                absolute.dims().get(1).copied().unwrap_or(0)
+                            }),
                         state.aligns.dim(0)?,
                     )?),
                     None => None,
@@ -1284,9 +1289,7 @@ impl Runner for StepRunner {
             snapshot = slots.bytes_held(),
             workspace = held(workspace.as_ref().map(|(storage, _)| storage)),
             content = content.as_ref().map_or(0, ContentState::bytes_held),
-            state_copy = state_copy
-                .as_ref()
-                .map_or(0, |copy| copy.rows.bytes() + copy.none.bytes()),
+            state_copy = state_copy.as_ref().map_or(0, |copy| copy.operands.bytes()),
             "a runner holds the memory of its detached paired forwards"
         );
         self.detachment = Some(super::Detachment {

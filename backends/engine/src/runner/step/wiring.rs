@@ -289,6 +289,7 @@ pub(crate) fn page_work(cache: Arc<Mutex<KvCacheMemory>>, stream: Option<Stream>
                 }
             }
             PageWork::Holds(region, held) => held.set(cache.holds(region)),
+            PageWork::LivePages(rows, pages) => *pages = cache.live_pages(rows)?,
             PageWork::BeforeShadow(batch, first, tables) => {
                 let Some(stream) = &stream else {
                     return Ok(());
