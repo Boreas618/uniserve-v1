@@ -461,6 +461,7 @@ LEMMA EndsOfEng ==
          NEW e \in EndsOf(m, env)
   PROVE  e.env.eng \in {env.eng, [env.eng EXCEPT ![m.launch].life = "starting"],
                         [env.eng EXCEPT ![m.launch].life = "stopped"],
+                        [env.eng EXCEPT ![m.launch].life = "fenced"],
                         [env.eng EXCEPT ![Relaunch[m.launch]].life = "serving"],
                         [env.eng EXCEPT ![Restarts[m.replica]].life = "serving"],
                         [env.eng EXCEPT ![m.launch].life = IF env.eng[m.launch].life \in Living THEN "revoked"
@@ -469,6 +470,8 @@ LEMMA EndsOfEng ==
     BY EndsOfEnv
   <1>2. /\ [env EXCEPT !.eng[m.launch].life = "starting"].eng = [env.eng EXCEPT ![m.launch].life = "starting"]
         /\ Stopped(env, m.launch).eng = [env.eng EXCEPT ![m.launch].life = "stopped"]
+        /\ EndRequests([env EXCEPT !.eng[m.launch].life = "fenced"], m.launch).eng
+             = [env.eng EXCEPT ![m.launch].life = "fenced"]
         /\ [env EXCEPT !.eng[Relaunch[m.launch]].life = "serving"].eng
              = [env.eng EXCEPT ![Relaunch[m.launch]].life = "serving"]
         /\ Restarted(env, Restarts[m.replica]).eng = [env.eng EXCEPT ![Restarts[m.replica]].life = "serving"]
@@ -1284,6 +1287,7 @@ LEMMA StreamNext ==
     <2>3. PICK e \in EndsOf(m, env) : eng' = e.env.eng
       BY DEF Perform
     <2>4. eng' \in {eng, [eng EXCEPT ![m.launch].life = "starting"], [eng EXCEPT ![m.launch].life = "stopped"],
+                     [eng EXCEPT ![m.launch].life = "fenced"],
                      [eng EXCEPT ![Relaunch[m.launch]].life = "serving"],
                      [eng EXCEPT ![Restarts[m.replica]].life = "serving"],
                      [eng EXCEPT ![m.launch].life = IF eng[m.launch].life \in Living THEN "revoked"
@@ -1297,6 +1301,8 @@ LEMMA StreamNext ==
       BY <2>5, <2>7, LifeFrame
     <2>8. CASE eng' = [eng EXCEPT ![m.launch].life = "stopped"]
       BY <2>5, <2>8, LifeFrame
+    <2>8a. CASE eng' = [eng EXCEPT ![m.launch].life = "fenced"]
+      BY <2>5, <2>8a, LifeFrame
     <2>9. CASE eng' = [eng EXCEPT ![Relaunch[m.launch]].life = "serving"]
       BY <2>5, <2>9, LifeFrame
     <2>10. CASE eng' = [eng EXCEPT ![Restarts[m.replica]].life = "serving"]
@@ -1305,7 +1311,7 @@ LEMMA StreamNext ==
                                                      ELSE eng[m.launch].life]
       BY <2>5, <2>11, LifeFrame
     <2> QED
-      BY <2>4, <2>6, <2>7, <2>8, <2>9, <2>10, <2>11
+      BY <2>4, <2>6, <2>7, <2>8, <2>8a, <2>9, <2>10, <2>11
   <1>4. CASE \E l \in Launches :
                \/ Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l)
                \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
