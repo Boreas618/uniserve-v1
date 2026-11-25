@@ -63,10 +63,14 @@ pub(super) enum Operation {
     Move,
     /// The identities of the shared blocks a move copied.
     Migrated,
+    /// The context declarations were replaced (a generation's numerics).
+    Replace,
+    /// A group lost its launched steps.
+    Lost,
 }
 
 impl Operation {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 16] = [
         Self::Arrive,
         Self::Cancel,
         Self::Tick,
@@ -81,6 +85,8 @@ impl Operation {
         Self::Drain,
         Self::Move,
         Self::Migrated,
+        Self::Replace,
+        Self::Lost,
     ];
 
     fn name(self) -> &'static str {
@@ -99,6 +105,8 @@ impl Operation {
             Self::Drain => "drain",
             Self::Move => "move",
             Self::Migrated => "migrated",
+            Self::Replace => "replace",
+            Self::Lost => "lost",
         }
     }
 }
