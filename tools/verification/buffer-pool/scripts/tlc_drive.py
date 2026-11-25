@@ -271,6 +271,7 @@ SIM_MODULE_TEMPLATE = r"""
 ------------------------------ MODULE {sim_mod} ------------------------------
 EXTENDS {cfg}
 
+{unit_order}
 DueReleaseSet == {{d \in deferred : d.kind = "release" /\ Reached(d.after)}}
 DueCommitSet  == {{d \in deferred : d.kind = "commit"  /\ Reached(d.after)}}
 DueFinishSet  == {{d \in deferred : d.kind = "finish"  /\ Reached(d.after)}}
@@ -308,7 +309,7 @@ SimSweepEvictHost == ~HasDue /\ (\E k \in DueSweepHostKeys   : EvictHost(k)) /\ 
 ReadyGuard == ~HasDue /\ ~HasSweep
 
 SimAttach(o, g)       == ReadyGuard /\ Attach(o, g) /\ UNCHANGED rare
-SimAllocate(o, p)     == ReadyGuard /\ Allocate(o, p) /\ UNCHANGED rare{alloc_order_guard}
+SimAllocate(o, p)     == ReadyGuard /\ Allocate(o, p) /\ UNCHANGED rare
 SimPin(o, p, k)       == ReadyGuard /\ Pin(o, p, k) /\ UNCHANGED rare
 SimClone(o, p, k)     == ReadyGuard /\ Clone(o, p, k) /\ UNCHANGED rare
 SimLoad(o, p, k)      == ReadyGuard /\ Load(o, p, k) /\ UNCHANGED rare
@@ -317,7 +318,6 @@ SimSave(o, k)         == ReadyGuard /\ (~\E c \in copies : c.o = o) /\ Save(o, k
 SimRestore(o, k)      == ReadyGuard /\ (~\E c \in copies : c.o = o) /\ Restore(o, k) /\ UNCHANGED rare
 SimStore(g, k)        == ReadyGuard /\ Store(g, k) /\ UNCHANGED rare
 SimEvict(k)           == ReadyGuard /\ Evict(k) /\ UNCHANGED rare
-SimEvictHost(k)       == ReadyGuard /\ EvictHost(k) /\ UNCHANGED rare
 SimIssue              == ReadyGuard /\ Issue /\ UNCHANGED rare
 SimExecStamp          == ReadyGuard /\ (\E g \in Groups, r \in requests : ExecStamp(g, r)) /\ UNCHANGED rare
 SimExecMap            == ReadyGuard /\ (\E h \in handoff : ExecMap(h)) /\ UNCHANGED rare
@@ -361,8 +361,17 @@ SimRollback(e)        ==
     /\ ~\E t \in tasks : t.o # NONE /\ OwnerEpoch[t.o] = e
     /\ ~\E r \in requests : r.e = e
     /\ Rollback(e) /\ UNCHANGED rare
-SimShrink(u)          == ReadyGuard{shrink_order_guard} /\ Shrink(u) /\ UNCHANGED rare
-SimGrow(u)            == ReadyGuard{grow_order_guard} /\ Grow(u) /\ UNCHANGED rare
+(* An arena's bytes are a prefix of its region: `Resize` takes a KV unit    *)
+(* from its end and gives the lowest outside one. Host units and slot rows *)
+(* are interchangeable: the driver names the one the Rust pool takes.      *)
+SimShrink(u)          ==
+    /\ ReadyGuard
+    /\ u \in Units => \A v \in member \cap Units : SimRegion[v] = SimRegion[u] => SimRank[v] <= SimRank[u]
+    /\ Shrink(u) /\ UNCHANGED rare
+SimGrow(u)            ==
+    /\ ReadyGuard
+    /\ u \in Units => \A v \in Units : (SimRegion[v] = SimRegion[u] /\ SimRank[v] < SimRank[u]) => v \in member
+    /\ Grow(u) /\ UNCHANGED rare
 SimPrefetch(k, g)     == ReadyGuard /\ Prefetch(k, g)
 SimStoreRemote(k)     == ReadyGuard /\ StoreRemote(k)
 SimDeadline           == ReadyGuard /\ (\E t \in tasks : Deadline(t))
@@ -384,7 +393,9 @@ SimNext ==
          SimPin(o, p, k) \/ SimClone(o, p, k) \/ SimLoad(o, p, k)
     \/ \E o \in Owners, k \in Keys : SimSave(o, k) \/ SimRestore(o, k)
     \/ \E g \in Groups, k \in Keys : SimStore(g, k)
-    \/ \E k \in Keys : SimEvict(k) \/ SimEvictHost(k)
+    \* No request evicts a host copy: the Rust pool lets one go only by the sweep of a
+    \* rolled-back epoch's copies (`SimSweepEvictHost`) and by closing its region.
+    \/ \E k \in Keys : SimEvict(k)
     \/ SimIssue
     \/ SimExecStamp
     \/ SimExecMap
@@ -428,37 +439,41 @@ def simulate_config(cfg: str, num: int, depth: int, seed: int) -> list[list[dict
     java = tlc_sim.find_java()
 
     sim_mod = f"Sim_{cfg}"
-    # For MC_Resize, `UnitChunk` maps device units to integer chunks `{1, 2}`.
-    # Constrain `SimAllocate`, `SimShrink`, and `SimGrow` to match Rust `Region`'s
-    # exact chunk order: lowest free unit on allocate, highest free unit on shrink,
-    # and leading unit of an outside run on `Region::grow_from_quota` (`KvCore.tla:1337`).
-    if cfg == "MC_Resize":
-        alloc_order_guard = (
-            " /\\ (\\A v \\in free \\cap RegionUnits(o) : "
-            "UnitChunk[table'[o][p].u] <= UnitChunk[v])"
-        )
-        shrink_order_guard = (
-            " /\\ (u \\in Units => \\A v \\in free \\cap Units : "
-            "UnitRegion[v] = UnitRegion[u] => UnitChunk[v] <= UnitChunk[u])"
-        )
-        grow_order_guard = (
-            " /\\ (u \\in Units => \\A v \\in Units : "
-            "(UnitRegion[v] = UnitRegion[u] /\\ UnitChunk[v] < UnitChunk[u]) => v \\in member)"
-        )
-    else:
-        alloc_order_guard = ""
-        shrink_order_guard = ""
-        grow_order_guard = ""
+    # The region each unit lies in and its rank there, in the Rust pool's
+    # numbering: a KV unit by its chunk (its place in the arena), a host unit
+    # and a slot row by its index.
+    meta = CONFIG_META[cfg]
+    region_of: dict[str, str] = {}
+    rank_of: dict[str, int] = {}
+    for region in meta["kv_regions"]:
+        for unit, chunk in zip(region["units"], region["chunks"]):
+            region_of[unit], rank_of[unit] = region["name"], chunk
+    for index, unit in enumerate(meta["host_units"]):
+        region_of[unit], rank_of[unit] = "host", index
+    for group in meta["groups"]:
+        name = group["name"]
+        rows = [s["name"] for s in meta["slots"] if s["group"] == name]
+        for index, unit in enumerate(rows):
+            region_of[unit], rank_of[unit] = "slots_" + name, index
+    # The units are model values: each is looked up by its name (`ToString`).
+    sim_region = " @@ ".join(
+        f'("{u}" :> "{r}")' for u, r in sorted(region_of.items())
+    )
+    sim_rank = " @@ ".join(
+        f'("{u}" :> {n})' for u, n in sorted(rank_of.items())
+    )
+    unit_order = (
+        f"SimRegionOf == {sim_region}\n"
+        f"SimRankOf == {sim_rank}\n"
+        "SimRegion == [u \\in AllUnits |-> SimRegionOf[ToString(u)]]\n"
+        "SimRank == [u \\in AllUnits |-> SimRankOf[ToString(u)]]\n"
+    )
 
     with tempfile.TemporaryDirectory(prefix=f"tlc-bp-{cfg}-") as tmp:
         tmp_path = Path(tmp)
         (tmp_path / f"{sim_mod}.tla").write_text(
             SIM_MODULE_TEMPLATE.format(
-                sim_mod=sim_mod,
-                cfg=cfg,
-                alloc_order_guard=alloc_order_guard,
-                shrink_order_guard=shrink_order_guard,
-                grow_order_guard=grow_order_guard,
+                sim_mod=sim_mod, cfg=cfg, unit_order=unit_order
             )
         )
 
@@ -538,11 +553,12 @@ BUFFER_POOL_DRIVER_RS = (
     + r"""
 use std::collections::{BTreeMap, BTreeSet};
 use evoserve_core::buffer_pool::model::SessionNames;
-use evoserve_core::buffer_pool::{BufferPool, ClientId, Group, Memories, QueueId, Revoke};
+use evoserve_core::buffer_pool::{BufferPool, ClientId, Memories, Output, QueueId, Revoke};
 use evoserve_core::key::Key;
+use evoserve_core::machine::Machine;
 use evoserve_core::storage::{
-    BlockState, Cause, Class, Completion, GroupId, Lender, Medium, OwnerId, Request, RequestId,
-    Run, Stamps, TransportCode,
+    BlockState, Cause, Class, Completion, Context, GroupId, Lender, Medium, Open, OwnerId, Page,
+    Region, Request, RequestId, Stamps, TransportCode, VERSIONS,
 };
 
 const UNIT_BYTES: u64 = 4096;
@@ -781,6 +797,9 @@ struct Driver {
     got_stopped: Vec<(QueueId, RequestId)>,
     // Pre-scanned deadline step index for each SimPrefetch / SimStoreRemote step
     step_deadlines: BTreeMap<usize, u64>,
+    // The session whose scheduler holds the lease of each KV arena's ledger: the first that
+    // names it, until it is lost and another takes the lease.
+    lessees: BTreeMap<u8, ClientId>,
 }
 
 impl Driver {
@@ -845,98 +864,36 @@ impl Driver {
 
         let mut pool = BufferPool::new((HUGE_DEADLINE, HUGE_DEADLINE));
 
-        // 1. Grant device KV space (space 0) with exact number of unique chunks.
+        // The pool is set up as the Storage Server admits engines' layouts: each epoch's session
+        // states its KV regions, its groups' slot regions and the host region, by name, and
+        // admission opens each region the first time a layout names it. The KV class is an
+        // appended context of one page a block, in its group's KV region: an arena, whose ledger
+        // admission gives the session's one scheduler. The model's device units are the arena's
+        // places, unit `i` of a KV region the page at offset `i` units (its `chunk`); the KV
+        // regions of an update's two layouts lie over one memory space, unit `i` of either over
+        // the same bytes.
         let kv_regs_j = cfg_j.get("kv_regions").as_arr();
-        let mut max_chunk: u32 = 0;
-        for r in kv_regs_j {
-            for c in r.get("chunks").as_arr() {
-                max_chunk = max_chunk.max(c.as_u64() as u32 + 1);
-            }
-        }
-        pool.grant(0, 0, u64::from(max_chunk) * UNIT_BYTES);
-
-        // 2. Open KV regions on space 0.
         let mut kv_regions = Vec::new();
-        let mut kv_reg_id_by_name = BTreeMap::new();
-        let mut tla_unit_to_rust = BTreeMap::new();
-        let mut rust_unit_to_tla = BTreeMap::new();
-        let mut unit_chunk = BTreeMap::new();
-
         for r in kv_regs_j {
-            let rname = r.get("name").as_str().to_owned();
-            let units: Vec<String> = r
-                .get("units")
-                .as_arr()
-                .iter()
-                .map(|v| v.as_str().to_owned())
-                .collect();
-            let chunks: Vec<u32> = r
-                .get("chunks")
-                .as_arr()
-                .iter()
-                .map(|v| v.as_u64() as u32)
-                .collect();
-            let init: Vec<String> = r
-                .get("init")
-                .as_arr()
-                .iter()
-                .map(|v| v.as_str().to_owned())
-                .collect();
-            let rid = pool.open_region(
-                &rname,
-                Medium::Device,
-                0,
-                (UNIT_BYTES, UNIT_BYTES),
-                0,
-                init.len() as u32,
-                units.len() as u32,
-            );
-            kv_reg_id_by_name.insert(rname.clone(), rid);
-            for (u, &ch) in units.iter().zip(chunks.iter()) {
-                tla_unit_to_rust.insert(u.clone(), (rid, ch));
-                rust_unit_to_tla.insert((rid, ch), u.clone());
-                unit_chunk.insert(u.clone(), ch);
-            }
+            let strs = |key: &str| -> Vec<String> {
+                r.get(key).as_arr().iter().map(|v| v.as_str().to_owned()).collect()
+            };
             kv_regions.push(KvRegionMeta {
-                name: rname,
-                region_id: rid,
-                units,
-                chunks,
-                init,
+                name: r.get("name").as_str().to_owned(),
+                region_id: u8::MAX,
+                units: strs("units"),
+                chunks: r.get("chunks").as_arr().iter().map(|v| v.as_u64() as u32).collect(),
+                init: strs("init"),
             });
         }
-
-        // 3. Grant & open host region on space 1 if HostUnits is non-empty.
-        let host_region = if !host_units.is_empty() {
-            pool.grant(1, 0, (host_units.len() as u64) * UNIT_BYTES);
-            let hrid = pool.open_region(
-                "host",
-                Medium::Host,
-                1,
-                (UNIT_BYTES, UNIT_BYTES),
-                0,
-                host_init.len() as u32,
-                host_units.len() as u32,
-            );
-            for (idx, hu) in host_units.iter().enumerate() {
-                tla_unit_to_rust.insert(hu.clone(), (hrid, idx as u32));
-                rust_unit_to_tla.insert((hrid, idx as u32), hu.clone());
-            }
-            Some(hrid)
-        } else {
-            None
-        };
-
-        // 4. Open per-group slot regions on distinct spaces 2 + gi.
         let slots_j = cfg_j.get("slots").as_arr();
         let mut slot_to_group = BTreeMap::new();
         let mut slots_by_group: BTreeMap<String, Vec<(String, bool)>> = BTreeMap::new();
         for s in slots_j {
             let sname = s.get("name").as_str().to_owned();
             let gname = s.get("group").as_str().to_owned();
-            let init = s.get("init").as_bool();
             slot_to_group.insert(sname.clone(), gname.clone());
-            slots_by_group.entry(gname).or_default().push((sname, init));
+            slots_by_group.entry(gname).or_default().push((sname, s.get("init").as_bool()));
         }
 
         let mut epoch_to_client = BTreeMap::new();
@@ -944,49 +901,24 @@ impl Driver {
         let mut client_to_epoch = BTreeMap::new();
         for (ei, ep) in epochs.iter().enumerate() {
             let cid = (ei + 1) as ClientId;
-            let enum_val = (ei + 1) as u64;
             epoch_to_client.insert(ep.clone(), cid);
-            epoch_to_num.insert(ep.clone(), enum_val);
+            epoch_to_num.insert(ep.clone(), (ei + 1) as u64);
             client_to_epoch.insert(cid, ep.clone());
         }
 
+        // The memories: each group's, then its host parts, numbered as admission finds them.
         let mut reserved = Memories::none();
         let mut tla_mem_to_bit = BTreeMap::new();
         let mut tla_part_to_bit = BTreeMap::new();
         let mut groups = Vec::new();
         let mut group_by_name = BTreeMap::new();
         let mut per_epoch_gid: BTreeMap<String, u8> = BTreeMap::new();
-
-        for (gi, g) in cfg_j.get("groups").as_arr().iter().enumerate() {
+        for g in cfg_j.get("groups").as_arr() {
             let gname = g.get("name").as_str().to_owned();
             let ep = g.get("epoch").as_str().to_owned();
             let mname = g.get("memory").as_str().to_owned();
-            let rname = g.get("region").as_str().to_owned();
-            let parts_names: Vec<String> = g
-                .get("parts")
-                .as_arr()
-                .iter()
-                .map(|v| v.as_str().to_owned())
-                .collect();
-
-            let gslots = slots_by_group.get(&gname).cloned().unwrap_or_default();
-            let slot_space = (2 + gi) as u8;
-            pool.grant(slot_space, 0, (gslots.len() as u64) * UNIT_BYTES);
-            let init_slot_count = gslots.iter().filter(|(_, init)| *init).count() as u32;
-            let srid = pool.open_region(
-                &format!("slots_{gname}"),
-                Medium::Device,
-                slot_space,
-                (UNIT_BYTES, UNIT_BYTES),
-                0,
-                init_slot_count,
-                gslots.len() as u32,
-            );
-            for (sidx, (sname, _)) in gslots.iter().enumerate() {
-                tla_unit_to_rust.insert(sname.clone(), (srid, sidx as u32));
-                rust_unit_to_tla.insert((srid, sidx as u32), sname.clone());
-            }
-
+            let parts_names: Vec<String> =
+                g.get("parts").as_arr().iter().map(|v| v.as_str().to_owned()).collect();
             let mbit = *tla_mem_to_bit.entry(mname.clone()).or_insert_with(|| {
                 pool.number_memory_for_verification((mname.clone(), None), &mut reserved)
             });
@@ -1000,85 +932,156 @@ impl Driver {
             let next_g = per_epoch_gid.entry(ep.clone()).or_insert(0);
             let gid = GroupId(*next_g);
             *next_g += 1;
-
-            let kv_region = kv_reg_id_by_name[&rname];
-            let client = epoch_to_client[&ep];
             group_by_name.insert(gname.clone(), groups.len());
             groups.push(GroupMeta {
                 name: gname,
+                client: epoch_to_client[&ep],
                 epoch: ep,
                 memory_name: mname,
                 memory_bit: mbit,
-                region_name: rname,
-                kv_region,
-                slot_region: srid,
+                region_name: g.get("region").as_str().to_owned(),
+                kv_region: u8::MAX,
+                slot_region: u8::MAX,
                 parts_names,
                 parts_mask: pmask,
-                client,
                 gid,
             });
         }
 
-        // 5. Open each epoch session via `open_for_verification`.
-        let class0 = Class {
-            units: 1,
-            host: host_region.map(|h| (h, 1)),
-            tensors: [0u8; 32],
-            encoding: [0u8; 32],
-        };
+        // The spaces in the order admission meets them (its numbering of the quota), and what
+        // each region states: name, tier, space, units at the start and in all.
+        let mut spaces: Vec<String> = Vec::new();
+        let mut stated: BTreeMap<String, (Medium, String, u32, u32)> = BTreeMap::new();
+        for kr in &kv_regions {
+            stated.insert(kr.name.clone(), (Medium::Device, "kv".to_owned(), kr.init.len() as u32, kr.units.len() as u32));
+        }
+        for gm in &groups {
+            let rows = slots_by_group.get(&gm.name).cloned().unwrap_or_default();
+            let init = rows.iter().filter(|(_, init)| *init).count() as u32;
+            let name = format!("slots_{}", gm.name);
+            stated.insert(name.clone(), (Medium::Device, name, init, rows.len() as u32));
+        }
+        if !host_units.is_empty() {
+            stated.insert("host".to_owned(), (Medium::Host, "host".to_owned(), host_init.len() as u32, host_units.len() as u32));
+        }
+
+        let mut region_ids: BTreeMap<String, u8> = BTreeMap::new();
         for ep in &epochs {
             let client = epoch_to_client[ep];
-            let epoch_num = epoch_to_num[ep];
-            let is_trial = trial.contains(ep);
-            let ep_groups: Vec<(GroupId, Group)> = groups
-                .iter()
-                .filter(|gm| &gm.epoch == ep)
-                .map(|gm| {
-                    let grp = Group::new(gm.memory_bit, gm.slot_region, vec![vec![gm.kv_region]])
-                        .with_parts(vec![gm.parts_mask]);
-                    (gm.gid, grp)
-                })
-                .collect();
-            pool.open_for_verification(client, epoch_num, is_trial, (vec![class0.clone()], 0), ep_groups);
+            let mut regions: Vec<Region> = Vec::new();
+            let mut index_of = |regions: &mut Vec<Region>, name: &str| -> u8 {
+                if let Some(at) = regions.iter().position(|r| r.name == name) {
+                    return at as u8;
+                }
+                let (tier, space, init, all) = stated[name].clone();
+                regions.push(Region {
+                    name: name.to_owned(),
+                    tier,
+                    space,
+                    unit_bytes: UNIT_BYTES,
+                    part_bytes: UNIT_BYTES,
+                    reserved: 0,
+                    units: init,
+                    limit: all,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                });
+                (regions.len() - 1) as u8
+            };
+            let host_index = (!host_units.is_empty()).then(|| index_of(&mut regions, "host"));
+            let mut stated_groups = Vec::new();
+            for gm in groups.iter().filter(|gm| &gm.epoch == ep) {
+                let kv = index_of(&mut regions, &gm.region_name);
+                let rows = index_of(&mut regions, &format!("slots_{}", gm.name));
+                stated_groups.push(evoserve_core::storage::Group {
+                    id: gm.gid,
+                    memory: gm.memory_name.clone(),
+                    slots: rows,
+                    regions: vec![vec![kv]],
+                    receives: Vec::new(),
+                    parts: vec![gm.parts_names.iter().map(|p| (p.clone(), 0)).collect()],
+                });
+            }
+            for region in &regions {
+                if !spaces.contains(&region.space) {
+                    spaces.push(region.space.clone());
+                }
+            }
+            let class0 = Class {
+                units: 1,
+                host: host_index.map(|h| (h, 1)),
+                tensors: [0u8; 32],
+                encoding: [0u8; 32],
+                context: Some(Context::Appended { positions: 1 }),
+                pages: vec![(UNIT_BYTES, UNIT_BYTES)],
+            };
+            let open = Open {
+                oldest: VERSIONS.oldest(),
+                newest: Some(VERSIONS.newest()),
+                epoch: epoch_to_num[ep],
+                trial: trial.contains(ep),
+                regions: regions.clone(),
+                classes: vec![class0],
+                trajectory: 0,
+                schedulers: vec![stated_groups.iter().map(|g| g.id).collect()],
+                groups: stated_groups,
+            };
+            let numbers = pool
+                .admit(client, &open)
+                .unwrap_or_else(|err| panic!("admitting epoch {ep}: {err}"));
+            for (region, (number, _)) in regions.iter().zip(numbers) {
+                region_ids.insert(region.name.clone(), number);
+            }
+        }
+        // A region of units that starts with fewer units than it may hold grows from the quota
+        // of its space: the rest of the space is granted (admission grants a device region's
+        // units at the start; the KV regions of an update share theirs).
+        for (name, (tier, space, init, all)) in &stated {
+            if *tier == Medium::Device && space != "kv" && init < all {
+                let idx = spaces.iter().position(|s| s == space).expect("space") as u8;
+                pool.grant(idx, u64::from(*init) * UNIT_BYTES, u64::from(all - init) * UNIT_BYTES);
+            }
+            let _ = name;
+        }
+
+        let mut tla_unit_to_rust = BTreeMap::new();
+        let mut rust_unit_to_tla = BTreeMap::new();
+        let mut unit_chunk = BTreeMap::new();
+        for kr in &mut kv_regions {
+            kr.region_id = region_ids[&kr.name];
+            for (u, &ch) in kr.units.iter().zip(kr.chunks.iter()) {
+                tla_unit_to_rust.insert(u.clone(), (kr.region_id, ch));
+                rust_unit_to_tla.insert((kr.region_id, ch), u.clone());
+                unit_chunk.insert(u.clone(), ch);
+            }
+        }
+        let mut lessees: BTreeMap<u8, ClientId> = BTreeMap::new();
+        for gm in &groups {
+            lessees.entry(region_ids[&gm.region_name]).or_insert(gm.client);
+        }
+        let host_region = (!host_units.is_empty()).then(|| region_ids["host"]);
+        if let Some(hrid) = host_region {
+            for (idx, hu) in host_units.iter().enumerate() {
+                tla_unit_to_rust.insert(hu.clone(), (hrid, idx as u32));
+                rust_unit_to_tla.insert((hrid, idx as u32), hu.clone());
+            }
+        }
+        for gm in &mut groups {
+            gm.kv_region = region_ids[&gm.region_name];
+            gm.slot_region = region_ids[&format!("slots_{}", gm.name)];
+            let rows = slots_by_group.get(&gm.name).cloned().unwrap_or_default();
+            for (sidx, (sname, _)) in rows.iter().enumerate() {
+                tla_unit_to_rust.insert(sname.clone(), (gm.slot_region, sidx as u32));
+                rust_unit_to_tla.insert((gm.slot_region, sidx as u32), sname.clone());
+            }
         }
 
         let mut names = SessionNames::default();
         names.update(&pool.open_sessions());
 
         let mut next_req_id = BTreeMap::new();
-        let all_keys: Vec<Key> = keys.iter().map(|k| key_for_tla(k)).collect();
-
-        // Install `Victims` on every session's queue (client, 0) for every KV region and host region.
         for ep in &epochs {
-            let q: QueueId = (epoch_to_client[ep], 0);
-            let mut rid_counter = 1u64;
-            for kr in &kv_regions {
-                pool.take(
-                    q,
-                    RequestId(rid_counter),
-                    Request::Victims {
-                        region: kr.region_id,
-                        keys: all_keys.clone(),
-                    },
-                );
-                let got = pool.next_completion().expect("victims completion");
-                assert_eq!(got, (q, RequestId(rid_counter), Completion::Done));
-                rid_counter += 1;
-            }
-            if let Some(hrid) = host_region {
-                pool.take(
-                    q,
-                    RequestId(rid_counter),
-                    Request::Victims {
-                        region: hrid,
-                        keys: all_keys.clone(),
-                    },
-                );
-                let got = pool.next_completion().expect("host victims completion");
-                assert_eq!(got, (q, RequestId(rid_counter), Completion::Done));
-                rid_counter += 1;
-            }
-            next_req_id.insert(q, rid_counter);
+            next_req_id.insert((epoch_to_client[ep], 0), 1u64);
         }
 
         // Pre-scan the trace to find the exact future SimDeadline step index for each
@@ -1133,6 +1136,7 @@ impl Driver {
             exp_stopped: Vec::new(),
             got_stopped: Vec::new(),
             step_deadlines,
+            lessees,
         }
     }
 
@@ -1147,7 +1151,104 @@ impl Driver {
         (self.epoch_to_client[ep], 0)
     }
 
+    /// Once the session of `client` is gone, every KV arena its scheduler held the lease of
+    /// passes to the open session that maps it, as an engine takes the lease when it is promoted
+    /// (`Lease`): its allocator answers that arena's questions from now on.
+    fn promote_lessees(&mut self, client: ClientId) {
+        for kr in self.cfg.kv_regions.clone() {
+            if self.lessees.get(&kr.region_id) != Some(&client) {
+                continue;
+            }
+            let heir = self
+                .cfg
+                .groups
+                .iter()
+                .find(|gm| gm.kv_region == kr.region_id && self.pool.has_session(gm.client))
+                .map(|gm| gm.client);
+            if let Some(heir) = heir {
+                let q = (heir, 0);
+                let rid = self.alloc_req(q);
+                self.pool.take(q, rid, Request::Lease { arena: u32::from(kr.region_id) });
+                self.drain_outputs();
+                self.exp_completions.push((q, rid, Completion::Done));
+                self.lessees.insert(kr.region_id, heir);
+            }
+        }
+    }
+
+    /// The queue pair that resizes region `reg`: for a KV region (an arena), the session that
+    /// holds its ledger's lease; for any other region, the first open session.
+    fn resize_queue(&self, reg: u8) -> QueueId {
+        if let Some(&lessee) = self.lessees.get(&reg) {
+            return (lessee, 0);
+        }
+        let gm = self
+            .cfg
+            .groups
+            .iter()
+            .find(|gm| self.pool.has_session(gm.client))
+            .expect("no open session to resize a region");
+        (gm.client, 0)
+    }
+
+    /// The page of the model's device unit `tla_u`: the place of the arena its region is, at the
+    /// unit's offset.
+    fn page_of(&self, tla_u: &str) -> Page {
+        let (r, u) = self.tla_unit_to_rust[tla_u];
+        Page {
+            arena: u32::from(r),
+            offset: u64::from(u) * UNIT_BYTES,
+            bytes: UNIT_BYTES,
+        }
+    }
+
+    /// The model's `(region, unit)` numbering of a page of one unit.
+    fn unit_of_page(page: &Page) -> (u8, u32) {
+        assert_eq!(page.bytes, UNIT_BYTES, "a page of one unit: {page:?}");
+        (page.arena as u8, (page.offset / UNIT_BYTES) as u32)
+    }
+
+    /// Answers the allocator questions the pool asked: the pages demanded, in order, at the
+    /// places of the model's units `units` (the units the model's step took for new blocks, in
+    /// the order the pool asks for their pages). The fixture's allocator answers with the model's
+    /// choice; it migrates nothing. Freed places return to the allocator, which the model's
+    /// `free` states. Every unit must be asked for, and no more.
+    fn answer_asked(&mut self, units: &[String]) {
+        let mut next = 0;
+        while let Some(output) = self.pool.next_asked() {
+            let input = match output {
+                Output::Allocate(question) => {
+                    let demands: Vec<_> = question.demands().to_vec();
+                    let mut offsets = Vec::new();
+                    for demand in &demands {
+                        let tla_u = units.get(next).unwrap_or_else(|| {
+                            panic!("the pool asks for a page the model placed no unit for: {demands:?}")
+                        });
+                        let page = self.page_of(tla_u);
+                        assert_eq!(
+                            demand.arena, page.arena,
+                            "the pool asks for a page of arena {} where the model took {tla_u}",
+                            demand.arena
+                        );
+                        offsets.push(Some(page.offset));
+                        next += 1;
+                    }
+                    question.answer(offsets)
+                }
+                Output::Migrate(question) => question.answer(Vec::new()),
+                Output::Freed { .. } => continue,
+                other => panic!("unexpected allocator output {other:?}"),
+            };
+            Machine::take(&mut self.pool, input);
+        }
+        assert_eq!(next, units.len(), "the pool asked for {next} pages, the model took {units:?}");
+    }
+
     fn drain_outputs(&mut self) {
+        // The pool gives a `completed` word only when it moves, as the Storage Server does; the
+        // bytes an input gave up with no batch reading them return with that input
+        // (`BufferPool::return_due`).
+        self.answer_asked(&[]);
         while let Some(c) = self.pool.next_completion() {
             self.got_completions.push(c);
         }
@@ -1318,49 +1419,29 @@ impl Driver {
                 let oid = self.tla_owner_to_rust[o];
                 let at = pos_index(&self.cfg, p);
 
+                // `Grow` of the owner's KV context through the position: one block, whose page
+                // the allocator places at the unit the model took (`Obtain`: a free one).
+                let stamp = self.pool.group_completed(gm.client, gm.gid).unwrap_or(0) + 1;
                 self.pool.take(
                     q,
                     rid,
-                    Request::Allocate {
-                        owner: oid,
-                        class: 0,
-                        at,
-                        count: 1,
-                        units: 0,
+                    Request::Grow {
+                        group: gm.gid,
+                        stamp,
+                        items: vec![(oid, vec![(0, at + 1)])],
                     },
                 );
+                let tla_u = post.get("table").tla_fn_get(o).tla_fn_get(p).get("u").as_str().to_owned();
+                self.answer_asked(std::slice::from_ref(&tla_u));
                 self.drain_outputs();
-
-                let tla_u = post.get("table").tla_fn_get(o).tla_fn_get(p).get("u").as_str();
-                let evicted: Vec<Key> = self
-                    .cfg
-                    .keys
-                    .iter()
-                    .filter(|k| {
-                        prev.get("cache").tla_fn_get(k).as_str() != "none"
-                            && post.get("cache").tla_fn_get(k).as_str() == "none"
-                    })
-                    .map(|k| key_for_tla(k))
-                    .collect();
-
-                let rust_run: Run = match self.got_completions.last() {
-                    Some((cq, crid, Completion::Allocated { runs, .. })) if *cq == q && *crid == rid => {
-                        assert_eq!(runs.len(), 1);
-                        runs[0]
-                    }
-                    other => panic!("step {step_idx} SimAllocate({o},{p}): expected Allocated, got {other:?}"),
-                };
-                if evicted.is_empty() {
-                    self.align_unit(prev, tla_u, rust_run.0, rust_run.1, true);
-                } else {
-                    assert_eq!(self.tla_unit_to_rust[tla_u], (rust_run.0, rust_run.1));
-                }
+                let page = self.page_of(&tla_u);
                 self.exp_completions.push((
                     q,
                     rid,
-                    Completion::Allocated {
-                        runs: vec![rust_run],
-                        evicted,
+                    Completion::Place {
+                        owner: oid,
+                        through: at + 1,
+                        blocks: vec![(0, at, vec![page])],
                     },
                 ));
             }
@@ -1390,12 +1471,12 @@ impl Driver {
                 self.drain_outputs();
 
                 let tla_u = post.get("table").tla_fn_get(o).tla_fn_get(p).get("u").as_str();
-                let (reg, u) = self.tla_unit_to_rust[tla_u];
+                let page = self.page_of(tla_u);
                 self.exp_completions.push((
                     q,
                     rid,
                     Completion::Pinned {
-                        blocks: vec![vec![(reg, u, 1)]],
+                        blocks: vec![vec![page]],
                         host: 0,
                     },
                 ));
@@ -1423,7 +1504,6 @@ impl Driver {
                         key,
                     },
                 );
-                self.drain_outputs();
 
                 let added = jval_set_diff(post.get("copies").as_tla_set(), prev.get("copies").as_tla_set());
                 assert_eq!(added.len(), 1, "SimClone must add 1 copy");
@@ -1431,30 +1511,12 @@ impl Driver {
                 let cid = c.get("id").as_i64();
                 let tla_read = c.get("read").as_str().to_owned();
                 let tla_write = c.get("write").as_str().to_owned();
-                let evicted: Vec<Key> = self
-                    .cfg
-                    .keys
-                    .iter()
-                    .filter(|kk| {
-                        prev.get("cache").tla_fn_get(kk).as_str() != "none"
-                            && post.get("cache").tla_fn_get(kk).as_str() == "none"
-                    })
-                    .map(|kk| key_for_tla(kk))
-                    .collect();
+                // The clone's new block is placed at the unit the model took.
+                self.answer_asked(std::slice::from_ref(&tla_write));
+                self.drain_outputs();
 
-                let to_run: Run = match self.got_completions.last() {
-                    Some((cq, crid, Completion::Copy { to, .. })) if *cq == q && *crid == rid => {
-                        assert_eq!(to.len(), 1);
-                        to[0]
-                    }
-                    other => panic!("step {step_idx} SimClone: expected Copy, got {other:?}"),
-                };
-                if evicted.is_empty() {
-                    self.align_unit(prev, &tla_write, to_run.0, to_run.1, true);
-                } else {
-                    assert_eq!(self.tla_unit_to_rust[&tla_write], (to_run.0, to_run.1));
-                }
-                let (rr, ru) = self.tla_unit_to_rust[&tla_read];
+                let from = self.page_of(&tla_read);
+                let to = self.page_of(&tla_write);
                 self.copy_map.insert(
                     cid,
                     (
@@ -1478,9 +1540,8 @@ impl Driver {
                     Completion::Copy {
                         group: gm.gid,
                         keys: vec![key],
-                        from: vec![(rr, ru, 1)],
-                        to: vec![to_run],
-                        evicted,
+                        from: vec![from],
+                        to: vec![to],
                         encodings: None,
                         parts: Vec::new(),
                     },
@@ -1509,7 +1570,6 @@ impl Driver {
                         keys: vec![key],
                     },
                 );
-                self.drain_outputs();
 
                 let added = jval_set_diff(post.get("copies").as_tla_set(), prev.get("copies").as_tla_set());
                 assert_eq!(added.len(), 1, "SimLoad must add 1 copy");
@@ -1518,30 +1578,16 @@ impl Driver {
                 let fill = c.get("fill").as_bool();
                 let tla_read = c.get("read").as_str().to_owned();
                 let tla_write = c.get("write").as_str().to_owned();
-                let evicted: Vec<Key> = self
-                    .cfg
-                    .keys
-                    .iter()
-                    .filter(|kk| {
-                        prev.get("cache").tla_fn_get(kk).as_str() != "none"
-                            && post.get("cache").tla_fn_get(kk).as_str() == "none"
-                    })
-                    .map(|kk| key_for_tla(kk))
-                    .collect();
-
-                let to_run: Run = match self.got_completions.last() {
-                    Some((cq, crid, Completion::Copy { to, .. })) if *cq == q && *crid == rid => {
-                        assert_eq!(to.len(), 1);
-                        to[0]
-                    }
-                    other => panic!("step {step_idx} SimLoad: expected Copy, got {other:?}"),
-                };
-                if !fill && evicted.is_empty() {
-                    self.align_unit(prev, &tla_write, to_run.0, to_run.1, true);
+                // A new block is placed at the unit the model took; a fill writes the key's block.
+                if fill {
+                    self.answer_asked(&[]);
                 } else {
-                    assert_eq!(self.tla_unit_to_rust[&tla_write], (to_run.0, to_run.1));
+                    self.answer_asked(std::slice::from_ref(&tla_write));
                 }
-                let (rr, ru) = self.tla_unit_to_rust[&tla_read];
+                self.drain_outputs();
+
+                let from = self.page_of(&tla_read);
+                let to = self.page_of(&tla_write);
                 self.copy_map.insert(
                     cid,
                     (
@@ -1565,9 +1611,8 @@ impl Driver {
                     Completion::Copy {
                         group: gm.gid,
                         keys: vec![key],
-                        from: vec![(rr, ru, 1)],
-                        to: vec![to_run],
-                        evicted,
+                        from: vec![from],
+                        to: vec![to],
                         encodings: None,
                         parts: Vec::new(),
                     },
@@ -1601,7 +1646,7 @@ impl Driver {
                 let tla_read = c.get("read").as_str().to_owned();
                 let tla_write = c.get("write").as_str().to_owned();
 
-                let to_run: Run = match self.got_completions.last() {
+                let to_page: Page = match self.got_completions.last() {
                     Some((cq, crid, Completion::Copy { to, .. })) if *cq == q && *crid == rid => {
                         assert_eq!(to.len(), 1);
                         to[0]
@@ -1609,9 +1654,10 @@ impl Driver {
                     other => panic!("step {step_idx} SimStore: expected Copy, got {other:?}"),
                 };
                 if !fill {
-                    self.align_unit(prev, &tla_write, to_run.0, to_run.1, true);
+                    let (tr, tu) = Self::unit_of_page(&to_page);
+                    self.align_unit(prev, &tla_write, tr, tu, true);
                 }
-                let (rr, ru) = self.tla_unit_to_rust[&tla_read];
+                let from = self.page_of(&tla_read);
                 let parts_mask_val = (1u64 << gm.parts_names.len()) - 1;
                 self.copy_map.insert(
                     cid,
@@ -1636,9 +1682,8 @@ impl Driver {
                     Completion::Copy {
                         group: gm.gid,
                         keys: vec![key],
-                        from: vec![(rr, ru, 1)],
-                        to: vec![to_run],
-                        evicted: Vec::new(),
+                        from: vec![from],
+                        to: vec![to_page],
                         encodings: None,
                         parts: vec![parts_mask_val],
                     },
@@ -1673,15 +1718,16 @@ impl Driver {
                 let tla_read = c.get("read").as_str().to_owned();
                 let tla_write = c.get("write").as_str().to_owned();
 
-                let to_run: Run = match self.got_completions.last() {
+                let to_page: Page = match self.got_completions.last() {
                     Some((cq, crid, Completion::Copy { to, .. })) if *cq == q && *crid == rid => {
                         assert_eq!(to.len(), 1);
                         to[0]
                     }
                     other => panic!("step {step_idx} SimSave: expected Copy, got {other:?}"),
                 };
-                self.align_unit(prev, &tla_write, to_run.0, to_run.1, true);
-                let (rr, ru) = self.tla_unit_to_rust[&tla_read];
+                let (tr, tu) = Self::unit_of_page(&to_page);
+                self.align_unit(prev, &tla_write, tr, tu, true);
+                let from = self.page_of(&tla_read);
                 let parts_mask_val = (1u64 << gm.parts_names.len()) - 1;
                 self.copy_map.insert(
                     cid,
@@ -1706,9 +1752,8 @@ impl Driver {
                     Completion::Copy {
                         group: gm.gid,
                         keys: vec![key],
-                        from: vec![(rr, ru, 1)],
-                        to: vec![to_run],
-                        evicted: Vec::new(),
+                        from: vec![from],
+                        to: vec![to_page],
                         encodings: None,
                         parts: vec![parts_mask_val],
                     },
@@ -1734,8 +1779,8 @@ impl Driver {
                 let cid = c.get("id").as_i64();
                 let tla_read = c.get("read").as_str().to_owned();
                 let tla_write = c.get("write").as_str().to_owned();
-                let (rr, ru) = self.tla_unit_to_rust[&tla_read];
-                let (wr, wu) = self.tla_unit_to_rust[&tla_write];
+                let from = self.page_of(&tla_read);
+                let to = self.page_of(&tla_write);
 
                 self.copy_map.insert(
                     cid,
@@ -1760,9 +1805,8 @@ impl Driver {
                     Completion::Copy {
                         group: gm.gid,
                         keys: vec![key],
-                        from: vec![(rr, ru, 1)],
-                        to: vec![(wr, wu, 1)],
-                        evicted: Vec::new(),
+                        from: vec![from],
+                        to: vec![to],
                         encodings: None,
                         parts: Vec::new(),
                     },
@@ -1786,58 +1830,6 @@ impl Driver {
                 self.drain_outputs();
                 self.exp_completions
                     .push((q, rid, Completion::Evicted { keys: vec![key] }));
-            }
-
-            "SimEvictHost" => {
-                let k = args[0].as_str();
-                let key = key_for_tla(k);
-                let hrid = self.cfg.host_region.expect("SimEvictHost without host region");
-                let open_ep = self
-                    .cfg
-                    .epochs
-                    .iter()
-                    .find(|ep| self.pool.has_session(self.epoch_to_client[*ep]))
-                    .cloned()
-                    .expect("no open session for SimEvictHost");
-                let q = self.queue_of_epoch(&open_ep);
-                let prev_units = self.pool.region_units(hrid);
-
-                // Evict host copy by shrinking host region to 0 (evicting `k`) and restoring `prev_units`.
-                let rid1 = self.alloc_req(q);
-                self.pool.take(q, rid1, Request::Resize { region: hrid, units: 0 });
-                self.drain_outputs();
-                let mid_units = self.pool.region_units(hrid);
-                self.exp_completions.push((
-                    q,
-                    rid1,
-                    Completion::Resized {
-                        units: mid_units,
-                        evicted: vec![key],
-                    },
-                ));
-
-                let rid2 = self.alloc_req(q);
-                self.pool
-                    .take(q, rid2, Request::Resize { region: hrid, units: prev_units });
-                self.drain_outputs();
-                self.exp_completions.push((
-                    q,
-                    rid2,
-                    Completion::Resized {
-                        units: prev_units,
-                        evicted: Vec::new(),
-                    },
-                ));
-
-                // If `prev_units == 1` and the surviving member was unit 1 while unit 0 was outside,
-                // `grow` re-added unit 0 lowest-first; swap the two host units if needed.
-                let tla_evicted_u = prev.get("hcache").tla_fn_get(k).as_str();
-                if prev_units == 1 && self.cfg.host_units.len() > 1 {
-                    let cur = self.tla_unit_to_rust[tla_evicted_u];
-                    if cur.1 != 0 {
-                        self.swap_units_in_region(hrid, cur.1, 0);
-                    }
-                }
             }
 
             "SimSweepEvict" | "SimSweepEvictHost" => {
@@ -2157,14 +2149,11 @@ impl Driver {
                         self.exp_completions
                             .push((q, rid, Completion::Refused { cause: Cause::Key }));
                     } else if valid_mems.contains(to_gm.memory_name.as_str()) {
-                        let (rr, ru) = self.tla_unit_to_rust[u];
+                        let page = self.page_of(u);
                         self.exp_completions.push((
                             q,
                             rid,
-                            Completion::Replicated {
-                                runs: vec![(rr, ru, 1)],
-                                evicted: Vec::new(),
-                            },
+                            Completion::Replicated { pages: vec![page] },
                         ));
                     } else {
                         panic!("unexpected SimTakeReplicate refusal at step {step_idx}");
@@ -2284,14 +2273,11 @@ impl Driver {
                     let still_held = prev.get("ostate").tla_fn_get(o).as_str() == "live"
                         && prev.get("table").tla_fn_get(o).tla_fn_get(p).get("u").as_str() == u;
                     if still_held {
-                        let (rr, ru) = self.tla_unit_to_rust[u];
+                        let page = self.page_of(u);
                         self.exp_completions.push((
                             q,
                             rid,
-                            Completion::Replicated {
-                                runs: vec![(rr, ru, 1)],
-                                evicted: Vec::new(),
-                            },
+                            Completion::Replicated { pages: vec![page] },
                         ));
                     } else {
                         self.exp_completions.push((q, rid, Completion::Failed));
@@ -2342,44 +2328,29 @@ impl Driver {
                         trace: 0,
                     },
                 );
-                self.drain_outputs();
-
                 let added_tasks =
                     jval_set_diff(post.get("tasks").as_tla_set(), prev.get("tasks").as_tla_set());
                 assert_eq!(added_tasks.len(), 1, "SimImport must add 1 task");
                 let t = added_tasks[0];
-                let evicted: Vec<Key> = self
-                    .cfg
-                    .keys
+                // The import's new blocks are placed at the units the model took, in the order of
+                // their positions; its task starts once they are.
+                let places: Vec<String> = ps
                     .iter()
-                    .filter(|kk| {
-                        prev.get("cache").tla_fn_get(kk).as_str() != "none"
-                            && post.get("cache").tla_fn_get(kk).as_str() == "none"
-                    })
-                    .map(|kk| key_for_tla(kk))
-                    .collect();
-
-                if let Some(work) = self.pool.import_work((q, rid)) {
-                    for (idx, (_, _, write_runs, _)) in work.pages.iter().enumerate() {
-                        let (_, run_u, _) = write_runs[0];
-                        let tla_p = ps[idx].as_str();
-                        let tla_w = t
-                            .get("places")
+                    .map(|p| {
+                        t.get("places")
                             .as_tla_set()
                             .iter()
-                            .find(|pr| pr.as_arr()[0].as_str() == tla_p)
+                            .find(|pr| pr.as_arr()[0].as_str() == p.as_str())
                             .unwrap()
                             .as_arr()[1]
-                            .as_str();
-                        if evicted.is_empty() {
-                            self.align_unit(prev, tla_w, gm.kv_region, run_u, true);
-                        } else {
-                            assert_eq!(self.tla_unit_to_rust[tla_w], (gm.kv_region, run_u));
-                        }
-                    }
-                }
+                            .as_str()
+                            .to_owned()
+                    })
+                    .collect();
+                self.answer_asked(&places);
+                self.drain_outputs();
                 let tkey = tla_task_key(t);
-                self.active_tasks.insert(tkey, (q, rid, evicted));
+                self.active_tasks.insert(tkey, (q, rid, Vec::new()));
                 self.exp_started.push((q, rid));
             }
 
@@ -2506,7 +2477,7 @@ impl Driver {
                 assert_eq!(removed.len(), 1);
                 let t = removed[0];
                 let tkey = tla_task_key(t);
-                let (q, rid, evicted) = self
+                let (q, rid, _) = self
                     .active_tasks
                     .remove(&tkey)
                     .unwrap_or_else(|| panic!("missing active import task at step {step_idx}"));
@@ -2533,16 +2504,17 @@ impl Driver {
 
                 if o_live {
                     if ok {
-                        let runs: Vec<Run> = places
+                        let mut placed: Vec<(String, Page)> = places
                             .iter()
                             .map(|pr| {
-                                let u = pr.as_arr()[1].as_str();
-                                let (rr, ru) = self.tla_unit_to_rust[u];
-                                (rr, ru, 1)
+                                let a = pr.as_arr();
+                                (a[0].as_str().to_owned(), self.page_of(a[1].as_str()))
                             })
                             .collect();
+                        placed.sort_by_key(|(p, _)| pos_index(&self.cfg, p));
+                        let pages = placed.into_iter().map(|(_, page)| page).collect();
                         self.exp_completions
-                            .push((q, rid, Completion::Imported { runs, evicted }));
+                            .push((q, rid, Completion::Imported { pages }));
                     } else {
                         self.exp_completions.push((q, rid, Completion::Failed));
                     }
@@ -2554,7 +2526,7 @@ impl Driver {
                 assert_eq!(removed.len(), 1);
                 let t = removed[0];
                 let tkey = tla_task_key(t);
-                let (q, rid, evicted) = self
+                let (q, rid, _) = self
                     .active_tasks
                     .remove(&tkey)
                     .unwrap_or_else(|| panic!("missing active replicate task at step {step_idx}"));
@@ -2579,14 +2551,11 @@ impl Driver {
                     let still_held = prev.get("ostate").tla_fn_get(o).as_str() == "live"
                         && prev.get("table").tla_fn_get(o).tla_fn_get(p).get("u").as_str() == u;
                     if ok && still_held {
-                        let (rr, ru) = self.tla_unit_to_rust[u];
+                        let page = self.page_of(u);
                         self.exp_completions.push((
                             q,
                             rid,
-                            Completion::Replicated {
-                                runs: vec![(rr, ru, 1)],
-                                evicted,
-                            },
+                            Completion::Replicated { pages: vec![page] },
                         ));
                     } else {
                         self.exp_completions.push((q, rid, Completion::Failed));
@@ -2611,134 +2580,66 @@ impl Driver {
                 self.drain_outputs();
             }
 
-            "SimShrink" => {
-                let u_tla = args[0].as_str();
-                let (reg, rust_u) = self.tla_unit_to_rust[u_tla];
-                let open_ep = self
-                    .cfg
-                    .epochs
-                    .iter()
-                    .find(|ep| self.pool.has_session(self.epoch_to_client[*ep]))
-                    .cloned()
-                    .expect("no open session for SimShrink");
-                let q = self.queue_of_epoch(&open_ep);
-                let prev_units = self.pool.region_units(reg);
-                let target = prev_units - 1;
-
-                // Determine if another unit in `reg` is held (not free) at index > rust_u.
-                // If `rust_u == 0` and `prev_units == 2` and unit 1 is NOT free, `Resize(reg, 1)`
-                // has `tail_of(1) == 1` and would not shrink unit 0; `Resize(reg, 0)` with Victims
-                // cleared shrinks free unit 0 while keeping held unit 1 intact!
-                let prev_free = tla_free_set(prev);
-                let unit1_held = prev_units == 2
-                    && rust_u == 0
-                    && self
-                        .rust_unit_to_tla
-                        .get(&(reg, 1))
-                        .is_some_and(|t1| !prev_free.contains(t1));
-
-                let mut cleared_victims = false;
-                if unit1_held {
-                    let vrid = self.alloc_req(q);
-                    self.pool.take(
-                        q,
-                        vrid,
-                        Request::Victims {
-                            region: reg,
-                            keys: Vec::new(),
-                        },
-                    );
-                    self.drain_outputs();
-                    self.exp_completions.push((q, vrid, Completion::Done));
-                    cleared_victims = true;
-                }
-
-                let rid = self.alloc_req(q);
-                let req_units = if unit1_held { 0 } else { target };
-                self.pool.take(
-                    q,
-                    rid,
-                    Request::Resize {
-                        region: reg,
-                        units: req_units,
-                    },
-                );
-                self.drain_outputs();
-                let new_units = self.pool.region_units(reg);
-                assert_eq!(new_units, target, "step {step_idx} SimShrink({u_tla}): units {new_units} != {target}");
-                self.exp_completions.push((
-                    q,
-                    rid,
-                    Completion::Resized {
-                        units: target,
-                        evicted: Vec::new(),
-                    },
-                ));
-
-                if cleared_victims {
-                    let vrid = self.alloc_req(q);
-                    let all_keys: Vec<Key> = self.cfg.keys.iter().map(|k| key_for_tla(k)).collect();
-                    self.pool.take(
-                        q,
-                        vrid,
-                        Request::Victims {
-                            region: reg,
-                            keys: all_keys,
-                        },
-                    );
-                    self.drain_outputs();
-                    self.exp_completions.push((q, vrid, Completion::Done));
-                }
-
-                // If both unit 0 and unit 1 were free and Rust shrunk unit 1 while TLC shrunk u_tla
-                // (mapped to unit 0), align the unit bijection!
-                if !unit1_held && prev_units == 2 && rust_u == 0 {
-                    self.align_unit(prev, u_tla, reg, 1, true);
-                }
-            }
-
-            "SimGrow" => {
+            "SimShrink" | "SimGrow" => {
+                // `Resize` of the unit's region by one unit, taken from its end or given from
+                // its lowest outside unit (the simulation's guards): an arena's by the queue pair
+                // that holds its lease, a region of units' by any open session's.
                 let u_tla = args[0].as_str();
                 let (reg, _) = self.tla_unit_to_rust[u_tla];
-                let open_ep = self
-                    .cfg
-                    .epochs
-                    .iter()
-                    .find(|ep| self.pool.has_session(self.epoch_to_client[*ep]))
-                    .cloned()
-                    .expect("no open session for SimGrow");
-                let q = self.queue_of_epoch(&open_ep);
+                let is_kv = self.cfg.kv_regions.iter().any(|kr| kr.region_id == reg);
+                let q = self.resize_queue(reg);
                 let prev_units = self.pool.region_units(reg);
-                let target = prev_units + 1;
-
-                // Record free units in `reg` before grow to detect which exact unit Rust added.
+                let target = if act == "SimShrink" { prev_units - 1 } else { prev_units + 1 };
                 let free_before = self.rust_free_units_in(reg);
+                // A region of units shrinks by every free unit at or past the end it is resized
+                // to: resized to just past its second highest free unit, its highest free unit
+                // leaves alone, whose name the model's unit takes (free units are
+                // interchangeable). An arena shrinks at its end.
+                let stated = if act == "SimShrink" && !is_kv {
+                    let mut free = free_before.iter().rev();
+                    let highest = *free.next().expect("a free unit to shrink");
+                    let end = free.next().map_or(0, |second| second + 1);
+                    assert!(end < prev_units, "step {step_idx} {act}({u_tla}): no end leaves one unit");
+                    self.align_unit(prev, u_tla, reg, highest, true);
+                    end
+                } else {
+                    target
+                };
 
                 let rid = self.alloc_req(q);
                 self.pool.take(
                     q,
                     rid,
                     Request::Resize {
-                        region: reg,
-                        units: target,
+                        arena: u32::from(reg),
+                        bytes: u64::from(stated) * UNIT_BYTES,
                     },
                 );
                 self.drain_outputs();
                 let new_units = self.pool.region_units(reg);
-                assert_eq!(new_units, target, "step {step_idx} SimGrow({u_tla}): units {new_units} != {target}");
+                assert_eq!(new_units, target, "step {step_idx} {act}({u_tla}): units {new_units} != {target}");
                 self.exp_completions.push((
                     q,
                     rid,
                     Completion::Resized {
-                        units: target,
-                        evicted: Vec::new(),
+                        bytes: u64::from(target) * UNIT_BYTES,
                     },
                 ));
 
                 let free_after = self.rust_free_units_in(reg);
-                let added_units: Vec<u32> = free_after.difference(&free_before).copied().collect();
-                assert_eq!(added_units.len(), 1, "SimGrow must add exactly 1 free unit");
-                self.align_unit(prev, u_tla, reg, added_units[0], false);
+                let changed: Vec<u32> = if act == "SimShrink" {
+                    free_before.difference(&free_after).copied().collect()
+                } else {
+                    free_after.difference(&free_before).copied().collect()
+                };
+                assert_eq!(changed.len(), 1, "step {step_idx} {act}({u_tla}) must change exactly 1 free unit");
+                if is_kv || act == "SimShrink" {
+                    // A KV unit is a place of the arena, which its offset names; a shrunk unit
+                    // was named above.
+                    assert_eq!(self.tla_unit_to_rust[u_tla], (reg, changed[0]), "step {step_idx} {act}({u_tla})");
+                } else {
+                    self.align_unit(prev, u_tla, reg, changed[0], false);
+                }
             }
 
             "SimPrefetch" => {
@@ -2835,10 +2736,7 @@ impl Driver {
 
                 self.exp_stopped.push((q, rid));
                 let comp = match t.get("kind").as_str() {
-                    "prefetch" => Completion::Prefetched {
-                        found: 0,
-                        evicted: Vec::new(),
-                    },
+                    "prefetch" => Completion::Prefetched { found: 0 },
                     "put" => Completion::Stored { keys: Vec::new() },
                     other => panic!("unexpected deadline task kind {other}"),
                 };
@@ -2864,10 +2762,7 @@ impl Driver {
                     self.exp_completions.push((
                         q,
                         rid,
-                        Completion::Prefetched {
-                            found: 1,
-                            evicted: Vec::new(),
-                        },
+                        Completion::Prefetched { found: 1 },
                     ));
                 } else {
                     self.pool.ended((q, rid), false);
@@ -2876,10 +2771,7 @@ impl Driver {
                         self.exp_completions.push((
                             q,
                             rid,
-                            Completion::Prefetched {
-                                found: 0,
-                                evicted: Vec::new(),
-                            },
+                            Completion::Prefetched { found: 0 },
                         ));
                     }
                 }
@@ -2962,6 +2854,7 @@ impl Driver {
                 self.pool.close(client);
                 self.names.update(&self.pool.open_sessions());
                 self.drain_outputs();
+                self.promote_lessees(client);
             }
 
             other => panic!("unhandled TLC action {other} at step {step_idx}"),
@@ -3653,6 +3546,8 @@ fn main() {
 
     let mut total_steps: usize = 0;
     let mut actions_seen: BTreeSet<String> = BTreeSet::new();
+    // Traces whose comparison ends at a step the pool's interface cannot be offered.
+    let mut ended_early: usize = 0;
 
     for (ti, tr) in traces.iter().enumerate() {
         let steps = tr.as_arr();
@@ -3665,6 +3560,16 @@ fn main() {
             let prev = steps[si - 1].get("state");
             let post = steps[si].get("state");
 
+            if std::env::var_os("BP_TRACE").is_some() {
+                eprintln!("trace {ti} step {si}: {act} {args:?}");
+            }
+            // The model's control plane evicts at any time, the pool only on a request of an
+            // open session's queue pair: once every session is closed, an eviction has no
+            // counterpart, and the trace is compared up to the state before it.
+            if act == "SimEvict" && !drv.any_session_open() {
+                ended_early += 1;
+                break;
+            }
             drv.run_step(si, act, args, prev, post);
             actions_seen.insert(act.to_owned());
             total_steps += 1;
@@ -3690,7 +3595,7 @@ fn main() {
 
     let act_list: Vec<&str> = actions_seen.iter().map(String::as_str).collect();
     println!(
-        "ok    tlc->rust buffer-pool {cfg_name}: {} traces, {total_steps} steps, {} actions ({}), 0 mismatches",
+        "ok    tlc->rust buffer-pool {cfg_name}: {} traces ({ended_early} ended at an eviction with no session open), {total_steps} steps, {} actions ({}), 0 mismatches",
         traces.len(),
         act_list.len(),
         act_list.join(",")
@@ -3698,6 +3603,15 @@ fn main() {
 }
 
 impl Driver {
+    /// Whether a session of any epoch of the configuration is open, so that a request can be
+    /// issued on its queue pair.
+    fn any_session_open(&self) -> bool {
+        self.cfg
+            .epochs
+            .iter()
+            .any(|ep| self.pool.has_session(self.epoch_to_client[ep]))
+    }
+
     fn has_tla_due_or_sweep(&self, st: &JVal) -> bool {
         for d in st.get("deferred").as_tla_set() {
             if tla_after_reached(st, d.get("after"), &self.cfg.groups) {
