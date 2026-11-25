@@ -154,6 +154,15 @@ pub const CONNECTIONS: u32 = 26;
 /// flight.
 pub const UPDATE_TAGS: u32 = 27;
 
+// NAME-PENDING: `MEDIA_REQUESTS`.
+/// The version of the engine interface in which a request may be a media generation request
+/// (`Request::media`, `MediaRequest`): the record a model's processor lowered from a video
+/// request, its conditions' containers carried with its `Submit` as descriptors (one host) or
+/// `condition_part`s (another host), in condition order. The leader daemon submits a media
+/// request only to an engine whose connection agreed on this version; an engine of an earlier one
+/// answers every video request `501`.
+pub const MEDIA_REQUESTS: u32 = 28;
+
 // NAME-PENDING: `METRICS`.
 /// The version of the engine interface in which the daemon hands a `HandleBytes` no rows of its
 /// observation store and reads none of its request: the handler of every request reads what it

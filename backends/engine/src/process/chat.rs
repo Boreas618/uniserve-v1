@@ -373,6 +373,12 @@ impl ChatEngine {
     pub(super) fn generation_config(&self) -> &[u8] {
         &self.generation_config
     }
+    /// The checkpoint's model processors, which lower video requests too
+    /// (`process::video::lower`), and the longest prompt the deployment admits.
+    pub(super) fn media(&self) -> (&Processors, u32) {
+        (&self.processors, self.max_model_len)
+    }
+
     /// Validates that any processor registered in `(builtins, package)` for this checkpoint opens
     /// cleanly (used before installing a program swap).
     pub(super) fn check_processor(

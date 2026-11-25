@@ -454,6 +454,8 @@ pub(crate) struct Overwritten {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Record {
     pub(crate) extra: HashMap<String, String>,
+    /// The record of a media request (`Request::media`); `None` for a token request.
+    pub(crate) media: Option<Arc<evoserve::request::Media>>,
     pub(crate) generated: u64,
     pub(crate) pending: u64,
     pub(crate) prompt: u64,

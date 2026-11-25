@@ -177,14 +177,21 @@ impl MainProcess {
         submit: wire::Submit,
         media: Vec<Arc<MappedMedia>>,
     ) {
-        let _ = media;
+        let mut media = media.into_iter();
         for request in submit.requests {
+            // Each media request takes as many media as it states conditions, in order; what
+            // is left over or missing is the request's to refuse at admission.
+            let conditions = match &request.kind {
+                Some(wire::request::Kind::Media(media)) => media.conditions.len(),
+                _ => 0,
+            };
+            let taken: Vec<Arc<MappedMedia>> = media.by_ref().take(conditions).collect();
             // A request that arrives while others wait at the gate waits behind them, so the
             // gate releases in arrival order.
             if self.paused && self.lifecycle == Lifecycle::Serving {
-                self.held.push_back((front, request, Vec::new()));
+                self.held.push_back((front, request, taken));
             } else {
-                self.admit(front, request, Vec::new());
+                self.admit(front, request, taken);
             }
         }
     }
@@ -230,18 +237,22 @@ impl MainProcess {
                 return self.reject(front, id, RejectionKind::Invalid, error.to_string());
             }
         };
-        if !media.is_empty() {
+        // A media request carries its conditions' containers, one per condition in order; a token
+        // request carries none.
+        if media.len() != input.conditions() {
             let message = format!(
-                "request {id} came with {} unexpected trailing media attachments",
+                "request {id} states {} conditions and came with {} media",
+                input.conditions(),
                 media.len()
             );
             return self.reject(front, id, RejectionKind::Invalid, message);
         }
 
-        let proto::request::Request::Generation(generation) = &mut input;
         // An adapter's tensors load into their slot, and no kernel package of this epoch
         // computes with an adapter: the base model's text would stand in for another model's.
-        if generation.adapter != 0 {
+        if let proto::request::Request::Generation(generation) = &input
+            && generation.adapter != 0
+        {
             let message = format!(
                 "the adapter in slot {} is loaded, and no kernel package of this epoch \
                  computes with an adapter",
@@ -251,13 +262,13 @@ impl MainProcess {
         }
         // From a promotion with `recompute` on, a request carried from another epoch
         // computes its state again from its tokens: it reads no block under its keys.
-        let carried = generation
-            .cache
+        let carried = input
+            .cache()
             .resume
             .as_ref()
             .is_some_and(|resume| resume.epoch != self.launch.epoch);
         if self.recompute && carried {
-            generation.cache.read = false;
+            input.cache_mut().read = false;
         }
 
         let window = self.windows[front];
@@ -275,8 +286,7 @@ impl MainProcess {
         };
         // The engine's identity of the request, which its scheduler and caches know it by.
         let engine = RequestId(self.next_request.fetch_add(1, Ordering::Relaxed));
-        let proto::request::Request::Generation(generation) = &mut input;
-        generation.request_id = engine;
+        input.set_request_id(engine);
         // The request's hand-over to its scheduler, which ends as the scheduler takes it.
         let trace = input.trace();
         if trace != 0 {

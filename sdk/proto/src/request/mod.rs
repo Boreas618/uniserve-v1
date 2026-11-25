@@ -39,8 +39,10 @@ pub use values::{ImageEncoder, RequestId, TokenLogprob};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Request {
-    /// Model computation request (text, multimodal, or diffusion via `Model::next` / `forward`).
+    /// A token generation request: text, or text with input images.
     Generation(Box<GenerationRequest>),
+    /// A media generation request: a video and its soundtrack, from a prompt and conditions.
+    Media(Box<MediaRequest>),
 }
 
 impl From<GenerationRequest> for Request {
@@ -50,11 +52,19 @@ impl From<GenerationRequest> for Request {
     }
 }
 
+impl From<MediaRequest> for Request {
+    /// Wraps a media request in the shared request enum.
+    fn from(request: MediaRequest) -> Self {
+        Self::Media(Box::new(request))
+    }
+}
+
 impl Request {
     /// Returns the request's trace id, which its spans name; zero for a request nothing traces.
     pub fn trace(&self) -> u64 {
         match self {
             Self::Generation(request) => request.trace,
+            Self::Media(request) => request.trace,
         }
     }
 
@@ -62,6 +72,15 @@ impl Request {
     pub fn request_id(&self) -> RequestId {
         match self {
             Self::Generation(request) => request.request_id,
+            Self::Media(request) => request.request_id,
+        }
+    }
+
+    /// Sets the request identifier, which the engine that admits a request gives it.
+    pub fn set_request_id(&mut self, id: RequestId) {
+        match self {
+            Self::Generation(request) => request.request_id = id,
+            Self::Media(request) => request.request_id = id,
         }
     }
 
@@ -69,6 +88,33 @@ impl Request {
     pub fn priority(&self) -> i32 {
         match self {
             Self::Generation(request) => request.priority,
+            Self::Media(request) => request.priority,
+        }
+    }
+
+    /// The request's cache policy: its partition, and what a continuation's previous life
+    /// computed.
+    pub fn cache(&self) -> &CachePolicy {
+        match self {
+            Self::Generation(request) => &request.cache,
+            Self::Media(request) => &request.cache,
+        }
+    }
+
+    /// The request's cache policy, to change.
+    pub fn cache_mut(&mut self) -> &mut CachePolicy {
+        match self {
+            Self::Generation(request) => &mut request.cache,
+            Self::Media(request) => &mut request.cache,
+        }
+    }
+
+    /// The conditions whose containers travel with the request, in condition order: none for a
+    /// token request.
+    pub fn conditions(&self) -> usize {
+        match self {
+            Self::Generation(_) => 0,
+            Self::Media(request) => request.media.conditions.len(),
         }
     }
 }

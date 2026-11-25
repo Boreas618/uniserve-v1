@@ -288,6 +288,8 @@ message Request {
   int32 priority = 2;
   oneof kind {
     GenerationRequest generation = 3;
+    // A media generation request (interface `MEDIA_REQUESTS`).
+    MediaRequest media = 7;
   }
   // The engine's scheduler that serves the request, by its index: the one
   // the leader's routing program chose among the deployment's replicas. Absent,
@@ -633,6 +635,9 @@ message ComputeTask {
   // dials `reply_to.address` (an entry of `server_config.egress`), writes `reply_to.preamble`
   // and then every formatted response there, and closes it once the response finished.
   optional ReplyTo reply_to = 9;
+  // A media request's conditions' containers, in condition order (`MEDIA_REQUESTS`): the daemon
+  // submits them with the request (`Submit`'s descriptors or `condition_part`s).
+  repeated bytes conditions = 10;
 }
 
 // Where a response is delivered: an address the daemon dials, and the bytes it writes there
