@@ -239,11 +239,13 @@ impl Sessions {
     ///
     /// The pages of each pair of regions are copied by what the importer's ranks state of them.
     /// An attention class its layout states is resharded by heads between the two layouts
-    /// ([`handoff::spans`]), over the whole units its pages cover. A class it does not state (a
-    /// page of an arena region, which no unit layout describes: an attention block's plane or a
-    /// recurrent state's checkpoint) is copied byte for byte from the lender's rank of the same
-    /// part, which holds the same partition of it when the two replicas share their layout;
-    /// another count of ranks, or pages of other sizes, refuse the import.
+    /// ([`handoff::spans`]), over the whole units its pages cover. A class it does not state is
+    /// copied from the lender's rank of the same part, which holds the same partition of it when
+    /// the two replicas share their layout: byte for byte in a region whose ranks hold one field
+    /// (a page of an arena region, which no unit layout describes: an attention block's plane or
+    /// a recurrent state's page), and unit by unit, every field, in one whose units hold several
+    /// (a recurrent state's block beside pages a unit layout states); another count of ranks, or
+    /// pages of other sizes, refuse the import.
     fn import_tasks(
         &self,
         session: &Session,
@@ -305,17 +307,35 @@ impl Sessions {
                     storage::runtime::transport_from_code(work.transport),
                 )?);
             }
-            let whole: Vec<(&[NamedPage], &[NamedPage])> = whole
-                .iter()
-                .map(|(_, source, destination, _)| (source.as_slice(), destination.as_slice()))
-                .collect();
-            if !whole.is_empty() {
-                placed.extend(page_spans(
-                    from_ranks,
-                    &to_ranks,
-                    &whole,
-                    storage::runtime::transport_from_code(work.transport),
-                )?);
+            // A region whose ranks hold one field (an arena) copies its pages byte for byte; one
+            // whose units hold several fields copies a page's whole units field by field.
+            let fielded = from_ranks
+                .values()
+                .chain(to_ranks.values())
+                .any(|rank| sole_field(rank).is_err());
+            let transport = storage::runtime::transport_from_code(work.transport);
+            if fielded {
+                for (class, _, destination, source) in whole {
+                    let source = source.as_deref().ok_or_else(|| {
+                        format!("a page of class {class} of the lend covers no whole units")
+                    })?;
+                    let destination = self.runs(&session.0, destination)?;
+                    placed.extend(unit_spans(
+                        from_ranks,
+                        &to_ranks,
+                        source,
+                        &destination,
+                        transport,
+                    )?);
+                }
+            } else {
+                let whole: Vec<(&[NamedPage], &[NamedPage])> = whole
+                    .iter()
+                    .map(|(_, source, destination, _)| (source.as_slice(), destination.as_slice()))
+                    .collect();
+                if !whole.is_empty() {
+                    placed.extend(page_spans(from_ranks, &to_ranks, &whole, transport)?);
+                }
             }
         }
 
@@ -508,6 +528,74 @@ fn page_spans(
         }
     }
     Ok(handoff::merge(placed))
+}
+
+/// The spans that copy one page of whole units whose class the importer's layout does not
+/// state, in a region whose units hold several fields (a recurrent state's block beside pages a
+/// unit layout states), unit by unit: from each of the lender's ranks `from` to the importer's
+/// rank of the same part in `to`, every field of the page's units `source` into `destination`,
+/// byte for byte, each end of another host reached over `transport`. Both sides must have the
+/// same parts and hold the page in the same number of units.
+fn unit_spans(
+    from: &BTreeMap<u32, Rank>,
+    to: &BTreeMap<u32, Rank>,
+    source: &[NamedRun],
+    destination: &[NamedRun],
+    transport: Transport,
+) -> std::result::Result<Vec<Span>, String> {
+    if from.keys().ne(to.keys()) {
+        return Err(format!(
+            "the lender holds a recurrent state over {} ranks and the importer over {}",
+            from.len(),
+            to.len()
+        ));
+    }
+    let (source, destination) = (units(source), units(destination));
+    if source.len() != destination.len() {
+        return Err(format!(
+            "a page of {} units would fill one of {}",
+            source.len(),
+            destination.len()
+        ));
+    }
+    // Coalesce adjacent `(source, destination)` unit pairs so contiguous state blocks emit one
+    // stretch per segment instead of one span per unit, and index each rank's runs once.
+    let mut pairs: Vec<(u32, u32, u32)> = Vec::new();
+    for (&read, &write) in source.iter().zip(&destination) {
+        match pairs.last_mut() {
+            Some((from_first, to_first, count))
+                if *from_first + *count == read && *to_first + *count == write =>
+            {
+                *count += 1;
+            }
+            _ => pairs.push((read, write, 1)),
+        }
+    }
+
+    let mut placed = Vec::new();
+    for (part, to_rank) in to {
+        let from_rank = &from[part];
+        let from_runs = handoff::RunIndex::new(&from_rank.runs);
+        let to_runs = handoff::RunIndex::new(&to_rank.runs);
+        for &(read, write, count) in &pairs {
+            for span in super::spans_indexed(&from_runs, &to_runs, (read, write), count)? {
+                placed.push(Span {
+                    source: handoff::region_at(
+                        from_rank.endpoint.as_deref(),
+                        span.source,
+                        transport,
+                    ),
+                    destination: handoff::region_at(
+                        to_rank.endpoint.as_deref(),
+                        span.destination,
+                        transport,
+                    ),
+                    ..span
+                });
+            }
+        }
+    }
+    Ok(placed)
 }
 
 /// The one field a rank's units of an arena region hold, which its pages lie in.

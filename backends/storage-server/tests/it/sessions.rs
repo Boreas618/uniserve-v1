@@ -1127,8 +1127,15 @@ fn an_import_copies_a_lent_recurrent_state_block_unit_by_unit() {
             .collect()
     };
     let pages: Vec<u32> = units(KV).into_iter().map(unit).collect();
-    let [state] = units(STATE)[..] else {
-        panic!("a state block is one page");
+    // The state's live page, at position 0 (the grow also places the checkpoints of the block
+    // boundaries it crosses, which the import does not bring).
+    let [state] = placed
+        .iter()
+        .filter(|(of, at, _)| *of == STATE && *at == 0)
+        .flat_map(|(.., pages)| pages)
+        .collect::<Vec<&Page>>()[..]
+    else {
+        panic!("the state's live page is one page");
     };
     let (first, count) = (unit(state), u32::try_from(state.bytes / PART).unwrap());
     assert_eq!(count, STATE_UNITS);
