@@ -635,10 +635,13 @@ impl RequestEvents {
                 // token) hands its KV off as a new request does when its route names a decode
                 // replica; a continuation carrying tokens or a lend is generated where admitted.
                 let transfer = target.decode.is_some();
-                let Request::Generation(record) = request;
-                record.transfer = transfer;
-                let Request::Generation(submitted) = &mut continuation;
-                submitted.transfer = transfer;
+                // A media request is never a handoff's: it carries no KV to hand off.
+                if let Request::Generation(record) = request {
+                    record.transfer = transfer;
+                }
+                if let Request::Generation(submitted) = &mut continuation {
+                    submitted.transfer = transfer;
+                }
                 *hold = Arc::clone(&target.first.hold);
                 self.decode = target.decode;
                 let (client, _) =
