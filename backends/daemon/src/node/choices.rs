@@ -299,7 +299,7 @@ mod tests {
     async fn every_choice_delivers_its_events_until_each_ends() {
         let hold = Arc::new(RequestHold::new());
         hold.set_target(HoldTarget::Engine(generating()));
-        let migrator = Migrator::new(Arc::clone(&hold), 0);
+        let migrator = Migrator::new(Arc::clone(&hold), 0, std::sync::Weak::new());
 
         let mut streams = Vec::new();
         for tokens in [3, 5, 1] {
@@ -329,7 +329,7 @@ mod tests {
 
         let hold = Arc::new(RequestHold::new());
         hold.set_target(HoldTarget::Engine(generating()));
-        let migrator = Migrator::new(Arc::clone(&hold), 0);
+        let migrator = Migrator::new(Arc::clone(&hold), 0, std::sync::Weak::new());
         let recorder = Recorder::new(
             Store::new(Arc::new(System), Retention::default()).unwrap(),
             4,
@@ -462,7 +462,7 @@ mod tests {
             _ => Vec::new(),
         });
         hold.set_target(HoldTarget::Engine(Arc::new(draining)));
-        let migrator = Migrator::new(Arc::clone(&hold), 0);
+        let migrator = Migrator::new(Arc::clone(&hold), 0, std::sync::Weak::new());
         let (migrating, _) = migrator.submit(request(4), None, None).await.unwrap();
         let (staying, _) = migrator.submit(request(2), None, None).await.unwrap();
         hold.set_target(HoldTarget::Engine(generating()));
