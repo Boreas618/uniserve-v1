@@ -53,10 +53,20 @@ pub(super) enum Operation {
     Learn,
     /// The step's decision, the schedule's `pick` included.
     Decide,
+    /// A running request gave up its positions.
+    Preempt,
+    /// A preempted request was admitted again.
+    Resume,
+    /// The scheduler began draining, or admits again.
+    Drain,
+    /// A request moved to another group.
+    Move,
+    /// The identities of the shared blocks a move copied.
+    Migrated,
 }
 
 impl Operation {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 14] = [
         Self::Arrive,
         Self::Cancel,
         Self::Tick,
@@ -66,6 +76,11 @@ impl Operation {
         Self::Finish,
         Self::Learn,
         Self::Decide,
+        Self::Preempt,
+        Self::Resume,
+        Self::Drain,
+        Self::Move,
+        Self::Migrated,
     ];
 
     fn name(self) -> &'static str {
@@ -79,6 +94,11 @@ impl Operation {
             Self::Finish => "finish",
             Self::Learn => "learn",
             Self::Decide => "decide",
+            Self::Preempt => "preempt",
+            Self::Resume => "resume",
+            Self::Drain => "drain",
+            Self::Move => "move",
+            Self::Migrated => "migrated",
         }
     }
 }
