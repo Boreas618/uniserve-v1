@@ -123,18 +123,23 @@ impl Kernel<GatedDeltaRule> for ChunkedGatedDelta {
             )));
         }
 
+        // The field's view of the arena, which the program addresses by the pages' byte offsets.
         let field = context::field(present, layer, MATRICES)?;
-        let requests = field.blocks.len();
-        // A block's state starts `frame_elements` elements after the previous block's.
-        let block_stride = field.frames.width();
+        let requests = field.pages.len();
 
         let dtype = query.dtype();
         let element = pointer(dtype)?;
+        // The span and checkpoint columns are u32, the page columns u64 byte offsets that the
+        // program reads as `int64` (`context::Field`).
         let column = Value::Type {
             name: "*i32",
             aligned: false,
         };
-        let constants: [Constant; 27] = [
+        let pages = Value::Type {
+            name: "*i64",
+            aligned: false,
+        };
+        let constants: [Constant; 26] = [
             ("query_ptr", element.clone()),
             ("key_ptr", element.clone()),
             ("value_ptr", element.clone()),
@@ -144,15 +149,14 @@ impl Kernel<GatedDeltaRule> for ChunkedGatedDelta {
             ("dt_bias_ptr", pointer(dt_bias.dtype())?),
             ("offsets_ptr", column.clone()),
             ("lengths_ptr", column.clone()),
-            ("blocks_ptr", column.clone()),
-            ("checkpoints_ptr", column.clone()),
-            ("checkpoint_blocks_ptr", column),
+            ("pages_ptr", pages.clone()),
+            ("checkpoints_ptr", column),
+            ("checkpoint_pages_ptr", pages),
             ("state_ptr", pointer(DType::F32)?),
             ("out_ptr", element),
             ("row_stride", INTEGER),
             ("value_stride", INTEGER),
             ("gate_stride", INTEGER),
-            ("block_stride", INTEGER),
             (
                 "scale",
                 Value::Type {
@@ -171,7 +175,7 @@ impl Kernel<GatedDeltaRule> for ChunkedGatedDelta {
         ];
         let module = compute::module(SOURCE, &constants)?;
 
-        let mut frames: Tensor = field.frames;
+        let mut arena: Tensor = field.arena;
         compute::launch(
             &module,
             Grid {
@@ -187,15 +191,14 @@ impl Kernel<GatedDeltaRule> for ChunkedGatedDelta {
                 Arg::Read(dt_bias),
                 Arg::Read(&field.offsets),
                 Arg::Read(&field.lengths),
-                Arg::Read(&field.blocks),
+                Arg::Read(&field.pages),
                 Arg::Read(&field.checkpoints),
-                Arg::Read(&field.checkpoint_blocks),
-                Arg::Write(&mut frames),
+                Arg::Read(&field.checkpoint_pages),
+                Arg::Write(&mut arena),
                 Arg::Write(out),
                 Arg::from(key_heads * key_dim),
                 Arg::from(value_heads * value_dim),
                 Arg::from(value_heads),
-                Arg::from(block_stride),
                 Arg::from((key_dim as f32).sqrt().recip()),
             ],
         )

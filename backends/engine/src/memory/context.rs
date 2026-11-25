@@ -263,6 +263,25 @@ pub fn state_layers(contexts: &[ContextLayout]) -> Vec<Vec<StateField>> {
         .collect()
 }
 
+/// The row of a page column (`nn::TokenBatch::state_pages`) that addresses field `field` of state
+/// layer `layer`, where `fields` yields the count of fields of each state layer in
+/// [`state_layers`]' order: a page column holds one row a layer field, every field of every
+/// state layer in turn. `None` for a layer or field the layers do not hold.
+pub fn page_row(
+    fields: impl IntoIterator<Item = usize>,
+    layer: usize,
+    field: usize,
+) -> Option<usize> {
+    let mut before = 0;
+    for (at, count) in fields.into_iter().enumerate() {
+        if at == layer {
+            return (field < count).then_some(before + field);
+        }
+        before += count;
+    }
+    None
+}
+
 /// Whether `contexts` declares any content-keyed context.
 pub fn has_content(contexts: &[ContextLayout]) -> bool {
     contexts.iter().any(ContextLayout::is_content)

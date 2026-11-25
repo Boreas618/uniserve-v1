@@ -323,17 +323,33 @@ impl Context {
     }
 }
 
+/// The byte alignment of every page of an overwritten context's field in the device arena
+/// ([`Field::pages`]): a multiple of every element size, and of the widest vector access a kernel
+/// makes into a state.
+pub const PAGE_ALIGN: usize = 256;
+
+/// The value of a page column ([`Field::pages`]) that names no page: `u64::MAX`, which a kernel
+/// reading the column as `int64` sees as −1.
+pub const NO_PAGE: u64 = u64::MAX;
+
 /// What a kernel of an operator over an overwritten context reads and writes of one layer in a
 /// step: the batch's requests, and the field of the layer the operator keeps.
 ///
-/// A request's state is a block of the field's view of the pool: block `b`'s state starts at
-/// element `b · frame_elements` of `frames`. A request's new tokens are the first `queries[r]`
-/// of its span `offsets[r] .. offsets[r + 1]` of the step, at the positions `lengths[r] −
-/// queries[r] .. lengths[r]`; one that starts at position zero begins from a zero state, any
-/// other from its
-/// block's, which keeps the state after its last token. When `checkpoints[r]` names a position
-/// past the start and up to the end, the state after the token before it also goes into block
-/// `checkpoint_blocks[r]`. A request whose block is `u32::MAX` is padding.
+/// A request's state is one page of the device arena: the page at byte offset `pages[r]` holds
+/// it, from element `pages[r] / element_size` of `arena`, the field's element-type view of the
+/// whole arena, laid out as the field's extents state (heads, key and value widths, a
+/// convolution's window). Every page offset is a multiple of [`PAGE_ALIGN`] bytes, so it divides
+/// by any element size exactly. A request's new tokens are the first `queries[r]` of its span
+/// `offsets[r] .. offsets[r + 1]` of the step, at the positions `lengths[r] − queries[r] ..
+/// lengths[r]`; one that starts at position zero begins from a zero state, any other from its
+/// page's, which keeps the state after its last token. When `checkpoints[r]` names a position
+/// past the start and up to the end, the state after the token before it also goes into the
+/// page at `checkpoint_pages[r]`.
+///
+/// The page columns hold each page's byte offset as a `u64`, all ones ([`NO_PAGE`]) for none. Their
+/// element type is [`DType::I64`], the boundary's 64-bit integer, whose elements carry the
+/// offsets bit for bit: a kernel reads an offset as an `int64`, and a negative one is no page. A
+/// request whose page is none is padding, whose state the kernel neither reads nor writes.
 #[derive(Debug)]
 pub struct Field {
     /// `[requests + 1]` u32: where each request's span of tokens begins in the step, the total
@@ -344,20 +360,23 @@ pub struct Field {
     /// `[requests]` u32: the tokens each request advances by in this step, the first of its
     /// span; zero for a request of no tokens.
     pub queries: Tensor,
-    /// `[requests]` u32: each request's block.
-    pub blocks: Tensor,
+    /// `[requests]` page column: the byte offset in the arena of each request's page of this
+    /// layer's field, [`NO_PAGE`] for a padding request.
+    pub pages: Tensor,
     /// `[requests]` u32: the position each request keeps a checkpoint at, zero for none.
     pub checkpoints: Tensor,
-    /// `[requests]` u32: the block each request's checkpoint goes into.
-    pub checkpoint_blocks: Tensor,
-    /// `[frames, frame_elements]`: the field's view of the pool, which the kernel writes in
-    /// place.
-    pub frames: Tensor,
-    /// `[tokens]` u32, bound only in a step that keeps a state after each token (a speculative
-    /// verification): the block that receives the state after token `t`, so the base can keep
-    /// the state after the last accepted token whatever the acceptance. A kernel that reads the
-    /// field once per request cannot serve such a step and refuses it.
-    pub token_blocks: Tensor,
+    /// `[requests]` page column: the byte offset of the page the checkpoint at `checkpoints[r]`
+    /// goes into, [`NO_PAGE`] where `checkpoints[r]` is zero.
+    pub checkpoint_pages: Tensor,
+    /// `[arena_bytes / element_size]`: the field's element-type view of the whole device arena,
+    /// which the kernel writes in place, at the pages the step's columns name and nowhere else.
+    pub arena: Tensor,
+    /// `[tokens]` page column, bound only in a step that keeps a state after each token (a
+    /// speculative verification): the byte offset of the page that receives the state after
+    /// token `t`, [`NO_PAGE`] for none, so the base can keep the state after the last accepted
+    /// token whatever the acceptance. A kernel that reads the field once per request cannot
+    /// serve such a step and refuses it.
+    pub token_pages: Tensor,
     /// The positions one page of the context holds: every checkpoint lies at a multiple of it,
     /// so a kernel that advances in chunks of `c` positions keeps checkpoints at chunk ends only
     /// when `c` divides it.
@@ -390,11 +409,11 @@ pub fn field(present: &Tensor, layer: usize, name: &str) -> Result<Field> {
     let [
         offsets,
         lengths,
-        blocks,
+        pages,
         checkpoints,
-        checkpoint_blocks,
-        frames,
-        token_blocks,
+        checkpoint_pages,
+        arena,
+        token_pages,
         queries,
     ] = handles.try_into().map_err(|handles: Vec<u32>| {
         crate::Error::new(format!(
@@ -407,15 +426,15 @@ pub fn field(present: &Tensor, layer: usize, name: &str) -> Result<Field> {
         offsets: Tensor::from_handle(offsets),
         lengths: Tensor::from_handle(lengths),
         queries: Tensor::from_handle(queries),
-        blocks: Tensor::from_handle(blocks),
+        pages: Tensor::from_handle(pages),
         checkpoints: Tensor::from_handle(checkpoints),
-        checkpoint_blocks: Tensor::from_handle(checkpoint_blocks),
-        frames: Tensor::from_handle(frames),
+        checkpoint_pages: Tensor::from_handle(checkpoint_pages),
+        arena: Tensor::from_handle(arena),
         // Handle zero is the unbound tensor: the step keeps no state after each token.
-        token_blocks: if token_blocks == 0 {
+        token_pages: if token_pages == 0 {
             Tensor::unbound()
         } else {
-            Tensor::from_handle(token_blocks)
+            Tensor::from_handle(token_pages)
         },
         page: page as usize,
         span: span as usize,

@@ -10,6 +10,11 @@
 // - `VALUE_ROWS == 1` (`StateAxes::ValueKey`, `[H, V, K]`):
 //   FlashInfer-style warp-per-V-slice (`4` warps, 32 lanes x `float4` covering `K = 128`),
 //   coalesced `float4` state loads/stores, zero shared memory, zero `__syncthreads()`.
+//
+// `state_ptr` is the field's view of the whole device arena; a request's state is the page at
+// byte offset `pages_ptr[row]` (`checkpoint_pages_ptr[row]` for its checkpoint, and
+// `token_pages_ptr[token]` for the state after a token of a verification), as
+// `gated_delta_rule.py` states the contract.
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -132,6 +137,14 @@ __device__ __forceinline__ float warp_sum(float v) {
   return v;
 }
 
+// The element of `state_ptr`, the field's view of the device arena, at which the page at byte
+// offset `page` starts. The page columns hold u64 byte offsets read as `int64_t`: a caller tests
+// `page < 0` (`u64::MAX`, no page) first. Every page is 256-byte aligned, so the division is
+// exact and the vector state accesses below stay aligned.
+__device__ __forceinline__ int64_t page_elements(int64_t page) {
+  return page / static_cast<int64_t>(sizeof(state_t));
+}
+
 }  // namespace
 
 // Grid: (VALUE_DIM / TILE_V, VALUE_HEADS, rows), Block: (128, 1, 1).
@@ -146,15 +159,14 @@ extern "C" __global__ void gdn_recurrent_kernel(
     const int32_t* __restrict__ offsets_ptr,
     const int32_t* __restrict__ queries_ptr,
     const int32_t* __restrict__ seq_lens_ptr,
-    const int32_t* __restrict__ blocks_ptr,
+    const int64_t* __restrict__ pages_ptr,
     const int32_t* __restrict__ checkpoints_ptr,
-    const int32_t* __restrict__ checkpoint_blocks_ptr,
-    const int32_t* __restrict__ token_blocks_ptr,
+    const int64_t* __restrict__ checkpoint_pages_ptr,
+    const int64_t* __restrict__ token_pages_ptr,
     state_t* __restrict__ state_ptr,
     elem_t* __restrict__ out_ptr,
     int32_t row_stride_i32,
     int32_t gate_stride_i32,
-    int64_t block_stride,
     float scale,
     int32_t per_token,
     int32_t recurrent_tokens,
@@ -199,8 +211,8 @@ extern "C" __global__ void gdn_recurrent_kernel(
   }
   if (count <= 0) return;
 
-  const int32_t block_id = blocks_ptr[row];
-  if (block_id < 0) {
+  const int64_t page = pages_ptr[row];
+  if (page < 0) {
     const elem_t zero = from_f32(0.0f);
     for (int32_t i = 0; i < count; ++i) {
       const int64_t out_off =
@@ -219,7 +231,7 @@ extern "C" __global__ void gdn_recurrent_kernel(
   const int64_t gate_stride = static_cast<int64_t>(gate_stride_i32);
   const int64_t head_off = static_cast<int64_t>(head) * kKeyDim * kValueDim;
   state_t* const head_base = state_ptr + head_off;
-  const int64_t live_off = static_cast<int64_t>(block_id) * block_stride;
+  const int64_t live_off = page_elements(page);
 
   const float neg_exp_a_log = -expf(to_f32(a_log_ptr[head]));
   const float dt_bias = to_f32(dt_bias_ptr[head]);
@@ -336,7 +348,7 @@ extern "C" __global__ void gdn_recurrent_kernel(
       }
 
       if (checkpoint == start + i + 1) {
-        const int64_t kb_off = static_cast<int64_t>(checkpoint_blocks_ptr[row]) * block_stride;
+        const int64_t kb_off = page_elements(checkpoint_pages_ptr[row]);
         state_t* dst = head_base + kb_off;
 #pragma unroll
         for (int vi = 0; vi < kVPerWarp; ++vi) {
@@ -345,9 +357,9 @@ extern "C" __global__ void gdn_recurrent_kernel(
         }
       }
       if (per_token != 0) {
-        const int32_t tb = token_blocks_ptr[tok];
-        if (tb >= 0) {
-          state_t* dst = head_base + static_cast<int64_t>(tb) * block_stride;
+        const int64_t token_page = token_pages_ptr[tok];
+        if (token_page >= 0) {
+          state_t* dst = head_base + page_elements(token_page);
 #pragma unroll
           for (int vi = 0; vi < kVPerWarp; ++vi) {
             const int64_t off = static_cast<int64_t>(warp_v0 + vi) * kKeyDim + k0;
@@ -362,10 +374,10 @@ extern "C" __global__ void gdn_recurrent_kernel(
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
-    // When a verification step aliases its final token's state block to `block_id`,
+    // When a verification step aliases its final token's state page to the live `page`,
     // the loop above has already written the post-step state directly to `live_off`.
     const bool already_live =
-        (per_token != 0) && (token_blocks_ptr[static_cast<int64_t>(first + count - 1)] == block_id);
+        (per_token != 0) && (token_pages_ptr[static_cast<int64_t>(first + count - 1)] == page);
     if (!already_live) {
       state_t* dst = head_base + live_off;
 #pragma unroll
@@ -576,7 +588,7 @@ extern "C" __global__ void gdn_recurrent_kernel(
       }
 
       if (checkpoint == start + i + 1) {
-        const int64_t kb_off = static_cast<int64_t>(checkpoint_blocks_ptr[row]) * block_stride;
+        const int64_t kb_off = page_elements(checkpoint_pages_ptr[row]);
         state_t* dst = head_base + kb_off + v_col;
 #pragma unroll
         for (int ki = 0; ki < kKPerThread; ++ki) {
@@ -589,9 +601,9 @@ extern "C" __global__ void gdn_recurrent_kernel(
         }
       }
       if (per_token != 0) {
-        const int32_t tb = token_blocks_ptr[tok];
-        if (tb >= 0) {
-          state_t* dst = head_base + static_cast<int64_t>(tb) * block_stride + v_col;
+        const int64_t token_page = token_pages_ptr[tok];
+        if (token_page >= 0) {
+          state_t* dst = head_base + page_elements(token_page) + v_col;
 #pragma unroll
           for (int ki = 0; ki < kKPerThread; ++ki) {
             state_t* row_dst = dst + static_cast<int64_t>(k_start + ki) * kValueDim;
@@ -611,7 +623,7 @@ extern "C" __global__ void gdn_recurrent_kernel(
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
     const bool already_live =
-        (per_token != 0) && (token_blocks_ptr[static_cast<int64_t>(first + count - 1)] == block_id);
+        (per_token != 0) && (token_pages_ptr[static_cast<int64_t>(first + count - 1)] == page);
     if (!already_live) {
       state_t* dst = head_base + live_off + v_col;
 #pragma unroll
@@ -647,15 +659,14 @@ extern "C" __global__ void __launch_bounds__(256, 2) gdn_recurrent_norm_kernel(
     const int32_t* __restrict__ offsets_ptr,
     const int32_t* __restrict__ queries_ptr,
     const int32_t* __restrict__ seq_lens_ptr,
-    const int32_t* __restrict__ blocks_ptr,
+    const int64_t* __restrict__ pages_ptr,
     const int32_t* __restrict__ checkpoints_ptr,
-    const int32_t* __restrict__ checkpoint_blocks_ptr,
-    const int32_t* __restrict__ token_blocks_ptr,
+    const int64_t* __restrict__ checkpoint_pages_ptr,
+    const int64_t* __restrict__ token_pages_ptr,
     state_t* __restrict__ state_ptr,
     elem_t* __restrict__ out_ptr,
     int32_t row_stride_i32,
     int32_t gate_stride_i32,
-    int64_t block_stride,
     float scale,
     int32_t per_token,
     int32_t recurrent_tokens,
@@ -708,8 +719,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) gdn_recurrent_norm_kernel(
     }
     if (count <= 0) return;
 
-    const int32_t block_id = blocks_ptr[row];
-    if (block_id < 0) {
+    const int64_t page = pages_ptr[row];
+    if (page < 0) {
       const elem_t zero = from_f32(0.0f);
       for (int32_t i = 0; i < count; ++i) {
         const int64_t out_off =
@@ -746,7 +757,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) gdn_recurrent_norm_kernel(
     float s[kKPerWarp][kVecV];
     if (start_init > 0) {
       const state_t* src = state_ptr + static_cast<int64_t>(head) * kKeyDim * kValueDim +
-                           static_cast<int64_t>(block_id) * block_stride + v_col;
+                           page_elements(page) + v_col;
 #pragma unroll
       for (int ki = 0; ki < kKPerWarp; ++ki) {
         const state_t* row_src = src + static_cast<int64_t>(k_start + ki) * kValueDim;
@@ -900,9 +911,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) gdn_recurrent_norm_kernel(
       if (i + 1 < count) {
         state_t* const head_base = state_ptr + static_cast<int64_t>(head) * kKeyDim * kValueDim;
         if (per_token != 0) {
-          const int32_t tb = token_blocks_ptr[tok_i32];
-          if (tb >= 0) {
-            state_t* dst = head_base + static_cast<int64_t>(tb) * block_stride + v_col;
+          const int64_t token_page = token_pages_ptr[tok_i32];
+          if (token_page >= 0) {
+            state_t* dst = head_base + page_elements(token_page) + v_col;
 #pragma unroll
             for (int ki = 0; ki < kKPerWarp; ++ki) {
               store_state4(
@@ -913,7 +924,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) gdn_recurrent_norm_kernel(
         }
         if (checkpoints_ptr[row] == (seq_lens_ptr[row] - count) + i + 1) {
           state_t* dst =
-              head_base + static_cast<int64_t>(checkpoint_blocks_ptr[row]) * block_stride + v_col;
+              head_base + page_elements(checkpoint_pages_ptr[row]) + v_col;
 #pragma unroll
           for (int ki = 0; ki < kKPerWarp; ++ki) {
             store_state4(
@@ -936,17 +947,17 @@ extern "C" __global__ void __launch_bounds__(256, 2) gdn_recurrent_norm_kernel(
     const int32_t end = seq_lens_ptr[row];
     const int32_t checkpoint = checkpoints_ptr[row];
     const int32_t last_tok_i32 = first + count - 1;
-    const int32_t last_tb = (per_token != 0) ? token_blocks_ptr[last_tok_i32] : -1;
-    const bool already_live = (per_token != 0) && (last_tb == block_id);
-    const int32_t out_blocks[3] = {
-        (checkpoint == end) ? checkpoint_blocks_ptr[row] : -1,
-        last_tb,
-        already_live ? -1 : block_id,
+    const int64_t last_page = (per_token != 0) ? token_pages_ptr[last_tok_i32] : -1;
+    const bool already_live = (per_token != 0) && (last_page == page);
+    const int64_t out_pages[3] = {
+        (checkpoint == end) ? checkpoint_pages_ptr[row] : -1,
+        last_page,
+        already_live ? -1 : page,
     };
 #pragma unroll
     for (int b = 0; b < 3; ++b) {
-      if (out_blocks[b] >= 0) {
-        state_t* dst = head_base + static_cast<int64_t>(out_blocks[b]) * block_stride + v_col;
+      if (out_pages[b] >= 0) {
+        state_t* dst = head_base + page_elements(out_pages[b]) + v_col;
 #pragma unroll
         for (int ki = 0; ki < kKPerWarp; ++ki) {
           state_t* row_dst = dst + static_cast<int64_t>(k_start + ki) * kValueDim;
