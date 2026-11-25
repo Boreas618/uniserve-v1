@@ -559,10 +559,19 @@ LEMMA TypeInvNext == TypeInv /\ [Next]_vars => TypeInv'
     <2>7. CASE Undeliver(l)
       <3>1. Len(replies) \in Nat
         BY <1>0, IsSeqLen DEF RepliesOK, KindsIn
-      <3>2. RepliesOK(replies')
-        BY <2>7, <3>1, <1>0, IsSeqAppend DEF Undeliver, RepliesOK, KindsIn, DoneKinds
+      <3> DEFINE rep == [k |-> "done", ticket |-> 0,
+                         effect |-> [k |-> "command", host |-> Info[l].host, launch |-> l],
+                         outcome |-> Outcome("failed")]
+      <3>2. replies' = Append(replies, rep)
+        BY <2>7 DEF Undeliver
+      <3>3. /\ IsSeq(Append(replies, rep)) /\ Len(Append(replies, rep)) = Len(replies) + 1
+            /\ \A i \in 1..Len(replies) : Append(replies, rep)[i] = replies[i]
+            /\ Append(replies, rep)[Len(replies) + 1] = rep
+        BY <1>0, <3>1, IsSeqAppend DEF RepliesOK, KindsIn
+      <3>4. RepliesOK(replies')
+        BY <1>0, <3>1, <3>2, <3>3 DEF RepliesOK, KindsIn, DoneKinds
       <3> QED
-        BY <2>7, <3>2, <1>0 DEF Undeliver, blockVars
+        BY <2>7, <3>4, <1>0 DEF Undeliver, blockVars
     <2>8. CASE GiveBack(l)
       BY <2>8, <2>0, <1>0 DEF GiveBack, Report, effectVars
     <2>9. CASE Drained(l)

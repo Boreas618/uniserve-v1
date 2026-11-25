@@ -166,10 +166,25 @@ impl Deployment {
     }
 
     /// An epoch update numbered `number` from the one serving engine to one
-    /// target engine on the same node, whose previous epoch keeps `keeps`.
+    /// target engine on the same node, whose previous epoch keeps `keeps` and
+    /// which rolls back on a lost target.
     fn epoch(&self, number: u64, keeps: PreviousEpoch, trial: Duration) -> Update {
+        self.epoch_losing(number, keeps, trial, false)
+    }
+
+    /// [`Self::epoch`] whose plan starts a target lost once the switch began
+    /// again in its place when `relaunch` (`EpochSwitch::relaunch`, what the
+    /// serving controllers state of a lost target).
+    fn epoch_losing(
+        &self,
+        number: u64,
+        keeps: PreviousEpoch,
+        trial: Duration,
+        relaunch: bool,
+    ) -> Update {
         let mut switch = self.switch(vec![(target_launch(HOST, 0, SPAWNED), Vec::new())]);
         switch.keeps = keeps;
+        switch.relaunch = relaunch;
         let nodes = vec![Node::new(
             HOST.to_owned(),
             0,
@@ -204,6 +219,7 @@ impl Deployment {
             drain: Duration::from_secs_f64(UpdateConfig::default().drain_s),
             complete: false,
             share: evoserve_core::updater::WHOLE,
+            relaunch: false,
             target_layouts: vec![self.layout()],
             bystanders: Vec::new(),
         }
@@ -1219,13 +1235,12 @@ fn a_relaunch_that_ends_the_rollback_grows_the_engine_it_started() {
     let mut deployment = Deployment::new(Refusals::default());
     let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
     deployment.apply(update);
-    // The trial stopped the previous epoch's engine; then the target is lost and does not start
-    // again in its place.
+    // The trial stopped the previous epoch's engine; then the target is lost, which rolls the
+    // update back.
     deployment.engines.exit(HOST, PREVIOUS, "exit status: 0");
     deployment.run();
     deployment.engines.exit(HOST, SPAWNED, "signal: 9");
     deployment.run();
-    deployment.relaunch(SPAWNED, Err("no device is free"));
     assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
 
     deployment.relaunch(PREVIOUS, Ok(RELAUNCHED));

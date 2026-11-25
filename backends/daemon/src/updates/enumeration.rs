@@ -73,7 +73,8 @@ struct Configuration {
     /// What the nodes refuse.
     refusals: Refusals,
     /// The launch generation the owner of a previous-epoch engine, or the leader of a target
-    /// lost on trial, starts it again at.
+    /// lost on trial, starts it again at. One that names a target makes the plan relaunch lost
+    /// targets (`EpochPlan::relaunch`); every other plan rolls back on a lost target.
     relaunch: Option<(u64, u64)>,
     /// How many inputs a sequence holds at most.
     depth: usize,
@@ -409,6 +410,12 @@ impl Deployment {
                     drain: Duration::from_secs_f64(UpdateConfig::default().drain_s),
                     complete: false,
                     share: configuration.share,
+                    relaunch: configuration.relaunch.is_some_and(|(previous, _)| {
+                        configuration
+                            .targets
+                            .iter()
+                            .any(|target| target.launch == previous)
+                    }),
                     target_layouts,
                     bystanders: configuration.bystanders.iter().map(node).collect(),
                 };

@@ -108,7 +108,7 @@ NoUpdate ==
      draining |-> FALSE, drained |-> {}, tdraining |-> FALSE, tleft |-> {}, texited |-> {},
      prevStopped |-> FALSE, prevExited |-> {}, weightsKept |-> {}, relaunchDue |-> {},
      claimed |-> FALSE, keeps |-> "parked", recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {},
-     share |-> Whole, tlost |-> {}, trelaunchDue |-> {},
+     share |-> Whole, relaunch |-> FALSE, tlost |-> {}, trelaunchDue |-> {},
      retire |-> {}, bystanders |-> << >>, program |-> NoProgram, replicas |-> << >>, rhosts |-> << >>,
      started |-> {}, rfailed |-> FALSE]
 
@@ -802,10 +802,10 @@ KeepWeights(w, i) ==
                        ELSE Ask(w2, [k |-> "keep", ticket |-> Ticket(w2), host |-> n.host, epoch |-> n.epoch,
                                      toHost |-> u.keeps = "host"])
 
-\* `relaunch_target`: a target engine lost once the switch began is started again at the target
-\* epoch in its place (a relaunch, whose end is an input); the loss is a notice the controllers read
-\* (`Output::TargetLost`, which the backend keeps, as every notice): whether the trial goes on is
-\* theirs to decide.
+\* `relaunch_target`: a target engine lost once the switch began, of an update whose plan relaunches
+\* lost targets (`relaunch`), is started again at the target epoch in its place (a relaunch, whose
+\* end is an input); the loss is a notice the controllers read (`Output::TargetLost`, which the
+\* backend keeps, as every notice).
 RelaunchTarget(w, j, launch) ==
     LET u == U(w)
     IN IF j \in u.trelaunchDue THEN w
@@ -843,10 +843,11 @@ Exit(w, host, launch) ==
             \* Its node reaped it: the target is proven ended.
             THEN LET w1 == SetU(SetU(w, "tleft", u.tleft \cup {i}), "texited", u.texited \cup {launch})
                  \* Lost once the switch began, on its way to the trial or on it, a target is started
-                 \* again in its place: the controllers read the loss and decide.
+                 \* again in its place when the plan relaunches lost targets, the controllers reading
+                 \* the loss; otherwise the update rolls back at once, waiting for no start.
                  IN IF u.phase = "preparing" THEN Abandon(w1)
                     ELSE IF u.phase = "trial" \/ (u.phase = "switching" /\ ~u.back)
-                    THEN RelaunchTarget(w1, i, launch)
+                    THEN IF u.relaunch THEN RelaunchTarget(w1, i, launch) ELSE RollBack(w1, i)
                     ELSE w1
        ELSE LET w1 == SetU(w, "prevExited", u.prevExited \cup {i})
                 \* A previous engine that exited serves no request: it counts as drained.
@@ -949,6 +950,8 @@ NewUpdate(input, d) ==
           !.tmods = input.tmods, !.source = input.source, !.te = input.te, !.launches = input.launches,
           !.keeps = input.keeps, !.recompute = input.recompute, !.complete = input.complete,
           !.share = IF "share" \in DOMAIN input THEN input.share ELSE Whole,
+          \* Whether a target lost once the switch began is started again (`EpochPlan::relaunch`).
+          !.relaunch = IF "relaunch" \in DOMAIN input THEN input.relaunch ELSE FALSE,
           !.tlayouts = input.tlayouts,
           \* An epoch update retires with its first claim the epochs earlier updates dropped.
           !.retire = IF input.form = "epoch" THEN d.retire ELSE {},

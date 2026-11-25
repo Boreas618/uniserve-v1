@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use evoserve::controller::{Event, Trial};
+use evoserve::controller::{Event, TargetLost, Trial};
 use evoserve::objects::ControllerHostObject;
 use evoserve::options::Options;
 use evoserve::time::Duration;
@@ -22,6 +22,7 @@ const INTERFACE: &str = "Controller";
 /// Method indices of `#[interface] pub trait Controller` (`evoserve::controller`).
 const PERIOD: u32 = 0;
 const TUNE: u32 = 1;
+const TARGET_LOST: u32 = 2;
 
 /// Aggregated statistics of one named time series visible to controllers during a `tune` call.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -314,6 +315,36 @@ impl ControllerHost {
         }
     }
 
+    /// What a target lost once an epoch update's switch began makes of the update, as the
+    /// registered controllers state it (`Controller::target_lost`): [`TargetLost::Relaunch`]
+    /// when at least one states it and none states [`TargetLost::Rollback`], else
+    /// [`TargetLost::Rollback`]. A controller that states nothing, whose call fails, or whose
+    /// module was built before the method existed, states nothing.
+    pub(crate) fn target_lost(&mut self) -> TargetLost {
+        let mut relaunch = false;
+        for key in self.registry.keys(INTERFACE) {
+            match self
+                .registry
+                .call::<_, Option<TargetLost>>(INTERFACE, &key, TARGET_LOST, &())
+            {
+                Ok(Some(TargetLost::Rollback)) => return TargetLost::Rollback,
+                Ok(Some(TargetLost::Relaunch)) => relaunch = true,
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::debug!(
+                        controller = key,
+                        "a controller states nothing of a lost target: {error}"
+                    );
+                }
+            }
+        }
+        if relaunch {
+            TargetLost::Relaunch
+        } else {
+            TargetLost::Rollback
+        }
+    }
+
     /// The period of the controller at `key`, in nanoseconds: what its `period` states, at least
     /// [`MIN_PERIOD_NS`]; [`FAILED_PERIOD_NS`] when the call fails.
     fn period(&mut self, key: &str) -> u64 {
@@ -417,17 +448,6 @@ mod tests {
         }
     }
 
-    /// The lifecycle event of the update's target engine lost at `at_ns`: what the built-in
-    /// `trial` controller's default thresholds roll a trial back on.
-    fn target_lost(at_ns: u64) -> Event {
-        Event {
-            at: Instant::from_nanos(at_ns),
-            source: "update".to_owned(),
-            kind: "lost".to_owned(),
-            labels: [("side".to_owned(), "target".to_owned())].into(),
-        }
-    }
-
     /// The lifecycle event of an engine of replica `replica` entering `state` at `at_ns`.
     fn engine_event(at_ns: u64, replica: u32, state: &str) -> Event {
         Event {
@@ -451,6 +471,22 @@ mod tests {
                 kernels: proto::config::Kernels::new(),
             })
             .expect("the registry's test deployment builds")
+        })
+    }
+
+    /// A test deployment whose root package registers the `trial` controller with
+    /// `target_lost: Relaunch` (`tests/deployments/trial-relaunch`).
+    fn relaunching() -> &'static Module {
+        static MODULE: OnceLock<Module> = OnceLock::new();
+        MODULE.get_or_init(|| {
+            let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/deployments/trial-relaunch");
+            crate::package::module(&proto::config::Package {
+                directory: directory.to_string_lossy().into_owned(),
+                digest: String::new(),
+                kernels: proto::config::Kernels::new(),
+            })
+            .expect("the trial-relaunch deployment builds")
         })
     }
 
@@ -491,43 +527,59 @@ mod tests {
         );
         assert_eq!(abandon.keeping(&kept), Some("trial"));
 
-        // Trial phase: a trial goes on until its target is lost, which returns kept.
+        // Trial phase: the default thresholds state no bound, so the trial goes on.
         let trial = judging(&kept, TrialPhase::Trial, 2_000_000_000, &[]);
-        let going = host.tune(&target, trial.clone(), Asked::Every);
+        let going = host.tune(&target, trial, Asked::Every);
         assert_eq!(going.keeping(&kept), None);
+    }
 
-        let mut lost = trial;
-        lost.events = vec![target_lost(1_000_000_000)];
-        let rollback = host.tune(&target, lost, Asked::Every);
-        assert_eq!(rollback.keeping(&kept), Some("trial"));
+    /// The registered controllers state what a lost target makes of an epoch update: the
+    /// built-in `trial` registration rolls it back, and a deployment that registers `trial`
+    /// again with `target_lost: Relaunch` covers it and has the target started again.
+    #[test]
+    fn the_controllers_state_what_a_lost_target_makes_of_an_update() {
+        let builtins = registry::tree_builtins().expect("build builtins wasm");
+        let mut host = ControllerHost::open(builtins, None).expect("open controller host");
+        assert_eq!(host.target_lost(), TargetLost::Rollback);
+
+        let mut host =
+            ControllerHost::open(builtins, Some(deployment())).expect("open controller host");
+        assert_eq!(host.target_lost(), TargetLost::Rollback);
+
+        let mut host =
+            ControllerHost::open(builtins, Some(relaunching())).expect("open controller host");
+        assert_eq!(host.target_lost(), TargetLost::Relaunch);
     }
 
     /// A controller whose call traps answers nothing and keeps no other from answering: the
-    /// built-in `trial` still rolls the update back after the deployment's `stepping`, asked
-    /// before it, trapped; and the deployment's instance is loaded again, so `stepping` answers
-    /// the next call.
+    /// built-in `trial` still abandons a preparation whose comparison is beyond its tolerance
+    /// after the deployment's `stepping`, asked before it, trapped; and the deployment's instance
+    /// is loaded again, so `stepping` answers the next call.
     #[test]
     fn a_controller_that_traps_leaves_the_others_answering() {
         let builtins = registry::tree_builtins().expect("build builtins wasm");
         let mut host =
             ControllerHost::open(builtins, Some(deployment())).expect("open controller host");
         let kept = sample_options(&[("trial.side", "kept")]);
-        let lost = |now_ns: u64| {
-            let mut context = judging(&kept, TrialPhase::Trial, now_ns, &[]);
-            context.events = vec![target_lost(1_000_000_000)];
-            context
+        let beyond = |now_ns: u64| {
+            judging(
+                &kept,
+                TrialPhase::Preparing,
+                now_ns,
+                &[("comparison.max_relative_diff", 0.05)],
+            )
         };
 
         let trapping = sample_options(&[("registry_deployment.traps", "yes")]);
-        let judged = host.tune(&trapping, lost(2_000_000_000), Asked::Every);
+        let judged = host.tune(&trapping, beyond(2_000_000_000), Asked::Every);
         assert!(!asked(&judged).contains(&"stepping"), "{judged:?}");
         assert_eq!(judged.keeping(&kept), Some("trial"));
 
         let target = sample_options(&[]);
-        let judged = host.tune(&target, lost(3_000_000_000), Asked::Every);
+        let judged = host.tune(&target, beyond(3_000_000_000), Asked::Every);
         // `stepping` asks for one more running request, and one more per event lent.
         let mut stepped = target.clone();
-        stepped.max_running_requests += 2;
+        stepped.max_running_requests += 1;
         assert!(
             judged.answers.contains(&Answer {
                 controller: "stepping".to_owned(),

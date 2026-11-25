@@ -4681,12 +4681,27 @@ impl Phases {
                 }
                 self.active = Some(u);
             }
+            // Whether the plan starts a target lost once the switch began again in its place.
+            let relaunches = match &self.active {
+                Some(u) => match &u.form {
+                    ActiveForm::Epoch(t) => t.plan.relaunch,
+                    ActiveForm::Generation | ActiveForm::Recovery(_) => false,
+                },
+                None => false,
+            };
             match (stage, back) {
                 (Stage::Preparing, _) => self.abandon(failure, now_ns),
-                // Lost once the switch began, on the way to the trial or on it: it is started again
-                // in its place and the update goes on; the deployment's controllers read the loss
-                // and decide.
-                (Stage::Trial, _) | (Stage::Switching, false) => self.relaunch_target(index, launch),
+                // Lost once the switch began, on the way to the trial or on it: a plan that
+                // relaunches starts it again in its place and the update goes on, the
+                // deployment's controllers reading the loss; any other rolls the update back at
+                // once, so the previous epoch serves again without waiting for any start.
+                (Stage::Trial, _) | (Stage::Switching, false) => {
+                    if relaunches {
+                        self.relaunch_target(index, launch);
+                    } else {
+                        self.roll_back(failure, Some(index), now_ns);
+                    }
+                }
                 _ => {}
             }
             proof { self.lemma_wf_implies_spec_inv(); }
@@ -4883,14 +4898,11 @@ impl Phases {
         proof { self.lemma_wf_implies_spec_inv(); }
     }
 
-    /// The previous epoch's engine of launch `previous`, which a rollback asked to start again,
-    /// serves again at launch `launch`, or did not start again for the reason stated: its replica
-    /// is then reported as unserved, and the rollback goes on without it.
-    /// A target engine of an epoch update lost on trial (`Updater.tla` `RelaunchTarget`): it is
-    /// started again at the target epoch in its place, a [`Relaunch`] whose end is an input,
-    /// and the loss is a notice the deployment's controllers read ([`Output::TargetLost`]):
-    /// whether the trial goes on is theirs to decide. A target already being started again is
-    /// left as it is.
+    /// A target engine of an epoch update whose plan relaunches lost targets
+    /// ([`EpochPlan::relaunch`]), lost once the switch began (`Updater.tla` `RelaunchTarget`): it
+    /// is started again at the target epoch in its place, a [`Relaunch`] whose end is an input,
+    /// and the loss is a notice the deployment's controllers read ([`Output::TargetLost`]). A
+    /// target already being started again is left as it is.
     fn relaunch_target(&mut self, index: usize, launch: u64)
         requires
             old(self).wf(),
@@ -5013,6 +5025,11 @@ impl Phases {
         proof { self.lemma_wf_implies_spec_inv(); }
     }
 
+    /// The end of a start the updater asked for of the engine of launch `previous`: a target lost
+    /// once the switch began ([`Self::target_relaunched`]), or the previous epoch's engine a
+    /// rollback asked to start again, which serves again at launch `launch`, or did not start
+    /// again for the reason stated: its replica is then reported as unserved, and the rollback
+    /// goes on without it.
     fn handle_relaunched(&mut self, previous: u64, started: Result<u64, String>, now_ns: u64)
         requires
             old(self).wf(),

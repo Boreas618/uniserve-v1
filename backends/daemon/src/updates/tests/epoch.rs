@@ -993,14 +993,84 @@ fn a_target_that_faults_on_trial_is_stopped_instead_of_drained() {
     assert_eq!(*deployment.epochs.served().borrow(), SERVING);
 }
 
-/// A target lost on trial is started again in its place and the trial goes on: once it started,
-/// the update commits at the operator's decision onto it.
+/// A target lost on trial of an update whose plan does not relaunch lost targets (what the
+/// serving controllers state by default) rolls the update back at once: no start of the target
+/// is asked, and the parked previous epoch serves again as soon as the loss is taken, with no
+/// other input; the update fails with the process's exit.
+#[test]
+fn a_target_lost_on_trial_rolls_the_update_back_without_starting_it_again() {
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = deployment.epoch(1, PreviousEpoch::Parked, LONG);
+    deployment.apply(update);
+    assert_eq!(deployment.status()["phase"], "trial");
+    assert_eq!(*deployment.epochs.served().borrow(), TARGET);
+
+    deployment.engines.exit(HOST, SPAWNED, "signal: 9");
+    deployment.run();
+    assert!(deployment.updater.relaunches().is_empty());
+    assert_eq!(*deployment.epochs.served().borrow(), SERVING);
+    assert_eq!(deployment.status()["phase"], "rolled_back");
+    assert_eq!(deployment.status()["failure"]["kind"], "process_exit");
+}
+
+/// A target lost on trial of an update whose previous epoch kept its weights alone rolls the
+/// update back at once too: the one start the rollback asks is the previous epoch's, and it
+/// serves again once that start ended, the target's start never asked.
+#[test]
+fn a_target_lost_on_trial_starts_only_the_previous_epoch_again() {
+    const RELAUNCHED: u64 = 12;
+
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    deployment.apply(update);
+    deployment.engines.exit(HOST, PREVIOUS, "exit status: 0");
+    deployment.run();
+
+    deployment.engines.exit(HOST, SPAWNED, "signal: 9");
+    deployment.run();
+    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
+    deployment.relaunch(PREVIOUS, Ok(RELAUNCHED));
+    assert_eq!(*deployment.epochs.served().borrow(), SERVING);
+    deployment.settle();
+    assert_eq!(deployment.status()["phase"], "rolled_back");
+    assert_eq!(deployment.status()["failure"]["kind"], "process_exit");
+    assert!(deployment.updater.relaunches().is_empty());
+}
+
+/// A target lost while the switch runs, before it served, of an update whose plan does not
+/// relaunch lost targets rolls the update back at once: the serving engine serves on and no
+/// start of the target is asked.
+#[test]
+fn a_target_lost_while_switching_rolls_the_update_back_without_starting_it_again() {
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = deployment.epoch(1, PreviousEpoch::Parked, LONG);
+    deployment
+        .updater
+        .apply(update)
+        .expect("no update is in flight");
+    deployment.settle();
+    deployment.engines.start_spawned(BUILD);
+    deployment.engines.engine(SPAWNED).withhold();
+    deployment.run();
+    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
+
+    deployment.engines.exit(HOST, SPAWNED, "signal: 9");
+    deployment.run();
+    assert!(deployment.updater.relaunches().is_empty());
+    assert_eq!(*deployment.epochs.served().borrow(), SERVING);
+    assert_eq!(deployment.status()["phase"], "rolled_back");
+    assert_eq!(deployment.status()["failure"]["kind"], "process_exit");
+}
+
+/// A target lost on trial of an update whose plan relaunches lost targets (the serving
+/// controllers state `Relaunch`) is started again in its place and the trial goes on: once it
+/// started, the update commits at the operator's decision onto it.
 #[test]
 fn a_target_lost_on_trial_starts_again_and_the_trial_goes_on() {
     const STARTED: u64 = 22;
 
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch(1, PreviousEpoch::Parked, LONG);
+    let update = deployment.epoch_losing(1, PreviousEpoch::Parked, LONG, true);
     deployment.apply(update);
 
     deployment.engines.exit(HOST, SPAWNED, "signal: 11");
@@ -1016,12 +1086,12 @@ fn a_target_lost_on_trial_starts_again_and_the_trial_goes_on() {
     assert_eq!(*deployment.epochs.served().borrow(), TARGET);
 }
 
-/// A target lost on trial whose start in its place fails rolls the update back: the previous
-/// epoch serves again.
+/// A target lost on trial of an update whose plan relaunches lost targets, whose start in its
+/// place fails, rolls the update back: the previous epoch serves again.
 #[test]
 fn a_target_lost_on_trial_that_does_not_start_again_rolls_the_update_back() {
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch(1, PreviousEpoch::Parked, LONG);
+    let update = deployment.epoch_losing(1, PreviousEpoch::Parked, LONG, true);
     deployment.apply(update);
 
     deployment.engines.exit(HOST, SPAWNED, "signal: 11");
@@ -1038,15 +1108,15 @@ fn a_target_lost_on_trial_that_does_not_start_again_rolls_the_update_back() {
     assert_eq!(*deployment.epochs.served().borrow(), SERVING);
 }
 
-/// A target lost while the switch runs, before it served, is started again in its place and the
-/// update goes on: the serving engine still serves, and the switch ends once the target started
-/// again serves.
+/// A target lost while the switch runs, before it served, of an update whose plan relaunches lost
+/// targets is started again in its place and the update goes on: the serving engine still
+/// serves, and the switch ends once the target started again serves.
 #[test]
 fn a_target_lost_while_switching_starts_again_and_the_switch_goes_on() {
     const STARTED: u64 = 22;
 
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch(1, PreviousEpoch::Parked, LONG);
+    let update = deployment.epoch_losing(1, PreviousEpoch::Parked, LONG, true);
     deployment
         .updater
         .apply(update)

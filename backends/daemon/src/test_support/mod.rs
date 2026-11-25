@@ -513,6 +513,22 @@ pub(crate) fn scripted_client_with(
                         let _ = tunes.send(tune);
                         write(&mut engine, wire::from_engine::Kind::Operated(operated))
                     }
+                    // The controllers this engine stands for state nothing of a lost target, so
+                    // the built-in rule holds: a target lost once an epoch update's switch began
+                    // rolls the update back.
+                    Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                        kind: Some(wire::engine_command::Kind::ReadTargetLost(read)),
+                    })) => {
+                        let stated = wire::TargetLostStated {
+                            target_lost: wire::TargetLost::Rollback as i32,
+                        };
+                        let operated = wire::Operated {
+                            id: read.id,
+                            reports: Some(wire::operated::Reports::TargetLostStated(stated)),
+                            ..Default::default()
+                        };
+                        write(&mut engine, wire::from_engine::Kind::Operated(operated))
+                    }
                     Some(
                         wire::to_engine::Kind::Engine(_) | wire::to_engine::Kind::ConditionPart(_),
                     )

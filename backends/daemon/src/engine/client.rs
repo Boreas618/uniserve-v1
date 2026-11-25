@@ -78,6 +78,10 @@ pub enum EngineOp {
     },
     /// Reads every process's ring spans ending at or after `since` (ns).
     ReadSpans { since: u64 },
+    /// Asks the engine's controllers what a target engine lost once an epoch update's switch
+    /// began makes of the update (`Controller::target_lost`); an engine of a version before
+    /// `TARGET_LOST` is not asked and answers `Rollback`.
+    ReadTargetLost,
     /// Gives back or restores the KV cache device storage.
     ResizeCache(wire::CacheChange),
     /// Gives back the tail of the KV cache until device quotas hold `Room`.
@@ -226,6 +230,9 @@ pub enum EngineReply {
         swapped: bool,
         built: Built,
     },
+    /// What the engine's controllers state of a target lost once an epoch update's switch began
+    /// ([`EngineOp::ReadTargetLost`]).
+    TargetLostStated(wire::TargetLost),
     /// What the controllers a [`EngineOp::TuneControllers`] asked answered: each one's key and
     /// the postcard-encoded `evoserve::options::Options` it returned (`None` changes nothing), in
     /// key order, and when the next controller is due on the clock of the call's `now_ns`.
@@ -1123,6 +1130,7 @@ impl EngineClient {
                 self.measure_room(recapture, graphs.as_ref()).await
             }
             EngineOp::ReadSpans { since } => self.read_spans(since).await,
+            EngineOp::ReadTargetLost => self.read_target_lost().await,
             EngineOp::ResizeCache(change) => self.resize_cache(change).await,
             EngineOp::ReserveStorage(room) => self.reserve_storage(room).await,
             EngineOp::LowerFractions { deployment, groups } => {
@@ -1550,6 +1558,26 @@ impl EngineClient {
         {
             Some(wire::operated::Reports::Rooms(rooms)) => Ok(EngineReply::Rooms(rooms.devices)),
             other => Err(unexpected("measure_room", other)),
+        }
+    }
+
+    /// What the engine's controllers state of a target lost once an epoch update's switch began:
+    /// `Rollback` from an engine of a version before `TARGET_LOST`, which is not asked.
+    async fn read_target_lost(&self) -> Result<EngineReply, String> {
+        if self
+            .interface()
+            .is_some_and(|version| version < proto::TARGET_LOST)
+        {
+            return Ok(EngineReply::TargetLostStated(wire::TargetLost::Rollback));
+        }
+        match self
+            .ask(|id| wire::engine_command::Kind::ReadTargetLost(wire::ReadTargetLost { id }))
+            .await?
+        {
+            Some(wire::operated::Reports::TargetLostStated(stated)) => {
+                Ok(EngineReply::TargetLostStated(stated.target_lost()))
+            }
+            other => Err(unexpected("read_target_lost", other)),
         }
     }
 

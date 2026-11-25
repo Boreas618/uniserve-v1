@@ -212,6 +212,11 @@ pub struct EpochPlan {
     /// share is whole ([`Input::Steer`]) or the update commits.
     pub share: u32,
     pub complete: bool,
+    /// What a target engine lost once the switch began (on the way to the trial or on it) makes
+    /// of the update (`Updater.tla` `relaunch`): `true` starts it again in its place
+    /// ([`Relaunch`], [`Output::TargetLost`]) and the trial goes on; `false` rolls the update
+    /// back at once, the previous epoch serving again without waiting for any start.
+    pub relaunch: bool,
     pub target_layouts: Vec<String>,
     pub bystanders: Vec<Node>,
 }
@@ -727,8 +732,9 @@ pub enum Output {
     /// `epoch`, and the rest to the epoch each serves ([`WHOLE`]: every one to `epoch`).
     Route { epoch: u64, share: u32 },
     /// Notify that the engine of launch `launch`, a target of update `update` at epoch `epoch`
-    /// on trial, was lost and is started again in its place ([`Relaunch`]): the trial goes on,
-    /// and the deployment's controllers read the loss.
+    /// whose plan relaunches a lost target ([`EpochPlan::relaunch`]), was lost once the switch
+    /// began and is started again in its place ([`Relaunch`]): the update goes on, and the
+    /// deployment's controllers read the loss.
     TargetLost { update: u64, launch: u64, epoch: u64 },
     Claim(Claim),
     Publish(Publish),
@@ -3334,6 +3340,7 @@ pub struct ActiveEpochModel {
     pub keeps: KeepPrevious,
     pub recompute: bool,
     pub complete: bool,
+    pub relaunch: bool,
     pub target_layouts: Vec<String>,
     pub retire: Vec<u64>,
     pub bystanders: Vec<Node>,
@@ -3457,6 +3464,7 @@ impl Updater {
                 keeps: t.plan.keeps,
                 recompute: t.plan.recompute,
                 complete: t.plan.complete,
+                relaunch: t.plan.relaunch,
                 target_layouts: t.plan.target_layouts.clone(),
                 retire: t.retire.clone(),
                 bystanders: t.plan.bystanders.clone(),

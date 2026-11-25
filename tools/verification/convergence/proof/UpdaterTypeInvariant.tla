@@ -20,7 +20,7 @@ UFields == {"n", "form", "digest", "se", "phase", "back", "failed", "commitAsked
             "targets", "build", "parked", "tserving", "draining", "drained", "tdraining", "tleft",
             "texited", "prevStopped", "prevExited", "weightsKept", "relaunchDue", "claimed", "keeps",
             "recompute", "complete", "tlayouts", "retire", "bystanders", "program", "replicas",
-            "rhosts", "started", "rfailed", "share", "tlost", "trelaunchDue"}
+            "rhosts", "started", "rfailed", "share", "relaunch", "tlost", "trelaunchDue"}
 SeqUFields == {"nodes", "targets", "bystanders", "rhosts", "program"}
 PFields == {"on", "replicas", "swapped", "switched", "standbys"}
 CFields == {"k", "ticket", "next", "hosts", "steps", "cursor", "err", "finish", "stopped", "awaiting",

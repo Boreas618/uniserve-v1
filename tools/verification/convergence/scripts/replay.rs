@@ -276,6 +276,7 @@ fn active(m: &ActiveModel) -> J {
             ("recompute", J::Bool(ep.recompute)),
             ("complete", J::Bool(ep.complete)),
             ("share", J::Int(u64::from(ep.share))),
+            ("relaunch", J::Bool(ep.relaunch)),
             ("tlost", indices(ep.lost.iter().copied())),
             ("trelaunchDue", indices(ep.relaunching.iter().copied())),
             ("tlayouts", str_set(&ep.target_layouts)),
@@ -303,6 +304,7 @@ fn active(m: &ActiveModel) -> J {
             ("recompute", J::Bool(false)),
             ("complete", J::Bool(false)),
             ("share", J::Int(u64::from(WHOLE))),
+            ("relaunch", J::Bool(false)),
             ("tlost", J::Arr(Vec::new())),
             ("trelaunchDue", J::Arr(Vec::new())),
             ("tlayouts", J::Arr(Vec::new())),
@@ -791,6 +793,8 @@ fn apply_spec(v: &JVal) -> UpdateSpec {
             complete: v.get("complete").as_bool(),
             // A plan that states no share gives the targets every new request.
             share: v.try_get("share").map_or(WHOLE, |share| share.as_u64() as u32),
+            // A plan that states no relaunch rolls the update back on a lost target.
+            relaunch: v.try_get("relaunch").is_some_and(|relaunch| relaunch.as_bool()),
             target_layouts: v.get("tlayouts").as_arr().iter().map(|x| x.as_str().to_owned()).collect(),
             bystanders: v.get("bystanders").as_arr().iter().map(parse_node).collect(),
         })),
