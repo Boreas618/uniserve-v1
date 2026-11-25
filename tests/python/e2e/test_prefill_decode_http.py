@@ -180,6 +180,61 @@ def _spanning(peer: str) -> dict[str, Any]:
     return merged(layout, {"data_parallel_size": 2})
 
 
+# How long the targets of an epoch change of another layout may take to grow
+# their caches once the serving epoch's storage is released, in seconds.
+GROWN_S = 120
+
+
+def _device_pages(server: Server, after: int | None = None) -> dict[str, float]:
+    """Each replica's device KV pages, as its latest report among those
+    after the moment `after` of the daemon's clock states them.
+    """  # noqa: D205
+    return {
+        replica: max(
+            (
+                sample.value
+                for sample in admin.gauge(
+                    server,
+                    "evoserve_kv_cache_pages",
+                    after=after,
+                    replica=replica,
+                    tier="device",
+                )
+            ),
+            default=0.0,
+        )
+        for replica in ("0", "1")
+    }
+
+
+def _halve_slots(server: Server) -> None:
+    """Changes the deployment's epoch to half its request slots, another
+    layout, whose regions are its own (``EngineConfig::layout``): its target
+    engines open their caches with the room the serving epoch gives them and
+    create the rest of their segments once its storage is released. Returns
+    once each replica's cache grew back to the pages it held before, so that
+    the requests after it find their room, whose units lie in segments
+    created after the target opened.
+    """  # noqa: D205
+    server.wait_until(
+        lambda: all(_device_pages(server).values()),
+        REPORTED_S,
+        "the replicas' caches were not reported",
+    )
+    before = _device_pages(server)
+    slots = admin.current(server).config.get("max_running_requests", 128)
+    admin.revision(admin.change(server, {"max_running_requests": slots // 2}))
+    switched = admin.now(server)
+    server.wait_until(
+        lambda: all(
+            _device_pages(server, switched)[replica] >= pages
+            for replica, pages in before.items()
+        ),
+        GROWN_S,
+        f"the target's caches did not grow back to {before} pages",
+    )
+
+
 def _decoded(base_url: str) -> Decoded:
     """The tokens each prompt decodes to greedily, each by its token id."""
     return [
@@ -323,10 +378,7 @@ def test_replicas_over_two_hosts_import_from_the_segments_their_caches_grew(
             reads=True,
         ),
     ):
-        slots = admin.current(server).config.get("max_running_requests", 128)
-        admin.revision(
-            admin.change(server, {"max_running_requests": slots // 2})
-        )
+        _halve_slots(server)
         decoded = _decoded(server.base_url)
         failed = _failed_imports(server, len(PROMPTS))
 
@@ -403,10 +455,7 @@ def test_handoffs_import_from_the_segments_an_epoch_s_cache_grew(
         calibration=deployments.calibration(),
         **_schedule(repository),
     ) as server:
-        slots = admin.current(server).config.get("max_running_requests", 128)
-        admin.revision(
-            admin.change(server, {"max_running_requests": slots // 2})
-        )
+        _halve_slots(server)
         decoded = _decoded(server.base_url)
         failed = _failed_imports(server, len(PROMPTS))
 
