@@ -801,7 +801,7 @@ Unheld(u) ==
 
 LEMMA ObtainFacts ==
   ASSUME IndInv, NEW o \in Owners, Live(o), NEW u \in RegionUnits(o),
-         Obtain(u, RegionUnits(o), OwnerEpoch[o])
+         Obtain(u)
   PROVE  /\ u \in Units /\ u \in member
          /\ alloc[u] \in {NONE, "shared"}
          /\ Unheld(u)
@@ -835,47 +835,8 @@ LEMMA ObtainFacts ==
         BY <2>1, <3>3, <3>4
       <3> QED
         BY <3>1, <3>2, <3>3, <3>5
-    <2>2. CASE /\ free \cap RegionUnits(o) = {}
-               /\ EvictableFor(u, OwnerEpoch[o])
-               /\ cache' = [k \in Keys |-> IF cache[k] = u THEN NONE ELSE cache[k]]
-      <3>1. PICK k \in Keys : cache[k] = u
-        BY <2>2 DEF EvictableFor
-      <3>2. alloc[u] = "shared" /\ u \in member
-        BY <1>1, <3>1, DeviceCached
-      <3>3. /\ ~\E q \in Owners, p \in Positions : table[q][p] = Shared(u)
-            /\ ~\E d \in deferred : u \in d.units
-            /\ ~\E c \in copies : u = c.read \/ u = c.write
-            /\ ~\E t \in tasks : t.held /\ u \in t.units
-        <4>1. EvictableFor(u, OwnerEpoch[o])
-          BY <2>2
-        <4>2. ~PinnedFor(u, OwnerEpoch[o])
-          BY <4>1 DEF EvictableFor
-        <4>3. ~\E q \in Owners, p \in Positions : table[q][p] = Shared(u)
-          BY <4>2 DEF PinnedFor
-        <4> QED
-          BY <4>1, <4>3 DEF EvictableFor
-      <3>4. \A q \in Owners, p \in Positions : table[q][p].u # u
-        <4> SUFFICES ASSUME NEW q \in Owners, NEW p \in Positions, table[q][p].u = u
-                     PROVE  FALSE
-          OBVIOUS
-        <4>1. table[q][p] \in {Empty} \cup {Private(v) : v \in Units} \cup {Shared(v) : v \in Units}
-          BY DEF IndInv, TypeInv
-        <4>2. table[q][p].k = "private" => alloc[table[q][p].u] = q
-          BY DEF IndInv, Tables
-        <4>3. CASE table[q][p] = Empty
-          BY <4>3, <1>1 DEF Empty
-        <4>4. CASE \E v \in Units : table[q][p] = Private(v)
-          BY <4>4, <4>2, <3>2 DEF Private
-        <4>5. CASE \E v \in Units : table[q][p] = Shared(v)
-          BY <4>5, <3>3 DEF Shared
-        <4> QED
-          BY <4>1, <4>3, <4>4, <4>5
-      <3>5. \A t \in tasks : u \notin t.units
-        BY <3>3, TasksHeld
-      <3> QED
-        BY <1>2, <2>2, <3>2, <3>3, <3>4, <3>5 DEF Unheld
     <2> QED
-      BY <2>1, <2>2 DEF Obtain
+      BY <2>1 DEF Obtain
   <1>4. \A b \in inflight : \A x \in b.reads : x[2] # u
     <2> SUFFICES ASSUME NEW b \in inflight, NEW x \in b.reads, x[2] = u PROVE FALSE
       OBVIOUS
