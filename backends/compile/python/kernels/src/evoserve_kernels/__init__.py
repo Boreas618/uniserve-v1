@@ -1,7 +1,8 @@
 """The shared sources of EvoServe's built-in kernel package.
 
-A kernel source of the built-in kernel package (``crates/kernels/src``, beside
-the module that compiles it) imports what several sources compile from here:
+A kernel source of the built-in kernel package
+(``packages/kernels/builtin-kernels/kernels``, beside the module that compiles
+it) imports what several sources compile from here:
 
 - :mod:`evoserve_kernels.dependent_launch`: the programmatic dependent launch
   prologue every Triton kernel that may launch dependently runs first;
@@ -16,7 +17,7 @@ the module that compiles it) imports what several sources compile from here:
   and ``evoserve_trtllm/cubins.h``, the cubin loader and load entry of the
   modules that launch trtllm-gen kernels.
 
-The compile environment (``crates/compile/python``) installs this library,
+The compile environment (``backends/compile/python``) installs this library,
 digests its files into every module's key and passes ``include/`` as the
 include directory of every native compilation (``evoserve_compile.toolchain``).
 """

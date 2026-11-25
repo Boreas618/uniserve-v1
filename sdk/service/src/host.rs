@@ -1,7 +1,7 @@
 //! The servers of a deployment on a node: the socket each owns and the record it publishes.
 //!
 //! A deployment's storage is served once on each of its nodes, by the deployment's daemon there
-//! (`crates/storage-server`). It listens on a Unix socket in the deployment's runtime directory
+//! (`backends/storage-server`). It listens on a Unix socket in the deployment's runtime directory
 //! ([`crate::RuntimeDirectory::deployment`]), so only that user's processes connect and no other
 //! deployment reaches it. Every file of a server sits beside its socket and is named after it:
 //! `NAME.sock` is the socket, `NAME.lock` the lock that makes one server the socket's owner for

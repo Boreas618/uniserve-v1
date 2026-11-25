@@ -69,7 +69,7 @@ SAMPLED_S = 30.0
 
 #: The gauge the leader states in every second it samples, whatever the
 #: deployment serves: a whole second holding it is a second the leader's
-#: status gauges were sampled in (``crates/daemon/src/status.rs``).
+#: status gauges were sampled in (``backends/daemon/src/node/status.rs``).
 SAMPLED = "evoserve_requests_held"
 
 #: The states of a process that no longer runs (``process`` events).
@@ -361,8 +361,8 @@ def gauge(
     and after the leader's own sampling began. A gauge stated only when what
     it states changes is read with ``after=0``, over the store's whole
     retention. A gauge the leader samples itself
-    (``crates/daemon/src/status.rs``) and states only while what it states
-    stands, such as a replica's serving launch generation, is read with
+    (``backends/daemon/src/node/status.rs``) and states only while what it
+    states stands, such as a replica's serving launch generation, is read with
     `sampled`: the read waits for a whole second holding the leader's
     sampling (:data:`SAMPLED`) instead, so a series the leader did not state
     then is none rather than awaited.

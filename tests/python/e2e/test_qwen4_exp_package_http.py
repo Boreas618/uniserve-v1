@@ -58,7 +58,7 @@ PROMPTS = (
 MAIN = "fn main() {\n    qwen4_exp::register();\n}\n"
 
 # The line the engine writes when a rank serves the deployment's model
-# package (`crates/engine/src/package/mod.rs`).
+# package (`backends/engine/src/package/mod.rs`).
 SERVED = "the deployment's model package serves the checkpoint's architecture"
 
 # The prompt the scoring records, and the tokens ranked at each position.

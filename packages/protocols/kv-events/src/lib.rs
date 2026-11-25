@@ -1,8 +1,7 @@
 //! SGLang KV events [`Probe`](evoserve::probe::Probe) package.
 //!
-//! Replaces `crates/engine/src/scheduler/kv/events.rs` (moving ZMQ / tokio / background thread out
-//! of the engine scheduler): tracks block chains, multi-seed holder reference counts, encodes
-//! SGLang MessagePack `[timestamp, events, rank]` batches and ZMTP 3.0 PUB / replay frames, and
+//! Tracks block chains and multi-seed holder reference counts, encodes SGLang MessagePack
+//! `[timestamp, events, rank]` batches and ZMTP 3.0 PUB / replay frames, and
 //! pushes them over outbound connections provided by the daemon's `Connections` OS backend.
 
 pub mod zmtp;

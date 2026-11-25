@@ -1,6 +1,6 @@
 """The compile request: everything one compilation is given.
 
-The compile cache (``crates/compile``) compiles one kernel source with one set
+The compile cache (``backends/compile``) compiles one kernel source with one set
 of constants for one target by running ``python -m evoserve_compile compile``
 with this request as a JSON object on standard input, in a workspace directory
 that holds the source's files (:mod:`evoserve_compile.__main__`). The request is

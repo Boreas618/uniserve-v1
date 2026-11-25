@@ -52,7 +52,7 @@ PROMPTS = [
 ]
 
 #: The line the engine writes when a model package trapped and was loaded
-#: again (`crates/engine/src/package/mod.rs`).
+#: again (`backends/engine/src/package/mod.rs`).
 RELOADED = "the model package trapped and was loaded again"
 
 

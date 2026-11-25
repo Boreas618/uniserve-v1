@@ -59,7 +59,7 @@ MAIN = "fn main() {\n    qwen36::register();\n}\n"
 
 # The line the engine writes when a rank serves the deployment's model
 # package, and how it states the context keyed by content it laid out as the
-# encoder outputs (`crates/engine/src/package/mod.rs`).
+# encoder outputs (`backends/engine/src/package/mod.rs`).
 SERVED = "the deployment's model package serves the checkpoint's architecture"
 ENCODER_OUTPUTS = '("image", Content)'
 

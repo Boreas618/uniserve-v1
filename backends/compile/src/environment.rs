@@ -288,8 +288,8 @@ pub struct Cudnn {
     pub lib: PathBuf,
 }
 
-/// The kernel sources' shared library (`evoserve_kernels`, `crates/kernels/python`) as the
-/// environment installs it.
+/// The kernel sources' shared library (`evoserve_kernels`, `backends/compile/python/kernels`) as
+/// the environment installs it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Kernels {

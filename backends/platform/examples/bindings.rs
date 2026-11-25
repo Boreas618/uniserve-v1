@@ -19,10 +19,10 @@
 //! Usage, one library per run, its bindings written to standard output:
 //!
 //! ```text
-//! cargo run -p platform --example bindings -- cuda > crates/platform/src/sys/cuda.rs
-//! cargo run -p platform --example bindings -- nvml > crates/platform/src/sys/nvml.rs
-//! cargo run -p platform --example bindings -- nccl > crates/platform/src/sys/nccl.rs
-//! cargo run -p platform --example bindings -- cupti > crates/platform/src/sys/cupti.rs
+//! cargo run -p platform --example bindings -- cuda > backends/platform/src/sys/cuda.rs
+//! cargo run -p platform --example bindings -- nvml > backends/platform/src/sys/nvml.rs
+//! cargo run -p platform --example bindings -- nccl > backends/platform/src/sys/nccl.rs
+//! cargo run -p platform --example bindings -- cupti > backends/platform/src/sys/cupti.rs
 //! ```
 //!
 //! Every item is allowlisted by name: a binding the crate does not use is not generated, and a

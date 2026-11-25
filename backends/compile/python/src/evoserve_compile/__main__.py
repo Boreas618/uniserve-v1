@@ -1,6 +1,6 @@
 """The ``evoserve-compile`` program: the compile cache's environment.
 
-The compile cache (``crates/compile``) runs it for three things:
+The compile cache (``backends/compile``) runs it for three things:
 
 ``evoserve-compile toolchain --json``
     prints the toolchain description (:mod:`evoserve_compile.toolchain`), which

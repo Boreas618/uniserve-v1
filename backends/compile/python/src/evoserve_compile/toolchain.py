@@ -14,11 +14,11 @@ Every entry is resolved through a declared mechanism, never by guessing a path:
   through :mod:`importlib.resources`: a module is stored under the driver it
   was built through, so an edited driver or pin is another identity;
 - the built-in kernel package's shared sources (the ``evoserve_kernels``
-  library of ``crates/kernels/python``, which its kernel sources import and
-  compile against) as the digest of their files, read the same way, so an
-  edit of what a source imports or includes is another identity too, and as
-  the directory of the C ABI headers the library ships, which every native
-  compilation includes;
+  library of ``backends/compile/python/kernels``, which its kernel sources
+  import and compile against) as the digest of their files, read the same
+  way, so an edit of what a source imports or includes is another identity
+  too, and as the directory of the C ABI headers the library ships, which
+  every native compilation includes;
 - the CUDA toolkit of the release this environment's lock fixes (the release
   of the locked ``nvidia-cuda-runtime`` distribution, such as ``13.0``),
   through the ``cudart-<release>`` and ``cuda-<release>`` pkg-config modules
@@ -455,7 +455,8 @@ def kernels() -> dict[str, Any]:
         )
     except ModuleNotFoundError:
         return missing(
-            f"this environment has no {KERNELS} library (crates/kernels/python)"
+            f"this environment has no {KERNELS} library "
+            "(backends/compile/python/kernels)"
         )
 
 

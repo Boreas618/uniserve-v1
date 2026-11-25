@@ -888,7 +888,7 @@ fn an_operator_call_resolves_its_kernel_by_the_longest_prefix_without_host_opera
     .expect("instantiates");
     let model = open(&mut registry);
 
-    // `Double` is defined strictly inside `registry-deployment` (zero lines in `crates/`),
+    // `Double` is defined strictly inside `registry-deployment` (zero lines in `backends/`),
     // and `Add`, `Cat`, `Sample`, and `Load` all execute via `evoserve-builtins` wasm kernels!
     assert_eq!(
         forward(&mut registry, &launched, model, "forward").expect("the forward runs"),
