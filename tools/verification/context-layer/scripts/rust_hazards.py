@@ -72,9 +72,10 @@ CONTEXTS = "core/src/contexts"
 CORE_ROOTS = ("contexts",)
 
 # The device-side sibling of `KeepLive`: the fused commit operator names, for
-# a row of a step of a stride above one, the block holding the state after the
-# row's last standing token (`at = first + last`) as the one its live state is
-# copied from, and the runner copies the recurrent states by those indices.
+# a row of a step of a stride above one, the step token after the row's last
+# standing token (`at = first + last`) as the one whose state pages its live
+# state is copied from, and the runner copies the recurrent states' pages by
+# those indices into the rows' live pages.
 ENGINE_SIBLING = (
     "KeepLive",
     (
@@ -85,16 +86,15 @@ ENGINE_SIBLING = (
         ),
         (
             "packages/kernels/builtin-kernels/kernels/sequence/commit/commit.py",
-            """                    block = tl.load(token_blocks + at)
-                    live = tl.load(live_blocks + row)
-                    tl.store(state_from + row, block.to(tl.int32))
-                    tl.store(state_into + row, live.to(tl.int32))""",
+            """            if count > 1:
+                # The state after the last standing token is the live state
+                # the slot continues from: a step of several tokens keeps the
+                # state after each in a page of its own.
+                tl.store(state_from + row, at.to(tl.int32))""",
         ),
         (
             "backends/engine/src/runner/step/execute.rs",
-            """            if let Some(views) = self.state.as_ref() {
-                self.restore_state(views, (&state_into, &state_from))?;
-            }""",
+            """                copy_pages(state, (live, &token_pages), &state_from)?;""",
         ),
     ),
 )
