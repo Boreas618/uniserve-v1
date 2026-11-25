@@ -79,18 +79,44 @@ impl Kernel<IndexPut> for BuiltinIndexPut {
                 "index_put expects 2-D source [count, columns], got {src_shape:?}"
             )));
         };
+        let (shape, strides) = (a.into.shape(), a.into.strides());
+        // The destination's rows: `(inner, outer_stride, row_stride)` of its leading axes.
+        let (inner, outer_stride, row_stride) = match (&shape[..], &strides[..]) {
+            ([_, width], [stride, 1]) if width == columns => (1, *stride, 0),
+            ([_, inner, width], [outer, row, 1]) if width == columns => (*inner, *outer, *row),
+            _ => {
+                return Err(Error::new(format!(
+                    "index_put writes rows of {columns} contiguous columns into [rows, columns] or \
+                     [outer, inner, columns], not {shape:?} at strides {strides:?}"
+                )));
+            }
+        };
+        if a.source.strides() != [*columns, 1] || a.source.dtype() != a.into.dtype() {
+            return Err(Error::new(format!(
+                "index_put reads contiguous {:?} rows of the destination's {:?}, not {:?} {:?} at \
+                 strides {:?}",
+                [*count, *columns],
+                a.into.dtype(),
+                src_shape,
+                a.source.dtype(),
+                a.source.strides()
+            )));
+        }
         if *count == 0 || *columns == 0 {
             return Ok(());
         }
         let dtype = a.source.dtype();
         let block = columns.next_power_of_two().clamp(16, ROWS_MAX_BLOCK);
-        let constants: [Constant; 12] = [
+        let constants: [Constant; 15] = [
             ("source_ptr", ptr_unaligned(dtype)),
             ("destination_ptr", ptr_unaligned(dtype)),
             ("indices_ptr", I32_PTR_UNALIGNED),
             ("count", U32_ARG),
             ("columns", U32_ARG),
             ("block", U32_ARG),
+            ("inner", I64_ARG),
+            ("outer_stride", I64_ARG),
+            ("row_stride", I64_ARG),
             ("COLUMNS", Value::from(*columns)),
             ("REPLACE", Value::Bool(true)),
             ("BLOCK", Value::from(block)),
@@ -112,6 +138,9 @@ impl Kernel<IndexPut> for BuiltinIndexPut {
                 Arg::from(*count),
                 Arg::from(*columns),
                 Arg::from(block),
+                Arg::from(inner),
+                Arg::from(outer_stride),
+                Arg::from(row_stride),
             ],
         )
     }

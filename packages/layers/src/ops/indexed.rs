@@ -192,7 +192,13 @@ impl Op for TopK {
     }
 }
 
-/// Writes `source[i]` into `into[at[i]]` for non-negative `at[i]` in place.
+/// Writes `source[i]` into row `at[i]` of `into` for non-negative `at[i]`, in place.
+///
+/// `source` is `[count, columns]`. `into` is `[rows, columns]` or `[outer, inner, columns]`, its
+/// last axis contiguous and its leading axes at any strides: row `r` of a three-axis `into` is
+/// `into[r / inner, r % inner]`. A field of an appended context is such a view of the device
+/// arena (`evoserve::context::Pages::blocks`): its blocks lie at the stride of their alignment
+/// beside the layer's other fields, so its rows flatten to no single stride.
 pub struct IndexPut;
 
 pub struct IndexPutArgs<'a> {
