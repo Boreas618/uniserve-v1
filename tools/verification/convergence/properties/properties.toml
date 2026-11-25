@@ -4,7 +4,7 @@
 # One entry per property: its identifier, the module that states it, its kind, its statement,
 # the formulas that state it, the configurations it is checked in, the hazards that violate it,
 # and its status: proved (TLAPS, under the assumptions `assumes` names, in the module `proof`
-# names, `log.md` entries 20, 22 and 28) or checked (TLC on the configurations named, every one
+# names, `log.md` entries 20, 22, 28 and 41) or checked (TLC on the configurations named, every one
 # searched completely, `log.md` entry 19).
 
 [[property]]
@@ -59,7 +59,9 @@ reported serving, a previous engine serving again, or a replica's engine a recov
 formulas = ["RoutedStarted"]
 configurations = ["MC_Program", "MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_ReplicasUnproven", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery"]
 violated_by = ["ServeUnstarted"]
-status = "checked"
+status = "proved"
+assumes = ["Design", "ConstantsOK", "PlanAssumption", "RestartAssumption", "RelaunchAssumption"]
+proof = "proof/RoutedStartedProof.tla"
 
 [[property]]
 id = "C6"
