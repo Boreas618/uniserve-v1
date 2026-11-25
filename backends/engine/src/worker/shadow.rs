@@ -52,9 +52,11 @@ pub(crate) struct Pairing {
 }
 
 /// How a pairing ended: the calls compared and the largest difference among them, or the
-/// comparison's refusal or the forward's failure; and the runner's detached graphs, returned.
+/// comparison's refusal or the forward's failure; the bucket the forward computed over, which
+/// the worker states with the comparison; and the runner's detached graphs, returned.
 pub(crate) struct Outcome {
     pub(crate) compared: crate::error::Result<(usize, f32)>,
+    pub(crate) bucket: Bucket,
     pub(crate) graphs: Option<Graphs>,
 }
 
@@ -182,6 +184,7 @@ fn pair(pairing: Pairing, queue: &Queue) -> Outcome {
     });
     Outcome {
         compared,
+        bucket,
         graphs: forward.into_graphs(),
     }
 }

@@ -1223,6 +1223,7 @@ impl Thread {
             runner,
             calls,
             largest,
+            bucket = %outcome.bucket,
             generation = batch.kernels,
             "a paired forward compared the changed functions with the ones they replace"
         );
