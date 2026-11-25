@@ -142,24 +142,24 @@ THEOREM FoldRangeSucc ==
                   /\ FoldRange(k + 1, base, Op) = f2[k + 1]
     BY ONLY <1>2, IsaM("blast")
   <1>5. \A m \in Nat : m <= k => f1[m] = f2[m]
-    <2> DEFINE P(m) == m <= k => f1[m] = f2[m]
-    <2>1. P(0)
-      BY <1>3, <1>4 DEF P
-    <2>2. \A m \in Nat : P(m) => P(m + 1)
-      <3> SUFFICES ASSUME NEW m \in Nat, P(m), m + 1 <= k PROVE f1[m + 1] = f2[m + 1]
-        BY DEF P
+    <2> DEFINE Ind(m) == m <= k => f1[m] = f2[m]
+    <2>1. Ind(0)
+      BY <1>3, <1>4 DEF Ind
+    <2>2. \A m \in Nat : Ind(m) => Ind(m + 1)
+      <3> SUFFICES ASSUME NEW m \in Nat, Ind(m), m + 1 <= k PROVE f1[m + 1] = f2[m + 1]
+        BY DEF Ind
       <3>1. m <= k /\ m + 1 \in 0..k /\ m + 1 \in 0..(k + 1) /\ m + 1 # 0 /\ (m + 1) - 1 = m
         OBVIOUS
       <3>2. f1[m] = f2[m]
-        BY <3>1 DEF P
+        BY <3>1 DEF Ind
       <3> QED
         BY <1>3, <1>4, <3>1, <3>2
-    <2>3. \A m \in Nat : P(m)
-      <3> HIDE DEF P
+    <2>3. \A m \in Nat : Ind(m)
+      <3> HIDE DEF Ind
       <3> QED
         BY ONLY <2>1, <2>2, NatInduction, IsaM("blast")
     <2> QED
-      BY <2>3 DEF P
+      BY <2>3 DEF Ind
   <1>6. f1[k] = f2[k] /\ f2[k + 1] = Op(f2[k], k + 1)
     BY <1>4, <1>5
   <1> QED
@@ -188,42 +188,42 @@ LEMMA GraphAtSucc ==
 LEMMA GraphAtDomain ==
   ASSUME NEW s, NEW k \in Nat
   PROVE  DOMAIN GraphAt(s, k) = Buckets
-  <1> DEFINE P(m) == DOMAIN GraphAt(s, m) = Buckets
-  <1>1. P(0)
-    BY GraphAtZero DEF P
-  <1>2. \A m \in Nat : P(m) => P(m + 1)
-    <2> SUFFICES ASSUME NEW m \in Nat, P(m) PROVE DOMAIN GraphAt(s, m + 1) = Buckets
-      BY DEF P
+  <1> DEFINE Ind(m) == DOMAIN GraphAt(s, m) = Buckets
+  <1>1. Ind(0)
+    BY GraphAtZero DEF Ind
+  <1>2. \A m \in Nat : Ind(m) => Ind(m + 1)
+    <2> SUFFICES ASSUME NEW m \in Nat, Ind(m) PROVE DOMAIN GraphAt(s, m + 1) = Buckets
+      BY DEF Ind
     <2>1. GraphAt(s, m + 1) = GraphStep(GraphAt(s, m), s[m + 1])
       BY GraphAtSucc
     <2> QED
-      BY <2>1 DEF P, GraphStep
-  <1>3. \A m \in Nat : P(m)
-    <2> HIDE DEF P
+      BY <2>1 DEF Ind, GraphStep
+  <1>3. \A m \in Nat : Ind(m)
+    <2> HIDE DEF Ind
     <2> QED
       BY ONLY <1>1, <1>2, NatInduction, IsaM("blast")
   <1> QED
-    BY <1>3 DEF P
+    BY <1>3 DEF Ind
 
 LEMMA GraphAtAgree ==
   ASSUME NEW s1, NEW s2, NEW k \in Nat, \A i \in 1..k : s1[i] = s2[i]
   PROVE  GraphAt(s1, k) = GraphAt(s2, k)
-  <1> DEFINE P(m) == m <= k => GraphAt(s1, m) = GraphAt(s2, m)
-  <1>1. P(0)
-    BY GraphAtZero DEF P
-  <1>2. \A m \in Nat : P(m) => P(m + 1)
-    <2> SUFFICES ASSUME NEW m \in Nat, P(m), m + 1 <= k PROVE GraphAt(s1, m + 1) = GraphAt(s2, m + 1)
-      BY DEF P
+  <1> DEFINE Ind(m) == m <= k => GraphAt(s1, m) = GraphAt(s2, m)
+  <1>1. Ind(0)
+    BY GraphAtZero DEF Ind
+  <1>2. \A m \in Nat : Ind(m) => Ind(m + 1)
+    <2> SUFFICES ASSUME NEW m \in Nat, Ind(m), m + 1 <= k PROVE GraphAt(s1, m + 1) = GraphAt(s2, m + 1)
+      BY DEF Ind
     <2>1. GraphAt(s1, m) = GraphAt(s2, m) /\ s1[m + 1] = s2[m + 1]
-      BY DEF P
+      BY DEF Ind
     <2> QED
       BY <2>1, GraphAtSucc
-  <1>3. \A m \in Nat : P(m)
-    <2> HIDE DEF P
+  <1>3. \A m \in Nat : Ind(m)
+    <2> HIDE DEF Ind
     <2> QED
       BY ONLY <1>1, <1>2, NatInduction, IsaM("blast")
   <1> QED
-    BY <1>3 DEF P
+    BY <1>3 DEF Ind
 
 LEMMA ReleasedAtSucc ==
   ASSUME NEW s, NEW k \in Nat
@@ -1345,7 +1345,7 @@ LEMMA StreamNext ==
                                \/ \E b \in Buckets : SwitchBucket(w, b) \/ Batch(w, b)
     BY <1>5, StepSwitchWhole, StepSwitchEnds, StepGoesBack, StepSwitchBucket, StepBatch
   <1>6. CASE \E q \in Requests : \/ Decode(q) \/ Finish(q) \/ Migrate(q) \/ \E r \in Replicas : Arrive(q, r)
-    BY <1>6, <1>0 DEF Decode, Finish, Migrate, Arrive, engineVars, batchVars
+    BY <1>6, <1>0 DEF Decode, Finish, Migrate, Arrive, ArriveAt, engineVars, batchVars
   <1>7. CASE \E r \in Replicas : Follow(r) \/ \E x \in Roles : RoleSwitch(r, x)
     BY <1>7, <1>0 DEF Follow, RoleSwitch, engineVars, batchVars
   <1> QED
