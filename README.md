@@ -227,6 +227,7 @@ docs/                   User and architecture documentation
 | Document | Topic |
 | --- | --- |
 | [docs/architecture.md](docs/architecture.md) | Three-layer architecture, processes, request path, epochs, and transfers |
+| [docs/ownership.md](docs/ownership.md) | The ownership model of the base and its plugins, its enforcement, verified guarantees, and measured cost |
 | [docs/configuration.md](docs/configuration.md) | Deployment packages, option tree, schedules, runners, handlers, and controllers |
 | [docs/admin.md](docs/admin.md) | Live updates, daemon `exec`, revisions, and `/admin/query` SQL observability |
 | [docs/profiling.md](docs/profiling.md) | Built-in probes, `evoserve stats`, and native/timeline profiling |

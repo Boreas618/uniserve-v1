@@ -37,6 +37,9 @@
 //! loan lends, [`Loan::rearrange`]), isolation, composition in space and in time, and
 //! reclamation.
 //!
+//! The numbered definitions, rules and theorems this module and its submodules cite are those of
+//! the ownership documentation (`docs/ownership.md`).
+//!
 //! # Only the ledger permits a loan's effects
 //!
 //! A [`Loan`], a [`Watch`] and a [`Fence`] are values only the ledger constructs (their fields are
