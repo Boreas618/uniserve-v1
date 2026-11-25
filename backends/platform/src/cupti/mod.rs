@@ -242,7 +242,7 @@ pub(crate) fn check(code: CuptiResult, call: &'static str) -> Result<()> {
 macro_rules! driver_calls {
     ($($call:ident),* $(,)?) => {
         &[$((
-            paste::paste!(crate::sys::cupti::[<CUPTI_DRIVER_TRACE_CBID_ $call>]),
+            pastey::paste!(crate::sys::cupti::[<CUPTI_DRIVER_TRACE_CBID_ $call>]),
             stringify!($call),
         )),*]
     };
