@@ -33,7 +33,8 @@
 //! every question, learns every free place and names every move, and the pool sends those
 //! tokens to it. A session admitted while an open session's queue pair holds the lease maps the
 //! arena; it is granted the lease at its admission once the lessee's session closed, and takes
-//! it by `Lease` when it is promoted. Its steps are placed by the lessee's allocator meanwhile,
+//! it by `Lease` when it is promoted; the ledger outlives a lessee's session that closes while
+//! such a session is open, even holding nothing. Its steps are placed by the lessee's allocator meanwhile,
 //! and the ledger makes their blocks unmovable, as it makes every block live when a lease
 //! passes and every block another queue pair pins or copies (`arena::Input::Pin`): only the
 //! tables of the lessee's workers are repointed at a move's end. For the same reason no queue
@@ -1773,10 +1774,51 @@ impl BufferPool {
         self.retire_ledgers(None);
     }
 
+    /// Whether a session open beside `closing` maps an arena of the ledger at `lidx`: it may take
+    /// the ledger's lease, so the ledger stays while it is open.
+    fn mapped_by_open(&self, lidx: usize, closing: Option<ClientId>) -> bool
+        requires
+            self.inv(),
+            lidx < self.ledgers.keys_spec().len(),
+    {
+        let arenas = self.ledgers.val_at(lidx).arenas();
+        let mut s: usize = 0;
+        while s < self.sessions.len()
+            invariant
+                self.inv(),
+                0 <= s,
+            decreases self.sessions.keys_spec().len() - s,
+        {
+            let client = *self.sessions.key_at(s);
+            let other = match closing {
+                Some(c) => c != client,
+                None => true,
+            };
+            if other {
+                let mut a: usize = 0;
+                while a < arenas.len()
+                    invariant
+                        self.inv(),
+                        0 <= a,
+                    decreases arenas@.len() - a,
+                {
+                    let index = arenas[a].index();
+                    if index <= 255 && self.maps_arena(client, index as u8) {
+                        return true;
+                    }
+                    a = a + 1;
+                }
+            }
+            s = s + 1;
+        }
+        false
+    }
+
     /// The ledgers that leave: of a closed session, or of `client` as its session closes, each
-    /// once it holds nothing. A closed session's ledger outlives it while blocks of its arenas
-    /// are held (cached or pinned by other sessions), so that their release still returns their
-    /// bytes; its frees go to no allocator.
+    /// once it holds nothing and no other open session maps its arenas. A closed session's
+    /// ledger outlives it while blocks of its arenas are held (cached or pinned by other
+    /// sessions), so that their release still returns their bytes; its frees go to no
+    /// allocator.
     pub(crate) fn retire_ledgers(&mut self, client: Option<ClientId>)
         requires
             old(self).inv(),
@@ -1801,7 +1843,9 @@ impl BufferPool {
                 Some(c) => lessee.0 == c,
                 None => self.sessions_find(lessee.0).is_none(),
             };
-            if closed && self.ledgers.val_at(q).holds_nothing() {
+            // It stays while a session that maps its arenas is open: that session takes its
+            // lease (`Lease`).
+            if closed && self.ledgers.val_at(q).holds_nothing() && !self.mapped_by_open(q, client) {
                 queues.push(queue);
             }
             q = q + 1;
