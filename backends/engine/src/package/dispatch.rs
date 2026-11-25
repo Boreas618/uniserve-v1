@@ -7,7 +7,11 @@
 //! enters the kernels of the model it computes with (`ops::packages::enter`), and each call
 //! resolves its kernel at the most specific path registered in those modules, as the model's own
 //! calls do in the model's instance. A kernel edited in a package is therefore a change of module,
-//! which a generation takes, whichever side of the module boundary calls it.
+//! which a generation takes, whichever side of the module boundary calls it. The kernels of the
+//! base's own accounts (a step's inputs, its commit, the entries and recurrent states a commit
+//! moves: `evoserve::kernel::RESERVED`) are the built-in kernel library's alone, since they are lent
+//! every request slot's progress and the whole arena writable: the registry refuses any other
+//! registration at their paths.
 //!
 //! The instance is the model's modules', of its own: a call the base makes from inside one of the
 //! model's calls (a host object copying between tensors while the model computes) runs in this

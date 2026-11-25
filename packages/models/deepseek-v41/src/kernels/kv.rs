@@ -173,7 +173,8 @@ pub struct CommitArgs<'a> {
 pub struct Commit;
 
 impl Op for Commit {
-    const NAME: &'static str = "commit";
+    // Not `commit`, the base's operator of a step's commit, whose path is reserved.
+    const NAME: &'static str = "window_commit";
     type Args<'a> = CommitArgs<'a>;
 
     fn arguments<'a>(a: &'a mut CommitArgs<'_>) -> Vec<Arg<'a>> {
@@ -401,7 +402,9 @@ impl Kernel<Compress> for CompressKernel {
     }
 }
 
+/// Registers the compression kernel. [`CommitKernel`] is launched directly by the fused commit's
+/// fallback (`SplitQKvNormCommit`) and registered at no path: `commit` is the base's own
+/// operator ([`evoserve::kernel::RESERVED`]), whose path no package registers at.
 pub(super) fn register() {
-    register::kernel::<Commit>("", CommitKernel);
     register::kernel::<Compress>("", CompressKernel);
 }
