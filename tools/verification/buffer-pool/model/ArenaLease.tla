@@ -39,7 +39,18 @@
 (*                   lease asks pages for is not made unmovable;           *)
 (*   "ResumeToLessee" a pool resumed from its image hands the token of     *)
 (*                   every move in flight to the lessee, not to the        *)
-(*                   principal whose allocator named it.                   *)
+(*                   principal whose allocator named it;                   *)
+(*   "PinMovable"    a block a principal that does not hold the lease      *)
+(*                   pins is not made unmovable;                           *)
+(*   "PinMoving"     a principal pins a block a page of which another      *)
+(*                   principal's workers move.                             *)
+(*                                                                         *)
+(* A principal pins a live block (a prefix hit of a key another session,  *)
+(* or itself, published): its tables name the block's pages, and the     *)
+(* block lives until its owner and every pinning principal let it go. A   *)
+(* block a principal that does not hold the lease pins is unmovable from  *)
+(* then on, and no principal pins a block whose page another principal's  *)
+(* workers move: only the moving principal's tables are repointed.        *)
 (*                                                                         *)
 (* A move is carried out by the workers of the principal whose allocator  *)
 (* named it (`by`): they hold its token, copy the page, repoint their     *)
@@ -58,9 +69,10 @@ VARIABLES lessee,     \* the principal whose allocator answers, or NONE before a
           named,      \* per principal, the <<block, place>> pairs its tables name
           unmovable,  \* the blocks live when the lessee took the lease
           asker,      \* the principal whose step asked the open question
-          answerer    \* the principal whose allocator answers the open question
+          answerer,   \* the principal whose allocator answers the open question
+          pinned      \* per principal, the <<block, place>> pairs its tables name for blocks it pins
 
-leaseVars == <<lessee, opened, ownerOf, named, unmovable, asker, answerer>>
+leaseVars == <<lessee, opened, ownerOf, named, unmovable, asker, answerer, pinned>>
 allVars == <<vars, leaseVars>>
 
 LTypeOK ==
@@ -81,10 +93,25 @@ LInit ==
     /\ unmovable = {}
     /\ asker = NONE
     /\ answerer = NONE
+    /\ pinned = [p \in Principals |-> {}]
 
 (* A principal's own blocks: their ranges are the ones its ledger checks  *)
 (* an offset against when it has a ledger of its own ("SecondLedger").     *)
 OwnHeld(p, a) == {r \in held[a] : r.hold.kind = "live" /\ ownerOf[r.hold.block] = p}
+
+(* The principals that pin block `b`, and every place principal `p`'s     *)
+(* tables name: its own blocks' and the blocks it pins.                    *)
+Pinners(b) == {q \in Principals : \E x \in pinned[q] : x[1] = b}
+Tables(p) == named[p] \cup pinned[p]
+
+(* The last reference to block `b` goes, its readers' stamp `after`: its  *)
+(* live pages are retired, but for a page that moves, which its move's    *)
+(* end retires, marked with the stamp.                                     *)
+DroppedHeld(b, after) ==
+    [a \in Arenas |-> {IF r.hold = Live(b) /\ Place(a, r.off, r.len) \notin Sources
+                       THEN Range(r.off, r.len, Retired(after)) ELSE r : r \in held[a]}]
+DroppedFlights(b, after) ==
+    {IF f.block = b /\ f.released = Unreleased THEN [f EXCEPT !.released = after] ELSE f : f \in flights}
 
 (* The pages the answer `offs` places, as `Accepted` states them, checked *)
 (* against `against[a]` in each arena `a`.                                 *)
@@ -122,7 +149,7 @@ Open(p) ==
        THEN Handover(p)
        ELSE UNCHANGED <<lessee, unmovable, question, asker, answerer>>
     /\ freed' = {}
-    /\ UNCHANGED <<held, completed, writers, flights, nextId, size, reached, ownerOf, named>>
+    /\ UNCHANGED <<held, completed, writers, flights, nextId, size, reached, ownerOf, named, pinned>>
 
 (* `Lease`: an open principal that maps the arena takes the lease (a      *)
 (* promotion), from a lessee whose session is open or closed.              *)
@@ -131,11 +158,12 @@ Lease(p) ==
     /\ p # lessee
     /\ Handover(p)
     /\ freed' = {}
-    /\ UNCHANGED <<held, completed, writers, flights, nextId, size, reached, opened, ownerOf, named>>
+    /\ UNCHANGED <<held, completed, writers, flights, nextId, size, reached, opened, ownerOf, named, pinned>>
 
-(* A session closes: every block it owns is released under the last batch *)
+(* A session closes: it lets go of every block it owns or pins, and each  *)
+(* block it held the last reference to is released under the last batch   *)
 (* stated (its batches all ended with it, and the readers' stamp is still *)
-(* waited for), and its tables are gone. Every move it carries ends        *)
+(* waited for); its tables are gone. Every move it carries ends        *)
 (* unfinished (its token's holder is gone): its destination is released, *)
 (* and its source is retired when its block is released, now or before,  *)
 (* and kept otherwise. A lessee that closes keeps the lease, which no      *)
@@ -144,7 +172,8 @@ Close(p) ==
     /\ p \in opened
     /\ opened' = opened \ {p}
     /\ LET mine == {b \in Blocks : ownerOf[b] = p}
-           rel(f) == IF f.block \in mine /\ f.released = Unreleased
+           last == {b \in mine \cup {x[1] : x \in pinned[p]} : ownerOf[b] \in {p, NONE} /\ Pinners(b) \subseteq {p}}
+           rel(f) == IF f.block \in last /\ f.released = Unreleased
                      THEN [f EXCEPT !.released = writers] ELSE f
            ending == {f \in flights : f.by = p}
            kept == flights \ ending
@@ -156,7 +185,7 @@ Close(p) ==
                 {IF r.hold.kind = "live" /\ endsAt(a, r) # {}
                  THEN LET f == rel(CHOOSE g \in endsAt(a, r) : TRUE)
                       IN IF f.released # Unreleased THEN Range(r.off, r.len, Retired(f.released)) ELSE r
-                 ELSE IF r.hold.kind = "live" /\ r.hold.block \in mine /\ PlaceOf(a, r) \notin keptSources
+                 ELSE IF r.hold.kind = "live" /\ r.hold.block \in last /\ PlaceOf(a, r) \notin keptSources
                  THEN Range(r.off, r.len, Retired(writers))
                  ELSE r
                  : r \in {x \in held[a] : stays(a, x)}}]
@@ -167,8 +196,9 @@ Close(p) ==
                                pages |-> question.pages, second |-> TRUE]
                          ELSE question
           /\ ownerOf' = [b \in Blocks |-> IF b \in mine THEN NONE ELSE ownerOf[b]]
-          /\ unmovable' = unmovable \ mine
+          /\ unmovable' = unmovable \ last
     /\ named' = [named EXCEPT ![p] = {}]
+    /\ pinned' = [pinned EXCEPT ![p] = {}]
     /\ UNCHANGED <<completed, writers, nextId, size, reached, lessee, asker, answerer>>
 
 (* A step of principal `p`'s group: its batch writes its pages, and it    *)
@@ -187,7 +217,7 @@ LStep(p) ==
                             THEN unmovable \cup {question'.block}
                             ELSE unmovable
        ELSE UNCHANGED <<asker, answerer, unmovable>>
-    /\ UNCHANGED <<lessee, opened, ownerOf, named>>
+    /\ UNCHANGED <<lessee, opened, ownerOf, named, pinned>>
 
 (* The allocator of the principal the open question was asked of answers  *)
 (* it, while that principal's session is open. Its offsets are checked     *)
@@ -220,7 +250,7 @@ LAnswer ==
                                     pages |-> question.pages]
                     /\ nextId' = nextId + 1
                     /\ UNCHANGED <<asker, answerer>>
-    /\ UNCHANGED <<completed, writers, flights, size, reached, lessee, opened, unmovable>>
+    /\ UNCHANGED <<completed, writers, flights, size, reached, lessee, opened, unmovable, pinned>>
 
 (* The lessee's allocator answers the open `migrate` question with at most *)
 (* one move of a live page that does not move and is not unmovable (with  *)
@@ -260,41 +290,77 @@ LMigrated ==
                                     pages |-> question.pages, flight |-> nextId]
                     /\ UNCHANGED <<asker, answerer>>
     /\ freed' = {}
-    /\ UNCHANGED <<completed, writers, size, reached, lessee, opened, ownerOf, named, unmovable>>
+    /\ UNCHANGED <<completed, writers, size, reached, lessee, opened, ownerOf, named, unmovable, pinned>>
 
 (* A move ends: the workers of the principal that carries it, whose       *)
 (* session is open, report its end by its number, and repoint their own  *)
-(* tables when it ended well (to its destination, or to none for a tier);  *)
-(* no other principal's tables change.                                     *)
+(* tables, for the blocks it owns and those it pins, when it ended well   *)
+(* (to its destination, or to none for a tier); no other principal's     *)
+(* tables change.                                                          *)
 LFinish ==
     /\ \E f \in flights :
          /\ f.by \in opened
          /\ Finish
          /\ f \notin flights'
          /\ LET src == Range(f.from.off, f.from.len, Live(f.block))
-                moved == {x \in named[f.by] : x[1] = f.block /\ x[2] = f.from}
-                arrived == IF f.to # Tier /\ moved # {} THEN {<<f.block, f.to>>} ELSE {}
-            IN named' = IF src \in held'[f.from.arena]
-                        THEN named
-                        ELSE [named EXCEPT ![f.by] = (@ \ moved) \cup arrived]
+                repoint(s) ==
+                    LET moved == {x \in s : x[1] = f.block /\ x[2] = f.from}
+                        arrived == IF f.to # Tier /\ moved # {} THEN {<<f.block, f.to>>} ELSE {}
+                    IN (s \ moved) \cup arrived
+            IN IF src \in held'[f.from.arena]
+               THEN UNCHANGED <<named, pinned>>
+               ELSE /\ named' = [named EXCEPT ![f.by] = repoint(@)]
+                    /\ pinned' = [pinned EXCEPT ![f.by] = repoint(@)]
     /\ UNCHANGED <<lessee, opened, ownerOf, unmovable, asker, answerer>>
 
-(* The principal that owns a block releases it, whoever holds the lease:  *)
-(* its tables name its pages no more.                                      *)
+(* The principal that owns a block lets it go, whoever holds the lease:   *)
+(* its tables name its pages no more. The block's pages are released when *)
+(* no principal pins it, and stay its live pages otherwise.               *)
 LRelease ==
     /\ \E b \in Blocks, after \in writers .. MaxStamp :
          /\ LiveOf(b) # {}
          /\ ownerOf[b] \in opened
-         /\ held' = [a \in Arenas |->
-              {IF r.hold = Live(b) /\ Place(a, r.off, r.len) \notin Sources
-               THEN Range(r.off, r.len, Retired(after)) ELSE r : r \in held[a]}]
-         /\ flights' = {IF f.block = b /\ f.released = Unreleased THEN [f EXCEPT !.released = after] ELSE f
-                        : f \in flights}
          /\ named' = [named EXCEPT ![ownerOf[b]] = {x \in @ : x[1] # b}]
          /\ ownerOf' = [ownerOf EXCEPT ![b] = NONE]
-         /\ unmovable' = unmovable \ {b}
+         /\ IF Pinners(b) = {}
+            THEN /\ held' = DroppedHeld(b, after)
+                 /\ flights' = DroppedFlights(b, after)
+                 /\ unmovable' = unmovable \ {b}
+            ELSE UNCHANGED <<held, flights, unmovable>>
     /\ freed' = {}
-    /\ UNCHANGED <<completed, writers, question, nextId, size, reached, lessee, opened, asker, answerer>>
+    /\ UNCHANGED <<completed, writers, question, nextId, size, reached, lessee, opened, asker, answerer, pinned>>
+
+(* Principal `q` pins a live block that the owner or a pin still holds:   *)
+(* its tables name the block's pages as they are. A block a principal     *)
+(* that does not hold the lease pins is unmovable from now on (with       *)
+(* "PinMovable", it stays movable), and no page of the block moves by     *)
+(* another principal's workers (with "PinMoving", one may).               *)
+Pin(q) ==
+    /\ q \in opened
+    /\ \E b \in Blocks :
+         /\ LiveOf(b) # {}
+         /\ ownerOf[b] # NONE \/ Pinners(b) # {}
+         /\ "PinMoving" \in Hazards \/ \A f \in flights : f.block = b => f.by = q
+         /\ pinned' = [pinned EXCEPT ![q] = @ \cup {<<b, PlaceOf(x[1], x[2])>> : x \in LiveOf(b)}]
+         /\ unmovable' = IF q # lessee /\ "PinMovable" \notin Hazards THEN unmovable \cup {b} ELSE unmovable
+    /\ freed' = {}
+    /\ UNCHANGED <<held, completed, writers, flights, question, nextId, size, reached,
+                   lessee, opened, ownerOf, named, asker, answerer>>
+
+(* Principal `q` lets a block it pins go: its tables name it no more. The *)
+(* block's pages are released when no owner and no other pin holds it.    *)
+Unpin(q) ==
+    /\ \E b \in Blocks, after \in writers .. MaxStamp :
+         /\ \E x \in pinned[q] : x[1] = b
+         /\ pinned' = [pinned EXCEPT ![q] = {x \in @ : x[1] # b}]
+         /\ IF ownerOf[b] = NONE /\ Pinners(b) = {q}
+            THEN /\ held' = DroppedHeld(b, after)
+                 /\ flights' = DroppedFlights(b, after)
+                 /\ unmovable' = unmovable \ {b}
+            ELSE UNCHANGED <<held, flights, unmovable>>
+    /\ freed' = {}
+    /\ UNCHANGED <<completed, writers, question, nextId, size, reached, lessee, opened, ownerOf, named,
+                   asker, answerer>>
 
 (* A batch ends: every retired range whose readers' stamp it reaches      *)
 (* returns; with no question open and an open lessee, the lessee's        *)
@@ -311,7 +377,7 @@ LAdvance ==
             /\ asker' = lessee
             /\ answerer' = lessee
        ELSE UNCHANGED <<question, nextId, asker, answerer>>
-    /\ UNCHANGED <<writers, flights, size, reached, lessee, opened, ownerOf, named, unmovable>>
+    /\ UNCHANGED <<writers, flights, size, reached, lessee, opened, ownerOf, named, unmovable, pinned>>
 
 LResize ==
     /\ Resize
@@ -330,18 +396,19 @@ Resume ==
     /\ UNCHANGED leaseVars
 
 LNext ==
-    \/ \E p \in Principals : Open(p) \/ Lease(p) \/ Close(p) \/ LStep(p)
+    \/ \E p \in Principals : Open(p) \/ Lease(p) \/ Close(p) \/ LStep(p) \/ Pin(p) \/ Unpin(p)
     \/ LAnswer \/ LMigrated \/ LFinish \/ LRelease \/ LAdvance \/ LResize \/ Resume
 
 LSpec == LInit /\ [][LNext]_allVars
 
 ---------------------------------------------------------------------------
-(* Isolation: every place a principal's tables name for one of its blocks *)
-(* is that block's live page in the ledger. A principal's batches read    *)
-(* and write only bytes that no other block holds and that no allocator   *)
-(* may place again.                                                        *)
+(* Isolation: every place a principal's tables name, for one of its own  *)
+(* blocks or a block it pins, is that block's live page in the ledger: no *)
+(* move relocates a page a principal other than its carrier names. A      *)
+(* principal's batches read and write only bytes that no other block      *)
+(* holds and that no allocator may place again.                            *)
 TablesHeld ==
-    \A p \in Principals : \A x \in named[p] :
+    \A p \in Principals : \A x \in Tables(p) :
         \E r \in held[x[2].arena] :
             r.off = x[2].off /\ r.len = x[2].len /\ r.hold = Live(x[1])
 
@@ -354,7 +421,7 @@ OneTable ==
 (* A move of a live page is carried by the principal whose tables name    *)
 (* its source: only that principal's workers repoint them at its end.     *)
 MovedByTables ==
-    \A f \in flights : f.released = Unreleased => <<f.block, f.from>> \in named[f.by]
+    \A f \in flights : f.released = Unreleased => <<f.block, f.from>> \in Tables(f.by)
 
 (* Every move in flight is carried by a principal whose session is open:  *)
 (* its end can reach the ledger, and its destination is released or       *)

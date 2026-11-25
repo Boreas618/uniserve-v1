@@ -966,6 +966,137 @@ fn a_resumed_move_goes_to_the_queue_pair_whose_allocator_named_it() {
     );
 }
 
+/// A page another session pinned is named by that session's tables, which no move of the lessee's
+/// repoints: the lessee's allocator moves none of it, and still moves the pages of its own that
+/// no other session pinned.
+#[test]
+fn the_lessee_moves_no_page_another_session_pinned() {
+    let mut fixture = paged_fixture();
+    fixture.attach(1, GroupId(0));
+    // Two steps, so that each block is a page set of its own: the ledger knows a page set as one
+    // block.
+    assert_eq!(fixture.allocate(1, 0, 1), [1]);
+    assert_eq!(fixture.allocate(1, 1, 1), [2]);
+    assert_eq!(
+        fixture.commit(1, 0, 7, Vec::new()),
+        Some(Completion::Committed)
+    );
+    assert_eq!(
+        fixture.commit(1, 1, 8, Vec::new()),
+        Some(Completion::Committed)
+    );
+    admit_beside(&mut fixture, 2, 2).unwrap();
+    let target = (2, 0);
+
+    // The target, which maps the arena without its lease, pins the block of key 7: a prefix hit
+    // across epochs.
+    let attach = Request::Attach {
+        owner: OwnerId(1),
+        group: GroupId(0),
+    };
+    fixture.submit(target, attach);
+    let pin = Request::Pin {
+        owner: OwnerId(1),
+        class: KV,
+        at: 0,
+        keys: vec![key(7)],
+    };
+    let id = fixture.submit(target, pin);
+    assert_eq!(
+        fixture.response(id),
+        Some(Completion::Pinned {
+            blocks: vec![vec![page(1)]],
+            host: 0
+        })
+    );
+
+    // The serving group's batch ends and its allocator moves both pages: the ledger refuses the
+    // move of the page the target pinned.
+    fixture.pool.advance(SERVING, GroupId(0), 1);
+    let Some(Output::Migrate(question)) = fixture.pool.next_asked() else {
+        panic!("a batch's end asks the lessee for its moves")
+    };
+    let moves = vec![
+        (page(1), Location::Page(page(3))),
+        (page(2), Location::Page(page(4))),
+    ];
+    crate::machine::Machine::take(&mut fixture.pool, question.answer(moves));
+    let mut moved = Vec::new();
+    let mut refused = 0;
+    while let Some(output) = fixture.pool.next_asked() {
+        match output {
+            Output::Move(token) => moved.push((token.owner(), token.page())),
+            Output::Refused { count, .. } => refused += count,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!((moved, refused), (vec![(QUEUE, page(2))], 1));
+}
+
+/// A session pins no block a page of which another queue pair's workers move: their tables alone
+/// are repointed at the move's end. The pin stops short of it, as at a key no device copy serves,
+/// and once the move ended it pins the block at its new page.
+#[test]
+fn a_session_pins_no_page_another_queue_pair_moves() {
+    let mut fixture = paged_fixture();
+    fixture.attach(1, GroupId(0));
+    assert_eq!(fixture.allocate(1, 0, 1), [1]);
+    assert_eq!(
+        fixture.commit(1, 0, 7, Vec::new()),
+        Some(Completion::Committed)
+    );
+    admit_beside(&mut fixture, 2, 2).unwrap();
+    let target = (2, 0);
+    let attach = Request::Attach {
+        owner: OwnerId(1),
+        group: GroupId(0),
+    };
+    fixture.submit(target, attach);
+
+    // The serving allocator moves the page of key 7 to page 4.
+    fixture.pool.advance(SERVING, GroupId(0), 1);
+    let Some(Output::Migrate(question)) = fixture.pool.next_asked() else {
+        panic!("a batch's end asks the lessee for its moves")
+    };
+    let moves = vec![(page(1), Location::Page(page(4)))];
+    crate::machine::Machine::take(&mut fixture.pool, question.answer(moves));
+    let Some(Output::Move(moving)) = fixture.pool.next_asked() else {
+        panic!("the ledger accepts the move")
+    };
+    let free = fixture.free_pages.get_mut(&u32::from(UNITS)).unwrap();
+    assert!(free.remove(&(4 * PAGE)));
+
+    let pin = Request::Pin {
+        owner: OwnerId(1),
+        class: KV,
+        at: 0,
+        keys: vec![key(7)],
+    };
+    let id = fixture.submit(target, pin.clone());
+    assert_eq!(
+        fixture.response(id),
+        Some(Completion::Pinned {
+            blocks: Vec::new(),
+            host: 0
+        })
+    );
+
+    // The serving workers end the move: the target pins the block at its new page.
+    crate::machine::Machine::take(
+        &mut fixture.pool,
+        moving.finished(true, vec![(GroupId(0), 1)]),
+    );
+    fixture.checked();
+    let id = fixture.submit(target, pin);
+    assert_eq!(
+        fixture.response(id),
+        Some(Completion::Pinned {
+            blocks: vec![vec![page(4)]],
+            host: 0
+        })
+    );
+}
+
 /// A lease covers a ledger whole: a scheduler whose arenas one ledger holds together with arenas
 /// no ledger holds is refused at its admission, and so is a lease the session cannot map.
 #[test]

@@ -1277,6 +1277,56 @@ impl BufferPool {
         }
     }
 
+    /// The ledger whose arenas hold a paged block's pages, by its name in the pool, and the
+    /// page set the ledger knows the block by.
+    pub(crate) fn block_page_set(&self, id: BlockId) -> Option<(QueueId, usize)> {
+        if id < self.blocks.len() {
+            match &self.blocks[id] {
+                Some(b) => match &b.paged {
+                    Some(paged) => Some((paged.ledger, paged.set)),
+                    None => None,
+                },
+                None => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Whether a page of block `id` is in a move another queue pair's workers carry out than
+    /// `queue`'s: only the carrier's tables are repointed at its end, so `queue` may neither pin
+    /// nor copy the block until the move ended.
+    pub(crate) fn moved_elsewhere(&self, queue: QueueId, id: BlockId) -> bool
+        requires
+            self.inv(),
+    {
+        match self.block_page_set(id) {
+            Some((ledger, set)) => match self.ledger_find(ledger) {
+                Some(lidx) => self.ledgers.val_at(lidx).foreign_move(set, queue),
+                None => false,
+            },
+            None => false,
+        }
+    }
+
+    /// The tables, or a copy, of queue pair `queue` name the pages of block `id` (a pin of its
+    /// key, or a clone that reads it): when the block is paged and `queue` does not hold its
+    /// ledger's lease, the ledger makes it unmovable ([`arena::Input::Pin`]).
+    pub(crate) fn pin_pages(&mut self, queue: QueueId, id: BlockId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        if let Some((ledger, set)) = self.block_page_set(id) {
+            let effects = self.ledger_take(ledger, arena::Input::Pin { queue, block: set });
+            self.apply(effects);
+        }
+    }
+
     pub(crate) fn block_units(&self, id: BlockId) -> u32 {
         if id < self.blocks.len() {
             match &self.blocks[id] {
@@ -4178,7 +4228,6 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups == old(self).groups,
     {
         let client = queue.0;
         let group = match self.settled(client, owner) {
@@ -4198,8 +4247,13 @@ impl BufferPool {
                 blocks@.len() == ki,
             decreases keys@.len() - ki,
         {
+            // A page another queue pair's workers move is repointed in their tables alone: the
+            // pin stops short of that block, as at a key no device copy serves.
             match self.usable(client, group, class, &keys[ki]) {
                 Some(bid) => {
+                    if self.moved_elsewhere(queue, bid) {
+                        break;
+                    }
                     blocks.push(bid);
                     ki = ki + 1;
                 }
@@ -4283,6 +4337,22 @@ impl BufferPool {
                 }
             }
             self.owners.swap_val(oidx, &mut found);
+        }
+
+        // The queue pair's tables name the pinned blocks' pages from now on: a paged block is
+        // moved by no allocator but its own lessee's, whose workers alone repoint tables.
+        let mut pi: usize = 0;
+        while pi < blocks.len()
+            invariant
+                self.inv(),
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= pi <= blocks@.len(),
+            decreases blocks@.len() - pi,
+        {
+            self.pin_pages(queue, blocks[pi]);
+            pi = pi + 1;
         }
 
         Ok(Some(Completion::Pinned {

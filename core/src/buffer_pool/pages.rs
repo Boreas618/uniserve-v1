@@ -15,6 +15,7 @@
 //! | --- | --- |
 //! | `Grow` | [`arena::Input::Step`] to the ledger that holds the group's arenas, whichever session's queue pair asks: one page set per item, the pages of the blocks the item's owner does not hold yet, placed whole or not at all |
 //! | `Lease` | [`arena::Input::Lease`] to the ledger that holds the arena, once the session maps every arena of it ([`BufferPool::lease`]) |
+//! | `Pin` of a paged block's key, or the `Clone` that copies it | [`arena::Input::Pin`] of its page set to the ledger that holds it, which makes it unmovable unless the queue pair holds the lease; neither takes a block a page of which another queue pair's workers move ([`arena::Arenas::foreign_move`]) |
 //! | an answer made by consuming [`Allocate`] or [`Migrate`], a move's end by consuming [`Move`] | the ledger's own [`arena::Allocate::answer`], [`arena::Migrate::answer`], [`arena::Move::finished`] |
 //! | the drop of a paged block's last reference ([`BufferPool::reclaim`]) | [`arena::Input::Release`] of its pages, its readers having ended |
 //! | `Advance` of any group | [`arena::Input::Advance`] to every ledger: a shared page's readers may be of another session |
@@ -33,7 +34,9 @@
 //! arena; it is granted the lease at its admission once the lessee's session closed, and takes
 //! it by `Lease` when it is promoted. Its steps are placed by the lessee's allocator meanwhile,
 //! and the ledger makes their blocks unmovable, as it makes every block live when a lease
-//! passes: only the tables of the lessee's workers are repointed at a move's end.
+//! passes and every block another queue pair pins or copies (`arena::Input::Pin`): only the
+//! tables of the lessee's workers are repointed at a move's end. For the same reason no queue
+//! pair pins or copies a block a page of which another queue pair's workers move.
 //!
 //! The ledger's `Place` records the pages in their blocks and completes the `Grow` item with
 //! [`Completion::Place`]; `Repointed` repoints a block's record; `Shortage` gives up the set's
