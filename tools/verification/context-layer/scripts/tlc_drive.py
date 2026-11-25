@@ -90,6 +90,7 @@ ALL_CONFIGS: tuple[str, ...] = (
     "MC_Tier",
     "MC_Disagg",
     "MC_SkipReading",
+    "MC_NoWrite",
 )
 
 # The operator definitions of each `configs/MC_*.tla` the `.cfg` substitutes
@@ -163,6 +164,11 @@ CONFIG_DECLS: dict[str, dict[str, Any]] = {
         "prompts": {"r1": "aba", "r2": "aba"},
         "homes": {"r1": "g1", "r2": "g1"},
     },
+    "MC_NoWrite": {
+        "contexts": [("kv", _KV), ("gdn", _GDN)],
+        "prompts": {"r1": "aba", "r2": "aba"},
+        "homes": {"r1": "g1", "r2": "g1"},
+    },
 }
 
 # The tokens of every configuration (`Vocab`), numbered from 1.
@@ -222,6 +228,10 @@ def config_meta(cfg: str) -> dict[str, Any]:
         "salts": [decls.get("salts", {}).get(r, "s1") for r in requests],
         # Each request's `skip_reading_prefix_cache`: its membership of `SkipReading`.
         "skips": [r in tla_names(consts.get("SkipReading", "{}")) for r in requests],
+        # Each request's `no_write`: its membership of `NoWrite`.
+        "no_writes": [
+            r in tla_names(consts.get("NoWrite", "{}")) for r in requests
+        ],
     }
 
 
@@ -748,6 +758,8 @@ struct Driver {
     salts: Vec<Vec<u8>>,
     /// Per TLA request, whether it skips reading the prefix cache (`SkipReading`).
     skips: Vec<bool>,
+    /// Per TLA request, whether it writes nothing to the prefix cache (`NoWrite`).
+    no_writes: Vec<bool>,
     /// TLA request -> Rust slot.
     slot: Vec<usize>,
     /// Per TLA request, the `top` of the `Picked` output of each step in flight (`asked`).
@@ -778,6 +790,7 @@ impl Driver {
         let prompts: Vec<Vec<Token>> = meta.get("prompts").as_arr().iter().map(parse_tokens).collect();
         let salts: Vec<Vec<u8>> = meta.get("salts").as_arr().iter().map(|x| x.as_str().as_bytes().to_vec()).collect();
         let skips: Vec<bool> = meta.get("skips").as_arr().iter().map(|x| x.as_bool()).collect();
+        let no_writes: Vec<bool> = meta.get("no_writes").as_arr().iter().map(|x| x.as_bool()).collect();
         let n = homes.len();
         Self {
             m,
@@ -789,6 +802,7 @@ impl Driver {
             prompts,
             salts,
             skips,
+            no_writes,
             slot: (0..n).collect(),
             asked: vec![Vec::new(); n],
             ids: BTreeMap::new(),
@@ -978,8 +992,9 @@ impl Driver {
             append(c) && *cell(c, k) == TCell::Own && ((k as i64) * b >= reserved(c) || passed(c, k))
         };
         let unheld = |c: usize, k: usize| append(c) && matches!(cell(c, k), TCell::Ref(_)) && passed(c, k);
+        // A request of `NoWrite` keeps the blocks it fills as its own.
         let full = |c: usize, k: usize| {
-            append(c) && *cell(c, k) == TCell::Own && (k as i64 + 1) * b <= kept && !passed(c, k)
+            append(c) && *cell(c, k) == TCell::Own && (k as i64 + 1) * b <= kept && !passed(c, k) && !self.no_writes[r]
         };
         // Every key the request publishes is named under its own salt.
         let salt = self.salts[r].clone();
@@ -1229,13 +1244,14 @@ impl Driver {
                 let prompt = self.prompts[r].clone();
                 let salt = self.salts[r].clone();
                 let skip_reading_prefix_cache = self.skips[r];
+                let no_write = self.no_writes[r];
                 // Rust reuses its lowest free slot: the driver follows TLA request `r` there,
                 // and the forgotten TLA request that held it to `r`'s former slot.
                 let s2 = (0..self.m.requests().len())
                     .find(|&i| self.m.requests()[i].state == RequestState::Free)
                     .unwrap_or_else(|| panic!("{ctx}: no free Rust slot"));
                 self.expect(
-                    Input::AddRequest { home, prompt, inputs: Vec::new(), salt, skip_reading_prefix_cache },
+                    Input::AddRequest { home, prompt, inputs: Vec::new(), salt, skip_reading_prefix_cache, no_write },
                     vec![Output::Added { request: s2 }],
                     ctx,
                 );
@@ -1385,8 +1401,9 @@ fn main() {
             assert_eq!(init.grp[r], d.homes[r], "{ctx0}: home of r{r}");
             let (home, prompt, salt) = (d.homes[r], d.prompts[r].clone(), d.salts[r].clone());
             let skip_reading_prefix_cache = d.skips[r];
+            let no_write = d.no_writes[r];
             d.expect(
-                Input::AddRequest { home, prompt, inputs: Vec::new(), salt, skip_reading_prefix_cache },
+                Input::AddRequest { home, prompt, inputs: Vec::new(), salt, skip_reading_prefix_cache, no_write },
                 vec![Output::Added { request: r }],
                 &ctx0,
             );

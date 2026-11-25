@@ -223,6 +223,10 @@ pub struct Request {
     /// that scores its prompt), fixed at `AddRequest`: it starts every admission at depth 0 and
     /// still publishes what it commits.
     pub skip_reading_prefix_cache: bool,
+    /// Whether the request writes nothing to the prefix cache (a cache policy that writes
+    /// nothing), fixed at `AddRequest`: its commits publish no block and take no snapshot, and the
+    /// blocks they fill stay its own (`Contexts.tla` `NoWrite`).
+    pub no_write: bool,
     /// Committed position currently held in this request's contexts.
     pub n: usize,
     /// Group currently hosting this request's contexts.
@@ -251,13 +255,15 @@ pub enum Input {
     /// `salt` is the request's opaque isolation key (an adapter's identity, a client's cache
     /// salt): the root of every key the request's blocks are named under, so requests of
     /// different salts never share a block (C15 `SaltIsolated`). `skip_reading_prefix_cache`
-    /// makes every admission of the request start at depth 0, mapping nothing.
+    /// makes every admission of the request start at depth 0, mapping nothing. `no_write` makes
+    /// its commits publish nothing: the blocks they fill stay its own.
     AddRequest {
         home: usize,
         prompt: Vec<Token>,
         inputs: Vec<Placeholder>,
         salt: Vec<u8>,
         skip_reading_prefix_cache: bool,
+        no_write: bool,
     },
     /// Admit waiting request `request`, mapping the deepest prefix all contexts reach.
     Admit { request: usize },
@@ -728,6 +734,7 @@ impl Clone for Request {
             inputs: self.inputs.clone(),
             salt: self.salt,
             skip_reading_prefix_cache: self.skip_reading_prefix_cache,
+            no_write: self.no_write,
             n: self.n,
             group: self.group,
             chain: self.chain.clone(),
@@ -747,6 +754,7 @@ impl core::fmt::Debug for Request {
             .field("rec", &self.rec)
             .field("inputs", &self.inputs)
             .field("skip_reading_prefix_cache", &self.skip_reading_prefix_cache)
+            .field("no_write", &self.no_write)
             .field("n", &self.n)
             .field("group", &self.group)
             .field("tab", &self.tab)
@@ -762,6 +770,7 @@ impl PartialEq for Request {
             && self.rec == other.rec
             && self.inputs == other.inputs
             && self.skip_reading_prefix_cache == other.skip_reading_prefix_cache
+            && self.no_write == other.no_write
             && self.n == other.n
             && self.group == other.group
             && self.chain == other.chain
@@ -776,13 +785,14 @@ impl Eq for Request {}
 impl Clone for Input {
     fn clone(&self) -> Self {
         match self {
-            Self::AddRequest { home, prompt, inputs, salt, skip_reading_prefix_cache } => {
+            Self::AddRequest { home, prompt, inputs, salt, skip_reading_prefix_cache, no_write } => {
                 Self::AddRequest {
                     home: *home,
                     prompt: prompt.clone(),
                     inputs: inputs.clone(),
                     salt: salt.clone(),
                     skip_reading_prefix_cache: *skip_reading_prefix_cache,
+                    no_write: *no_write,
                 }
             },
             Self::Admit { request } => Self::Admit { request: *request },

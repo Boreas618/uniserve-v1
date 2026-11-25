@@ -52,6 +52,23 @@ fn add_salted(m: &mut Contexts, home: usize, prompt: Vec<Token>, salt: Vec<u8>) 
         inputs: Vec::new(),
         salt,
         skip_reading_prefix_cache: false,
+        no_write: false,
+    };
+    match take(m, input).as_slice() {
+        [Output::Added { request }] => *request,
+        other => panic!("expected Added, got {other:?}"),
+    }
+}
+
+/// Adds a request that writes nothing to the prefix cache.
+fn add_no_write(m: &mut Contexts, home: usize, prompt: Vec<Token>) -> usize {
+    let input = Input::AddRequest {
+        home,
+        prompt,
+        inputs: Vec::new(),
+        salt: Vec::new(),
+        skip_reading_prefix_cache: false,
+        no_write: true,
     };
     match take(m, input).as_slice() {
         [Output::Added { request }] => *request,
@@ -216,6 +233,51 @@ fn requests_of_different_salts_share_no_block_or_snapshot() {
     for (_, _, digest) in &mapped {
         assert!(published.contains(digest));
     }
+}
+
+/// A request that writes nothing publishes nothing: the blocks its commits fill stay its own, a
+/// snapshot listed for it is refused, and a later request of its prompt maps nothing of it. It
+/// still maps what the cache holds.
+#[test]
+fn a_request_that_writes_nothing_keeps_the_blocks_it_fills() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent()], 1);
+    let prompt = vec![1, 2, 3, 4, 5];
+    let unwritten = add_no_write(&mut m, 0, prompt.clone());
+    assert_eq!(admit_request(&mut m, unwritten), (0, Vec::new()));
+
+    // Positions 0..4 fill blocks 0 and 1 and cross the boundary at 4.
+    let top = pick(&mut m, unwritten, 4);
+    place(&mut m, unwritten, top);
+    forward(&mut m, unwritten, Vec::new());
+    let snapshot = take(
+        &mut m,
+        Input::Commit {
+            request: unwritten,
+            snapshots: vec![1],
+        },
+    );
+    assert!(refused(&snapshot));
+    let landed = commit(&mut m, unwritten, Vec::new());
+    assert_eq!(landed.committed_pos, 4);
+    assert!(landed.published.is_empty());
+    assert!(landed.mapped.is_empty());
+    assert_eq!(cell(&m, unwritten, 0, 0), Cell::Own);
+    assert_eq!(cell(&m, unwritten, 0, 1), Cell::Own);
+    assert!(catalogue(&m, 0).is_empty());
+
+    // A request of the same prompt finds nothing cached and publishes what it fills, the
+    // snapshot at 4 included.
+    let writer = add(&mut m, 0, prompt.clone());
+    assert_eq!(admit_request(&mut m, writer), (0, Vec::new()));
+    let top = pick(&mut m, writer, 4);
+    place(&mut m, writer, top);
+    forward(&mut m, writer, Vec::new());
+    assert_eq!(commit(&mut m, writer, vec![1]).published.len(), 3);
+
+    // A request that writes nothing maps what the cache holds.
+    let reader = add_no_write(&mut m, 0, prompt);
+    let (prefix, mapped) = admit_request(&mut m, reader);
+    assert_eq!((prefix, mapped.len()), (4, 3));
 }
 
 #[test]

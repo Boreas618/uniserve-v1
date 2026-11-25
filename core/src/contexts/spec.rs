@@ -829,12 +829,13 @@ impl Contexts {
                     match #[trigger] req.tab@[c]@[k] {
                         Cell::Empty => true,
                         // C12 Released: a private position lies in the reservation. Filled: a
-                        // private block is never filled by the committed positions (a commit
-                        // publishes the blocks it fills), so the cells below the committed
-                        // positions are shared or empty.
+                        // private block of a request that writes is never filled by the
+                        // committed positions (a commit publishes the blocks it fills), so the
+                        // cells below the committed positions are shared or empty; a request
+                        // that writes nothing keeps the blocks it fills as its own.
                         Cell::Own => self.decls@[c].kind == Kind::Append
                             && k * b < spec_upper_c(req, self.decls@[c].ahead as nat)
-                            && (k + 1) * b > req.n as int,
+                            && spec_filled_own(req, b, self.decls@[c].window as int, k),
                         // C5 Isolated: a held shared block is one of the request's group; an
                         // appended one holds committed positions only. Windowed: no appended
                         // block the window passed is held (a commit drops what its window
@@ -1252,6 +1253,7 @@ pub open(crate) spec fn spec_same_record(pr: Request, qr: Request) -> bool {
     &&& pr.inputs@ == qr.inputs@
     &&& pr.salt@ == qr.salt@
     &&& pr.skip_reading_prefix_cache == qr.skip_reading_prefix_cache
+    &&& pr.no_write == qr.no_write
     &&& pr.chain@ == qr.chain@
     &&& pr.group == qr.group
 }
@@ -1285,6 +1287,7 @@ pub open(crate) spec fn spec_add_request(
     inputs: Seq<Placeholder>,
     salt: Seq<u8>,
     skip_reading_prefix_cache: bool,
+    no_write: bool,
 ) -> bool {
     let r = spec_first_free(pre.reqs@, 0);
     &&& spec_same_config(pre, post)
@@ -1306,6 +1309,7 @@ pub open(crate) spec fn spec_add_request(
         &&& q.inputs@ == inputs
         &&& q.salt@ == salt
         &&& q.skip_reading_prefix_cache == skip_reading_prefix_cache
+        &&& q.no_write == no_write
         &&& q.n == 0
         &&& q.group == home
         &&& q.steps@.len() == 0
@@ -1715,11 +1719,23 @@ pub open(crate) spec fn commit_unheld(pre: Contexts, p: Request, c: int, k: int)
     &&& commit_passed(pre, p, c, k)
 }
 
+/// C13 Filled and C14 Windowed of private block `k` of running request `req`, in a context of
+/// blocks of `b` positions and window `w` (`0` for none): the block reaches past the committed
+/// positions, or the request writes nothing (it keeps the blocks it fills) and the window still
+/// reads the block.
+pub open(crate) spec fn spec_filled_own(req: Request, b: int, w: int, k: int) -> bool {
+    ||| (k + 1) * b > req.n as int
+    ||| req.no_write && (w == 0 || (k + 1) * b + w > req.n as int)
+}
+
+/// Block `k` of context `c` is filled by the kept positions and published (or mapped to the
+/// group's block of its key); a request that writes nothing keeps it as its own.
 pub open(crate) spec fn commit_full(pre: Contexts, p: Request, c: int, k: int) -> bool {
     &&& pre.decls@[c].kind == Kind::Append
     &&& p.tab@[c]@[k] == Cell::Own
     &&& (k + 1) * (pre.block_size as int) <= commit_kept(p)
     &&& !commit_passed(pre, p, c, k)
+    &&& !p.no_write
 }
 
 /// The digest a filled block is published under: its key over the record the step leaves.
@@ -1811,7 +1827,8 @@ pub open(crate) spec fn commit_cell(pre: Contexts, p: Request, snapshots: Seq<us
     }
 }
 
-/// `Contexts.tla` `Commit(r)`: the oldest step lands with the `snapshots` the caller lists.
+/// `Contexts.tla` `Commit(r)`: the oldest step lands with the `snapshots` the caller lists, none
+/// for a request that writes nothing.
 #[verifier::opaque]
 pub open(crate) spec fn spec_commit(pre: Contexts, post: Contexts, r: usize, snapshots: Seq<usize>) -> bool {
     let b = pre.block_size as int;
@@ -1824,6 +1841,7 @@ pub open(crate) spec fn spec_commit(pre: Contexts, post: Contexts, r: usize, sna
     &&& pre.reqs@[r as int].state == RequestState::Running
     &&& pre.reqs@[r as int].steps@.len() > 0
     &&& pre.reqs@[r as int].steps@[0].forwarded
+    &&& pre.reqs@[r as int].no_write ==> snapshots.len() == 0
     &&& ({
         let p = pre.reqs@[r as int];
         let q = post.reqs@[r as int];
@@ -1851,6 +1869,7 @@ pub open(crate) spec fn spec_commit(pre: Contexts, post: Contexts, r: usize, sna
         &&& q.rec@ == r2
         &&& q.inputs@ == p.inputs@
         &&& q.salt@ == p.salt@
+        &&& q.no_write == p.no_write
         &&& q.group == p.group
         &&& spec_chain_ok(q, pre.block_size as nat)
         &&& spec_req_shape(q, nc, ni, pre.block_size as nat)
@@ -2223,6 +2242,7 @@ pub open(crate) spec fn spec_move(pre: Contexts, post: Contexts, r: usize, group
         &&& q.rec@ == p.rec@
         &&& q.inputs@ == p.inputs@
         &&& q.salt@ == p.salt@
+        &&& q.no_write == p.no_write
         &&& q.chain@ == p.chain@
         &&& q.steps@.len() == 0
         &&& spec_same_cells(q, p)

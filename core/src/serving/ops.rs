@@ -4362,7 +4362,8 @@ impl Serving {
         let m = self.contexts.reqs[slot].steps[0].committed_pos;
         let bound = self.contexts.reqs[slot].steps[0].bound;
         let held = self.contexts.reqs[slot].steps.len();
-        let snapshots = copy_indices(&self.snapshots);
+        // A request that writes nothing takes no snapshot.
+        let snapshots = if self.contexts.reqs[slot].no_write { Vec::new() } else { copy_indices(&self.snapshots) };
         let ghost snapped = snapshots@;
         self.contexts.take(CtxInput::Commit { request: slot, snapshots });
         let ghost landed_c = self.contexts;
@@ -5362,9 +5363,10 @@ proof fn lemma_added(
     inputs: Seq<Placeholder>,
     salt: Seq<u8>,
     skip: bool,
+    no_write: bool,
 )
     requires
-        spec_add_request(pre, post, home, prompt, inputs, salt, skip),
+        spec_add_request(pre, post, home, prompt, inputs, salt, skip, no_write),
         0 <= crate::contexts::spec_first_free(pre.reqs@, 0) <= pre.reqs@.len(),
     ensures
         ({
@@ -5567,6 +5569,7 @@ impl Serving {
             inputs,
             salt,
             skip_reading_prefix_cache,
+            no_write,
             import,
         } = arrival;
         // An import names positions of the prompt.
@@ -5596,6 +5599,7 @@ impl Serving {
             inputs,
             salt,
             skip_reading_prefix_cache,
+            no_write,
         });
         let ghost added = self.contexts;
         let _ = self.drain_contexts(request, slot, home, 0, &mut none);
@@ -5606,7 +5610,7 @@ impl Serving {
         if !waits {
             proof {
                 if !spec_stutter(pre.contexts, added) {
-                    lemma_added(pre.contexts, added, home as usize, prompt@, rows, key, skip_reading_prefix_cache);
+                    lemma_added(pre.contexts, added, home as usize, prompt@, rows, key, skip_reading_prefix_cache, no_write);
                 }
             }
             self.refuse();
@@ -5618,7 +5622,7 @@ impl Serving {
         }
         proof {
             assert(!spec_stutter(pre.contexts, added));
-            lemma_added(pre.contexts, added, home as usize, prompt@, rows, key, skip_reading_prefix_cache);
+            lemma_added(pre.contexts, added, home as usize, prompt@, rows, key, skip_reading_prefix_cache, no_write);
         }
         let ghost waiting = self.contexts;
 

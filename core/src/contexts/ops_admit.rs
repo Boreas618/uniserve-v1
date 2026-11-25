@@ -1012,6 +1012,7 @@ impl Contexts {
             inputs: Vec::new(),
             salt: Ghost(Seq::empty()),
             skip_reading_prefix_cache: false,
+            no_write: false,
             n: 0,
             group: 0,
             chain: Vec::new(),

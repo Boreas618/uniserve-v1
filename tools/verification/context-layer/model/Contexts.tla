@@ -83,6 +83,8 @@ CONSTANTS
     Imports,     \* the requests a decode host admits with a prompt a prefill host computed
     SkipReading, \* the requests that skip reading the prefix cache (vLLM's
                  \* `skip_reading_prefix_cache`: a policy that reads nothing, a scored prompt)
+    NoWrite,     \* the requests whose commits publish nothing (a cache policy that writes
+                 \* nothing): their filled blocks stay their own
     Hazards      \* the hazards switched on
 
 \* A position cell: no position, a private one of the request, or one of the
@@ -510,13 +512,16 @@ Commit(r) ==
             /\ ((k - 1) * B >= reserved(c) \/ passed(c, k))
         unheld(c, k) == c \in Appended /\ IsRef(tab[r][c][k]) /\ passed(c, k)
         \* A private block the kept positions fill. `KeepFilled` leaves it
-        \* private instead of publishing it.
+        \* private instead of publishing it. A request of `NoWrite` publishes
+        \* nothing: its filled blocks stay its own. `PublishNoWrite` publishes
+        \* them all the same.
         full(c, k) ==
             /\ c \in Appended
             /\ tab[r][c][k] = Own
             /\ k * B <= kept
             /\ ~passed(c, k)
             /\ "KeepFilled" \notin Hazards
+            /\ r \notin NoWrite \/ "PublishNoWrite" \in Hazards
         pubKey(c, k) == BlockKey(ver, c, Salt[r], r2, k)
         \* A filled block whose key a shared block of the group holds already
         \* maps that block, and its own positions are released.
@@ -544,7 +549,7 @@ Commit(r) ==
     /\ steps[r] # <<>>
     /\ s.fwd
     \* The snapshots the base asks the pool for; one under a key the group
-    \* holds is mapped.
+    \* holds is mapped. A request of `NoWrite` takes none.
     /\ \E snaps \in SUBSET Overwritten :
         LET snapKey(c) == SnapKey(ver, c, Salt[r], s.inputs, boundary)
             newSnaps == {c \in snaps : ~Found(g, snapKey(c))}
@@ -554,6 +559,7 @@ Commit(r) ==
                     ELSE tab[r][c][k]]]
         IN
         /\ boundary > 0 \/ snaps = {}
+        /\ r \notin NoWrite \/ "PublishNoWrite" \in Hazards \/ snaps = {}
         /\ shared' = shared
               \cup {<<g, pubKey(x[1], x[2]), pval[r][x[1]][x[2]]>> : x \in fresh}
               \cup {<<g, snapKey(c),
@@ -585,6 +591,11 @@ Commit(r) ==
               \cup (IF ("faultKept" \o r) \in seen THEN {"faultCommit"} ELSE {})
               \* A step past the bound the schedule gives: an import's.
               \cup (IF s.bound > MaxBound THEN {"importCommit"} ELSE {})
+              \* A request of `NoWrite` reaches its length holding a block its
+              \* committed positions filled as its own (`unwritten`).
+              \cup (IF r \in NoWrite /\ done
+                       /\ \E c \in Appended, k \in Indices : tab[r][c][k] = Own /\ k * B <= kept
+                    THEN {"unwritten"} ELSE {})
     /\ UNCHANGED <<grp, ver, faults, moves, preempts, forgets, tier>>
 
 \* A waiting or running request ends, whatever steps it has in flight (a stop

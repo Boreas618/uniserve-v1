@@ -136,6 +136,7 @@ pub open(crate) spec fn commit_landed(pre: Contexts, post: Contexts, r: int, sna
     &&& q.rec@ == r2
     &&& q.inputs@ == p.inputs@
     &&& q.salt@ == p.salt@
+    &&& q.no_write == p.no_write
     &&& q.group == p.group
     &&& spec_chain_ok(q, b)
     &&& spec_req_shape(q, nc, ni, b)
@@ -371,8 +372,9 @@ pub(crate) proof fn lemma_block_digest_prefix(
     }
 }
 
-/// A cell of appended context `c` outside `commit_lo .. commit_hi` is no private block, and the
-/// commit leaves it as it is.
+/// A cell of appended context `c` outside `commit_lo .. commit_hi` is no private block of a
+/// request that writes (one that writes nothing keeps the blocks it filled, which no window
+/// passes there), and the commit leaves it as it is.
 pub(crate) proof fn lemma_commit_outside(pre: Contexts, r: int, snaps: Seq<usize>, c: int, k: int)
     requires
         pre.state_wf(),
@@ -382,7 +384,7 @@ pub(crate) proof fn lemma_commit_outside(pre: Contexts, r: int, snaps: Seq<usize
         0 <= k < pre.num_indices as int,
         k < commit_lo(pre, pre.reqs@[r], c) || k >= commit_hi(pre, pre.reqs@[r], c),
     ensures
-        pre.reqs@[r].tab@[c]@[k] != Cell::Own,
+        !pre.reqs@[r].no_write ==> pre.reqs@[r].tab@[c]@[k] != Cell::Own,
         commit_cell(pre, pre.reqs@[r], snaps, c, k, pre.reqs@[r].tab@[c]@[k]),
 {
     let p = pre.reqs@[r];
@@ -414,7 +416,19 @@ pub(crate) proof fn lemma_commit_outside(pre: Contexts, r: int, snaps: Seq<usize
     match cell {
         Cell::Empty => {},
         Cell::Own => {
-            assert(k * b < u && (k + 1) * b > n);
+            assert(k * b < u && spec_filled_own(p, b, w, k));
+            if p.no_write {
+                // A block it filled below `lo`, which no window reads past: it stays, neither
+                // dropped (it lies within the committed positions) nor published.
+                assert(k < lo);
+                assert(w == 0);
+                assert(!commit_passed(pre, p, c, k));
+                assert(n <= commit_reserved(pre, p, c));
+                assert(!commit_dropped(pre, p, c, k));
+                assert(!commit_full(pre, p, c, k));
+            } else {
+                assert((k + 1) * b > n);
+            }
         },
         Cell::Shared(d) => {
             assert((k + 1) * b <= n);
@@ -833,7 +847,8 @@ impl Contexts {
     /// taking a snapshot of each overwritten context `snapshots` lists at the block boundary the
     /// step crossed, and emits `Output::Committed`. Emits `Output::Rejected` and changes nothing
     /// else when the request is not running, its oldest step has not run, or `snapshots` lists
-    /// a context that is not overwritten or any while the step crossed no boundary.
+    /// a context that is not overwritten, any while the step crossed no boundary, or any for a
+    /// request that writes nothing.
     pub(crate) fn commit(&mut self, request: usize, snapshots: Vec<usize>)
         requires
             old(self).wf(),
@@ -865,6 +880,12 @@ impl Contexts {
         }
         let crossed = (kept / b) * b;
         let boundary = if crossed > base { crossed } else { 0 };
+
+        // A request that writes nothing takes no snapshot.
+        if self.reqs[request].no_write && snapshots.len() > 0 {
+            self.emit(Output::Rejected { reason: "commit: a request that writes nothing takes no snapshot" });
+            return;
+        }
 
         let mask = match self.snapshot_mask(boundary, &snapshots) {
             Some(mask) => mask,
@@ -980,6 +1001,7 @@ impl Contexts {
         requires
             old(self).wf(),
             commit_landing(*old(self), r as int),
+            old(self).reqs@[r as int].no_write ==> snaps@.len() == 0,
             boundary as int == commit_boundary(*old(self), old(self).reqs@[r as int]),
             mask@.len() == old(self).decls@.len(),
             forall|c: int| 0 <= c < mask@.len() ==>
@@ -1005,6 +1027,7 @@ impl Contexts {
             inputs: Vec::new(),
             salt: Ghost(Seq::empty()),
             skip_reading_prefix_cache: false,
+            no_write: false,
             n: 0,
             group: 0,
             chain: Vec::new(),
@@ -1024,6 +1047,7 @@ impl Contexts {
         let ghost r2 = landed.record@;
         let kept = landed.committed_pos;
         let n = req.n;
+        let no_write = req.no_write;
         req.rec.append(&mut landed.out);
         proof {
             assert(p.steps@.remove(0) =~= commit_rest(p));
@@ -1077,6 +1101,7 @@ impl Contexts {
                 ver == pre.ver,
                 kept == p.steps@[0].committed_pos,
                 n == p.n,
+                no_write == p.no_write,
                 upper as int == spec_upper(p),
                 rest_bound as int == spec_sum_bounds(commit_rest(p)),
                 rest_len as int == commit_rest(p).len(),
@@ -1096,6 +1121,7 @@ impl Contexts {
                 forall|cc: int| c <= cc < nc ==> (#[trigger] req.tab@[cc])@ == p.tab@[cc]@,
                 req.state == p.state,
                 req.n == p.n,
+                req.no_write == p.no_write,
                 req.group == p.group,
                 req.steps@ == commit_rest(p),
                 req.live@ == p.live@,
@@ -1123,6 +1149,7 @@ impl Contexts {
                     n,
                     upper,
                     kept,
+                    no_write,
                     rest_bound,
                     rest_len,
                     &mut published,
@@ -1269,6 +1296,7 @@ impl Contexts {
         n: usize,
         upper: usize,
         kept: usize,
+        no_write: bool,
         rest_bound: usize,
         rest_len: usize,
         published: &mut Vec<(usize, usize, BlockKey)>,
@@ -1289,6 +1317,7 @@ impl Contexts {
             n == pre.reqs@[r].n,
             upper as int == spec_upper(pre.reqs@[r]),
             kept == pre.reqs@[r].steps@[0].committed_pos,
+            no_write == pre.reqs@[r].no_write,
             rest_bound as int == spec_sum_bounds(commit_rest(pre.reqs@[r])),
             rest_len as int == commit_rest(pre.reqs@[r]).len(),
             old(row)@ == pre.reqs@[r].tab@[c as int]@,
@@ -1360,6 +1389,7 @@ impl Contexts {
                 bi == b as int,
                 ni == pre.num_indices as int,
                 kept == p.steps@[0].committed_pos,
+                no_write == p.no_write,
                 (kept as int) < rec@.len(),
                 reserved as int == commit_reserved(pre, p, c as int),
                 kept <= reserved,
@@ -1407,9 +1437,10 @@ impl Contexts {
                             assert(!commit_full(pre, p, c as int, k as int));
                             lemma_map_at_advance(pre, p, snaps, m0, c as int, k as int, c as int, k as int + 1);
                         }
-                    } else if (k + 1) * b <= kept {
+                    } else if !no_write && (k + 1) * b <= kept {
                         // Filled by the kept positions: published under its key over `r2`, or
-                        // mapped to the group's shared block of that key.
+                        // mapped to the group's shared block of that key. A request that
+                        // writes nothing keeps it as its own.
                         proof {
                             assert(commit_full(pre, p, c as int, k as int));
                             assert((k + 1) * b + decl.after <= rec@.len());
@@ -1455,7 +1486,8 @@ impl Contexts {
                             assert(commit_cell(pre, p, snaps, c as int, k as int, Cell::Shared(d)));
                         }
                     } else {
-                        // Still reserved and not filled: it stays private.
+                        // Still reserved and not filled, or filled by a request that writes
+                        // nothing: it stays private.
                         proof {
                             assert(!commit_full(pre, p, c as int, k as int));
                             lemma_map_at_advance(pre, p, snaps, m0, c as int, k as int, c as int, k as int + 1);
@@ -1633,6 +1665,7 @@ pub(crate) proof fn lemma_commit_refines(pre: Contexts, post: Contexts, r: int, 
         0 <= r <= usize::MAX,
         commit_landing(pre, r),
         commit_landed(pre, post, r, snaps),
+        pre.reqs@[r].no_write ==> snaps.len() == 0,
     ensures
         spec_commit(pre, post, r as usize, snaps),
 {
@@ -1643,6 +1676,36 @@ pub(crate) proof fn lemma_commit_refines(pre: Contexts, post: Contexts, r: int, 
     lemma_landing(pre, r);
     assert(post.shared@[g].map_view() == post.shared@[g].map_view());
     assert forall|x: Key| #[trigger] post.has(g, x) == post.shared@[g].map_view().contains_key(x) by {};
+}
+
+/// C17 WriteAround: a commit of a request that writes nothing publishes nothing. No block it
+/// fills is published (`commit_full` excludes it) and it lists no snapshot, so every group's
+/// catalogue is the one before the commit.
+pub(crate) proof fn lemma_commit_writes_around(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
+    requires
+        pre.state_wf(),
+        0 <= r <= usize::MAX,
+        spec_commit(pre, post, r as usize, snaps),
+        pre.reqs@[r].no_write,
+    ensures
+        forall|g: int, x: Key| #[trigger] post.has(g, x) <==> pre.has(g, x),
+{
+    reveal(spec_commit);
+    let p = pre.reqs@[r];
+    let g0 = p.group as int;
+    lemma_landing(pre, r);
+    assert(snaps.len() == 0);
+    assert forall|g: int, x: Key| #[trigger] post.has(g, x) <==> pre.has(g, x) by {
+        if 0 <= g < pre.shared@.len() && g != g0 {
+            assert(spec_group_same(pre, post, g));
+        }
+        if g == g0 {
+            assert forall|c: int, k: int| !#[trigger] commit_fresh(pre, p, c, k) by {};
+            assert forall|c: int| !#[trigger] commit_new_snap(pre, p, snaps, c) by {
+                assert(!snaps.contains(c as usize));
+            };
+        }
+    };
 }
 
 /// The commit of `r` keeps the invariant, and grows the request's record by appending (C11);
@@ -2000,7 +2063,8 @@ proof fn lemma_commit_cell(pre: Contexts, post: Contexts, r: int, snaps: Seq<usi
                 &&& cell == Cell::Own ==> {
                     &&& old_cell == Cell::Own
                     &&& k * b < commit_reserved(pre, p, c)
-                    &&& (k + 1) * b > m
+                    &&& !commit_passed(pre, p, c, k)
+                    &&& ((k + 1) * b > m || p.no_write)
                 }
                 &&& (old_cell == Cell::Own && k * b < commit_reserved(pre, p, c) && (k + 1) * b > m) ==> cell == Cell::Own
                 &&& cell is Shared ==> {
@@ -2101,7 +2165,7 @@ proof fn lemma_commit_req_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq<
                     Cell::Empty => true,
                     Cell::Own => post.decls@[c].kind == Kind::Append
                         && k * b < spec_upper_c(req, post.decls@[c].ahead as nat)
-                        && (k + 1) * b > req.n as int,
+                        && spec_filled_own(req, b, post.decls@[c].window as int, k),
                     Cell::Shared(d) => post.has(req.group as int, d)
                         && (post.decls@[c].kind == Kind::Append ==> {
                             &&& (k + 1) * b <= req.n as int
@@ -2122,7 +2186,7 @@ proof fn lemma_commit_req_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq<
                         Cell::Empty => true,
                         Cell::Own => post.decls@[c].kind == Kind::Append
                             && k * (post.block_size as int) < spec_upper_c(req, post.decls@[c].ahead as nat)
-                            && (k + 1) * (post.block_size as int) > req.n as int,
+                            && spec_filled_own(req, (post.block_size as int), post.decls@[c].window as int, k),
                         Cell::Shared(d) => post.has(req.group as int, d)
                             && (post.decls@[c].kind == Kind::Append ==> {
                                 &&& (k + 1) * (post.block_size as int) <= req.n as int
@@ -2146,7 +2210,7 @@ proof fn lemma_commit_req_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq<
                     Cell::Empty => true,
                     Cell::Own => post.decls@[c].kind == Kind::Append
                         && k * (post.block_size as int) < spec_upper_c(q, post.decls@[c].ahead as nat)
-                        && (k + 1) * (post.block_size as int) > q.n as int,
+                        && spec_filled_own(q, (post.block_size as int), post.decls@[c].window as int, k),
                     Cell::Shared(d) => post.has(q.group as int, d)
                         && (post.decls@[c].kind == Kind::Append ==> {
                             &&& (k + 1) * (post.block_size as int) <= q.n as int

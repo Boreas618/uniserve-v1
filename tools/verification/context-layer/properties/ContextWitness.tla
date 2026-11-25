@@ -35,5 +35,6 @@ NoImported == "imported" \notin seen          \* a decode host imports positions
 NoImportCommit == "importCommit" \notin seen  \* an imported step commits, publishing what it filled
 NoImportLost == "importLost" \notin seen      \* an imported step is lost to a fault
 NoSkipped == "skipped" \notin seen            \* a request that skips reading the prefix cache starts at 0 where it would hit
+NoUnwritten == "unwritten" \notin seen        \* a request of `NoWrite` reaches its length holding a block it filled as its own
 
 =============================================================================

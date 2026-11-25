@@ -429,11 +429,24 @@ HAZARDS: tuple[Hazard, ...] = (
         mutations=(
             Mutation(
                 rel_path=f"{CONTEXTS}/ops_commit.rs",
-                old="                    } else if (k + 1) * b <= kept {",
-                new="                    } else if false && (k + 1) * b <= kept {",
+                old="                    } else if !no_write && (k + 1) * b <= kept {",
+                new="                    } else if false && !no_write && (k + 1) * b <= kept {",
             ),
         ),
         workload="commit",
+    ),
+    Hazard(
+        name="PublishNoWrite",
+        prop="WriteAround",
+        # A request that writes nothing keeps the blocks its commits fill as its own.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_commit.rs",
+                old="                    } else if !no_write && (k + 1) * b <= kept {",
+                new="                    } else if (k + 1) * b <= kept {",
+            ),
+        ),
+        workload="no_write",
     ),
     Hazard(
         name="Saltless",
@@ -616,8 +629,9 @@ fn state_violations(m: &Contexts, salts: &BTreeMap<usize, Vec<u8>>) -> Vec<(&'st
                 if own && k * b >= reach {
                     v.push(("Released", format!("request {r} ({c}, {k}) private past its reservation {reach}")));
                 }
-                // C13 Filled: the committed positions fill no private block.
-                if own && (k + 1) * b <= n {
+                // C13 Filled: the committed positions fill no private block of a request that
+                // writes.
+                if own && !q.no_write && (k + 1) * b <= n {
                     v.push(("Filled", format!("request {r} ({c}, {k}) private and filled by {n}")));
                 }
                 // C14 Windowed: no block the window passed is held.
@@ -696,7 +710,7 @@ fn ran(steps: &[evoserve_core::contexts::Step]) -> usize {
 }
 
 /// The action properties over one input: C6 (a step runs only once placed), C7
-/// HandoffKeeps, C8 FaultKeeps and C11 Recorded.
+/// HandoffKeeps, C8 FaultKeeps, C11 Recorded and C17 WriteAround.
 fn transition_violations(pre: &[Request], m: &Contexts, outs: &[Output], fault: bool) -> Vec<(&'static str, String)> {
     let mut v: Vec<(&'static str, String)> = Vec::new();
     let post = m.requests();
@@ -709,6 +723,12 @@ fn transition_violations(pre: &[Request], m: &Contexts, outs: &[Output], fault: 
             let i = ran(&p.steps);
             if i >= p.steps.len() || !p.steps[i].placed {
                 v.push(("Placement", format!("request {request} ran step {i}, which the pool had not placed")));
+            }
+        }
+        // C17 WriteAround: a commit of a request that writes nothing publishes nothing.
+        if let Output::Committed { request, published, .. } = o {
+            if pre.get(*request).is_some_and(|p| p.no_write) && !published.is_empty() {
+                v.push(("WriteAround", format!("request {request} writes nothing and published {} blocks", published.len())));
             }
         }
     }
@@ -776,9 +796,21 @@ impl Run {
         self.add_salted(home, prompt, b"")
     }
 
+    /// Adds a request that writes nothing to the prefix cache.
+    fn add_no_write(&mut self, home: usize, prompt: &[Token]) -> usize {
+        let outs = self.take(Input::AddRequest { home, prompt: prompt.to_vec(), inputs: Vec::new(), salt: Vec::new(), skip_reading_prefix_cache: false, no_write: true });
+        match outs.first() {
+            Some(Output::Added { request }) => {
+                self.salts.insert(*request, Vec::new());
+                *request
+            }
+            other => panic!("{}: adding a request gave {other:?}", self.name),
+        }
+    }
+
     /// Adds a request of isolation key `salt`.
     fn add_salted(&mut self, home: usize, prompt: &[Token], salt: &[u8]) -> usize {
-        let outs = self.take(Input::AddRequest { home, prompt: prompt.to_vec(), inputs: Vec::new(), salt: salt.to_vec(), skip_reading_prefix_cache: false });
+        let outs = self.take(Input::AddRequest { home, prompt: prompt.to_vec(), inputs: Vec::new(), salt: salt.to_vec(), skip_reading_prefix_cache: false, no_write: false });
         match outs.first() {
             Some(Output::Added { request }) => {
                 self.salts.insert(*request, salt.to_vec());
@@ -854,6 +886,18 @@ fn commit() -> Run {
     run.admit(r);
     run.step(r, 2, &[], &[]);
     run.step(r, 2, &[B, A], &[]);
+    run
+}
+
+/// A request that writes nothing runs to its length with the hybrid declaration: its steps fill
+/// blocks and cross boundaries, and it lists no snapshot.
+fn no_write() -> Run {
+    let mut run = Run::new("no_write", vec![kv(), gdn()], 1);
+    let r = run.add_no_write(0, &[A, B, A]);
+    run.admit(r);
+    run.step(r, 2, &[], &[]);
+    run.step(r, 2, &[B, A], &[]);
+    run.step(r, 2, &[B], &[]);
     run
 }
 
@@ -1071,6 +1115,7 @@ fn import() -> Run {
 fn main() {
     let workloads: Vec<(&str, fn() -> Run)> = vec![
         ("commit", commit),
+        ("no_write", no_write),
         ("reclaim", reclaim),
         ("window", window),
         ("hybrid_start", hybrid_start),

@@ -90,8 +90,8 @@ impl Machine for Contexts {
     /// changes nothing but the output queue).
     open spec fn spec_step(pre: Self, post: Self, input: Input) -> bool {
         spec_stutter(pre, post) || match input {
-            Input::AddRequest { home, prompt, inputs, salt, skip_reading_prefix_cache } =>
-                spec_add_request(pre, post, home, prompt@, inputs@, salt@, skip_reading_prefix_cache),
+            Input::AddRequest { home, prompt, inputs, salt, skip_reading_prefix_cache, no_write } =>
+                spec_add_request(pre, post, home, prompt@, inputs@, salt@, skip_reading_prefix_cache, no_write),
             Input::Admit { request } => spec_admit(pre, post, request),
             Input::Pick { request, bound } => spec_pick(pre, post, request, bound),
             Input::Import { request, through } => spec_import(pre, post, request, through),
@@ -120,8 +120,8 @@ impl Machine for Contexts {
     {
         let ghost input_spec = input;
         match input {
-            Input::AddRequest { home, prompt, inputs, salt, skip_reading_prefix_cache } =>
-                self.add_request(home, prompt, inputs, salt, skip_reading_prefix_cache),
+            Input::AddRequest { home, prompt, inputs, salt, skip_reading_prefix_cache, no_write } =>
+                self.add_request(home, prompt, inputs, salt, skip_reading_prefix_cache, no_write),
             Input::Admit { request } => self.admit(request),
             Input::Pick { request, bound } => self.pick(request, bound),
             Input::Import { request, through } => self.import(request, through),
@@ -431,7 +431,8 @@ impl Contexts {
                                     "request {r} ({c}, {k}) private past its reservation (C12)"
                                 ));
                             }
-                            if (k + 1) * b <= req.n {
+                            // A request that writes nothing keeps the blocks it fills.
+                            if !req.no_write && (k + 1) * b <= req.n {
                                 return Err(format!(
                                     "request {r} ({c}, {k}) private and filled (C13)"
                                 ));

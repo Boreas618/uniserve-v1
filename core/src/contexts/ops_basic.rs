@@ -54,6 +54,7 @@ pub(super) fn vacant_request() -> (res: Request) {
         inputs: Vec::new(),
         salt: Ghost(Seq::empty()),
         skip_reading_prefix_cache: false,
+        no_write: false,
         n: 0,
         group: 0,
         chain: Vec::new(),
@@ -245,10 +246,11 @@ proof fn lemma_add_request_preserves(
     inputs: Seq<Placeholder>,
     salt: Seq<u8>,
     skip: bool,
+    no_write: bool,
 )
     requires
         pre.state_wf(),
-        spec_add_request(pre, post, home, prompt, inputs, salt, skip),
+        spec_add_request(pre, post, home, prompt, inputs, salt, skip, no_write),
     ensures
         post.state_wf(),
         spec_recorded(pre, post),
@@ -786,12 +788,13 @@ impl Contexts {
         inputs: Vec<Placeholder>,
         salt: Vec<u8>,
         skip_reading_prefix_cache: bool,
+        no_write: bool,
     )
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            spec_add_request(*old(self), *final(self), home, prompt@, inputs@, salt@, skip_reading_prefix_cache)
+            spec_add_request(*old(self), *final(self), home, prompt@, inputs@, salt@, skip_reading_prefix_cache, no_write)
                 || spec_stutter(*old(self), *final(self)),
     {
         let ghost tokens = prompt@;
@@ -822,6 +825,7 @@ impl Contexts {
             req.inputs = inputs;
             req.salt = Ghost(salt@);
             req.skip_reading_prefix_cache = skip_reading_prefix_cache;
+            req.no_write = no_write;
             req.chain = chain;
             req.group = home;
             self.reqs.set_and_swap(r, &mut req);
@@ -851,6 +855,7 @@ impl Contexts {
                 inputs,
                 salt: Ghost(salt@),
                 skip_reading_prefix_cache,
+                no_write,
                 n: 0,
                 group: home,
                 chain,
@@ -869,8 +874,8 @@ impl Contexts {
             if (r as int) < old(self).reqs@.len() {
                 assert(old(self).reqs@[r as int] == old(self).reqs@[r as int]);
             }
-            assert(spec_add_request(*old(self), *self, home, tokens, rows, salt@, skip_reading_prefix_cache));
-            lemma_add_request_preserves(*old(self), *self, home, tokens, rows, salt@, skip_reading_prefix_cache);
+            assert(spec_add_request(*old(self), *self, home, tokens, rows, salt@, skip_reading_prefix_cache, no_write));
+            lemma_add_request_preserves(*old(self), *self, home, tokens, rows, salt@, skip_reading_prefix_cache, no_write);
         }
         let ghost mid = *self;
         self.emit(Output::Added { request: r });

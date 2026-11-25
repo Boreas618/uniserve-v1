@@ -49,7 +49,7 @@ spec fn req_body(s: Contexts, req: Request) -> bool {
                 Cell::Empty => true,
                 Cell::Own => s.decls@[c].kind == Kind::Append
                     && k * b < spec_upper_c(req, s.decls@[c].ahead as nat)
-                    && (k + 1) * b > req.n as int,
+                    && spec_filled_own(req, b, s.decls@[c].window as int, k),
                 Cell::Shared(d) => s.has(req.group as int, d)
                     && (s.decls@[c].kind == Kind::Append ==> {
                         &&& (k + 1) * b <= req.n as int
@@ -1000,6 +1000,7 @@ proof fn lemma_move_spec(pre: Contexts, cur: Contexts, post: Contexts, request: 
             &&& q.rec@ == p.rec@
             &&& q.inputs@ == p.inputs@
             &&& q.salt@ == p.salt@
+            &&& q.no_write == p.no_write
             &&& q.chain@ == p.chain@
             &&& q.steps@ == p.steps@
             &&& spec_same_cells(q, p)
@@ -1036,6 +1037,58 @@ proof fn lemma_move_spec(pre: Contexts, cur: Contexts, post: Contexts, request: 
         assert(post.entry(g2, x) == cur.entry(g2, x));
     };
     assert(spec_others_same(pre, post, r));
+}
+
+/// The moved request keeps its part of the invariant in the new group: its cells, committed
+/// positions, steps and contents are the ones it had, and every shared block it holds is one the
+/// new group knows once the move copied it there.
+proof fn lemma_move_request_body(pre: Contexts, post: Contexts, r: usize, group: usize)
+    requires
+        pre.state_wf(),
+        spec_move(pre, post, r, group),
+    ensures
+        ({
+            let q = post.reqs@[r as int];
+            &&& config_body(post, q)
+            &&& req_body(post, q)
+            &&& q.state == RequestState::Running ==> {
+                &&& step_body(post.decls@, post.num_indices, post.block_size, post.max_len, q)
+                &&& content_body(post.decls@, post.num_indices, post.block_size, post.ver, q)
+                &&& retained_body(post.decls@, post.block_size, q)
+            }
+        }),
+{
+    reveal(spec_move);
+    let ri = r as int;
+    let p = pre.reqs@[ri];
+    let q = post.reqs@[ri];
+    lemma_req_inv(pre);
+    lemma_step_inv(pre);
+    lemma_content_inv(pre);
+    lemma_retained_inv(pre);
+    assert(config_body(pre, p));
+    assert(req_body(pre, p));
+    assert(q.steps@ =~= p.steps@);
+
+    // A shared block the request holds is one its old group knows, and the move copies it to the
+    // new group.
+    assert forall|c: int, k: int| 0 <= c < post.decls@.len() && 0 <= k < post.num_indices as int
+        && q.state == RequestState::Running implies
+        match #[trigger] q.tab@[c]@[k] {
+            Cell::Shared(d) => post.has(q.group as int, d),
+            _ => true,
+        }
+    by {
+        if let Cell::Shared(d) = q.tab@[c]@[k] {
+            assert(p.tab@[c]@[k] == Cell::Shared(d));
+            assert(pre.holds(ri, d));
+        }
+    };
+    if p.state == RequestState::Running {
+        assert(step_body(pre.decls@, pre.num_indices, pre.block_size, pre.max_len, p));
+        assert(content_body(pre.decls@, pre.num_indices, pre.block_size, pre.ver, p));
+        assert(retained_body(pre.decls@, pre.block_size, p));
+    }
 }
 
 /// A move preserves the invariant, keeps a running request running with every position it
@@ -1146,23 +1199,7 @@ proof fn lemma_move_preserves(pre: Contexts, post: Contexts, r: usize, group: us
         assert(config_body(pre, pr));
         assert(req_body(pre, pr));
         if rr == ri {
-            assert forall|c: int, k: int| 0 <= c < post.decls@.len() && 0 <= k < post.num_indices as int
-                && q.state == RequestState::Running implies
-                match #[trigger] q.tab@[c]@[k] {
-                    Cell::Shared(d) => post.has(q.group as int, d),
-                    _ => true,
-                }
-            by {
-                if let Cell::Shared(d) = q.tab@[c]@[k] {
-                    assert(p.tab@[c]@[k] == Cell::Shared(d));
-                    assert(pre.holds(ri, d));
-                }
-            };
-            if p.state == RequestState::Running {
-                assert(step_body(pre.decls@, pre.num_indices, pre.block_size, pre.max_len, p));
-                assert(content_body(pre.decls@, pre.num_indices, pre.block_size, pre.ver, p));
-                assert(retained_body(pre.decls@, pre.block_size, p));
-            }
+            lemma_move_request_body(pre, post, r, group);
         } else {
             assert(post.reqs@[rr] == pr);
         }
