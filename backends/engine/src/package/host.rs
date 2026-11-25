@@ -16,16 +16,17 @@ mod shape;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Weak};
 
+use evoserve::abi;
+use evoserve::mesh::{Axis, DeviceMesh, Split};
 use nn::family::ExpertOrder;
 use nn::{ExpertExchange, TokenBatch, WeightLoader};
 use registry::{Access, Argument, Extent, Handle, Handles, Koid, ObjectEntry, Objects, Term, koid};
 use tensor::{DType, Shape, Tensor};
-use evoserve::abi;
-use evoserve::mesh::{Axis, DeviceMesh, Split};
 
 use crate::memory::context::StateField;
 use crate::memory::pool::Blocks;
-use crate::runner::model::{Sampling, StateViews};
+use crate::memory::pool::View;
+use crate::runner::model::Sampling;
 
 pub(crate) use files::Files;
 pub(crate) use launch::DeferredCompare;
@@ -193,15 +194,15 @@ pub(crate) trait Replaced: Send + Sync {
 
 /// What a forward lent its host for the step in progress ([`TensorHost::lend_step`]), as a
 /// compared call's reference kernel reads it through the serving model's host: the batch, the
-/// pages of the appended context, the expert exchange, and the overwritten contexts' views and
-/// layout, each present half named by the caller's handle. The pointers stay valid for the
+/// pages of the appended context, the expert exchange, and the arena's view and the overwritten
+/// contexts' layout, each present half named by the caller's handle. The pointers stay valid for the
 /// forward that lent them, inside which every reference call runs.
 #[derive(Clone, Default)]
 pub(crate) struct LentStep {
     batch: Option<*const TokenBatch>,
     pages: Vec<(Koid, *const Blocks, Vec<String>)>,
     exchange: Option<*const ExpertExchange>,
-    state: Option<*const StateViews>,
+    state: Option<*const View>,
     overwritten: Vec<Overwritten>,
     sampling: Option<*const Sampling>,
 }
@@ -321,23 +322,6 @@ pub(super) enum Slot {
     Bound(Tensor),
 }
 
-/// The view of field `name` (at `index`) in `layer` of the overwritten contexts.
-pub(super) fn field_view<'b>(
-    views: &'b StateViews,
-    layer: usize,
-    (index, name): (usize, &str),
-) -> Result<&'b Tensor, String> {
-    views
-        .get(layer)
-        .and_then(|fields| fields.get(index))
-        .ok_or_else(|| {
-            format!(
-                "field {name} of layer {layer} was asked for, and the views hold {} layers",
-                views.len()
-            )
-        })
-}
-
 /// A bridged argument list and its `(caller_handle, callee_handle, written)` lending records.
 pub(super) type BridgedArguments = (Vec<Argument>, Vec<(u32, u32, bool)>);
 
@@ -451,14 +435,19 @@ pub(crate) const FIELD: Lending<8> = Lending {
 /// Each appended context whose fields a kernel borrowed in the profile run, by name.
 pub(crate) type Paged = BTreeSet<String>;
 
-/// Where one overwritten context lies in the buffers lent to a forward.
+/// Where one overwritten context lies in the page columns lent to a forward
+/// (`nn::TokenBatch::state_pages`).
 #[derive(Clone, Debug)]
 pub(crate) struct Overwritten {
     /// The identity of the context's present half, which every instance's handle of it shares.
     pub(crate) present: Koid,
-    pub(crate) first: usize,
+    /// The page row of its first layer's first field: layer `l`'s field `f` is row
+    /// `row + l · fields + f`.
+    pub(crate) row: usize,
+    /// Each layer's fields' names, elements of one state and element types, in order.
     pub(crate) fields: Vec<String>,
     pub(crate) elements: Vec<usize>,
+    pub(crate) dtypes: Vec<DType>,
 }
 
 /// Request record fields read by model packages.
@@ -540,7 +529,7 @@ pub(crate) struct TensorHost {
     /// The sampling record the step in progress lends the `sample` operator's kernel.
     sampling: Option<*const Sampling>,
     requests: Vec<Record>,
-    state: Option<*const StateViews>,
+    state: Option<*const View>,
     overwritten: Vec<Overwritten>,
     /// The handles of each compiled module, by key: one in the table of each module instance
     /// that compiled it.
@@ -755,7 +744,7 @@ impl TensorHost {
         &mut self,
         batch: &TokenBatch,
         (pages, exchange): (Vec<(Koid, &Blocks, Vec<String>)>, Option<&ExpertExchange>),
-        (state, overwritten): (Option<&StateViews>, Vec<Overwritten>),
+        (state, overwritten): (Option<&View>, Vec<Overwritten>),
         sampling: Option<&Sampling>,
     ) {
         self.launched = 0;
@@ -927,7 +916,7 @@ impl TensorHost {
 
     /// The step in progress, the row of its page columns (`TokenBatch::state_pages`) that
     /// addresses field `field` of layer `layer` of the overwritten context whose present half is
-    /// `present` ([`crate::memory::context::page_row`]), and the field's element type.
+    /// `present`, and the field's element type.
     pub(super) fn recurrent(
         &self,
         handles: &Handles<ObjectEntry>,
@@ -936,11 +925,9 @@ impl TensorHost {
         field: &str,
     ) -> Result<(&TokenBatch, usize, DType), String> {
         let batch = self.step()?;
-        // SAFETY: set by `lend_step` for the duration of the forward in progress.
-        let views = self
-            .state
-            .map(|views| unsafe { &*views })
-            .ok_or_else(|| "a forward lent no overwritten context".to_owned())?;
+        if self.state.is_none() {
+            return Err("a forward lent no overwritten context".to_owned());
+        }
         let identity = koid(handles, present);
         let context = self
             .overwritten
@@ -952,25 +939,24 @@ impl TensorHost {
             .iter()
             .position(|name| *name == field)
             .ok_or_else(|| format!("the overwritten context keeps no field `{field}`"))?;
-        let layer = context.first + layer as usize;
-        let dtype = field_view(views, layer, (index, field))?.dtype();
-        let row = crate::memory::context::page_row(views.iter().map(Vec::len), layer, index)
-            .ok_or_else(|| format!("field {field} of state layer {layer} has no page row"))?;
-        Ok((batch, row, dtype))
+        let row = context.row + layer as usize * context.fields.len() + index;
+        Ok((batch, row, context.dtypes[index]))
     }
 
-    /// The rank's device arena viewed as one axis of `dtype` elements, `[arena_bytes /
-    /// element_size]`: what a recurrent kernel addresses by the page columns' byte offsets
-    /// (`evoserve::context::Field::arena`).
+    /// The arena viewed as one axis of `dtype` elements, `[bytes / element_size]`: what a
+    /// recurrent kernel addresses by the page columns' byte offsets
+    /// (`evoserve::context::Field::arena`), the view the forward in progress was lent.
     ///
     /// # Errors
     ///
-    /// Always: the rank maps no device arena. Its state pool keeps a per-layer view of each
-    /// field, addressed by block, which no byte offset of a page column indexes.
+    /// A forward lent no arena, or an element type of no whole-byte width.
     pub(super) fn arena(&self, dtype: DType) -> Result<Tensor, String> {
-        Err(format!(
-            "the rank maps no device arena to lend a field of {dtype:?} elements over"
-        ))
+        // SAFETY: set by `lend_step` for the duration of the forward in progress.
+        let view = self
+            .state
+            .map(|view| unsafe { *view })
+            .ok_or_else(|| "a forward lent no arena".to_owned())?;
+        view.typed(dtype).map_err(|error| error.to_string())
     }
 
     /// Lends the step's sampling record (`evoserve::sampling::Sampling`), each field read-only but
@@ -1398,9 +1384,9 @@ mod tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
 
+    use evoserve::mesh::Split;
     use registry::Handles;
     use tensor::{DType, Device, Tensor};
-    use evoserve::mesh::Split;
 
     use super::{Files, Read, TensorHost, code};
 
@@ -1761,7 +1747,6 @@ mod tests {
             token_ids: None,
             token_history: None,
             positions: meta(&[rows], DType::I32),
-            slot_mapping: meta(&[rows], DType::U32),
             seq_lens: meta(&[rows], DType::U32),
             query_offsets: meta(&[rows + 1], DType::U32),
             queries: meta(&[rows], DType::U32),
@@ -1782,22 +1767,36 @@ mod tests {
             draws: None,
             following: None,
         };
-        let blocks = crate::memory::pool::Blocks {
-            tables: meta(&[rows, 1], DType::U32),
-            writable: meta(&[rows, 1], DType::U32),
-            block_size: 4,
-            planes: [
-                meta(&[1, 2, 4, 1, 8], DType::BF16),
-                meta(&[1, 2, 4, 1, 8], DType::BF16),
-            ],
-            flags: [
-                meta(&[1, 2, 1, 1, 1], DType::U8),
-                meta(&[1, 2, 1, 1, 1], DType::U8),
-            ],
-            scales: None,
-            index_keys: None,
-            workspace: meta(&[16], DType::U8),
+        // One layer of one head of 8 BF16 elements in blocks of 4 positions, the rows on their
+        // slots, each token's slot stated.
+        let field = |name: &str| crate::memory::context::StateField {
+            name: name.to_owned(),
+            dtype: DType::BF16,
+            dims: vec![1, 8],
         };
+        let planes = crate::memory::context::AttentionPlanes {
+            layers: 1,
+            kv_heads: 1,
+            head_dim: 8,
+            index_keys: None,
+        };
+        let keys = crate::memory::context::ContextLayout::appended_planes(
+            "kv",
+            (0, 0),
+            planes,
+            vec![field("keys"), field("values")],
+        );
+        let arena = crate::memory::pool::meta_arena(
+            &[keys],
+            (4, DType::BF16),
+            (rows as u32, 1),
+            Default::default(),
+        )
+        .unwrap();
+        // The step's rows are the tables' first `rows`: a view, which a meta tensor takes without
+        // an execution context.
+        let mut blocks = arena.blocks(0).unwrap().part(0..rows, 0..0).unwrap();
+        blocks.slots = Some(meta(&[1, rows], DType::U32));
 
         let (mut objects, host) = rank_objects();
         let present = {

@@ -14,11 +14,11 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
+use evoserve::objects::MediaObject as _;
 use nn::ContentBatch;
 use ops::allocator::ALIGNMENT;
 use platform::Stream;
 use tensor::{DType, Device, Tensor};
-use evoserve::objects::MediaObject as _;
 
 use crate::batch::{Batch, BatchOutput, Rows, TimingCounters, VisionRows};
 use crate::error::{Error, Result};
@@ -109,9 +109,9 @@ impl ContentState {
 
     /// Bytes per row of the model's content-keyed context (`0` when the model declares none).
     pub(crate) fn row_bytes(model: &PackageModel) -> u32 {
-        model
-            .content_context()
-            .map_or(0, |ctx| u32::try_from(ctx.decl.bytes_per_position).unwrap_or(u32::MAX))
+        model.content_context().map_or(0, |ctx| {
+            u32::try_from(ctx.decl.bytes_per_position).unwrap_or(u32::MAX)
+        })
     }
 
     /// Bytes of one content output of `rows` rows.
@@ -167,7 +167,8 @@ impl ContentState {
         let per_row = u64::from(Self::row_bytes(model));
         if per_row == 0 || rows == 0 {
             return Err(Error::Invalid(
-                "cannot size content region without a content context and positive row bound".into(),
+                "cannot size content region without a content context and positive row bound"
+                    .into(),
             ));
         }
         let units = (u64::from(rows) * per_row).div_ceil(UNIT_BYTES) * ENTRIES;
@@ -208,7 +209,9 @@ impl ContentState {
                     .map_err(|_| Error::Resource("content staging buffer exceeds address space"))?;
                 let storage = Storage::linear(stream.device(), bytes)?;
                 // SAFETY: `marks_offset..marks_offset + tokens` lies within `storage`.
-                unsafe { platform::memset_d8(storage.address() + marks_offset, 0, tokens, stream) }?;
+                unsafe {
+                    platform::memset_d8(storage.address() + marks_offset, 0, tokens, stream)
+                }?;
                 Some(storage)
             }
             None => None,
@@ -298,9 +301,9 @@ impl ContentState {
                 let mut dims = Vec::with_capacity(1 + field.dims.len());
                 dims.push(rows);
                 dims.extend_from_slice(&field.dims);
-                let src = self
-                    .memory
-                    .lend(tables, output, false, byte_offset, &dims, field.dtype)?;
+                let src =
+                    self.memory
+                        .lend(tables, output, false, byte_offset, &dims, field.dtype)?;
                 let dst_slice = dst.narrow(0, token, rows)?;
                 copies.push((address(&src)?, address(&dst_slice)?, field_bytes));
                 byte_offset += field_bytes;
@@ -468,11 +471,11 @@ impl ContentState {
     ) -> Result<Vec<BlockCopy>> {
         let (media, others): (Vec<BlockCopy>, Vec<BlockCopy>) =
             copies.iter().cloned().partition(|copy| {
-                !copy.runs.is_empty()
-                    && copy
-                        .runs
-                        .iter()
-                        .all(|(from, to)| self.memory.holds(from.0) && self.memory.holds(to.0))
+                let holds = |page: &storage::runtime::Page| {
+                    u8::try_from(page.arena).is_ok_and(|region| self.memory.holds(region))
+                };
+                !copy.pages.is_empty()
+                    && copy.pages.iter().all(|(from, to)| holds(from) && holds(to))
             });
         if !media.is_empty() {
             self.copied = true;

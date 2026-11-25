@@ -1,0 +1,688 @@
+//! The device arena: the memory of the buffer pool's region of the rank's group, which every page
+//! of a request's contexts lies in, and the rank's step pages after it.
+//!
+//! The arena is one range of device addresses. Its first `units · unit_bytes` bytes are the
+//! region's memory, one rank's part of each of its units: the buffer pool's allocator places every
+//! page there by byte offset (`storage::runtime::Page`), and the ranks of a group share every
+//! offset. The bytes after them are the rank's own step pages ([`super::step`]), which no request
+//! holds and the buffer pool never places: a kernel addresses both through one view of the arena
+//! (`evoserve::context::Field::arena`, `evoserve::context::Pages::blocks`).
+//!
+//! On a device whose arena splits ([`super::segments`]), the region's memory is segments of whole
+//! units, each part retained at the Storage Server under the arena's name and the segment's
+//! identity, so every epoch that names the region maps the same bytes; the last segments are given
+//! back ([`Arena::detach_release`]) and created again at their addresses ([`Arena::prepare_restore`]).
+//! The step pages are one more part, keyed by the rank's own epoch: no other epoch maps them. An
+//! arena that does not split is one exclusive storage of both.
+
+use std::sync::Arc;
+
+use platform::{DeviceId, Stream, memset_d8};
+use tensor::{DType, Tensor};
+
+use super::segments::{self, PlaneSegment};
+use crate::error::{Error, Result};
+use crate::memory::allocation::Storage;
+use crate::memory::exclusive::{
+    CachePlaneRun, CacheSegment, ExclusiveConfig, ExclusiveStorage, SegmentPart, SegmentedConfig,
+};
+use crate::memory::lend;
+
+/// The name the arena's storage is retained under at the Storage Server, within the rank's scope.
+pub(crate) const ARENA: &str = "arena";
+
+/// The segments of a split arena and which of them are mapped.
+struct Segments {
+    /// The region's segments in unit order.
+    segments: Vec<CacheSegment>,
+    /// The first segment given back; the segment count while none is.
+    released_from: u32,
+    /// The parts of the storage in address order: one per segment, then the step pages' part.
+    parts: Vec<SegmentPart>,
+}
+
+impl Segments {
+    fn count(&self) -> u32 {
+        self.segments.len() as u32
+    }
+
+    /// The first unit of segment `index`.
+    fn first_unit(&self, index: u32) -> u32 {
+        self.segments
+            .iter()
+            .take(index as usize)
+            .map(|segment| segment.units)
+            .sum()
+    }
+}
+
+/// The arena on a device.
+struct DeviceArena {
+    device: DeviceId,
+    /// Other local devices that address the arena: readers there copy pages directly.
+    peers: Vec<DeviceId>,
+    storage: Arc<Storage>,
+    /// The segments of a split arena.
+    segments: Option<Segments>,
+    /// Where the Storage Server retains every unit's bytes, run by run.
+    runs: Vec<CachePlaneRun>,
+}
+
+/// The arena: on one device, or none for an arena that holds no device, whose tensors are meta
+/// tensors.
+pub(crate) struct Arena {
+    /// Units of the region.
+    units: u32,
+    /// Bytes of one rank's part of a unit.
+    unit_bytes: u64,
+    /// Bytes of the step pages after the region's memory.
+    step_bytes: u64,
+    device: Option<DeviceArena>,
+}
+
+impl Arena {
+    /// An arena of `units` units of `unit_bytes` and `step_bytes` of step pages that holds no
+    /// storage: every tensor is a meta tensor.
+    pub(crate) fn meta(units: u32, unit_bytes: u64, step_bytes: u64) -> Result<Self> {
+        check(units, unit_bytes)?;
+
+        Ok(Self {
+            units,
+            unit_bytes,
+            step_bytes,
+            device: None,
+        })
+    }
+
+    /// Takes the arena of `units` units of `unit_bytes` and `step_bytes` of step pages on
+    /// `device` from `owner`, addressed by `device` and each of `peers`, the region's memory in
+    /// `parts` segments when the arena splits, and zeroes what was created for this rank on
+    /// `stream`, which is synchronized before returning. An arena that exists keeps its bytes:
+    /// another epoch that names the region serves the pages it published from them.
+    ///
+    /// # Errors
+    ///
+    /// Segments that do not hold `units` units, the segments given back not being the last ones,
+    /// or a storage `owner` refuses.
+    pub(crate) fn open(
+        (units, unit_bytes, step_bytes): (u32, u64, u64),
+        parts: Option<&[PlaneSegment]>,
+        (device, peers, epoch): (DeviceId, &[DeviceId], u64),
+        owner: &dyn ExclusiveStorage,
+        stream: &Stream,
+    ) -> Result<Self> {
+        check(units, unit_bytes)?;
+        let peers = peers.to_vec();
+        let region_bytes = u64::from(units) * unit_bytes;
+
+        let (storage, segments, runs, created) = match parts {
+            None => {
+                let config = ExclusiveConfig {
+                    name: ARENA,
+                    device,
+                    bytes: (region_bytes + step_bytes) as usize,
+                    access: &peers,
+                    epoch: None,
+                };
+                let runs = owner
+                    .key(&config)?
+                    .map(|(key, gpu)| {
+                        vec![CachePlaneRun {
+                            field: format!("{ARENA}/0"),
+                            key,
+                            gpu,
+                            first: 0,
+                            count: units,
+                            offset: 0,
+                            bytes: unit_bytes,
+                        }]
+                    })
+                    .unwrap_or_default();
+                let (storage, created) = owner
+                    .exclusive(&[config])?
+                    .pop()
+                    .ok_or_else(|| Error::Invariant("the arena's storage is missing".into()))?;
+                let created = match created {
+                    true => vec![(0, region_bytes + step_bytes)],
+                    false => Vec::new(),
+                };
+                (storage, None, runs, created)
+            }
+            Some(parts) => {
+                if segments::units(parts) != units {
+                    return Err(Error::Invalid(
+                        "the arena's segments do not hold its units".into(),
+                    ));
+                }
+                split(
+                    (parts, unit_bytes, step_bytes, epoch),
+                    (device, &peers),
+                    owner,
+                )?
+            }
+        };
+
+        for (offset, bytes) in &created {
+            // SAFETY: each range lies in the storage just taken, mapped since it was created for
+            // this rank; the stream is drained below.
+            unsafe { memset_d8(storage.address() + offset, 0, *bytes as usize, stream) }?;
+        }
+        stream.synchronize()?;
+
+        Ok(Self {
+            units,
+            unit_bytes,
+            step_bytes,
+            device: Some(DeviceArena {
+                device,
+                peers,
+                storage,
+                segments,
+                runs,
+            }),
+        })
+    }
+
+    /// The device side, or the refusal of an arena that holds no device.
+    fn device(&self) -> Result<&DeviceArena> {
+        self.device
+            .as_ref()
+            .ok_or(Error::State("the arena holds no device"))
+    }
+
+    /// The arena's device, or `None` for one that holds none.
+    pub(crate) fn device_id(&self) -> Option<DeviceId> {
+        self.device.as_ref().map(|device| device.device)
+    }
+
+    /// The bytes of one rank's part of a unit, which a segment gives back per unit.
+    pub(crate) fn unit_bytes(&self) -> u64 {
+        self.unit_bytes
+    }
+
+    /// The bytes of the region's memory: the offsets the buffer pool places pages at lie below.
+    pub(crate) fn region_bytes(&self) -> u64 {
+        u64::from(self.units) * self.unit_bytes
+    }
+
+    /// The bytes the arena's view spans: the region's memory and the step pages.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.region_bytes() + self.step_bytes
+    }
+
+    /// Where the Storage Server retains every unit's bytes, run by run; empty for an arena of no
+    /// device or not retained at a Storage Server.
+    pub(crate) fn runs(&self) -> &[CachePlaneRun] {
+        self.device.as_ref().map_or(&[], |device| &device.runs)
+    }
+
+    /// The segments the region's memory is made of, in unit order; `None` for an arena that does
+    /// not split.
+    pub(crate) fn segments(&self) -> Option<&[CacheSegment]> {
+        let segments = self.device.as_ref()?.segments.as_ref()?;
+        Some(&segments.segments)
+    }
+
+    /// The segments the arena holds, `[0, held)`: all of them for an arena that does not split.
+    pub(crate) fn held_segments(&self) -> u32 {
+        self.device
+            .as_ref()
+            .and_then(|device| device.segments.as_ref())
+            .map_or(0, |segments| segments.released_from)
+    }
+
+    /// The bytes the arena maps on the device; a sleeping rank's segments are not in it.
+    pub(crate) fn mapped_bytes(&self) -> u64 {
+        let Some(device) = &self.device else {
+            return 0;
+        };
+        match &device.segments {
+            None => self.bytes(),
+            Some(segments) => {
+                u64::from(segments.first_unit(segments.released_from)) * self.unit_bytes
+                    + self.step_bytes
+            }
+        }
+    }
+
+    /// The device address of byte `offset` of the arena, or `0` for an arena of no device, whose
+    /// views are meta tensors and whose addresses are never read.
+    pub(crate) fn address(&self, offset: u64) -> u64 {
+        self.device
+            .as_ref()
+            .map_or(0, |device| device.storage.address() + offset)
+    }
+
+    /// The device address of the `bytes` from byte `offset` of the arena, checked to lie in it.
+    ///
+    /// # Errors
+    ///
+    /// A range past the arena's view, or an arena of no device.
+    pub(crate) fn range(&self, offset: u64, bytes: u64) -> Result<u64> {
+        let device = self.device()?;
+        if offset
+            .checked_add(bytes)
+            .is_none_or(|end| end > self.bytes())
+        {
+            return Err(Error::Invalid(format!(
+                "{bytes} bytes from byte {offset} lie past the arena's {}",
+                self.bytes()
+            )));
+        }
+        Ok(device.storage.address() + offset)
+    }
+
+    /// The arena's view: what a kernel addresses its pages through.
+    pub(crate) fn view(&self) -> View {
+        View {
+            address: self.address(0),
+            offset: 0,
+            bytes: self.bytes(),
+            device: self.device_id(),
+        }
+    }
+
+    /// Marks the segments from `first` on as given back and returns the unmap and Storage-Server
+    /// release work, for the caller to run off the worker thread and outside the cache's lock.
+    pub(crate) fn detach_release(&mut self, first: u32) -> Result<Option<SplitRelease>> {
+        let units = self.units;
+        let Some(device) = &mut self.device else {
+            return Err(Error::State(
+                "the arena holds no device: it has no segment to give back",
+            ));
+        };
+        let Some(segments) = &mut device.segments else {
+            return Err(Error::Invalid(format!(
+                "the arena of {units} units is not split into segments, which is what gives \
+                 storage back"
+            )));
+        };
+
+        let from = segments.released_from;
+        if first >= from {
+            tracing::info!(
+                first,
+                released_from = from,
+                "no segment is left to give back: these were given back already"
+            );
+            return Ok(None);
+        }
+
+        let indices = (first..from).map(|index| index as usize).collect();
+        let released = segments.first_unit(from) - segments.first_unit(first);
+        segments.released_from = first;
+
+        Ok(Some(SplitRelease {
+            device: device.device,
+            peers: device.peers.clone(),
+            parts: segments.parts.clone(),
+            storage: Arc::clone(&device.storage),
+            indices,
+            first,
+            from,
+            units: released,
+        }))
+    }
+
+    /// Reconciles the segments given back with the storage's mapped segments after a failed
+    /// [`SplitRelease::run`].
+    pub(crate) fn reconcile_released(&mut self) -> Result<()> {
+        let Some(device) = &mut self.device else {
+            return Ok(());
+        };
+        let Some(segments) = &mut device.segments else {
+            return Ok(());
+        };
+
+        let mut held = 0;
+        for segment in 0..segments.count() {
+            if !device.storage.segment_mapped(segment as usize)? {
+                break;
+            }
+            held = segment + 1;
+        }
+        segments.released_from = held;
+        Ok(())
+    }
+
+    /// The given-back segments to create again (up to `limit`, or all), for the caller to create
+    /// outside the cache's lock and the worker thread, then [`Self::commit_restore`].
+    pub(crate) fn prepare_restore(&self, limit: Option<u32>) -> Result<Option<SplitRestore>> {
+        let device = self.device()?;
+        let Some(segments) = device.segments.as_ref() else {
+            return Err(Error::Invalid(format!(
+                "the arena of {} units is not split into segments, which is what gives storage \
+                 back",
+                self.units
+            )));
+        };
+
+        let from = segments.released_from;
+        let count = limit.map_or(segments.count(), |limit| {
+            from.saturating_add(limit).min(segments.count())
+        });
+        if from == count {
+            return Ok(None);
+        }
+        let first = u64::from(segments.first_unit(from)) * self.unit_bytes;
+        let bytes = u64::from(segments.first_unit(count)) * self.unit_bytes - first;
+
+        Ok(Some(SplitRestore {
+            device: device.device,
+            peers: device.peers.clone(),
+            parts: segments.parts.clone(),
+            storage: Arc::clone(&device.storage),
+            indices: (from..count).map(|index| index as usize).collect(),
+            from,
+            count,
+            range: (first, bytes),
+        }))
+    }
+
+    /// Records the segments `[0, held)` as held once a [`SplitRestore`] completed.
+    pub(crate) fn commit_restore(&mut self, held: u32) {
+        if let Some(segments) = self
+            .device
+            .as_mut()
+            .and_then(|device| device.segments.as_mut())
+        {
+            segments.released_from = held;
+        }
+    }
+}
+
+/// Detached segment-release work returned by [`Arena::detach_release`].
+pub(crate) struct SplitRelease {
+    device: DeviceId,
+    peers: Vec<DeviceId>,
+    parts: Vec<SegmentPart>,
+    storage: Arc<Storage>,
+    indices: Vec<usize>,
+    first: u32,
+    from: u32,
+    units: u32,
+}
+
+impl SplitRelease {
+    /// Unmaps the detached segments and drops their keys at `owner`.
+    pub(crate) fn run(&self, owner: &dyn ExclusiveStorage) -> Result<()> {
+        let began = std::time::Instant::now();
+        let config = SegmentedConfig {
+            name: ARENA,
+            device: self.device,
+            parts: &self.parts,
+            access: &self.peers,
+        };
+        owner.release_segments(&config, &self.storage, &self.indices)?;
+
+        tracing::info!(
+            first = self.first,
+            segments = self.from - self.first,
+            units = self.units,
+            elapsed_ms = began.elapsed().as_millis() as u64,
+            "gave back segments of the arena"
+        );
+        Ok(())
+    }
+}
+
+/// Detached segment-restore work returned by [`Arena::prepare_restore`].
+pub(crate) struct SplitRestore {
+    device: DeviceId,
+    peers: Vec<DeviceId>,
+    parts: Vec<SegmentPart>,
+    storage: Arc<Storage>,
+    indices: Vec<usize>,
+    from: u32,
+    count: u32,
+    /// The byte range of the arena the segments hold.
+    range: (u64, u64),
+}
+
+impl SplitRestore {
+    /// The held-segment count to commit once [`Self::run`] succeeds.
+    pub(crate) fn count(&self) -> u32 {
+        self.count
+    }
+
+    /// Creates the segments again at their addresses, then zeroes them on `stream` and
+    /// synchronizes it. A failed zeroing gives the segments back.
+    pub(crate) fn run(&self, owner: &dyn ExclusiveStorage, stream: &Stream) -> Result<()> {
+        let began = std::time::Instant::now();
+        let config = SegmentedConfig {
+            name: ARENA,
+            device: self.device,
+            parts: &self.parts,
+            access: &self.peers,
+        };
+        owner.restore_segments(&config, &self.storage, &self.indices)?;
+
+        let (first, bytes) = self.range;
+        // SAFETY: the range is the segments just created, mapped at their addresses in the
+        // storage this work holds; the stream is drained below.
+        let zeroed =
+            unsafe { memset_d8(self.storage.address() + first, 0, bytes as usize, stream) }
+                .map_err(Error::from)
+                .and_then(|()| stream.synchronize().map_err(Error::from));
+        if let Err(error) = zeroed {
+            owner
+                .release_segments(&config, &self.storage, &self.indices)
+                .map_err(|undo| {
+                    Error::Invariant(format!(
+                        "a wake failed ({error}), and giving the segments it restored back \
+                         failed too ({undo})"
+                    ))
+                })?;
+            return Err(error);
+        }
+
+        tracing::info!(
+            first = self.from,
+            segments = self.count - self.from,
+            elapsed_ms = began.elapsed().as_millis() as u64,
+            "created the arena's segments again"
+        );
+        Ok(())
+    }
+}
+
+/// The range of device addresses an arena's pages lie in, as a forward is lent it: the views a
+/// kernel reads and writes pages through are tensors over it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct View {
+    /// The address of the arena's first byte; `0` for an arena of no device, whose tensors are
+    /// meta tensors and whose addresses are never read.
+    address: u64,
+    /// The byte of the arena its first byte is.
+    offset: u64,
+    /// The bytes it spans.
+    bytes: u64,
+    device: Option<DeviceId>,
+}
+
+impl View {
+    /// The bytes the view spans.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// The byte of the arena the view's first byte is.
+    pub(crate) fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// The view of the `bytes` from byte `offset` of this one, which addresses its pages from
+    /// that byte.
+    pub(crate) fn range(&self, offset: u64, bytes: u64) -> Self {
+        Self {
+            address: match self.device {
+                Some(_) => self.address + offset,
+                None => 0,
+            },
+            offset: self.offset + offset,
+            bytes: bytes.min(self.bytes.saturating_sub(offset)),
+            device: self.device,
+        }
+    }
+
+    /// The arena as `dtype` elements, `[bytes / size]`: what a recurrent kernel addresses by the
+    /// page columns' byte offsets (`evoserve::context::Field::arena`).
+    ///
+    /// # Errors
+    ///
+    /// An element type of no whole-byte width.
+    pub(crate) fn typed(&self, dtype: DType) -> Result<Tensor> {
+        let size = ops::abi::bytes(dtype)
+            .filter(|size| *size > 0)
+            .ok_or_else(|| {
+                Error::Invalid(format!(
+                    "an arena view of {} elements",
+                    ops::abi::name(dtype)
+                ))
+            })?;
+        let elements = (self.bytes / size) as usize;
+
+        // SAFETY: the view spans the arena's mapped storage, which its owner keeps mapped while a
+        // tensor over it is in use; meta tensors have no data.
+        unsafe { lend(self.address, [elements].as_slice(), dtype, self.device) }
+    }
+
+    /// `shape` elements of `dtype` from byte `offset`, `strides` elements apart: one field of
+    /// every page of a class.
+    ///
+    /// # Errors
+    ///
+    /// What the tensor library refuses of the view.
+    pub(crate) fn strided(
+        &self,
+        offset: u64,
+        shape: &[usize],
+        strides: &[usize],
+        dtype: DType,
+    ) -> Result<Tensor> {
+        let device = match self.device {
+            Some(device) => ops::cuda(device.0 as usize),
+            None => ops::meta(),
+        };
+        let address = match self.device {
+            Some(_) => self.address + offset,
+            None => 0,
+        };
+        // SAFETY: as for `typed`: the caller computed the shape from the view's bytes, so the
+        // strides reach no byte past it.
+        Ok(unsafe { ops::external_strided(address, shape, strides, dtype, &device) }?)
+    }
+}
+
+/// Checks an arena of `units` units of `unit_bytes`: one unit at least, of bytes.
+fn check(units: u32, unit_bytes: u64) -> Result<()> {
+    if units == 0 || unit_bytes == 0 {
+        return Err(Error::Invalid(
+            "an arena needs units of bytes to place pages in".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// What [`split`] takes: the storage, its segments, the runs it retains and the byte ranges
+/// created for this rank.
+type Split = (
+    Arc<Storage>,
+    Option<Segments>,
+    Vec<CachePlaneRun>,
+    Vec<(u64, u64)>,
+);
+
+/// Takes the arena of `parts` segments of units of `unit_bytes` and `step_bytes` of step pages,
+/// keyed by `epoch`, the rank's own, on `device`, which `peers` address, from `owner`.
+///
+/// # Errors
+///
+/// When `owner` refuses the storage, or the segments given back are not the last ones.
+fn split(
+    (parts, unit_bytes, step_bytes, epoch): (&[PlaneSegment], u64, u64, u64),
+    (device, peers): (DeviceId, &[DeviceId]),
+    owner: &dyn ExclusiveStorage,
+) -> Result<Split> {
+    let count = parts.len();
+    let mut segment_parts: Vec<SegmentPart> = parts
+        .iter()
+        .map(|part| SegmentPart {
+            length: (u64::from(part.segment.units) * unit_bytes) as usize,
+            column: 0,
+            segment: part.segment,
+            create: part.create,
+        })
+        .collect();
+    // The step pages: one part keyed by the rank's own epoch, which no other epoch maps.
+    if step_bytes > 0 {
+        segment_parts.push(SegmentPart {
+            length: step_bytes as usize,
+            column: 1,
+            segment: CacheSegment {
+                epoch,
+                ordinal: 0,
+                units: 1,
+            },
+            create: true,
+        });
+    }
+
+    let config = SegmentedConfig {
+        name: ARENA,
+        device,
+        parts: &segment_parts,
+        access: peers,
+    };
+    let (storage, made) = owner.segmented(&config)?;
+
+    let mut runs = Vec::new();
+    let mut created = Vec::new();
+    let mut first = 0;
+    let mut offset = 0;
+    for (index, part) in segment_parts.iter().enumerate() {
+        if index < count
+            && let Some((key, gpu)) = owner.segment_key(&config, index)?
+            && storage.segment_mapped(index)?
+        {
+            runs.push(CachePlaneRun {
+                field: format!("{ARENA}/0"),
+                key,
+                gpu,
+                first,
+                count: part.segment.units,
+                offset: 0,
+                bytes: unit_bytes,
+            });
+        }
+        if made.get(index).copied().unwrap_or(false) {
+            created.push((offset, part.length as u64));
+        }
+        first += part.segment.units;
+        offset += part.length as u64;
+    }
+
+    // The segments given back, which no rank of the region holds, are the last ones.
+    let mut released_from = count as u32;
+    for segment in 0..count {
+        if !storage.segment_mapped(segment)? {
+            released_from = segment as u32;
+            break;
+        }
+    }
+    for segment in released_from as usize..count {
+        if storage.segment_mapped(segment)? {
+            return Err(Error::Invalid(format!(
+                "segment {segment} of the arena is mapped while it is given back from segment \
+                 {released_from}"
+            )));
+        }
+    }
+
+    let segments = Segments {
+        segments: parts.iter().map(|part| part.segment).collect(),
+        released_from,
+        parts: segment_parts,
+    };
+    Ok((storage, Some(segments), runs, created))
+}

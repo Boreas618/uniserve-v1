@@ -53,7 +53,8 @@ use tensor::{DType, Tensor};
 
 use crate::memory::context::{self, AttentionPlanes, ContextLayout, IndexKeys, StateField};
 use crate::memory::pool::Blocks;
-use crate::runner::model::{Sampling, StateViews};
+use crate::memory::pool::View;
+use crate::runner::model::Sampling;
 use host::{Files, Overwritten, Paged, Replaced, ShapeHost, TensorHost};
 
 /// The interface a model is registered under.
@@ -835,6 +836,13 @@ fn layout(
             )
             .ahead(positions(context.ahead_positions())?)
             .after(positions(context.after_positions())?)
+            .strides(
+                context
+                    .strides()
+                    .iter()
+                    .map(|&every| positions(every))
+                    .collect::<nn::Result<_>>()?,
+            )
         } else if let Some((shape, dtype)) = rows.get(name) {
             let width = shape.last().copied().unwrap_or(0);
             let row = width * dtype.size_in_bytes().unwrap_or(0);
@@ -854,10 +862,12 @@ fn layout(
     Ok(layouts)
 }
 
-/// The pages the appended context `name` is laid out in, from the fields the model declared
-/// for each of its layers ([`context::PageField`]): its first two fields, one entry of
-/// `[kv_heads, head_dim]` of one element type at every position, are the pool's two planes, and
-/// a third, one entry of `[width]` every `ratio` positions, its index keys.
+/// The attention planes of the appended context `name`, from the fields the model declared for
+/// each of its layers: its first two fields, one entry of `[kv_heads, head_dim]` of one element
+/// type at every position, are the keys and values its attention reads, and a third, one entry
+/// of `[width]` every `ratio` positions, its index keys. The arena lays every field out by its
+/// declaration alone (`crate::memory::pool::layout`); these are the facts the attention kernels'
+/// workspace and the cache's report state.
 fn pages(name: &str, context: &Context) -> nn::Result<AttentionPlanes> {
     let (fields, strides) = (context.fields(), context.strides());
     let refuse = |reason: String| {
@@ -1015,7 +1025,7 @@ type Over<'a> = (
     &'a TokenBatch,
     (&'a Tensor, &'a Tensor, &'a Tensor),
     (&'a [Blocks], Option<&'a ExpertExchange>),
-    Option<&'a StateViews>,
+    Option<&'a View>,
 );
 
 impl PackageModel {
@@ -1297,28 +1307,28 @@ impl PackageModel {
                     continue;
                 } else if ctx.is_overwrite() {
                     let layers = &ctx.fields;
-                    let layer = first;
-                    first += layers.len();
+                    let fields = layers.first().map_or(0, Vec::len);
+                    let row = first;
+                    first += layers.len() * fields;
                     match (state, &batch.state_pages) {
-                        (Some(views), Some(slots)) => {
-                            if views.get(layer).and_then(|fields| fields.first()).is_none() {
-                                return Err(refused(format!(
-                                    "no state is lent for its context `{name}`"
-                                )));
-                            }
+                        (Some(_), Some(pages)) => {
                             let present = host.lend(handles, marker()?, Access::Write);
                             let identity = koid(handles, present).ok_or_else(|| {
                                 refused(format!("the present half of `{name}` names no tensor"))
                             })?;
                             overwritten.push(Overwritten {
                                 present: identity,
-                                first: layer,
+                                row,
                                 fields: field_names(layers),
                                 elements: field_elements(layers),
+                                dtypes: layers
+                                    .first()
+                                    .map(|fields| fields.iter().map(|field| field.dtype).collect())
+                                    .unwrap_or_default(),
                             });
                             contexts.push((
                                 name.clone(),
-                                host.lend(handles, slots.clone(), Access::Read),
+                                host.lend(handles, pages.clone(), Access::Read),
                                 present,
                             ));
                             continue;
@@ -1448,7 +1458,7 @@ impl PackageModel {
         function: &str,
         batch: &TokenBatch,
         inputs: (&Tensor, &Tensor, &Tensor),
-        (pages, state, exchange): (&[Blocks], Option<&StateViews>, Option<&ExpertExchange>),
+        (pages, state, exchange): (&[Blocks], Option<&View>, Option<&ExpertExchange>),
         sampling: Option<&Sampling>,
     ) -> nn::Result<StepOutput> {
         self.call(

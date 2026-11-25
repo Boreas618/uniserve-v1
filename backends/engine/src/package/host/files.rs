@@ -3,10 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use evoserve::mesh::Split;
 use nn::WeightLoader;
 use nn::weights::{Layout, PartBlock, WeightSource};
 use tensor::{DType, Shape, Tensor};
-use evoserve::mesh::Split;
 
 /// Where a model reads its checkpoint's files from: the checkpoint's own directory, each
 /// pipeline component's directory wherever its source put it (an export reads the components it

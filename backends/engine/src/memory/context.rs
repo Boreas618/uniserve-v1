@@ -22,31 +22,6 @@ pub struct AttentionPlanes {
     pub index_keys: Option<IndexKeys>,
 }
 
-/// Where a field an appended context declares lies in the pool. The pool keeps a context's first
-/// two fields as its two planes, which hold an entry of `[kv_heads, head_dim]` at every position
-/// of every layer, in the element type the deployment stores the cache in (a quantized plane
-/// with one scale a block); and a third as its index keys, one entry of `[width]` every `ratio`
-/// positions in the type the layers compute in ([`IndexKeys`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PageField {
-    /// Plane `0` or `1`.
-    Plane(usize),
-    /// The index keys.
-    Index,
-}
-
-impl PageField {
-    /// The place of the field declared at `index` among an appended context's fields; `None` for
-    /// a field past the three the pool keeps.
-    pub fn of(index: usize) -> Option<Self> {
-        match index {
-            0 | 1 => Some(Self::Plane(index)),
-            2 => Some(Self::Index),
-            _ => None,
-        }
-    }
-}
-
 /// The index keys an attention layer keeps beside its keys and values: one key of `width`
 /// elements per `ratio` consecutive positions of a block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +87,10 @@ pub struct ContextLayout {
     /// The fields each layer keeps, as the model declared them: a position's entries of an
     /// appended context's planes, or a request's state of an overwritten context.
     pub fields: Vec<Vec<StateField>>,
+    /// The positions one entry of each field stands for, in the fields' order
+    /// (`evoserve::context::Context::every`): one for a field kept at every position, and for
+    /// every field of an overwritten context.
+    pub strides: Vec<u32>,
     /// True when this appended context carries ephemeral step rows rather than pool blocks.
     pub ephemeral: bool,
     /// The positions past a step's last one a step writes of this appended context of
@@ -137,6 +116,7 @@ impl ContextLayout {
         Self {
             name,
             decl,
+            strides: vec![1; fields.len()],
             fields: vec![fields; planes.layers as usize],
             planes: Some(planes),
             ephemeral: false,
@@ -158,6 +138,7 @@ impl ContextLayout {
             name,
             decl,
             planes: None,
+            strides: vec![1; fields.first().map_or(0, Vec::len)],
             fields,
             ephemeral: false,
             ahead: 0,
@@ -178,6 +159,7 @@ impl ContextLayout {
             name,
             decl,
             planes: None,
+            strides: vec![1; fields.len()],
             fields: vec![fields],
             ephemeral: false,
             ahead: 0,
@@ -195,10 +177,18 @@ impl ContextLayout {
             decl,
             planes: None,
             fields: Vec::new(),
+            strides: Vec::new(),
             ephemeral: true,
             ahead: 0,
             after: 0,
         }
+    }
+
+    /// This context, its fields kept once every `strides` positions, in their order.
+    #[must_use]
+    pub fn strides(mut self, strides: Vec<u32>) -> Self {
+        self.strides = strides;
+        self
     }
 
     /// This appended context of attention planes, a step writing it at up to `positions`

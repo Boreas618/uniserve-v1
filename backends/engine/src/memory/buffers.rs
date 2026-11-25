@@ -122,7 +122,9 @@ use std::sync::{Arc, Mutex};
 use crate::memory::allocation::PoolAllocator;
 use platform::{Buffer, DeviceId, PoolKind, Stream};
 use storage::protocol::UnitRun;
-use storage::runtime::{RequestId, Run};
+use storage::runtime::{Page, RequestId};
+
+use crate::memory::tables::Run;
 use tensor::{DType, Tensor};
 
 use crate::error::{Error, Result};
@@ -789,8 +791,8 @@ impl BufferMemory {
                     copy.request.0
                 )));
             }
-            for &(from, to) in &copy.runs {
-                moved.push(self.byte_copy(copy.request, from, to)?);
+            for (from, to) in &copy.pages {
+                moved.push(self.byte_copy(copy.request, self.run_of(from)?, self.run_of(to)?)?);
             }
         }
 
@@ -903,6 +905,47 @@ impl BufferMemory {
             unsafe { platform::memcpy_async(destination, source, bytes, stream) }?;
         }
         Ok(())
+    }
+
+    /// The run of units `page` is, a page of a region of this rank's media memory: its first
+    /// unit and its units, at the unit bytes of the region (a product buffer's, a slot's row, a
+    /// host part's).
+    ///
+    /// # Errors
+    ///
+    /// A page of no memory of this rank's media, or one that is no whole units of it.
+    pub(crate) fn run_of(&self, page: &Page) -> Result<Run> {
+        let region = u8::try_from(page.arena).map_err(|_| {
+            Error::Invalid(format!(
+                "arena {} is no region of this rank's media",
+                page.arena
+            ))
+        })?;
+        let unit = if region == self.slots.0 {
+            self.row
+        } else if region == self.products.0 || self.peer(region).is_some() {
+            UNIT_BYTES
+        } else if let Some((_, _, bytes, _, _)) = self.copied(region) {
+            *bytes
+        } else {
+            return Err(Error::Invalid(format!(
+                "region {region} is no memory of this rank's media"
+            )));
+        };
+        let whole = unit > 0 && page.offset.is_multiple_of(unit) && page.bytes.is_multiple_of(unit);
+        let first = u32::try_from(page.offset / unit.max(1))
+            .ok()
+            .filter(|_| whole);
+        let count = u32::try_from(page.bytes / unit.max(1))
+            .ok()
+            .filter(|_| whole);
+        match (first, count) {
+            (Some(first), Some(count)) => Ok((region, first, count)),
+            _ => Err(Error::Invalid(format!(
+                "{} bytes from byte {} of region {region} are no whole units of {unit} bytes",
+                page.bytes, page.offset
+            ))),
+        }
     }
 
     /// The bytes a copy from `from` to `to`, for `request`, moves: see the module
@@ -1186,8 +1229,42 @@ mod tests {
         };
 
         tables
-            .map(slot, RequestId(0), &request, &Completion::Attached { slot })
+            .map(
+                slot,
+                RequestId(0),
+                Some(&request),
+                &Completion::Attached { slot },
+            )
             .unwrap();
+    }
+
+    /// The bytes of one rank's part of a unit of `region`.
+    fn part_of(region: u8) -> u64 {
+        UNIT_SIZES
+            .iter()
+            .find(|(held, _)| *held == region)
+            .map_or(1, |(_, bytes)| *bytes)
+    }
+
+    /// The page of `run`, at its region's unit bytes.
+    fn page((region, first, count): Run) -> storage::runtime::Page {
+        let part = part_of(region);
+        storage::runtime::Page {
+            arena: u32::from(region),
+            offset: u64::from(first) * part,
+            bytes: u64::from(count) * part,
+        }
+    }
+
+    /// The tables of a rank that maps `regions` and reaches the product buffers `peers`.
+    fn tables_of(regions: &[u8], peers: &[u8]) -> BlockTables {
+        let with = |regions: &[u8]| -> Vec<(u8, u64)> {
+            regions
+                .iter()
+                .map(|&region| (region, part_of(region)))
+                .collect()
+        };
+        BlockTables::new(GROUP, &with(regions), &[0; 8]).with_peers(&with(peers))
     }
 
     /// Hands `tables` the `Copy` that responds `request`, one key from `from` to `to` in
@@ -1201,34 +1278,37 @@ mod tests {
         let copy = Completion::Copy {
             group: GROUP,
             keys: vec![Key([7; 32])],
-            from: vec![from],
-            to: vec![to],
-            evicted: vec![],
+            from: vec![page(from)],
+            to: vec![page(to)],
             encodings,
             parts: Vec::new(),
         };
-        tables.map(0, RequestId(id), request, &copy).unwrap();
+        tables.map(0, RequestId(id), Some(request), &copy).unwrap();
 
         tables.start_copy().unwrap()
     }
 
-    /// Hands `tables` the allocation of one product, `units` units at `runs` on the ranks that
-    /// back it, at position `at` of the owner in `slot`.
+    /// Hands `tables` one product, writable, at `runs` on the ranks that back it, at position
+    /// `at` of the owner in `slot`: an import's, a block of a class of units whose content is
+    /// written.
     fn product(tables: &mut BlockTables, slot: u32, at: u32, runs: &[Run]) {
-        let allocate = Request::Allocate {
+        let import = Request::Import {
             owner: OwnerId(1),
-            class: PRODUCT,
-            at,
-            count: 1,
-            units: runs[0].2,
+            tables: vec![(PRODUCT, at, 1)],
+            lender: storage::runtime::Lender {
+                endpoint: None,
+                session: 0,
+                owner: OwnerId(1),
+            },
+            push: false,
+            transport: storage::runtime::TransportCode(0),
+            trace: 0,
         };
-        let allocated = Completion::Allocated {
-            runs: runs.to_vec(),
-            evicted: vec![],
+        let imported = Completion::Imported {
+            pages: runs.iter().map(|run| page(*run)).collect(),
         };
-
         tables
-            .map(slot, RequestId(1 + u64::from(at)), &allocate, &allocated)
+            .map(slot, RequestId(1 + u64::from(at)), Some(&import), &imported)
             .unwrap();
     }
 
@@ -1275,8 +1355,7 @@ mod tests {
             (&memories[0], (PRODUCTS, OTHER_PRODUCTS), 3u32),
             (&memories[1], (OTHER_PRODUCTS, PRODUCTS), 11),
         ] {
-            let mut tables =
-                BlockTables::new(GROUP, &[SLOTS, own], &UNIT_SIZES).with_peers(&[other]);
+            let mut tables = tables_of(&[SLOTS, own], &[other]);
             attach(&mut tables, 1, 2);
             for (at, block) in runs.iter().enumerate() {
                 product(&mut tables, 2, at as u32, block);
@@ -1328,14 +1407,13 @@ mod tests {
             keys: vec![Key([1; 32])],
         };
         let pinned = Completion::Pinned {
-            blocks: vec![vec![(OTHER_PRODUCTS, 8, 2)]],
+            blocks: vec![vec![page((OTHER_PRODUCTS, 8, 2))]],
             host: 0,
         };
-        let mut tables =
-            BlockTables::new(GROUP, &[SLOTS, PRODUCTS], &UNIT_SIZES).with_peers(&[OTHER_PRODUCTS]);
+        let mut tables = tables_of(&[SLOTS, PRODUCTS], &[OTHER_PRODUCTS]);
         attach(&mut tables, 1, 1);
-        tables.map(1, RequestId(1), &pin, &pinned).unwrap();
-        assert_eq!(tables.run(1, PRODUCT, 0), None);
+        tables.map(1, RequestId(1), Some(&pin), &pinned).unwrap();
+        assert_eq!(tables.own(1, PRODUCT, 0), None);
 
         let memories = process(0);
         let read = memories[0]
@@ -1360,7 +1438,7 @@ mod tests {
     #[test]
     fn a_read_only_block_is_lent_only_for_reading() {
         let memory = BufferMemory::meta(RANK, (PRODUCTS, 16), (SLOTS, 4), 0, &[]).unwrap();
-        let mut tables = BlockTables::new(GROUP, &[SLOTS, PRODUCTS], &UNIT_SIZES);
+        let mut tables = tables_of(&[SLOTS, PRODUCTS], &[]);
         attach(&mut tables, 1, 1);
 
         // An encoder output that a request found cached: pinned, so read-only.
@@ -1371,10 +1449,10 @@ mod tests {
             keys: vec![Key([1; 32])],
         };
         let pinned = Completion::Pinned {
-            blocks: vec![vec![(PRODUCTS, 4, 2)]],
+            blocks: vec![vec![page((PRODUCTS, 4, 2))]],
             host: 0,
         };
-        tables.map(1, RequestId(1), &pin, &pinned).unwrap();
+        tables.map(1, RequestId(1), Some(&pin), &pinned).unwrap();
 
         let read = memory
             .lend(&tables, (1, PRODUCT, 0), false, 0, &[64], DType::U8)
@@ -1390,8 +1468,7 @@ mod tests {
     #[test]
     fn an_output_reaches_the_backing_ranks_that_do_not_run_its_call() {
         let memories = process(0);
-        let mut tables =
-            BlockTables::new(GROUP, &[SLOTS, PRODUCTS], &UNIT_SIZES).with_peers(&[OTHER_PRODUCTS]);
+        let mut tables = tables_of(&[SLOTS, PRODUCTS], &[OTHER_PRODUCTS]);
         attach(&mut tables, 1, 1);
         product(
             &mut tables,
@@ -1423,7 +1500,7 @@ mod tests {
         assert_eq!(other[8 * 256..11 * 256], output[..]);
 
         // A rank that backs none of a block has nothing to share.
-        let mut reader = BlockTables::new(GROUP, &[SLOTS, OTHER_PRODUCTS], &UNIT_SIZES);
+        let mut reader = tables_of(&[SLOTS, OTHER_PRODUCTS], &[]);
         attach(&mut reader, 1, 1);
         product(&mut reader, 1, 0, &[(PRODUCTS, 4, 2)]);
         assert!(memories[1].share(&reader, (1, PRODUCT, 0), None).is_err());
@@ -1439,7 +1516,7 @@ mod tests {
             &[(LATENTS, PAGE, 32)],
         )
         .unwrap();
-        let mut tables = BlockTables::new(GROUP, &[SLOTS, PRODUCTS, LATENTS], &UNIT_SIZES);
+        let mut tables = tables_of(&[SLOTS, PRODUCTS, LATENTS], &[]);
         attach(&mut tables, 1, 2);
         attach(&mut tables, 2, 1);
         let save = |owner, units| Request::Save {
@@ -1510,7 +1587,7 @@ mod tests {
         ] {
             let copy = BlockCopy {
                 request: RequestId(5),
-                runs: vec![(from, to)],
+                pages: vec![(page(from), page(to))],
                 encodings: None,
             };
             assert!(memory.byte_copies(&[copy]).is_err());
@@ -1532,9 +1609,18 @@ mod tests {
         assert!(other.holds(LATENTS) && other.holds(ENCODERS));
         assert_eq!(other.part_holder(LATENTS), Some(RANK));
         assert_eq!(memories[0].part_holder(LATENTS), Some(RANK));
+        // A host encoder unit of this memory's part is 512 bytes.
+        let at = |(region, first, count): Run| match region {
+            ENCODERS => storage::runtime::Page {
+                arena: u32::from(region),
+                offset: u64::from(first) * 512,
+                bytes: u64::from(count) * 512,
+            },
+            _ => page((region, first, count)),
+        };
         let copy = |from, to| BlockCopy {
             request: RequestId(1),
-            runs: vec![(from, to)],
+            pages: vec![(at(from), at(to))],
             encodings: None,
         };
 
@@ -1585,9 +1671,18 @@ mod tests {
         // Host encoder units of 512 bytes on this rank's part.
         let memory =
             BufferMemory::meta(RANK, (PRODUCTS, 64), (SLOTS, 2), 0, &[(ENCODERS, 512, 8)]).unwrap();
+        // A host encoder unit of this memory's part is 512 bytes.
+        let at = |(region, first, count): Run| match region {
+            ENCODERS => storage::runtime::Page {
+                arena: u32::from(region),
+                offset: u64::from(first) * 512,
+                bytes: u64::from(count) * 512,
+            },
+            _ => page((region, first, count)),
+        };
         let copy = |from, to| BlockCopy {
             request: RequestId(1),
-            runs: vec![(from, to)],
+            pages: vec![(at(from), at(to))],
             encodings: None,
         };
 

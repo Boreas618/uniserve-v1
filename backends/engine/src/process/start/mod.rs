@@ -27,7 +27,7 @@
 //!    back, the ranks of each KV region give back the tail segments their quotas no longer hold
 //!    beside their warm processes, every rank reserves its warm process in its GPU's quota, and a
 //!    region beside a draining predecessor creates what its quota then holds, which the head
-//!    grants; a stated capacity (`kv_cache_config.max_tokens`) is created whole before the
+//!    grants; a stated arena (`kv_cache_config.arena_bytes`) is created whole before the
 //!    warm-up and refused by name when it does not fit beside the warm processes;
 //! 6. the schedulers are built over the workers, sizing no region: each region keeps the units
 //!    the buffer pool holds for it until the engine is promoted
@@ -763,12 +763,12 @@ pub(crate) fn start(
         binding
             .reserve_serving()
             .context("reserving the warm processes in their GPUs' quotas")?;
-        let capacity = launch
+        let arena = launch
             .engine_config
             .kv_cache
-            .max_tokens
+            .arena_bytes
             .map(NonZeroU64::get);
-        epoch::create_fitting(&mut head, &binding, capacity, None)?;
+        epoch::create_fitting(&mut head, &binding, arena, None)?;
     }
 
     // The always-on counters, once the ranks are warm: every stream a runner computes on is

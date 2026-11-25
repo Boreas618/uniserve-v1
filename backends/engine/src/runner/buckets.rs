@@ -258,8 +258,7 @@ impl Buckets {
             let function = shape.function.clone();
             if shape.flags & Planned::JOIN != 0 {
                 buckets.push(
-                    Bucket::step(function, StepMode::EXPERT_JOIN, 1, 1)
-                        .at_capacity(shape.capacity),
+                    Bucket::step(function, StepMode::EXPERT_JOIN, 1, 1).at_capacity(shape.capacity),
                 );
             } else if shape.flags & Planned::HOST != 0 {
                 buckets.push(
@@ -272,8 +271,13 @@ impl Buckets {
                 // for a model that proposes.
                 let tokens = shape.requests * shape.stride().max(1);
                 buckets.push(
-                    Bucket::step(function.clone(), StepMode::DECODE_GREEDY, shape.requests, tokens)
-                        .at_capacity(shape.capacity),
+                    Bucket::step(
+                        function.clone(),
+                        StepMode::DECODE_GREEDY,
+                        shape.requests,
+                        tokens,
+                    )
+                    .at_capacity(shape.capacity),
                 );
                 if sampled {
                     buckets.push(
@@ -468,7 +472,10 @@ mod tests {
     #[test]
     fn a_model_runner_serves_the_functions_its_buckets_are_planned_as() {
         let buckets = Buckets::from_planned(
-            &[planned_shape("decode", 8, 8), planned_shape("prefill", 8, 64)],
+            &[
+                planned_shape("decode", 8, 8),
+                planned_shape("prefill", 8, 64),
+            ],
             true,
         )
         .unwrap();

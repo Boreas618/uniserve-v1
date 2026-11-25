@@ -158,15 +158,15 @@ pub(crate) fn encodes(role: WorkerGroupRole) -> bool {
     role == WorkerGroupRole::Model
 }
 
-/// The class of encoder outputs in the session of a text deployment whose cache is laid out as
-/// `layout`: the one after the cache groups, before the product classes, where the scheduler
+/// The class of encoder outputs in the session of a text deployment whose arena is laid out as
+/// `layout`: the one after the arena's classes, before the product classes, where the scheduler
 /// finds it.
 ///
 /// # Errors
 ///
-/// More cache groups than a session numbers classes.
+/// More classes than a session numbers.
 pub(crate) fn encoder_class(layout: &CacheLayout) -> Result<u8> {
-    u8::try_from(layout.group_count()).context("more cache groups than a session numbers classes")
+    u8::try_from(layout.classes.len()).context("more classes than a session numbers")
 }
 
 /// Digest of the content-keyed context fields declared by `model`, used as the storage class

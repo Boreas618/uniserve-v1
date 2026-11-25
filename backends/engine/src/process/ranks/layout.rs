@@ -11,7 +11,8 @@ use super::model::member_order;
 use super::text::{encodes, feature_tensors};
 use crate::memory::buffers::UNIT_BYTES;
 use crate::memory::encoders;
-use crate::memory::pool::{CacheLayout, GroupLayout, host};
+use crate::memory::pool::CacheLayout;
+use crate::memory::pool::layout::Class as ArenaClass;
 use crate::runner::step::StepRunner;
 use crate::runner::step::content::ContentState;
 
@@ -68,39 +69,29 @@ pub(super) fn memory(group: &WorkerGroupConfig) -> String {
         .join(",")
 }
 
-/// The name of the device region of scheduler `scheduler`'s KV units of `layout`, for an epoch of
-/// `config`: two epochs of one layout name one region, and any other layout another, whose memory
-/// space is its own. The layout is the epoch's
-/// ([`proto::config::Layout`]: its worker groups with their devices and hosts,
-/// its slots, its KV block size and element type, its graph buckets), by which the daemon tells
-/// a target of another layout to take the device memory over as the serving epoch drains, and what
-/// lays a unit out. A data-parallel replica that runs an engine of its own states its own worker
-/// groups, so two replicas' regions are two however each numbers its schedulers.
+/// The name of the device region of scheduler `scheduler`'s arena of `layout` in units of `unit`
+/// bytes, for an epoch of `config`: two epochs of one layout name one region, and any other
+/// layout another, whose memory space is its own. The layout is the epoch's
+/// ([`proto::config::Layout`]: its worker groups with their devices and hosts, its slots, its
+/// block size and element type, its graph buckets), by which the daemon tells a target of another
+/// layout to take the device memory over as the serving epoch drains, with what lays the arena's
+/// pages out.
 ///
-/// The name never covers how many units there are: an epoch numbers its cache from what its
-/// GPU's quota holds, a figure measured at its start, and a successor of the same layout that
-/// measures another figure still names its predecessor's region, whose numbering the buffer pool
-/// keeps (`Opened::limits`).
+/// The name never covers how many units there are: an epoch numbers its arena from what its GPU's
+/// quota holds, a figure measured at its start, and a successor of the same layout that measures
+/// another figure still names its predecessor's region, whose numbering the buffer pool keeps
+/// (`Opened::limits`).
 pub(super) fn units_region(
     scheduler: usize,
-    layout: &CacheLayout,
+    (layout, unit): (&CacheLayout, u64),
     config: &proto::config::EngineConfig,
-) -> Result<String> {
-    let mut digest = storage::key::Digest::new(b"evoserve.units-region");
+) -> String {
+    let mut digest = storage::key::Digest::new(b"evoserve.arena-region");
     digest.text(&config.layout().identity());
-    // Every cache group's blocks lie in the region, the state group's among them: the digest of
-    // its pages names the cells its fields lie over.
-    for group in 0..layout.group_count() {
-        let shape = host::page_shape(layout, group)?;
-        digest.bytes(&shape.layout.0);
-    }
-    digest.numbers(&[
-        layout.unit_bytes,
-        layout.plane_bytes,
-        u64::from(layout.columns),
-    ]);
+    layout.digest(&mut digest);
+    digest.number(unit);
     let digest = digest.finish();
-    Ok(format!("kv {scheduler} {}", short(&digest)))
+    format!("kv {scheduler} {}", short(&digest))
 }
 
 /// The leading eight bytes of `digest` in hex: what a region's name carries of the digest of
@@ -147,8 +138,7 @@ pub(crate) fn layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> 
     let host = available.saturating_sub(graphs.saturating_mul(GRAPH_HOST_BYTES)) / 4;
     text_layout(
         launch,
-        &cache,
-        text.units,
+        (&cache, text.units, text.unit),
         tensor,
         (slots, slot_bytes),
         vision,
@@ -208,8 +198,7 @@ const GRAPH_HOST_BYTES: u64 = 24 << 20;
 /// vision tower that sizes no image.
 pub fn text_layout(
     launch: &EngineArgs,
-    cache: &CacheLayout,
-    units: u32,
+    (cache, units, unit): (&CacheLayout, u32, u64),
     tensor: u32,
     (slots, slot_bytes): (u32, u64),
     vision: Option<(&crate::package::PackageModel, u32)>,
@@ -248,67 +237,9 @@ pub fn text_layout(
         None => None,
     };
 
-    // The host region of each cache group's pages: the deployment's on the host, shared by its
-    // replicas' ranks of one rank index.
-    let host_tier = kv.host_tier && kv.prefix_caching;
-    let mut host_regions: Vec<Option<u8>> = vec![None; cache.group_count()];
-    if host_tier {
-        // The groups whose pages have host copies share the host tier: each takes its share of
-        // `host_ratio` times the KV region's units past the padding unit, in its own pages, or
-        // of the stated bytes.
-        let stored = cache.stored_groups().max(1) as u64;
-        let pages_of = |page_bytes: u64, group: &GroupLayout| -> u64 {
-            let device_pages = u64::from(units.saturating_sub(1) / group.units_per_page.max(1));
-            match kv.host_gib {
-                Some(gib) => (gib.get() << 30) / (page_bytes * tensor * stored).max(1),
-                None => (device_pages as f64 * kv.host_ratio) as u64 / stored,
-            }
-        };
-
-        // The stored groups' pages as the ratio or the stated bytes size them, each page a part
-        // on every tensor rank of the host. When sized automatically by `host_ratio` (`host_gib`
-        // unset) and they exceed `host`, every group keeps the same share of its pages that
-        // `host` holds of them all. An explicit `host_gib` passes through untouched so the host's
-        // Storage Server refuses a region its available storage cannot hold.
-        let mut sized = Vec::new();
-        for index in 0..cache.group_count() {
-            let Some(group) = cache.group(index) else {
-                continue;
-            };
-            let shape = host::page_shape(cache, index)?;
-            let pages = pages_of(shape.page_bytes, group);
-            sized.push((index, shape, pages));
-        }
-        let wanted: u64 = sized
-            .iter()
-            .map(|(_, shape, pages)| pages.saturating_mul(shape.page_bytes * tensor))
-            .sum();
-        let held = |pages: u64| -> u32 {
-            let pages = match kv.host_gib.is_none() && wanted > host {
-                true => (u128::from(pages) * u128::from(host) / u128::from(wanted)) as u64,
-                false => pages,
-            };
-            u32::try_from(pages.max(1)).unwrap_or(u32::MAX)
-        };
-        for (index, shape, pages) in sized {
-            let pages = held(pages);
-            let name = format!("host kv {index} {}", short(&shape.layout.0));
-            host_regions[index] = Some(region_index(&regions)?);
-            regions.push(Region {
-                space: name.clone(),
-                name,
-                tier: Medium::Host,
-                unit_bytes: shape.page_bytes * tensor,
-                // Each rank's share of a page lies in the part of its own rank index.
-                part_bytes: shape.page_bytes,
-                reserved: 0,
-                units: pages,
-                limit: pages,
-                segments: Vec::new(),
-                memory: String::new(),
-            });
-        }
-    }
+    // A context class's pages lie in the arena alone: the buffer pool places no host copy of them.
+    let host_regions: Vec<Option<u8>> = vec![None; cache.classes.len()];
+    let _ = (host, kv);
 
     // The host region of encoder outputs: the outputs of every request slot of each group that
     // encodes images, and as many again for requests that resume.
@@ -328,16 +259,16 @@ pub fn text_layout(
     let slot_bytes = slot_bytes.max(1);
     let mut stated: Vec<Group> = Vec::new();
     for (scheduler, listed) in schedulers.iter().enumerate() {
-        let name = units_region(scheduler, cache, config)?;
+        let name = units_region(scheduler, (cache, unit), config);
         let kv_region = region_index(&regions)?;
         regions.push(Region {
             space: name.clone(),
             name,
             tier: Medium::Device,
-            unit_bytes: cache.unit_bytes * tensor,
-            part_bytes: cache.unit_bytes,
-            // Unit 0 is the padding unit a pooled table names where a row holds no page.
-            reserved: 1,
+            unit_bytes: unit * tensor,
+            part_bytes: unit,
+            // The arena places pages from its first byte: no unit is the padding's.
+            reserved: 0,
             // No unit enters the region before the segments behind it exist (`Resize` after the
             // grants); the numbering covers the cache.
             units: 0,
@@ -396,7 +327,7 @@ pub fn text_layout(
             parts.push(Vec::new());
 
             // Every cache group's class takes its blocks from the KV region.
-            let mut per_class: Vec<Vec<u8>> = vec![vec![kv_region]; cache.group_count()];
+            let mut per_class: Vec<Vec<u8>> = vec![vec![kv_region]; cache.classes.len()];
             if let Some((_, units, _)) = images {
                 let outputs = if encoding.contains(&index) {
                     let name = format!("encoders {} {}", session_engine(launch), id.0);
@@ -431,20 +362,26 @@ pub fn text_layout(
         }
     }
 
-    // Class `g` is cache group `g`; then the encoder outputs of a deployment that encodes
-    // images; then the stored trajectories, which a text deployment holds none of.
-    let mut classes: Vec<Class> = Vec::with_capacity(cache.group_count() + 2);
-    for (index, host) in host_regions.iter().enumerate() {
-        let Some(group) = cache.group(index) else {
-            continue;
+    // Class `c` is the arena's class `c`, a context the model declares, its blocks pages of the
+    // arena; then the encoder outputs of a deployment that encodes images; then the stored
+    // trajectories, which a text deployment holds none of.
+    let mut classes: Vec<Class> = Vec::with_capacity(cache.classes.len() + 2);
+    let ranks_per_unit = u32::try_from(tensor).unwrap_or(u32::MAX);
+    for (index, (class, host)) in cache.classes.iter().zip(&host_regions).enumerate() {
+        let (tensors, encoding) = cache.class_digests(index, ranks_per_unit);
+        let context = match class {
+            ArenaClass::Appended(_) => ::storage::runtime::Context::Appended {
+                positions: cache.positions,
+            },
+            ArenaClass::Overwritten(_) => ::storage::runtime::Context::Overwritten,
         };
-        let ranks_per_unit = u32::try_from(tensor).unwrap_or(u32::MAX);
-        let (tensors, encoding) = host::class_digests(cache, index, ranks_per_unit)?;
         classes.push(Class {
-            units: group.units_per_page,
+            units: 0,
             host: host.map(|region| (region, 1)),
             tensors,
             encoding,
+            context: Some(context),
+            pages: class.pages(),
         });
     }
     // An encoder output's bytes are its rows in order under every parallel configuration, so
@@ -455,6 +392,8 @@ pub fn text_layout(
             host: encoders_region.map(|region| (region, 0)),
             tensors,
             encoding: encoders::layout(),
+            context: None,
+            pages: Vec::new(),
         });
     }
     // A text deployment stores no trajectory, so no host copy of its class is written or
@@ -464,6 +403,8 @@ pub fn text_layout(
         host: None,
         tensors: [0; 32],
         encoding: [0; 32],
+        context: None,
+        pages: Vec::new(),
     });
     let trajectory =
         u8::try_from(classes.len() - 1).context("more classes than a session numbers")?;

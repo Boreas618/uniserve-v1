@@ -40,7 +40,7 @@ const READER: u64 = 9;
 
 /// The host pools of the serving epoch and of a target of its layout that halves them
 /// (`kv_cache_config.host_gib`). A meta start numbers its KV planes at their fewest units
-/// whatever `kv_cache_config.max_tokens` states, so the host pools are what such a target sizes
+/// whatever `kv_cache_config.arena_bytes` states, so the host pools are what such a target sizes
 /// apart from the serving epoch there; the regions of either size are resized alike
 /// (`crate::process::epoch::grow_regions`).
 const SERVING_HOST_GIB: u64 = 2;
@@ -655,11 +655,13 @@ fn shares_regions_is_none_without_device_kv_regions_and_reports_peer_segments_ot
     let kv = kv_regions(&text_open);
     assert!(!kv.is_empty());
 
-    // A session with no fixed-unit device KV regions (such as a video deployment whose products
-    // and trajectories have `units == 0`) reports `None` so layout equality decides sharing.
+    // A session with no context class and no fixed-unit device region (such as a video
+    // deployment whose products and trajectories have `units == 0`) reports `None` so layout
+    // equality decides sharing.
     let mut no_kv_open = text_open.clone();
     for class in &mut no_kv_open.classes {
         class.units = 0;
+        class.context = None;
     }
     assert!(kv_regions(&no_kv_open).is_empty());
 

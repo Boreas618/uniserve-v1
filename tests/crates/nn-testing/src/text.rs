@@ -18,29 +18,22 @@ pub const WORKSPACE_BYTES: usize = 1 << 20;
 
 /// The batch of one forward (`decode` = true for decode, false for prefill) over pages of
 /// `page_size` tokens whose rows read at most `max_kv_len` keys: `columns` holds its `positions`,
-/// `slot_mapping`, `seq_lens`, `query_offsets` and `logits_rows`, in that order, and `ngram` the
+/// `seq_lens`, `query_offsets` and `logits_rows`, in that order, and `ngram` the
 /// tokens' ids and the ids before each row (`TokenBatch::token_history`) for a model that reads
 /// them.
 pub fn batch(
     decode: bool,
-    columns: [Tensor; 5],
+    columns: [Tensor; 4],
     ngram: Option<(Tensor, Tensor)>,
     page_size: u32,
     max_kv_len: u32,
 ) -> TokenBatch {
-    let [
-        positions,
-        slot_mapping,
-        seq_lens,
-        query_offsets,
-        logits_rows,
-    ] = columns;
+    let [positions, seq_lens, query_offsets, logits_rows] = columns;
     let num_tokens = positions.elem_count() as u32;
     let (token_ids, token_history) = ngram.unzip();
 
     TokenBatch {
         positions,
-        slot_mapping,
         seq_lens,
         queries: nn::spans(&query_offsets).expect("the rows' spans of their offsets"),
         query_offsets,

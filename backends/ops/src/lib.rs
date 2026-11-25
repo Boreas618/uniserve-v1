@@ -62,7 +62,7 @@ pub use media::{conv, pcm, rgb};
 pub use sequence::{copy_strided, index, progress, rows, sampler, values};
 
 pub use backend::{
-    GENERIC_OPERATORS, cuda, empty, external, lent, meta, meta_tensor, operand, retained,
+    GENERIC_OPERATORS, cuda, empty, external, external_strided, lent, meta, meta_tensor, operand, retained,
 };
 pub use base::{Allocator, Error, Profiler, Result, Tolerance};
 pub use comparison::Comparison;

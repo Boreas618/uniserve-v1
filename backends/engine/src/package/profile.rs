@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use nn::family::TextSplit;
 use nn::{ContentBatch, DType, ExpertExchange, MetaWeights, Split, Tensor};
-use nn_testing::text::{self, WORKSPACE_BYTES};
+use nn_testing::text;
 use nn_testing::{Launch, PAGE_TOKENS, Release, meta, record};
 use testkit::assets::{
     QWEN3_6_35B_A3B, QWEN3_6_35B_A3B_NVFP4, QWEN3_8_FLASH_NEXT_NVFP4, QWEN3_30B_A3B,
@@ -35,8 +35,7 @@ use testkit::assets::{
 };
 
 use crate::memory::context::{self, state_layers};
-use crate::memory::pool::{Blocks, CacheLayout, KvCacheConfig, KvCacheMemory};
-use crate::runner::model::StateViews;
+use crate::memory::pool::{Blocks, StepCounts, View, meta_arena};
 
 /// Multiprocessor count of the meta profile fixture's virtual device.
 const PROFILE_MULTIPROCESSORS: u32 = 148;
@@ -66,7 +65,6 @@ fn batch_reading(
             decode,
             [
                 meta(tokens, DType::I32),
-                meta(tokens, DType::U32),
                 meta(rows, DType::U32),
                 meta(rows + 1, DType::U32),
                 meta(rows, DType::U32),
@@ -89,71 +87,6 @@ fn batch_reading(
     .expect("meta batch")
 }
 
-/// The meta blocks of an appended context of `layers` layers of `kv_heads` heads of `head_dim`
-/// in `dtype`, with the index keys `index_keys` states, over `blocks` blocks of [`PAGE_TOKENS`]
-/// positions, and the tables of `rows` rows of `row_pages` blocks: what the base lends a step of
-/// a model that declares it.
-/// The views of `layers`' fields a cache on the meta device lends a forward: a pool of the
-/// padding unit and [`SLOTS`] state blocks, laid out beside the appended context `pages` as a
-/// rank lays its cache out, so each field's view has the frames it has when served.
-fn state_views(
-    (layers, kv_heads, head_dim, _): context::KeyValues,
-    fields: &[Vec<crate::memory::context::StateField>],
-) -> StateViews {
-    let layout = CacheLayout::hybrid(
-        PAGE_TOKENS,
-        layers,
-        kv_heads,
-        head_dim,
-        proto::request::PrefixCacheDtype::BFloat16,
-        fields,
-    )
-    .expect("a hybrid layout of the model's contexts");
-    let units = 1 + SLOTS as u32 * layout.state_units();
-    let cache = KvCacheMemory::meta(KvCacheConfig {
-        layout: std::sync::Arc::new(layout),
-        units,
-        slots: SLOTS as u32,
-        width: 1,
-        segments: None,
-        workspace_bytes: 1 << 10,
-    })
-    .expect("a meta cache of the model's contexts");
-    cache
-        .state_views(fields)
-        .expect("the state views of the model's fields")
-}
-
-fn meta_blocks(
-    (layers, kv_heads, head_dim, index_keys): context::KeyValues,
-    dtype: DType,
-    blocks: usize,
-    (rows, row_pages): (usize, usize),
-) -> Blocks {
-    let (layers, kv_heads, head_dim) = (layers as usize, kv_heads as usize, head_dim as usize);
-    let plane = || {
-        meta(
-            (layers, blocks, PAGE_TOKENS as usize, kv_heads, head_dim),
-            dtype,
-        )
-    };
-    let flags = |dtype| meta((layers, blocks, 1, 1, 1), dtype);
-
-    Blocks {
-        tables: meta((rows, row_pages), DType::U32),
-        writable: meta((rows, row_pages), DType::U32),
-        block_size: PAGE_TOKENS,
-        planes: [plane(), plane()],
-        flags: [flags(DType::U8), flags(DType::U8)],
-        scales: (dtype == DType::F8E4M3).then(|| [flags(DType::F32), flags(DType::F32)]),
-        index_keys: index_keys.map(|keys| {
-            let groups = (PAGE_TOKENS / keys.ratio) as usize;
-            meta((layers, blocks, groups, keys.width as usize), dtype)
-        }),
-        workspace: meta(WORKSPACE_BYTES, DType::U8),
-    }
-}
-
 /// One step of `model` over `batch`, recorded at the rank's place `axes` in its group: its
 /// contexts are meta blocks and buffers laid out as the base derives them from the model's
 /// declaration, and `forward` computes the step.
@@ -161,7 +94,7 @@ fn step(
     model: &crate::package::PackageModel,
     batch: &nn::TokenBatch,
     axes: &[Split],
-    forward: impl FnOnce(&nn::TokenBatch, &Tensor, &[Blocks], Option<&StateViews>) -> nn::Result<()>,
+    forward: impl FnOnce(&nn::TokenBatch, &Tensor, &[Blocks], Option<&View>) -> nn::Result<()>,
 ) -> Vec<Launch> {
     recorded_step(model, batch, axes, forward).launches
 }
@@ -172,44 +105,56 @@ fn recorded_step(
     model: &crate::package::PackageModel,
     batch: &nn::TokenBatch,
     axes: &[Split],
-    forward: impl FnOnce(&nn::TokenBatch, &Tensor, &[Blocks], Option<&StateViews>) -> nn::Result<()>,
+    forward: impl FnOnce(&nn::TokenBatch, &Tensor, &[Blocks], Option<&View>) -> nn::Result<()>,
 ) -> nn_testing::Recording {
     let (rows, tokens) = (batch.rows(), batch.tokens());
     let row_pages = (batch.max_kv_len / PAGE_TOKENS) as usize;
     let contexts = model.contexts();
 
     let (stepped, recording) = record(axes, || {
-        let all_pages = context::all_pages(&contexts);
-        let (_, pages) = all_pages.first().copied().ok_or_else(|| {
-            nn::Error::Unsupported("the model declares no context of keys and values".into())
-        })?;
-        let blocks: Vec<Blocks> = all_pages
-            .iter()
-            .map(|&(_, kv)| meta_blocks(kv, model.dtype(), rows * row_pages, (rows, row_pages)))
-            .collect();
-
-        // The overwritten contexts' views as a cache of [`SLOTS`] state blocks lends them, each
-        // field from its own cells on, and the batch's state rows, which are its rows.
-        let layers = state_layers(&contexts);
-        let views: StateViews = match layers.is_empty() {
-            true => Vec::new(),
-            false => state_views(pages, &layers),
+        // The model's contexts as an arena of `rows` slots lends them, each row on its slot,
+        // every token's cache slot in each layer stated, and the batch's state rows its rows.
+        let strided = batch.span() > 1;
+        let step = StepCounts {
+            tokens: if strided { tokens as u32 } else { 0 },
+            scratch: 0,
+            rows: 0,
         };
-        let stated = match layers.is_empty() {
-            true => batch.clone(),
-            false => text::with_state(
+        let arena = meta_arena(
+            &contexts,
+            (PAGE_TOKENS, model.dtype()),
+            (rows as u32, row_pages.max(1) as u32),
+            step,
+        )
+        .map_err(|error| nn::Error::Unsupported(error.to_string()))?;
+        let rows_of = meta(rows, DType::U32);
+        let mut blocks = Vec::new();
+        for (class, appended) in arena.layout().appended() {
+            let mut lent = arena
+                .blocks(class)
+                .map_err(|error| nn::Error::Unsupported(error.to_string()))?
+                .gathered(&rows_of)?;
+            lent.slots = Some(meta((appended.layers as usize, tokens), DType::U32));
+            blocks.push(lent);
+        }
+
+        let fields = arena.layout().fields.len();
+        let stated = match fields {
+            0 => batch.clone(),
+            _ => text::with_state(
                 batch.clone(),
                 [
                     meta(rows + 1, DType::U32),
                     meta(rows, DType::U32),
+                    meta((fields, rows), DType::I64),
                     meta(rows, DType::U32),
-                    meta(rows, DType::U32),
-                    meta(rows, DType::U32),
+                    meta((fields, rows), DType::I64),
                 ],
-                None,
+                strided.then(|| meta((fields, tokens), DType::I64)),
             ),
         };
-        let state = (!layers.is_empty()).then_some(&views);
+        let view = arena.view();
+        let state = (fields > 0).then_some(&view);
         forward(&stated, &meta(tokens, DType::U32), &blocks, state)
     });
     stepped.unwrap_or_else(|error| {

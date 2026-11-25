@@ -748,8 +748,9 @@ def test_reclaim_gives_up_cached_blocks_before_requests_lowest_priority_first(
     priorities = [0, 0, 9, 0]
     config = deployment(
         # Room for the cached prompt and the four prompts, not for their
-        # responds, and no host tier to keep the blocks a shortage gives up.
-        kv_cache_config={"max_tokens": 4096, "host_tier": False},
+        # responds, and no host tier to keep the blocks a shortage gives up:
+        # 1 GiB holds 4096 tokens of Qwen3-32B at 256 KiB each.
+        kv_cache_config={"arena_bytes": 1 << 30, "host_tier": False},
     )
     with deployments.serve(
         config, name="reclaim", **crate(repository, "reclaim"), host_gib=None

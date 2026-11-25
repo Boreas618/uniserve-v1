@@ -430,10 +430,6 @@ impl PoolAllocator for GraphPool {
         self.allocator.device()
     }
 
-    fn allocate(&mut self, pool: PoolKind, bytes: usize) -> Result<Buffer> {
-        Ok(self.allocator.allocate(pool, bytes)?)
-    }
-
     fn allocate_parts(
         &mut self,
         pool: PoolKind,

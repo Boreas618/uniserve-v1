@@ -294,6 +294,7 @@ fn stamps(request: &Request) -> Option<&storage::runtime::Stamps> {
         | Request::Commit { after, .. }
         | Request::Lend { after, .. }
         | Request::Replicate { after, .. }
+        | Request::Moved { after, .. }
         | Request::Finish { after, .. } => Some(after),
         _ => None,
     }

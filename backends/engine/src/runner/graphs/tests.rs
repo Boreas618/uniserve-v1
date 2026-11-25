@@ -12,7 +12,7 @@ use nn::functional::{WeightOrder, linear};
 use nn::{ExpertExchange, TokenBatch};
 
 use crate::memory::pool::Blocks;
-use crate::runner::model::StateViews;
+use crate::memory::pool::View;
 use ops::fill;
 use ops::{Generation, Image};
 use tensor::{DType, Device, Tensor};
@@ -35,7 +35,6 @@ const ROWS: usize = 4;
 const COLUMN: u64 = 256;
 const IDS: u64 = 0;
 const POSITIONS: u64 = COLUMN;
-const SLOTS: u64 = 2 * COLUMN;
 const LENGTHS: u64 = 3 * COLUMN;
 const OFFSETS: u64 = 4 * COLUMN;
 const INPUTS: u64 = 5 * COLUMN;
@@ -94,25 +93,28 @@ impl Tiny {
     }
 }
 
-/// An appended context the test model attends over none of: one meta block of one layer.
+/// An appended context the test model attends over none of: one layer of one head of 8 BF16
+/// elements, over an arena of no device.
 fn unread() -> Blocks {
-    let meta = |dims: &[usize], dtype| ops::meta_tensor(dims, dtype).unwrap();
-    Blocks {
-        tables: meta(&[1, 1], DType::U32),
-        writable: meta(&[1, 1], DType::U32),
-        block_size: 1,
-        planes: [
-            meta(&[1, 1, 1, 1, 1], DType::BF16),
-            meta(&[1, 1, 1, 1, 1], DType::BF16),
-        ],
-        flags: [
-            meta(&[1, 1, 1, 1, 1], DType::U8),
-            meta(&[1, 1, 1, 1, 1], DType::U8),
-        ],
-        scales: None,
+    use crate::memory::context::{AttentionPlanes, ContextLayout, StateField};
+
+    let field = |name: &str| StateField {
+        name: name.to_owned(),
+        dtype: DType::BF16,
+        dims: vec![1, 8],
+    };
+    let planes = AttentionPlanes {
+        layers: 1,
+        kv_heads: 1,
+        head_dim: 8,
         index_keys: None,
-        workspace: meta(&[1], DType::U8),
-    }
+    };
+    let keys =
+        ContextLayout::appended_planes("kv", (0, 0), planes, vec![field("keys"), field("values")]);
+    let arena =
+        crate::memory::pool::meta_arena(&[keys], (16, DType::BF16), (1, 1), Default::default())
+            .unwrap();
+    arena.blocks(0).unwrap()
 }
 
 impl Tiny {
@@ -124,7 +126,7 @@ impl Tiny {
         &self,
         batch: &TokenBatch,
         _pages: &Blocks,
-        _state: Option<&StateViews>,
+        _state: Option<&View>,
         _exchange: Option<&ExpertExchange>,
         hidden: &Tensor,
     ) -> nn::Result<Tensor> {
@@ -195,7 +197,6 @@ impl Forward for TinyRunner {
             token_ids: None,
             token_history: None,
             positions: self.column(POSITIONS, rows, DType::I32)?,
-            slot_mapping: self.column(SLOTS, rows, DType::U32)?,
             seq_lens: self.column(LENGTHS, rows, DType::U32)?,
             query_offsets: self.column(OFFSETS, rows + 1, DType::U32)?,
             queries: nn::spans(&self.column(OFFSETS, rows + 1, DType::U32)?)?,

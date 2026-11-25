@@ -15,7 +15,7 @@ use crossbeam_channel::{Receiver, Sender};
 use ops::Generation;
 use proto::request::RequestId;
 use storage::QueuePair;
-use storage::runtime::{self, Completion, GroupId, Medium, OwnerId, Request, Run};
+use storage::runtime::{self, Completion, GroupId, Medium, OwnerId, Page, Request};
 use tensor::{DType, Tensor};
 
 use super::watchdog::Watchdog;
@@ -23,7 +23,7 @@ use super::{Change, Sequences, Worker};
 use crate::executor::Route;
 use crate::executor::peers::{Liveness, Remote, accept, register};
 use crate::executor::upstream::Upstream;
-use crate::memory::tables::{BlockCopy, BlockTables};
+use crate::memory::tables::{BlockCopy, BlockTables, Run};
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Graphs;
 use crate::runner::{Forward, Runner};
@@ -49,16 +49,46 @@ const DEVICE: u8 = 0;
 const HOST: u8 = 1;
 const PRODUCTS: [u8; 2] = [2, 3];
 
-/// The bytes of a unit of every region, summed over the ranks, and the copy budget of the tests'
-/// workers: three units.
+/// The bytes of a unit of every region on a rank, and the copy budget of the tests' workers:
+/// three units.
 const UNIT: u64 = 1024;
-const UNIT_BYTES: [(u8, u64); 4] = [
-    (DEVICE, UNIT),
-    (HOST, UNIT),
-    (PRODUCTS[0], UNIT),
-    (PRODUCTS[1], UNIT),
-];
 const BUDGET: u64 = 3 * UNIT;
+
+/// The page of `run`, units of [`UNIT`] bytes each.
+fn page((region, first, count): Run) -> Page {
+    Page {
+        arena: u32::from(region),
+        offset: u64::from(first) * UNIT,
+        bytes: u64::from(count) * UNIT,
+    }
+}
+
+/// The run of units `page` is, as the runners state it.
+fn run_of(page: &Page) -> Run {
+    (
+        page.arena as u8,
+        (page.offset / UNIT) as u32,
+        (page.bytes / UNIT) as u32,
+    )
+}
+
+/// The `Grow` of owner 1 and the `Place` of a block of class 0 at each of `runs`, from `at` on.
+fn placed(at: u32, runs: &[Run]) -> (Request, Completion) {
+    let grow = Request::Grow {
+        group: GROUP,
+        stamp: 1,
+        items: vec![(OwnerId(1), vec![(0, at + runs.len() as u32)])],
+    };
+    let place = Completion::Place {
+        owner: OwnerId(1),
+        through: at + runs.len() as u32,
+        blocks: (at..)
+            .zip(runs)
+            .map(|(position, run)| (0, position, vec![page(*run)]))
+            .collect(),
+    };
+    (grow, place)
+}
 
 /// The function the `index`-th runner of a test worker serves, and one no runner serves.
 const FUNCTIONS: [&str; 2] = ["decode", "prefill"];
@@ -253,7 +283,10 @@ impl Runner for LoggingRunner {
             .slots
             .iter()
             .map(|&slot| {
-                let entries: Vec<(u32, Run)> = tables.entries(slot as u32, 0).collect();
+                let entries: Vec<(u32, Run)> = tables
+                    .entries(slot as u32, 0)
+                    .map(|(position, pages)| (position, run_of(&pages[0])))
+                    .collect();
                 format!(" reading slot {slot} at {entries:?}")
             })
             .collect();
@@ -285,7 +318,10 @@ impl Runner for LoggingRunner {
         };
         let positions: Vec<(u32, u32, Option<Run>)> = changes
             .iter()
-            .map(|change| (change.slot, change.position, change.run))
+            .map(|change| {
+                let run = change.pages.as_ref().map(|pages| run_of(&pages[0]));
+                (change.slot, change.position, run)
+            })
             .collect();
 
         if *refusing > 0 {
@@ -304,7 +340,10 @@ impl Runner for LoggingRunner {
     fn copy(&mut self, copies: &[BlockCopy]) -> Result<()> {
         let copies: Vec<(u64, Vec<(Run, Run)>)> = copies
             .iter()
-            .map(|copy| (copy.request.0, copy.runs.clone()))
+            .map(|copy| {
+                let runs = copy.pages.iter().map(|(from, to)| (run_of(from), run_of(to)));
+                (copy.request.0, runs.collect())
+            })
             .collect();
         self.state(format!("copy {copies:?}"));
         self.copying = true;
@@ -371,7 +410,8 @@ fn spawn(
     rank: usize,
     regions: &[u8],
 ) -> Worker {
-    let tables = BlockTables::new(sequences.group(), regions, &UNIT_BYTES);
+    let mapped: Vec<(u8, u64)> = regions.iter().map(|&region| (region, UNIT)).collect();
+    let tables = BlockTables::new(sequences.group(), &mapped, &[0; 4]);
     Worker::spawn(
         None,
         runners,
@@ -1203,7 +1243,7 @@ fn mapping(
 fn map(route: &Route, slot: u32, id: u64, request: Request, completion: Completion) {
     returned_by(
         &route
-            .map(GROUP, slot, runtime::RequestId(id), request, completion)
+            .map(GROUP, slot, runtime::RequestId(id), Some(request), completion)
             .unwrap(),
     );
 }
@@ -1217,18 +1257,8 @@ fn attach_and_allocate(route: &Route) {
     };
     map(route, 2, 1, attach, Completion::Attached { slot: 2 });
 
-    let allocate = Request::Allocate {
-        owner: OwnerId(1),
-        class: 0,
-        at: 0,
-        count: 2,
-        units: 0,
-    };
-    let allocated = Completion::Allocated {
-        runs: vec![(DEVICE, 7, 1), (DEVICE, 9, 1)],
-        evicted: Vec::new(),
-    };
-    map(route, 2, 2, allocate, allocated);
+    let (grow, place) = placed(0, &[(DEVICE, 7, 1), (DEVICE, 9, 1)]);
+    map(route, 2, 2, grow, place);
 }
 
 #[test]
@@ -1250,19 +1280,9 @@ fn a_completion_mapped_before_a_batch_is_seen_by_the_batch_on_every_rank() {
 
     // A pair the tables refuse fails the map, and gives no rank anything: an owner given a
     // block at a position it holds.
-    let again = Request::Allocate {
-        owner: OwnerId(1),
-        class: 0,
-        at: 1,
-        count: 1,
-        units: 0,
-    };
-    let allocated = Completion::Allocated {
-        runs: vec![(DEVICE, 11, 1)],
-        evicted: Vec::new(),
-    };
+    let (again, place) = placed(1, &[(DEVICE, 11, 1)]);
     let refused = route
-        .map(GROUP, 2, runtime::RequestId(3), again, allocated)
+        .map(GROUP, 2, runtime::RequestId(3), Some(again), place)
         .unwrap();
     assert!(failure_of(&refused).contains("holds an entry"));
 
@@ -1279,7 +1299,7 @@ fn a_completion_mapped_before_a_batch_is_seen_by_the_batch_on_every_rank() {
         GroupId(9),
         2,
         runtime::RequestId(4),
-        Request::List,
+        Some(Request::List),
         Completion::Done,
     );
     assert!(stray.unwrap_err().to_string().contains("worker group 9"));
@@ -1423,9 +1443,8 @@ fn a_copy_runs_once_with_the_next_batch_and_its_finish_carries_that_batch_s_stam
     let copy = Completion::Copy {
         group: GROUP,
         keys: vec![storage::Key([4; 32])],
-        from: vec![(DEVICE, 7, 1)],
-        to: vec![(HOST, 3, 1)],
-        evicted: Vec::new(),
+        from: vec![page((DEVICE, 7, 1))],
+        to: vec![page((HOST, 3, 1))],
         encodings: None,
         parts: Vec::new(),
     };
@@ -1473,9 +1492,8 @@ fn a_copy_given_up_before_a_batch_started_it_never_runs_and_returns_no_finish() 
     let copy = Completion::Copy {
         group: GROUP,
         keys: vec![storage::Key([5; 32])],
-        from: vec![(HOST, 0, 1)],
-        to: vec![(DEVICE, 12, 1)],
-        evicted: Vec::new(),
+        from: vec![page((HOST, 0, 1))],
+        to: vec![page((DEVICE, 12, 1))],
         encodings: None,
         parts: Vec::new(),
     };
@@ -1522,9 +1540,8 @@ fn store(route: &Route, id: u64, from: u8, units: u32) {
     let copy = Completion::Copy {
         group: GROUP,
         keys: vec![key],
-        from: vec![(from, first, units)],
-        to: vec![(HOST, first, units)],
-        evicted: Vec::new(),
+        from: vec![page((from, first, units))],
+        to: vec![page((HOST, first, units))],
         encodings: None,
         parts: Vec::new(),
     };

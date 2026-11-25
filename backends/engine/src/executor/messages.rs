@@ -845,7 +845,6 @@ mod link_tests {
             limits: vec![129],
             registers: vec![storage::runtime::Registers {
                 completed: vec![0],
-                capacity: vec![(0, 1)],
             }],
             session: 0,
             version: None,
@@ -908,16 +907,29 @@ mod link_tests {
     fn request_fixtures() -> Vec<MainProcessRequest> {
         use storage::runtime::{Completion, GroupId, OwnerId, Request};
 
-        let allocate = Request::Allocate {
-            owner: OwnerId(5),
-            class: 1,
-            at: 4,
-            count: 1,
-            units: 0,
+        let grow = Request::Grow {
+            group: GroupId(2),
+            stamp: 7,
+            items: vec![(OwnerId(5), vec![(1, 5)])],
         };
-        let allocated = Completion::Allocated {
-            runs: vec![(0, 70, 1)],
-            evicted: Vec::new(),
+        let page = storage::runtime::Page {
+            arena: 0,
+            offset: 70 << 12,
+            bytes: 4096,
+        };
+        let place = Completion::Place {
+            owner: OwnerId(5),
+            through: 5,
+            blocks: vec![(1, 4, vec![page])],
+        };
+        let moved = Completion::Move {
+            id: 3,
+            page,
+            to: storage::runtime::Location::Page(storage::runtime::Page {
+                offset: 90 << 12,
+                ..page
+            }),
+            after: vec![(GroupId(2), 9)],
         };
         let (open, opened) = session();
         let mut fixtures = vec![
@@ -929,9 +941,10 @@ mod link_tests {
                 GroupId(2),
                 3,
                 storage::runtime::RequestId(30),
-                &allocate,
-                &allocated,
+                Some(&grow),
+                &place,
             ),
+            MainProcessRequest::map(GroupId(2), u32::MAX, storage::runtime::RequestId(0), None, &moved),
             MainProcessRequest::stamp(GroupId(2), &stamped()),
             MainProcessRequest::Switch { generation: 2 },
             MainProcessRequest::Commit { generation: 2 },

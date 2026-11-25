@@ -7,7 +7,7 @@
 //! Two ranks: rank 0 is this node's worker, and rank 1 is the worker of a peer engine process,
 //! which the node reaches over the peer link as it reaches a group's ranks on another host. Each
 //! runs a [`Reader`] over [`Graphs::meta`]: a runner that states what every batch reads (the block
-//! tables, the device table it wrote from their changes, the units it was asked to reset and the
+//! tables, the device table it wrote from their changes, the pages it was asked to reset and the
 //! copies that started with it) and holds the batch until the test ends it on that rank, which
 //! stands for the batch's device work ending there.
 //!
@@ -47,7 +47,7 @@
 //! rank must hold derived from the requests and their completions by §11:
 //!
 //! 1. At every batch on every rank, the tables and the device table the runner wrote from their
-//!    changes hold exactly the runs the completions passed before the batch gave, at the positions
+//!    changes hold exactly the pages the completions passed before the batch gave, at the positions
 //!    their requests named, less the entries the `Release`, `Detach` and `Lend` passed before
 //!    it took away.
 //! 2. Every stamped request returns with the number of batches passed before it: the group's
@@ -57,8 +57,8 @@
 //! 3. When a rank's batch ends, before its worker counts the end, the group's `completed` and the
 //!    word the buffer pool reads have not reached the batch; after every step, both equal the last
 //!    batch every rank has ended.
-//! 4. An entry is writable exactly when it came from `Allocated`, `Cloned` or a private block of
-//!    `Imported` and no `Commit` named it since; a batch resets only units `Allocated` gave since
+//! 4. An entry is writable exactly when it came from `Place`, `Cloned` or a private block of
+//!    `Imported` and no `Commit` named it since; a batch resets only pages `Place` gave since
 //!    the rank's previous batch whose entry is still writable, since a reset writes them; it starts
 //!    every copy passed and neither started nor given up, and no other; the destination of a copy
 //!    is no entry until the copy's response gives it.
@@ -84,24 +84,27 @@ use engine::worker::completion::{Status, Submission};
 use engine::worker::{Error, Result};
 use engine::worker::{Sequences, Worker};
 use service::lock;
-use storage::runtime::{Completion, GroupId, Medium, OwnerId, Request, RequestId, Run, Stamps};
+use storage::runtime::{Completion, GroupId, Medium, OwnerId, Page, Request, RequestId, Stamps};
 use storage::{Interest, Key, QueuePair};
 use tensor::Tensor;
 use testkit::LONG;
 
-/// The worker group, and the regions each of its ranks maps, by the numbers `Open` gave them: the
-/// KV units on the device and the host pool of their copies.
+/// The worker group, and the arenas each of its ranks maps, by the numbers `Open` gave them: the
+/// device arena of the KV blocks and the host pool of their copies.
 const GROUP: GroupId = GroupId(3);
 const KV: u8 = 0;
 const HOST: u8 = 1;
 
-/// The bytes of a unit of each region, summed over the group's ranks. The recordings' copies
-/// move a few units together, far within the workers' copy budget, so every batch starts every
-/// copy passed before it.
-const UNIT_BYTES: [(u8, u64); 2] = [(KV, 256), (HOST, 256)];
+/// The bytes of a page, one rank's part, in either arena. The recordings' copies move a few pages
+/// together, far within the workers' copy budget, so every batch starts every copy passed before
+/// it.
+const PAGE: u64 = 256;
+const PARTS: [(u8, u64); 2] = [(KV, PAGE), (HOST, PAGE)];
 
-/// The one class of the recordings, and the slots their owners are kept under.
+/// The one class of the recordings, whose block is one page, the positions a block holds, and
+/// the slots their owners are kept under.
 const CLASS: u8 = 0;
+const POSITIONS: u32 = 64;
 const SLOTS: [u32; 2] = [1, 2];
 
 /// The group's ranks: this node's worker, then the peer's.
@@ -117,11 +120,17 @@ const RESPONSES: u64 = 1_000;
 /// A position of a rank's tables: slot, class and position.
 type Position = (u32, u8, u32);
 
-/// The copies of one request: its number, and each copy from a run to a run.
-type Copies = (u64, Vec<(Run, Run)>);
+/// The pages of one block, in the order its completion stated them.
+type Block = Vec<Page>;
 
-/// An entry as a completion gives it: class, position, run, and whether a batch may write it.
-type Entry = (u8, u32, Run, bool);
+/// A page's place, `(arena, offset)`, by which a copy's destination is known.
+type Place = (u32, u64);
+
+/// The copies of one request: its number, and each copy from a page to a page.
+type Copies = (u64, Vec<(Page, Page)>);
+
+/// An entry as a completion gives it: class, position, block, and whether a batch may write it.
+type Entry = (u8, u32, Block, bool);
 
 // ---- The recordings ----
 
@@ -185,9 +194,22 @@ fn key(byte: u8) -> Key {
     Key([byte; 32])
 }
 
-/// Blocks of one unit each, at `units` of the KV region.
-fn blocks(units: &[u32]) -> Vec<Run> {
-    units.iter().map(|unit| (KV, *unit, 1)).collect()
+/// Page `index` of arena `arena`.
+fn page(arena: u8, index: u32) -> Page {
+    Page {
+        arena: u32::from(arena),
+        offset: u64::from(index) * PAGE,
+        bytes: PAGE,
+    }
+}
+
+fn place(page: &Page) -> Place {
+    (page.arena, page.offset)
+}
+
+/// Blocks of one page each, at pages `pages` of the device arena.
+fn blocks(pages: &[u32]) -> Vec<Block> {
+    pages.iter().map(|index| vec![page(KV, *index)]).collect()
 }
 
 fn attach(id: u64, owner: u64, slot: u32) -> Hand {
@@ -198,24 +220,28 @@ fn attach(id: u64, owner: u64, slot: u32) -> Hand {
     map(slot, id, request, Completion::Attached { slot })
 }
 
-/// An `Allocate` of one block per unit of `units` at `at`, with its `Allocated`.
-fn allocate(id: u64, owner: u64, slot: u32, at: u32, units: &[u32]) -> Hand {
-    let request = Request::Allocate {
+/// A `Grow` of the owner's context through the blocks from position `at` on, one per page of
+/// `pages`, with the `Place` of those blocks. The first batch writes them.
+fn grow(id: u64, owner: u64, slot: u32, at: u32, pages: &[u32]) -> Hand {
+    let through = (at + pages.len() as u32) * POSITIONS;
+    let request = Request::Grow {
+        group: GROUP,
+        stamp: 1,
+        items: vec![(OwnerId(owner), vec![(CLASS, through)])],
+    };
+    let placed = Completion::Place {
         owner: OwnerId(owner),
-        class: CLASS,
-        at,
-        count: units.len() as u32,
-        units: 0,
+        through,
+        blocks: (at..)
+            .zip(blocks(pages))
+            .map(|(position, block)| (CLASS, position, block))
+            .collect(),
     };
-    let allocated = Completion::Allocated {
-        runs: blocks(units),
-        evicted: Vec::new(),
-    };
-    map(slot, id, request, allocated)
+    map(slot, id, request, placed)
 }
 
-/// A `Pin` of `keys` keys at `at`, the leading ones pinned at `units`, the others on the host.
-fn pin(id: u64, owner: u64, slot: u32, at: u32, keys: u8, units: &[u32]) -> Hand {
+/// A `Pin` of `keys` keys at `at`, the leading ones pinned at `pages`, the others on the host.
+fn pin(id: u64, owner: u64, slot: u32, at: u32, keys: u8, pages: &[u32]) -> Hand {
     let request = Request::Pin {
         owner: OwnerId(owner),
         class: CLASS,
@@ -223,27 +249,26 @@ fn pin(id: u64, owner: u64, slot: u32, at: u32, keys: u8, units: &[u32]) -> Hand
         keys: (0..keys).map(key).collect(),
     };
     let pinned = Completion::Pinned {
-        blocks: blocks(units).into_iter().map(|run| vec![run]).collect(),
-        host: u32::from(keys) - units.len() as u32,
+        blocks: blocks(pages),
+        host: u32::from(keys) - pages.len() as u32,
     };
     map(slot, id, request, pinned)
 }
 
 /// The `Copy` that responds to request `id` with one copy of its key from `from` to `to`.
-fn copied(id: u64, from: Run, to: Run) -> Completion {
+fn copied(id: u64, from: Page, to: Page) -> Completion {
     Completion::Copy {
         group: GROUP,
         keys: vec![key(id as u8)],
         from: vec![from],
         to: vec![to],
-        evicted: Vec::new(),
         encodings: None,
         parts: Vec::new(),
     }
 }
 
 /// A `Load` of one key into position `at`, copied from the host's `from` to the device's `to`.
-fn load(id: u64, owner: u64, slot: u32, at: u32, from: Run, to: Run) -> Hand {
+fn load(id: u64, owner: u64, slot: u32, at: u32, from: Page, to: Page) -> Hand {
     let request = Request::Load {
         owner: OwnerId(owner),
         class: CLASS,
@@ -254,7 +279,7 @@ fn load(id: u64, owner: u64, slot: u32, at: u32, from: Run, to: Run) -> Hand {
 }
 
 /// A `Clone` of the cached block at `from` into position `at`, whose new block is `to`.
-fn clone_block(id: u64, owner: u64, slot: u32, at: u32, from: Run, to: Run) -> Hand {
+fn clone_block(id: u64, owner: u64, slot: u32, at: u32, from: Page, to: Page) -> Hand {
     let request = Request::Clone {
         owner: OwnerId(owner),
         class: CLASS,
@@ -265,7 +290,7 @@ fn clone_block(id: u64, owner: u64, slot: u32, at: u32, from: Run, to: Run) -> H
 }
 
 /// A `Store` of the cached block at `from` to the host's `to`. It names no owner, so no slot.
-fn store(id: u64, from: Run, to: Run) -> Hand {
+fn store(id: u64, from: Page, to: Page) -> Hand {
     let request = Request::Store {
         group: GROUP,
         keys: vec![key(id as u8)],
@@ -275,11 +300,11 @@ fn store(id: u64, from: Run, to: Run) -> Hand {
 }
 
 /// The import of a lend into owner `owner`'s positions from 0 on, in `slot`: per position, the
-/// unit of the block it filled, which the owner may write.
-fn imported(id: u64, owner: u64, slot: u32, units: &[u32]) -> Hand {
+/// page of the block it filled, which the owner may write.
+fn imported(id: u64, owner: u64, slot: u32, pages: &[u32]) -> Hand {
     let request = Request::Import {
         owner: OwnerId(owner),
-        tables: vec![(CLASS, 0, units.len() as u32)],
+        tables: vec![(CLASS, 0, pages.len() as u32)],
         lender: storage::runtime::Lender {
             endpoint: None,
             session: 1,
@@ -290,8 +315,7 @@ fn imported(id: u64, owner: u64, slot: u32, units: &[u32]) -> Hand {
         trace: 0,
     };
     let filled = Completion::Imported {
-        runs: units.iter().map(|&unit| (KV, unit, 1)).collect(),
-        evicted: Vec::new(),
+        pages: pages.iter().map(|&index| page(KV, index)).collect(),
     };
     map(slot, id, request, filled)
 }
@@ -349,10 +373,10 @@ fn respond(copy: u64, slot: u32, response: Completion) -> Hand {
     }
 }
 
-/// Owner 1 in slot 1 is given two blocks by `Allocated` and one of two keys by `Pinned`. A
-/// `Commit` names the first block, before or after a batch reads it: a batch that follows the
-/// `Commit` resets none of its units, since the entry is read-only from then on. A `Release` takes
-/// the second away and another `Allocated` fills its position again; the `Detach` takes the rest,
+/// Owner 1 in slot 1 is given two blocks by `Place` and one of two keys by `Pinned`. A `Commit`
+/// names the first block, before or after a batch reads it: a batch that follows the `Commit`
+/// resets none of its pages, since the entry is read-only from then on. A `Release` takes the
+/// second away and another `Place` fills its position again; the `Detach` takes the rest,
 /// and drops the completions passed after it.
 fn entries() -> Vec<Event> {
     use Need::Passed;
@@ -360,18 +384,18 @@ fn entries() -> Vec<Event> {
     vec![
         event("attach", attach(1, 1, 1), &[]),
         event(
-            "allocate",
-            allocate(2, 1, 1, 0, &[10, 11]),
+            "grow",
+            grow(2, 1, 1, 0, &[10, 11]),
             &[Passed("attach")],
         ),
-        event("pin", pin(3, 1, 1, 2, 2, &[20]), &[Passed("allocate")]),
+        event("pin", pin(3, 1, 1, 2, 2, &[20]), &[Passed("grow")]),
         event("b1", Hand::Batch, &[]),
         event("b2", Hand::Batch, &[Passed("b1")]),
-        event("commit", commit(1, 0), &[Passed("allocate")]),
-        event("release", release(1, 1, 1), &[Passed("allocate")]),
+        event("commit", commit(1, 0), &[Passed("grow")]),
+        event("release", release(1, 1, 1), &[Passed("grow")]),
         event(
             "refill",
-            allocate(4, 1, 1, 1, &[12]),
+            grow(4, 1, 1, 1, &[12]),
             &[Passed("pin"), Passed("release")],
         ),
         event("detach", detach(1), &[Passed("commit"), Passed("release")]),
@@ -389,12 +413,12 @@ fn copies() -> Vec<Event> {
         event("attach", attach(1, 1, 1), &[]),
         event(
             "load",
-            load(2, 1, 1, 0, (HOST, 0, 1), (KV, 30, 1)),
+            load(2, 1, 1, 0, page(HOST, 0), page(KV, 30)),
             &[Passed("attach")],
         ),
         event(
             "clone",
-            clone_block(3, 1, 1, 1, (KV, 20, 1), (KV, 31, 1)),
+            clone_block(3, 1, 1, 1, page(KV, 20), page(KV, 31)),
             &[Passed("load")],
         ),
         event("b1", Hand::Batch, &[]),
@@ -417,10 +441,10 @@ fn give_up_store() -> Vec<Event> {
         event("attach", attach(1, 1, 1), &[]),
         event(
             "load",
-            load(2, 1, 1, 0, (HOST, 0, 1), (KV, 30, 1)),
+            load(2, 1, 1, 0, page(HOST, 0), page(KV, 30)),
             &[Passed("attach")],
         ),
-        event("store", store(3, (KV, 10, 1), (HOST, 5, 1)), &[]),
+        event("store", store(3, page(KV, 10), page(HOST, 5)), &[]),
         event("give-up", give_up(3), &[Passed("store")]),
         event("duplicate", respond(2, 1, Completion::Duplicate), &[]),
         event("b1", Hand::Batch, &[]),
@@ -430,14 +454,14 @@ fn give_up_store() -> Vec<Event> {
 }
 
 /// Owner 1 in slot 1 holds an allocated block and lends it to a handoff (`Lend`); owner 2, in
-/// slot 2, imports a lend into two blocks of its own (`Imported`), whose units no batch resets,
+/// slot 2, imports a lend into two blocks of its own (`Imported`), whose pages no batch resets,
 /// and a `Release` takes one away.
 fn handoff() -> Vec<Event> {
     use Need::Passed;
 
     vec![
         event("attach", attach(1, 1, 1), &[]),
-        event("allocate", allocate(2, 1, 1, 0, &[10]), &[Passed("attach")]),
+        event("grow", grow(2, 1, 1, 0, &[10]), &[Passed("attach")]),
         event("attach-2", attach(3, 2, 2), &[]),
         event(
             "imported",
@@ -445,7 +469,7 @@ fn handoff() -> Vec<Event> {
             &[Passed("attach-2")],
         ),
         event("release", release(2, 0, 1), &[Passed("imported")]),
-        event("lent", lent(1), &[Passed("allocate")]),
+        event("lent", lent(1), &[Passed("grow")]),
         event("b1", Hand::Batch, &[]),
         event("b2", Hand::Batch, &[Passed("b1")]),
     ]
@@ -454,8 +478,8 @@ fn handoff() -> Vec<Event> {
 /// The owner a request names, among those whose completions give entries.
 fn named(request: &Request) -> Option<u64> {
     match request {
+        Request::Grow { items, .. } => items.first().map(|(owner, _)| owner.0),
         Request::Attach { owner, .. }
-        | Request::Allocate { owner, .. }
         | Request::Pin { owner, .. }
         | Request::Import { owner, .. }
         | Request::Load { owner, .. }
@@ -677,15 +701,15 @@ fn interleavings(recording: &[Event]) -> Vec<Vec<Step>> {
 // ---- What every rank must hold ----
 
 /// What every rank's tables must hold after the jobs passed so far, by §11: each completion's
-/// runs at the positions its request named, writable when the block is the owner's private one,
+/// blocks at the positions its request named, writable when the block is the owner's private one,
 /// until a stamped request takes them away or a `Commit` seals them.
 #[derive(Default)]
 struct Expected {
     /// The slot each owner's entries are kept under.
     slots: BTreeMap<u64, u32>,
-    /// The run at each position, whether a batch may write it, and its owner.
-    entries: BTreeMap<Position, (Run, bool, u64)>,
-    /// The positions `Allocated` gave since the last batch. A reset writes the units, so the
+    /// The block at each position, whether a batch may write it, and its owner.
+    entries: BTreeMap<Position, (Block, bool, u64)>,
+    /// The positions `Place` gave since the last batch. A reset writes the pages, so the
     /// next batch may reset those that are still writable, and no other.
     fresh: BTreeSet<Position>,
     /// The copies no batch started, in the order their completions were passed.
@@ -694,36 +718,37 @@ struct Expected {
     awaited: BTreeMap<u64, (u64, Vec<Entry>)>,
     /// The destinations of the copies passed that no response made entries: their copy alone
     /// writes them.
-    destinations: BTreeSet<Run>,
+    destinations: BTreeSet<Place>,
 }
 
 /// What a batch must see on every rank.
 struct View {
-    tables: BTreeMap<Position, (Run, bool)>,
-    /// The positions whose units the batch may reset.
+    tables: BTreeMap<Position, (Block, bool)>,
+    /// The positions whose pages the batch may reset.
     fresh: BTreeSet<Position>,
     copies: Vec<Copies>,
-    destinations: BTreeSet<Run>,
+    destinations: BTreeSet<Place>,
 }
 
 impl Expected {
     fn give(&mut self, owner: u64, slot: u32, entry: Entry) {
-        let (class, position, run, writable) = entry;
+        let (class, position, block, writable) = entry;
         self.entries
-            .insert((slot, class, position), (run, writable, owner));
+            .insert((slot, class, position), (block, writable, owner));
     }
 
     /// Queues the copies of request `id`, whose response gives `fills` (owner, class, first
     /// position, whether a batch may write them) their destinations.
-    fn queue(&mut self, id: u64, from: &[Run], to: &[Run], fills: Option<(u64, u8, u32, bool)>) {
-        let runs = from.iter().copied().zip(to.iter().copied()).collect();
-        self.queued.push((id, runs));
-        self.destinations.extend(to.iter().copied());
+    fn queue(&mut self, id: u64, from: &[Page], to: &[Page], fills: Option<(u64, u8, u32, bool)>) {
+        let pages = from.iter().copied().zip(to.iter().copied()).collect();
+        self.queued.push((id, pages));
+        self.destinations.extend(to.iter().map(place));
 
+        // A block of the class is one page: each destination fills one position.
         if let Some((owner, class, at, writable)) = fills {
             let entries = (0..)
                 .zip(to)
-                .map(|(index, run)| (class, at + index, *run, writable))
+                .map(|(index, page)| (class, at + index, vec![*page], writable))
                 .collect();
             self.awaited.insert(id, (owner, entries));
         }
@@ -734,15 +759,10 @@ impl Expected {
             (Request::Attach { owner, .. }, Completion::Attached { slot }) => {
                 self.slots.insert(owner.0, *slot);
             }
-            (
-                Request::Allocate {
-                    owner, class, at, ..
-                },
-                Completion::Allocated { runs, .. },
-            ) => {
-                for (index, run) in (0..).zip(runs) {
-                    self.give(owner.0, slot, (*class, at + index, *run, true));
-                    self.fresh.insert((slot, *class, at + index));
+            (Request::Grow { .. }, Completion::Place { owner, blocks, .. }) => {
+                for (class, position, block) in blocks {
+                    self.give(owner.0, slot, (*class, *position, block.clone(), true));
+                    self.fresh.insert((slot, *class, *position));
                 }
             }
             (
@@ -752,19 +772,15 @@ impl Expected {
                 Completion::Pinned { blocks, .. },
             ) => {
                 for (index, block) in (0..).zip(blocks) {
-                    // The model's ranks hold every class in one memory: a block of one run.
-                    let [run] = block.as_slice() else {
-                        panic!("a pinned block of the model states {} runs", block.len());
-                    };
-                    self.give(owner.0, slot, (*class, at + index, *run, false));
+                    self.give(owner.0, slot, (*class, at + index, block.clone(), false));
                 }
             }
-            (Request::Import { owner, tables, .. }, Completion::Imported { runs, .. }) => {
+            (Request::Import { owner, tables, .. }, Completion::Imported { pages }) => {
                 let positions = tables
                     .iter()
                     .flat_map(|&(class, at, count)| (at..at + count).map(move |at| (class, at)));
-                for ((class, position), run) in positions.zip(runs) {
-                    self.give(owner.0, slot, (class, position, *run, true));
+                for ((class, position), page) in positions.zip(pages) {
+                    self.give(owner.0, slot, (class, position, vec![*page], true));
                 }
             }
             (
@@ -790,7 +806,9 @@ impl Expected {
             ) => {
                 if let Some((owner, entries)) = self.awaited.remove(&copy.0) {
                     for entry in entries {
-                        self.destinations.remove(&entry.2);
+                        for page in &entry.2 {
+                            self.destinations.remove(&place(page));
+                        }
                         self.give(owner, slot, entry);
                     }
                 }
@@ -831,10 +849,10 @@ impl Expected {
             // A give-up drops a copy no batch started; a copy a batch ran ended with it.
             Request::Finish { copy, .. } => {
                 if let Some(index) = self.queued.iter().position(|(id, _)| *id == copy.0) {
-                    let (_, runs) = self.queued.remove(index);
+                    let (_, pages) = self.queued.remove(index);
                     self.awaited.remove(&copy.0);
-                    for (_, to) in runs {
-                        self.destinations.remove(&to);
+                    for (_, to) in pages {
+                        self.destinations.remove(&place(&to));
                     }
                 }
             }
@@ -851,7 +869,7 @@ impl Expected {
             tables: self
                 .entries
                 .iter()
-                .map(|(&position, &(run, writable, _))| (position, (run, writable)))
+                .map(|(&position, (block, writable, _))| (position, (block.clone(), *writable)))
                 .collect(),
             fresh: std::mem::take(&mut self.fresh)
                 .into_iter()
@@ -867,19 +885,19 @@ impl View {
     /// Whether `seen`, what a rank's runner stated of the batch, is what the batch must see.
     fn check(&self, seen: &Seen) -> std::result::Result<(), String> {
         let at = format!("batch {} on rank {}", seen.batch, seen.rank);
-        let runs = |tables: &BTreeMap<Position, (Run, bool)>| -> BTreeMap<Position, Run> {
+        let blocks = |tables: &BTreeMap<Position, (Block, bool)>| -> BTreeMap<Position, Block> {
             tables
                 .iter()
-                .map(|(&position, &(run, _))| (position, run))
+                .map(|(&position, (block, _))| (position, block.clone()))
                 .collect()
         };
-        let given = runs(&self.tables);
+        let given = blocks(&self.tables);
 
-        if runs(&seen.tables) != given {
+        if blocks(&seen.tables) != given {
             return Err(format!(
                 "obligation 1: {at} reads the entries {:?}; the completions passed before it give \
                  {given:?}, less what the requests stamped before it took away",
-                runs(&seen.tables)
+                blocks(&seen.tables)
             ));
         }
         if seen.device != given {
@@ -891,7 +909,7 @@ impl View {
         }
         if seen.tables != self.tables {
             return Err(format!(
-                "obligation 4: {at} may write {:?}; only {:?} came from `Allocated`, `Cloned` or \
+                "obligation 4: {at} may write {:?}; only {:?} came from `Place`, `Cloned` or \
                  `Imported` with no `Commit` since",
                 writable(&seen.tables),
                 writable(&self.tables)
@@ -899,7 +917,7 @@ impl View {
         }
         if let Some(position) = seen.resets.difference(&self.fresh).next() {
             return Err(format!(
-                "obligation 4: {at} resets the units at {position:?}, which no `Allocated` gave \
+                "obligation 4: {at} resets the pages at {position:?}, which no `Place` gave \
                  since the rank's previous batch, or which a `Commit` sealed"
             ));
         }
@@ -910,13 +928,13 @@ impl View {
                 seen.copies, self.copies
             ));
         }
-        if let Some((position, (run, _))) = seen
-            .tables
-            .iter()
-            .find(|(_, (run, _))| self.destinations.contains(run))
-        {
+        if let Some((position, (block, _))) = seen.tables.iter().find(|(_, (block, _))| {
+            block
+                .iter()
+                .any(|page| self.destinations.contains(&place(page)))
+        }) {
             return Err(format!(
-                "obligation 4: {at} addresses {run:?} at {position:?}, the destination of a copy \
+                "obligation 4: {at} addresses {block:?} at {position:?}, the destination of a copy \
                  whose response has not given it"
             ));
         }
@@ -925,7 +943,7 @@ impl View {
 }
 
 /// The positions of `tables` a batch may write.
-fn writable(tables: &BTreeMap<Position, (Run, bool)>) -> Vec<Position> {
+fn writable(tables: &BTreeMap<Position, (Block, bool)>) -> Vec<Position> {
     tables
         .iter()
         .filter(|(_, (_, writable))| *writable)
@@ -941,10 +959,10 @@ struct Seen {
     rank: usize,
     batch: u64,
     /// Every entry of the tables, with whether a batch may write it.
-    tables: BTreeMap<Position, (Run, bool)>,
+    tables: BTreeMap<Position, (Block, bool)>,
     /// The device table the runner wrote from the tables' changes.
-    device: BTreeMap<Position, Run>,
-    /// The positions whose units the changes since the rank's previous batch asked to reset.
+    device: BTreeMap<Position, Block>,
+    /// The positions whose pages the changes since the rank's previous batch asked to reset.
     resets: BTreeSet<Position>,
     /// The copies that started with the batch.
     copies: Vec<Copies>,
@@ -1011,7 +1029,7 @@ struct Reader {
     graphs: Graphs,
     turns: Turns,
     /// The device block table, as the runner writes it from the changes it is passed.
-    device: BTreeMap<Position, Run>,
+    device: BTreeMap<Position, Block>,
     resets: BTreeSet<Position>,
     /// The copies issued for the batch that runs next.
     copies: Vec<Copies>,
@@ -1032,9 +1050,9 @@ impl Reader {
     fn seen(&mut self, batch: &Batch, tables: &BlockTables) -> Seen {
         let mut entries = BTreeMap::new();
         for slot in SLOTS {
-            for (position, run) in tables.entries(slot, CLASS) {
+            for (position, block) in tables.entries(slot, CLASS) {
                 let writable = tables.writable(slot, CLASS, position);
-                entries.insert((slot, CLASS, position), (run, writable));
+                entries.insert((slot, CLASS, position), (block, writable));
             }
         }
         Seen {
@@ -1159,8 +1177,8 @@ impl Runner for Reader {
     fn write_tables(&mut self, changes: &[Change]) -> Result<()> {
         for change in changes {
             let position = (change.slot, change.class, change.position);
-            match change.run {
-                Some(run) => self.device.insert(position, run),
+            match &change.pages {
+                Some(pages) => self.device.insert(position, pages.clone()),
                 None => self.device.remove(&position),
             };
             if change.reset {
@@ -1170,7 +1188,7 @@ impl Runner for Reader {
         Ok(())
     }
 
-    /// The rank's KV units and their host pool, which its tables map.
+    /// The rank's device arena and the host pool of its copies, which its tables map.
     fn maps(&mut self, region: u8) -> bool {
         [KV, HOST].contains(&region)
     }
@@ -1179,7 +1197,7 @@ impl Runner for Reader {
         self.copies.extend(
             copies
                 .iter()
-                .map(|copy| (copy.request.0, copy.runs.clone())),
+                .map(|copy| (copy.request.0, copy.pages.clone())),
         );
         Ok(())
     }
@@ -1233,7 +1251,7 @@ fn worker(
         None,
         vec![Box::new(runner)],
         kernels,
-        BlockTables::new(GROUP, &[KV, HOST], &UNIT_BYTES),
+        BlockTables::new(GROUP, &PARTS, &[1]),
         Arc::clone(sequences),
         place,
     )
@@ -1464,7 +1482,7 @@ impl<'a> Replay<'a> {
                 let submitted =
                     self.group
                         .route
-                        .map(GROUP, slot, RequestId(id), request, completion);
+                        .map(GROUP, slot, RequestId(id), Some(request), completion);
                 self.push(index, submitted, Vec::new());
             }
             Hand::Stamp(request) => {
@@ -1525,7 +1543,7 @@ impl<'a> Replay<'a> {
                     GROUP,
                     slot,
                     RequestId(RESPONSES + copy),
-                    finish,
+                    Some(finish),
                     response,
                 );
                 self.push(index, submitted, Vec::new());
@@ -1658,13 +1676,13 @@ fn replay_all(recording: &[Event], count: usize, turns: Turns) {
 
 /// 2,988 interleavings, with a batch held in its one turn.
 #[test]
-fn allocated_and_pinned_entries_are_read_until_their_release_and_detach() {
+fn placed_and_pinned_entries_are_read_until_their_release_and_detach() {
     replay_all(&entries(), 2_988, Turns::One);
 }
 
 /// The same 2,988 interleavings, with each step in flight across two turns.
 #[test]
-fn allocated_and_pinned_entries_are_read_until_their_release_and_detach_with_steps_in_flight() {
+fn placed_and_pinned_entries_are_read_until_their_release_and_detach_with_steps_in_flight() {
     replay_all(&entries(), 2_988, Turns::Two);
 }
 

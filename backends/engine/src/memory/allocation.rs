@@ -242,12 +242,6 @@ impl Storage {
         Ok(lock(self.segments()?).is_mapped(index))
     }
 
-    /// Sets the device access protection (`ReadOnly` on shared-block publish, `ReadWrite` on
-    /// private reallocation) of segment `index` in a segmented mapping (V1).
-    pub(crate) fn protect_segment(&self, index: usize, protection: Protection) -> Result<()> {
-        Ok(lock(self.segments()?).protect_segment(index, protection)?)
-    }
-
     /// Maps a **device** allocation the Storage Server retains, `bytes` long, through its
     /// `descriptor`, with `protection` for `device` and every device in `access`.
     ///
@@ -413,9 +407,6 @@ pub(crate) trait PoolAllocator {
     /// The device the pool allocates on.
     fn device(&self) -> DeviceId;
 
-    /// Allocates one contiguous buffer of `bytes` from `pool`.
-    fn allocate(&mut self, pool: platform::PoolKind, bytes: usize) -> Result<platform::Buffer>;
-
     /// Allocates `parts` independently releasable parts of `bytes` each from `pool`.
     fn allocate_parts(
         &mut self,
@@ -431,10 +422,6 @@ pub(crate) trait PoolAllocator {
 impl PoolAllocator for platform::Allocator {
     fn device(&self) -> DeviceId {
         platform::Allocator::device(self)
-    }
-
-    fn allocate(&mut self, pool: platform::PoolKind, bytes: usize) -> Result<platform::Buffer> {
-        Ok(platform::Allocator::allocate(self, pool, bytes)?)
     }
 
     fn allocate_parts(
