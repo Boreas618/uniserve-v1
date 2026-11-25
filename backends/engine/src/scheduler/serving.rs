@@ -2016,7 +2016,18 @@ impl Scheduler {
                     self.perform();
                 }
             }
-            (runtime::Request::Evict { .. }, Completion::Evicted { keys }) => {
+            (runtime::Request::Evict { keys: asked }, Completion::Evicted { keys }) => {
+                // The machine forgot every key it granted; a key the pool kept (a page of its
+                // block still held, or no copy cached) keeps its pages out of every grow.
+                if keys.len() < asked.len() {
+                    let kept: Vec<_> = asked.iter().filter(|key| !keys.contains(key)).collect();
+                    tracing::warn!(
+                        asked = asked.len(),
+                        evicted = keys.len(),
+                        ?kept,
+                        "the buffer pool kept blocks the machine gave up"
+                    );
+                }
                 self.count_evicted(keys.len());
             }
             (runtime::Request::Resize { arena, .. }, Completion::Resized { bytes }) => {
