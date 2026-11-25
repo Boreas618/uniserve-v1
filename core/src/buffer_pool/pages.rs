@@ -145,10 +145,10 @@ pub struct Migrate {
 #[derive(Debug, PartialEq, Eq)]
 // NAME-PENDING: `Move`; `Migration` (Linux mm/migrate.c, `struct migration_target_control`).
 pub struct Move {
-    /// The ledger whose move it is: its name in the pool.
+    /// The ledger whose move it is: its name in the pool, by which the move's end reaches it
+    /// whoever holds its lease by then.
     ledger: QueueId,
-    /// The lessee whose allocator named the move, whose workers carry it out.
-    owner: QueueId,
+    /// The ledger's move, which names the queue pair whose workers carry it out.
     inner: arena::Move,
 }
 
@@ -371,8 +371,9 @@ impl BufferPool {
         }
         ledger.take(input);
         let mut outputs = ledger.drain();
-        // Questions, free places and moves go to the lessee: its allocator answers and its
-        // workers repoint their tables; the answers come back to this ledger by its name.
+        // Questions and free places go to the lessee, whose allocator answers; a move goes to the
+        // lessee whose allocator named it (`arena::Move::owner`), whose workers carry it out and
+        // repoint their tables. Answers and ends come back to this ledger by its name.
         let lessee = ledger.lessee();
         let _ = self.ledgers.insert(queue, ledger);
         proof {
@@ -389,7 +390,7 @@ impl BufferPool {
             match outputs.remove(0) {
                 arena::Output::Allocate(q) => forward.push(Output::Allocate(Allocate { ledger: queue, question: q })),
                 arena::Output::Migrate(q) => forward.push(Output::Migrate(Migrate { ledger: queue, question: q })),
-                arena::Output::Move(m) => forward.push(Output::Move(Move { ledger: queue, owner: lessee, inner: m })),
+                arena::Output::Move(m) => forward.push(Output::Move(Move { ledger: queue, inner: m })),
                 arena::Output::Deallocate(d) => forward.push(Output::Freed { queue: lessee, pages: d.into_pages() }),
                 arena::Output::Refused(r) => forward.push(Output::Refused { queue: lessee, count: r.counted() }),
                 arena::Output::Place(pl) => {
@@ -1807,9 +1808,10 @@ fn composed(moves: Vec<(Page, Location)>) -> (Vec<(Page, Location)>, Vec<Page>) 
 }
 
 impl Move {
-    /// The queue pair whose allocator named the move.
+    /// The queue pair whose allocator named the move, the ledger's lessee then: its workers
+    /// carry the move out and report its end, whoever holds the lease since.
     pub fn owner(&self) -> QueueId {
-        self.owner
+        self.inner.owner()
     }
 
     /// The move's number, which its end names.
@@ -1833,7 +1835,7 @@ impl Move {
         self.inner
             .after()
             .iter()
-            .filter(|stamp| stamp.0 == self.owner.0)
+            .filter(|stamp| stamp.0 == self.owner().0)
             .map(|stamp| (stamp.1, stamp.2))
             .collect()
     }
@@ -1851,7 +1853,7 @@ impl Move {
     /// The move ended, `ok` when it was carried out, with `after` the stamps of the last batches
     /// of the owner's session launched with the page's old place: reporting consumes the move.
     pub fn finished(self, ok: bool, after: Stamps) -> super::Input {
-        let owner = self.owner;
+        let owner = self.owner();
         let after = after
             .into_iter()
             .map(|(group, sequence)| (owner.0, group, sequence))
@@ -1881,13 +1883,8 @@ impl BufferPool {
                         outstanding.push(Output::Migrate(Migrate { ledger: *name, question }));
                     }
                     // A move made before the lease passed is carried out by the workers of the
-                    // lessee that named it; the image keeps no mover, so a resumed token goes to
-                    // the lessee now.
-                    arena::Output::Move(inner) => outstanding.push(Output::Move(Move {
-                        ledger: *name,
-                        owner: ledger.lessee(),
-                        inner,
-                    })),
+                    // lessee that named it, which the image states: its token goes back to them.
+                    arena::Output::Move(inner) => outstanding.push(Output::Move(Move { ledger: *name, inner })),
                     _ => {}
                 }
             }
