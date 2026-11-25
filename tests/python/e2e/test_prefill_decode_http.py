@@ -373,25 +373,30 @@ HYBRID_PROMPTS = (
 BATCH_TOKENS = "evoserve_batch_tokens_total"
 
 
-def _ranked(base_url: str) -> list[list[tuple[str, set[str]]]]:
-    """Each hybrid prompt's greedy tokens with the tokens ranked beside them."""
+def _completions(base_url: str) -> list[dict[str, Any]]:
+    """Each hybrid prompt's greedy response, with the tokens ranked beside
+    each of its tokens.
+    """  # noqa: D205
     return [
-        chat.ranked_tokens(
-            chat.complete(
-                base_url,
-                chat.body(
-                    HYBRID_MODEL,
-                    prompt,
-                    MAX_TOKENS,
-                    **chat.GREEDY,
-                    **chat.NO_THINKING,
-                    logprobs=True,
-                    top_logprobs=5,
-                ),
-            )
+        chat.complete(
+            base_url,
+            chat.body(
+                HYBRID_MODEL,
+                prompt,
+                MAX_TOKENS,
+                **chat.GREEDY,
+                **chat.NO_THINKING,
+                logprobs=True,
+                top_logprobs=5,
+            ),
         )
         for prompt in HYBRID_PROMPTS
     ]
+
+
+def _ranked(base_url: str) -> list[list[tuple[str, set[str]]]]:
+    """Each hybrid prompt's greedy tokens with the tokens ranked beside them."""
+    return [chat.ranked_tokens(response) for response in _completions(base_url)]
 
 
 def _warmed_up(server: Server, replica: str) -> bool:
@@ -435,16 +440,20 @@ def test_a_hybrid_model_is_transferred_without_computing_its_prompt(
             "the decode replica's warm-up was not reported",
         )
         before = admin.counter(server, BATCH_TOKENS, replica="1")
-        decoded = _ranked(server.base_url)
+        responses = _completions(server.base_url)
         failed = _failed_imports(server, len(HYBRID_PROMPTS))
         computed = admin.counter(server, BATCH_TOKENS, replica="1") - before
 
     assert failed == 0
+    decoded = [chat.ranked_tokens(response) for response in responses]
     pairs = zip(reference, decoded, strict=True)
     for index, (expected, actual) in enumerate(pairs):
         chat.assert_logprobs_close(expected, actual, f"prompt {index}")
     # The decode replica computed none of the prompts: at most one position
-    # for each token of the responses, the first of which the prefill replica
+    # for each token the requests generated, a stop token included (the
+    # usage's completion tokens), the first of which the prefill replica
     # sampled.
-    generated = sum(len(tokens) for tokens in decoded)
+    generated = sum(
+        response["usage"]["completion_tokens"] for response in responses
+    )
     assert computed <= generated, (computed, generated)
