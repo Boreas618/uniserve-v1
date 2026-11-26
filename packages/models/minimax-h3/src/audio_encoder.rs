@@ -333,6 +333,11 @@ impl AudioEncoder {
         })
     }
 
+    /// The samples of one latent frame: a track encodes in whole hops.
+    pub(crate) fn hop(&self) -> usize {
+        self.hop
+    }
+
     /// A track's normalized latent rows: `samples`, `[2, 1, padded]` FP32, one row per stereo
     /// channel right-padded with zeros to whole hops, to `[2 · frames, latent_channels]` FP32,
     /// the first channel's frames before the second's: the rows the denoiser's audio input

@@ -979,7 +979,7 @@ impl Harness {
     fn add(&mut self, request: proto::request::Request) -> RequestId {
         let id = request.request_id();
         self.submitted.push(id);
-        self.apply(Message::AddRequest(request, EVENT_WINDOW));
+        self.apply(Message::AddRequest(request, EVENT_WINDOW, Vec::new()));
         id
     }
 

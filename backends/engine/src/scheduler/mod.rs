@@ -130,7 +130,11 @@ pub struct Scheduler {
     waiting: VecDeque<RequestId>,
     /// Requests of the daemon that took the id of a warm-up request still held, with their event
     /// windows: each arrives once that warm-up request is forgotten.
-    behind_warm_up: Vec<(proto::request::Request, std::num::NonZeroU32)>,
+    behind_warm_up: Vec<(
+        proto::request::Request,
+        std::num::NonZeroU32,
+        Vec<Arc<proto::MappedMedia>>,
+    )>,
     /// The home group (its index in `groups`) of each request the machine holds.
     homes: HashMap<RequestId, usize>,
     /// The function table: a step's function by the number the machine records it under.
@@ -689,8 +693,8 @@ impl Scheduler {
             return;
         }
         match message {
-            Message::AddRequest(input, window) => {
-                self.arrive(input, window, false);
+            Message::AddRequest(input, window, conditions) => {
+                self.arrive(input, window, false, conditions);
             }
             Message::WarmUp(input, window) => self.warm_up(*input, window),
             Message::Cancel(id, reason) => self.cancel(id, reason),
@@ -1262,7 +1266,7 @@ impl Scheduler {
             .collect();
         let behind = std::mem::take(&mut self.behind_warm_up)
             .into_iter()
-            .map(|(input, _)| input.request_id());
+            .map(|(input, ..)| input.request_id());
         for id in lost.into_iter().chain(behind) {
             let _ = self.output.send(Output::Events(vec![(
                 id,
@@ -1299,7 +1303,7 @@ impl Scheduler {
         }
         // A request behind a warm-up request was never held here: it ends, aborted, computed
         // nothing.
-        for (input, _) in std::mem::take(&mut self.behind_warm_up) {
+        for (input, ..) in std::mem::take(&mut self.behind_warm_up) {
             let id = input.request_id();
             let (prompt_tokens, completion_tokens) = match &input {
                 proto::request::Request::Generation(request) => (

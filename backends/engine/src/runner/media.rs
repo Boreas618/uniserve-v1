@@ -30,10 +30,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
+use evoserve::model::Decoding;
 use evoserve::processor::Decoded;
 use evoserve::request::Media;
 use platform::{CopyBatch, SourceOrder, Stream};
 use proto::MappedMedia;
+use proto::request::ArtifactMedia as _;
 use proto::request::RequestId;
 use service::lock;
 use tensor::{DType, Tensor};
@@ -70,6 +72,9 @@ struct Held {
     request: RequestId,
     /// The request's buffers by name, as the model's workspace states them.
     workspace: Vec<(String, Tensor)>,
+    /// The buffers that hold a decoded condition, by their index in `workspace`, and what each
+    /// holds.
+    decodings: Vec<(usize, Decoding)>,
     /// The prompt's ids, `[tokens]` U32, and `[0, tokens]` U32.
     ids: Tensor,
     offsets: Tensor,
@@ -98,6 +103,10 @@ pub(crate) struct MediaRunner {
     partitionings: BTreeMap<String, Partitioning>,
     /// The request each slot holds buffers of, by slot.
     held: HashMap<u32, Held>,
+    /// The containers of the conditions of the request each slot serves, by slot: what its
+    /// first call's row carried, which the rank decodes into the request's buffers when it
+    /// allocates them, whichever call of the request it computes first.
+    conditions: HashMap<u32, (RequestId, Vec<Arc<MappedMedia>>)>,
     /// The model's processor, which muxes a request's video and soundtrack.
     processors: Arc<Processors>,
     modules: Modules,
@@ -137,6 +146,7 @@ impl MediaRunner {
             contexts,
             partitionings,
             held: HashMap::new(),
+            conditions: HashMap::new(),
             processors,
             modules,
         }
@@ -265,7 +275,8 @@ impl MediaRunner {
     }
 
     /// The buffers of `row`'s request on its slot: those it holds, or for a request the slot
-    /// does not hold yet, the model's workspace for its record allocated zeroed, the slot's
+    /// does not hold yet, the model's workspace for its record allocated zeroed and each
+    /// buffer of a condition's decoding holding it decoded ([`MediaRunner::decode`]), the slot's
     /// previous request's released.
     fn held(&mut self, row: &MediaRow, media: &Arc<Media>) -> Result<&Held> {
         if self
@@ -289,6 +300,7 @@ impl MediaRunner {
                 request: row.request,
                 ..held
             };
+            self.decode(row, media, &held)?;
             self.held.insert(row.slot, held);
         }
         self.held.get(&row.slot).ok_or(Error::Invariant(
@@ -296,9 +308,85 @@ impl MediaRunner {
         ))
     }
 
+    /// Writes into each of `held`'s buffers of a condition's decoding the condition decoded from
+    /// its container by the base's media decoders (`crate::package::media::condition_decoding`),
+    /// copied to the device, for `row`'s request of record `media`; nothing on a runner that
+    /// holds no device.
+    ///
+    /// # Errors
+    ///
+    /// A request whose containers did not reach the rank, a container the media child cannot
+    /// decode as the record states, or decoded media of another element type or extents than
+    /// the buffer the model stated.
+    fn decode(&self, row: &MediaRow, media: &Media, held: &Held) -> Result<()> {
+        let Some(stream) = &self.stream else {
+            return Ok(());
+        };
+        if held.decodings.is_empty() {
+            return Ok(());
+        }
+        let containers = match self.conditions.get(&row.slot) {
+            Some((request, containers)) if *request == row.request => containers,
+            _ => {
+                return Err(Error::Invariant(format!(
+                    "request {} reached its call on the rank without its conditions' containers",
+                    row.request.0
+                )));
+            }
+        };
+
+        for &(position, decoding) in &held.decodings {
+            let (name, buffer) = &held.workspace[position];
+            let (Decoding::Pixels(index) | Decoding::Samples(index)) = decoding;
+            let container = containers.get(index as usize).ok_or_else(|| {
+                Error::Invalid(format!(
+                    "buffer `{name}` reads condition {index} of a request of {} containers",
+                    containers.len()
+                ))
+            })?;
+            let file = container
+                .descriptor()
+                .ok_or(Error::State("a condition's container holds no descriptor"))?
+                .try_clone_to_owned()
+                .map(std::fs::File::from)
+                .map_err(|error| {
+                    Error::Invalid(format!("condition {index}'s container: {error}"))
+                })?;
+            let (bytes, dtype, extents) = crate::package::media::condition_decoding(
+                &media.conditions,
+                decoding,
+                &file,
+                container.bytes(),
+            )
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+            if crate::package::element(dtype) != buffer.dtype() || extents != buffer.dims() {
+                return Err(Error::Invalid(format!(
+                    "buffer `{name}` is {:?} {:?}, and condition {index} decodes to {extents:?} \
+                     {dtype:?}",
+                    buffer.dims(),
+                    buffer.dtype()
+                )));
+            }
+
+            let mut batch = CopyBatch::new(SourceOrder::DuringCall);
+            batch.push(super::address(buffer)?, bytes.as_ptr() as u64, bytes.len());
+            // SAFETY: the source is `bytes`, alive until the stream synchronizes below; the
+            // destination is the request's buffer just allocated, which no call reads yet.
+            unsafe { batch.submit(stream) }?;
+            stream.synchronize()?;
+        }
+        Ok(())
+    }
+
     /// Computes `row`'s call of `function` and returns its output: the call performed, and for
     /// the request's last call on a rank that holds its video, the muxed container.
     fn call(&mut self, function: &str, row: &MediaRow) -> Result<crate::batch::CallOutput> {
+        // The containers ride the request's first call: the rank keeps them for whichever of
+        // the request's calls it computes first.
+        if !row.media.is_empty() {
+            self.conditions
+                .insert(row.slot, (row.request, row.media.clone()));
+        }
         // A call another rank computes is passed: its output joins that rank's
         // (`crate::worker::completion`).
         if !self.computes.iter().any(|computed| computed == function) {
@@ -435,7 +523,11 @@ fn bytes(tensor: &Tensor) -> u64 {
 /// left as they are.
 fn allocate(model: &PackageModel, media: &Arc<Media>, stream: Option<&Stream>) -> Result<Held> {
     let mut workspace = Vec::new();
+    let mut decodings = Vec::new();
     for buffer in model.workspace(media)? {
+        if let Some(decoding) = buffer.decoding {
+            decodings.push((workspace.len(), decoding));
+        }
         let dtype = crate::package::element(buffer.dtype);
         let tensor = ops::empty(buffer.extents.clone(), dtype)?;
         if let Some(stream) = stream {
@@ -453,6 +545,7 @@ fn allocate(model: &PackageModel, media: &Arc<Media>, stream: Option<&Stream>) -
     Ok(Held {
         request: RequestId(0),
         workspace,
+        decodings,
         ids,
         offsets,
     })
@@ -645,6 +738,7 @@ impl Runner for MediaRunner {
         for change in changes {
             if change.position == 0 && change.pages.is_none() {
                 self.held.remove(&change.slot);
+                self.conditions.remove(&change.slot);
             }
         }
         lock(&self.cache).apply(changes, self.stream.as_ref())

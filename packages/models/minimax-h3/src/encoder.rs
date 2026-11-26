@@ -285,6 +285,11 @@ impl VideoEncoder {
         self.quant_conv.forward(&encoded)
     }
 
+    /// The channels of a latent the encoder writes.
+    pub(crate) fn latent_channels(&self) -> usize {
+        self.config.latent_channels
+    }
+
     /// The normalized latent of a condition's pixels, `[3, frames, height, width]` FP32:
     /// `[channels, latent frames, height / 16, width / 16]` FP32.
     pub(crate) fn encode(&self, pixels: &Tensor) -> Result<Tensor> {

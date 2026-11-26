@@ -322,6 +322,118 @@ impl MediaObject for HostMedia {
     }
 }
 
+/// What the base decodes of a media request's condition for a buffer that states `decoding`
+/// (`evoserve::model::Decoding`): the condition `conditions[index]` of the request's record decoded
+/// from its container `container` as its `Decode` states, and the buffer's element type and
+/// extents. The bytes lie in the buffer's row-major order, little-endian.
+///
+/// Its frames: `[frames, height, width, 3]` U8 RGB, an image's kept window or a video's frames.
+/// Its soundtrack: `[2, samples]` F32, planar stereo at the model's sample rate.
+///
+/// Unlike the package's media object, the result is not bounded by a package's memory: it is
+/// copied into the request's buffer on the device, which the deployment's profile sized.
+///
+/// # Errors
+///
+/// A condition the record does not hold, a decoding the condition has none of (the soundtrack of an
+/// image), or a container the media child cannot decode as the record states.
+pub(crate) fn condition_decoding(
+    conditions: &[evoserve::request::Condition],
+    decoding: evoserve::model::Decoding,
+    container: &std::fs::File,
+    bytes: &[u8],
+) -> Result<(Vec<u8>, evoserve::tensor::DType, Vec<usize>)> {
+    use evoserve::model::Decoding;
+    use evoserve::request::Decode;
+
+    let (Decoding::Pixels(index) | Decoding::Samples(index)) = decoding;
+    let condition = conditions.get(index as usize).ok_or_else(|| {
+        Error::new(format!(
+            "a buffer reads condition {index} of a record of {} conditions",
+            conditions.len()
+        ))
+    })?;
+    let failed =
+        |error: media::error::Error| Error::new(format!("decoding condition {index}: {error}"));
+    let count = |value: u64| {
+        usize::try_from(value).map_err(|_| Error::new("an extent exceeds the host's address space"))
+    };
+
+    match (decoding, &condition.decode) {
+        (Decoding::Pixels(_), Decode::Image { resized, crop }) => {
+            let (_, _, width, height) = *crop;
+            let mut out = vec![0_u8; count(u64::from(width) * u64::from(height) * 3)?];
+            let transform = ImageTransform {
+                resized: *resized,
+                window: *crop,
+            };
+            read_image(bytes, &transform, &mut out).map_err(failed)?;
+            Ok((
+                out,
+                evoserve::tensor::DType::U8,
+                vec![1, height as usize, width as usize, 3],
+            ))
+        }
+        (
+            Decoding::Pixels(_),
+            Decode::Video {
+                fps,
+                width,
+                height,
+                start_frame,
+                frames,
+                ..
+            },
+        ) => {
+            let clip = VideoClip {
+                frame_rate: *fps,
+                resolution: (*width, *height),
+                frames: *frames,
+                vae_frames: *frames,
+                start_frame: *start_frame,
+            };
+            let elements = u64::from(*frames) * u64::from(*width) * u64::from(*height) * 3;
+            let mut out = vec![0_u8; count(elements)?];
+            read_video(container, &clip, &mut out).map_err(failed)?;
+            Ok((
+                out,
+                evoserve::tensor::DType::U8,
+                vec![*frames as usize, *height as usize, *width as usize, 3],
+            ))
+        }
+        (
+            Decoding::Samples(_),
+            Decode::Audio(track)
+            | Decode::Video {
+                soundtrack: Some(track),
+                ..
+            },
+        ) => {
+            let transform = AudioTransform {
+                native_rate: track.native_rate,
+                start: count(track.start_sample)?,
+                source_samples: count(track.source_samples)?,
+                samples: count(track.samples)?,
+                rate: track.target_rate,
+            };
+            let mut planar = vec![0.0_f32; transform.samples * 2];
+            read_audio(bytes, &transform, &mut planar).map_err(failed)?;
+            let out = planar
+                .iter()
+                .flat_map(|sample| sample.to_le_bytes())
+                .collect();
+            Ok((
+                out,
+                evoserve::tensor::DType::F32,
+                vec![2, transform.samples],
+            ))
+        }
+        (decoding, decode) => Err(Error::new(format!(
+            "condition {index} decodes as {decode:?}, which holds no {decoding:?}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
