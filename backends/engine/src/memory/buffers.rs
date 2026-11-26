@@ -131,6 +131,7 @@ use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::client::StorageClient;
 use crate::memory::division;
+use crate::memory::host_pages::HostParts;
 use crate::memory::lend;
 use crate::memory::tables::{BlockCopy, BlockTables};
 
@@ -408,29 +409,37 @@ impl BufferMemory {
         self.kept.load(Ordering::Acquire)
     }
 
-    /// Maps the rank's part of the host region `region`, its number and its name, which holds
-    /// `bytes` of every unit, on `numa_node` when the Storage Server creates it: writable and
-    /// registered with the device, so device copies read and write it directly. Returns the
-    /// part's units.
+    /// Takes the one part of the host encoder region `region`, its number and its name, from the
+    /// process's mappings `mapped`, which map it through `client` when no rank of the process
+    /// mapped it before ([`BufferMemory::map_part`]). Returns the part's units.
     ///
     /// # Errors
     ///
-    /// Memory that holds no device; a region the memory holds already, or a part without bytes;
-    /// the server's refusal; a mapping that fails.
-    /// Maps the rank's part of the host encoder region `region` into this memory.
+    /// As [`BufferMemory::map_part`].
     pub(crate) fn map_encoder_part(
         &mut self,
-        client: &StorageClient,
+        (mapped, client): (&HostParts, &StorageClient),
         region: (u8, &str),
     ) -> Result<u32> {
         // Ranks of one index share the part across epochs whose devices may lie on other NUMA
         // nodes, so it names none.
-        self.map_part(client, region, super::encoders::PAGE_BYTES, None)
+        self.map_part((mapped, client), region, super::encoders::PAGE_BYTES, None)
     }
 
+    /// Takes the one part of the host region `region`, its number and its name, which holds
+    /// `bytes` of every unit, from the process's mappings `mapped`: mapped through `client` on
+    /// `numa_node` when the Storage Server creates it, writable and registered with the device
+    /// once per process, so device copies of every rank of the process read and write it
+    /// directly. Returns the part's units.
+    ///
+    /// # Errors
+    ///
+    /// Memory that holds no device; a region the memory holds already, or a part without bytes;
+    /// the server's refusal; a mapping that fails; a part the process mapped with other bytes of
+    /// a unit.
     pub(crate) fn map_part(
         &mut self,
-        client: &StorageClient,
+        (mapped, client): (&HostParts, &StorageClient),
         (region, name): (u8, &str),
         bytes: u64,
         numa_node: Option<u32>,
@@ -445,25 +454,15 @@ impl BufferMemory {
 
         // A region of blocks held whole by one rank has one part, the region's part 0, which
         // every epoch and replica on this host that names the region shares.
-        let (units, descriptor) = client.host_part(name, 0, bytes, numa_node)?;
-        let length = u64::from(units)
-            .checked_mul(bytes)
-            .and_then(|length| usize::try_from(length).ok())
-            .ok_or(Error::Resource(
-                "a rank's part of a host region exceeds the address space",
-            ))?;
-        let storage = Storage::map_host(descriptor, length, device, true)?;
-        tracing::info!(
-            region = name,
-            rank = self.rank,
-            units,
+        let part = mapped.map(client, device, (name, 0), bytes, numa_node)?;
+        let units = part.units();
+        self.parts.push((
+            region,
+            self.rank,
             bytes,
-            numa_node,
-            "mapped the rank's part of a host region"
-        );
-
-        self.parts
-            .push((region, self.rank, bytes, units, Some(storage)));
+            units,
+            Some(Arc::clone(part.storage())),
+        ));
         Ok(units)
     }
 

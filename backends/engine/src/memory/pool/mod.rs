@@ -83,6 +83,7 @@ use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::client::StorageClient;
 use crate::memory::exclusive::{CachePlaneRun, ExclusiveStorage};
+use crate::memory::host_pages::HostParts;
 use crate::memory::lend;
 use crate::memory::tables::Change;
 
@@ -934,23 +935,25 @@ impl KvCacheMemory {
         Ok(())
     }
 
-    /// Maps the rank's part `part` of each class's host region (`regions`, by class: the region's
-    /// name and the bytes of the rank's part of a unit, `None` for a class with no host copy),
-    /// whose copies run on `stream`.
+    /// Takes the rank's part `part` of each class's host region (`regions`, by class: the
+    /// region's name and the bytes of the rank's part of a unit, `None` for a class with no host
+    /// copy) from the process's mappings `mapped`, which map a part through `client` when no
+    /// rank of the process mapped it before; the copies run on `stream`.
     ///
     /// # Errors
     ///
-    /// An arena that holds no device, or the server's refusal of a part.
+    /// An arena that holds no device, the server's refusal of a part, or a part the process
+    /// mapped with other bytes of a unit.
     pub(crate) fn map_host_parts(
         &mut self,
-        client: &StorageClient,
+        (mapped, client): (&HostParts, &StorageClient),
         (regions, part): (&[Option<(&str, u64)>], u32),
         stream: Stream,
     ) -> Result<()> {
         let device = self.arena.device_id().ok_or(Error::State(
             "the arena holds no device to copy host pages with",
         ))?;
-        let mut host = HostTier::map(client, device, (regions, part), stream)?;
+        let mut host = HostTier::map((mapped, client), device, (regions, part), stream)?;
         if let Some(stated) = &self.regions {
             host.numbered(&stated.host);
         }

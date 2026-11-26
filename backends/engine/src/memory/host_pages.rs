@@ -3,10 +3,18 @@
 //! The host regions of the buffer pool are the Storage Server's memory: one memfd per region and
 //! rank index, which holds the rank's part of every unit at the same index, unit `u` at byte
 //! `u × bytes` (`storage::protocol::Request::HostPart`). Ranks of one index share the part, in
-//! every epoch that names the region. The KV cache maps its part of each cache group's host
-//! region, one page a unit, and the media memory its parts of the encoder and latent regions;
+//! every epoch that names the region. The KV cache maps its part of each context class's host
+//! region, one block a unit (the block's pages on the rank, back to back), and the media memory
+//! its parts of the encoder and latent regions;
 //! each maps it here, writable and registered for device copies, and addresses its units
 //! through it. The buffer pool decides which units hold what; the rank copies.
+//!
+//! A process maps each part it copies with once, whatever number of its ranks copy with it
+//! ([`HostParts`]): ranks of one index in several worker groups of one process (each one-rank
+//! group of a data-parallel deployment, which all copy with part 0) share one mapping and one
+//! registration. The registration is portable (`platform::HostRegistration`), page-locked for
+//! every device's context of the process, so a rank copies through a mapping another rank of
+//! its process registered.
 //!
 //! The mapping is writable over every unit, the units of published blocks among them: the rank
 //! stores into the units the pool hands it through the same registration it loads published
@@ -14,7 +22,8 @@
 //! The pool's accounting, not memory protection, keeps a published unit unwritten
 //! (`storage-server`'s `server::sessions`, which states what read-only units would take).
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use platform::{DeviceAttribute, DeviceId};
 
@@ -117,6 +126,74 @@ impl HostPart {
             )));
         }
         Ok(self.storage.address() + offset)
+    }
+
+    /// The mapped storage of the part, registered for device copies.
+    pub(crate) fn storage(&self) -> &Arc<Storage> {
+        &self.storage
+    }
+
+    /// How many units the part holds.
+    pub(crate) fn units(&self) -> u32 {
+        self.units
+    }
+}
+
+/// One part's place in [`HostParts`]: its mapping once one succeeded, behind a lock of its own.
+type Slot = Arc<Mutex<Option<Arc<HostPart>>>>;
+
+/// The parts of host regions one process maps, by region name and part index, each mapped and
+/// registered once (module documentation).
+///
+/// Ranks map their parts on threads of their own: the first to ask for a part maps it while
+/// later askers of that part wait for it, and parts of other names or indices map at the same
+/// time. A part whose mapping failed is mapped again by its next asker. A part stays mapped while
+/// the registry or a rank holds it.
+#[derive(Default)]
+pub(crate) struct HostParts {
+    /// Each part's slot by `(region, part)`, filled once its mapping succeeded. A slot has a lock
+    /// of its own, so a mapping, which registers every byte of the part, holds no other part's.
+    parts: Mutex<BTreeMap<(String, u32), Slot>>,
+}
+
+impl HostParts {
+    /// The process's mapping of part `part` of host region `region`, `bytes` of every unit,
+    /// mapped through `client` and registered with `device` by [`HostPart::map`] when no rank of
+    /// the process mapped it before.
+    ///
+    /// # Errors
+    ///
+    /// A part the process mapped with other bytes of a unit, or [`HostPart::map`]'s errors.
+    pub(crate) fn map(
+        &self,
+        client: &StorageClient,
+        device: DeviceId,
+        (region, part): (&str, u32),
+        bytes: u64,
+        numa_node: Option<u32>,
+    ) -> Result<Arc<HostPart>> {
+        let slot = {
+            let mut parts = service::lock(&self.parts);
+            Arc::clone(parts.entry((region.to_owned(), part)).or_default())
+        };
+
+        let mut slot = service::lock(&slot);
+        if let Some(held) = slot.as_ref() {
+            if held.bytes != bytes {
+                return Err(Error::Invalid(format!(
+                    "part {part} of host region {region} is mapped with {} bytes of a unit, \
+                     and asked for with {bytes}",
+                    held.bytes
+                )));
+            }
+            return Ok(Arc::clone(held));
+        }
+
+        let held = Arc::new(HostPart::map(
+            client, device, region, part, bytes, numa_node,
+        )?);
+        *slot = Some(Arc::clone(&held));
+        Ok(held)
     }
 }
 
