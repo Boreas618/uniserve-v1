@@ -42,7 +42,7 @@ LEMMA DistinctSubSeqCard ==
     <2> QED BY ONLY <1>1, <2>1, <2>2
   <1>3. DistinctSeq(sub)
     BY ONLY <1>1, <1>2, DistinctSeq(q) DEF DistinctSeq
-  <1>4. DEFINE T(x) == TRUE
+  <1>4. DEFINE T(xx) == TRUE
   <1>5. FilterSeq(sub, T) = sub
     <2> DEFINE StepF(acc, i) == IF T(sub[i]) THEN Append(acc, sub[i]) ELSE acc
                Q(k) == k <= m => Fold(k, <<>>, StepF) = SubSeq(sub, 1, k)
@@ -111,12 +111,12 @@ LEMMA DistinctSubSeqCard ==
       <3>2. HIDE DEF StepF
       <3> QED BY <1>2, <3>0, <3>1, FoldExt, Isa DEF FilterSeq
     <2> QED BY ONLY <2>5, <2>6, <2>7, Isa
-  <1>6. IsFiniteSet({x \in Elems(sub) : T(x)})
-        /\ Len(FilterSeq(sub, T)) = Cardinality({x \in Elems(sub) : T(x)})
+  <1>6. IsFiniteSet({xx \in Elems(sub) : T(xx)})
+        /\ Len(FilterSeq(sub, T)) = Cardinality({xx \in Elems(sub) : T(xx)})
     <2>0. sub \in Seq(S) BY ONLY <1>2
     <2>1. HIDE DEF sub, T
     <2> QED BY ONLY <2>0, <1>3, FilterSeqProp, Isa
-  <1>7. {x \in Elems(sub) : T(x)} = Elems(sub) BY DEF T
+  <1>7. {xx \in Elems(sub) : T(xx)} = Elems(sub) BY DEF T
   <1> QED BY ONLY <1>2, <1>3, <1>5, <1>6, <1>7, Isa
 
 LEMMA SubSeqTailShift ==
@@ -176,114 +176,114 @@ LEMMA PoolAllocNNat ==
   <1> QED BY ONLY <1>1, <1>2
 
 LEMMA CountAnsPos ==
-  ASSUME NEW S, NEW cq \in Seq(S), NEW x
-  PROVE  CountAns(cq, x) \in Nat
-  <1> DEFINE F(y) == IF y.q = x THEN 1 ELSE 0
+  ASSUME NEW S, NEW cqq \in Seq(S), NEW xx
+  PROVE  CountAns(cqq, xx) \in Nat
+  <1> DEFINE F(y) == IF y.q = xx THEN 1 ELSE 0
   <1>1. \A y \in S : F(y) \in Nat BY DEF F
-  <1>2. SumSeq(cq, F) \in Nat
+  <1>2. SumSeq(cqq, F) \in Nat
     <2>1. HIDE DEF F
-    <2> QED BY ONLY cq \in Seq(S), <1>1, SumSeqNat, Isa
-  <1>3. CountAns(cq, x) = SumSeq(cq, F) BY ONLY Isa DEF CountAns, F
+    <2> QED BY ONLY cqq \in Seq(S), <1>1, SumSeqNat, Isa
+  <1>3. CountAns(cqq, xx) = SumSeq(cqq, F) BY ONLY Isa DEF CountAns, F
   <1> QED BY ONLY <1>2, <1>3, Isa
 
 LEMMA AppendAnsPrefix ==
-  ASSUME NEW cq \in Seq(AllAns), NEW c \in AllAns
-  PROVE  LET cq2 == Append(cq, c) IN
-         /\ \A i \in 1..Len(cq) : SubSeq(cq2, 1, i - 1) = SubSeq(cq, 1, i - 1)
-         /\ \A i \in 1..Len(cq2) : SubSeq(cq2, 1, i - 1) = IF i <= Len(cq) THEN SubSeq(cq, 1, i - 1) ELSE cq
-  <1> DEFINE cq2 == Append(cq, c)
-  <1>0. cq2 \in Seq(AllAns) /\ Len(cq) \in Nat /\ Len(cq2) = Len(cq) + 1
-        /\ (\A j \in 1..Len(cq) : cq2[j] = cq[j])
-    BY ONLY cq \in Seq(AllAns), c \in AllAns, AppendProperties, LenProperties
-  <1>1. \A i \in 1..Len(cq) : SubSeq(cq2, 1, i - 1) = SubSeq(cq, 1, i - 1)
-    <2> SUFFICES ASSUME NEW i \in 1..Len(cq) PROVE SubSeq(cq2, 1, i - 1) = SubSeq(cq, 1, i - 1) OBVIOUS
+  ASSUME NEW cqq \in Seq(AllAns), NEW c \in AllAns
+  PROVE  LET cq2 == Append(cqq, c) IN
+         /\ \A i \in 1..Len(cqq) : SubSeq(cq2, 1, i - 1) = SubSeq(cqq, 1, i - 1)
+         /\ \A i \in 1..Len(cq2) : SubSeq(cq2, 1, i - 1) = IF i <= Len(cqq) THEN SubSeq(cqq, 1, i - 1) ELSE cqq
+  <1> DEFINE cq2 == Append(cqq, c)
+  <1>0. cq2 \in Seq(AllAns) /\ Len(cqq) \in Nat /\ Len(cq2) = Len(cqq) + 1
+        /\ (\A j \in 1..Len(cqq) : cq2[j] = cqq[j])
+    BY ONLY cqq \in Seq(AllAns), c \in AllAns, AppendProperties, LenProperties
+  <1>1. \A i \in 1..Len(cqq) : SubSeq(cq2, 1, i - 1) = SubSeq(cqq, 1, i - 1)
+    <2> SUFFICES ASSUME NEW i \in 1..Len(cqq) PROVE SubSeq(cq2, 1, i - 1) = SubSeq(cqq, 1, i - 1) OBVIOUS
     <2>1. CASE i = 1 BY ONLY <2>1, SubSeqEmpty
     <2>2. CASE i > 1
-      <3>1. 1 \in Int /\ i - 1 \in Int /\ 1 >= 1 /\ i - 1 <= Len(cq) /\ i - 1 <= Len(cq2)
+      <3>1. 1 \in Int /\ i - 1 \in Int /\ 1 >= 1 /\ i - 1 <= Len(cqq) /\ i - 1 <= Len(cq2)
             /\ 1 <= i - 1 /\ (i - 1) - 1 + 1 = i - 1 /\ \A j \in 1..(i - 1) : 1 + j - 1 = j
-        BY ONLY <1>0, <2>2, i \in 1..Len(cq)
+        BY ONLY <1>0, <2>2, i \in 1..Len(cqq)
       <3>2. SubSeq(cq2, 1, i - 1) \in Seq(AllAns) /\ Len(SubSeq(cq2, 1, i - 1)) = i - 1
             /\ \A j \in 1..(i - 1) : SubSeq(cq2, 1, i - 1)[j] = cq2[j]
         BY ONLY <1>0, <3>1, SubSeqProp
-      <3>3. SubSeq(cq, 1, i - 1) \in Seq(AllAns) /\ Len(SubSeq(cq, 1, i - 1)) = i - 1
-            /\ \A j \in 1..(i - 1) : SubSeq(cq, 1, i - 1)[j] = cq[j]
-        BY ONLY cq \in Seq(AllAns), <3>1, SubSeqProp
+      <3>3. SubSeq(cqq, 1, i - 1) \in Seq(AllAns) /\ Len(SubSeq(cqq, 1, i - 1)) = i - 1
+            /\ \A j \in 1..(i - 1) : SubSeq(cqq, 1, i - 1)[j] = cqq[j]
+        BY ONLY cqq \in Seq(AllAns), <3>1, SubSeqProp
       <3> QED BY ONLY <1>0, <3>1, <3>2, <3>3, SeqEqual
-    <2> QED BY ONLY <1>0, <2>1, <2>2, i \in 1..Len(cq)
-  <1>2. SubSeq(cq2, 1, Len(cq)) = cq
-    <2>1. CASE Len(cq) = 0 BY ONLY <1>0, <2>1, cq \in Seq(AllAns), SubSeqEmpty, EmptySeq, SeqEqual
-    <2>2. CASE Len(cq) >= 1
-      <3>1. 1 \in Int /\ Len(cq) \in Int /\ 1 >= 1 /\ Len(cq) <= Len(cq2)
-            /\ 1 <= Len(cq) /\ Len(cq) - 1 + 1 = Len(cq) /\ \A j \in 1..Len(cq) : 1 + j - 1 = j
+    <2> QED BY ONLY <1>0, <2>1, <2>2, i \in 1..Len(cqq)
+  <1>2. SubSeq(cq2, 1, Len(cqq)) = cqq
+    <2>1. CASE Len(cqq) = 0 BY ONLY <1>0, <2>1, cqq \in Seq(AllAns), SubSeqEmpty, EmptySeq, SeqEqual
+    <2>2. CASE Len(cqq) >= 1
+      <3>1. 1 \in Int /\ Len(cqq) \in Int /\ 1 >= 1 /\ Len(cqq) <= Len(cq2)
+            /\ 1 <= Len(cqq) /\ Len(cqq) - 1 + 1 = Len(cqq) /\ \A j \in 1..Len(cqq) : 1 + j - 1 = j
         BY ONLY <1>0, <2>2
-      <3>2. SubSeq(cq2, 1, Len(cq)) \in Seq(AllAns) /\ Len(SubSeq(cq2, 1, Len(cq))) = Len(cq)
-            /\ \A j \in 1..Len(cq) : SubSeq(cq2, 1, Len(cq))[j] = cq2[j]
+      <3>2. SubSeq(cq2, 1, Len(cqq)) \in Seq(AllAns) /\ Len(SubSeq(cq2, 1, Len(cqq))) = Len(cqq)
+            /\ \A j \in 1..Len(cqq) : SubSeq(cq2, 1, Len(cqq))[j] = cq2[j]
         BY ONLY <1>0, <3>1, SubSeqProp
-      <3> QED BY ONLY cq \in Seq(AllAns), <1>0, <3>2, SeqEqual
+      <3> QED BY ONLY cqq \in Seq(AllAns), <1>0, <3>2, SeqEqual
     <2> QED BY ONLY <1>0, <2>1, <2>2
   <1> QED BY ONLY <1>0, <1>1, <1>2
 
 LEMMA SumSeqAllocNStep ==
-  ASSUME NEW sq \in Seq(AllReqs), sq # <<>>, NEW cq \in Seq(AllAns), NEW c \in AllAns, c.q = Head(sq)
-  PROVE  /\ SumSeq(sq, AllocN) = AllocN(Head(sq)) + SumSeq(Tail(sq), AllocN)
-         /\ SumSeq(Tail(sq), AllocN) \in Nat
-         /\ SumSeq(Append(cq, c), LAMBDA a : AllocN(a.q))
-            = SumSeq(cq, LAMBDA a : AllocN(a.q)) + AllocN(Head(sq))
-         /\ SumSeq(cq, LAMBDA a : AllocN(a.q)) \in Nat
-         /\ SumSeq(Tail(sq), AllocN) + SumSeq(Append(cq, c), LAMBDA a : AllocN(a.q))
-            = SumSeq(sq, AllocN) + SumSeq(cq, LAMBDA a : AllocN(a.q))
+  ASSUME NEW sqq \in Seq(AllReqs), sqq # <<>>, NEW cqq \in Seq(AllAns), NEW c \in AllAns, c.q = Head(sqq)
+  PROVE  /\ SumSeq(sqq, AllocN) = AllocN(Head(sqq)) + SumSeq(Tail(sqq), AllocN)
+         /\ SumSeq(Tail(sqq), AllocN) \in Nat
+         /\ SumSeq(Append(cqq, c), LAMBDA a : AllocN(a.q))
+            = SumSeq(cqq, LAMBDA a : AllocN(a.q)) + AllocN(Head(sqq))
+         /\ SumSeq(cqq, LAMBDA a : AllocN(a.q)) \in Nat
+         /\ SumSeq(Tail(sqq), AllocN) + SumSeq(Append(cqq, c), LAMBDA a : AllocN(a.q))
+            = SumSeq(sqq, AllocN) + SumSeq(cqq, LAMBDA a : AllocN(a.q))
   <1> DEFINE F(a) == AllocN(a.q)
-  <1>0. Head(sq) \in AllReqs /\ Tail(sq) \in Seq(AllReqs) /\ AllocN(Head(sq)) \in Nat
-    BY ONLY sq \in Seq(AllReqs), sq # <<>>, HeadTailProperties, PoolAllocNNat
-  <1>1. SumSeq(sq, AllocN) = AllocN(Head(sq)) + SumSeq(Tail(sq), AllocN)
+  <1>0. Head(sqq) \in AllReqs /\ Tail(sqq) \in Seq(AllReqs) /\ AllocN(Head(sqq)) \in Nat
+    BY ONLY sqq \in Seq(AllReqs), sqq # <<>>, HeadTailProperties, PoolAllocNNat
+  <1>1. SumSeq(sqq, AllocN) = AllocN(Head(sqq)) + SumSeq(Tail(sqq), AllocN)
     <2>0. \A y \in AllReqs : AllocN(y) \in Nat BY ONLY PoolAllocNNat
     <2>1. HIDE DEF AllocN
-    <2> QED BY ONLY sq \in Seq(AllReqs), sq # <<>>, <2>0, SumSeqTail, Isa
-  <1>2. SumSeq(Tail(sq), AllocN) \in Nat
+    <2> QED BY ONLY sqq \in Seq(AllReqs), sqq # <<>>, <2>0, SumSeqTail, Isa
+  <1>2. SumSeq(Tail(sqq), AllocN) \in Nat
     <2>0. \A y \in AllReqs : AllocN(y) \in Nat BY ONLY PoolAllocNNat
     <2>1. HIDE DEF AllocN
     <2> QED BY ONLY <1>0, <2>0, SumSeqNat, Isa
-  <1>3. SumSeq(Append(cq, c), F) = SumSeq(cq, F) + F(c)
+  <1>3. SumSeq(Append(cqq, c), F) = SumSeq(cqq, F) + F(c)
     <2>1. HIDE DEF F
-    <2> QED BY ONLY cq \in Seq(AllAns), c \in AllAns, SumSeqAppend, Isa
-  <1>4. SumSeq(cq, F) \in Nat
+    <2> QED BY ONLY cqq \in Seq(AllAns), c \in AllAns, SumSeqAppend, Isa
+  <1>4. SumSeq(cqq, F) \in Nat
     <2>0. \A a \in AllAns : F(a) \in Nat BY ONLY PoolAllocNNat DEF F
     <2>1. HIDE DEF F
-    <2> QED BY ONLY cq \in Seq(AllAns), <2>0, SumSeqNat, Isa
-  <1>5. F(c) = AllocN(Head(sq)) BY ONLY c.q = Head(sq) DEF F
-  <1>6. SumSeq(Append(cq, c), F) = SumSeq(cq, F) + AllocN(Head(sq))
-        /\ SumSeq(Tail(sq), AllocN) + SumSeq(Append(cq, c), F) = SumSeq(sq, AllocN) + SumSeq(cq, F)
+    <2> QED BY ONLY cqq \in Seq(AllAns), <2>0, SumSeqNat, Isa
+  <1>5. F(c) = AllocN(Head(sqq)) BY ONLY c.q = Head(sqq) DEF F
+  <1>6. SumSeq(Append(cqq, c), F) = SumSeq(cqq, F) + AllocN(Head(sqq))
+        /\ SumSeq(Tail(sqq), AllocN) + SumSeq(Append(cqq, c), F) = SumSeq(sqq, AllocN) + SumSeq(cqq, F)
     BY ONLY <1>0, <1>1, <1>2, <1>3, <1>4, <1>5
-  <1>7. SumSeq(Append(cq, c), LAMBDA a : AllocN(a.q)) = SumSeq(Append(cq, c), F)
-        /\ SumSeq(cq, LAMBDA a : AllocN(a.q)) = SumSeq(cq, F)
+  <1>7. SumSeq(Append(cqq, c), LAMBDA a : AllocN(a.q)) = SumSeq(Append(cqq, c), F)
+        /\ SumSeq(cqq, LAMBDA a : AllocN(a.q)) = SumSeq(cqq, F)
     BY ONLY Isa DEF F
   <1> QED BY ONLY <1>1, <1>2, <1>4, <1>6, <1>7, Isa
 
 LEMMA SumSeqAllocNAppendZero ==
-  ASSUME NEW cq \in Seq(AllAns), NEW c \in AllAns, AllocN(c.q) = 0
-  PROVE  SumSeq(Append(cq, c), LAMBDA a : AllocN(a.q)) = SumSeq(cq, LAMBDA a : AllocN(a.q))
+  ASSUME NEW cqq \in Seq(AllAns), NEW c \in AllAns, AllocN(c.q) = 0
+  PROVE  SumSeq(Append(cqq, c), LAMBDA a : AllocN(a.q)) = SumSeq(cqq, LAMBDA a : AllocN(a.q))
   <1> DEFINE F(a) == AllocN(a.q)
-  <1>1. SumSeq(Append(cq, c), F) = SumSeq(cq, F) + F(c)
+  <1>1. SumSeq(Append(cqq, c), F) = SumSeq(cqq, F) + F(c)
     <2>1. HIDE DEF F
-    <2> QED BY ONLY cq \in Seq(AllAns), c \in AllAns, SumSeqAppend, Isa
-  <1>2. SumSeq(cq, F) \in Nat
+    <2> QED BY ONLY cqq \in Seq(AllAns), c \in AllAns, SumSeqAppend, Isa
+  <1>2. SumSeq(cqq, F) \in Nat
     <2>0. \A a \in AllAns : F(a) \in Nat BY ONLY PoolAllocNNat DEF F
     <2>1. HIDE DEF F
-    <2> QED BY ONLY cq \in Seq(AllAns), <2>0, SumSeqNat, Isa
+    <2> QED BY ONLY cqq \in Seq(AllAns), <2>0, SumSeqNat, Isa
   <1>3. F(c) = 0 BY ONLY AllocN(c.q) = 0 DEF F
-  <1>4. SumSeq(Append(cq, c), F) = SumSeq(cq, F) BY ONLY <1>1, <1>2, <1>3, Isa
-  <1>5. SumSeq(Append(cq, c), LAMBDA a : AllocN(a.q)) = SumSeq(Append(cq, c), F)
-        /\ SumSeq(cq, LAMBDA a : AllocN(a.q)) = SumSeq(cq, F)
+  <1>4. SumSeq(Append(cqq, c), F) = SumSeq(cqq, F) BY ONLY <1>1, <1>2, <1>3, Isa
+  <1>5. SumSeq(Append(cqq, c), LAMBDA a : AllocN(a.q)) = SumSeq(Append(cqq, c), F)
+        /\ SumSeq(cqq, LAMBDA a : AllocN(a.q)) = SumSeq(cqq, F)
     BY ONLY Isa DEF F
   <1> QED BY ONLY <1>4, <1>5, Isa
 
 LEMMA SumSeqOkStoreAppend ==
-  ASSUME NEW cq \in Seq(AllAns), NEW c \in AllAns
-  PROVE  SumSeq(Append(cq, c), OkStore) = SumSeq(cq, OkStore) + OkStore(c)
-         /\ SumSeq(cq, OkStore) \in Nat
+  ASSUME NEW cqq \in Seq(AllAns), NEW c \in AllAns
+  PROVE  SumSeq(Append(cqq, c), OkStore) = SumSeq(cqq, OkStore) + OkStore(c)
+         /\ SumSeq(cqq, OkStore) \in Nat
   <1>1. \A a \in AllAns : OkStore(a) \in Nat BY DEF OkStore
   <1>2. HIDE DEF OkStore
-  <1> QED BY ONLY cq \in Seq(AllAns), c \in AllAns, <1>1, SumSeqAppend, SumSeqNat, Isa
+  <1> QED BY ONLY cqq \in Seq(AllAns), c \in AllAns, <1>1, SumSeqAppend, SumSeqNat, Isa
 
 LEMMA CountAllocPinReqTailNoOp ==
   ASSUME NEW pipe \in Seq(AllReqs), pipe # <<>>, NEW r \in Req,
@@ -301,26 +301,26 @@ LEMMA CountAllocPinReqTailNoOp ==
   <1> QED BY ONLY <1>0, <1>2, <1>3, Isa
 
 LEMMA CountAllocPinAnsNoOp ==
-  ASSUME NEW cq \in Seq(AllAns), NEW c \in AllAns, NEW r \in Req,
+  ASSUME NEW cqq \in Seq(AllAns), NEW c \in AllAns, NEW r \in Req,
          c.t \notin {"allocated", "full", "pinned"}
-  PROVE  CountAllocPinAns(Append(cq, c), r) = CountAllocPinAns(cq, r)
+  PROVE  CountAllocPinAns(Append(cqq, c), r) = CountAllocPinAns(cqq, r)
   <1> DEFINE F2(a) == IF a.t \in {"allocated", "full", "pinned"} /\ a.q.r = r THEN 1 ELSE 0
   <1>0. F2(c) = 0 BY ONLY c.t \notin {"allocated", "full", "pinned"} DEF F2
   <1>1. \A a \in AllAns : F2(a) \in Nat BY DEF F2
-  <1>2. SumSeq(Append(cq, c), F2) = SumSeq(cq, F2) + F2(c) /\ SumSeq(cq, F2) \in Nat
+  <1>2. SumSeq(Append(cqq, c), F2) = SumSeq(cqq, F2) + F2(c) /\ SumSeq(cqq, F2) \in Nat
     <2>1. HIDE DEF F2
-    <2> QED BY ONLY cq \in Seq(AllAns), c \in AllAns, <1>1, SumSeqAppend, SumSeqNat, Isa
-  <1>3. CountAllocPinAns(Append(cq, c), r) = SumSeq(Append(cq, c), F2)
-        /\ CountAllocPinAns(cq, r) = SumSeq(cq, F2)
+    <2> QED BY ONLY cqq \in Seq(AllAns), c \in AllAns, <1>1, SumSeqAppend, SumSeqNat, Isa
+  <1>3. CountAllocPinAns(Append(cqq, c), r) = SumSeq(Append(cqq, c), F2)
+        /\ CountAllocPinAns(cqq, r) = SumSeq(cqq, F2)
     BY ONLY Isa DEF CountAllocPinAns, F2
   <1> QED BY ONLY <1>0, <1>2, <1>3, Isa
 
 LEMMA CountAllocPinStep ==
-  ASSUME NEW pipe \in Seq(AllReqs), pipe # <<>>, NEW cq \in Seq(AllAns), NEW c \in AllAns, NEW r \in Req,
+  ASSUME NEW pipe \in Seq(AllReqs), pipe # <<>>, NEW cqq \in Seq(AllAns), NEW c \in AllAns, NEW r \in Req,
          (IF Head(pipe).t \in {"alloc", "pin"} /\ Head(pipe).r = r THEN 1 ELSE 0)
          = (IF c.t \in {"allocated", "full", "pinned"} /\ c.q.r = r THEN 1 ELSE 0)
-  PROVE  CountAllocPinReq(Tail(pipe), r) + CountAllocPinAns(Append(cq, c), r)
-         = CountAllocPinReq(pipe, r) + CountAllocPinAns(cq, r)
+  PROVE  CountAllocPinReq(Tail(pipe), r) + CountAllocPinAns(Append(cqq, c), r)
+         = CountAllocPinReq(pipe, r) + CountAllocPinAns(cqq, r)
   <1> DEFINE F1(y) == IF y.t \in {"alloc", "pin"} /\ y.r = r THEN 1 ELSE 0
              F2(a) == IF a.t \in {"allocated", "full", "pinned"} /\ a.q.r = r THEN 1 ELSE 0
   <1>0. Tail(pipe) \in Seq(AllReqs) /\ F1(Head(pipe)) = F2(c) /\ F1(Head(pipe)) \in Nat
@@ -338,12 +338,12 @@ LEMMA CountAllocPinStep ==
     <2>3. SumSeq(Tail(pipe), F1) \in Nat
       BY ONLY <2>0, <1>1, SumSeqNat, Isa
     <2> QED BY ONLY <2>2, <2>3
-  <1>4. SumSeq(Append(cq, c), F2) = SumSeq(cq, F2) + F2(c) /\ SumSeq(cq, F2) \in Nat
+  <1>4. SumSeq(Append(cqq, c), F2) = SumSeq(cqq, F2) + F2(c) /\ SumSeq(cqq, F2) \in Nat
     <2>1. HIDE DEF F2
-    <2> QED BY ONLY cq \in Seq(AllAns), c \in AllAns, <1>2, SumSeqAppend, SumSeqNat, Isa
+    <2> QED BY ONLY cqq \in Seq(AllAns), c \in AllAns, <1>2, SumSeqAppend, SumSeqNat, Isa
   <1>5. CountAllocPinReq(pipe, r) = SumSeq(pipe, F1) /\ CountAllocPinReq(Tail(pipe), r) = SumSeq(Tail(pipe), F1)
-        /\ CountAllocPinAns(Append(cq, c), r) = SumSeq(Append(cq, c), F2)
-        /\ CountAllocPinAns(cq, r) = SumSeq(cq, F2)
+        /\ CountAllocPinAns(Append(cqq, c), r) = SumSeq(Append(cqq, c), F2)
+        /\ CountAllocPinAns(cqq, r) = SumSeq(cqq, F2)
     BY ONLY Isa DEF CountAllocPinReq, CountAllocPinAns, F1, F2
   <1>6. HIDE DEF F1, F2
   <1> QED BY ONLY <1>0, <1>3, <1>4, <1>5
