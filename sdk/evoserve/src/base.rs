@@ -479,11 +479,6 @@ pub fn checkpoint_format(checkpoint: u32) -> String {
     Proxy::<dyn CheckpointObject>::new(checkpoint).format()
 }
 
-/// The deployment's quantization policy (`model_config.quantization`).
-pub fn checkpoint_quantization(checkpoint: u32) -> crate::options::Quantization {
-    Proxy::<dyn CheckpointObject>::new(checkpoint).quantization()
-}
-
 /// The deployment's configured speculative draft token count (`0` when disabled).
 pub fn checkpoint_drafts(checkpoint: u32) -> u32 {
     Proxy::<dyn CheckpointObject>::new(checkpoint).drafts()

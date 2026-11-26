@@ -1,5 +1,5 @@
 //! Products over quantized weights: the operators a projection or a routed expert block computes
-//! with when its checkpoint stores its weights encoded, or when a model encodes them at load.
+//! with when its checkpoint stores its weights encoded.
 //!
 //! An encoded operand is its codes and the factors that decode them, ModelOpt's convention for
 //! every field it exports: the real value of an element is
@@ -17,9 +17,10 @@
 //!
 //! Encoded activations are internal to a product: [`Nvfp4Gemm`] and [`Fp8Gemm`] read the 16-bit
 //! activation and its scale and encode it themselves, so the encoding's layouts and row classes
-//! are their kernels' concern. [`Nvfp4Quantize`] and [`Fp8Quantize`] encode a weight a model
-//! converts at load. Weight-only products ([`DequantGemm`], [`DequantFusedMoe`]) decode the stored
-//! weight tile by tile inside the product and multiply the 16-bit activation as it is.
+//! are their kernels' concern. [`Nvfp4Quantize`] and [`Fp8Quantize`] are those encoders as
+//! operators of their own, for a tensor encoded apart from a product. Weight-only products
+//! ([`DequantGemm`], [`DequantFusedMoe`]) decode the stored weight tile by tile inside the product
+//! and multiply the 16-bit activation as it is.
 //!
 //! The layouts the weights are read in are the checkpoint read's (`checkpoint::Layout`), stated
 //! by each operator's constants and arranged once by the base at load.

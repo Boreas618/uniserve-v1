@@ -72,11 +72,6 @@ impl Checkpoint {
         base::checkpoint_format(self.id)
     }
 
-    /// The deployment's quantization policy (`model_config.quantization`).
-    pub fn quantization(&self) -> crate::options::Quantization {
-        base::checkpoint_quantization(self.id)
-    }
-
     /// Maximum speculative draft tokens configured for the deployment (`0` when disabled).
     pub fn drafts(&self) -> usize {
         base::checkpoint_drafts(self.id) as usize

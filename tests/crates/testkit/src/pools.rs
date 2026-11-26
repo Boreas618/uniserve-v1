@@ -79,7 +79,6 @@ pub fn launch(name: &str, schedulers: usize) -> EngineArgs {
             lora_path: None,
             max_model_len: MAX_MODEL_LEN,
             dtype: ModelDtype::BFloat16,
-            quantization: Default::default(),
             // A text model's: it understands, and computes the candidates of every sampled
             // token's log-probability that `max_logprobs` names.
             generation_limits: proto::request::GenerationLimits {

@@ -123,7 +123,7 @@ The [EvoServe FastH3 post](https://hao-ai-lab.github.io/blogs/evoserve-fasth3/) 
 | `gb200-8` | `ulysses8-two-host`, 2 running | `fasth3-ulysses4x2-two-host`, 4 running | 1, 2, 4, 8, 16 | 0.70 |
 | `rtx-pro-6000-8` | `ulysses8`, 2 running, `text_capacities=[1024, 10240]` | `fasth3-ulysses4x2`, 4 running, the same capacities | 1, 2, 4, 8, 16 | 0.92 |
 
-Every FastH3 deployment states `max_model_len = 16384`, `video_config.max_seconds = 15` and `dtype = "bfloat16"`; the BF16 checkpoint adds `quantization.mode = "quality"`, and the NVFP4 export loads the representation its own configuration states. The `gb200-8` throughput deployment is one Ulysses4 replica on each host; its latency deployment places one Ulysses8 replica across both hosts, whose products the hosts' Storage Servers copy between them.
+Every FastH3 deployment states `max_model_len = 16384`, `video_config.max_seconds = 15` and `dtype = "bfloat16"`; each checkpoint is served in the precision it is stored in, the BF16 checkpoint in BF16 and the NVFP4 export in the representation its manifest states. The `gb200-8` throughput deployment is one Ulysses4 replica on each host; its latency deployment places one Ulysses8 replica across both hosts, whose products the hosts' Storage Servers copy between them.
 
 ```bash
 BF16=$MODELS/FastVideo-FastH3-8-Step-V2
@@ -148,20 +148,20 @@ fasth3() {
 }
 
 for precision in bf16 nvfp4; do
-  model=$BF16 quality=('quantization.mode = "quality"')
-  [ $precision = nvfp4 ] && model=$NVFP4 quality=()
+  model=$BF16
+  [ $precision = nvfp4 ] && model=$NVFP4
   {
-    evoserve gb200-4-$precision $model FastH3 ulysses4 'max_running_requests = 2' "${FASTH3[@]}" 'mem_fraction_static = 0.70' "${quality[@]}"
+    evoserve gb200-4-$precision $model FastH3 ulysses4 'max_running_requests = 2' "${FASTH3[@]}" 'mem_fraction_static = 0.70'
     fasth3 gb200-4 $precision gb200-4-$precision gb200-4-$precision "1 2 4 8"
   } > artifacts/minimax_h3/fasth3-gb200-4-$precision.toml
   {
-    evoserve gb200-8-$precision-latency $model FastH3 ulysses8-two-host 'max_running_requests = 2' "${FASTH3[@]}" 'mem_fraction_static = 0.70' "${quality[@]}"
-    evoserve gb200-8-$precision-throughput $model FastH3 fasth3-ulysses4x2-two-host 'max_running_requests = 4' "${FASTH3[@]}" 'mem_fraction_static = 0.70' "${quality[@]}"
+    evoserve gb200-8-$precision-latency $model FastH3 ulysses8-two-host 'max_running_requests = 2' "${FASTH3[@]}" 'mem_fraction_static = 0.70'
+    evoserve gb200-8-$precision-throughput $model FastH3 fasth3-ulysses4x2-two-host 'max_running_requests = 4' "${FASTH3[@]}" 'mem_fraction_static = 0.70'
     fasth3 gb200-8 $precision gb200-8-$precision-latency gb200-8-$precision-throughput "1 2 4 8 16"
   } > artifacts/minimax_h3/fasth3-gb200-8-$precision.toml
   {
-    evoserve rtx-pro-6000-8-$precision-latency $model FastH3 ulysses8 'max_running_requests = 2' "${FASTH3[@]}" 'mem_fraction_static = 0.92' 'video_config.text_capacities = [1024, 10240]' "${quality[@]}"
-    evoserve rtx-pro-6000-8-$precision-throughput $model FastH3 fasth3-ulysses4x2 'max_running_requests = 4' "${FASTH3[@]}" 'mem_fraction_static = 0.92' 'video_config.text_capacities = [1024, 10240]' "${quality[@]}"
+    evoserve rtx-pro-6000-8-$precision-latency $model FastH3 ulysses8 'max_running_requests = 2' "${FASTH3[@]}" 'mem_fraction_static = 0.92' 'video_config.text_capacities = [1024, 10240]'
+    evoserve rtx-pro-6000-8-$precision-throughput $model FastH3 fasth3-ulysses4x2 'max_running_requests = 4' "${FASTH3[@]}" 'mem_fraction_static = 0.92' 'video_config.text_capacities = [1024, 10240]'
     fasth3 rtx-pro-6000-8 $precision rtx-pro-6000-8-$precision-latency rtx-pro-6000-8-$precision-throughput "1 2 4 8 16"
   } > artifacts/minimax_h3/fasth3-rtx-pro-6000-8-$precision.toml
 done
@@ -178,20 +178,17 @@ These use `FastVideo/FastVideo-FastH3-8-Step-V2` at revision `3da2ddfe1954d9cda4
 
 | Deployment | Precision | Workload | Result |
 | --- | --- | --- | --- |
-| Eight-H200 Ulysses | `quality` | 5 s, 1000 tokens | 8.194 ± 0.818 s |
-| Eight-H200 Ulysses | `quality` | 5 s, 10000 tokens | 14.218 ± 0.880 s |
-| Eight-H200 Ulysses | `quality` | 10 s, 1000 tokens | 18.539 ± 1.071 s |
-| Eight-H200 Ulysses | `quality` | 10 s, 10000 tokens | 26.578 ± 0.600 s |
-| Eight-H200 Ulysses | `quality` | 15 s, 1000 tokens | 31.069 ± 0.045 s |
-| Eight-H200 Ulysses | `quality` | 15 s, 10000 tokens | 44.228 ± 0.878 s |
-| Four-H200 Ulysses | `quality` | 5 s, 1000 tokens | 13.864 ± 0.013 s |
-| Gather8 | `quality` | 5 s, 10000 tokens | 20.170 ± 0.698 s |
-| Eight-H200 Ulysses | FP8 MLPs | 5 s, 1000 tokens | 7.448 ± 0.734 s |
-| Eight-H200 Ulysses | FP8 MLPs | 15 s, 10000 tokens | 42.380 ± 0.807 s |
-| DP8 + text TP8 | `quality` | 5 s, 1000 tokens, concurrency 8 | 0.1519 videos/s, 52.231 ± 0.358 s, 90,329 MiB peak per GPU |
-| DP8 + text TP8 | FP8 MLPs | 5 s, 1000 tokens, concurrency 8 | 0.1676 videos/s, 47.314 ± 0.386 s, 81,531 MiB peak per GPU |
+| Eight-H200 Ulysses | BF16 | 5 s, 1000 tokens | 8.194 ± 0.818 s |
+| Eight-H200 Ulysses | BF16 | 5 s, 10000 tokens | 14.218 ± 0.880 s |
+| Eight-H200 Ulysses | BF16 | 10 s, 1000 tokens | 18.539 ± 1.071 s |
+| Eight-H200 Ulysses | BF16 | 10 s, 10000 tokens | 26.578 ± 0.600 s |
+| Eight-H200 Ulysses | BF16 | 15 s, 1000 tokens | 31.069 ± 0.045 s |
+| Eight-H200 Ulysses | BF16 | 15 s, 10000 tokens | 44.228 ± 0.878 s |
+| Four-H200 Ulysses | BF16 | 5 s, 1000 tokens | 13.864 ± 0.013 s |
+| Gather8 | BF16 | 5 s, 10000 tokens | 20.170 ± 0.698 s |
+| DP8 + text TP8 | BF16 | 5 s, 1000 tokens, concurrency 8 | 0.1519 videos/s, 52.231 ± 0.358 s, 90,329 MiB peak per GPU |
 
-Each row is one point: a request of the stated length (`num_frames` 124, 243 or 362 for 5, 10 or 15 s) and prompt (`prompt_tokens` 1000 or 10000), three measured after one warmup at concurrency one, and 16 after eight at concurrency eight for the DP8 rows. The deployments state `max_model_len = 10240`, `video_config.text_capacities = [1024]`, `video_config.max_seconds = 15` and `max_running_requests = 2` (the Ulysses8 and Gather8 rows) or `max_model_len = 1024` and `video_config.max_seconds = 5` with 2 running for `ulysses4` and 8 for the DP8 deployment `fasth3-dp8-text-tp8`; the `quality` rows state `quantization.mode = "quality"` and the FP8 rows `quantization = { modules = { mlp = "fp8" } }`. Every H200 server runs with `CUDA_VISIBLE_DEVICES` naming its GPUs, `OMP_NUM_THREADS=1`, `MAX_JOBS=8` and `NCCL_CUMEM_HOST_ENABLE=1`:
+Each row is one point: a request of the stated length (`num_frames` 124, 243 or 362 for 5, 10 or 15 s) and prompt (`prompt_tokens` 1000 or 10000), three measured after one warmup at concurrency one, and 16 after eight at concurrency eight for the DP8 rows. The deployments state `max_model_len = 10240`, `video_config.text_capacities = [1024]`, `video_config.max_seconds = 15` and `max_running_requests = 2` (the Ulysses8 and Gather8 rows) or `max_model_len = 1024` and `video_config.max_seconds = 5` with 2 running for `ulysses4` and 8 for the DP8 deployment `fasth3-dp8-text-tp8`, each serving the BF16 checkpoint in BF16. Every H200 server runs with `CUDA_VISIBLE_DEVICES` naming its GPUs, `OMP_NUM_THREADS=1`, `MAX_JOBS=8` and `NCCL_CUMEM_HOST_ENABLE=1`:
 
 ```bash
 H200=(CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 OMP_NUM_THREADS=1 MAX_JOBS=8 NCCL_CUMEM_HOST_ENABLE=1)
@@ -217,7 +214,7 @@ EOF
 {
   server h200-ulysses8 "${H200[@]}" -- "$EVOSERVE" serve "$(package h200-ulysses8 $BF16 FastH3 ulysses8 \
     'max_model_len = 10240' 'video_config.text_capacities = [1024]' 'video_config.max_seconds = 15' \
-    'max_running_requests = 2' 'mem_fraction_static = 0.92' 'quantization.mode = "quality"')"
+    'max_running_requests = 2' 'mem_fraction_static = 0.92')"
   points=
   for frames in 124:5s 243:10s 362:15s; do
     for tokens in 1000:1k 10000:10k; do
@@ -230,13 +227,13 @@ EOF
 $EVAL run --config artifacts/minimax_h3/fasth3-h200-ulysses8.toml h200-ulysses8 --reuse-deployment --output-root artifacts/minimax_h3/fasth3-h200
 ```
 
-The other rows compose the same way: `ulysses4` on `CUDA_VISIBLE_DEVICES=0,1,2,3` for its 5 s, 1000-token row; `gather8` for its 5 s, 10000-token row; the FP8 `ulysses8` deployment for its two rows; and the DP8 deployments, `quality` and FP8, each for its 5 s, 1000-token row at `prompted NAME SERVER 124 1000 16 8 8`.
+The other rows compose the same way: `ulysses4` on `CUDA_VISIBLE_DEVICES=0,1,2,3` for its 5 s, 1000-token row; `gather8` for its 5 s, 10000-token row; and the DP8 deployment for its 5 s, 1000-token row at `prompted NAME SERVER 124 1000 16 8 8`.
 
 ## RTX PRO 6000
 
 Three deployments run the throughput points of the [FastH3 post](#fasth3-post) on one host with eight RTX PRO 6000 Blackwell Server Edition GPUs: six unmeasured warmups, the priming requests of the concurrency, then the 32 throughput requests, at concurrency 8, and 16 on the TP8 text encoders. Each serves eight one-GPU denoiser replicas, which keep every denoiser collective off PCIe: the NVFP4 checkpoint beside one TP8 text encoder (`fasth3-dp8-text-tp8`) or two TP4 text encoders, one per four-GPU half (`fasth3-dp8-text-tp4x2`), and the BF16 checkpoint with each replica's layer projections in host storage (`fasth3-dp8-text-tp8-host-weights`). A one-GPU replica holds a whole 15-second sequence, so the DP8 servers bound prompts at 10240 tokens (the workload's longest is 10000) and prepare only the 16:9 resolution. Collectives use NCCL's default transport: on a host whose GPUs share no PCIe switch, `NCCL_P2P_LEVEL=SYS` makes NCCL use PCIe peer-to-peer between them where its default connects them through host storage, which lowers its all-to-all and all-reduce bandwidth.
 
-They state `max_running_requests = 8`, `max_model_len = 10240`, `video_config.max_seconds = 15`, `dtype = "bfloat16"`, `mem_fraction_static = 0.92`, `video_config.text_capacities = [1024]` and `video_config.sizes = ["1344x768"]`, the BF16 checkpoint adding `quantization.mode = "quality"`, and each measures its throughput points at concurrency 8 and, beside a TP8 text encoder, 16:
+They state `max_running_requests = 8`, `max_model_len = 10240`, `video_config.max_seconds = 15`, `dtype = "bfloat16"`, `mem_fraction_static = 0.92`, `video_config.text_capacities = [1024]` and `video_config.sizes = ["1344x768"]`, and each measures its throughput points at concurrency 8 and, beside a TP8 text encoder, 16:
 
 ```bash
 {
@@ -274,7 +271,7 @@ Every output is 24 fps with a stereo 32-kHz soundtrack. A point states the outpu
 
 Each point sends one unmeasured warmup at seed 42, then its measured requests one at a time: 8 for W1, W3, W4 and W5 and 4 for W2. A referenced workload's point states the inputs directory as `video.reference_root`, and its EvoServe server reads media from it (`media_config.directory`). Reference media decode in the media component (`evoserve-media`, [Media component](../configuration.md#media-component)), which the server's host has installed. The EvoServe deployments of MiniMax-H3 (a local copy of `MiniMaxAI/MiniMax-H3`, `$MODELS/MiniMax-H3`) and of FastH3 OmniRef (`FastVideo/FastVideo-FastH3-Omni-8-Step-V1`, with the base revision it pins in the Hugging Face cache) are:
 
-| Server | Checkpoint | Layout | Options beyond `max_running_requests = 2`, `mem_fraction_static = 0.70`, `dtype = "bfloat16"` and `quantization.mode = "quality"` | Workloads |
+| Server | Checkpoint | Layout | Options beyond `max_running_requests = 2`, `mem_fraction_static = 0.70` and `dtype = "bfloat16"` | Workloads |
 | --- | --- | --- | --- | --- |
 | `gb200-4` | MiniMax-H3 | `ulysses4` | `max_model_len = 1024`, `video_config.text_capacities = [1024]`, `video_config.max_seconds = 15` | W1, W2 |
 | `gb200-4-keyframe` | MiniMax-H3 | `ulysses4` | `max_model_len = 2048`, `video_config.text_capacities = [2048]`, `video_config.max_seconds = 8`, the media directory | W3 |
@@ -290,8 +287,7 @@ H3=$MODELS/MiniMax-H3
 {
   evoserve gb200-4-keyframe $H3 MiniMax-H3 ulysses4 'max_running_requests = 2' 'max_model_len = 2048' \
     'video_config.text_capacities = [2048]' 'video_config.max_seconds = 8' \
-    "media_config.directory = \"$INPUTS\"" 'mem_fraction_static = 0.70' 'dtype = "bfloat16"' \
-    'quantization.mode = "quality"'
+    "media_config.directory = \"$INPUTS\"" 'mem_fraction_static = 0.70' 'dtype = "bfloat16"'
   video gb200-4-w3 gb200-4-keyframe MiniMax-H3 w3 8 "video.reference_root=\"$INPUTS\""
 } > artifacts/minimax_h3/w3-gb200-4.toml
 $EVAL plan --config artifacts/minimax_h3/w3-gb200-4.toml gb200-4-w3
@@ -338,8 +334,7 @@ OMNIREF=$MODELS/FastVideo-FastH3-Omni-8-Step-V1
   evoserve gb200-8-omniref-refs $OMNIREF MiniMax-H3 ulysses8-reference-two-host 'max_running_requests = 2' \
     'max_model_len = 24576' 'video_config.text_capacities = [4096, 7168, 8192, 9216, 10240, 12288, 15360]' \
     'video_config.max_seconds = 15' 'video_config.max_condition_rows = 56192' \
-    "media_config.directory = \"$INPUTS\"" 'mem_fraction_static = 0.70' 'dtype = "bfloat16"' \
-    'quantization.mode = "quality"'
+    "media_config.directory = \"$INPUTS\"" 'mem_fraction_static = 0.70' 'dtype = "bfloat16"'
   points=
   for seconds in 5 10 15; do
     for composition in image image-voice images3 images9 clip video clips3 mixed full; do
@@ -367,7 +362,7 @@ Each cell sends one unmeasured warmup at seed 42 and one measured request at see
 
 Every measured video is written to a fixed path under `artifacts/`, `artifacts/minimax_h3/check/<checkpoint>-<task>/<request id>.mp4`, so a confirmed cell keeps the path a person watches and no cell writes into another's directory: `<checkpoint>` is `fasth3-dmd`, `fasth3-omniref` or `base`, `<task>` is `t2va`, `fl2va` or `ref2va`, and `<request id>` is the row's ID, such as `w1-measured-seed0`. Each point's bundle, with its requests, media index and summary, is under `artifacts/minimax_h3/check/results/<point>`.
 
-No server states a precision selector: the launch's default `dtype` is `bfloat16` and an empty `quantization` loads the model's first preset, `quality`, so every cell measures the representation the performance deployments serve.
+Every server serves its checkpoint in the precision it is stored in at the launch's default `dtype`, `bfloat16`, so every cell measures the representation the performance deployments serve.
 
 The six cells run in two orders, and the two runs say different things. The baseline order runs `check-base-ref2va` first, because the reference implementation shares one Storage Server key between the two base servers on one checkpoint and a weight its loader computes has no file, so whichever of them runs second inherits the first's pages. Measured both ways: with the reference cell first, all six pass under `--reuse-deployment`; with it last, after the other five, its warmup fails with `invalid_video_output: nonzero_video_variance`, it passes alone on a fresh host, and it fails again once the earlier servers' Storage Server is alive and holds 61 GiB per GPU. The ordering is how the baseline is measured; it is not a property the delivered service may need.
 

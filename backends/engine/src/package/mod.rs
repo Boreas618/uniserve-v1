@@ -440,10 +440,6 @@ type Placement<'a> = (
 ///
 /// No model registered for the architecture, a module whose `main` or the model's `open` fails,
 /// or a forward that lays out no context of every layer's keys and values.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "model loading takes each boundary parameter directly without bundling unrelated state"
-)]
 pub(crate) fn load_with_format(
     (builtins, module): (&Module, Option<&Module>),
     architecture: &str,
@@ -451,7 +447,6 @@ pub(crate) fn load_with_format(
     loader: &WeightLoader<'_>,
     bracketed: &[String],
     load_format: &str,
-    quantization: &proto::config::Quantization,
     (drafts, acceptance_rates): (u32, &[f32]),
 ) -> nn::Result<Arc<crate::package::PackageModel>> {
     if !serves_architecture(builtins, module, architecture)? {
@@ -466,7 +461,6 @@ pub(crate) fn load_with_format(
     };
     let shape_host = ShapeHost::new(Arc::clone(&opened))
         .with_format(load_format)
-        .with_quantization(quantization.clone())
         .with_drafts(drafts)
         .with_acceptance_rates(acceptance_rates.to_vec())
         .ordered(order.clone());
@@ -550,7 +544,6 @@ pub(crate) fn load_with_format(
         .with_format(load_format)
         .without(unread);
     let tensor_host = TensorHost::new(files.clone())
-        .with_quantization(quantization.clone())
         .with_drafts(drafts)
         .with_acceptance_rates(acceptance_rates.to_vec())
         .bracketing(bracketed.clone())

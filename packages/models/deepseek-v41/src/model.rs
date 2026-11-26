@@ -255,7 +255,6 @@ impl Model for DeepseekV41 {
     type Contexts = DeepseekV41State;
 
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
-        layers::quantization::Quantization::check_own(checkpoint, "DeepSeek-V4.1")?;
         let config: Config = checkpoint.config()?;
         let weights = checkpoint.weights(DType::Bf16);
         if config.compress_ratios.len() < config.num_hidden_layers {

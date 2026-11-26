@@ -133,8 +133,6 @@ pub fn printed(config: &Config) -> anyhow::Result<String> {
 mod tests {
     use std::time::Duration;
 
-    use proto::config::{PrecisionMode, WeightFormat};
-
     use super::*;
     use crate::config::{
         engine_config, model, refuse_foreign_options, served_model_name, validate,
@@ -159,7 +157,6 @@ mod tests {
     fn options_read_by_their_types() {
         let (config, _) = parse(&package(
             "[video_config]\ntext_capacities = [1024, 10240]\nsizes = [\"1344x768\"]\n\
-             [quantization]\nmode = \"balanced\"\nmodules = { video_vae = \"bf16\" }\n\
              [moe_config]\nexpert_parallel = true\n\
              [server_config]\nrequest_timeout = \"2m\"\n\
              [admin_config]\nhost = \"0.0.0.0\"\n",
@@ -173,11 +170,6 @@ mod tests {
             Some(vec![1024, 10240])
         );
         assert_eq!(config.video_config.sizes, Some(vec!["1344x768".to_owned()]));
-        assert_eq!(config.quantization.mode, Some(PrecisionMode::Balanced));
-        assert_eq!(
-            config.quantization.modules,
-            [("video_vae".to_owned(), WeightFormat::Bf16)].into()
-        );
         assert!(config.moe_config.expert_parallel);
         assert_eq!(
             config.server_config.request_timeout,
@@ -238,11 +230,6 @@ mod tests {
             ),
             ("max_running_requests = 0\n", "max_running_requests"),
             ("max_batch = 4\n", "max_batch"),
-            ("[quantization]\nmode = \"fastest\"\n", "quantization.mode"),
-            (
-                "[quantization.modules]\nmlp = \"int4\"\n",
-                "quantization.modules.mlp",
-            ),
             ("host_identity = \"host-0\"\n", "host_identity"),
             ("model = \n", "parsing the options"),
         ] {
@@ -298,8 +285,7 @@ mod tests {
         let (config, _) = parse(&package(
             "served_model_name = \"served\"\nhosts = [\"host-0\", \"host-1\"]\n\
              tensor_parallel_size = 2\ndata_parallel_size = 2\nmax_model_len = 4096\n\
-             mem_fraction_static = 0.5\n\
-             [quantization]\nmode = \"quality\"\nmodules = { mlp = \"bf16\" }\n",
+             mem_fraction_static = 0.5\n",
         ))
         .unwrap();
         let text = printed(&config).unwrap();
@@ -515,25 +501,16 @@ mod tests {
         assert!(unstated.is_err());
     }
 
-    /// The precision policy, expert parallelism, prefix caching and the scheduler budgets reach
-    /// the engine configuration as stated, and unstated budgets stay unstated for the engine to
-    /// default.
+    /// Expert parallelism, prefix caching and the scheduler budgets reach the engine
+    /// configuration as stated, and unstated budgets stay unstated for the engine to default.
     #[test]
     fn grouped_options_reach_the_engine() {
         let (_, engine) = lowered(&package(
-            "[quantization]\nmode = \"performance\"\n\
-             [moe_config]\nexpert_parallel = true\n\
+            "[moe_config]\nexpert_parallel = true\n\
              [kv_cache_config]\nprefix_caching = false\n\
              [scheduler_config]\nchunked_prefill_size = 512\n",
         ))
         .unwrap();
-        assert_eq!(
-            engine.model.quantization,
-            proto::config::Quantization {
-                mode: Some(PrecisionMode::Performance),
-                modules: Default::default(),
-            }
-        );
         assert!(engine.moe.expert_parallel);
         assert!(!engine.kv_cache.prefix_caching);
         assert_eq!(

@@ -88,7 +88,6 @@ fn scoped_options() -> impl Iterator<Item = (&'static str, Scope)> {
         lora_dir: Of(Kind::Video),
         dtype: Every,
         load_format: Every,
-        quantization: Every,
         mm_processor_kwargs: Every,
         package: Every,
         builtins: Every,
@@ -249,12 +248,6 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[reload(epoch)]
     pub load_format: Option<String>,
-    /// Precision policy: a `mode` and representations selected by module
-    /// under `modules`, which the model family interprets and refuses when
-    /// it does not serve them; empty selects the checkpoint's own
-    /// quantization.
-    #[reload(epoch)]
-    pub quantization: proto::config::Quantization,
     /// Options of the model's multimodal processor; the processor refuses
     /// one it does not take.
     #[reload(daemon)]
@@ -416,7 +409,6 @@ impl Default for Config {
             lora_dir: None,
             dtype: ModelDtype::BFloat16,
             load_format: None,
-            quantization: proto::config::Quantization::default(),
             mm_processor_kwargs: serde_json::Map::new(),
             package: None,
             builtins: None,
@@ -622,7 +614,6 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
                 .map(str::to_owned),
             max_model_len: config.max_model_len.map_or(0, NonZeroU32::get),
             dtype: config.dtype,
-            quantization: config.quantization.clone(),
             generation_limits: Default::default(),
             bos: 0,
             eos: Vec::new(),

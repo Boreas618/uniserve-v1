@@ -327,7 +327,6 @@ pub(crate) struct ShapeSummary {
 pub(crate) struct ShapeHost {
     checkpoint: Arc<nn::Checkpoint>,
     load_format: String,
-    quantization: evoserve::options::Quantization,
     drafts: u32,
     /// The conditional acceptance rate of each draft depth under synthetic rejection sampling,
     /// empty under the standard method (`Checkpoint::acceptance`).
@@ -363,7 +362,6 @@ impl ShapeHost {
         Self {
             checkpoint,
             load_format: "safetensors".to_owned(),
-            quantization: evoserve::options::Quantization::default(),
             drafts: 0,
             acceptance_rates: Vec::new(),
             paged: Paged::new(),
@@ -399,15 +397,6 @@ impl ShapeHost {
     /// Sets the deployment weight load format (`"safetensors"` or `"dummy"`).
     pub(crate) fn with_format(mut self, format: impl Into<String>) -> Self {
         self.load_format = format.into();
-        self
-    }
-
-    /// Sets the deployment quantization policy (`model_config.quantization`).
-    pub(crate) fn with_quantization(
-        mut self,
-        quantization: evoserve::options::Quantization,
-    ) -> Self {
-        self.quantization = quantization;
         self
     }
 
@@ -964,9 +953,8 @@ impl InterfaceBackend for ShapeCheckpointBackend {
                 reply(host.checkpoint_mesh(component))
             }
             5 => ok_reply(&host.load_format),
-            6 => ok_reply(&host.quantization),
-            7 => ok_reply(&host.drafts),
-            8 => ok_reply(&host.acceptance_rates),
+            6 => ok_reply(&host.drafts),
+            7 => ok_reply(&host.acceptance_rates),
             other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }

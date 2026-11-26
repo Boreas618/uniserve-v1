@@ -511,7 +511,6 @@ impl ModelRunner {
             &loader,
             &crate::probes::module_functions(builtins, package),
             load_format,
-            &self.engine_config().model.quantization,
             (drafts, &acceptance_rates),
         )?)
     }

@@ -20,7 +20,6 @@ use super::values;
 use super::worker_group::{WorkerGroupConfig, WorkerGroupRole};
 use crate::request::wire::Predecessor;
 use crate::request::{PrefixCacheDtype, StandbyStorage};
-use evoserve::options::Quantization;
 
 /// Declarative scheduling options (`scheduler_config`) stated in a package's configuration.
 ///
@@ -366,9 +365,6 @@ pub struct ModelConfig {
     pub max_model_len: u32,
     /// Element type of parameters and activations.
     pub dtype: crate::request::ModelDtype,
-    /// The precision policy (`quantization`), which the model family interprets when it reads
-    /// the checkpoint; empty serves the checkpoint's own representation.
-    pub quantization: Quantization,
     /// The model's generation requirements, which the engine intersects with its workers'
     /// capacities. The rest of the fields below are read from the checkpoint as well: they keep
     /// their defaults until the leader, and then the engine process, read it.
@@ -1166,7 +1162,6 @@ mod tests {
                 lora_path: None,
                 max_model_len: 4096,
                 dtype: crate::request::ModelDtype::BFloat16,
-                quantization: Quantization::default(),
                 generation_limits: crate::request::GenerationLimits::default(),
                 bos: 1,
                 eos: vec![2],

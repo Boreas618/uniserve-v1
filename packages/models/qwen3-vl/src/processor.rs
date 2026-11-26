@@ -1117,10 +1117,6 @@ mod tests {
             "safetensors".to_owned()
         }
 
-        fn quantization(&self) -> evoserve::options::Quantization {
-            evoserve::options::Quantization::default()
-        }
-
         fn drafts(&self) -> u32 {
             0
         }

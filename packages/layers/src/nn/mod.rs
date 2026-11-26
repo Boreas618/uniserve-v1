@@ -17,4 +17,4 @@ pub use hyper::*;
 pub use layers::*;
 pub use moe::*;
 pub use ngram::*;
-pub use quantized::{Input, Share, Weight};
+pub use quantized::{Share, Weight};
