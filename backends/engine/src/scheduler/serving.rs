@@ -1895,6 +1895,12 @@ impl Scheduler {
                 });
                 self.block_event(BlockEvent::Settled { key: key.0 });
             }
+            // A store under way copies the block from its device pages, which the pool keeps
+            // until the copy ends: the eviction waits for it.
+            if self.storing.iter().any(|store| store.digest().0 == key.0) {
+                self.behind_stores.push(key);
+                return;
+            }
             self.pair
                 .submit(runtime::Request::Evict { keys: vec![key] });
         }
@@ -2498,6 +2504,16 @@ impl Scheduler {
             {
                 *demoted += 1;
             }
+        }
+        // The reclaimed blocks whose stores ended give their device pages back now.
+        let storing = &self.storing;
+        let (waiting, ended): (Vec<storage::Key>, Vec<storage::Key>) =
+            std::mem::take(&mut self.behind_stores)
+                .into_iter()
+                .partition(|key| storing.iter().any(|store| store.digest().0 == key.0));
+        self.behind_stores = waiting;
+        if !ended.is_empty() {
+            self.pair.submit(runtime::Request::Evict { keys: ended });
         }
         self.perform();
         self.reply_to_demote();
