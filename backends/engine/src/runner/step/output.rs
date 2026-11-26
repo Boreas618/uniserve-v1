@@ -19,8 +19,7 @@
 //! | whether each logits row's position stands (`evoserve::model::Outputs::commit`, every one where the function states none) | U32 `[logits]` | always |
 //! | each row's write refusal (`prepare_inputs`) | U32 `[rows]` | always |
 //!
-//! The join bucket of an expert union returns no output. A paired forward returns the same
-//! entries, its committed positions zero: it commits nothing.
+//! The join bucket of an expert union returns no output.
 //!
 //! ## The completion
 //!

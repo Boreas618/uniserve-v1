@@ -49,7 +49,6 @@
 //! | [`Column::NextContext`] | U32 `[R, w]` | where the `w` token ids its slot's next row continues from lie in the id history | the row's own context |
 //! | [`Column::StateBlocks`] | U32 `[R]` | each state row's live block, its first unit (`nn::TokenBatch::state_blocks`) | [`NO_SLOT`] |
 //! | [`Column::TokenBlocks`] | U32 `[T]` | in a bucket of a stride above one, the block that keeps the state after each token (`nn::TokenBatch::token_blocks`) | [`NO_SLOT`] |
-//! | [`Column::LiveFrames`], [`Column::AdvancedFrames`] | U32 `[R, K]` | in a paired forward, the frames of each state row's live block and of the block the forward advances in its place, which it copies the live block into first | [`NO_SLOT`] |
 //! | [`Column::Progress`] | U32 `[R, 8]` | each row's `prepare_inputs` row: its slot row, first token, tokens, extent, staged draw/cache positions, and state checkpoint policy ([`progress_row`]) | the padding row, no token |
 //! | [`Column::Seeds`] | U32 `[R, 2]` | each row's random stream, its key's low and high words | `0` |
 //! | [`Column::StagedIds`] | U32 `[T]` | the ids the host stages, a prompt's; [`NOT_STAGED`] for a token its slot's progress supplies | [`NOT_STAGED`] |
@@ -124,19 +123,6 @@
 //! commit writes nothing for it. The query offsets end at the batch's own tokens, so padding
 //! lies inside no row's span and the batch's live token count is what bounds an operator over
 //! the token axis.
-//!
-//! ## A paired forward
-//!
-//! A paired forward computes a served batch again beside the kernels of another generation,
-//! and must write nothing a serving request reads. Its rows share one scratch page set, which
-//! hands them its pages in row order, each row the pages of the context it reads
-//! ([`scratch_spans`]); a batch whose rows need more pages than the set holds is paired on its
-//! leading calls that the set holds together (`Scratch::calls`). Its columns are the batch's with two differences ([`fill`] of a paired forward):
-//! the staged tokens write their rows' scratch pages ([`scratch_column`]), and each row gathers
-//! the row of the set's page table that begins at its first page, which a row continued from
-//! the device places its tokens through. The forward commits nothing (`StepRunner::forward`).
-
-use std::ops::Range;
 
 use crate::batch::{Columns, Row, Rows};
 use nn::NO_SLOT;
@@ -171,8 +157,6 @@ pub(crate) enum Column {
     NextContext,
     StateBlocks,
     TokenBlocks,
-    LiveFrames,
-    AdvancedFrames,
     Progress,
     Seeds,
     StagedIds,
@@ -199,12 +183,11 @@ impl Column {
     }
 
     /// The elements of the column in a layout of `rows` rows, `logits` logits rows and `tokens`
-    /// tokens, for a model that reads `history` ids before each token and state blocks whose
-    /// fields span at most `frames` frames.
+    /// tokens, for a model that reads `history` ids before each token.
     const fn elements(
         self,
         (rows, logits, tokens): (usize, usize, usize),
-        (history, frames): (usize, usize),
+        history: usize,
     ) -> usize {
         match self {
             Self::Positions
@@ -219,7 +202,6 @@ impl Column {
             Self::Sampled => rows * SAMPLED_FIELDS,
             Self::NextContext => rows * history,
             Self::LiveTokens => 1,
-            Self::LiveFrames | Self::AdvancedFrames => rows * frames,
             Self::Progress => rows * PROGRESS_FIELDS,
             Self::Seeds => rows * 2,
             _ => rows,
@@ -246,9 +228,6 @@ pub(crate) struct Layout {
     /// The ids before a token the model reads (`nn::family::TokenHistory::width`); zero for a
     /// model that reads no token ids.
     history: usize,
-    /// The most frames one state of a field spans (`StepConfig::state_frames`); zero for a
-    /// model that keeps no recurrent state.
-    frames: usize,
     /// Each column's offset in the block, by the column's discriminant.
     offsets: [u64; Column::COUNT],
     /// The bytes of the block.
@@ -257,12 +236,12 @@ pub(crate) struct Layout {
 
 impl Layout {
     /// The layout of columns of `rows` rows, `logits` logits rows and `tokens` tokens, for slots
-    /// whose next step holds at most `width` tokens, a model that reads `history` ids before each
-    /// token, and state fields of at most `frames` frames.
+    /// whose next step holds at most `width` tokens, and a model that reads `history` ids before
+    /// each token.
     pub(crate) fn new(
         (rows, logits, tokens): (usize, usize, usize),
         width: usize,
-        (history, frames): (usize, usize),
+        history: usize,
     ) -> Self {
         let mut offsets = [0; Column::COUNT];
         let mut bytes = 0_u64;
@@ -270,7 +249,7 @@ impl Layout {
         for (offset, column) in offsets.iter_mut().zip(Column::iter()) {
             *offset = bytes;
 
-            let elements = column.elements((rows, logits, tokens), (history, frames)) as u64;
+            let elements = column.elements((rows, logits, tokens), history) as u64;
             bytes += (elements * column.element()).next_multiple_of(ALIGNMENT);
         }
 
@@ -280,14 +259,13 @@ impl Layout {
             tokens,
             width,
             history,
-            frames,
             offsets,
             bytes,
         }
     }
 
     /// The layout that holds every bucket of `buckets`, for a model that reads `history` ids
-    /// before each token and state fields of at most `frames` frames: its width is the widest
+    /// before each token: its width is the widest
     /// stride among them ([`Bucket::stride`]).
     ///
     /// # Errors
@@ -295,7 +273,7 @@ impl Layout {
     /// [`Error::Invalid`] for an empty set.
     pub(crate) fn of<'a>(
         buckets: impl IntoIterator<Item = &'a Bucket>,
-        (history, frames): (u32, u32),
+        history: u32,
     ) -> Result<Self> {
         let (mut rows, mut logits, mut tokens, mut width) = (0, 0, 0, 1);
         for bucket in buckets {
@@ -310,11 +288,7 @@ impl Layout {
                 "a causal runner with no bucket has no input tensor to lay out".into(),
             ));
         }
-        Ok(Self::new(
-            (rows, logits, tokens),
-            width,
-            (history as usize, frames as usize),
-        ))
+        Ok(Self::new((rows, logits, tokens), width, history as usize))
     }
 
     /// The tokens a token column holds.
@@ -339,11 +313,6 @@ impl Layout {
         self.logits
     }
 
-    /// The rows a row column holds: the most rows of any bucket the layout holds.
-    pub(crate) const fn rows(&self) -> usize {
-        self.rows
-    }
-
     /// The bytes of the input block.
     pub(crate) const fn bytes(&self) -> u64 {
         self.bytes
@@ -361,10 +330,7 @@ impl Layout {
 
     /// The bytes `column` holds in the block.
     const fn capacity(&self, column: Column) -> usize {
-        let elements = column.elements(
-            (self.rows, self.logits, self.tokens),
-            (self.history, self.frames),
-        );
+        let elements = column.elements((self.rows, self.logits, self.tokens), self.history);
         elements * column.element() as usize
     }
 
@@ -415,71 +381,6 @@ impl Layout {
         block[start..start + source.len()].copy_from_slice(source);
         Ok(())
     }
-}
-
-/// Moves the step of `bucket` laid out in `block` from the slot rows of a runner of `slots`
-/// request slots onto the rows of a snapshot of slot state of `snapshot` slots
-/// (`Slots::snapshot`): row `r` of the bucket that continues a slot reads the snapshot's row `r`,
-/// and a row on no slot the snapshot's padding row, row `snapshot`. Every column that names a
-/// slot row is rewritten so: each row's slot row ([`Column::SlotRows`]), its `prepare_inputs` row
-/// ([`Column::Progress`]) and each logits row's sampling slot ([`Column::Slots`]). The page
-/// tables' rows ([`Column::TableRows`]) of a paired forward are its scratch set's and stay.
-///
-/// Returns, for each row on a slot, its slot row in the runner's tables and its row in the
-/// snapshot: the rows the snapshot copies ([`Slots::copy_rows`]).
-///
-/// # Errors
-///
-/// A block that holds no such step, a row past the snapshot's rows, or a logits row on a slot no
-/// row of the bucket continues.
-pub(crate) fn compact_slots(
-    layout: &Layout,
-    block: &mut [u8],
-    bucket: &Bucket,
-    (slots, snapshot): (u32, u32),
-) -> Result<Vec<(u32, u32)>> {
-    let rows = bucket.rows as usize;
-    if rows > snapshot as usize {
-        return Err(Error::Invalid(format!(
-            "a step of {rows} rows over a snapshot of slot state of {snapshot} rows"
-        )));
-    }
-
-    let mut moved = Vec::with_capacity(rows);
-    let mut row_of = std::collections::HashMap::with_capacity(rows);
-    let slot_rows = layout.slice_mut::<u32>(block, Column::SlotRows, rows)?;
-    for (row, slot) in slot_rows.iter_mut().enumerate() {
-        if *slot == slots {
-            *slot = snapshot;
-            continue;
-        }
-        moved.push((*slot, row as u32));
-        row_of.insert(*slot, row as u32);
-        *slot = row as u32;
-    }
-
-    let progress = layout.slice_mut::<u32>(block, Column::Progress, rows * PROGRESS_FIELDS)?;
-    for fields in progress.as_chunks_mut::<PROGRESS_FIELDS>().0 {
-        fields[0] = match fields[0] {
-            slot if slot == slots => snapshot,
-            slot => *row_of.get(&slot).ok_or_else(|| {
-                Error::Invariant(format!(
-                    "a row continues slot row {slot}, which no row holds"
-                ))
-            })?,
-        };
-    }
-
-    let logits = bucket.logits() as usize;
-    let sampler = layout.slice_mut::<u32>(block, Column::Slots, logits)?;
-    for slot in sampler.iter_mut().filter(|slot| **slot != NO_SLOT) {
-        *slot = *row_of.get(slot).ok_or_else(|| {
-            Error::Invariant(format!(
-                "a logits row samples on slot row {slot}, which no row of the step continues"
-            ))
-        })?;
-    }
-    Ok(moved)
 }
 
 /// The unsigned index a kernel reads for the scheduler's `value`: `value` itself, or `none` for
@@ -732,11 +633,9 @@ pub(crate) fn without_writes(columns: &Columns, refused: &[Refusal]) -> Result<C
 ///
 /// `slots` is the runner's request slots, whose count is also the padding row of the pooled
 /// page tables and of the slot state; `vocabulary` is the width of a logit row. `mapping` is
-/// the cache slot each of the batch's tokens writes: [`slot_mapping`] for a serving step,
-/// [`scratch_column`] for a paired forward, and empty for a step that writes none; the
-/// bucket's tokens past it write nothing, and a strided bucket's rows place their tokens on the
-/// device. `scratch` is the scratch pages each row of a paired forward takes
-/// ([`scratch_spans`]), and `None` for every other step.
+/// the cache slot each of the batch's tokens writes: [`slot_mapping`] for a serving step, and
+/// empty for a step that writes none; the bucket's tokens past it write nothing, and a strided
+/// bucket's rows place their tokens on the device.
 ///
 /// # Errors
 ///
@@ -756,7 +655,6 @@ pub(crate) fn fill(
     columns: &Columns,
     bucket: &Bucket,
     mapping: &[u32],
-    scratch: Option<&[Range<u32>]>,
     block: &mut [u8],
 ) -> Result<Vec<u32>> {
     let rows = &columns.rows;
@@ -913,19 +811,9 @@ pub(crate) fn fill(
         }
     }
 
-    // A serving row's pages are its slot's row of the pooled tables. A paired forward's row
-    // gathers the row of the scratch set's table that begins at its first page.
+    // A row's pages are its slot's row of the pooled tables.
     layout.put(block, Column::SlotRows, &slot_rows)?;
-    match scratch {
-        Some(spans) => {
-            let first = layout.slice_mut::<u32>(block, Column::TableRows, bucket_rows)?;
-            first.fill(0);
-            for (row, span) in first.iter_mut().zip(spans) {
-                *row = if span.is_empty() { 0 } else { span.start };
-            }
-        }
-        None => layout.put(block, Column::TableRows, &slot_rows)?,
-    }
+    layout.put(block, Column::TableRows, &slot_rows)?;
 
     // ---- Progress rows (`prepare_inputs`) and what the commit reads of them ----
 
@@ -954,12 +842,12 @@ pub(crate) fn fill(
                 (0, false) => Some((0, 0)),
                 _ => None,
             };
-            let (state_flags, state_interval) = match (ours, scratch) {
-                (true, None) => (
+            let (state_flags, state_interval) = match ours {
+                true => (
                     u32::from(columns.state_flags.get(row).copied().unwrap_or(0)),
                     columns.state_interval,
                 ),
-                _ => (0, 0),
+                false => (0, 0),
             };
             progress.extend(progress_row(
                 slot_rows[row],
@@ -1127,15 +1015,6 @@ fn block_of(tables: &BlockTables, slot: u32, class: u8, position: u32) -> Option
     Some((first, tables.writable(slot, class, position)))
 }
 
-/// The frames of a block from its first unit `first`: `first` and the `frames − 1` units after
-/// it, or [`NO_SLOT`] each for a row that names no block.
-fn frames_of(first: u32, frames: usize) -> impl Iterator<Item = u32> {
-    (0..frames as u32).map(move |frame| match first {
-        NO_SLOT => NO_SLOT,
-        first => first + frame,
-    })
-}
-
 /// Writes into `block` the state columns of the batch `columns`, a token batch of a model that
 /// keeps a recurrent state, padded to `bucket` (module documentation, state blocks): each state
 /// row's live block from the request's table of the state group, class `class` of the rank's
@@ -1197,75 +1076,6 @@ pub(crate) fn fill_state(
         layout.put(block, Column::TokenBlocks, &token_blocks)?;
     }
     Ok(())
-}
-
-/// Writes into `block` the state columns of a paired forward of `columns`
-/// (`crate::runner::step`, paired forwards), over those [`fill_state`] wrote: each state row
-/// advances its state in `blocks`' entry for it, a block of the scratch page set
-/// ([`Column::StateBlocks`]), which the forward copies the row's live block of the cache into
-/// first ([`Column::LiveFrames`] of the cache's views, [`Column::AdvancedFrames`] of the set's).
-/// It keeps no checkpoint and, in a bucket of a stride above one, no state after each token, so
-/// no block a serving request reads is written.
-///
-/// A row that names no request slot owns no live block: it advances its scratch block in place
-/// from the state the forwards before it left there, which a row that begins its context reads
-/// none of, and nothing is copied into it.
-///
-/// # Errors
-///
-/// A row whose request slot holds no live block in its table of the state group, class `class`
-/// of `tables`, or a bucket of more state rows than `blocks` names.
-pub(crate) fn scratch_state(
-    layout: &Layout,
-    tables: &BlockTables,
-    (class, frames): (u8, usize),
-    columns: &Columns,
-    (bucket, blocks): (&Bucket, &[u32]),
-    block: &mut [u8],
-) -> Result<()> {
-    let bucket_rows = bucket.rows as usize;
-    if bucket_rows > blocks.len() {
-        return Err(Error::Invalid(format!(
-            "a paired forward of {bucket_rows} state rows over a scratch set of {} state blocks",
-            blocks.len()
-        )));
-    }
-
-    // `state` is the block each row's kernels advance; `live` and `advanced` are the copy that
-    // brings a serving row's live state into it before the forward.
-    let mut state = vec![NO_SLOT; bucket_rows];
-    let mut live = vec![NO_SLOT; bucket_rows];
-    let mut advanced = vec![NO_SLOT; bucket_rows];
-    for row in 0..columns.rows.rows().min(bucket_rows) {
-        state[row] = blocks[row];
-        let Some(Ok(slot)) = columns.slots.get(row).copied().map(u32::try_from) else {
-            continue;
-        };
-        let Some((first, _)) = block_of(tables, slot, class, crate::batch::cache::LIVE) else {
-            return Err(Error::Invalid(format!(
-                "request slot {slot} holds no live block in its state table"
-            )));
-        };
-        live[row] = first;
-        advanced[row] = blocks[row];
-    }
-
-    let flat = |blocks: &[u32]| -> Vec<u32> {
-        blocks
-            .iter()
-            .flat_map(|&first| frames_of(first, frames))
-            .collect()
-    };
-    layout.put(block, Column::StateBlocks, &state)?;
-    if bucket.stride() > 1 {
-        layout.put(
-            block,
-            Column::TokenBlocks,
-            &vec![NO_SLOT; bucket.tokens as usize],
-        )?;
-    }
-    layout.put(block, Column::LiveFrames, &flat(&live))?;
-    layout.put(block, Column::AdvancedFrames, &flat(&advanced))
 }
 
 /// Writes into `block` the state columns of an idle step of `bucket` (a capture's, a
@@ -1337,185 +1147,6 @@ pub(crate) fn idle(bucket: &Bucket, page_size: u32, max_kv_len: u32) -> Columns 
     }
 }
 
-/// The pages of the scratch page set each row of a paired forward of `rows` takes, as ranges of
-/// the set's numbering, for pages of `page_size` tokens (module documentation, a paired
-/// forward).
-///
-/// The set hands its pages to the rows in order: row `r` takes `ceil(reach / page_size)` pages
-/// from the first page row `r − 1` left, where `reach` is the context the row reads, its keys
-/// (`seq_lens`), or the position after the last token it writes when that lies further, and
-/// `ahead` positions more for a model whose step writes a context past its last position
-/// (`evoserve::context::Context::ahead`). A row that reads and writes nothing takes no page. The
-/// end of the last range is the pages the rows take together, which a set of fewer pages cannot
-/// hold.
-///
-/// # Errors
-///
-/// [`Error::Invariant`] for a page size of zero, or offsets, lengths and cache positions that
-/// describe different rows or token counts; [`Error::Invalid`] for a negative length or offset,
-/// or rows that take more pages than a page number holds.
-pub(crate) fn scratch_spans(rows: &Rows, page_size: u32, ahead: u32) -> Result<Vec<Range<u32>>> {
-    if page_size == 0 {
-        return Err(Error::Invariant(
-            "a scratch page set needs a page size above zero".into(),
-        ));
-    }
-
-    let offsets = &rows.query_offsets;
-    let tokens = rows.cache_positions.len();
-    let closes = offsets
-        .last()
-        .is_some_and(|end| usize::try_from(*end).is_ok_and(|end| end == tokens));
-    if offsets.len() != rows.seq_lens.len() + 1 || !closes {
-        return Err(Error::Invariant(
-            "the batch's offsets, lengths and cache positions describe different rows or token \
-             counts"
-                .into(),
-        ));
-    }
-
-    let mut spans = Vec::with_capacity(rows.seq_lens.len());
-    let mut next = 0_u32;
-    for (row, (keys, span)) in rows.seq_lens.iter().zip(offsets.windows(2)).enumerate() {
-        let start = count("query offset", span[0])? as usize;
-        let end = count("query offset", span[1])? as usize;
-        let positions = rows.cache_positions.get(start..end).ok_or_else(|| {
-            Error::Invariant(format!(
-                "row {row}'s packed query offsets are {start}..{end}"
-            ))
-        })?;
-
-        // A token the row does not write states a negative position. A position is an `i32`,
-        // so the one after it is a `u32`.
-        let written = positions
-            .iter()
-            .filter_map(|position| u32::try_from(*position).ok())
-            .map(|position| position + 1)
-            .max()
-            .unwrap_or(0);
-        let reach = match count("sequence length", *keys)?.max(written) {
-            0 => 0,
-            reach => reach.saturating_add(ahead),
-        };
-
-        let end = next.checked_add(reach.div_ceil(page_size)).ok_or_else(|| {
-            Error::Invalid(format!(
-                "row {row} takes scratch pages past the {} a page number holds",
-                u32::MAX
-            ))
-        })?;
-        spans.push(next..end);
-        next = end;
-    }
-    Ok(spans)
-}
-
-/// The cache slots a paired forward writes for a batch whose rows take the scratch pages
-/// `spans` ([`scratch_spans`]): the batch's own tokens, as `[tokens]` U32.
-///
-/// A slot is flat over one plane's pages, `page · page_size + offset`, so token `t` of row `r`
-/// at cache position `p` writes `(spans[r].start + p / page_size) · page_size + p % page_size`:
-/// a slot of the row's own scratch pages, and never one a serving request reads. A token the
-/// batch does not write (a negative cache position) writes nothing here either and holds
-/// [`NO_SLOT`].
-///
-/// `cache_positions` is the batch's `[tokens]` column and `query_offsets` its `[rows + 1]`
-/// packed offsets.
-///
-/// # Errors
-///
-/// [`Error::Invariant`] for a page size of zero, spans of other rows than the offsets', columns
-/// that describe different token counts, or a token whose position lies past its row's pages;
-/// [`Error::Invalid`] for a slot past those a cache column addresses.
-pub(crate) fn scratch_slot_mapping(
-    cache_positions: &[i32],
-    query_offsets: &[i32],
-    spans: &[Range<u32>],
-    page_size: u32,
-) -> Result<Vec<u32>> {
-    let tokens = cache_positions.len();
-    let closes = query_offsets
-        .last()
-        .is_some_and(|end| usize::try_from(*end).is_ok_and(|end| end == tokens));
-    if page_size == 0 || query_offsets.len() != spans.len() + 1 || !closes {
-        return Err(Error::Invariant(
-            "a paired forward's scratch pages, offsets and cache positions describe different \
-             rows or token counts"
-                .into(),
-        ));
-    }
-
-    let mut mapping = vec![NO_SLOT; tokens];
-    for (row, (span, offsets)) in spans.iter().zip(query_offsets.windows(2)).enumerate() {
-        let (start, end) = (offsets[0], offsets[1]);
-        if start < 0 || end < start {
-            return Err(Error::Invariant(format!(
-                "row {row}'s packed query offsets are {start}..{end}"
-            )));
-        }
-
-        for token in start as usize..end as usize {
-            let Ok(position) = u32::try_from(cache_positions[token]) else {
-                continue;
-            };
-            let (page, offset) = (position / page_size, position % page_size);
-            if page >= span.len() as u32 {
-                return Err(Error::Invariant(format!(
-                    "row {row} writes position {position}, which needs page {page} of the {} \
-                     scratch pages it takes",
-                    span.len()
-                )));
-            }
-
-            let slot = u64::from(span.start + page) * u64::from(page_size) + u64::from(offset);
-            mapping[token] = u32::try_from(slot)
-                .ok()
-                .filter(|slot| *slot != NO_SLOT)
-                .ok_or_else(|| {
-                    Error::Invalid(format!(
-                        "a scratch slot of {slot} is outside the slots a cache column addresses"
-                    ))
-                })?;
-        }
-    }
-    Ok(mapping)
-}
-
-/// The scratch slot column of a paired forward over a bucket of `tokens` tokens: the batch's
-/// scratch slots ([`scratch_slot_mapping`]), then [`NO_SLOT`] for every token the batch does
-/// not hold.
-///
-/// A forward addresses the whole column, so every token of the bucket states a value: a token
-/// past the batch's own names no page, where a value an earlier batch left would send the
-/// paired forward's writes into a page a serving request reads.
-///
-/// # Errors
-///
-/// As [`scratch_slot_mapping`], or [`Error::Invariant`] for a batch of more tokens than the
-/// bucket.
-pub(crate) fn scratch_column(
-    cache_positions: &[i32],
-    query_offsets: &[i32],
-    tokens: usize,
-    spans: &[Range<u32>],
-    page_size: u32,
-) -> Result<Vec<u32>> {
-    if cache_positions.len() > tokens {
-        return Err(Error::Invariant(format!(
-            "a batch of {} tokens in a bucket of {tokens}",
-            cache_positions.len()
-        )));
-    }
-
-    let mut mapping = if cache_positions.is_empty() {
-        Vec::new()
-    } else {
-        scratch_slot_mapping(cache_positions, query_offsets, spans, page_size)?
-    };
-    mapping.resize(tokens, NO_SLOT);
-    Ok(mapping)
-}
-
 /// The frames of `view`, a field's view of the pool, that one state of `field` spans.
 pub(crate) fn field_frames(view: &Tensor, field: &crate::memory::context::StateField) -> usize {
     let elements: usize = field.dims.iter().product();
@@ -1551,10 +1182,6 @@ mod tests {
     use super::*;
     use crate::batch::philox::DrawAddress;
     use std::borrow::Cow;
-    use storage::runtime::GroupId;
-
-    /// The frames each state field spans in these tests.
-    const FRAMES: usize = 2;
 
     /// A call of `function` on `slot` owning row `row`.
     fn call(function: &'static str, slot: u32, row: u32) -> Row {
@@ -1604,72 +1231,6 @@ mod tests {
             .to_vec()
     }
 
-    /// A detached paired forward's rows read a snapshot of slot state in the batch's row order:
-    /// row `r` on a slot reads the snapshot's row `r` wherever its slot's row lies in the
-    /// runner's tables, a row on no slot reads the snapshot's padding row, every column that
-    /// names a slot row says so, and each copied row is stated with its row in the runner's
-    /// tables.
-    #[test]
-    fn a_detached_forward_reads_its_rows_slot_state_from_the_snapshot_in_row_order() {
-        let bucket = Bucket::decode(4, false);
-        let layout = Layout::of([&bucket], (0, 0)).unwrap();
-        let mut block = vec![0xff; layout.bytes() as usize];
-        let mut columns = progress(&[1, 1, 1]);
-        // The rows continue slots 7, 2 and 5 of a runner of 8 slots.
-        columns.slots = vec![7, 2, 5];
-        fill(&layout, 8, 128, &columns, &bucket, &[], None, &mut block).unwrap();
-
-        let moved = compact_slots(&layout, &mut block, &bucket, (8, 4)).unwrap();
-
-        assert_eq!(moved, [(6, 0), (1, 1), (4, 2)]);
-        assert_eq!(read(&layout, &mut block, Column::SlotRows, 4), [0, 1, 2, 4]);
-        let laid = read(&layout, &mut block, Column::Progress, 4 * PROGRESS_FIELDS);
-        let slots: Vec<u32> = laid
-            .chunks_exact(PROGRESS_FIELDS)
-            .map(|row| row[0])
-            .collect();
-        assert_eq!(slots, [0, 1, 2, 4]);
-        assert_eq!(
-            read(&layout, &mut block, Column::Slots, 4),
-            [0, 1, 2, NO_SLOT]
-        );
-
-        // A step of more rows than the snapshot holds is refused.
-        assert!(compact_slots(&layout, &mut block, &bucket, (8, 2)).is_err());
-    }
-
-    /// A row of a paired forward that names no request slot owns no live block: it advances its
-    /// own block of the scratch set in place, nothing is copied into it, and no checkpoint is
-    /// kept, so its state columns name no block outside the set.
-    #[test]
-    fn a_row_on_no_request_slot_advances_its_scratch_block_and_copies_nothing() {
-        let bucket = Bucket::decode(2, true);
-        let layout = Layout::of([&bucket], (0, FRAMES as u32)).unwrap();
-        let mut block = vec![0xff; layout.bytes() as usize];
-        let tables = BlockTables::new(GroupId(0), &[0], &[(0, 64)]);
-        let mut columns = progress(&[1, 1]);
-        columns.slots = vec![-1, -1];
-
-        scratch_state(
-            &layout,
-            &tables,
-            (1, FRAMES),
-            &columns,
-            (&bucket, &[40, 46]),
-            &mut block,
-        )
-        .unwrap();
-
-        assert_eq!(read(&layout, &mut block, Column::StateBlocks, 2), [40, 46]);
-        for column in [Column::LiveFrames, Column::AdvancedFrames] {
-            assert_eq!(
-                read(&layout, &mut block, column, 2 * FRAMES),
-                [NO_SLOT; 2 * FRAMES],
-                "{column:?}"
-            );
-        }
-    }
-
     /// `Column::Progress` partitions all `0..bucket.tokens` across its rows' `[first, first +
     /// extent)` intervals even when a batch holds fewer rows or fewer tokens than its bucket, so
     /// `prepare_inputs` initializes every padding token past the live tokens: a packed bucket's
@@ -1692,9 +1253,9 @@ mod tests {
             (Bucket::strided("chain", 4, 4, true), progress(&[4, 2])),
         ];
         for (bucket, columns) in cases {
-            let layout = Layout::of([&bucket], (0, 0)).unwrap();
+            let layout = Layout::of([&bucket], 0).unwrap();
             let mut block = vec![0xff; layout.bytes() as usize];
-            fill(&layout, 16, 128, &columns, &bucket, &[], None, &mut block).unwrap();
+            fill(&layout, 16, 128, &columns, &bucket, &[], &mut block).unwrap();
 
             let progress = read(
                 &layout,
@@ -1730,13 +1291,10 @@ mod tests {
     #[test]
     fn a_strided_row_continues_from_the_device_and_every_token_samples() {
         let bucket = Bucket::strided("chain", 4, 4, false);
-        let layout = Layout::of([&bucket], (0, 0)).unwrap();
+        let layout = Layout::of([&bucket], 0).unwrap();
         let mut block = vec![0xff; layout.bytes() as usize];
         let columns = progress(&[4, 2]);
-        fill(
-            &layout, 16, 128, &columns, &bucket, &[7; 6], None, &mut block,
-        )
-        .unwrap();
+        fill(&layout, 16, 128, &columns, &bucket, &[7; 6], &mut block).unwrap();
 
         let laid = read(&layout, &mut block, Column::Progress, 4 * PROGRESS_FIELDS);
         let (rows, _) = laid.as_chunks::<PROGRESS_FIELDS>();
@@ -1780,7 +1338,7 @@ mod tests {
         // A row of more tokens than the stride is refused.
         let mut block = vec![0; layout.bytes() as usize];
         let wide = progress(&[5]);
-        assert!(fill(&layout, 16, 128, &wide, &bucket, &[], None, &mut block).is_err());
+        assert!(fill(&layout, 16, 128, &wide, &bucket, &[], &mut block).is_err());
     }
 
     /// A staged row states the prompt token after its last where its request holds it, and a
@@ -1790,7 +1348,7 @@ mod tests {
     #[test]
     fn a_staged_row_states_the_token_after_it_and_samples_its_last() {
         let bucket = Bucket::prefill(4, 64, crate::batch::StepMode::PREFILL_OUTPUT);
-        let layout = Layout::of([&bucket], (0, 0)).unwrap();
+        let layout = Layout::of([&bucket], 0).unwrap();
         let prefill = |following: Vec<i32>| Columns {
             rows: Rows {
                 calls: (0..2).map(|row| call("prefill", row + 1, row)).collect(),
@@ -1820,7 +1378,6 @@ mod tests {
                 &prefill(following),
                 &bucket,
                 &[NO_SLOT; 4],
-                None,
                 &mut block,
             )
             .unwrap();
@@ -1851,55 +1408,13 @@ mod tests {
         assert_eq!(inert.rows.cache_positions, [9, -1]);
 
         let bucket = Bucket::decode(2, true);
-        let layout = Layout::of([&bucket], (0, 0)).unwrap();
+        let layout = Layout::of([&bucket], 0).unwrap();
         let mut block = vec![0; layout.bytes() as usize];
-        fill(&layout, 16, 128, &inert, &bucket, &[], None, &mut block).unwrap();
+        fill(&layout, 16, 128, &inert, &bucket, &[], &mut block).unwrap();
         let progress = read(&layout, &mut block, Column::Progress, 2 * PROGRESS_FIELDS);
         assert_eq!(
             progress[PROGRESS_FIELDS], 16,
             "the refused row lies on the padding row"
         );
-    }
-
-    /// A paired forward computes the leading calls whose rows' contexts the scratch page set
-    /// holds together: each row takes the pages of the keys it reads and of the positions a step
-    /// writes past its last one, and a call is kept with every row it owns or not at all.
-    #[test]
-    fn a_paired_forward_computes_the_leading_calls_the_scratch_page_set_holds() {
-        let columns = progress(&[1, 1, 1]);
-        let batch = crate::batch::Batch {
-            id: crate::batch::BatchId(1),
-            group: GroupId(0),
-            function: Cow::Borrowed("decode"),
-            kernels: 0,
-            schedule: 0,
-            revision: 0,
-            copy_budget: 0,
-            shape: crate::batch::Shape::decode(3, true),
-            requests: (0..3).map(proto::request::RequestId).collect(),
-            columns,
-            media: Vec::new(),
-            new_slots: Vec::new(),
-        };
-        let scratch = |pages, ahead| crate::runner::step::Scratch {
-            pages,
-            page_size: 16,
-            ahead,
-        };
-
-        // Every row reads 10 keys, one page of 16 tokens.
-        assert_eq!(scratch(3, 0).calls(&batch).unwrap(), 3);
-        assert_eq!(scratch(2, 0).calls(&batch).unwrap(), 2);
-        assert_eq!(scratch(0, 0).calls(&batch).unwrap(), 0);
-        // Seven positions ahead take each row past its first page.
-        assert_eq!(scratch(3, 7).calls(&batch).unwrap(), 1);
-
-        // The first call owns the first two rows: it is kept whole or not at all.
-        let mut owning = batch.clone();
-        owning.requests.pop();
-        owning.columns.rows.calls = vec![call("decode", 1, 0), call("decode", 3, 2)];
-        owning.columns.rows.calls[0].rows = 0..2;
-        assert_eq!(scratch(1, 0).calls(&owning).unwrap(), 0);
-        assert_eq!(scratch(2, 0).calls(&owning).unwrap(), 1);
     }
 }

@@ -3,7 +3,7 @@
 //!
 //! A rank builds its runner twice from the same config. First over a cache that holds no device
 //! (`KvCacheMemory::meta`) and graphs that hold none (`Graphs::meta`): its
-//! profile run, the rank's one profile pass, states the region, shadow region and input bytes the
+//! profile run, the rank's one profile pass, states the region and input bytes the
 //! division sizes the rank's pools by, every kernel the rank launches and each bucket's launch
 //! table. Then over the device's owners, in the region of the graph pool the division mapped, as
 //! the runner the rank's worker serves with, which takes the profile pass's tables
@@ -197,7 +197,7 @@ pub(crate) fn feature_tensors(model: &crate::package::PackageModel) -> [u8; 32] 
 /// forward of a bucket is the same on each instance, so the pass's result does not depend on how
 /// the buckets were dealt. `runner`'s graphs take what the others found
 /// ([`crate::runner::graphs::Graphs::adopt_profiles`]), and the pass's result is returned, which
-/// the rank's serving runner takes. The region, shadow and input bytes the rank's pools are
+/// the rank's serving runner takes. The region and input bytes the rank's pools are
 /// sized by and the kernels its graphs launch are then `runner`'s graphs'.
 ///
 /// # Errors

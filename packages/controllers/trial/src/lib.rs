@@ -3,7 +3,8 @@
 //! Judges both phases of an update against the [`Thresholds`] it was registered with:
 //!
 //! - During [`TrialPhase::Preparing`], compares `comparison.max_relative_diff`, the largest
-//!   relative difference of the paired forwards, against [`Thresholds::compare_tolerance`]. A
+//!   relative difference of a generation's probe-step logits from the serving generation's in
+//!   the engine's resident shadow sandbox, against [`Thresholds::compare_tolerance`]. A
 //!   non-finite difference or a difference beyond the tolerance returns `Some(trial.kept)`,
 //!   telling the base to abandon the update before switching.
 //! - During [`TrialPhase::Trial`], reads the series the base publishes of the trial
@@ -43,7 +44,8 @@ use evoserve::register;
 use evoserve::stats::stats;
 use evoserve::time::{Duration, Instant, secs};
 
-/// Largest relative output difference recorded by paired forwards during preparation.
+/// Largest relative difference of a generation's probe-step logits from the serving generation's,
+/// which the engine's resident shadow sandbox computes during preparation.
 pub const COMPARISON_MAX_RELATIVE_DIFF: &str = "comparison.max_relative_diff";
 
 /// The default [`Thresholds::compare_tolerance`]: 1.6e-2, the relative tolerance
@@ -74,17 +76,16 @@ pub struct Thresholds {
     pub window: Option<Duration>,
     /// Bounds on any series of the deployment, by its name: the most it may add up over the
     /// trial (a counter's increase, a histogram's sum of observations, a gauge's sum of
-    /// readings), a number zero or more, past which the trial rolls back. A probe's metric
-    /// judges an update this way: `departed_tokens_total = 0` rolls back at the first chosen
-    /// token the `agreement` probe finds the update departing from the code it replaces.
+    /// readings), a number zero or more, past which the trial rolls back.
     pub metrics: BTreeMap<String, f64>,
     /// What a target engine lost once an epoch update's switch began makes of the update: the
     /// base rolls the update back at once ([`TargetLost::Rollback`]) or starts the engine again
     /// in its place and lets the trial go on ([`TargetLost::Relaunch`]).
     pub target_lost: TargetLost,
-    /// The largest relative difference, positive, a function a generation changes may show on
-    /// the paired forwards of its preparation against the function it replaces; beyond it, or
-    /// on a difference that is not finite, the preparation is abandoned.
+    /// The largest relative difference, positive, a generation's probe-step logits may show
+    /// against the serving generation's on the same probe steps in the engine's resident shadow
+    /// sandbox (the largest absolute difference over the largest absolute serving logit); beyond
+    /// it, or on a difference that is not finite, the preparation is abandoned.
     pub compare_tolerance: f64,
 }
 

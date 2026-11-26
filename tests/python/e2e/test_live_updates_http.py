@@ -35,20 +35,13 @@ own, so a case states them in the package it starts with.
   recomputes the ones it ran once it wakes, and responds as before.
 - The host tier keeps a prompt's blocks across flushes, devices, cache
   pressure and weight updates.
-- A kernel generation of a deployment that speculates pairs a
-  verification: Qwen3.6, serving as its model package with its
-  multi-token-prediction head speculating, gains the kernel package
-  ``chunked-rms-norm`` while requests run; a paired forward computes a
-  served verification over its requests' own blocks and recurrent state,
-  every changed call by both sides within the update's tolerance, the
-  update commits, and every response holds to its prompt's first by vLLM's
+- A kernel generation of a deployment that keeps a recurrent state is
+  verified in its shadow sandbox, with and without speculation: Qwen3.6,
+  serving as its model package, gains the kernel package
+  ``chunked-rms-norm`` while requests run; the sandbox computes its probe
+  steps with the generation within the update's tolerance, the update
+  commits, and every response holds to its prompt's first by vLLM's
   near-tie rule.
-- A kernel generation of a deployment that keeps a recurrent state and
-  speculates nothing pairs its prompts and decodes: Qwen3.6 without drafts
-  gains the same kernel package while requests run; each paired forward
-  copies its rows' live states into the scratch page set before it advances
-  them there, the generation holds every module its paired forwards launch,
-  and the update commits with every response held to its prompt's first.
 """
 
 from __future__ import annotations
@@ -2022,10 +2015,10 @@ def test_step_options_change_with_no_new_process(deployments: Deployments):
 #: The drafts a verification of the speculating deployment carries at most.
 SPECULATED_DRAFTS = 3
 
-#: The largest relative difference a compared call may show: the documented
-#: default of the built-in trial controller's ``compare_tolerance``, which a
-#: kernel generation case's deployment serves by, so that the case holds each
-#: pair to it.
+#: The largest relative difference a generation's probe-step logits may show:
+#: the documented default of the built-in trial controller's
+#: ``compare_tolerance``, which a kernel generation case's deployment serves
+#: by, so that the case holds the sandbox's difference to it.
 COMPARE_TOLERANCE = 1.6e-2
 
 #: The prompts of a kernel generation case's closed loop, one request in
@@ -2056,28 +2049,12 @@ CHUNKED_MAIN = (
     "}\n"
 )
 
-#: The function the next package's kernel covers.
-CHUNKED_FUNCTION = "add_rms_norm"
-
-#: The engine's line for one compared call of a changed function
-#: (``backends/ops/src/comparison.rs``): the call's key, the side that
-#: computed the reference (the serving module's kernel, ``module``, or the
-#: base's, ``base``), and the call's largest difference relative to the
-#: reference's magnitude.
-COMPARED = re.compile(
-    r"a changed function was computed by both sides on the same inputs"
-    r'.*?\bfunction="?(?P<function>[^"\s]+)"?'
-    r'.*?\breference="?(?P<reference>[^"\s]+)"?'
-    r".*?\bdifference=(?P<difference>\S+)"
-)
-
-#: The engine's line for one paired forward of a served batch
-#: (``backends/engine/src/worker/thread.rs``): the calls it compared and the
-#: shape of the batch it paired, its rows and tokens.
-PAIRED = re.compile(
-    r"a paired forward compared the changed functions with the ones they "
-    r"replace.*?\bcalls=(?P<calls>\d+)"
-    r".*?\bbucket=\S*?(?P<rows>\d+) rows/(?P<tokens>\d+) tokens"
+#: The engine's line for a generation its shadow sandbox verified
+#: (``backends/engine/src/process/mod.rs``): the largest relative difference
+#: of the generation's probe-step logits from the serving generation's.
+VERIFIED = re.compile(
+    r"the shadow sandbox computed the generation's probe steps"
+    r".*?\bmax_relative_diff=(?P<difference>\S+)"
 )
 
 #: The ANSI escapes of a log's colored fields.
@@ -2144,17 +2121,16 @@ class _Loop:
 
 def _kernel_generation(
     deployments: Deployments, repository: Path, name: str, options: Config
-) -> tuple[dict[str, Any], list[dict[str, int]]]:
+) -> dict[str, Any]:
     """Serve Qwen3.6 as its model package with `options` and, while a closed
     loop of greedy requests runs, apply the same package with the kernel
     package ``chunked-rms-norm`` registered beside the model.
 
-    Holds what every such update states: it is a generation and commits, no
+    Holds what every such update states: it is a generation the engine's
+    shadow sandbox verified within the update's tolerance, it commits, no
     request fails, requests keep completing on the new kernel after the
-    commit, every response of a prompt holds to its first by vLLM's near-tie
-    rule, the covered function was computed by both sides against the
-    base's kernel, and every pair lies within the update's tolerance.
-    Returns the update's record and the paired forwards the engine logged.
+    commit, and every response of a prompt holds to its first by vLLM's
+    near-tie rule. Returns the update's record.
     """  # noqa: D205
     serving = {
         "evoserve": {"path": str(packages.package_dir(repository, "evoserve"))},
@@ -2194,14 +2170,10 @@ def _kernel_generation(
         assert server.log_path is not None
         log = ESCAPES.sub("", server.log_path.read_text(errors="replace"))
 
-    pairs = [match.groupdict() for match in COMPARED.finditer(log)]
-    paired = [
-        {key: int(value) for key, value in match.groupdict().items()}
-        for match in PAIRED.finditer(log)
-    ]
-    (deployments.directory / "compared.json").write_text(
+    verified = [match.groupdict() for match in VERIFIED.finditer(log)]
+    (deployments.directory / "verified.json").write_text(
         json.dumps(
-            {"paired": paired, "pairs": pairs, "responses": loop.responses},
+            {"verified": verified, "responses": loop.responses},
             default=sorted,
             indent=1,
         )
@@ -2219,43 +2191,29 @@ def _kernel_generation(
                 responses[0], response, f"{prompt!r} {index}"
             )
 
-    # The covered function was computed by both sides, against the base's
-    # kernel, since the serving module registers none at it; and every pair
-    # the update compared lies within its tolerance.
-    covered = [
-        pair
-        for pair in pairs
-        if pair["function"].split("/")[0] == CHUNKED_FUNCTION
-    ]
-    functions = sorted({pair["function"] for pair in pairs})
-    assert covered, f"no {CHUNKED_FUNCTION} call was compared, only {functions}"
-    assert {pair["reference"] for pair in covered} == {"base"}, covered
-    for pair in pairs:
-        assert float(pair["difference"]) <= COMPARE_TOLERANCE, pair
-
-    return record, paired
+    # The sandbox verified the generation once, within the tolerance.
+    assert len(verified) == 1, verified
+    assert float(verified[0]["difference"]) <= COMPARE_TOLERANCE, verified
+    return record
 
 
 @pytest.mark.model("qwen3.6")
-def test_a_speculating_deployments_kernel_generation_pairs_its_verifications(
+def test_a_speculating_deployments_kernel_generation_is_verified_and_commits(
     deployments: Deployments, repository: Path
 ):
-    """A kernel generation of a deployment that speculates pairs a
-    verification, and the requests go on as they would.
+    """A kernel generation of a deployment that speculates is verified in its
+    shadow sandbox and commits, and the requests go on as they would.
 
     Qwen3.6 serves as its model package with its multi-token-prediction head
     speculating three drafts, so every step past a prompt is a verification
     whose rows each take the request's token and its drafts. While a closed
     loop of greedy requests runs, the package gains the kernel package
     ``chunked-rms-norm``, which covers the base's ``add_rms_norm`` for every
-    call of the model. The generation's paired forwards compute a served
-    verification over its requests' own blocks and recurrent state, each
-    call of a changed function by both sides, ``add_rms_norm`` against the
-    base's kernel, every pair within the update's tolerance; the update
-    commits, no request fails, requests keep completing on the new kernel,
-    and every response of a prompt, before, across and after the switch,
-    holds to its first by vLLM's near-tie rule: pairing a verification left
-    the states the step that serves it reads as they were.
+    call of the model. The sandbox computes its probe steps with the
+    generation within the update's tolerance; the update commits, no request
+    fails, requests keep completing on the new kernel, and every response of
+    a prompt, before, across and after the switch, holds to its first by
+    vLLM's near-tie rule.
     """  # noqa: D205
     name = "qwen36-live-speculating"
     options = merged(
@@ -2266,39 +2224,24 @@ def test_a_speculating_deployments_kernel_generation_pairs_its_verifications(
             "speculative_config": {"num_draft_tokens": SPECULATED_DRAFTS},
         },
     )
-    _, paired = _kernel_generation(deployments, repository, name, options)
-
-    # A paired forward computed a verification: a batch whose rows each take
-    # the request's token and its drafts (the verification's stride), with
-    # calls compared in it.
-    verifications = [
-        forward
-        for forward in paired
-        if forward["tokens"] == forward["rows"] * (1 + SPECULATED_DRAFTS)
-        and forward["calls"] > 0
-    ]
-    assert verifications, paired
+    _kernel_generation(deployments, repository, name, options)
 
 
 @pytest.mark.model("qwen3.6")
-def test_a_recurrent_deployments_kernel_generation_pairs_its_steps(
+def test_a_recurrent_deployments_kernel_generation_is_verified_and_commits(
     deployments: Deployments, repository: Path
 ):
     """A kernel generation of a deployment that keeps a recurrent state and
-    speculates nothing pairs its prompts and decodes, and the requests go on
-    as they would.
+    speculates nothing is verified in its shadow sandbox and commits, and the
+    requests go on as they would.
 
-    Qwen3.6 serves as its model package without drafts, so its prompts and
-    decodes are paired over the scratch page set: a paired forward copies
-    each row's live recurrent state into the row's block of the set, a copy
-    no serving step makes, and advances the state there. While a closed loop
+    Qwen3.6 serves as its model package without drafts. While a closed loop
     of greedy requests runs, the package gains the kernel package
-    ``chunked-rms-norm``. The generation holds every module its paired
-    forwards launch, so they compute each call of the changed function by
-    both sides within the update's tolerance; the update commits, no request
-    fails, requests keep completing on the new kernel, and every response of
-    a prompt holds to its first by vLLM's near-tie rule: pairing a step left
-    the live states as they were.
+    ``chunked-rms-norm``. The sandbox advances the recurrent states of its
+    own probe requests through its prompts and decodes with the generation,
+    within the update's tolerance; the update commits, no request fails,
+    requests keep completing on the new kernel, and every response of a
+    prompt holds to its first by vLLM's near-tie rule.
     """  # noqa: D205
     name = "qwen36-live-recurrent"
     options = merged(
@@ -2308,7 +2251,4 @@ def test_a_recurrent_deployments_kernel_generation_pairs_its_steps(
             "served_model_name": name,
         },
     )
-    _, paired = _kernel_generation(deployments, repository, name, options)
-
-    # A paired forward of a served step compared calls in it.
-    assert [forward for forward in paired if forward["calls"] > 0], paired
+    _kernel_generation(deployments, repository, name, options)

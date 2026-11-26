@@ -3,8 +3,9 @@
 //! Runs `evoserve-builtins` (including the built-in `trial` controller) layered under any
 //! deployment-supplied package through the single wasm32 [`registry::Registry`]. The daemon
 //! drives controllers over [`proto::request::wire::TuneControllers`], and the engine also
-//! invokes `ControllerHost` directly after paired forwards during preparation so both phases of
-//! an update are judged by the same `Controller` package interface.
+//! invokes `ControllerHost` directly once the resident shadow sandbox computed a generation's
+//! probe steps during preparation, so both phases of an update are judged by the same
+//! `Controller` package interface.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -82,7 +83,7 @@ pub(crate) struct ControllerContext {
     /// The call's instant on the base's clock (nanoseconds since the UNIX epoch), at which the
     /// controllers called periodically are due ([`Asked::Due`]).
     pub(crate) now_ns: u64,
-    /// The readings the call lends of the preparation it judges (the paired forwards'
+    /// The readings the call lends of the preparation it judges (the shadow sandbox's
     /// `comparison.max_relative_diff`): a controller reading one of these names reads it whatever
     /// window it asks, and every other name of the deployment's series (`crate::stats::store`),
     /// a trial's readings among them, over the window it asks.

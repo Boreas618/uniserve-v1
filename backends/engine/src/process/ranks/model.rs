@@ -181,6 +181,20 @@ impl ModelRunner {
         }
     }
 
+    /// This rank serving `buckets` in place of the deployment's: the resident shadow sandbox's
+    /// probe buckets (`process::shadow`), whose steps its runner computes eagerly.
+    pub(crate) fn with_buckets(&self, buckets: Buckets) -> Self {
+        Self {
+            buckets,
+            ..self.clone()
+        }
+    }
+
+    /// The buckets this rank serves.
+    pub(crate) fn buckets(&self) -> &Buckets {
+        &self.buckets
+    }
+
     /// The epoch's engine configuration.
     pub(crate) fn engine_config(&self) -> &proto::config::EngineConfig {
         &self.launch.engine_config
@@ -211,7 +225,7 @@ impl ModelRunner {
 
     /// This rank's model runner pointed at `target`'s checkpoint, drafts, acceptance rule,
     /// deployment module and built-in packages: the configuration the model it opens reads.
-    pub(super) fn aimed(&self, target: &crate::process::binding::Target) -> Result<Self> {
+    pub(crate) fn aimed(&self, target: &crate::process::binding::Target) -> Result<Self> {
         let mut model_runner = self.clone();
         let config = &mut Arc::make_mut(&mut model_runner.launch).engine_config;
         config.model.model = target.checkpoint.to_string_lossy().into_owned();
@@ -340,7 +354,7 @@ impl ModelRunner {
     }
 
     /// This rank's primary device, if any.
-    pub(super) fn device(&self) -> Option<DeviceId> {
+    pub(crate) fn device(&self) -> Option<DeviceId> {
         self.devices.first().copied()
     }
 

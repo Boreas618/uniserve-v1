@@ -247,29 +247,6 @@ impl ContentState {
         })
     }
 
-    /// The bytes of device memory the staging takes; zero for staging that holds no device.
-    pub(crate) fn bytes_held(&self) -> usize {
-        self.storage.as_ref().map_or(0, |storage| storage.bytes())
-    }
-
-    /// Staging of the same tokens and fields over memory of its own, its marks clear: what a
-    /// detached paired forward reads in place of the runner's (`StepRunner::detach`), whose
-    /// marks the serving steps set and clear meanwhile. A paired forward computes no image row,
-    /// so its marks stay clear.
-    ///
-    /// # Errors
-    ///
-    /// As [`ContentState::new`].
-    pub(crate) fn apart(&self, model: &PackageModel, stream: Option<&Stream>) -> Result<Self> {
-        Self::new(
-            model,
-            self.tokens,
-            stream,
-            Arc::clone(&self.memory),
-            self.class,
-        )
-    }
-
     /// Reuses this staging buffer when it already fits `tokens`, or allocates a larger one.
     pub(crate) fn with_tokens(
         &self,

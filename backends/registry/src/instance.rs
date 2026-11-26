@@ -1478,8 +1478,8 @@ fn compared_module(
     // The candidate runs only over the shadow outputs it was lent. A candidate that fails (its
     // lend, its launch) refuses the update without abandoning the forward: the reference still
     // runs over the real tensors, so every rank goes on to the same next launch, collectives
-    // included, and the step the paired forward shadows is never left behind a collective that
-    // one rank skipped.
+    // included, and the diagnostic forward is never left behind a collective that one rank
+    // skipped.
     let candidate = match lent {
         Ok(()) => {
             let start = caller.data().observer.is_some().then(Clock::now);

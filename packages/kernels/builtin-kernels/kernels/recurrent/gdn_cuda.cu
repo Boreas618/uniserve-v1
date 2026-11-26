@@ -41,6 +41,9 @@
 #ifndef EVOSERVE_VALUE_ROWS
 #define EVOSERVE_VALUE_ROWS 0
 #endif
+#ifndef EVOSERVE_CLUSTER_V
+#define EVOSERVE_CLUSTER_V 1
+#endif
 
 namespace {
 
@@ -70,11 +73,24 @@ __device__ __forceinline__ float4 load_state4(const state_t* ptr) {
 __device__ __forceinline__ void store_state4(state_t* ptr, float4 v) {
   *reinterpret_cast<float4*>(ptr) = v;
 }
+__device__ __forceinline__ void store_state4_cs(state_t* ptr, float4 v) {
+  asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};"
+               :: "l"(ptr), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w)
+               : "memory");
+}
 __device__ __forceinline__ float2 load_state2(const state_t* ptr) {
   return *reinterpret_cast<const float2*>(ptr);
 }
 __device__ __forceinline__ void store_state2(state_t* ptr, float2 v) {
   *reinterpret_cast<float2*>(ptr) = v;
+}
+__device__ __forceinline__ void store_state2_cs(state_t* ptr, float2 v) {
+  asm volatile("st.global.cs.v2.f32 [%0], {%1, %2};"
+               :: "l"(ptr), "f"(v.x), "f"(v.y)
+               : "memory");
+}
+__device__ __forceinline__ void store_state1_cs(state_t* ptr, float v) {
+  asm volatile("st.global.cs.f32 [%0], %1;" :: "l"(ptr), "f"(v) : "memory");
 }
 #elif EVOSERVE_STATE_DTYPE == 1
 using state_t = __nv_bfloat16;
@@ -94,6 +110,15 @@ __device__ __forceinline__ void store_state4(state_t* ptr, float4 v) {
   raw.y = *reinterpret_cast<const uint32_t*>(&hi);
   *reinterpret_cast<uint2*>(ptr) = raw;
 }
+__device__ __forceinline__ void store_state4_cs(state_t* ptr, float4 v) {
+  const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y);
+  const __nv_bfloat162 hi = __floats2bfloat162_rn(v.z, v.w);
+  const uint32_t x = *reinterpret_cast<const uint32_t*>(&lo);
+  const uint32_t y = *reinterpret_cast<const uint32_t*>(&hi);
+  asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};"
+               :: "l"(ptr), "r"(x), "r"(y)
+               : "memory");
+}
 __device__ __forceinline__ float2 load_state2(const state_t* ptr) {
   const uint32_t raw = *reinterpret_cast<const uint32_t*>(ptr);
   return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw));
@@ -101,6 +126,16 @@ __device__ __forceinline__ float2 load_state2(const state_t* ptr) {
 __device__ __forceinline__ void store_state2(state_t* ptr, float2 v) {
   const __nv_bfloat162 packed = __floats2bfloat162_rn(v.x, v.y);
   *reinterpret_cast<uint32_t*>(ptr) = *reinterpret_cast<const uint32_t*>(&packed);
+}
+__device__ __forceinline__ void store_state2_cs(state_t* ptr, float2 v) {
+  const __nv_bfloat162 packed = __floats2bfloat162_rn(v.x, v.y);
+  const uint32_t x = *reinterpret_cast<const uint32_t*>(&packed);
+  asm volatile("st.global.cs.u32 [%0], %1;" :: "l"(ptr), "r"(x) : "memory");
+}
+__device__ __forceinline__ void store_state1_cs(state_t* ptr, float v) {
+  const __nv_bfloat16 packed = __float2bfloat16(v);
+  const uint16_t x = *reinterpret_cast<const uint16_t*>(&packed);
+  asm volatile("st.global.cs.u16 [%0], %1;" :: "l"(ptr), "h"(x) : "memory");
 }
 #endif
 
@@ -110,6 +145,7 @@ constexpr int kKeyDim = EVOSERVE_KEY_DIM;
 constexpr int kValueDim = EVOSERVE_VALUE_DIM;
 constexpr int kTileV = EVOSERVE_TILE_V;
 constexpr bool kValueRows = (EVOSERVE_VALUE_ROWS != 0);
+constexpr int kClusterV = EVOSERVE_CLUSTER_V;
 constexpr int kThreads = 128;  // 4 warps
 constexpr float kL2Eps = 1e-6f;
 constexpr float kSoftplusThreshold = 20.0f;
@@ -956,3 +992,1207 @@ extern "C" __global__ void __launch_bounds__(256, 2) gdn_recurrent_norm_kernel(
     }
   }
 }
+
+namespace {
+
+__device__ __forceinline__ void copy_conv_taps4(
+    elem_t dst[4], const elem_t* __restrict__ conv_weight_ptr, int32_t ch) {
+#if EVOSERVE_DTYPE == 0
+  *reinterpret_cast<float4*>(dst) =
+      *reinterpret_cast<const float4*>(conv_weight_ptr + static_cast<int64_t>(ch) * 4);
+#else
+  *reinterpret_cast<uint2*>(dst) =
+      *reinterpret_cast<const uint2*>(conv_weight_ptr + static_cast<int64_t>(ch) * 4);
+#endif
+}
+
+__device__ __forceinline__ void unpack_conv_taps4(const elem_t src[4], float (&w)[4]) {
+#if EVOSERVE_DTYPE == 1
+  const uint2 raw = *reinterpret_cast<const uint2*>(src);
+  const float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+  const float2 w23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+  w[0] = w01.x;
+  w[1] = w01.y;
+  w[2] = w23.x;
+  w[3] = w23.y;
+#else
+#pragma unroll
+  for (int t = 0; t < 4; ++t) {
+    w[t] = to_f32(src[t]);
+  }
+#endif
+}
+
+__device__ __forceinline__ void store_conv_ring3(
+    elem_t* __restrict__ dst, int32_t channels, int32_t ch, float h0, float h1, float h2) {
+  dst[static_cast<int64_t>(0) * channels + ch] = from_f32(h0);
+  dst[static_cast<int64_t>(1) * channels + ch] = from_f32(h1);
+  dst[static_cast<int64_t>(2) * channels + ch] = from_f32(h2);
+}
+
+// Per-(row, key_head) self-resetting arrival counter for `gdn_conv_recurrent_norm_kernel` when
+// `VALUE_HEADS > KEY_HEADS`: all `kGroupSize` value-head CTAs share the same Q/K `WINDOW` state,
+// so only the last arriving CTA of the group overwrites `conv_block_id` (and resets the counter
+// to zero before the kernel retires, preserving CUDA Graph replay invariance with zero memset).
+constexpr int32_t kMaxConvDoneSlots = 16384;
+__device__ uint32_t g_gdn_conv_done[kMaxConvDoneSlots];
+
+}  // namespace
+
+// Fully fused causal depthwise 1-D convolution (WIDTH=4, DILATION=1, SiLU) + recurrent Gated Delta
+// Rule + Gated RMS Norm (`KeyValue` layout `[H, K=128, V=128]`).
+//
+// Eliminates the separate `causal_conv1d` kernel launch and `[tokens, channels]` HBM round-trip
+// across all 30 GDN layers per step. Warps 0..3 own Q and V channels (`128` each) while warps 4..7
+// own K channels (`128`). Only `head % (VALUE_HEADS / KEY_HEADS) == 0` writes Q/K `WINDOW` conv
+// states so every Q/K/V channel is updated exactly once with zero write races. Both `WINDOW` and
+// `MATRICES` initial states are prefetched before `griddepcontrol.wait` and their final-token
+// writebacks run after `griddepcontrol.launch_dependents` in the shadow of `out_proj`.
+//
+// Grid: (1, VALUE_HEADS, rows), Block: (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(256, 2) gdn_conv_recurrent_norm_kernel(
+    const elem_t* __restrict__ qkv_ptr,
+    const elem_t* __restrict__ conv_weight_ptr,
+    const elem_t* __restrict__ a_ptr,
+    const elem_t* __restrict__ b_ptr,
+    const elem_t* __restrict__ a_log_ptr,
+    const elem_t* __restrict__ dt_bias_ptr,
+    const int32_t* __restrict__ offsets_ptr,
+    const int32_t* __restrict__ queries_ptr,
+    const int32_t* __restrict__ seq_lens_ptr,
+    const int32_t* __restrict__ blocks_ptr,
+    const int32_t* __restrict__ checkpoints_ptr,
+    const int32_t* __restrict__ checkpoint_blocks_ptr,
+    const int32_t* __restrict__ token_blocks_ptr,
+    state_t* __restrict__ state_ptr,
+    const int32_t* __restrict__ conv_blocks_ptr,
+    const int32_t* __restrict__ conv_checkpoint_blocks_ptr,
+    const int32_t* __restrict__ conv_token_blocks_ptr,
+    elem_t* __restrict__ conv_state_ptr,
+    elem_t* __restrict__ out_ptr,
+    int32_t qkv_stride_i32,
+    int32_t gate_stride_i32,
+    int64_t block_stride,
+    int64_t conv_block_stride,
+    float scale,
+    int32_t per_token,
+    int32_t conv_per_token,
+    int32_t recurrent_tokens,
+    int32_t tokens,
+    const elem_t* __restrict__ z_ptr,
+    const elem_t* __restrict__ norm_weight_ptr,
+    int32_t z_stride_i32,
+    float norm_eps,
+    int32_t sigmoid_gate) {
+  if constexpr (!kValueRows && kKeyDim == 128 && kValueDim == 128) {
+    constexpr int kNormWarps = 8;
+    constexpr int kKPerWarp = kKeyDim / kNormWarps;  // 16
+    constexpr int kVecV = 4;                         // 32 lanes * 4 == 128
+    constexpr int kGroupSize = kValueHeads / kKeyHeads;
+    constexpr int kKeyWidth = kKeyHeads * kKeyDim;
+    constexpr int kChannels = 2 * kKeyWidth + kValueHeads * kValueDim;
+
+    const int head = static_cast<int>(blockIdx.y);
+    const int row = static_cast<int>(blockIdx.z);
+    const int key_head = head / kGroupSize;
+    const bool owns_qk_conv = (head % kGroupSize == 0);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int k_start = warp * kKPerWarp;
+    const int v_col = lane * kVecV;
+
+    // Zero any tail padding tokens past `offsets_ptr[rows]` so outputs remain deterministic.
+    {
+      const int32_t active = offsets_ptr[gridDim.z];
+      if (active < tokens && tid < kValueDim) {
+        const elem_t zero = from_f32(0.0f);
+        for (int32_t tok = active + row; tok < tokens; tok += static_cast<int32_t>(gridDim.z)) {
+          const int64_t out_off =
+              (static_cast<int64_t>(tok) * kValueHeads + head) * kValueDim;
+          out_ptr[out_off + tid] = zero;
+        }
+      }
+    }
+
+    const int32_t first = offsets_ptr[row];
+    const int32_t count = queries_ptr[row];
+    if (count > recurrent_tokens) return;
+
+    {
+      const elem_t zero = from_f32(0.0f);
+      for (int32_t i = count; i < offsets_ptr[row + 1] - first; ++i) {
+        const int64_t out_off =
+            (static_cast<int64_t>(first + i) * kValueHeads + head) * kValueDim;
+        if (tid < kValueDim) {
+          out_ptr[out_off + tid] = zero;
+        }
+      }
+    }
+    if (count <= 0) return;
+
+    const int32_t block_id = blocks_ptr[row];
+    const int32_t conv_block_id = conv_blocks_ptr[row];
+    if (block_id < 0) {
+      const elem_t zero = from_f32(0.0f);
+      for (int32_t i = 0; i < count; ++i) {
+        const int64_t out_off =
+            (static_cast<int64_t>(first + i) * kValueHeads + head) * kValueDim;
+        if (tid < kValueDim) {
+          out_ptr[out_off + tid] = zero;
+        }
+      }
+      return;
+    }
+
+    const int32_t end = seq_lens_ptr[row];
+    const int32_t start_init = end - count;
+    const int32_t checkpoint = checkpoints_ptr[row];
+
+    __shared__ float sq[kKeyDim];
+    __shared__ float sk[kKeyDim];
+    __shared__ alignas(16) float sv[kValueDim];
+    __shared__ alignas(16) elem_t s_conv_w[3][kKeyDim][4];
+    // Keep per-thread 3-tap conv histories and CTA-uniform row scalars in smem (zero extra
+    // barriers) so `gdn_conv_recurrent_norm_kernel` stays <= 128 regs with 0 bytes of spill.
+    __shared__ elem_t s_ha[256][3];
+    __shared__ elem_t s_hv[kValueDim][3];
+    __shared__ float s_norm_w[kValueDim];
+    __shared__ float s_head_const[2];
+    __shared__ int32_t s_meta[4];
+    __shared__ float s_norm_q[4];
+    __shared__ float s_norm_k[4];
+    __shared__ float s_norm_out[4];
+    __shared__ float s_gate[2];
+    __shared__ int s_is_last_qk;
+    __shared__ alignas(16) float s_red_k[kNormWarps][kValueDim];
+    __shared__ alignas(16) float s_red_q[kNormWarps][kValueDim];
+
+    // Prefetch static norm weight, conv taps (into 3 KiB of smem, read only by the owning
+    // thread across `i = 0..count-1`), scalar gate constants, and both `WINDOW` and `MATRICES`
+    // initial states before `griddepcontrol.wait` to overlap upstream `in_proj` GEMM.
+    if (tid < kValueDim) {
+      s_norm_w[tid] = to_f32(norm_weight_ptr[tid]);
+    }
+    if (tid == 0) {
+      s_head_const[0] = -expf(to_f32(a_log_ptr[head]));
+      s_head_const[1] = to_f32(dt_bias_ptr[head]);
+      s_meta[0] = conv_block_id;
+      s_meta[1] = start_init;
+      s_meta[2] = checkpoint;
+      s_meta[3] = end;
+    }
+
+    const elem_t zero_e = from_f32(0.0f);
+    if (tid < 128) {
+      const int32_t q_ch = key_head * kKeyDim + tid;
+      const int32_t v_ch = 2 * kKeyWidth + head * kValueDim + tid;
+      copy_conv_taps4(s_conv_w[0][tid], conv_weight_ptr, q_ch);
+      copy_conv_taps4(s_conv_w[1][tid], conv_weight_ptr, v_ch);
+      if (start_init > 0 && conv_block_id >= 0) {
+        const elem_t* st = conv_state_ptr + static_cast<int64_t>(conv_block_id) * conv_block_stride;
+        s_ha[tid][0] = st[0 * kChannels + q_ch];
+        s_ha[tid][1] = st[1 * kChannels + q_ch];
+        s_ha[tid][2] = st[2 * kChannels + q_ch];
+        s_hv[tid][0] = st[0 * kChannels + v_ch];
+        s_hv[tid][1] = st[1 * kChannels + v_ch];
+        s_hv[tid][2] = st[2 * kChannels + v_ch];
+      } else {
+        s_ha[tid][0] = zero_e;
+        s_ha[tid][1] = zero_e;
+        s_ha[tid][2] = zero_e;
+        s_hv[tid][0] = zero_e;
+        s_hv[tid][1] = zero_e;
+        s_hv[tid][2] = zero_e;
+      }
+    } else {
+      const int32_t k_ch = kKeyWidth + key_head * kKeyDim + (tid - 128);
+      copy_conv_taps4(s_conv_w[2][tid - 128], conv_weight_ptr, k_ch);
+      if (start_init > 0 && conv_block_id >= 0) {
+        const elem_t* st = conv_state_ptr + static_cast<int64_t>(conv_block_id) * conv_block_stride;
+        s_ha[tid][0] = st[0 * kChannels + k_ch];
+        s_ha[tid][1] = st[1 * kChannels + k_ch];
+        s_ha[tid][2] = st[2 * kChannels + k_ch];
+      } else {
+        s_ha[tid][0] = zero_e;
+        s_ha[tid][1] = zero_e;
+        s_ha[tid][2] = zero_e;
+      }
+    }
+
+    float s[kKPerWarp][kVecV];
+    if (start_init > 0) {
+      const state_t* src = state_ptr + static_cast<int64_t>(head) * kKeyDim * kValueDim +
+                           static_cast<int64_t>(block_id) * block_stride + v_col;
+#pragma unroll
+      for (int ki = 0; ki < kKPerWarp; ++ki) {
+        const state_t* row_src = src + static_cast<int64_t>(k_start + ki) * kValueDim;
+        const float4 v4 = load_state4(row_src);
+        s[ki][0] = v4.x;
+        s[ki][1] = v4.y;
+        s[ki][2] = v4.z;
+        s[ki][3] = v4.w;
+      }
+    } else {
+#pragma unroll
+      for (int ki = 0; ki < kKPerWarp; ++ki) {
+#pragma unroll
+        for (int vi = 0; vi < kVecV; ++vi) {
+          s[ki][vi] = 0.0f;
+        }
+      }
+    }
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+    const int64_t qkv_stride = static_cast<int64_t>(qkv_stride_i32);
+    for (int32_t i = 0; i < count; ++i) {
+      const int32_t tok_i32 = first + i;
+      const elem_t* qkv_row = qkv_ptr + static_cast<int64_t>(tok_i32) * qkv_stride;
+
+      // Fused 4-tap depthwise conv1d + SiLU + BF16 rounding (bit-identical to `causal_conv1d`)
+      // + L2 norm squares + scalar gate constants in one pass before a single CTA barrier.
+      // `conv_weight` taps were prefetched into smem before `griddepcontrol.wait` so register
+      // count stays <= 128 with zero local-memory spills and zero repeated global loads.
+      if (tid < 128) {
+        const int32_t q_ch = key_head * kKeyDim + tid;
+        const int32_t v_ch = 2 * kKeyWidth + head * kValueDim + tid;
+        float w_a[4];
+        float w_v[4];
+        unpack_conv_taps4(s_conv_w[0][tid], w_a);
+        unpack_conv_taps4(s_conv_w[1][tid], w_v);
+
+        const elem_t hq0 = s_ha[tid][0];
+        const elem_t hq1 = s_ha[tid][1];
+        const elem_t hq2 = s_ha[tid][2];
+        const elem_t xq_e = qkv_row[q_ch];
+        const float acc_q = fmaf(
+            w_a[3], to_f32(xq_e),
+            fmaf(w_a[2], to_f32(hq2), fmaf(w_a[1], to_f32(hq1), w_a[0] * to_f32(hq0))));
+        const float q_elem = to_f32(from_f32(acc_q / (1.0f + __expf(-acc_q))));
+        s_ha[tid][0] = hq1;
+        s_ha[tid][1] = hq2;
+        s_ha[tid][2] = xq_e;
+
+        const elem_t hv0 = s_hv[tid][0];
+        const elem_t hv1 = s_hv[tid][1];
+        const elem_t hv2 = s_hv[tid][2];
+        const elem_t xv_e = qkv_row[v_ch];
+        const float acc_v = fmaf(
+            w_v[3], to_f32(xv_e),
+            fmaf(w_v[2], to_f32(hv2), fmaf(w_v[1], to_f32(hv1), w_v[0] * to_f32(hv0))));
+        const float v_elem = to_f32(from_f32(acc_v / (1.0f + __expf(-acc_v))));
+        s_hv[tid][0] = hv1;
+        s_hv[tid][1] = hv2;
+        s_hv[tid][2] = xv_e;
+
+        sq[tid] = q_elem;
+        sv[tid] = v_elem;
+        const float w_qss = warp_sum(q_elem * q_elem);
+        if (lane == 0) {
+          s_norm_q[warp] = w_qss;
+        }
+        if (tid == 0) {
+          const float a_val = to_f32(a_ptr[tok_i32 * gate_stride_i32 + head]);
+          const float b_val = to_f32(b_ptr[tok_i32 * gate_stride_i32 + head]);
+          float eg, bt;
+          decay_and_step(a_val, b_val, s_head_const[0], s_head_const[1], eg, bt);
+          s_gate[0] = eg;
+          s_gate[1] = bt;
+        }
+      } else {
+        const int idx = tid - 128;
+        const int32_t k_ch = kKeyWidth + key_head * kKeyDim + idx;
+        float w_a[4];
+        unpack_conv_taps4(s_conv_w[2][idx], w_a);
+
+        const elem_t hk0 = s_ha[tid][0];
+        const elem_t hk1 = s_ha[tid][1];
+        const elem_t hk2 = s_ha[tid][2];
+        const elem_t xk_e = qkv_row[k_ch];
+        const float acc_k = fmaf(
+            w_a[3], to_f32(xk_e),
+            fmaf(w_a[2], to_f32(hk2), fmaf(w_a[1], to_f32(hk1), w_a[0] * to_f32(hk0))));
+        const float k_elem = to_f32(from_f32(acc_k / (1.0f + __expf(-acc_k))));
+        s_ha[tid][0] = hk1;
+        s_ha[tid][1] = hk2;
+        s_ha[tid][2] = xk_e;
+
+        sk[idx] = k_elem;
+        const float w_kss = warp_sum(k_elem * k_elem);
+        if (lane == 0) {
+          s_norm_k[warp - 4] = w_kss;
+        }
+      }
+      __syncthreads();
+
+      // Every thread finished reading `conv_block_id` before `griddepcontrol.wait` and passed
+      // `__syncthreads()` above; elect the last arriving value-head CTA of `(row, key_head)` now
+      // so the existing `__syncthreads()` after `partial_k` publishes `s_is_last_qk` with zero
+      // extra barriers and zero post-`launch_dependents` global atomic.
+      if constexpr (kGroupSize > 1) {
+        if (i == 0 && s_meta[0] >= 0 && tid == 0) {
+          const int32_t done_idx = row * kKeyHeads + key_head;
+          uint32_t prev;
+          asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                       : "=r"(prev)
+                       : "l"(&g_gdn_conv_done[done_idx])
+                       : "memory");
+          const bool last = (prev + 1u == static_cast<uint32_t>(kGroupSize));
+          if (last) {
+            asm volatile("st.relaxed.gpu.global.u32 [%0], 0;"
+                         :: "l"(&g_gdn_conv_done[done_idx])
+                         : "memory");
+          }
+          s_is_last_qk = last ? 1 : 0;
+        }
+      }
+
+      const float k_inv =
+          rsqrtf((s_norm_k[0] + s_norm_k[1]) + (s_norm_k[2] + s_norm_k[3]) + kL2Eps);
+      const float exp_g = s_gate[0];
+
+      float partial_k[kVecV] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+      for (int ki = 0; ki < kKPerWarp; ++ki) {
+        const float sk_val = sk[k_start + ki] * k_inv;
+#pragma unroll
+        for (int vi = 0; vi < kVecV; ++vi) {
+          s[ki][vi] *= exp_g;
+          partial_k[vi] = fmaf(sk_val, s[ki][vi], partial_k[vi]);
+        }
+      }
+      *reinterpret_cast<float4*>(&s_red_k[warp][v_col]) =
+          make_float4(partial_k[0], partial_k[1], partial_k[2], partial_k[3]);
+      __syncthreads();
+
+      float4 rec = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+      for (int w = 0; w < kNormWarps; ++w) {
+        const float4 pk = *reinterpret_cast<const float4*>(&s_red_k[w][v_col]);
+        rec.x += pk.x;
+        rec.y += pk.y;
+        rec.z += pk.z;
+        rec.w += pk.w;
+      }
+      const float4 v4 = *reinterpret_cast<const float4*>(&sv[v_col]);
+      const float beta = s_gate[1];
+      const float delta[kVecV] = {
+          (v4.x - rec.x) * beta,
+          (v4.y - rec.y) * beta,
+          (v4.z - rec.z) * beta,
+          (v4.w - rec.w) * beta,
+      };
+
+      const float q_inv =
+          rsqrtf((s_norm_q[0] + s_norm_q[1]) + (s_norm_q[2] + s_norm_q[3]) + kL2Eps) * scale;
+      float partial_q[kVecV] = {0.0f, 0.0f, 0.0f, 0.0f};
+#if EVOSERVE_STATE_DTYPE == 1
+      // Issue intermediate per-token and checkpoint BF16 state writes directly from the
+      // already-packed `uint2` inside Pass 2 so the 32 KiB HBM stores overlap `partial_q`,
+      // `__syncthreads()`, and `RMSNorm` with zero redundant BF16 conversions.
+      state_t* const head_base_mid = state_ptr + static_cast<int64_t>(head) * kKeyDim * kValueDim;
+      const bool write_mid = (i + 1 < count);
+      const int32_t mid_tb = (write_mid && per_token != 0) ? token_blocks_ptr[tok_i32] : -1;
+      const int32_t mid_ck =
+          (write_mid && s_meta[2] == s_meta[1] + i + 1) ? checkpoint_blocks_ptr[row] : -1;
+      state_t* const mid_tb_dst =
+          (mid_tb >= 0) ? (head_base_mid + static_cast<int64_t>(mid_tb) * block_stride + v_col)
+                        : nullptr;
+      state_t* const mid_ck_dst =
+          (mid_ck >= 0) ? (head_base_mid + static_cast<int64_t>(mid_ck) * block_stride + v_col)
+                        : nullptr;
+#endif
+#pragma unroll
+      for (int ki = 0; ki < kKPerWarp; ++ki) {
+        const float sk_val = sk[k_start + ki] * k_inv;
+        const float sq_val = sq[k_start + ki] * q_inv;
+#pragma unroll
+        for (int vi = 0; vi < kVecV; ++vi) {
+          const float updated = fmaf(sk_val, delta[vi], s[ki][vi]);
+          s[ki][vi] = updated;
+          partial_q[vi] = fmaf(sq_val, updated, partial_q[vi]);
+        }
+#if EVOSERVE_STATE_DTYPE == 1
+        const __nv_bfloat162 b0 = __floats2bfloat162_rn(s[ki][0], s[ki][1]);
+        const __nv_bfloat162 b1 = __floats2bfloat162_rn(s[ki][2], s[ki][3]);
+        const float2 q0 = __bfloat1622float2(b0);
+        const float2 q1 = __bfloat1622float2(b1);
+        s[ki][0] = q0.x;
+        s[ki][1] = q0.y;
+        s[ki][2] = q1.x;
+        s[ki][3] = q1.y;
+        if (mid_tb_dst != nullptr) {
+          const uint32_t w0 = *reinterpret_cast<const uint32_t*>(&b0);
+          const uint32_t w1 = *reinterpret_cast<const uint32_t*>(&b1);
+          asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};"
+                       :: "l"(mid_tb_dst + static_cast<int64_t>(k_start + ki) * kValueDim),
+                          "r"(w0), "r"(w1)
+                       : "memory");
+        }
+        if (mid_ck_dst != nullptr) {
+          const uint32_t w0 = *reinterpret_cast<const uint32_t*>(&b0);
+          const uint32_t w1 = *reinterpret_cast<const uint32_t*>(&b1);
+          asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};"
+                       :: "l"(mid_ck_dst + static_cast<int64_t>(k_start + ki) * kValueDim),
+                          "r"(w0), "r"(w1)
+                       : "memory");
+        }
+#endif
+      }
+      *reinterpret_cast<float4*>(&s_red_q[warp][v_col]) =
+          make_float4(partial_q[0], partial_q[1], partial_q[2], partial_q[3]);
+      __syncthreads();
+
+      if (tid < kValueDim) {
+        float raw_v = 0.0f;
+#pragma unroll
+        for (int w = 0; w < kNormWarps; ++w) {
+          raw_v += s_red_q[w][tid];
+        }
+        const float g_val =
+            to_f32(z_ptr[tok_i32 * z_stride_i32 + head * kValueDim + tid]);
+        const float x_v = to_f32(from_f32(raw_v));
+        const float w_ss = warp_sum(x_v * x_v);
+        if (lane == 0) {
+          s_norm_out[warp] = w_ss;
+        }
+        asm volatile("bar.sync 1, 128;" ::: "memory");
+
+        const float total_ss =
+            (s_norm_out[0] + s_norm_out[1]) + (s_norm_out[2] + s_norm_out[3]);
+        const float inv_rms =
+            rsqrtf(total_ss * (1.0f / static_cast<float>(kValueDim)) + norm_eps);
+        const float opened = 1.0f / (1.0f + __expf(-g_val));
+        const float gated = (sigmoid_gate != 0) ? opened : (g_val * opened);
+        const float y = (x_v * inv_rms * s_norm_w[tid]) * gated;
+        out_ptr[(static_cast<int64_t>(tok_i32) * kValueHeads + head) * kValueDim + tid] =
+            from_f32(y);
+      }
+
+      if (i + 1 < count) {
+        const bool is_ckpt = (s_meta[2] == s_meta[1] + i + 1);
+#if EVOSERVE_STATE_DTYPE != 1
+        state_t* const head_base = state_ptr + static_cast<int64_t>(head) * kKeyDim * kValueDim;
+        if (per_token != 0) {
+          const int32_t tb = token_blocks_ptr[tok_i32];
+          if (tb >= 0) {
+            state_t* dst = head_base + static_cast<int64_t>(tb) * block_stride + v_col;
+#pragma unroll
+            for (int ki = 0; ki < kKPerWarp; ++ki) {
+              store_state4_cs(
+                  dst + static_cast<int64_t>(k_start + ki) * kValueDim,
+                  make_float4(s[ki][0], s[ki][1], s[ki][2], s[ki][3]));
+            }
+          }
+        }
+        if (is_ckpt) {
+          state_t* dst =
+              head_base + static_cast<int64_t>(checkpoint_blocks_ptr[row]) * block_stride + v_col;
+#pragma unroll
+          for (int ki = 0; ki < kKPerWarp; ++ki) {
+            store_state4_cs(
+                dst + static_cast<int64_t>(k_start + ki) * kValueDim,
+                make_float4(s[ki][0], s[ki][1], s[ki][2], s[ki][3]));
+          }
+        }
+#endif
+        if (s_meta[0] >= 0) {
+          const int32_t c_tb = (conv_per_token != 0) ? conv_token_blocks_ptr[tok_i32] : -1;
+          const int32_t c_ck = is_ckpt ? conv_checkpoint_blocks_ptr[row] : -1;
+          const int32_t c_blocks[2] = {c_tb, c_ck};
+#pragma unroll
+          for (int cb = 0; cb < 2; ++cb) {
+            if (c_blocks[cb] >= 0) {
+              elem_t* cdst = conv_state_ptr + static_cast<int64_t>(c_blocks[cb]) * conv_block_stride;
+              if (tid < 128) {
+                const int32_t v_ch = 2 * kKeyWidth + head * kValueDim + tid;
+                cdst[0 * kChannels + v_ch] = s_hv[tid][0];
+                cdst[1 * kChannels + v_ch] = s_hv[tid][1];
+                cdst[2 * kChannels + v_ch] = s_hv[tid][2];
+                if (owns_qk_conv) {
+                  const int32_t q_ch = key_head * kKeyDim + tid;
+                  cdst[0 * kChannels + q_ch] = s_ha[tid][0];
+                  cdst[1 * kChannels + q_ch] = s_ha[tid][1];
+                  cdst[2 * kChannels + q_ch] = s_ha[tid][2];
+                }
+              } else if (owns_qk_conv) {
+                const int32_t k_ch = kKeyWidth + key_head * kKeyDim + (tid - 128);
+                cdst[0 * kChannels + k_ch] = s_ha[tid][0];
+                cdst[1 * kChannels + k_ch] = s_ha[tid][1];
+                cdst[2 * kChannels + k_ch] = s_ha[tid][2];
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Release downstream `out_proj` GEMM before final-token `WINDOW` + `MATRICES` state writebacks.
+    __syncthreads();
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+
+    const int32_t last_tok_i32 = first + count - 1;
+    const int32_t c_blk = s_meta[0];
+    const bool at_ckpt = (s_meta[2] == s_meta[3]);
+    if (c_blk >= 0) {
+      const bool is_last_qk = (kGroupSize > 1) ? (s_is_last_qk != 0) : owns_qk_conv;
+      const int32_t last_c_tb = (conv_per_token != 0) ? conv_token_blocks_ptr[last_tok_i32] : -1;
+      const bool conv_already_live = (conv_per_token != 0) && (last_c_tb == c_blk);
+      const int32_t c_out[3] = {
+          at_ckpt ? conv_checkpoint_blocks_ptr[row] : -1,
+          last_c_tb,
+          conv_already_live ? -1 : c_blk,
+      };
+#pragma unroll
+      for (int cb = 0; cb < 3; ++cb) {
+        if (c_out[cb] >= 0) {
+          elem_t* cdst = conv_state_ptr + static_cast<int64_t>(c_out[cb]) * conv_block_stride;
+          if (tid < 128) {
+            const int32_t v_ch = 2 * kKeyWidth + head * kValueDim + tid;
+            cdst[0 * kChannels + v_ch] = s_hv[tid][0];
+            cdst[1 * kChannels + v_ch] = s_hv[tid][1];
+            cdst[2 * kChannels + v_ch] = s_hv[tid][2];
+            if (is_last_qk) {
+              const int32_t q_ch = key_head * kKeyDim + tid;
+              cdst[0 * kChannels + q_ch] = s_ha[tid][0];
+              cdst[1 * kChannels + q_ch] = s_ha[tid][1];
+              cdst[2 * kChannels + q_ch] = s_ha[tid][2];
+            }
+          } else if (is_last_qk) {
+            const int32_t k_ch = kKeyWidth + key_head * kKeyDim + (tid - 128);
+            cdst[0 * kChannels + k_ch] = s_ha[tid][0];
+            cdst[1 * kChannels + k_ch] = s_ha[tid][1];
+            cdst[2 * kChannels + k_ch] = s_ha[tid][2];
+          }
+        }
+      }
+    }
+
+    state_t* const head_base = state_ptr + static_cast<int64_t>(head) * kKeyDim * kValueDim;
+    const int32_t last_tb = (per_token != 0) ? token_blocks_ptr[last_tok_i32] : -1;
+    const int32_t cs_blocks[2] = {
+        at_ckpt ? checkpoint_blocks_ptr[row] : -1,
+        (last_tb != block_id) ? last_tb : -1,
+    };
+#pragma unroll
+    for (int b = 0; b < 2; ++b) {
+      if (cs_blocks[b] >= 0) {
+        state_t* dst = head_base + static_cast<int64_t>(cs_blocks[b]) * block_stride + v_col;
+#pragma unroll
+        for (int ki = 0; ki < kKPerWarp; ++ki) {
+          store_state4_cs(
+              dst + static_cast<int64_t>(k_start + ki) * kValueDim,
+              make_float4(s[ki][0], s[ki][1], s[ki][2], s[ki][3]));
+        }
+      }
+    }
+    {
+      state_t* dst = head_base + static_cast<int64_t>(block_id) * block_stride + v_col;
+#pragma unroll
+      for (int ki = 0; ki < kKPerWarp; ++ki) {
+        store_state4(
+            dst + static_cast<int64_t>(k_start + ki) * kValueDim,
+            make_float4(s[ki][0], s[ki][1], s[ki][2], s[ki][3]));
+      }
+    }
+  }
+}
+
+#if EVOSERVE_CLUSTER_V > 1
+// Blackwell DSMEM thread-block-cluster fused causal conv1d + recurrent GDN + Gated RMS Norm
+// (`EVOSERVE_CLUSTER_V` in `{2, 4}`, `KeyValue` layout `[H, K=128, V=128]`):
+//
+// Splits `V = 128` across `kClusterV` CTAs in a 1-D hardware thread-block cluster so small batches
+// (`BS=1..8`) multiply SM utilization `2x..4x` and cut per-thread state registers `2x..4x`
+// (`16` or `32` FP32 state regs/thread instead of `64`). Each CTA computes its partial output
+// norm-square over `V_CTA = 128 / kClusterV` columns and reduces the `kClusterV` scalar floats via
+// `barrier.cluster` + `mapa.shared::cluster` (~40 ns) with double-buffered `s_cta_ss[2]`.
+//
+// Grid: (CLUSTER_V, VALUE_HEADS, rows), Block: (256, 1, 1), Cluster: (CLUSTER_V, 1, 1).
+extern "C" __global__ void __cluster_dims__(EVOSERVE_CLUSTER_V, 1, 1) __launch_bounds__(256)
+gdn_conv_recurrent_norm_cluster_kernel(
+    const elem_t* __restrict__ qkv_ptr,
+    const elem_t* __restrict__ conv_weight_ptr,
+    const elem_t* __restrict__ a_ptr,
+    const elem_t* __restrict__ b_ptr,
+    const elem_t* __restrict__ a_log_ptr,
+    const elem_t* __restrict__ dt_bias_ptr,
+    const int32_t* __restrict__ offsets_ptr,
+    const int32_t* __restrict__ queries_ptr,
+    const int32_t* __restrict__ seq_lens_ptr,
+    const int32_t* __restrict__ blocks_ptr,
+    const int32_t* __restrict__ checkpoints_ptr,
+    const int32_t* __restrict__ checkpoint_blocks_ptr,
+    const int32_t* __restrict__ token_blocks_ptr,
+    state_t* __restrict__ state_ptr,
+    const int32_t* __restrict__ conv_blocks_ptr,
+    const int32_t* __restrict__ conv_checkpoint_blocks_ptr,
+    const int32_t* __restrict__ conv_token_blocks_ptr,
+    elem_t* __restrict__ conv_state_ptr,
+    elem_t* __restrict__ out_ptr,
+    int32_t qkv_stride_i32,
+    int32_t gate_stride_i32,
+    int64_t block_stride,
+    int64_t conv_block_stride,
+    float scale,
+    int32_t per_token,
+    int32_t conv_per_token,
+    int32_t recurrent_tokens,
+    int32_t tokens,
+    const elem_t* __restrict__ z_ptr,
+    const elem_t* __restrict__ norm_weight_ptr,
+    int32_t z_stride_i32,
+    float norm_eps,
+    int32_t sigmoid_gate) {
+  if constexpr (!kValueRows && kKeyDim == 128 && kValueDim == 128 &&
+                (kClusterV == 2 || kClusterV == 4)) {
+    constexpr int kNormWarps = 8;
+    constexpr int kVPerCta = kValueDim / kClusterV;       // 64 or 32
+    constexpr int kVecV = 4;                              // 64-bit uint2 BF16 / 128-bit float4 F32
+    constexpr int kVLanes = kVPerCta / kVecV;             // 16 or 8
+    constexpr int kKGroupsPerWarp = 32 / kVLanes;         // 2 or 4
+    constexpr int kKGroups = kNormWarps * kKGroupsPerWarp; // 16 or 32
+    constexpr int kKPerThread = kKeyDim / kKGroups;       // 8 or 4
+    constexpr int kGroupSize = kValueHeads / kKeyHeads;
+    constexpr int kKeyWidth = kKeyHeads * kKeyDim;
+    constexpr int kChannels = 2 * kKeyWidth + kValueHeads * kValueDim;
+    constexpr uint32_t kConvTarget = static_cast<uint32_t>(kGroupSize * kClusterV);
+
+    const int c_rank = static_cast<int>(blockIdx.x) % kClusterV;
+    const int v_base = c_rank * kVPerCta;
+    const int head = static_cast<int>(blockIdx.y);
+    const int row = static_cast<int>(blockIdx.z);
+    const int key_head = head / kGroupSize;
+    const bool owns_qk_conv = (head % kGroupSize == 0) && (c_rank == 0);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int v_lane = lane & (kVLanes - 1);
+    const int sub_k = lane / kVLanes;
+    const int k_start = (warp * kKGroupsPerWarp + sub_k) * kKPerThread;
+    const int v_local = v_lane * kVecV;
+    const int v_col = v_base + v_local;
+
+    {
+      const int32_t active = offsets_ptr[gridDim.z];
+      if (active < tokens && tid < kVPerCta) {
+        const elem_t zero = from_f32(0.0f);
+        for (int32_t tok = active + row; tok < tokens; tok += static_cast<int32_t>(gridDim.z)) {
+          const int64_t out_off =
+              (static_cast<int64_t>(tok) * kValueHeads + head) * kValueDim + v_base;
+          out_ptr[out_off + tid] = zero;
+        }
+      }
+    }
+
+    const int32_t first = offsets_ptr[row];
+    const int32_t count = queries_ptr[row];
+    if (count > recurrent_tokens) return;
+
+    {
+      const elem_t zero = from_f32(0.0f);
+      for (int32_t i = count; i < offsets_ptr[row + 1] - first; ++i) {
+        const int64_t out_off =
+            (static_cast<int64_t>(first + i) * kValueHeads + head) * kValueDim + v_base;
+        if (tid < kVPerCta) {
+          out_ptr[out_off + tid] = zero;
+        }
+      }
+    }
+    if (count <= 0) return;
+
+    const int32_t block_id = blocks_ptr[row];
+    const int32_t conv_block_id = conv_blocks_ptr[row];
+    if (block_id < 0) {
+      const elem_t zero = from_f32(0.0f);
+      for (int32_t i = 0; i < count; ++i) {
+        const int64_t out_off =
+            (static_cast<int64_t>(first + i) * kValueHeads + head) * kValueDim + v_base;
+        if (tid < kVPerCta) {
+          out_ptr[out_off + tid] = zero;
+        }
+      }
+      return;
+    }
+
+    const int32_t end = seq_lens_ptr[row];
+    const int32_t start_init = end - count;
+    const int32_t checkpoint = checkpoints_ptr[row];
+
+    constexpr int kMaxBatched = 8;
+    __shared__ float sq[kKeyDim];
+    __shared__ float sk[kKeyDim];
+    __shared__ alignas(16) float sv[kVPerCta];
+    __shared__ alignas(16) elem_t s_wq[kKeyDim][4];
+    __shared__ alignas(16) elem_t s_wv[kVPerCta][4];
+    __shared__ alignas(16) elem_t s_wk[kKeyDim][4];
+    __shared__ float s_norm_q[4];
+    __shared__ float s_norm_k[4];
+    __shared__ float s_norm_out[2];
+    __shared__ float s_gate[2];
+    __shared__ float s_cta_ss[kMaxBatched];
+    __shared__ alignas(16) float s_out_x[kMaxBatched][kVPerCta];
+    __shared__ int s_is_last_qk;
+    __shared__ alignas(16) float s_red_k[kNormWarps][kVPerCta];
+    __shared__ alignas(16) float s_red_q[kNormWarps][kVPerCta];
+    const bool batch_norm = (count <= kMaxBatched);
+
+    const float norm_w = (tid < kVPerCta) ? to_f32(norm_weight_ptr[v_base + tid]) : 0.0f;
+    float neg_exp_a_log = 0.0f;
+    float dt_bias = 0.0f;
+    if (tid == 0) {
+      neg_exp_a_log = -expf(to_f32(a_log_ptr[head]));
+      dt_bias = to_f32(dt_bias_ptr[head]);
+    }
+
+    const int32_t q_ch = key_head * kKeyDim + tid;
+    const int32_t v_ch = 2 * kKeyWidth + head * kValueDim + v_base + tid;
+    const int32_t k_ch = kKeyWidth + key_head * kKeyDim + (tid - 128);
+
+    float ha0 = 0.0f, ha1 = 0.0f, ha2 = 0.0f;
+    float hv0 = 0.0f, hv1 = 0.0f, hv2 = 0.0f;
+    if (tid < 128) {
+      copy_conv_taps4(s_wq[tid], conv_weight_ptr, q_ch);
+      if (tid < kVPerCta) {
+        copy_conv_taps4(s_wv[tid], conv_weight_ptr, v_ch);
+      }
+      if (start_init > 0 && conv_block_id >= 0) {
+        const elem_t* st = conv_state_ptr + static_cast<int64_t>(conv_block_id) * conv_block_stride;
+        ha0 = to_f32(st[0 * kChannels + q_ch]);
+        ha1 = to_f32(st[1 * kChannels + q_ch]);
+        ha2 = to_f32(st[2 * kChannels + q_ch]);
+        if (tid < kVPerCta) {
+          hv0 = to_f32(st[0 * kChannels + v_ch]);
+          hv1 = to_f32(st[1 * kChannels + v_ch]);
+          hv2 = to_f32(st[2 * kChannels + v_ch]);
+        }
+      }
+    } else {
+      copy_conv_taps4(s_wk[tid - 128], conv_weight_ptr, k_ch);
+      if (start_init > 0 && conv_block_id >= 0) {
+        const elem_t* st = conv_state_ptr + static_cast<int64_t>(conv_block_id) * conv_block_stride;
+        ha0 = to_f32(st[0 * kChannels + k_ch]);
+        ha1 = to_f32(st[1 * kChannels + k_ch]);
+        ha2 = to_f32(st[2 * kChannels + k_ch]);
+      }
+    }
+
+    float s[kKPerThread][kVecV];
+    if (start_init > 0) {
+      const state_t* src = state_ptr + static_cast<int64_t>(head) * kKeyDim * kValueDim +
+                           static_cast<int64_t>(block_id) * block_stride + v_col;
+#pragma unroll
+      for (int ki = 0; ki < kKPerThread; ++ki) {
+        const float4 v4 = load_state4(src + static_cast<int64_t>(k_start + ki) * kValueDim);
+        s[ki][0] = v4.x;
+        s[ki][1] = v4.y;
+        s[ki][2] = v4.z;
+        s[ki][3] = v4.w;
+      }
+    } else {
+#pragma unroll
+      for (int ki = 0; ki < kKPerThread; ++ki) {
+#pragma unroll
+        for (int vi = 0; vi < kVecV; ++vi) {
+          s[ki][vi] = 0.0f;
+        }
+      }
+    }
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+    auto write_state_slice = [&](state_t* dst, bool is_live) {
+#pragma unroll
+      for (int ki = 0; ki < kKPerThread; ++ki) {
+        state_t* row_dst = dst + static_cast<int64_t>(k_start + ki) * kValueDim;
+        const float4 v4 = make_float4(s[ki][0], s[ki][1], s[ki][2], s[ki][3]);
+        if (is_live) {
+          store_state4(row_dst, v4);
+        } else {
+          store_state4_cs(row_dst, v4);
+        }
+      }
+    };
+
+    const int64_t qkv_stride = static_cast<int64_t>(qkv_stride_i32);
+    for (int32_t i = 0; i < count; ++i) {
+      const int32_t tok_i32 = first + i;
+      const elem_t* qkv_row = qkv_ptr + static_cast<int64_t>(tok_i32) * qkv_stride;
+
+      if (tid < 128) {
+        float w_a[4];
+        unpack_conv_taps4(s_wq[tid], w_a);
+        const float xq = to_f32(qkv_row[q_ch]);
+        const float acc_q = fmaf(w_a[3], xq, fmaf(w_a[2], ha2, fmaf(w_a[1], ha1, w_a[0] * ha0)));
+        const float q_elem = to_f32(from_f32(acc_q / (1.0f + __expf(-acc_q))));
+        ha0 = ha1;
+        ha1 = ha2;
+        ha2 = xq;
+        sq[tid] = q_elem;
+
+        if (tid < kVPerCta) {
+          float w_v[4];
+          unpack_conv_taps4(s_wv[tid], w_v);
+          const float xv = to_f32(qkv_row[v_ch]);
+          const float acc_v =
+              fmaf(w_v[3], xv, fmaf(w_v[2], hv2, fmaf(w_v[1], hv1, w_v[0] * hv0)));
+          const float v_elem = to_f32(from_f32(acc_v / (1.0f + __expf(-acc_v))));
+          hv0 = hv1;
+          hv1 = hv2;
+          hv2 = xv;
+          sv[tid] = v_elem;
+        }
+
+        const float w_qss = warp_sum(q_elem * q_elem);
+        if (lane == 0) {
+          s_norm_q[warp] = w_qss;
+        }
+        if (tid == 0) {
+          const float a_val = to_f32(a_ptr[tok_i32 * gate_stride_i32 + head]);
+          const float b_val = to_f32(b_ptr[tok_i32 * gate_stride_i32 + head]);
+          float eg, bt;
+          decay_and_step(a_val, b_val, neg_exp_a_log, dt_bias, eg, bt);
+          s_gate[0] = eg;
+          s_gate[1] = bt;
+        }
+      } else {
+        float w_a[4];
+        unpack_conv_taps4(s_wk[tid - 128], w_a);
+        const int idx = tid - 128;
+        const float xk = to_f32(qkv_row[k_ch]);
+        const float acc_k = fmaf(w_a[3], xk, fmaf(w_a[2], ha2, fmaf(w_a[1], ha1, w_a[0] * ha0)));
+        const float k_elem = to_f32(from_f32(acc_k / (1.0f + __expf(-acc_k))));
+        ha0 = ha1;
+        ha1 = ha2;
+        ha2 = xk;
+        sk[idx] = k_elem;
+        const float w_kss = warp_sum(k_elem * k_elem);
+        if (lane == 0) {
+          s_norm_k[warp - 4] = w_kss;
+        }
+      }
+      __syncthreads();
+
+      if (i == 0 && conv_block_id >= 0 && tid == 0) {
+        const int32_t done_idx = row * kKeyHeads + key_head;
+        uint32_t prev;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                     : "=r"(prev)
+                     : "l"(&g_gdn_conv_done[done_idx])
+                     : "memory");
+        const bool last = (prev + 1u == kConvTarget);
+        if (last) {
+          asm volatile("st.relaxed.gpu.global.u32 [%0], 0;"
+                       :: "l"(&g_gdn_conv_done[done_idx])
+                       : "memory");
+        }
+        s_is_last_qk = last ? 1 : 0;
+      }
+
+      const float k_inv =
+          rsqrtf((s_norm_k[0] + s_norm_k[1]) + (s_norm_k[2] + s_norm_k[3]) + kL2Eps);
+      const float exp_g = s_gate[0];
+
+      float partial_k[kVecV] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+      for (int ki = 0; ki < kKPerThread; ++ki) {
+        const float sk_val = sk[k_start + ki] * k_inv;
+#pragma unroll
+        for (int vi = 0; vi < kVecV; ++vi) {
+          s[ki][vi] *= exp_g;
+          partial_k[vi] = fmaf(sk_val, s[ki][vi], partial_k[vi]);
+        }
+      }
+#pragma unroll
+      for (int off = 16; off >= kVLanes; off >>= 1) {
+#pragma unroll
+        for (int vi = 0; vi < kVecV; ++vi) {
+          partial_k[vi] += __shfl_xor_sync(0xFFFFFFFFu, partial_k[vi], off);
+        }
+      }
+      if (sub_k == 0) {
+        *reinterpret_cast<float4*>(&s_red_k[warp][v_local]) =
+            make_float4(partial_k[0], partial_k[1], partial_k[2], partial_k[3]);
+      }
+      __syncthreads();
+
+      float4 rec = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+      for (int w = 0; w < kNormWarps; ++w) {
+        const float4 pk = *reinterpret_cast<const float4*>(&s_red_k[w][v_local]);
+        rec.x += pk.x;
+        rec.y += pk.y;
+        rec.z += pk.z;
+        rec.w += pk.w;
+      }
+      const float4 v4 = *reinterpret_cast<const float4*>(&sv[v_local]);
+      const float beta = s_gate[1];
+      const float delta[kVecV] = {
+          (v4.x - rec.x) * beta,
+          (v4.y - rec.y) * beta,
+          (v4.z - rec.z) * beta,
+          (v4.w - rec.w) * beta,
+      };
+
+      const float q_inv =
+          rsqrtf((s_norm_q[0] + s_norm_q[1]) + (s_norm_q[2] + s_norm_q[3]) + kL2Eps) * scale;
+      float partial_q[kVecV] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+      for (int ki = 0; ki < kKPerThread; ++ki) {
+        const float sk_val = sk[k_start + ki] * k_inv;
+        const float sq_val = sq[k_start + ki] * q_inv;
+#pragma unroll
+        for (int vi = 0; vi < kVecV; ++vi) {
+          const float updated = fmaf(sk_val, delta[vi], s[ki][vi]);
+          s[ki][vi] = updated;
+          partial_q[vi] = fmaf(sq_val, updated, partial_q[vi]);
+        }
+#if EVOSERVE_STATE_DTYPE == 1
+        const float2 q0 = __bfloat1622float2(__floats2bfloat162_rn(s[ki][0], s[ki][1]));
+        const float2 q1 = __bfloat1622float2(__floats2bfloat162_rn(s[ki][2], s[ki][3]));
+        s[ki][0] = q0.x;
+        s[ki][1] = q0.y;
+        s[ki][2] = q1.x;
+        s[ki][3] = q1.y;
+#endif
+      }
+#pragma unroll
+      for (int off = 16; off >= kVLanes; off >>= 1) {
+#pragma unroll
+        for (int vi = 0; vi < kVecV; ++vi) {
+          partial_q[vi] += __shfl_xor_sync(0xFFFFFFFFu, partial_q[vi], off);
+        }
+      }
+      if (sub_k == 0) {
+        *reinterpret_cast<float4*>(&s_red_q[warp][v_local]) =
+            make_float4(partial_q[0], partial_q[1], partial_q[2], partial_q[3]);
+      }
+      __syncthreads();
+
+      if (batch_norm) {
+        // Defer inter-CTA cluster norm exchange until all `count <= 8` tokens finish so the
+        // recurrence loop runs with ZERO cluster barriers (2 total instead of `count + 1`).
+        if (tid < kVPerCta) {
+          float raw_v = 0.0f;
+#pragma unroll
+          for (int w = 0; w < kNormWarps; ++w) {
+            raw_v += s_red_q[w][tid];
+          }
+          const float x_v = to_f32(from_f32(raw_v));
+          s_out_x[i][tid] = x_v;
+          const float w_ss = warp_sum(x_v * x_v);
+          if constexpr (kVPerCta == 32) {
+            if (tid == 0) {
+              s_cta_ss[i] = w_ss;
+            }
+          } else {
+            if (lane == 0) {
+              s_norm_out[warp] = w_ss;
+            }
+            asm volatile("bar.sync 1, 64;" ::: "memory");
+            if (tid == 0) {
+              s_cta_ss[i] = s_norm_out[0] + s_norm_out[1];
+            }
+          }
+        }
+      } else {
+        float x_v = 0.0f;
+        if (tid < kVPerCta) {
+          float raw_v = 0.0f;
+#pragma unroll
+          for (int w = 0; w < kNormWarps; ++w) {
+            raw_v += s_red_q[w][tid];
+          }
+          x_v = to_f32(from_f32(raw_v));
+          const float w_ss = warp_sum(x_v * x_v);
+          if constexpr (kVPerCta == 32) {
+            if (tid == 0) {
+              s_cta_ss[i & 1] = w_ss;
+            }
+          } else {
+            if (lane == 0) {
+              s_norm_out[warp] = w_ss;
+            }
+            asm volatile("bar.sync 1, 64;" ::: "memory");
+            if (tid == 0) {
+              s_cta_ss[i & 1] = s_norm_out[0] + s_norm_out[1];
+            }
+          }
+        }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        asm volatile("barrier.cluster.arrive.aligned;\n" ::: "memory");
+        asm volatile("barrier.cluster.wait.aligned;\n" ::: "memory");
+#endif
+        if (tid < kVPerCta) {
+          const uint32_t local_ss_addr =
+              static_cast<uint32_t>(__cvta_generic_to_shared(&s_cta_ss[i & 1]));
+          float total_ss = 0.0f;
+#pragma unroll
+          for (int cr = 0; cr < kClusterV; ++cr) {
+            float peer_ss = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+            asm volatile(
+                "{ .reg .u32 rem;\n"
+                "  mapa.shared::cluster.u32 rem, %1, %2;\n"
+                "  ld.shared::cluster.f32 %0, [rem]; }\n"
+                : "=f"(peer_ss)
+                : "r"(local_ss_addr), "r"(cr));
+#endif
+            total_ss += peer_ss;
+          }
+          const float g_val =
+              to_f32(z_ptr[tok_i32 * z_stride_i32 + head * kValueDim + v_base + tid]);
+          const float inv_rms =
+              rsqrtf(total_ss * (1.0f / static_cast<float>(kValueDim)) + norm_eps);
+          const float opened = 1.0f / (1.0f + __expf(-g_val));
+          const float gated = (sigmoid_gate != 0) ? opened : (g_val * opened);
+          const float y = (x_v * inv_rms * norm_w) * gated;
+          out_ptr[(static_cast<int64_t>(tok_i32) * kValueHeads + head) * kValueDim + v_base +
+                  tid] = from_f32(y);
+        }
+      }
+
+      if (i + 1 < count) {
+        state_t* const head_base = state_ptr + static_cast<int64_t>(head) * kKeyDim * kValueDim;
+        const bool is_ckpt = (checkpoint == start_init + i + 1);
+        if (per_token != 0) {
+          const int32_t tb = token_blocks_ptr[tok_i32];
+          if (tb >= 0) {
+            write_state_slice(head_base + static_cast<int64_t>(tb) * block_stride + v_col, false);
+          }
+        }
+        if (is_ckpt) {
+          write_state_slice(
+              head_base + static_cast<int64_t>(checkpoint_blocks_ptr[row]) * block_stride + v_col,
+              false);
+        }
+        if (conv_block_id >= 0) {
+          const int32_t c_tb = (conv_per_token != 0) ? conv_token_blocks_ptr[tok_i32] : -1;
+          const int32_t c_ck = is_ckpt ? conv_checkpoint_blocks_ptr[row] : -1;
+          const int32_t c_blocks[2] = {c_tb, c_ck};
+#pragma unroll
+          for (int cb = 0; cb < 2; ++cb) {
+            if (c_blocks[cb] >= 0) {
+              elem_t* cdst = conv_state_ptr + static_cast<int64_t>(c_blocks[cb]) * conv_block_stride;
+              if (tid < kVPerCta) {
+                store_conv_ring3(cdst, kChannels, v_ch, hv0, hv1, hv2);
+              }
+              if (owns_qk_conv) {
+                if (tid < 128) {
+                  store_conv_ring3(cdst, kChannels, q_ch, ha0, ha1, ha2);
+                } else {
+                  store_conv_ring3(cdst, kChannels, k_ch, ha0, ha1, ha2);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (batch_norm) {
+      // Single batched cluster barrier to exchange `s_cta_ss[0..count-1]` across the cluster and
+      // emit all gated RMS-normalized token outputs in one coalesced pass.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+      asm volatile("barrier.cluster.arrive.aligned;\n" ::: "memory");
+      asm volatile("barrier.cluster.wait.aligned;\n" ::: "memory");
+#else
+      __syncthreads();
+#endif
+      if (tid < kVPerCta) {
+        for (int32_t i = 0; i < count; ++i) {
+          const uint32_t local_ss_addr =
+              static_cast<uint32_t>(__cvta_generic_to_shared(&s_cta_ss[i]));
+          float total_ss = 0.0f;
+#pragma unroll
+          for (int cr = 0; cr < kClusterV; ++cr) {
+            float peer_ss = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+            asm volatile(
+                "{ .reg .u32 rem;\n"
+                "  mapa.shared::cluster.u32 rem, %1, %2;\n"
+                "  ld.shared::cluster.f32 %0, [rem]; }\n"
+                : "=f"(peer_ss)
+                : "r"(local_ss_addr), "r"(cr));
+#endif
+            total_ss += peer_ss;
+          }
+          const int32_t tok_i32 = first + i;
+          const float g_val =
+              to_f32(z_ptr[tok_i32 * z_stride_i32 + head * kValueDim + v_base + tid]);
+          const float inv_rms =
+              rsqrtf(total_ss * (1.0f / static_cast<float>(kValueDim)) + norm_eps);
+          const float opened = 1.0f / (1.0f + __expf(-g_val));
+          const float gated = (sigmoid_gate != 0) ? opened : (g_val * opened);
+          const float y = (s_out_x[i][tid] * inv_rms * norm_w) * gated;
+          out_ptr[(static_cast<int64_t>(tok_i32) * kValueHeads + head) * kValueDim + v_base +
+                  tid] = from_f32(y);
+        }
+      }
+    }
+
+    // Ensure every CTA in the cluster has finished reading peers' `s_cta_ss` and writing `out_ptr`
+    // before any CTA signals dependent `out_proj` or exits (required by PTX DSMEM lifetime rules).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("barrier.cluster.arrive.aligned;\n" ::: "memory");
+    asm volatile("barrier.cluster.wait.aligned;\n" ::: "memory");
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#else
+    __syncthreads();
+#endif
+
+    const int32_t last_tok_i32 = first + count - 1;
+    if (conv_block_id >= 0) {
+      const bool is_last_qk = (s_is_last_qk != 0);
+      const int32_t last_c_tb = (conv_per_token != 0) ? conv_token_blocks_ptr[last_tok_i32] : -1;
+      const bool conv_already_live = (conv_per_token != 0) && (last_c_tb == conv_block_id);
+      const int32_t c_out[3] = {
+          (checkpoint == end) ? conv_checkpoint_blocks_ptr[row] : -1,
+          last_c_tb,
+          conv_already_live ? -1 : conv_block_id,
+      };
+#pragma unroll
+      for (int cb = 0; cb < 3; ++cb) {
+        if (c_out[cb] >= 0) {
+          elem_t* cdst = conv_state_ptr + static_cast<int64_t>(c_out[cb]) * conv_block_stride;
+          if (tid < kVPerCta) {
+            store_conv_ring3(cdst, kChannels, v_ch, hv0, hv1, hv2);
+          }
+          if (is_last_qk) {
+            if (tid < 128) {
+              store_conv_ring3(cdst, kChannels, q_ch, ha0, ha1, ha2);
+            } else {
+              store_conv_ring3(cdst, kChannels, k_ch, ha0, ha1, ha2);
+            }
+          }
+        }
+      }
+    }
+
+    state_t* const head_base = state_ptr + static_cast<int64_t>(head) * kKeyDim * kValueDim;
+    const int32_t last_tb = (per_token != 0) ? token_blocks_ptr[last_tok_i32] : -1;
+    const bool already_live = (per_token != 0) && (last_tb == block_id);
+    const int32_t out_blocks[3] = {
+        (checkpoint == end) ? checkpoint_blocks_ptr[row] : -1,
+        last_tb,
+        already_live ? -1 : block_id,
+    };
+#pragma unroll
+    for (int b = 0; b < 3; ++b) {
+      const int32_t dst_block = out_blocks[b];
+      if (dst_block >= 0) {
+        write_state_slice(
+            head_base + static_cast<int64_t>(dst_block) * block_stride + v_col,
+            dst_block == block_id);
+      }
+    }
+  }
+}
+#endif

@@ -4,6 +4,9 @@ from evoserve_compile import cuda
 
 
 def compile(request):
+    name = str(request.fields.get("KERNEL", "evoserve_topk_sort_64_bf16"))
+    if name not in ("evoserve_topk_sort_32_bf16", "evoserve_topk_sort_64_bf16"):
+        raise ValueError(f"unknown topk_sort kernel: {name}")
     unit = cuda.Unit(
         source=request.package / "topk_sort.cu",
         standard="c++20",
@@ -31,7 +34,7 @@ def compile(request):
         request,
         unit,
         cuda.Kernel(
-            name="evoserve_topk_sort_bf16",
+            name=name,
             warps=32,
             signature=signature,
             pdl=True,

@@ -1,19 +1,14 @@
 //! A judge of an update: how often the code on trial chooses another token than the code it
 //! replaces, on the same inputs.
 //!
-//! While an update prepares, and while it is on trial, the base computes batches it pairs with
-//! both sides on the same inputs, and the span of `Model::forward` of the side being judged
-//! refers to the other side's (`span.reference()`): the code that serves while the update
-//! prepares, the kept code while it is on trial. This probe attaches to the model's `forward`
-//! and writes three counters: the positions the two sides computed, those where they chose
-//! differently, and of those the ones that are no near tie. A choice is a near tie when each
-//! side's token is among the other side's five most likely tokens at that position (the rule of
-//! vLLM's `check_logprobs_close`): a kernel that is not batch-invariant may move a token there.
-//!
-//! The deployment states the bound the trial rolls back at as a threshold on these metrics, the
-//! `trial` controller's `Thresholds::metrics` it registers in its `main`:
-//! `departed_tokens_total = 0` rolls back the update at the first token it departs on beyond a
-//! near tie.
+//! While a generation update prepares, the engine's resident shadow sandbox computes its probe
+//! steps with both sides on the same inputs, and the span of `Model::forward` of the generation
+//! being judged refers to the serving generation's (`span.reference()`). This probe attaches to
+//! the model's `forward` and writes three counters: the positions the two sides computed, those
+//! where they chose differently, and of those the ones that are no near tie. A choice is a near
+//! tie when each side's token is among the other side's five most likely tokens at that position
+//! (the rule of vLLM's `check_logprobs_close`): a kernel that is not batch-invariant may move a
+//! token there.
 //!
 //! Register this standalone probe package in a deployment's `main` via [`register`].
 

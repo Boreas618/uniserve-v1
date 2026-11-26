@@ -79,7 +79,7 @@ use super::ranks::{
 };
 use super::shapes::{lowered, step_budget};
 use super::{epoch, operations};
-use crate::executor::{Executor, Shadow, WorkerExecutor};
+use crate::executor::{Executor, WorkerExecutor};
 use crate::memory::client::{StorageClient, StorageLaunch};
 use crate::memory::room::RoomAsk;
 use crate::parallel::Rendezvous;
@@ -128,10 +128,6 @@ pub struct Engine {
     pub(crate) remotes: Vec<Arc<Remote>>,
     /// On a peer, its link to the scheduler node.
     pub(crate) upstream: Option<Upstream>,
-    /// On a peer, where the end of its own preparation of each generation is told, with the
-    /// operators it has no comparison for or its failure: the scheduler node's preparation waits
-    /// for it before its shadow pass reaches this process's ranks (`DataOperation::Prepared`).
-    pub(crate) prepared: Option<Sender<operations::Preparation>>,
     /// On a peer, synchronizes staged module loads with the scheduler node's batch boundary so
     /// `cuLibraryLoadData` / `cuKernelGetFunction` never run concurrently with active collectives.
     pub(crate) peer_modules: Option<Arc<epoch::PeerModules>>,
@@ -157,8 +153,6 @@ pub(crate) struct SchedulerThread {
     pub(crate) inbox: Sender<Message>,
     /// The scheduler's one channel out.
     pub(crate) outputs: Receiver<Output>,
-    /// The shadow pass a generation update opens over the scheduler's batches.
-    pub(crate) shadow: Arc<Mutex<Shadow>>,
     /// The thread the scheduler runs on until it stops.
     pub(crate) thread: JoinHandle<()>,
 }
@@ -193,19 +187,10 @@ impl Engine {
             .collect()
     }
 
-    /// Each scheduler's shadow pass, in the order of the session's schedulers.
-    pub(crate) fn shadows(&self) -> Vec<Arc<Mutex<Shadow>>> {
-        self.schedulers
-            .iter()
-            .map(|scheduler| Arc::clone(&scheduler.shadow))
-            .collect()
-    }
-
     /// The schedulers of the session `open` stated and `opened` responded, one per entry of
     /// `open.schedulers` in that order, each on its thread over its end of its queue pair in
     /// `pairs` and the executor `executor_of(index, groups, inbox)` gives it: the executor of
-    /// its worker groups `groups`, which sends to its channel `inbox`, and the shadow pass over
-    /// its batches. `capacities` is what each worker group of the session serves, by its number;
+    /// its worker groups `groups`, which sends to its channel `inbox`. `capacities` is what each worker group of the session serves, by its number;
     /// the first generation is its modules, its built-in packages' module and its deployment's
     /// module, whose schedule every scheduler serves over the built-in one (none for the built-in
     /// schedule alone), with the numerics its kernels compute with, which every scheduler binds
@@ -236,11 +221,7 @@ impl Engine {
             (registry::Module, Option<registry::Module>, Numerics),
             Option<Arc<nn::Checkpoint>>,
         ),
-        mut executor_of: impl FnMut(
-            usize,
-            &[GroupId],
-            Sender<Message>,
-        ) -> Result<(Box<dyn Executor>, Arc<Mutex<Shadow>>)>,
+        mut executor_of: impl FnMut(usize, &[GroupId], Sender<Message>) -> Result<Box<dyn Executor>>,
         session: Box<dyn FnOnce() -> Result<()> + Send>,
     ) -> Result<Self> {
         let config = &launch.engine_config;
@@ -303,7 +284,7 @@ impl Engine {
 
             let (inbox, mailbox) = crossbeam_channel::unbounded();
             let (output, outputs) = crossbeam_channel::unbounded();
-            let (executor, shadow) = executor_of(index, listed, inbox.clone())?;
+            let executor = executor_of(index, listed, inbox.clone())?;
 
             let mut scheduler = Scheduler::new(
                 scheduling.clone(),
@@ -340,7 +321,6 @@ impl Engine {
             schedulers.push(SchedulerThread {
                 inbox,
                 outputs,
-                shadow,
                 thread,
             });
         }
@@ -371,7 +351,6 @@ impl Engine {
             head: None,
             remotes: Vec::new(),
             upstream: None,
-            prepared: None,
             peer_modules: None,
             liveness: None,
             counters: Arc::new(Mutex::new(None)),
@@ -426,7 +405,6 @@ impl Engine {
             session,
             counters,
             streams,
-            prepared,
             peer_modules,
             // What holds no device state: bounds, step values, stamps and descriptions.
             limits: _,
@@ -495,7 +473,7 @@ impl Engine {
         if let Some(upstream) = &upstream {
             upstream.close();
         }
-        drop((remotes, liveness, prepared, peer_modules));
+        drop((remotes, liveness, peer_modules));
 
         // The workers have all joined and drained their streams; stop queueing tens of thousands
         // of deferred VMM unmaps into `cuda-reclaim` right before `PrimaryContext::reset_all`
@@ -758,8 +736,13 @@ pub(crate) fn start(
     if !standby(launch) {
         // Beside a serving epoch that holds the quota, the warm processes may pass it by more
         // than this start's own segments give back: the serving epoch gives the rest first.
-        epoch::ask_warm_room(&head, &binding, room.as_ref())?;
+        // If we share KV regions with that serving epoch, any tail segments it withdrew remain
+        // retained by us until we release them too before reserving our warm process.
+        let asked_warm_room = epoch::ask_warm_room(&head, &binding, room.as_ref())?;
         epoch::keep_warm_segments(&mut head, &binding)?;
+        if asked_warm_room && shares_regions == Some(true) {
+            epoch::release_withdrawn_shared(&mut head, &binding)?;
+        }
         binding
             .reserve_serving()
             .context("reserving the warm processes in their GPUs' quotas")?;
@@ -823,14 +806,8 @@ pub(crate) fn start(
             Some(Arc::new(model_runner.checkpoint_read()?)),
         ),
         |_, groups, inbox| {
-            let scratch = groups
-                .iter()
-                .filter_map(|group| Some((*group, route.scratch(*group)?)))
-                .collect();
-            let shadow = Arc::new(Mutex::new(Shadow::over(groups.to_vec(), scratch)));
-            let groups =
-                WorkerExecutor::new(Arc::clone(&route), groups, inbox, Arc::clone(&shadow))?;
-            Ok((Box::new(groups) as Box<dyn Executor>, shadow))
+            let groups = WorkerExecutor::new(Arc::clone(&route), groups, inbox)?;
+            Ok(Box::new(groups) as Box<dyn Executor>)
         },
         session,
     )?;
@@ -1006,19 +983,16 @@ fn start_peer(
         })
         .context("responding to the scheduler node's session")?;
 
-    let (prepared, preparations) = crossbeam_channel::unbounded();
     let peer_modules = Arc::new(epoch::PeerModules::default());
     // A peer runs no scheduler: its step values are the launch's until the scheduler node relays
     // a revision's, which its control thread takes (its watchdog's bound, its report period, its
-    // NVTX ranges); it waits for its own preparation of a generation within their comparison
-    // bound, as the scheduler node's shadow pass does.
+    // NVTX ranges).
     let tuning = Arc::new(ArcSwap::from_pointee(Tuning::of(
         &launch.engine_config,
         launch.revision,
     )));
     let operate = operations::operator(
         (Arc::clone(&binding), workers.clone()),
-        preparations,
         Arc::clone(&peer_modules),
         Arc::clone(&tuning),
         launch.engine_config.clone(),
@@ -1062,7 +1036,6 @@ fn start_peer(
         shares_regions: None,
         remotes: Vec::new(),
         upstream: Some(upstream),
-        prepared: Some(prepared),
         peer_modules: Some(peer_modules),
         liveness: Some(liveness),
         counters: Arc::new(Mutex::new(counters)),

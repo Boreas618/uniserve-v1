@@ -15,7 +15,6 @@
 //! on every layer — eliminating cross-rank MoE straggler skew before the single `all_reduce`.
 //! When intermediate-sharding is not aligned, ranks fall back to contiguous expert sharding.
 
-use std::cell::RefCell;
 use std::ops::Range;
 
 use layers::prelude::*;
@@ -23,10 +22,9 @@ use evoserve::checkpoint::Selection;
 
 use crate::config::Config;
 use crate::kernels::{
-    Align, AlignArgs, AlignPacked, AlignPackedArgs, Combine, CombineArgs, ExpertDown,
-    ExpertDownArgs, ExpertDownPacked, ExpertDownPackedArgs, ExpertUp, ExpertUpArgs, ExpertUpPacked,
-    ExpertUpPackedArgs, Grouping, Route, RouteArgs, SharedDownCombine, SharedDownCombineArgs,
-    SharedUpSwigluQuant, SharedUpSwigluQuantArgs, SwigluQuant, SwigluQuantArgs, supports_sm100_moe,
+    Align, AlignArgs, Combine, CombineArgs, ExpertDown, ExpertDownArgs, ExpertUp, ExpertUpArgs,
+    Grouping, Route, RouteArgs, SharedDownCombine, SharedDownCombineArgs, SharedUpSwigluQuant,
+    SharedUpSwigluQuantArgs, SwigluQuant, SwigluQuantArgs,
 };
 use crate::linear::BlockScaled;
 
@@ -41,9 +39,6 @@ pub struct Experts {
     up_gate: (Tensor, Tensor),
     /// `[held, hidden, inter_local / 2]` U8 and `[held, hidden, inter_local / 32]`.
     down: (Tensor, Tensor),
-    /// Persistent writable model tables holding pre-packed `tcgen05` `32x128b` UE8M0 scales
-    /// `(up_gate_packed, down_packed, init_state)` initialized once inside `AlignPacked`.
-    packed_scales: Option<RefCell<(Tensor, Tensor, Tensor)>>,
     /// The shared expert's `[w1 | w3]` and `w2`, sharded identically to the routed experts.
     shared_up_gate: BlockScaled,
     shared_down: BlockScaled,
@@ -269,30 +264,11 @@ impl Experts {
             _ => Parallel::Row(split),
         };
 
-        // Persistent 1D-TMA-packed UE8M0 scale tables initialized once inside `AlignPacked`:
-        //   - up_pack: `[held, 2*(inter/128) + has_half, hidden/128, 512]`
-        //   - dn_pack: `[held, hidden/128, ceil(inter/128), 512]`
-        let packed_scales = if supports_sm100_moe(count, hidden, inter_local, 16) {
-            let up_pack_tiles = 2 * (inter_local / 128) + usize::from(inter_local % 128 != 0);
-            let dn_pack_slabs = (inter_local / 32).div_ceil(4);
-            Some(RefCell::new((
-                up_gate
-                    .1
-                    .zeros_on(&[count, up_pack_tiles, hidden / 128, 512], DType::U8)?,
-                down.1
-                    .zeros_on(&[count, hidden / 128, dn_pack_slabs, 512], DType::U8)?,
-                bias.zeros_on(&[1], DType::I32)?,
-            )))
-        } else {
-            None
-        };
-
         Ok(Self {
             gate: BlockScaled::new(gate, hidden, experts, Parallel::None)?,
             bias,
             up_gate,
             down,
-            packed_scales,
             shared_up_gate: BlockScaled::from_parts(shared_up_weight, Some(shared_up_scale))?,
             shared_down: BlockScaled::new(shared_fp8.at("w2"), intermediate, hidden, row)?,
             held,
@@ -332,66 +308,31 @@ impl Experts {
         let mut h_codes = Tensor::temporary(&[grouping.capacity, intermediate], DType::Fp8);
         let mut h_scales = Tensor::temporary(&[grouping.capacity, intermediate / 32], DType::U8);
         let mut products = Tensor::temporary(&[tokens * top, x.width()], DType::Bf16);
-        if let Some(packed) = &self.packed_scales {
-            let mut packed = packed.borrow_mut();
-            let (up_packed, down_packed, state) = &mut *packed;
-            call::<AlignPacked>(AlignPackedArgs {
-                routes: &routes,
-                first: self.held.start,
-                held,
-                up_scale: &self.up_gate.1,
-                down_scale: &self.down.1,
-                up_packed,
-                down_packed,
-                state,
-                out: &mut aligned,
-            })?;
-            call::<ExpertUpPacked>(ExpertUpPackedArgs {
-                codes: x_codes,
-                scales: x_scales,
-                aligned: &aligned,
-                routes: &routes,
-                up_gate: &self.up_gate.0,
-                scale: up_packed,
-                limit: self.limit,
-                h_codes: &mut h_codes,
-                h_scales: &mut h_scales,
-            })?;
-            call::<ExpertDownPacked>(ExpertDownPackedArgs {
-                h_codes: &h_codes,
-                h_scales: &h_scales,
-                aligned: &aligned,
-                down: &self.down.0,
-                scale: down_packed,
-                out: &mut products,
-            })?;
-        } else {
-            call::<Align>(AlignArgs {
-                routes: &routes,
-                first: self.held.start,
-                held,
-                out: &mut aligned,
-            })?;
-            call::<ExpertUp>(ExpertUpArgs {
-                codes: x_codes,
-                scales: x_scales,
-                aligned: &aligned,
-                routes: &routes,
-                up_gate: &self.up_gate.0,
-                scale: &self.up_gate.1,
-                limit: self.limit,
-                h_codes: &mut h_codes,
-                h_scales: &mut h_scales,
-            })?;
-            call::<ExpertDown>(ExpertDownArgs {
-                h_codes: &h_codes,
-                h_scales: &h_scales,
-                aligned: &aligned,
-                down: &self.down.0,
-                scale: &self.down.1,
-                out: &mut products,
-            })?;
-        }
+        call::<Align>(AlignArgs {
+            routes: &routes,
+            first: self.held.start,
+            held,
+            out: &mut aligned,
+        })?;
+        call::<ExpertUp>(ExpertUpArgs {
+            codes: x_codes,
+            scales: x_scales,
+            aligned: &aligned,
+            routes: &routes,
+            up_gate: &self.up_gate.0,
+            scale: &self.up_gate.1,
+            limit: self.limit,
+            h_codes: &mut h_codes,
+            h_scales: &mut h_scales,
+        })?;
+        call::<ExpertDown>(ExpertDownArgs {
+            h_codes: &h_codes,
+            h_scales: &h_scales,
+            aligned: &aligned,
+            down: &self.down.0,
+            scale: &self.down.1,
+            out: &mut products,
+        })?;
         drop((h_codes, h_scales, aligned));
 
         let mut out = x.like();

@@ -15,10 +15,11 @@
 //! are lent to the kernel as tensors over the caller's memory for the call alone, and the kernel
 //! writes the tensors it is lent in place: it makes none.
 //!
-//! A paired forward compares a call of a function the update changed as the model's instance
-//! compares its own calls (`host::TensorHost::lend_compare`): the candidate writes shadow
-//! outputs, and the reference is the kernels of the model the update replaces, or the call's own
-//! kernel launched again under the kept generation for an update that keeps the model.
+//! A diagnostic forward of the resident shadow sandbox (`process::shadow`) compares a call of a
+//! function the update changed as the model's instance compares its own calls
+//! (`host::TensorHost::lend_compare`): the candidate writes shadow outputs, and the reference is
+//! the kernels of the model the update replaces, or the call's own kernel launched again under
+//! the kept generation for an update that keeps the model.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -154,7 +155,7 @@ fn launch(
 }
 
 /// Computes the kernel at `key` over the lent `arguments`, whose tensors `written` the call
-/// writes: by the kernel alone, or, in a paired forward that compares the call, by the candidate
+/// writes: by the kernel alone, or, in a diagnostic forward that compares the call, by the candidate
 /// over shadow outputs and then by the reference over the tensors themselves.
 pub(super) fn compute(
     loaded: &mut LoadedState,
