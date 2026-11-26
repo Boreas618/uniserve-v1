@@ -499,7 +499,6 @@ impl Serving {
             spec_same_marks(*old(self), *final(self)),
             forall|l: Set<int>| old(self).spec_linked(l) ==> #[trigger] final(self).spec_linked(l),
     {
-        let ghost pre = *self;
         if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
             return;
         }
@@ -524,6 +523,26 @@ impl Serving {
         if asked_at.0 == computed && asked_at.1 == in_flight {
             return;
         }
+        self.ask(slot, id, prompt);
+    }
+
+    /// Asks the model what request `id`, which holds `slot` and stages `prompt` positions,
+    /// computes next over its facts now, opening the slot's question.
+    fn ask(&mut self, slot: usize, id: RequestId, prompt: usize)
+        requires
+            old(self).wf(),
+            slot < old(self).entries@.len(),
+            slot < old(self).contexts.reqs@.len(),
+        ensures
+            final(self).wf(),
+            Self::spec_same_machines(*old(self), *final(self)),
+            spec_same_marks(*old(self), *final(self)),
+            forall|l: Set<int>| old(self).spec_linked(l) ==> #[trigger] final(self).spec_linked(l),
+    {
+        let ghost pre = *self;
+        let computed = self.contexts.reqs[slot].n;
+        let upper = self.contexts.upper_of(slot);
+        let in_flight = if upper >= computed { upper - computed } else { 0 };
         let generated = match self.requests.get(id) {
             Some(record) => record.generated.len(),
             None => 0,
@@ -3392,6 +3411,88 @@ impl Serving {
         }
     }
 
+    /// `Input::Invalidate`: no answer the model gave before stands. The open answer leaves whole
+    /// ([`Serving::withdraw`]), and each slot's request is asked again ([`Serving::ask_again`]).
+    fn invalidate(&mut self)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        if self.pending.is_some() {
+            self.withdraw();
+        }
+        let count = self.entries.len();
+        let mut slot: usize = 0;
+        while slot < count
+            invariant
+                self.spec_inv(),
+            decreases count - slot,
+        {
+            self.ask_again(slot);
+            slot += 1;
+        }
+    }
+
+    /// Asks the model again what the request in `slot` computes next, when it runs, has no
+    /// question open, no reservation and no copy between hosts: the positions the model stated
+    /// for its next step before are cleared (`Demand` of none), so no decision picks it until the
+    /// new answer, and the question is asked whatever was asked before. A request whose question
+    /// is open is left to that question's answer.
+    fn ask_again(&mut self, slot: usize)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
+            return;
+        }
+        let (request, prompt, eligible) = match &self.entries[slot] {
+            Some(e) => (
+                e.id,
+                e.prompt,
+                e.ended.is_none() && !e.reserved && e.question.is_none() && e.handoff.is_none(),
+            ),
+            None => return,
+        };
+        let runs = match self.contexts.reqs[slot].state {
+            RequestState::Running => true,
+            _ => false,
+        };
+        if !runs || !eligible {
+            return;
+        }
+
+        // The scheduler holds no positions for the request until the model answers again.
+        let ghost before = *self;
+        self.scheduler.take(SchedInput::Demand { request, pending: 0 });
+        let ghost taken = self.scheduler;
+        let _ = self.drain_scheduler();
+        proof {
+            crate::scheduler::lemma_sched_step(before.scheduler, taken, SchedInput::Demand { request, pending: 0 });
+            assert forall|x: RequestId| x != request implies #[trigger] self.spec_scheduled(x) == before.spec_scheduled(x) by {};
+            lemma_sched_frame(before, *self, slot as int, request);
+            lemma_except(before, Set::empty(), slot as int);
+            assert(before.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+            let e = self.entries@[slot as int].unwrap();
+            let r = self.requests.records_spec()[request];
+            let c = self.contexts.reqs@[slot as int];
+            assert(c.state == RequestState::Running);
+            assert(spec_live(r, c, e, before.spec_scheduled(request), 0));
+            assert(spec_runs(r, c, e, before.spec_scheduled(request), 0));
+            assert(self.spec_scheduled(request) is Some);
+            // `Demand` keeps the steps the scheduler counts in flight.
+            assert(spec_count(self.spec_scheduled(request)) == spec_count(before.spec_scheduled(request)));
+            lemma_runs_recounted(r, c, e, before.spec_scheduled(request), 0, self.spec_scheduled(request), 0);
+            assert(spec_runs(r, c, e, self.spec_scheduled(request), 0));
+            assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+            lemma_conclude(before, *self, slot as int, request, Set::empty());
+        }
+        self.ask(slot, request, prompt);
+    }
+
     /// Launches the pending answer once the pool placed every reservation it holds: `Requests`
     /// records each work's step in flight, the scheduler launches the answer, and each group's
     /// batch leaves as a [`Launch`]. An answer the scheduler no longer takes, or one of whose rows
@@ -6032,6 +6133,7 @@ impl Machine for Serving {
             Input::Drain { deadline } => self.drain(deadline),
             Input::Uncordon => self.uncordon(),
             Input::Withdraw => self.withdraw(),
+            Input::Invalidate => self.invalidate(),
             Input::Migrated(migrated) => self.migrated(migrated),
             Input::Tick { now } => self.tick(now),
             Input::Reclaim { block } => self.reclaim(block),

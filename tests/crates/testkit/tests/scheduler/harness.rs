@@ -35,7 +35,7 @@ use crossbeam_channel::{Receiver, unbounded};
 use engine::batch::Capacity;
 use engine::batch::cache::ContextPolicy;
 use engine::batch::{Batch, BatchOutput, CallOutput, CallStatus, ErrorCode, Shape, StepMode};
-use engine::scheduler::{Message, Output, Scheduler};
+use engine::scheduler::{GraphLimits, Message, Output, Scheduler};
 use proto::config::{
     BlockConfig, KvCacheConfig, SchedulerConfig, Tuning, WorkerGroupConfig, WorkerGroupId,
     WorkerGroupRole, WorkerRank,
@@ -723,6 +723,24 @@ impl Deployment {
             },
             call_window: 2,
             ..Capacity::default()
+        }
+    }
+
+    /// What a kernel generation of this deployment's graphs bounds a serving scheduler to
+    /// (`Message::SetGraphs`): each group's captured shapes and functions, and the scheduler
+    /// configuration, as a generation of another `num_draft_tokens` states them at its switch.
+    pub(crate) fn graphs(&self) -> GraphLimits {
+        let ids = 0..self.groups.len();
+        GraphLimits {
+            config: self.scheduler_config(),
+            buckets: ids
+                .clone()
+                .map(|index| (group_id(index), self.capacity(index).buckets.to_vec()))
+                .collect(),
+            functions: ids
+                .map(|index| (group_id(index), self.capacity(index).functions))
+                .collect(),
+            max_logprobs: limits().max_logprobs,
         }
     }
 

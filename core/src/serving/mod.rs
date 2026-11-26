@@ -403,6 +403,15 @@ pub enum Input {
     /// asked again. With no open answer it is refused. A scheduler whose pause must leave no
     /// answer open (a change of declarations at the pause's boundary) gives it.
     Withdraw,
+    /// What the model answered stands no more: the deployment's batch functions or the positions
+    /// a step of each may carry changed at a step boundary (a kernel generation's graphs). The
+    /// open answer, if any, is withdrawn whole as by [`Input::Withdraw`], and every running
+    /// request with no question open, no reservation and no copy between hosts is asked again,
+    /// the scheduler holding no positions for it until the model answers. A question still open
+    /// keeps waiting for its answer, which the model gives over what it serves then. A scheduler
+    /// gives it at the boundary that changes its graphs, so that no answer given before launches
+    /// after it.
+    Invalidate,
     /// A request with no step in flight, no reservation and no row on the device moves to
     /// `group`: its later steps run there.
     MoveGroup { request: RequestId, group: GroupId },

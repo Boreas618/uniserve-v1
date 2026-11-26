@@ -1001,6 +1001,41 @@ impl Scheduler {
         u32::try_from(index).unwrap_or(u32::MAX)
     }
 
+    /// Takes back every answer of the model that has not launched, at a boundary that changed
+    /// the functions the groups serve or the positions a step of each carries (a generation's
+    /// graphs, [`Scheduler::set_graphs`]): an answer given before names a function or a width
+    /// the groups' graphs may no longer hold. The machine withdraws its open answer, the
+    /// placements a pause held back for it included, and asks every request again
+    /// (`Input::Invalidate`); a held answer is formed again over the groups' graphs now, and the
+    /// questions are answered over them.
+    pub(super) fn invalidate_answers(&mut self) {
+        // The open answer's placements the pause held back: the withdrawal releases their
+        // reservations, so no placement of them is given to the machine at `Resume`.
+        self.deferred_places.clear();
+
+        let held: Vec<RequestId> = self
+            .cache
+            .iter()
+            .filter(|(_, entry)| entry.held.is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in held {
+            let Some((next, _)) = self.cache.get_mut(&id).and_then(|entry| entry.held.take())
+            else {
+                continue;
+            };
+            let view = self.serving.view(id.0).unwrap_or(next.view());
+            let forward = self.forward(id, view);
+            if let Some(entry) = self.cache.get_mut(&id) {
+                entry.function = forward.map(|(function, _)| function);
+                entry.held = Some((next, forward));
+            }
+        }
+
+        self.take(Input::Invalidate);
+        self.perform();
+    }
+
     /// Answers the question held about request `id` once it no longer waits
     /// ([`Scheduler::holds`]), over the request's facts as the machine states them now.
     pub(super) fn release_held(&mut self, id: RequestId) {

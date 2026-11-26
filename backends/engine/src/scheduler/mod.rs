@@ -861,6 +861,8 @@ impl Scheduler {
 
     /// Forms every batch from the next step on within `limits`, a kernel generation's graphs: the
     /// groups' captured shapes and functions, and the configuration lowered to the groups again.
+    /// Every answer of the model that has not launched is taken back and asked again over them
+    /// ([`Scheduler::invalidate_answers`]).
     fn set_graphs(&mut self, limits: &GraphLimits) {
         for group in &mut self.groups {
             if let Some((_, functions)) = limits.functions.iter().find(|(id, _)| *id == group.id())
@@ -898,6 +900,10 @@ impl Scheduler {
         self.limits.max_logprobs = limits.max_logprobs;
         let drafts = u32::try_from(self.config.draft_tokens).unwrap_or(u32::MAX);
         self.schedule.set_drafts(drafts);
+
+        // The answers given before name the functions and widths of the graphs replaced: none
+        // launches from here on, and each request is asked again over the graphs now.
+        self.invalidate_answers();
     }
 
     /// Takes the step values of `tuning` the scheduler keeps beside the step's budget: the report
@@ -1477,7 +1483,9 @@ impl Scheduler {
             Input::Learned(_) | Input::Listed(_) => cost::Operation::Learn,
             Input::Preempt { .. } => cost::Operation::Preempt,
             Input::Resume { .. } => cost::Operation::Resume,
-            Input::Drain { .. } | Input::Uncordon | Input::Withdraw => cost::Operation::Drain,
+            Input::Drain { .. } | Input::Uncordon | Input::Withdraw | Input::Invalidate => {
+                cost::Operation::Drain
+            }
             Input::MoveGroup { .. } => cost::Operation::Move,
             Input::Migrated(_) => cost::Operation::Migrated,
             Input::Replace { .. } => cost::Operation::Replace,

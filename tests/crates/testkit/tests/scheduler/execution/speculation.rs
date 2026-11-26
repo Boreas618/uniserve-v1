@@ -185,6 +185,53 @@ fn a_change_of_numerics_while_requests_verify_resumes_each_to_its_length() {
     }
 }
 
+/// A generation of another draft count switches a serving scheduler's graphs at a boundary
+/// (`Message::SetGraphs`), under requests that decode or verify: a generation that starts
+/// speculating serves `verify` and no `decode`, one that stops serves `decode` and no `verify`.
+/// Every step formed after the switch is one of the generation's functions, whatever the
+/// requests were asked before it, and every request generates the model's tokens to its length.
+#[test]
+fn a_switch_of_draft_count_under_requests_steps_each_with_the_new_functions() {
+    let decoding = Deployment::tokens();
+    let verifying = Deployment::tokens().speculative(3).verifying();
+    for (from, to, gone) in [
+        (decoding.clone(), verifying.clone(), "decode"),
+        (verifying, decoding, "verify"),
+    ] {
+        let mut harness = from.build();
+        drafter(&harness, 3);
+        let ids: Vec<RequestId> = (1..=4)
+            .map(|id| harness.submit(token(id, 12, 24)))
+            .collect();
+        harness.run_until(200, |harness| harness.tokens(ids[0]).len() >= 5);
+
+        let (reply, paused) = bounded(1);
+        harness.apply(Message::Pause(reply));
+        harness.run_until(40, |_| !paused.is_empty());
+        let formed = harness.batches().len();
+        let (reply, switched) = bounded(1);
+        harness.apply(Message::SetGraphs(Arc::new(to.graphs()), reply));
+        switched.try_recv().unwrap();
+        harness.apply(Message::Resume);
+        harness.settle(400);
+
+        let after: Vec<Batch> = harness.batches().split_off(formed);
+        assert!(
+            after.iter().all(|batch| batch.function != gone),
+            "a {gone} formed after the switch"
+        );
+        for id in ids {
+            assert!(
+                matches!(harness.terminal(id), Some(Event::Finished { .. })),
+                "{gone}: {:?}",
+                harness.events(id)
+            );
+            let key = stream(&harness, id);
+            assert_eq!(harness.tokens(id), model(key, 12, 24), "{gone}");
+        }
+    }
+}
+
 /// A model with a recurrent state verifies drafts: a verification of `1 + 3` positions whose
 /// drafts the model rejects commits one position, and the request runs on to its length with the
 /// model's tokens (the drafter proposes only wrong tokens here). Every overwritten context is
