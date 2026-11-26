@@ -114,12 +114,10 @@ impl Config {
             .max()
     }
 
-    /// The maximum sequence context indexed by the two-level candidate indexer: 131,072 tokens
-    /// (128K), bounded by `max_position_embeddings`.
+    /// The maximum sequence context indexed by the model (`max_position_embeddings`, defaulting
+    /// to 1,048,576 tokens when omitted).
     pub fn positions(&self) -> usize {
-        self.max_position_embeddings
-            .unwrap_or(131_072)
-            .min(131_072)
+        self.max_position_embeddings.unwrap_or(1_048_576)
     }
 
     /// Whether the checkpoint carries a DSpark drafter (`mtp.*`).

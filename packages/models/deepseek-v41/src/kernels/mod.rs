@@ -4,7 +4,7 @@
 //! - [`hyper`]: Sinkhorn hyper-connection stream spread, reduce, post, expand, fused norm-quant;
 //! - [`rope`]: rotary head transforms and fused Q/KV normalization + commit;
 //! - [`kv`]: compact 16-plane context descriptors (`SourceRows`, `Place`), commit, compression;
-//! - [`indexer`]: two-level 128K sparse indexer scoring and exact radix / block-max top-k;
+//! - [`indexer`]: two-level sparse indexer scoring and exact radix / block-max top-k;
 //! - [`attention`]: sliding-window + sparse compressed NVFP4/MXFP8 attention;
 //! - [`engram`]: n-gram hashing, lookup, and signed-sqrt stream gating;
 //! - [`dspark`]: DSpark 3-layer speculative drafting and distributed local-top-1 argmax.
