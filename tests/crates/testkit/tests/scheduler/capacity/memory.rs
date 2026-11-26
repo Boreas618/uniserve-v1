@@ -9,6 +9,7 @@
 //! still reads it at an aligned boundary of its prompt (SD §4.4 "The write policy").
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use engine::batch::Batch;
 use engine::batch::cache::ContextPolicy;
@@ -605,6 +606,75 @@ fn a_commit_onto_a_block_another_session_evicted_keeps_the_request_s_own_copy() 
         serving.terminal(again)
     );
     assert_eq!(serving.tokens(again)[..4], generated[..]);
+}
+
+/// The pins of `owner` the buffer pool answered with fewer blocks than they named.
+fn short_pins(harness: &Harness, owner: OwnerId) -> usize {
+    let pins = harness.responses().into_iter().filter(|response| {
+        matches!(
+            response,
+            (Request::Pin { owner: of, keys, .. }, Completion::Pinned { blocks, .. })
+                if *of == owner && blocks.len() < keys.len()
+        )
+    });
+    pins.count()
+}
+
+/// The serving epoch drains as an update's switch does, and the target beside it evicts every
+/// block of the shared regions; after the rollback the serving epoch serves again (`Resume`).
+/// Returns it.
+fn rolled_back_after_eviction(serving: Harness, deployment: impl Fn() -> Deployment) -> Harness {
+    let mut serving = serving;
+    let replied = serving.drain(Instant::now() + Duration::from_secs(60));
+    serving.run_until(50, |_| replied.try_recv().is_ok());
+
+    let mut target = serving.beside(deployment());
+    let reader = target.submit(sharing(2, 1, 13, 2));
+    target.run_until(200, |harness| harness.terminal(reader).is_some());
+    target.settle(50);
+    let (reply, flushed) = crossbeam_channel::bounded(1);
+    target.apply(Message::Flush(reply));
+    target.run_until(10, |_| flushed.try_recv().is_ok());
+    target.run(10);
+
+    let mut serving = target.roll_back();
+    serving.apply(Message::Resume);
+    serving
+}
+
+/// A scheduler that serves again after a drain learns the pool's catalogue again before it
+/// admits anything, and forgets the blocks another session evicted while it was parked (SD
+/// §4.4 "Pins, loads, clones and prefetches"): after the rollback a request of the prompt the
+/// serving epoch computed asks for no block the pool no longer holds, computes the prompt and
+/// runs to its end.
+#[test]
+fn a_scheduler_serving_again_after_a_drain_forgets_the_blocks_the_pool_no_longer_holds() {
+    let mut serving = Deployment::tokens().build();
+    let computed = serving.submit(token(1, 13, 3));
+    serving.settle(100);
+    assert_eq!(
+        keys_of(&commits(&serving, serving.owner(computed, A).unwrap()), 0).len(),
+        3,
+        "the prompt's three blocks are published"
+    );
+
+    let mut serving = rolled_back_after_eviction(serving, Deployment::tokens);
+    let listed = serving.taken().len();
+    let again = serving.submit(sharing(3, 1, 13, 2));
+    serving.run_until(200, |harness| harness.terminal(again).is_some());
+    assert!(
+        serving.finished_with(again, FinishReason::MaxTokens),
+        "{:?}",
+        serving.terminal(again)
+    );
+    let asked = serving.taken().split_off(listed);
+    assert!(
+        asked.iter().any(|request| matches!(request, Request::List)),
+        "the arrival after the rollback lists the pool's catalogue"
+    );
+    let owner = serving.owner(again, A).unwrap();
+    assert_eq!(short_pins(&serving, owner), 0);
+    assert_eq!(first_written(&serving, again), Some(0));
 }
 
 /// A commit of a block whose key the machine knows, while the pool no longer holds that key
