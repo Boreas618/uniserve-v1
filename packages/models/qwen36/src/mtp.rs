@@ -50,6 +50,18 @@ pub struct Mtp {
     rates: Tensor,
 }
 
+/// The draft cache of a 1-layer MTP drafter whose attention keeps `kv` (the key/value heads a
+/// rank holds, their width and element type), chaining `drafts` proposals a step
+/// ([`Mtp::context`]). A model whose checkpoint carries the drafter declares it whatever the
+/// drafts, zero among them, so the cache's layout is the same for every count and a kernel
+/// generation that starts speculating verifies over it; only the chain's reach past a step
+/// (`ahead`) follows the drafts.
+pub fn draft_context((kv_heads, head_dim, dtype): (usize, usize, DType), drafts: usize) -> Context {
+    attention_context(1, kv_heads, head_dim, dtype)
+        .ahead(drafts.saturating_sub(1))
+        .after(1)
+}
+
 impl Mtp {
     /// Opens the 1-layer MTP drafter at `mtp` of `checkpoint` for `drafts` chained proposals.
     pub fn open(
@@ -117,10 +129,7 @@ impl Mtp {
     /// at the positions after the row's last standing one, past what the step commits
     /// (`ahead(drafts - 1)`: the base reserves them with the step and publishes none of them).
     pub fn context(&self) -> Context {
-        let (kv_heads, head_dim, dtype) = self.kv;
-        attention_context(1, kv_heads, head_dim, dtype)
-            .ahead(self.drafts.saturating_sub(1))
-            .after(1)
+        draft_context(self.kv, self.drafts)
     }
 
     /// Number of speculative draft tokens proposed per step.
