@@ -333,6 +333,20 @@ fn a_block_reclaimed_while_it_is_stored_gives_its_pages_back_once_stored() {
     assert_eq!(hits(&mut harness), (12, 12));
 }
 
+/// A host-tier load the device has no room for waits for the room the group's relief frees,
+/// and loads every block the host holds (SD §4.4 "Pins, loads, clones and prefetches"): a
+/// prompt stored on the host, whose device fills with other prompts' cached blocks, is found
+/// as deep as the host holds it and computed from there.
+#[test]
+fn a_host_load_short_of_room_loads_every_block_once_room_returns() {
+    let mut harness = filled(24, 40, 10);
+    let reader = harness.submit(sharing(2, 1, 13, 2));
+    harness.run_until(400, |harness| harness.terminal(reader).is_some());
+    assert!(harness.finished_with(reader, FinishReason::MaxTokens));
+    assert_eq!(first_written(&harness, reader), Some(12));
+    assert_eq!(hits(&mut harness), (12, 12));
+}
+
 /// A deployment of `kv` device blocks with a host tier where request 1, of a prompt of 13
 /// tokens, ran, and then `fills` prompts of `tokens` tokens each, one after the other, whose
 /// blocks push older ones out of the device. Every fill is computed to its one token.
