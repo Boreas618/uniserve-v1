@@ -43,6 +43,14 @@ own, so a case states them in the package it starts with.
   every changed call by both sides within the update's tolerance, the
   update commits, and every response holds to its prompt's first by vLLM's
   near-tie rule.
+- Speculation turns on and off in place: Qwen3.6 without drafts states
+  three drafts and then none again while requests run, each a generation
+  that commits, with no request failed and every response held to its
+  prompt's first. The case covers a drafter of a model that keeps a
+  recurrent state only: no checkpoint the cases serve pairs a drafter
+  with a model that keeps none, and such a model's generation differs
+  only in taking no token pages: the wider slot table it takes is the
+  one Qwen3.6's takes too.
 - A kernel generation of a deployment that keeps a recurrent state and
   speculates nothing pairs its prompts and decodes: Qwen3.6 without drafts
   gains the same kernel package while requests run; each paired forward
@@ -2312,3 +2320,68 @@ def test_a_recurrent_deployments_kernel_generation_pairs_its_steps(
 
     # A paired forward of a served step compared calls in it.
     assert [forward for forward in paired if forward["calls"] > 0], paired
+
+
+@pytest.mark.model("qwen3.6")
+def test_speculation_turns_on_and_off_in_place_under_requests(
+    deployments: Deployments, repository: Path
+):
+    """A deployment turns speculation on and off in place, and every request
+    is served.
+
+    Qwen3.6 serves as its model package without drafts: its request slots
+    hold one next token a row, and its arena lays out no token pages, the
+    pages a strided step keeps the recurrent state after each of its tokens
+    in. While a closed loop of greedy requests runs, the package states
+    ``speculative_config.num_draft_tokens`` 3: a generation inside the
+    serving engine, whose verifications continue from four tokens a row. Its
+    shape holds a slot future of its own and token pages of its own, made
+    beside the serving shape and handed each slot's next token at the switch.
+    It commits, and the package then states no drafts again, a generation
+    that commits as well and releases those pages. No request fails,
+    requests keep completing after each commit, and every response of a
+    prompt holds to its first by vLLM's near-tie rule.
+    """  # noqa: D205
+    name = "qwen36-live-drafts"
+    serving = {
+        "evoserve": {"path": str(packages.package_dir(repository, "evoserve"))},
+        "qwen36": {"path": str(packages.package_dir(repository, "qwen36"))},
+    }
+    options = merged(
+        OPTIONS,
+        {"model": CHECKPOINTS["qwen3.6"].model, "served_model_name": name},
+    )
+    with deployments.serve(
+        options, name=name, dependencies=serving, main=QWEN36_MAIN
+    ) as server:
+        assert server.package is not None
+        loop = _Loop(server.base_url, name, GENERATION_PROMPTS)
+        try:
+            loop.served(len(GENERATION_PROMPTS))
+            for drafts in (SPECULATED_DRAFTS, 0):
+                current = admin.current(server).config
+                packages.write(
+                    server.package,
+                    merged(
+                        current,
+                        {"speculative_config": {"num_draft_tokens": drafts}},
+                    ),
+                    dependencies=serving,
+                    main=QWEN36_MAIN,
+                )
+                record = admin.revision(admin.run(server))
+                assert record["effect"] == "generation", (drafts, record)
+                assert not loop.failures, (drafts, loop.failures)
+
+                # Requests keep completing under the committed count.
+                committed = loop.completed
+                loop.served(committed + len(GENERATION_PROMPTS))
+        finally:
+            loop.stop()
+
+    assert not loop.failures, loop.failures
+    for prompt, responses in loop.responses.items():
+        for index, response in enumerate(responses[1:], start=1):
+            chat.assert_logprobs_close(
+                responses[0], response, f"{prompt!r} {index}"
+            )
