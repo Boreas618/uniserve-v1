@@ -8,9 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use evoserve::interface::Interface;
 use evoserve::objects::{CheckpointObject, MediaObject, VocabularyObject};
-use evoserve::processor::{
-    Completion, Container, Decoded, Messages, Prompt, Refusal, Served, Video,
-};
+use evoserve::processor::{Completion, Decoded, Messages, Muxing, Prompt, Refusal, Served, Video};
 use evoserve::request::Media as Record;
 use registry::{
     Access, Budget, Extent, Handle, Handles, InterfaceBackend, Module, ObjectEntry, Term,
@@ -142,10 +140,9 @@ impl Processors {
         self.pool(modules)?.call(PROCESS, &(video, served))
     }
 
-    /// The container the processor `modules` register makes of `decoded`, a media request's
-    /// frames and soundtrack once its last call ran (`Processor::mux`), through the base's media
-    /// object.
-    pub(crate) fn mux(&self, modules: &Modules, decoded: &Decoded) -> Result<Container, String> {
+    /// How the processor `modules` register writes `decoded`, a media request's frames and
+    /// soundtrack once its last call ran, into its container (`Processor::mux`).
+    pub(crate) fn mux(&self, modules: &Modules, decoded: &Decoded) -> Result<Muxing, String> {
         self.pool(modules)?.call(MUX, decoded)
     }
 

@@ -79,15 +79,16 @@ pub trait Processor: Sized + 'static {
     /// Text that breaks the format the model writes in, such as a malformed tool call.
     fn parse(&self, completion: &Completion) -> Result<Vec<u8>>;
 
-    // NAME-PENDING: `mux`, `Decoded`, `Container`.
-    /// Writes what a media model's decoders generated for one request into its container: the
-    /// frames and the soundtrack ([`Decoded`]), encoded at the rates the model generates them and
-    /// multiplexed into one file, through the base's media object (`evoserve::media`).
+    // NAME-PENDING: `mux`, `Decoded`, `Muxing`.
+    /// How the base writes what a media model's decoders generated for one request into its
+    /// container ([`Muxing`]): the container's media type and the rates its frames and soundtrack
+    /// ([`Decoded`]) are encoded at. The base encodes and multiplexes them itself, so a
+    /// request's frames, which may exceed a package's memory, never pass through the processor.
     ///
     /// # Errors
     ///
     /// A model that generates no media (the default), or media its decoders do not produce.
-    fn mux(&self, decoded: &Decoded) -> Result<Container> {
+    fn mux(&self, decoded: &Decoded) -> Result<Muxing> {
         let _ = decoded;
         Err(Error::new("the model generates no media"))
     }
@@ -193,28 +194,31 @@ pub struct Served {
     pub max_condition_rows: Option<u32>,
 }
 
-/// What a media model's decoders generated for one request, packed into the formats the base
-/// encodes (`evoserve::primitives::RgbBytes`, `PcmInterleave`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// What a media model's decoders generated for one request, in the formats the base encodes
+/// (`evoserve::primitives::RgbBytes`, `PcmInterleave`): its frames' extents and its
+/// soundtrack's samples. The base holds the frames and samples themselves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Decoded {
     /// The frames' width and height, in pixels.
     pub width: u32,
     pub height: u32,
-    /// The frames, in timeline order.
+    /// The frames, `[frames, height, width, 3]` 8-bit RGB, in timeline order.
     pub frames: u32,
-    /// `[frames, height, width, 3]` 8-bit RGB.
-    pub rgb: Vec<u8>,
-    /// The soundtrack: interleaved stereo 16-bit little-endian PCM; empty for a model that
-    /// generates none.
-    pub pcm: Vec<u8>,
+    /// The soundtrack's samples of each of its two channels (interleaved stereo 16-bit PCM);
+    /// zero for a model that generates none.
+    pub samples: u32,
 }
 
-/// A request's media as a client downloads it: a container's bytes and its media type.
+/// How the base writes a request's decoded media into its container ([`Processor::mux`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Container {
-    /// The container's media type (`video/mp4`).
+pub struct Muxing {
+    /// The container's media type: `video/mp4`, H.264 video and AAC audio, the base's one
+    /// container.
     pub content_type: String,
-    pub bytes: Vec<u8>,
+    /// The frames per second the frames are encoded at.
+    pub frame_rate: u32,
+    /// The samples per second of each channel the soundtrack is encoded at.
+    pub sample_rate: u32,
 }
 
 /// A conversation to render, as JSON: `messages` as the client sent them; `tools`, the tools
@@ -382,7 +386,7 @@ pub trait Processing {
     fn parse(&self, processor: &dyn Any, completion: &Completion) -> Result<Vec<u8>>;
 
     /// `Processor::mux` of the opened processor.
-    fn mux(&self, processor: &dyn Any, decoded: &Decoded) -> Result<Container>;
+    fn mux(&self, processor: &dyn Any, decoded: &Decoded) -> Result<Muxing>;
 
     /// `Processor::process` of the opened processor.
     fn process(
@@ -444,7 +448,7 @@ impl Interface for dyn Processing {
                 output(&processing.parse(opened(processor), &completion)?)
             }
 
-            // mux(processor, decoded) -> the container.
+            // mux(processor, decoded) -> how the base writes the container.
             3 => {
                 let (processor, decoded): (u64, Decoded) = abi::decode(input)?;
 
@@ -521,7 +525,7 @@ impl<P: Processor> Processing for Typed<P> {
         Self::processor(processor)?.parse(completion)
     }
 
-    fn mux(&self, processor: &dyn Any, decoded: &Decoded) -> Result<Container> {
+    fn mux(&self, processor: &dyn Any, decoded: &Decoded) -> Result<Muxing> {
         Self::processor(processor)?.mux(decoded)
     }
 
