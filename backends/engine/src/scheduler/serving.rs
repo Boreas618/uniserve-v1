@@ -3778,16 +3778,23 @@ impl Scheduler {
                     outcomes.push(RowOutcome::Failed);
                 }
             }
+            // An output of other calls than the batch's rows breaks the executor's contract (the
+            // architecture's errors: a broken invariant is fatal): the scheduler stops, and every
+            // request it holds leaves to be served again.
+            Ok(output) if output.calls.len() != batch.requests.len() => {
+                return self.fail(Error::Executor(format!(
+                    "batch {} was answered with {} calls for its {} rows",
+                    batch.id.0,
+                    output.calls.len(),
+                    batch.requests.len()
+                )));
+            }
             Ok(output) => {
                 self.count_batch(&batch, &output);
                 self.measure_step(&batch, &output);
                 self.close_run(&batch, &output);
                 let mut faulted = Vec::new();
-                for (row, id) in batch.requests.iter().enumerate() {
-                    let Some(call) = output.calls.get(row) else {
-                        outcomes.push(RowOutcome::Failed);
-                        continue;
-                    };
+                for (row, (call, id)) in output.calls.iter().zip(&batch.requests).enumerate() {
                     if call.status == CallStatus::Ok {
                         self.media_landed(&batch, row, *id, call);
                         self.count_speculation(&batch, row, call);
