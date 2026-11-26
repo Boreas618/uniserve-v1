@@ -1105,7 +1105,10 @@ impl MediaRunner {
 
         let graph = self.graphs.capture(&*self, bucket, &kernels)?;
         let costs = graph.costs();
-        self.graphs.install(bucket, kernels.number(), Some(graph))?;
+        // A workload replays few of the request shapes: each graph is instantiated at its first
+        // replay, so only the shapes served hold an executable.
+        self.graphs
+            .install_at_first_replay(bucket, kernels.number(), graph)?;
         tracing::info!(
             %bucket,
             generation = kernels.number(),

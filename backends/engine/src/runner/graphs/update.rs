@@ -231,6 +231,10 @@ pub struct Graph {
     pub(super) executable: Option<Executable>,
     /// What the capture cost.
     pub(super) costs: Costs,
+    /// Whether the graph is instantiated at its first replay alone, which a start's
+    /// instantiation ([`Graphs::instantiate`]) and the standing update room leave out
+    /// ([`Graphs::install_at_first_replay`]).
+    pub(super) at_first_replay: bool,
 }
 
 /// Off-thread plan for retargeting one serving graph to a new kernel-source generation.
@@ -279,6 +283,7 @@ impl RetargetPlan {
             kernels: self.next,
             executable,
             costs: self.costs,
+            at_first_replay: false,
         };
         Ok((graph, nodes))
     }
@@ -538,6 +543,25 @@ impl Graphs {
     /// and the memories of the device's rank launch their own work from it.
     pub fn kernels(&self) -> Arc<Generation> {
         Arc::clone(&self.state.borrow().serving)
+    }
+
+    /// Installs `graph` as [`Graphs::install`] does, to be instantiated at its first replay: a
+    /// start's instantiation of every graph ([`Graphs::instantiate`]) and the standing update
+    /// room leave it out. What a runner installs whose buckets a workload replays few of (a media
+    /// runner's request shapes, each a graph), so only the shapes served take an executable's
+    /// host and device memory, and the first replay of each its instantiation.
+    ///
+    /// # Errors
+    ///
+    /// As [`Graphs::install`].
+    pub(crate) fn install_at_first_replay(
+        &self,
+        bucket: &Bucket,
+        number: u64,
+        mut graph: Graph,
+    ) -> Result<()> {
+        graph.at_first_replay = true;
+        self.install(bucket, number, Some(graph))
     }
 
     /// Installs a captured graph of `bucket` for the generation of `number`, the serving one at
