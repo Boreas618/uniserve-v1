@@ -1344,8 +1344,9 @@ impl TensorHost {
     }
 
     /// The multicast memory of axis `axis` (`collective::multicast`): its unicast and multicast
-    /// ranges and the rank's own memory, lent writable as `[bytes]` U8 tensors over the
-    /// communicator's addresses (meta tensors under a meta context), with the rank's place.
+    /// ranges, every rank's unicast memory side by side (`[ranks · bytes]`) and the rank's own
+    /// memory, lent writable as U8 tensors over the communicator's addresses (meta tensors under
+    /// a meta context), with the rank's place.
     fn multicast(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
@@ -1372,6 +1373,7 @@ impl TensorHost {
         let tensors = [
             lend(window.unicast, window.bytes)?,
             lend(window.multicast, window.bytes)?,
+            lend(window.peers, window.ranks * window.bytes)?,
             lend(window.local, window.local_bytes)?,
         ];
         let lent = tensors
