@@ -405,11 +405,15 @@ impl Pair {
 
             let forgotten = owner.is_some_and(|owner| !self.owners.contains_key(&owner));
             // A commit's completion, whatever it is, outlives its owner's `Detach`: the machine's
-            // `Publish` learns from it, and a migration's terminal waits for it.
+            // `Publish` learns from it, and a migration's terminal waits for it. The `Detach`'s own
+            // completion frees its owner's slot row, which the home group then counts free.
             let outlives = matches!(
                 completion,
                 Completion::Committed | Completion::Shortage { .. }
-            ) || matches!(request, runtime::Request::Commit { .. });
+            ) || matches!(
+                request,
+                runtime::Request::Commit { .. } | runtime::Request::Detach { .. }
+            );
             if forgotten && !outlives {
                 // The machine still waits for the answer to its question; the pages the
                 // completion gave are its owner's, which the `Detach` took back.

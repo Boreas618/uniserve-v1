@@ -2155,15 +2155,14 @@ impl Scheduler {
         self.perform();
     }
 
-    /// `Forget`: the request's owner is detached and its entry leaves.
+    /// `Forget`: the request's owner is detached and its entry leaves. Its home group holds the
+    /// owner's slot row until the pool answers the `Detach` ([`Scheduler::detached`]); a lent
+    /// owner's row is the lend's, which the pool gives back when the lend ends.
     fn forget(&mut self, forget: &Forget) {
         let id = RequestId(forget.request());
-        if let Some(home) = self.homes.remove(&id)
-            && let Some(group) = self.groups.get_mut(home)
-        {
-            group.held = group.held.saturating_sub(1);
-        }
+        let home = self.homes.remove(&id);
         let Some(entry) = self.cache.remove(&id) else {
+            self.unhold(home);
             return;
         };
         // The `Detach` below takes every page of the owner back, those its waiting releases
@@ -2171,14 +2170,21 @@ impl Scheduler {
         self.behind_pins.remove(&id);
         // An owner a lend took is the lend's: the pool releases it once its importer returns
         // it or its lease passes.
-        if let Some((owner, _)) = entry.owner
-            && entry.lent.is_none()
-        {
-            self.growing.remove(&owner);
-            self.pair.submit(runtime::Request::Detach {
-                owner,
-                after: Vec::new(),
-            });
+        match entry.owner {
+            Some((owner, _)) if entry.lent.is_none() => {
+                self.growing.remove(&owner);
+                self.pair.submit(runtime::Request::Detach {
+                    owner,
+                    after: Vec::new(),
+                });
+                match home {
+                    Some(home) => {
+                        self.detaching.insert(owner, home);
+                    }
+                    None => self.unhold(home),
+                }
+            }
+            _ => self.unhold(home),
         }
         // A request of the daemon that took the warm-up request's id arrives now.
         if entry.warm_up {
@@ -2190,6 +2196,22 @@ impl Scheduler {
                 self.arrive(input, window, false, conditions);
             }
         }
+    }
+}
+
+impl Scheduler {
+    /// Group `home` (by index) holds one owner fewer: the request left it.
+    fn unhold(&mut self, home: Option<usize>) {
+        if let Some(group) = home.and_then(|home| self.groups.get_mut(home)) {
+            group.held = group.held.saturating_sub(1);
+        }
+    }
+
+    /// The pool answered the `Detach` of `owner`: its slot row is free, and its home group takes
+    /// another owner.
+    fn detached(&mut self, owner: OwnerId) {
+        let home = self.detaching.remove(&owner);
+        self.unhold(home);
     }
 }
 
@@ -2253,6 +2275,9 @@ impl Scheduler {
         let Some(request) = request else {
             return self.unsolicited(completion);
         };
+        if let runtime::Request::Detach { owner, .. } = &request {
+            self.detached(*owner);
+        }
         // A pin's answer, whatever it is, ends the wait of its request's queued batches: the
         // executor's tables now hold what the pin gave (a refusal ends the request instead).
         let pinned = match &request {
@@ -3407,16 +3432,21 @@ impl Scheduler {
         // A refused arrival was never held: nothing forgets it but its end, which detaches the
         // owner its arrival attached.
         if end == End::Refused {
-            if let Some((owner, _)) = self.cache.remove(&id).and_then(|entry| entry.owner) {
-                self.pair.submit(runtime::Request::Detach {
-                    owner,
-                    after: Vec::new(),
-                });
-            }
-            if let Some(home) = self.homes.remove(&id)
-                && let Some(group) = self.groups.get_mut(home)
-            {
-                group.held = group.held.saturating_sub(1);
+            let home = self.homes.remove(&id);
+            match self.cache.remove(&id).and_then(|entry| entry.owner) {
+                Some((owner, _)) => {
+                    self.pair.submit(runtime::Request::Detach {
+                        owner,
+                        after: Vec::new(),
+                    });
+                    match home {
+                        Some(home) => {
+                            self.detaching.insert(owner, home);
+                        }
+                        None => self.unhold(home),
+                    }
+                }
+                None => self.unhold(home),
             }
         }
         self.respond_to_drain();

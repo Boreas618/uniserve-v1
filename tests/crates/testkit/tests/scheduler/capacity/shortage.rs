@@ -299,3 +299,41 @@ fn the_short_request_gives_way_itself_when_the_schedule_names_it() {
         .collect();
     assert_eq!(restarted, [ids[1]], "the latest arrival gave way");
 }
+
+/// A group's slot row is given back once the pool takes its owner's `Detach`, which waits for
+/// the stamps of the owner's last batches: a request that arrives as an earlier one of the same
+/// row ends is attached only once the pool has taken that `Detach`, so every attach is answered
+/// with a slot row and the later request runs to its end (BP §9).
+#[test]
+fn a_request_arriving_as_another_leaves_is_attached_once_its_row_is_free() {
+    let mut harness = Deployment::tokens().slots(1).build();
+    // The workers return the first request's stamped `Detach` only later.
+    let first = harness.submit(token(1, 5, 3));
+    harness.fake.hold_detaches();
+    harness.run_until(200, |harness| harness.terminal(first).is_some());
+    let second = harness.submit(token(2, 5, 3));
+    harness.run(20);
+    harness.fake.return_detaches();
+    harness.settle(400);
+
+    assert_eq!(harness.failure(), None);
+    assert!(
+        harness.finished_with(first, FinishReason::MaxTokens),
+        "{:?}",
+        harness.events(first)
+    );
+    assert!(
+        harness.finished_with(second, FinishReason::MaxTokens),
+        "{:?}",
+        harness.events(second)
+    );
+    let unattached: Vec<_> = harness
+        .responses()
+        .into_iter()
+        .filter(|(request, completion)| {
+            matches!(request, Request::Attach { .. })
+                && !matches!(completion, Completion::Attached { .. })
+        })
+        .collect();
+    assert!(unattached.is_empty(), "{unattached:?}");
+}
