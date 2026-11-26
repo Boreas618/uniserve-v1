@@ -1214,9 +1214,7 @@ impl Server {
                     Response::Programmed { start: None },
                     Vec::new(),
                 )),
-                Some(_) => Err(invalid(
-                    "Storage Server executes no KV program packages",
-                )),
+                Some(_) => Err(invalid("Storage Server executes no KV program packages")),
             },
             (Request::ProgramRecords, Role::Head { .. }) => Ok(Handling::Response(
                 Response::ProgramRecords {
@@ -1353,9 +1351,16 @@ impl Server {
                 ));
             }
             Answer::Refused(reason) => {
-                return Err(refused(reason, &format!("opening a session of {deployment}")));
+                return Err(refused(
+                    reason,
+                    &format!("opening a session of {deployment}"),
+                ));
             }
-            _ => return Err(invalid("opening a session: the server's ledger gave no answer")),
+            _ => {
+                return Err(invalid(
+                    "opening a session: the server's ledger gave no answer",
+                ));
+            }
         };
         match self
             .sessions

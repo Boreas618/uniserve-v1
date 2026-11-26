@@ -180,10 +180,7 @@ mod recording {
                 Self::Open(client, open, response) => {
                     body.extend_from_slice(&client.to_le_bytes());
                     responded(&mut body, response)?;
-                    body.extend(
-                        rmp_serde::to_vec(open)
-                            .map_err(io::Error::other)?,
-                    );
+                    body.extend(rmp_serde::to_vec(open).map_err(io::Error::other)?);
                     OPEN
                 }
                 Self::Close(client) => {
