@@ -14,6 +14,10 @@
 //! is ended (killed and reaped) before the call reports its failure. A call a caller cancels ends
 //! the helper the same way, so a resolution has ended when its call returns.
 //!
+//! The helper also fetches the media a video request names by an `http(s)` URL
+//! ([`Request::FetchMedia`]), under the deployment's media policy (`media_config`), and answers
+//! with the medium in a sealed memory file whose descriptor rides the response's frame.
+//!
 //! This module links no Hub or HTTP client: a process that only supervises the helper, such as
 //! the daemon, depends on this crate alone.
 
@@ -69,6 +73,27 @@ pub enum Request {
         files: Option<Vec<String>>,
         lookup: Lookup,
     },
+    /// Fetches the medium an `http(s)` URL names, as [`MediaFetch`] bounds it:
+    /// [`Response::Media`] with its sealed memory file, or [`Response::Error`] naming why it was
+    /// refused.
+    FetchMedia(MediaFetch),
+}
+
+/// One `http(s)` medium to fetch and the policy that bounds the fetch (`media_config`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaFetch {
+    pub url: String,
+    /// Whether the URL and its redirects may reach an address outside public unicast space
+    /// (loopback, private, shared, link-local, unique-local and the other special-purpose blocks).
+    pub allow_private: bool,
+    /// The time the whole fetch may take, its redirects and body included.
+    pub timeout: Duration,
+    /// The time one connection may take to establish.
+    pub connect_timeout: Duration,
+    /// The redirects the fetch follows before it fails.
+    pub max_redirects: u32,
+    /// The most bytes the medium may hold.
+    pub max_bytes: u64,
 }
 
 /// A response of the helper.
@@ -82,6 +107,9 @@ pub enum Response {
     Checkpoint(Checkpoint),
     /// A [`Lookup::Cached`] resolution found nothing in the cache.
     NotFound,
+    /// The fetched medium: `bytes` long, in the sealed memory file whose descriptor rides this
+    /// frame.
+    Media { bytes: u64 },
     /// The resolution failed.
     Error { message: String },
 }
@@ -239,15 +267,25 @@ impl Client {
         request: &Request,
         cancel: Option<BorrowedFd<'_>>,
     ) -> io::Result<Response> {
+        self.exchange(request, cancel)
+            .map(|(response, _descriptors)| response)
+    }
+
+    /// As [`Client::call`], with the descriptors that rode the response's frame.
+    fn exchange(
+        &mut self,
+        request: &Request,
+        cancel: Option<BorrowedFd<'_>>,
+    ) -> io::Result<(Response, Vec<OwnedFd>)> {
         if let Err(error) = self.connection.deliver(request) {
             return Err(self.transport_error("sending a request", error));
         }
 
         let mut deadline = Instant::now() + self.silence;
         loop {
-            match self.connection.try_recv::<Response>() {
-                Ok(Some(Response::Resolving)) => deadline = Instant::now() + self.silence,
-                Ok(Some(response)) => return Ok(response),
+            match self.connection.try_recv_with::<Response>() {
+                Ok(Some((Response::Resolving, _))) => deadline = Instant::now() + self.silence,
+                Ok(Some(answered)) => return Ok(answered),
                 Ok(None) => {}
                 Err(error) => return Err(self.transport_error("receiving a response", error)),
             }
@@ -315,6 +353,35 @@ impl Client {
             Response::NotFound => Ok(None),
             Response::Error { message } => Err(io::Error::other(message)),
             other => Err(unexpected("ResolveCheckpoint", &other)),
+        }
+    }
+
+    /// Fetches the `http(s)` medium `fetch` names: the sealed memory file that holds it and its
+    /// length, or the helper's refusal of it (the URL's scheme, a non-public destination, a
+    /// redirect past the limit, the time limit, the size limit, the origin's status or a
+    /// transport failure), which names the URL's own terms and never a redirect's target or an
+    /// address.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::call`], and `InvalidData` when the helper answers with no medium.
+    pub fn fetch_media(
+        &mut self,
+        fetch: MediaFetch,
+        cancel: Option<BorrowedFd<'_>>,
+    ) -> io::Result<Result<(OwnedFd, u64), String>> {
+        match self.exchange(&Request::FetchMedia(fetch), cancel)? {
+            (Response::Media { bytes }, descriptors) => {
+                let [file]: [OwnedFd; 1] = descriptors.try_into().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "evoserve-download answered FetchMedia without one memory file",
+                    )
+                })?;
+                Ok(Ok((file, bytes)))
+            }
+            (Response::Error { message }, _) => Ok(Err(message)),
+            (other, _) => Err(unexpected("FetchMedia", &other)),
         }
     }
 

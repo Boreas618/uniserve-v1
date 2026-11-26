@@ -111,6 +111,10 @@ pub enum EngineOp {
         /// (`wire::HandleBytes::trace`).
         trace: u64,
         store: Option<Store>,
+        /// What resolves the media a video request's handler names by URL (`wire::FetchMedia`)
+        /// under the deployment's `media_config`; `None` for a daemon that resolves none, whose
+        /// handler's asks are refused.
+        media: Option<Arc<crate::media::Connector>>,
     },
     /// Formats one or more timestamped scheduler events for a compute request through the engine's
     /// `ChatEngine`, `Handler::respond` probes, and wasm protocol `Handler`.
@@ -498,46 +502,22 @@ impl Shared {
     /// reader's to report, so a caller that has nowhere else to learn of it
     /// reads the result instead.
     fn write(&self, kind: to_engine::Kind) -> std::io::Result<()> {
-        let message = wire::ToEngine { kind: Some(kind) };
-        let mut writer = lock(&self.writer);
-        writer.send(&message)?;
-        writer.flush()
+        self.write_with(kind, &[])
     }
 
-    /// Sends one frame to the engine; a closed connection is the reader's to
-    /// report.
-    fn send(&self, kind: to_engine::Kind) {
-        if let Err(error) = self.write(kind) {
-            tracing::debug!(%error, "the engine's connection refused a frame");
-        }
-    }
-
-    /// Submits `request` with the media of its conditions, waiting until the
-    /// socket took all of it, and says whether it was taken.
-    ///
-    /// An engine on this host maps each medium's memory file, whose
-    /// descriptors ride the `Submit` frame itself in condition order. An
-    /// engine on another host takes each medium as bounded parts ahead of the
-    /// frame, each part written whole before the next is encoded, so a medium
-    /// is never held twice. `scheduler` is the engine's scheduler the request
-    /// names, the one the leader's routing program chose.
+    /// Writes one frame with `media`, waiting until the socket took all of it. An engine on this
+    /// host maps each medium's memory file, whose descriptors ride the frame itself in order; an
+    /// engine on another host takes each medium as bounded parts ahead of the frame, each part
+    /// written whole before the next is encoded, so a medium is never held twice. The writer's
+    /// lock is held throughout, so no other frame comes between the parts and their frame.
     ///
     /// # Errors
     ///
     /// `InvalidInput` when the connection refused the frame whole and goes on carrying the next
     /// one (a frame longer than a message of the interface takes, `Connection::send`); any other
     /// error is the connection's failure, which its reader reports to every request in flight.
-    fn submit(&self, request: &Request, scheduler: Option<u32>) -> std::io::Result<()> {
-        let media: &[Arc<proto::MappedMedia>] = &[];
-        let frame = wire::ToEngine {
-            kind: Some(to_engine::Kind::Submit(wire::Submit {
-                requests: vec![wire::Request {
-                    scheduler,
-                    ..request.to_wire()
-                }],
-            })),
-        };
-
+    fn write_with(&self, kind: to_engine::Kind, media: &[Arc<MappedMedia>]) -> std::io::Result<()> {
+        let frame = wire::ToEngine { kind: Some(kind) };
         let mut writer = lock(&self.writer);
         let sent = if writer.peer_addr().is_none() {
             let descriptors: Vec<BorrowedFd<'_>> = media
@@ -564,6 +544,36 @@ impl Shared {
         sent.and_then(|()| writer.flush())
     }
 
+    /// Sends one frame to the engine; a closed connection is the reader's to
+    /// report.
+    fn send(&self, kind: to_engine::Kind) {
+        if let Err(error) = self.write(kind) {
+            tracing::debug!(%error, "the engine's connection refused a frame");
+        }
+    }
+
+    /// Submits `request` with the containers of its conditions (a media request's
+    /// `MediaRequest::containers`, in condition order), waiting until the socket took all of it,
+    /// and says whether it was taken ([`Self::write_with`]). `scheduler` is the engine's
+    /// scheduler the request names, the one the leader's routing program chose.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::write_with`].
+    fn submit(&self, request: &Request, scheduler: Option<u32>) -> std::io::Result<()> {
+        let media: &[Arc<MappedMedia>] = match request {
+            Request::Media(media) => &media.containers,
+            Request::Generation(_) => &[],
+        };
+        let submit = to_engine::Kind::Submit(wire::Submit {
+            requests: vec![wire::Request {
+                scheduler,
+                ..request.to_wire()
+            }],
+        });
+        self.write_with(submit, media)
+    }
+
     /// Sends `command`, built with the identity its response matches, and awaits the response.
     ///
     /// # Errors
@@ -576,13 +586,25 @@ impl Shared {
         &self,
         command: impl FnOnce(u64) -> wire::engine_command::Kind,
     ) -> Result<Response, String> {
+        self.ask_with(command, &[]).await
+    }
+
+    /// [`Self::ask`], with `media` beside the command's frame ([`Self::write_with`]).
+    async fn ask_with(
+        &self,
+        command: impl FnOnce(u64) -> wire::engine_command::Kind,
+        media: &[Arc<MappedMedia>],
+    ) -> Result<Response, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (responder, response) = oneshot::channel();
         // Registered before the frame is written, so a response that arrives at once finds it.
         lock(&self.responses).insert(id, responder);
-        let sent = self.write(to_engine::Kind::Engine(wire::EngineCommand {
-            kind: Some(command(id)),
-        }));
+        let sent = self.write_with(
+            to_engine::Kind::Engine(wire::EngineCommand {
+                kind: Some(command(id)),
+            }),
+            media,
+        );
         if let Err(error) = sent {
             lock(&self.responses).remove(&id);
             return Err(format!(
@@ -1144,6 +1166,7 @@ impl EngineClient {
                 max_request_head,
                 trace,
                 store,
+                media,
             } => {
                 let handle = wire::HandleBytes {
                     id: 0,
@@ -1159,7 +1182,7 @@ impl EngineClient {
                     max_request_head,
                     trace,
                 };
-                self.handle_bytes(handle, store).await
+                self.handle_bytes(handle, store, media).await
             }
             EngineOp::FormatEvents { session, events } => self.format_events(session, events).await,
             EngineOp::Route {
@@ -1202,10 +1225,11 @@ impl EngineClient {
         &self,
         handle: wire::HandleBytes,
         store: Option<Store>,
+        media: Option<Arc<crate::media::Connector>>,
     ) -> Result<EngineReply, String> {
         // Every handler may fetch: the exchange runs to the handler's response on a task of its
         // own, so a caller that stops waiting never leaves the handler waiting for a fetch.
-        let exchange = fetch_session(Arc::clone(&self.shared), handle, store);
+        let exchange = fetch_session(Arc::clone(&self.shared), handle, store, media);
         let response = tokio::spawn(exchange)
             .await
             .map_err(|error| format!("the request's exchange with its handler ended: {error}"))??;
@@ -1789,14 +1813,17 @@ impl Drop for EngineClient {
 
 /// Why a response to `command` that carries `reports` of another kind is refused: the engine
 /// responded another command under its identity.
-/// Hands `handle` to the engine's handler and answers each `Fetch` the handler reports with the
-/// next rows of its cursor over `store` (declared at its first fetch), a batch of at most
-/// `proto::FETCH_MAX_BYTES`, until the handler responds otherwise, and returns that response.
-/// A fetch of a table the request's listener does not admit ([`readable`]), and each fetch
-/// without a store, is answered with why it reads nothing.
+/// Hands `handle` to the engine's handler and answers each ask the handler reports on the way,
+/// until the handler responds otherwise, and returns that response:
 ///
-/// A batch is read on a blocking thread: a cursor takes the store's lock for each series it
-/// reads, and writes as many rows as the batch holds.
+/// - a `Fetch` with the next rows of its cursor over `store` (declared at its first fetch), a
+///   batch of at most `proto::FETCH_MAX_BYTES`. A fetch of a table the request's listener does
+///   not admit ([`readable`]), and each fetch without a store, is answered with why it reads
+///   nothing. A batch is read on a blocking thread: a cursor takes the store's lock for each
+///   series it reads, and writes as many rows as the batch holds.
+/// - a `FetchMedia` with the media its URLs name, which `media` resolves under the deployment's
+///   `media_config` ([`crate::media`]) and which ride the `MediaFetched` frame, or with the
+///   refusal of the first URL it could not resolve.
 ///
 /// # Errors
 ///
@@ -1805,63 +1832,108 @@ async fn fetch_session(
     shared: Arc<Shared>,
     handle: wire::HandleBytes,
     store: Option<Store>,
+    media: Option<Arc<crate::media::Connector>>,
 ) -> Result<Response, String> {
-    // The command whose response the handler's next fetch is: the `HandleBytes`, then each
-    // `FetchResponse`.
+    use wire::operated::Reports;
+
+    // The command whose response the handler's next ask is: the `HandleBytes`, then each answer.
     let mut correlation_id = 0;
     let admin = handle.is_admin;
-    let response = shared
+    let mut response = shared
         .ask(|id| {
             correlation_id = id;
             wire::engine_command::Kind::HandleBytes(wire::HandleBytes { id, ..handle })
         })
         .await?;
-    let mut fetch = match response {
-        Some(wire::operated::Reports::Fetch(fetch)) => fetch,
-        other => return Ok(other),
-    };
     // The handler's cursors, by the numbers it gave them; they end with the exchange.
     let mut cursors: HashMap<u32, Cursor> = HashMap::new();
     loop {
-        let declared = match (&store, cursors.remove(&fetch.cursor)) {
-            (_, Some(cursor)) => Ok(cursor),
-            _ if !readable(&fetch.table, admin) => Err(format!(
-                "a request on this listener reads no table `{}`",
-                fetch.table
-            )),
-            (Some(store), None) => store.cursor(&fetch.table, &fetch.names).await,
-            (None, None) => Err("this request reads no observation store".to_owned()),
-        };
-        let (rows, error) = match declared {
-            Ok(mut cursor) => {
-                let (cursor, rows) = tokio::task::spawn_blocking(move || {
-                    let rows = cursor.fetch(proto::FETCH_MAX_BYTES, proto::FETCH_MAX_ROWS);
-                    (cursor, rows)
-                })
-                .await
-                .map_err(|error| format!("a read of the observation store failed: {error}"))?;
-                cursors.insert(fetch.cursor, cursor);
-                (rows, String::new())
-            }
-            Err(error) => (Vec::new(), error),
-        };
         let answered = correlation_id;
-        let response = shared
-            .ask(|id| {
-                correlation_id = id;
-                wire::engine_command::Kind::FetchResponse(wire::FetchResponse {
-                    id,
-                    correlation_id: answered,
-                    rows,
-                    error,
-                })
-            })
-            .await?;
-        match response {
-            Some(wire::operated::Reports::Fetch(next)) => fetch = next,
+        response = match response {
+            Some(Reports::Fetch(fetch)) => {
+                let (rows, error) = rows(&store, &mut cursors, &fetch, admin).await?;
+                shared
+                    .ask(|id| {
+                        correlation_id = id;
+                        wire::engine_command::Kind::FetchResponse(wire::FetchResponse {
+                            id,
+                            correlation_id: answered,
+                            rows,
+                            error,
+                        })
+                    })
+                    .await?
+            }
+            Some(Reports::FetchMedia(fetch)) => {
+                let resolved = match &media {
+                    Some(media) => media.resolve(&fetch.urls, fetch.inline_bytes).await,
+                    None => Err(crate::media::Refusal {
+                        position: 0,
+                        message: "this daemon resolves no media by URL".to_owned(),
+                    }),
+                };
+                let (fetched, error, refused) = match resolved {
+                    Ok(fetched) => (fetched, String::new(), 0),
+                    Err(refusal) => (
+                        Vec::new(),
+                        refusal.message,
+                        u32::try_from(refusal.position).unwrap_or(u32::MAX),
+                    ),
+                };
+                shared
+                    .ask_with(
+                        |id| {
+                            correlation_id = id;
+                            wire::engine_command::Kind::MediaFetched(wire::MediaFetched {
+                                id,
+                                correlation_id: answered,
+                                error,
+                                refused,
+                            })
+                        },
+                        &fetched,
+                    )
+                    .await?
+            }
             other => return Ok(other),
-        }
+        };
     }
+}
+
+/// The next rows of the cursor `fetch` reads, declared over `store` at its first fetch, and why
+/// none could be read when none could.
+///
+/// # Errors
+///
+/// When the blocking read could not run.
+async fn rows(
+    store: &Option<Store>,
+    cursors: &mut HashMap<u32, Cursor>,
+    fetch: &wire::Fetch,
+    admin: bool,
+) -> Result<(Vec<u8>, String), String> {
+    let declared = match (store, cursors.remove(&fetch.cursor)) {
+        (_, Some(cursor)) => Ok(cursor),
+        _ if !readable(&fetch.table, admin) => Err(format!(
+            "a request on this listener reads no table `{}`",
+            fetch.table
+        )),
+        (Some(store), None) => store.cursor(&fetch.table, &fetch.names).await,
+        (None, None) => Err("this request reads no observation store".to_owned()),
+    };
+    Ok(match declared {
+        Ok(mut cursor) => {
+            let (cursor, rows) = tokio::task::spawn_blocking(move || {
+                let rows = cursor.fetch(proto::FETCH_MAX_BYTES, proto::FETCH_MAX_ROWS);
+                (cursor, rows)
+            })
+            .await
+            .map_err(|error| format!("a read of the observation store failed: {error}"))?;
+            cursors.insert(fetch.cursor, cursor);
+            (rows, String::new())
+        }
+        Err(error) => (Vec::new(), error),
+    })
 }
 
 /// Whether a request's handler reads `table` of the observation store: the series the deployment
@@ -3103,6 +3175,7 @@ mod tests {
             max_request_head: 0,
             trace: 0,
             store: None,
+            media: None,
         };
         let bound = <wire::ToEngine as service::Message>::MAX_BYTES;
         let within = std::time::Duration::from_secs(10);
@@ -3255,6 +3328,7 @@ mod tests {
             max_request_head: 0,
             trace: 0,
             store: Some(store),
+            media: None,
         });
         let left = tokio::time::timeout(std::time::Duration::from_millis(1), request).await;
         assert!(
@@ -3373,6 +3447,7 @@ mod tests {
                 max_request_head: 0,
                 trace: 0,
                 store: Some(store),
+                media: None,
             })
             .await
             .expect("the request is answered");
@@ -3449,6 +3524,7 @@ mod tests {
                 max_request_head: 0,
                 trace: 0,
                 store: None,
+                media: None,
             }),
         )
         .await
@@ -3498,6 +3574,125 @@ mod tests {
                 ..reported
             }),
             Err(InfoError::Seed(31))
+        );
+    }
+
+    /// A media request of two image keyframes, which states no container of its own.
+    fn keyframed() -> Request {
+        use evoserve::request::{Condition, Decode, Media, Role};
+
+        let condition = |role| Condition {
+            role,
+            frames: 1,
+            height: 8,
+            width: 8,
+            audio_samples: 0,
+            decode: Decode::Image {
+                resized: (8, 8),
+                crop: (0, 0, 8, 8),
+            },
+            vision: None,
+        };
+        proto::request::MediaRequest {
+            request_id: RequestId(0),
+            trace: 0,
+            priority: 0,
+            media: Media {
+                conditions: vec![condition(Role::FirstFrame), condition(Role::LastFrame)],
+                ..Media::default()
+            },
+            cache: Default::default(),
+            containers: Vec::new(),
+        }
+        .into()
+    }
+
+    /// The containers a media request's handler lowered with it ride its submission, one memory
+    /// file per condition in condition order, as the engine's admission takes them; containers
+    /// that do not match its conditions in number are refused before it is submitted.
+    #[tokio::test]
+    async fn a_media_request_s_containers_ride_its_submission() {
+        let (client, engine) = scripted_client(1, |_| Vec::new());
+        let mut request = keyframed();
+        assert!(
+            crate::node::responses::hold_conditions(&mut request, vec![b"first".to_vec()]).is_err()
+        );
+        crate::node::responses::hold_conditions(
+            &mut request,
+            vec![b"first".to_vec(), b"last".to_vec()],
+        )
+        .unwrap();
+
+        let (_stream, _) = client.submit(request, None).await.unwrap();
+        let carried = engine
+            .media
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(carried, [b"first".to_vec(), b"last".to_vec()]);
+    }
+
+    /// A handler's ask for the media its request names by URL is answered with them, one memory
+    /// file per URL in order beside the answer, or with the refusal of the first URL at fault,
+    /// naming its position.
+    #[tokio::test]
+    async fn a_handler_s_media_ask_is_answered_with_the_media_beside_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let directory = std::fs::canonicalize(scratch.path()).unwrap();
+        std::fs::write(directory.join("first.png"), b"first").unwrap();
+        std::fs::write(directory.join("voice.mp3"), b"voice").unwrap();
+        let media = Arc::new(
+            crate::media::Connector::new(&proto::config::MediaConfig {
+                directory: Some(directory.clone()),
+                ..proto::config::MediaConfig::default()
+            })
+            .unwrap(),
+        );
+        let (client, _engine) = scripted_client(1, |_| Vec::new());
+        let ask = |urls: [String; 2]| {
+            let mut input = crate::test_support::MEDIA.to_vec();
+            for url in urls {
+                input.extend_from_slice(url.as_bytes());
+                input.push(b'\n');
+            }
+            client.operate(EngineOp::HandleBytes {
+                connection: 1,
+                input,
+                models: Vec::new(),
+                capabilities: Vec::new(),
+                stats_json: Vec::new(),
+                slots: Vec::new(),
+                is_admin: false,
+                api_key: None,
+                max_request_body: 0,
+                max_request_head: 0,
+                trace: 0,
+                store: None,
+                media: Some(Arc::clone(&media)),
+            })
+        };
+        let response = |reply: Result<EngineReply, String>| match reply {
+            Ok(EngineReply::HandledBytes { response, .. }) => response,
+            other => panic!("the handler responds, not {other:?}"),
+        };
+        let shown = directory.display();
+
+        let resolved = ask([
+            format!("file://{shown}/first.png"),
+            format!("file://{shown}/voice.mp3"),
+        ])
+        .await;
+        assert_eq!(response(resolved), b"firstvoice");
+
+        let refused = ask([
+            format!("file://{shown}/first.png"),
+            format!("file://{shown}/../secret"),
+        ])
+        .await;
+        let refused = String::from_utf8(response(refused)).unwrap();
+        assert!(
+            refused.starts_with("REFUSED 1 ")
+                && refused.ends_with("lies outside the media directory"),
+            "{refused}"
         );
     }
 }

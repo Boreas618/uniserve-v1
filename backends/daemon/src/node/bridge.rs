@@ -44,6 +44,8 @@ pub(super) struct Bridge {
     /// What ends the connections the bridge dials to deliver a response elsewhere
     /// (`ComputeTask::reply_to`): the deployment's outbound connections' token.
     dialed: CancellationToken,
+    /// What resolves the media the deployment's video requests name by URL (`media_config`).
+    media: Arc<crate::media::Connector>,
 }
 
 /// What every handler call of one request states, whichever engine takes it.
@@ -90,6 +92,7 @@ impl Bridge {
         streams: Arc<ActiveStreams>,
         in_flight: Arc<InFlightTracker>,
         dialed: CancellationToken,
+        media: Arc<crate::media::Connector>,
     ) -> Arc<Self> {
         Arc::new(Self {
             leader,
@@ -98,6 +101,7 @@ impl Bridge {
             streams,
             in_flight,
             dialed,
+            media,
         })
     }
 
@@ -467,6 +471,7 @@ impl Bridge {
             max_request_head: call.max_request_head,
             trace: call.trace,
             store: Some(self.recorder.store().clone()),
+            media: Some(Arc::clone(&self.media)),
         });
         let reply = match call.deadline {
             Some(deadline) => tokio::time::timeout_at(deadline, work).await,

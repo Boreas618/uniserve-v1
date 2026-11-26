@@ -843,6 +843,7 @@ pub(crate) fn media_request(id: u64, steps: u32) -> proto::request::MediaRequest
             ..evoserve::request::Media::default()
         },
         cache: proto::request::CachePolicy::default(),
+        containers: Vec::new(),
     }
 }
 

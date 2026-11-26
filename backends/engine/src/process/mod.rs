@@ -82,6 +82,15 @@ pub use start::Engine;
 use crate::scheduler::Output;
 use proto::config::Tuning;
 
+/// The daemon's answer to an ask a request's handler made while it handles the request.
+enum Answer {
+    /// The rows of a cursor (`wire::Fetch`).
+    Rows(wire::FetchResponse),
+    /// The media a video request names by URL (`wire::FetchMedia`), which came beside the
+    /// answer's frame.
+    Media(wire::MediaFetched, Vec<Arc<proto::MappedMedia>>),
+}
+
 /// Builds the started epoch from the launch: the binary's rank start, or a test's fakes. It
 /// runs on a thread of its own while the control thread serves.
 pub type Start = Box<dyn FnOnce(&EngineArgs) -> Result<Engine> + Send>;
@@ -1177,14 +1186,15 @@ pub(crate) struct MainProcess {
     /// Engine-hosted wasm protocol `Handler` pool (inference pool + isolated `/metrics`/`/admin`
     /// host), lazily instantiated over `evoserve-builtins` and the deployment's module.
     handlers: Arc<HandlerPool>,
-    /// The handlers waiting for the rows they fetched (`wire::Fetch`), by the id of the command
-    /// whose response was their fetch, each with the front the response comes from: a
-    /// `FetchResponse` naming that id resumes the handler, and the front's close fails it.
+    /// The handlers waiting for what they asked the daemon (the rows of a `wire::Fetch`, the
+    /// media of a `wire::FetchMedia`), by the id of the command whose response was their ask,
+    /// each with the front the answer comes from: a `FetchResponse` or `MediaFetched` naming that
+    /// id resumes the handler, and the front's close fails it.
     #[expect(
         clippy::type_complexity,
-        reason = "each waiting handler's front and the channel its rows arrive on, by command id"
+        reason = "each waiting handler's front and the channel its answer arrives on, by command id"
     )]
-    fetches: Arc<std::sync::Mutex<HashMap<u64, (usize, Sender<wire::FetchResponse>)>>>,
+    fetches: Arc<std::sync::Mutex<HashMap<u64, (usize, Sender<Answer>)>>>,
     /// Engine-hosted wasm `Controller` runtime, lazily opened over
     /// `evoserve-builtins` and the deployment's module when `TuneControllers` arrives.
     controller: Arc<std::sync::Mutex<Option<controllers::ControllerHost>>>,
@@ -1452,9 +1462,18 @@ impl MainProcess {
                         service::lock(&fetches).remove(&asked);
                         return Err("the engine's control thread ended".to_owned());
                     }
-                    let response = answered.recv().map_err(|_| {
-                        "the daemon's link closed before it answered the fetch".to_owned()
-                    })?;
+                    let response = match answered.recv() {
+                        Ok(Answer::Rows(response)) => response,
+                        Ok(Answer::Media(fetched, _)) => {
+                            reply_to.store(fetched.id, Ordering::Release);
+                            return Err("the daemon answered a fetch with media".to_owned());
+                        }
+                        Err(_) => {
+                            return Err(
+                                "the daemon's link closed before it answered the fetch".to_owned()
+                            );
+                        }
+                    };
                     reply_to.store(response.id, Ordering::Release);
                     if response.error.is_empty() {
                         Ok(response.rows)
@@ -1463,6 +1482,72 @@ impl MainProcess {
                     }
                 },
             ))
+        };
+        // A video request's references named by URL are the leader daemon's to resolve: the
+        // handler reports a `FetchMedia` as the response to the command `reply_to` names, waits
+        // on its thread for the `MediaFetched` that answers it, with the media beside it, and
+        // makes that answer the command its next response answers.
+        let resolve_media = {
+            let fetches = Arc::clone(&self.fetches);
+            let control = self.completed.0.clone();
+            let reply_to = Arc::clone(&reply_to);
+            move |remote: video::Remote| -> std::result::Result<Vec<Vec<u8>>, video::Unresolved> {
+                let failed = |message: String| {
+                    video::Unresolved::Failed(evoserve::handler::Failure {
+                        status: 500,
+                        code: "server_error".to_owned(),
+                        message,
+                        param: None,
+                    })
+                };
+                if agreed.0 < proto::MEDIA_URLS {
+                    return Err(video::Unresolved::Failed(evoserve::handler::Failure {
+                        status: 501,
+                        code: "unsupported_action".to_owned(),
+                        message: "this deployment's daemon resolves no media URL; send each \
+                                  reference as a base64 `data:` URL"
+                            .to_owned(),
+                        param: None,
+                    }));
+                }
+                let asked = reply_to.load(Ordering::Acquire);
+                let (answer, answered) = crossbeam_channel::bounded(1);
+                // Registered before the ask is sent, so an answer that arrives at once finds it.
+                service::lock(&fetches).insert(asked, (front, answer));
+                let fetch = wire::FetchMedia {
+                    urls: remote.urls,
+                    inline_bytes: remote.inline_bytes,
+                };
+                let sent = control.send(Completed::Operated {
+                    front,
+                    id: asked,
+                    result: Box::new(Ok(Some(wire::operated::Reports::FetchMedia(fetch)))),
+                });
+                if sent.is_err() {
+                    service::lock(&fetches).remove(&asked);
+                    return Err(failed("the engine's control thread ended".to_owned()));
+                }
+                let (fetched, media) = match answered.recv() {
+                    Ok(Answer::Media(fetched, media)) => (fetched, media),
+                    Ok(Answer::Rows(response)) => {
+                        reply_to.store(response.id, Ordering::Release);
+                        return Err(failed("the daemon answered media with rows".to_owned()));
+                    }
+                    Err(_) => {
+                        return Err(failed(
+                            "the daemon's link closed before it resolved the media".to_owned(),
+                        ));
+                    }
+                };
+                reply_to.store(fetched.id, Ordering::Release);
+                if !fetched.error.is_empty() {
+                    return Err(video::Unresolved::Refused {
+                        position: usize::try_from(fetched.refused).unwrap_or(usize::MAX),
+                        message: fetched.error,
+                    });
+                }
+                Ok(media.iter().map(|medium| medium.bytes().to_vec()).collect())
+            }
         };
         let job_reply_to = Arc::clone(&reply_to);
         let job: Job = Box::new(move || {
@@ -1697,10 +1782,16 @@ impl MainProcess {
                                     // instant, apart from any other request's by its count.
                                     let parse =
                                         service::span::request(service::span::Stage::Parse, trace);
-                                    let parsed = video::parse(content_type, body, || {
-                                        arrived_at.rotate_left(17)
-                                            ^ probes.fetch_add(1, Ordering::Relaxed)
-                                    })?;
+                                    let parsed = video::parse(
+                                        content_type,
+                                        body,
+                                        || {
+                                            arrived_at.rotate_left(17)
+                                                ^ probes.fetch_add(1, Ordering::Relaxed)
+                                        },
+                                        &engine_config.media,
+                                        resolve_media,
+                                    )?;
                                     drop(parse);
                                     // The processor lowers the video's conditions: each medium
                                     // it reads and each image it resizes is a stage of the
@@ -1970,16 +2061,35 @@ impl MainProcess {
 
     /// `FetchResponse`: resumes the handler that waits for the rows it fetched.
     fn fetch_response(&mut self, front: usize, response: wire::FetchResponse) {
-        let waiting = service::lock(&self.fetches).remove(&response.correlation_id);
+        let (id, correlation_id) = (response.id, response.correlation_id);
+        self.answer(front, id, correlation_id, Answer::Rows(response));
+    }
+
+    /// `MediaFetched`: resumes the handler that waits for the media its request names by URL,
+    /// `media` the media that came with the answer, in the order the handler named them.
+    fn media_fetched(
+        &mut self,
+        front: usize,
+        fetched: wire::MediaFetched,
+        media: Vec<Arc<proto::MappedMedia>>,
+    ) {
+        let (id, correlation_id) = (fetched.id, fetched.correlation_id);
+        self.answer(front, id, correlation_id, Answer::Media(fetched, media));
+    }
+
+    /// Hands `answer` (command `id`) to the handler that waits for the answer to the ask it
+    /// reported as the response to command `correlation_id`.
+    fn answer(&mut self, front: usize, id: u64, correlation_id: u64, answer: Answer) {
+        let waiting = service::lock(&self.fetches).remove(&correlation_id);
         match waiting {
-            Some((_, answer)) => {
-                let _ = answer.send(response);
+            Some((_, waiter)) => {
+                let _ = waiter.send(answer);
             }
             None => tracing::warn!(
                 front,
-                id = response.id,
-                correlation_id = response.correlation_id,
-                "a fetch's response that no handler waits for"
+                id,
+                correlation_id,
+                "an answer to an ask that no handler waits for"
             ),
         }
     }
@@ -2419,6 +2529,10 @@ impl MainProcess {
                 Some(wire::to_engine::Kind::Command(command)) => {
                     self.request_command(front, command);
                 }
+                // The media a handler's `FetchMedia` asked for come with their answer's frame.
+                Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(engine_command::Kind::MediaFetched(fetched)),
+                })) => self.media_fetched(front, fetched, media),
                 Some(wire::to_engine::Kind::Engine(command)) => {
                     self.engine_command(front, command);
                 }
@@ -4075,6 +4189,12 @@ impl MainProcess {
                 rows_len = response.rows.len(),
                 "an engine command (FetchResponse)"
             ),
+            Kind::MediaFetched(fetched) => tracing::debug!(
+                front,
+                id = fetched.id,
+                correlation_id = fetched.correlation_id,
+                "an engine command (MediaFetched)"
+            ),
             // The daemon calls the controllers every period while the deployment serves.
             Kind::TuneControllers(req) => tracing::debug!(
                 front,
@@ -4147,6 +4267,8 @@ impl MainProcess {
             }
             Kind::ReadSpans(read) => self.read_spans(front, read.id, read.since),
             Kind::FetchResponse(response) => self.fetch_response(front, response),
+            // An answer of media reaches its handler with them (`input`); this one came with none.
+            Kind::MediaFetched(fetched) => self.media_fetched(front, fetched, Vec::new()),
             Kind::HandleBytes(handle) => self.handle_bytes(front, handle),
             Kind::FormatEvents(format) => self.format_events(front, format),
             Kind::Route(route) => self.route(front, route),

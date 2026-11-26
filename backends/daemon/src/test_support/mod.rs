@@ -28,6 +28,8 @@ pub(crate) enum Arrival<'a> {
 /// What a test's scripted engine received ([`scripted_client`]).
 pub(crate) struct ScriptedEngine {
     pub(crate) submitted: Receiver<proto::request::Request>,
+    /// The media each submission carried beside its frame, in order, by submission.
+    pub(crate) media: Receiver<Vec<Vec<u8>>>,
     pub(crate) commands: Receiver<wire::Command>,
     /// Each call of the deployment's controllers, as the engine received it.
     pub(crate) tuned: Receiver<wire::TuneControllers>,
@@ -40,6 +42,12 @@ pub(crate) const REPLY: &[u8] = b"REPLY ";
 /// The line a scripted engine's handler takes for a compute request answered on its own
 /// connection, as one document: `COMPUTE\n` ([`scripted_client`]).
 pub(crate) const COMPUTE: &[u8] = b"COMPUTE\n";
+
+/// The prefix of the bytes a scripted engine's handler takes for a video request naming its
+/// references by URL, one per line after it: `MEDIA\n<url>\n...` ([`scripted_client`]). The
+/// handler asks the daemon for them (`FetchMedia`) and responds with the media that came with
+/// the answer, one after another, or with the answer's refusal, `REFUSED <position> <error>`.
+pub(crate) const MEDIA: &[u8] = b"MEDIA\n";
 
 /// The request a scripted engine's handler lowers a compute request to: as the engine's handler
 /// does, it carries the trace id the daemon handed with the request's bytes.
@@ -201,6 +209,7 @@ pub(crate) fn scripted_client_with(
     let mut engine = Connection::new(engine).expect("the engine's end of the request link");
 
     let (submissions, submitted) = std::sync::mpsc::channel();
+    let (carried, media) = std::sync::mpsc::channel();
     let (commanded, commands) = std::sync::mpsc::channel();
     let (tunes, tuned) = std::sync::mpsc::channel();
     std::thread::Builder::new()
@@ -229,9 +238,22 @@ pub(crate) fn scripted_client_with(
                     write(engine, wire::from_engine::Kind::Event(event))
                 })
             };
-            while let Ok((frame, _)) = engine.recv_next_with::<wire::ToEngine>() {
+            while let Ok((frame, descriptors)) = engine.recv_next_with::<wire::ToEngine>() {
+                // The media that rode the frame, as an engine on this host maps them.
+                let mapped: Vec<Vec<u8>> = descriptors
+                    .into_iter()
+                    .map(|descriptor| {
+                        use proto::request::ArtifactMedia as _;
+
+                        proto::MappedMedia::whole(descriptor)
+                            .expect("a medium the daemon sealed")
+                            .bytes()
+                            .to_vec()
+                    })
+                    .collect();
                 let written = match frame.kind {
                     Some(wire::to_engine::Kind::Submit(submit)) => {
+                        let _ = carried.send(mapped);
                         submit.requests.into_iter().try_for_each(|request| {
                             let id = RequestId(request.id);
                             let request = proto::request::Request::from_wire(request)
@@ -362,6 +384,45 @@ pub(crate) fn scripted_client_with(
                         };
                         let operated = wire::Operated {
                             id: handle.id,
+                            reports: Some(wire::operated::Reports::HandledBytes(handled)),
+                            ..Default::default()
+                        };
+                        write(&mut engine, wire::from_engine::Kind::Operated(operated))
+                    }
+                    // A video request whose references the daemon resolves: the handler's ask.
+                    Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                        kind: Some(wire::engine_command::Kind::HandleBytes(handle)),
+                    })) if handle.input.starts_with(MEDIA) => {
+                        let urls = String::from_utf8_lossy(&handle.input[MEDIA.len()..])
+                            .lines()
+                            .map(str::to_owned)
+                            .collect();
+                        let operated = wire::Operated {
+                            id: handle.id,
+                            reports: Some(wire::operated::Reports::FetchMedia(wire::FetchMedia {
+                                urls,
+                                inline_bytes: 0,
+                            })),
+                            ..Default::default()
+                        };
+                        write(&mut engine, wire::from_engine::Kind::Operated(operated))
+                    }
+                    // The answer to that ask: the response holds the media that came with it.
+                    Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                        kind: Some(wire::engine_command::Kind::MediaFetched(fetched)),
+                    })) => {
+                        let response = if fetched.error.is_empty() {
+                            mapped.concat()
+                        } else {
+                            format!("REFUSED {} {}", fetched.refused, fetched.error).into_bytes()
+                        };
+                        let handled = wire::HandledBytes {
+                            consumed: 1,
+                            response,
+                            ..Default::default()
+                        };
+                        let operated = wire::Operated {
+                            id: fetched.id,
                             reports: Some(wire::operated::Reports::HandledBytes(handled)),
                             ..Default::default()
                         };
@@ -631,6 +692,7 @@ pub(crate) fn scripted_client_with(
         client,
         ScriptedEngine {
             submitted,
+            media,
             commands,
             tuned,
         },

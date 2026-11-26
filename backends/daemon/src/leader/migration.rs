@@ -1391,6 +1391,7 @@ mod tests {
             priority: 0,
             media: evoserve::request::Media::default(),
             cache: CachePolicy::default(),
+            containers: Vec::new(),
         }));
         let drained = Migration {
             cause: MigrationCause::Drain,
