@@ -354,9 +354,7 @@ impl Router {
             }
             // The request waits at the leader, routed nowhere; once it has waited with room past
             // the starvation bound, the schedule it covered decides in its place.
-            let Some(waiter) = waiter else {
-                return None;
-            };
+            let waiter = waiter?;
             let bound = config.scheduler.starvation_timeout;
             if !self.starved(waiter, bound, room(slots, prompt)) || !self.take_down(waiter) {
                 return None;

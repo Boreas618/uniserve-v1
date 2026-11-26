@@ -255,7 +255,7 @@ fn a_migrated_request_clones_its_committed_tail_and_continues_from_it() {
     let id = request.request_id;
     let written = 5 + generated.len() as u32 - 1;
     assert!(
-        written % BLOCK != 0,
+        !written.is_multiple_of(BLOCK),
         "{written} positions end inside a block"
     );
     let tails: Vec<(u32, u16)> = harness

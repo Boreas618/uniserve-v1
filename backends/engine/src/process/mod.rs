@@ -153,7 +153,8 @@ enum Completed {
     Operated {
         front: usize,
         id: u64,
-        result: Result<Option<wire::operated::Reports>>,
+        /// Boxed: an operation's reports are several times the size of every other completion.
+        result: Box<Result<Option<wire::operated::Reports>>>,
     },
     FractionsLowered {
         front: usize,
@@ -406,8 +407,15 @@ struct PooledHandler<'a> {
 }
 
 impl PooledHandler<'_> {
-    fn get_mut(&mut self) -> &mut handlers::HandlerHost {
-        self.host.as_mut().expect("pooled handler present")
+    /// The host checked out. It is present from the checkout until the guard is dropped.
+    ///
+    /// # Errors
+    ///
+    /// A guard whose host was already given back.
+    fn get_mut(&mut self) -> Result<&mut handlers::HandlerHost> {
+        self.host
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("the pooled handler host was already given back"))
     }
 
     /// Drops the instance after a fault its fallback did not answer; the handlers it disabled
@@ -1308,7 +1316,7 @@ impl MainProcess {
                     let sent = control.send(Completed::Operated {
                         front,
                         id: asked,
-                        result: Ok(Some(wire::operated::Reports::Fetch(fetch))),
+                        result: Box::new(Ok(Some(wire::operated::Reports::Fetch(fetch)))),
                     });
                     if sent.is_err() {
                         service::lock(&fetches).remove(&asked);
@@ -1361,7 +1369,7 @@ impl MainProcess {
                     } else {
                         handlers.checkout(&builtins, package.as_ref(), context)?
                     };
-                    match pooled.get_mut().accept_with(&req.input, &policy) {
+                    match pooled.get_mut()?.accept_with(&req.input, &policy) {
                         Ok(frame) => {
                             pooled_host = Some(pooled);
                             frame
@@ -1422,7 +1430,7 @@ impl MainProcess {
                                 handlers::HandlerContext::default(),
                             )?,
                         };
-                        let host = pooled.get_mut();
+                        let host = pooled.get_mut()?;
                         let respond_failed =
                             |host: &mut handlers::HandlerHost,
                              key: &str,
@@ -1767,7 +1775,7 @@ impl MainProcess {
             Completed::Operated {
                 front,
                 id: job_reply_to.load(Ordering::Acquire),
-                result,
+                result: Box::new(result),
             }
         });
         if is_query {
@@ -1846,6 +1854,7 @@ impl MainProcess {
                         .map_err(|err| err.to_string())?;
                     match pooled
                         .get_mut()
+                        .map_err(|err| err.to_string())?
                         .respond_without_probe(key, request, outputs)
                     {
                         Ok(resp) => Ok(resp),
@@ -1878,7 +1887,7 @@ impl MainProcess {
             Completed::Operated {
                 front,
                 id: req.id,
-                result,
+                result: Box::new(result),
             }
         }));
     }
@@ -1918,7 +1927,7 @@ impl MainProcess {
             Completed::Operated {
                 front,
                 id: req.id,
-                result,
+                result: Box::new(result),
             }
         }));
     }
@@ -1945,7 +1954,7 @@ impl MainProcess {
                     handlers::HandlerContext::default(),
                 )?;
                 let response = pooled
-                    .get_mut()
+                    .get_mut()?
                     .respond(&key, &request, &outputs)
                     .map_err(|err| anyhow::anyhow!("{err}"))?;
                 Ok(Some(wire::operated::Reports::FormattedEvents(
@@ -1958,7 +1967,7 @@ impl MainProcess {
                     },
                 )))
             })();
-            Completed::Operated { front, id, result }
+            Completed::Operated { front, id, result: Box::new(result) }
         }));
     }
 
@@ -2004,7 +2013,7 @@ impl MainProcess {
             Completed::Operated {
                 front,
                 id: req.id,
-                result,
+                result: Box::new(result),
             }
         });
         if self.admin_pool.send(job).is_err() {
@@ -2180,7 +2189,7 @@ impl MainProcess {
                 }
             },
             Completed::Attached { address, result } => self.attached(&address, result),
-            Completed::Operated { front, id, result } => self.operated(front, id, result),
+            Completed::Operated { front, id, result } => self.operated(front, id, *result),
             Completed::FractionsLowered {
                 front,
                 id,
@@ -2837,7 +2846,7 @@ impl MainProcess {
             // than the control loop so building wasm modules never stalls HTTP intake or `/v1/models`.
             let next_probes = crate::probes::device(&builtins, package.as_ref());
             if let Some(markers) = crate::profiling::markers::Markers::installed() {
-                markers.place(generation, next_probes.clone());
+                markers.place(generation, Arc::clone(&next_probes));
             }
             let resolved: Result<()> = (|| {
                 if let Some(options) = options.as_mut() {
@@ -3185,7 +3194,7 @@ impl MainProcess {
                     },
                 )))
             })();
-            Completed::Operated { front, id, result }
+            Completed::Operated { front, id, result: Box::new(result) }
         }));
     }
 
@@ -3263,7 +3272,7 @@ impl MainProcess {
                 };
                 Ok(Some(wire::operated::Reports::ControllerDecision(decision)))
             })();
-            Completed::Operated { front, id, result }
+            Completed::Operated { front, id, result: Box::new(result) }
         }));
     }
 
@@ -3973,7 +3982,7 @@ impl MainProcess {
                     Completed::Operated {
                         front,
                         id: commit.id,
-                        result: reports,
+                        result: Box::new(reports),
                     }
                 }));
             }
@@ -4195,7 +4204,7 @@ mod tests {
     /// Whether the instance accepted `bytes` as a complete request to compute: the built-in chat
     /// endpoint does, the deployment's asks for more bytes.
     fn computes(pooled: &mut PooledHandler<'_>, bytes: &[u8]) -> bool {
-        match pooled.get_mut().accept(bytes) {
+        match pooled.get_mut().unwrap().accept(bytes) {
             Ok(handlers::AcceptedFrame::Compute { .. }) => true,
             Ok(handlers::AcceptedFrame::NeedMore) => false,
             other => panic!("a complete chat request is computed or held, not {other:?}"),

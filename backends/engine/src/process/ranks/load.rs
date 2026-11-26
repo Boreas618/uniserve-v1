@@ -529,7 +529,7 @@ pub(crate) fn load_ranks(
     // Each rank's profile pass runs over instances of its runner, the process's host threads
     // shared among its ranks when profiling independently, or bounded on rank 0 when shared.
     let profilers = match model_runners.first() {
-        Some(first) if symmetric_tp => first.host_threads()?.get().min(24).max(1),
+        Some(first) if symmetric_tp => first.host_threads()?.get().clamp(1, 24),
         Some(first) => (first.host_threads()?.get() / count.max(1)).max(1),
         None => 1,
     };

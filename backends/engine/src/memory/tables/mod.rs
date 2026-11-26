@@ -140,9 +140,6 @@ pub struct BlockTables {
     /// The regions whose memory the rank maps, each with the bytes of one rank's part of a unit
     /// of it: its arena, its slot rows, its parts of the host regions, its product buffer.
     regions: BTreeMap<u8, u64>,
-    /// The product buffers of the process's other ranks, which the rank's device reaches by
-    /// peer access, with their part bytes.
-    peers: BTreeMap<u8, u64>,
     /// By host region number, the bit of the rank's host part in a copy's statement of the parts
     /// it writes (`storage::runtime::Completion::Copy::parts`), `None` where they do not include
     /// it. A region not named is one whose group states no host part, whose every rank writes its
@@ -235,7 +232,6 @@ impl BlockTables {
         Self {
             group,
             regions: regions.iter().copied().collect(),
-            peers: BTreeMap::new(),
             parts: HashMap::new(),
             shapes: shapes.to_vec(),
             slots: HashMap::new(),
@@ -246,20 +242,6 @@ impl BlockTables {
             moves: VecDeque::new(),
             destinations: HashMap::new(),
         }
-    }
-
-    /// The table of a rank whose process holds other ranks too, `peers` their product buffers by
-    /// the numbers the response to `Open` gave them, with their part bytes: the rank's device
-    /// reaches them by peer access (`crate::memory::buffers::BufferMemory::connect`), so the table
-    /// keeps the pages a block has there beside the one in the rank's own memory. Called before
-    /// the table is fed.
-    pub(crate) fn with_peers(mut self, peers: &[(u8, u64)]) -> Self {
-        self.peers = peers
-            .iter()
-            .copied()
-            .filter(|(region, _)| !self.regions.contains_key(region))
-            .collect();
-        self
     }
 
     /// The table of a rank whose group states the host parts it copies with: `parts` states, per
@@ -314,7 +296,6 @@ impl BlockTables {
         let part = self
             .regions
             .get(&region)
-            .or_else(|| self.peers.get(&region))
             .copied()
             .filter(|part| *part > 0)?;
         if !page.offset.is_multiple_of(part) || !page.bytes.is_multiple_of(part) {
@@ -904,12 +885,9 @@ impl BlockTables {
         }
     }
 
-    /// Whether the process maps `page`: the rank's own memory, or another rank's product buffer
-    /// that the rank's device reaches.
+    /// Whether the rank maps `page`: it lies in the rank's own memory.
     fn reaches(&self, page: &Page) -> bool {
-        region(page).is_some_and(|region| {
-            self.regions.contains_key(&region) || self.peers.contains_key(&region)
-        })
+        region(page).is_some_and(|region| self.regions.contains_key(&region))
     }
 
     /// Of the pages of one block, those the process maps, in their order; empty for a block

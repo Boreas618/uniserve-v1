@@ -412,6 +412,15 @@ pub(crate) fn serves(
     serves_architecture(builtins, module, architecture)
 }
 
+/// Where a model loads from and onto: its checkpoint, the mesh of its ranks, each block's mesh
+/// with the weights no block reads, and the order of its experts.
+type Placement<'a> = (
+    &'a nn::Checkpoint,
+    DeviceMesh,
+    (&'a BTreeMap<String, DeviceMesh>, &'a [String]),
+    &'a ExpertOrder,
+);
+
 /// The model the deployment's `module` or the built-in packages' module `builtins` registers
 /// for `architecture`, opened over `checkpoint` at the rank's place `mesh` and read through
 /// `loader` in `load_format`; `bracketed` names the module functions the generation's probes
@@ -433,12 +442,7 @@ pub(crate) fn serves(
 pub(crate) fn load_with_format(
     (builtins, module): (&Module, Option<&Module>),
     architecture: &str,
-    (checkpoint, mesh, (blocks, unread), order): (
-        &nn::Checkpoint,
-        DeviceMesh,
-        (&BTreeMap<String, DeviceMesh>, &[String]),
-        &ExpertOrder,
-    ),
+    (checkpoint, mesh, (blocks, unread), order): Placement<'_>,
     loader: &WeightLoader<'_>,
     bracketed: &[String],
     load_format: &str,

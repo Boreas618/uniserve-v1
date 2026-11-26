@@ -1195,7 +1195,9 @@ mod tests {
         assert_eq!(read(&layout, &mut block, Column::SlotRows, 4), [0, 1, 2, 4]);
         let laid = read(&layout, &mut block, Column::Progress, 4 * PROGRESS_FIELDS);
         let slots: Vec<u32> = laid
-            .chunks_exact(PROGRESS_FIELDS)
+            .as_chunks::<PROGRESS_FIELDS>()
+            .0
+            .iter()
             .map(|row| row[0])
             .collect();
         assert_eq!(slots, [0, 1, 2, 4]);
@@ -1295,7 +1297,7 @@ mod tests {
             );
             let mut covered = vec![false; bucket.tokens as usize];
             let mut real = 0;
-            for row in progress.chunks_exact(PROGRESS_FIELDS) {
+            for row in progress.as_chunks::<PROGRESS_FIELDS>().0 {
                 let (first, count, extent) = (row[1], row[2], row[3]);
                 real += count;
                 for token in first..first + extent {

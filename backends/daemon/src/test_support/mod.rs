@@ -593,8 +593,8 @@ pub(crate) fn leader_serving(
         crate::updates::observe::span(&options.update_config),
     ));
     let (updater, epochs) = test_updater_with_epochs();
-    Leader::new(
-        clients,
+    Leader::new_optional(
+        clients.into_iter().map(Some).collect(),
         &options,
         kind,
         observer,
@@ -807,7 +807,7 @@ pub(crate) fn recorder() -> crate::observation::record::Recorder {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Seen {
     Request(Box<proto::process::request::Kind>),
-    Command(u64, proto::process::command::Kind),
+    Command(u64, Box<proto::process::command::Kind>),
 }
 
 type Sent = Arc<std::sync::Mutex<Receiver<(u64, proto::process::Command)>>>;
@@ -819,7 +819,7 @@ fn take_sent(sent: &Sent, taken: &Taken, timeline: &std::sync::Mutex<Vec<Seen>>)
     let mut timeline = service::lock(timeline);
     while let Ok((engine, command)) = sent.try_recv() {
         if let Some(kind) = &command.kind {
-            timeline.push(Seen::Command(engine, kind.clone()));
+            timeline.push(Seen::Command(engine, Box::new(kind.clone())));
         }
         taken.push_back((engine, command));
     }

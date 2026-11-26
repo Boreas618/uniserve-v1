@@ -503,6 +503,14 @@ pub(super) fn is_cuda_device(device: &tensor::Device) -> bool {
     )
 }
 
+/// A content-keyed context's lent fields: each `(field_name, tensor, access)` entry
+/// `TensorObject::context_content` returns.
+type ContentFields = Vec<(String, Tensor, Access)>;
+
+/// An appended context lent to a step: the identity of its present half, its cache blocks and
+/// the field names the model declared, in declaration order.
+type LentPages<'a> = (Koid, &'a Blocks, Vec<String>);
+
 /// The CUDA device backend of a model's instance on a rank (`device = "cuda"`).
 pub(crate) struct TensorHost {
     files: Files,
@@ -527,7 +535,7 @@ pub(crate) struct TensorHost {
     /// Each content-keyed context lent for the step in progress: the identity of its present
     /// half and the `(field_name, tensor, access)` entries returned by
     /// `TensorObject::context_content`.
-    content: Vec<(Koid, Vec<(String, Tensor, Access)>)>,
+    content: Vec<(Koid, ContentFields)>,
     /// The sampling record the step in progress lends the `sample` operator's kernel.
     sampling: Option<*const Sampling>,
     requests: Vec<Record>,
@@ -745,7 +753,7 @@ impl TensorHost {
     pub(crate) unsafe fn lend_step(
         &mut self,
         batch: &TokenBatch,
-        (pages, exchange): (Vec<(Koid, &Blocks, Vec<String>)>, Option<&ExpertExchange>),
+        (pages, exchange): (Vec<LentPages<'_>>, Option<&ExpertExchange>),
         (state, overwritten): (Option<&View>, Vec<Overwritten>),
         sampling: Option<&Sampling>,
     ) {

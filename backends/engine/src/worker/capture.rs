@@ -247,7 +247,7 @@ fn capture(
             .into_iter()
             .map(|item| Mutex::new(Some(item)))
             .collect();
-        let workers = total.min(4).max(1);
+        let workers = total.clamp(1, 4);
 
         let run_retarget = || {
             while !cancelled.load(Ordering::Acquire) && !failed.load(Ordering::Acquire) {

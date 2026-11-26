@@ -818,9 +818,9 @@ fn weight_layout_arrange_covers_all_rows_and_tiles_combinations() {
             let src: Vec<u8> = (0..total_elems * element)
                 .map(|i| ((i * 131 + 17) & 0xff) as u8)
                 .collect();
-            let (matrices, rows, cols) = match shape {
-                &[r, c] => (1, r, c),
-                &[m, r, c] => (m, r, c),
+            let (matrices, rows, cols) = match *shape {
+                [r, c] => (1, r, c),
+                [m, r, c] => (m, r, c),
                 _ => unreachable!(),
             };
 

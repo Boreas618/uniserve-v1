@@ -30,6 +30,12 @@ use crate::package::PackageModel;
 use crate::package::media::HostMedia;
 use crate::runner::{DeviceCopy, address, issue, performed, refused, settle};
 
+/// The `(operator, key)` of each kernel a profile run launched.
+type LaunchKeys = Vec<(Cow<'static, str>, String)>;
+
+/// The distinct `(dtype, merged rank)` layouts a profile run wrote.
+type WrittenLayouts = HashSet<(DType, usize)>;
+
 /// Default concurrent content entries sized into a rank's content buffer region.
 const ENTRIES: u64 = 8;
 
@@ -131,7 +137,7 @@ impl ContentState {
     pub(crate) fn profile_encode(
         model: &PackageModel,
         generation: &Arc<ops::Generation>,
-    ) -> Result<(Vec<(Cow<'static, str>, String)>, HashSet<(DType, usize)>)> {
+    ) -> Result<(LaunchKeys, WrittenLayouts)> {
         let Some(fields) = declared_fields(model) else {
             return Ok((Vec::new(), HashSet::new()));
         };

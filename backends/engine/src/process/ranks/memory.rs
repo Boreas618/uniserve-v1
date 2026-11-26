@@ -315,10 +315,6 @@ impl ModelRunner {
     /// # Errors
     ///
     /// The quota, the device or NVML that cannot be read.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "division room check takes each owner's figure explicitly without bundling unrelated state"
-    )]
     pub(crate) fn division_room_needed(
         &self,
         client: &StorageClient,

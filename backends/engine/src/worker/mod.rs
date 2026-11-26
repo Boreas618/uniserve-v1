@@ -1258,7 +1258,7 @@ impl Worker {
     /// The close of the queue.
     pub(crate) fn update_bytes(&self, recaptured: Recaptured, shaped: Vec<bool>) -> Result<u64> {
         self.call("reading what a generation update takes", move |runners| {
-            Ok(runners
+            runners
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| !shaped.get(*index).copied().unwrap_or(false))
@@ -1277,7 +1277,7 @@ impl Worker {
                     };
                     Ok(runner.graphs().update_bytes(buckets.as_ref()))
                 })
-                .sum::<crate::error::Result<u64>>()?)
+                .sum::<crate::error::Result<u64>>()
         })
     }
 

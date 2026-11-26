@@ -709,7 +709,7 @@ fn forward() -> Result<Vec<u64>> {
 /// Resets `context` and runs [`forward`] under it.
 fn run(context: &Context) -> Vec<u64> {
     context.reset();
-    let _guard = enter(&context);
+    let _guard = enter(context);
 
     forward().unwrap()
 }
@@ -804,7 +804,7 @@ fn a_host_tensor_and_a_backend_tensor_do_not_meet_in_one_operation() {
 /// Moves two host tensors to the device: twelve bytes of FP32, then 300 bytes.
 fn copy_inputs(context: &Context, value: u8) {
     context.reset();
-    let _guard = enter(&context);
+    let _guard = enter(context);
 
     let floats = [f32::from(value), 2.0, 3.0];
     let small = Tensor::new(&floats, &Device::Cpu)

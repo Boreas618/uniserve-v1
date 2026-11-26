@@ -1058,7 +1058,7 @@ fn seen_at(timeline: &[Seen], seen: impl Fn(&Seen) -> bool) -> usize {
 
 /// Whether `seen` is a `Grow` sent to the engine of launch generation `launch`.
 fn grow_to(launch: u64) -> impl Fn(&Seen) -> bool {
-    move |seen| matches!(seen, Seen::Command(engine, command::Kind::Grow(_)) if *engine == launch)
+    move |seen| matches!(seen, Seen::Command(engine, kind) if *engine == launch && matches!(**kind, command::Kind::Grow(_)))
 }
 
 /// Whether `seen` is a claim on `host` that retires epoch `retired`.

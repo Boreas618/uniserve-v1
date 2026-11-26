@@ -705,10 +705,9 @@ mod tests {
         );
         assert_eq!(text.collective.member, None);
         assert!(
-            place(&declared(), &groups[3], 1)
+            !place(&declared(), &groups[3], 1)
                 .unwrap()
-                .get("text_encoder")
-                .is_none()
+                .contains_key("text_encoder")
         );
     }
 

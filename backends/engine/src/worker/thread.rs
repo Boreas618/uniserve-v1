@@ -27,6 +27,17 @@ use crate::runner::buckets::Bucket;
 use crate::runner::graphs::{Graph, Retargeted};
 use crate::runner::{Forward, Runner};
 
+/// The retarget plans of a generation's modules, each by the key of the module it replaces.
+type Retargets = Vec<(Key, crate::runner::graphs::RetargetPlan)>;
+
+/// What a hand-off captures beside its buckets: the capture instances, the further capturers of
+/// each runner by its index, and whether the buckets are captured again.
+type CaptureExtras = (
+    capture::Instances,
+    BTreeMap<usize, Vec<Box<dyn crate::runner::Forward>>>,
+    bool,
+);
+
 /// The worker thread's state: the runners and the tables nothing else touches, and what the
 /// thread keeps between two jobs.
 pub(super) struct Thread {
@@ -1442,10 +1453,7 @@ impl Thread {
         let mut retargets = Vec::new();
         let mut copies = Vec::with_capacity(self.runners.len());
         for (index, (mut held, captured, copied)) in planned.into_iter().enumerate() {
-            let begun = (|| -> Result<(
-                Vec<Bucket>,
-                Vec<(Key, crate::runner::graphs::RetargetPlan)>,
-            )> {
+            let begun = (|| -> Result<(Vec<Bucket>, Retargets)> {
                 let graphs = self.runners[index].graphs();
                 let all: Vec<Bucket> = copied.iter().chain(captured.iter()).cloned().collect();
                 let order = graphs.prepare(all, Arc::clone(next))?;
@@ -1622,11 +1630,7 @@ impl Thread {
         kernels: Arc<Generation>,
         serving: Option<Arc<Generation>>,
         buckets: Vec<capture::Handed>,
-        extra: (
-            capture::Instances,
-            BTreeMap<usize, Vec<Box<dyn crate::runner::Forward>>>,
-            bool,
-        ),
+        extra: CaptureExtras,
     ) -> Result<()> {
         self.hand_with_retargets(kernels, serving, buckets, Vec::new(), extra)
     }
@@ -1637,11 +1641,7 @@ impl Thread {
         serving: Option<Arc<Generation>>,
         buckets: Vec<capture::Handed>,
         retargets: Vec<(Key, crate::runner::graphs::RetargetPlan)>,
-        (instances, extra_capturers, recapture): (
-            capture::Instances,
-            BTreeMap<usize, Vec<Box<dyn crate::runner::Forward>>>,
-            bool,
-        ),
+        (instances, extra_capturers, recapture): CaptureExtras,
     ) -> Result<()> {
         let number = kernels.number();
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));

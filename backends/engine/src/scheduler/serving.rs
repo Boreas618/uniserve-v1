@@ -635,12 +635,6 @@ fn salt(input: &proto::request::GenerationRequest) -> Vec<u8> {
     salt
 }
 
-/// The candidates a decision lent, each with its pick.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the base lends the machine's candidates to the schedule package as views at their \
-              positions, and maps the package's positions back to the picks"
-)]
 /// The serving schedule's fault for a value the serving machine refused, stated as the
 /// router states the same value of a request it routes.
 fn illegal(fault: &evoserve_core::fault::Fault) -> Fault {
@@ -656,6 +650,12 @@ fn illegal(fault: &evoserve_core::fault::Fault) -> Fault {
     }
 }
 
+/// The candidates a decision lent, each with its pick.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the base lends the machine's candidates to the schedule package as views at their \
+              positions, and maps the package's positions back to the picks"
+)]
 fn split<T>(candidates: evoserve_core::decision::Candidates<'_, T>) -> Vec<(Pick<'_, T>, T)> {
     candidates.split()
 }

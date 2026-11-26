@@ -1483,7 +1483,7 @@ impl Runner for StepRunner {
         };
         let watched = match &self.lander {
             Some(lander) => lander.watch(landing),
-            None => Err(landing),
+            None => Err(Box::new(landing)),
         };
 
         // A step no thread lands would never be read: it is read here, which frees its turn,

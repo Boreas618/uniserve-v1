@@ -2286,14 +2286,12 @@ enum TruncationSide {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::Arc;
 
     use base64::Engine as _;
     use serde_json::json;
     use tempfile::tempdir;
     use tokenizers::models::bpe::{BPE, Vocab};
     use tokenizers::pre_tokenizers::byte_level::ByteLevel;
-    use evoserve::objects::MediaObject;
 
     use super::*;
 
