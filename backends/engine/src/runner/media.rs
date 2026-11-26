@@ -204,7 +204,8 @@ impl MediaRunner {
                 Ok(())
             };
 
-            let mut planned: Option<Media> = None;
+            // The plans already computed whole, each normalized to its size and kind.
+            let mut planned: Vec<Media> = Vec::new();
             for media in records {
                 // The request's buffers, measured apart from the calls' activations: serving
                 // holds them in a context of their own at the region's start.
@@ -216,18 +217,23 @@ impl MediaRunner {
                 buffers = buffers.max(held.bytes());
                 let pages = meta_pages(&contexts)?;
                 // Every call of the plan of a request the profile has not computed in another
-                // prompt capacity: a call's place in its plan may launch kernels another of its
-                // function does not (a clip joined onto the one before it). In another
-                // capacity, each function once: only the extents its prompt rows set change.
+                // prompt capacity or at another length: a call's place in its plan may launch
+                // kernels another of its function does not (a clip joined onto the one before
+                // it). In another capacity or at a shorter length, each function once: only the
+                // extents its prompt rows or its frames set change.
                 let plan = Media {
                     capacity: evoserve::request::Capacity {
                         text_rows: 0,
                         ..media.capacity
                     },
+                    frames: 0,
+                    units: 0,
                     ..Media::clone(media)
                 };
-                let whole = planned.as_ref() != Some(&plan);
-                planned = Some(plan);
+                let whole = !planned.contains(&plan);
+                if whole {
+                    planned.push(plan);
+                }
                 let mut seen: Vec<String> = Vec::new();
                 for (index, function) in model_plan(model, media)?.into_iter().enumerate() {
                     if functions.contains(&function) && (whole || !seen.contains(&function)) {

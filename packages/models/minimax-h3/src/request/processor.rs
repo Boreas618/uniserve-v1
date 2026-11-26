@@ -853,8 +853,10 @@ impl H3Processor {
         })
     }
 
-    /// The largest requests the deployment serves, lowered: at each size it serves, a request of
-    /// its longest length for each task it serves. A `t2va` request states its prompt alone; an
+    /// The requests the base's profile run computes, lowered: at each size it serves, a request
+    /// of its longest length for each task it serves, then the same requests at every shorter
+    /// length the frame rule admits (each length sets the denoiser's sequence extents, which
+    /// select kernels of their own). A `t2va` request states its prompt alone; an
     /// `fl2va` request both keyframes, images of the size; a `ref2va` request its references,
     /// each of the largest facts the rules admit (a video of the longest length with its
     /// soundtrack, an audio track of that length, an image whose short edge is the deployment's
@@ -876,12 +878,12 @@ impl H3Processor {
         let mut inputs = Vec::new();
         for served in &self.denoiser.resolutions {
             let size = served.resolution;
-            let lowered = |references: &[(Reference, MediaMetadata)]| {
+            let lowered = |references: &[(Reference, MediaMetadata)], length: Length| {
                 let spec = VideoSpec {
                     prompt: PROMPT.to_owned(),
                     negative_prompt: None,
                     size: Some(size),
-                    length: Some(Length::Seconds(seconds)),
+                    length: Some(length),
                     fps: None,
                     seed: 0,
                     num_inference_steps: None,
@@ -918,8 +920,15 @@ impl H3Processor {
                 MediaMetadata::Image(ImageMetadata { width, height })
             };
 
-            if self.denoiser.tasks.contains(&VideoTask::TextToVideoAudio) {
-                inputs.extend(lowered(&[]));
+            let longest = Length::Seconds(seconds);
+            // The references of each task's request at the longest length, which the shorter
+            // clips repeat.
+            let mut variants: Vec<Vec<(Reference, MediaMetadata)>> = Vec::new();
+            if self.denoiser.tasks.contains(&VideoTask::TextToVideoAudio)
+                && let Some(input) = lowered(&[], longest)
+            {
+                inputs.push(input);
+                variants.push(Vec::new());
             }
             if self
                 .denoiser
@@ -933,7 +942,11 @@ impl H3Processor {
                         image(size.width.min(size.height)),
                     )
                 };
-                inputs.extend(lowered(&[keyframe(0), keyframe(-1)]));
+                let keyframes = [keyframe(0), keyframe(-1)];
+                if let Some(input) = lowered(&keyframes, longest) {
+                    inputs.push(input);
+                    variants.push(keyframes.to_vec());
+                }
             }
             if self
                 .denoiser
@@ -981,7 +994,7 @@ impl H3Processor {
                             return false;
                         }
                         references.push(reference_of(*kind, None, facts.clone()));
-                        match lowered(&references) {
+                        match lowered(&references, longest) {
                             Some(input) => {
                                 admitted = Some(input);
                                 true
@@ -1002,7 +1015,26 @@ impl H3Processor {
                         break;
                     }
                 }
-                inputs.extend(admitted);
+                if let Some(input) = admitted {
+                    inputs.push(input);
+                    variants.push(references);
+                }
+            }
+
+            // Every shorter clip the frame rule admits, of each task's request: a clip's length
+            // sets the extents of the denoiser's sequence, which select kernels of their own
+            // (the sparse attention's tile selection over its tiles), so the profile computes
+            // each length once and serving launches no kernel it did not compile.
+            let longest_frames = inputs
+                .last()
+                .map_or(0, |input: &VideoInput| input.num_frames);
+            let shorter = (0..)
+                .map(|clips| FRAMES.min_frames + clips * FRAMES.clip_frames)
+                .take_while(|frames| *frames < longest_frames);
+            for frames in shorter {
+                for references in &variants {
+                    inputs.extend(lowered(references, Length::Frames(frames)));
+                }
             }
         }
         inputs
@@ -1369,12 +1401,12 @@ mod tests {
         );
     }
 
-    /// A deployment's longest output must lie within the model's own bounds.
     /// The profile's requests: one of each served task at each served size, each of the
-    /// longest length; the `ref2va` one holds references of every kind, its video's soundtrack
-    /// among its conditions.
+    /// longest length, then the same requests at every shorter length a request may ask for,
+    /// down to the shortest; the `ref2va` one holds references of every kind, its video's
+    /// soundtrack among its conditions.
     #[test]
-    fn the_dummy_inputs_are_the_largest_request_of_each_task() {
+    fn the_dummy_inputs_are_each_tasks_request_at_every_admitted_length() {
         let mut processor = processor(&VideoTask::ALL, 5.0).unwrap();
         processor.denoiser.references = REFERENCE_LIMITS;
         let served = Served {
@@ -1386,14 +1418,23 @@ mod tests {
         let deployed = processor.deployed(&served).unwrap();
         let inputs = deployed.dummy_inputs(&CharacterTokenizer);
 
-        assert_eq!(inputs.len(), 3 * served.sizes.len());
         let longest = frame_count(5.0, 5.0).unwrap();
-        assert!(inputs.iter().all(|input| input.num_frames == longest));
-        let conditions: Vec<usize> = inputs[..3]
-            .iter()
-            .map(|input| input.conditions.len())
+        let shortest = frame_count(MIN_SECONDS, 5.0).unwrap();
+        // The longest first, then the shorter ones from the shortest up.
+        let lengths: Vec<u32> = std::iter::once(longest)
+            .chain((shortest..longest).step_by(FRAMES.clip_frames as usize))
             .collect();
-        assert_eq!(conditions[..2], [0, 2]);
+        assert!(lengths.len() > 1, "a 5-second deployment admits a shorter length");
+        assert_eq!(inputs.len(), 3 * lengths.len() * served.sizes.len());
+        for (size, inputs) in served.sizes.iter().zip(inputs.chunks(3 * lengths.len())) {
+            for (frames, tasks) in lengths.iter().zip(inputs.chunks(3)) {
+                assert!(tasks.iter().all(|input| input.num_frames == *frames
+                    && (input.size.width, input.size.height) == *size));
+                let conditions: Vec<usize> =
+                    tasks.iter().map(|input| input.conditions.len()).collect();
+                assert_eq!(conditions[..2], [0, 2], "at {frames} frames");
+            }
+        }
         let referenced = &inputs[2].conditions;
         assert!(referenced.iter().any(|condition| matches!(
             condition.media,
