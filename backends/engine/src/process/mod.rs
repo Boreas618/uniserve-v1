@@ -1343,9 +1343,15 @@ impl MainProcess {
             // meanwhile (the media a processor reads) records its stages under the request's id.
             let _attached = service::span::attach(trace);
             let result = (|| -> Result<Option<wire::operated::Reports>> {
+                let capabilities = video::capabilities(
+                    req.capabilities,
+                    chat.media(),
+                    &modules,
+                    &engine_config.video,
+                );
                 let context = handlers::HandlerContext {
                     models: req.models,
-                    capabilities: req.capabilities,
+                    capabilities,
                     stats_json: req.stats_json,
                     events_json: Vec::new(),
                     fetch,
@@ -1585,7 +1591,8 @@ impl MainProcess {
                             lowered.request.trace = trace;
                             // The deployment's routing program places token requests by their
                             // prompts' cached prefixes; a media request names no slot, and the
-                            // daemon gives it the replica with the fewest requests in flight.
+                            // leader's route of it (`Route`) takes the scheduler of the fewest
+                            // running requests.
                             let (prefill_slot, decode_slot) = (None, None);
                             let background = request.is_background();
                             let media = &lowered.request.media;
@@ -1926,17 +1933,23 @@ impl MainProcess {
                 let decoded = proto::request::Request::decode_wire(&req.request)
                     .map_err(|err| anyhow::anyhow!("the routed request: {err}"))?;
                 let slots: Vec<router::Slot> = req.slots.iter().map(router::Slot::from).collect();
-                // The routing program places a token request by its prompt; a media request is
-                // placed nowhere, and the daemon gives it the least loaded replica.
+                // The routing program places a token request by its prompt's cached prefix; a
+                // media request reads no cached block, so it goes to the scheduler of the
+                // fewest running requests, the first of them on a tie.
                 let routed = match &decoded {
-                    proto::request::Request::Generation(request) => service::lock(&router).route(
-                        &engine_config,
-                        (&builtins, package.as_ref()),
-                        request,
-                        &slots,
-                        Some(req.waiter),
-                    ),
-                    proto::request::Request::Media(_) => None,
+                    proto::request::Request::Generation(request) => service::lock(&router)
+                        .route(
+                            &engine_config,
+                            (&builtins, package.as_ref()),
+                            request,
+                            &slots,
+                            Some(req.waiter),
+                        ),
+                    proto::request::Request::Media(_) => slots
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, slot)| slot.running)
+                        .map(|(index, _)| (index, index)),
                 };
                 let index = |slot: usize| u32::try_from(slot).ok();
                 Ok(Some(wire::operated::Reports::Routed(wire::Routed {
