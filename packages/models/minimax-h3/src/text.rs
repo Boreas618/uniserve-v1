@@ -20,7 +20,7 @@ use layers::nn::{Embedding, Linear, Mlp, Partial, RmsNorm, Rotary, RowLinear};
 use layers::ops::{DenseAttentionVarlen, DenseAttentionVarlenArgs, QkNormRope, QkNormRopeArgs};
 use layers::prelude::*;
 use layers::quantization::Quantization;
-use qwen3_vl::{VisionConfig, VisionTower, rope_index, vision_rows};
+use qwen3_vl::{ImageRules, VisionConfig, VisionTower, rope_index, vision_rows};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -139,7 +139,7 @@ impl TextEncoder {
     /// The encoder at `weights` (the text encoder's directory), as rank `tensor.index` of the
     /// text encoder's tensor split holds it.
     pub(crate) fn new(
-        (config, vision): (TextConfig, VisionConfig),
+        (config, vision, images): (TextConfig, VisionConfig, ImageRules),
         weights: &Weights<'_>,
         tensor: Split,
         quantization: &Quantization,
@@ -222,7 +222,8 @@ impl TextEncoder {
                 vision.clone(),
                 &weights.at("model").at("visual"),
                 &Quantization::DENSE,
-            )?,
+            )?
+            .with_images(Some(images))?,
             vision,
             embed_tokens: Embedding::vocab_parallel(
                 model.at("embed_tokens"),
@@ -235,6 +236,14 @@ impl TextEncoder {
             heads: (config.heads / parts, config.kv_heads / parts),
             config,
         })
+    }
+
+    /// The patch rows of a condition the prompt presents, of the patch grid `grid`, from its
+    /// `frames` (`[height, width, 3]` U8 on the device): one frame of an image, or the sampled
+    /// frames of a video, resized and normalized by the conditioner's image processor
+    /// ([`VisionTower::patches`]).
+    pub(crate) fn vision_patches(&self, frames: &[Tensor], grid: [usize; 3]) -> Result<Tensor> {
+        self.visual.patches(frames, grid)
     }
 
     /// The causal attention of `layer` over `x`, the prompt's `[tokens, hidden]` rows.

@@ -59,6 +59,9 @@ const DECODING: &str = "decoding";
 pub(super) struct MediaWork {
     /// The request's record, which every call and every `next` reads.
     pub(super) record: Arc<Media>,
+    /// The containers of its conditions, in condition order, which its ranks decode as each
+    /// condition states (`evoserve::request::Condition::decode`) when its first call runs there.
+    conditions: Vec<Arc<proto::MappedMedia>>,
     /// The number of each call's function in the function table, in order: the request's
     /// prompt as the machine records it.
     calls: Vec<u32>,
@@ -144,13 +147,21 @@ impl Scheduler {
         request: MediaRequest,
         window: NonZeroU32,
         warm_up: bool,
+        conditions: Vec<Arc<proto::MappedMedia>>,
     ) {
         let id = request.request_id;
         let refusal = |message: String| Event::Rejected {
             kind: RejectionKind::Invalid,
             message,
         };
-        let planned = self.media_plan(&request);
+        let planned = match conditions.len() == request.media.conditions.len() {
+            true => self.media_plan(&request),
+            false => Err(format!(
+                "a media request of {} conditions came with {} containers",
+                request.media.conditions.len(),
+                conditions.len()
+            )),
+        };
         let refusal = if let Some(drain) = &self.draining {
             Some(super::types::migratable(drain.cause))
         } else if let Err(message) = &planned {
@@ -188,6 +199,7 @@ impl Scheduler {
         );
         entry.media = Some(Box::new(MediaWork {
             record,
+            conditions,
             calls,
             steps,
             landed: 0,
@@ -204,17 +216,9 @@ impl Scheduler {
     ///
     /// # Errors
     ///
-    /// A request of conditions (their containers are decoded by no rank yet), a record the model
-    /// plans no call of, a plan longer than the deployment's longest record, a model that faults,
-    /// or a plan no group serves every function of.
+    /// A record the model plans no call of, a plan longer than the deployment's longest record, a
+    /// model that faults, or a plan no group serves every function of.
     fn media_plan(&mut self, request: &MediaRequest) -> Result<(Arc<Media>, Vec<u32>), String> {
-        if !request.media.conditions.is_empty() {
-            return Err(format!(
-                "a media request of {} conditions: this engine's ranks decode no condition's \
-                 container, so it serves requests of a prompt alone",
-                request.media.conditions.len()
-            ));
-        }
         let record = Arc::new(request.media.clone());
         let mut calls = Vec::new();
         loop {
@@ -368,7 +372,12 @@ impl Scheduler {
                     request,
                     slot,
                     conditioning: Vec::new(),
-                    media: Vec::new(),
+                    // The containers ride the request's first call alone: each rank of the group
+                    // decodes them there and holds what it decoded until the slot is cleared.
+                    media: match row.base {
+                        0 => work.conditions.clone(),
+                        _ => Vec::new(),
+                    },
                     step: 0,
                     steps: 0,
                     seed: work.record.seed,
@@ -510,6 +519,7 @@ mod tests {
     fn a_request_s_phase_follows_its_denoising_steps() {
         let work = MediaWork {
             record: Arc::new(Media::default()),
+            conditions: Vec::new(),
             calls: vec![0, 1, 4, 4, 5, 6],
             steps: Some(4),
             landed: 0,

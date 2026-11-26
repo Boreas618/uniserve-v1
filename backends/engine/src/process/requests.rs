@@ -292,7 +292,7 @@ impl MainProcess {
         if trace != 0 {
             service::span::begin(service::span::Stage::Enqueue, trace);
         }
-        if inbox.send(Message::AddRequest(input, window)).is_err() {
+        if inbox.send(Message::AddRequest(input, window, media)).is_err() {
             let message = format!("scheduler {scheduler} is gone");
             return self.reject(front, id, RejectionKind::Overloaded, message);
         }

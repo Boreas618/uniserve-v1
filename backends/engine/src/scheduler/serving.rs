@@ -167,6 +167,7 @@ impl Scheduler {
         input: proto::request::Request,
         window: NonZeroU32,
         warm_up: bool,
+        conditions: Vec<std::sync::Arc<proto::MappedMedia>>,
     ) {
         let id = input.request_id();
         let trace = input.trace();
@@ -176,7 +177,7 @@ impl Scheduler {
         // A request of the daemon that takes the id of a warm-up request the scheduler holds is
         // a request of its own: it arrives once the warm-up request is forgotten.
         if !warm_up && self.cache.get(&id).is_some_and(|entry| entry.warm_up) {
-            self.behind_warm_up.push((input, window));
+            self.behind_warm_up.push((input, window, conditions));
             return;
         }
         // Every kind of request the daemon routes is matched here: a media request takes the
@@ -184,7 +185,7 @@ impl Scheduler {
         let request = match input {
             proto::request::Request::Generation(request) => request,
             proto::request::Request::Media(request) => {
-                self.arrive_media(*request, window, warm_up);
+                self.arrive_media(*request, window, warm_up, conditions);
                 return;
             }
         };
@@ -242,7 +243,7 @@ impl Scheduler {
             return;
         };
         request.request_id = id;
-        self.arrive(request.into(), window, true);
+        self.arrive(request.into(), window, true, Vec::new());
     }
 
     /// Checks a token request against the deployment before it is queued (SD §3.2); the message
@@ -2183,10 +2184,10 @@ impl Scheduler {
         if entry.warm_up {
             let (behind, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.behind_warm_up)
                 .into_iter()
-                .partition(|(input, _)| input.request_id() == id);
+                .partition(|(input, ..)| input.request_id() == id);
             self.behind_warm_up = others;
-            for (input, window) in behind {
-                self.arrive(input, window, false);
+            for (input, window, conditions) in behind {
+                self.arrive(input, window, false, conditions);
             }
         }
     }

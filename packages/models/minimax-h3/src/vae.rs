@@ -38,6 +38,21 @@ const PIXEL_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const PIXEL_STD: [f32; 3] = [0.229, 0.224, 0.225];
 const STREAM: DType = DType::F32;
 
+/// The encoder's pixels of `frames`, a condition's decoded frames (`[frames, rows, columns, 3]`
+/// 8-bit RGB): `[3, frames, rows, columns]` FP32, each byte scaled to `[0, 1]` and normalized by
+/// the ImageNet statistics, the inverse of the decoder's packing ([`VideoDecoder::rgb`]).
+pub(crate) fn normalized(frames: &Tensor) -> Result<Tensor> {
+    let planes = frames
+        .permute(&[3, 0, 1, 2])?
+        .contiguous()?
+        .to_dtype(DType::F32)?
+        .affine(1.0 / 255.0, 0.0)?;
+    let channels = [PIXEL_MEAN.len(), 1, 1, 1];
+    let mean = Tensor::host(&PIXEL_MEAN, &channels)?.to_device(frames)?;
+    let std = Tensor::host(&PIXEL_STD, &channels)?.to_device(frames)?;
+    planes.broadcast_sub(&mean)?.broadcast_div(&std)
+}
+
 /// The tiles a raster is decoded in: 256-pixel tiles whose neighbours share at least 64 pixels.
 const TILE: usize = 256;
 const TILE_OVERLAP: usize = 64;

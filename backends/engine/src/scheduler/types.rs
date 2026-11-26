@@ -156,8 +156,13 @@ impl std::error::Error for Error {}
     reason = "a batch and its output travel once per batch, by value, as the message itself"
 )]
 pub enum Message {
-    /// A request from the daemon, with the event window its consumer stated.
-    AddRequest(proto::request::Request, std::num::NonZeroU32),
+    /// A request from the daemon, with the event window its consumer stated and, for a media
+    /// request, the containers of its conditions in condition order (none for a token request).
+    AddRequest(
+        proto::request::Request,
+        std::num::NonZeroU32,
+        Vec<std::sync::Arc<proto::MappedMedia>>,
+    ),
     /// A warm-up request of the engine (SD §3.2), with the event window it is scheduled under:
     /// served like a request from the daemon, under an id the scheduler gives it, with its events
     /// dropped ([`Scheduler::warm_up`]).

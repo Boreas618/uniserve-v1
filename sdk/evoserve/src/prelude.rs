@@ -8,7 +8,9 @@ pub use crate::controller::Controller;
 pub use crate::kernel::{Kernel, Op, call};
 pub use crate::kv::KvPolicy;
 pub use crate::mesh::{Axis, DeviceMesh, Parallel, Split};
-pub use crate::model::{Batch, Block, Contexts, Forward, Model, Outputs, Partition, Workspace};
+pub use crate::model::{
+    Batch, Block, Contexts, Decoding, Forward, Model, Outputs, Partition, Workspace,
+};
 pub use crate::options::Options;
 pub use crate::probe::{Function, Probe, RangeMarker, RangeMarkerArgs, Span};
 pub use crate::register;

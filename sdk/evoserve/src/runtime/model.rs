@@ -86,6 +86,10 @@ pub trait Model: Sized + 'static {
     /// ([`Batch::workspace`]): what one call writes and a later one reads, such as a clip a decode
     /// writes and a splice reads, or what a call computes in.
     ///
+    /// A buffer that states a decoding ([`Workspace::decoding`]) holds, from the request's first call
+    /// on the rank, what the base decoded of one of the request's conditions as the record states
+    /// it ([`Decoding`]): the model prepares the decoded media on the device itself.
+    ///
     /// The default states none: a model whose calls read only their contexts and inputs.
     fn workspace(&self, request: &Request) -> Vec<Workspace> {
         let _ = request;
@@ -121,17 +125,44 @@ pub struct Workspace {
     pub name: String,
     pub dtype: DType,
     pub extents: Vec<usize>,
+    /// What the base writes into the buffer before the request's first call on the rank; `None`
+    /// for a buffer the base allocates zeroed.
+    pub decoding: Option<Decoding>,
 }
 
 impl Workspace {
-    /// The buffer `name` of `dtype` elements of `extents`.
+    /// The buffer `name` of `dtype` elements of `extents`, allocated zeroed.
     pub fn new(name: impl Into<String>, dtype: DType, extents: &[usize]) -> Self {
         Self {
             name: name.into(),
             dtype,
             extents: extents.to_vec(),
+            decoding: None,
         }
     }
+
+    /// The buffer holding `decoding`, whose element type and extents the decoded media must have:
+    /// the base refuses the request's call otherwise.
+    #[must_use]
+    pub fn with_decoding(mut self, decoding: Decoding) -> Self {
+        self.decoding = Some(decoding);
+        self
+    }
+}
+
+// NAME-PENDING: `Decoding`, `Workspace::decoding`.
+/// A condition of a media request as the base decodes its container
+/// (`crate::request::Condition::decode`, through the base's media decoders): what a buffer of
+/// the request holds ([`Workspace::decoding`]). Each variant names the condition by its index in
+/// the record's conditions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Decoding {
+    /// The condition's frames, `[frames, height, width, 3]` U8 RGB: an image's one frame of its
+    /// kept window (`Decode::Image`), or a video's frames (`Decode::Video`).
+    Pixels(u32),
+    /// The condition's soundtrack, `[2, samples]` F32 planar stereo at the model's sample rate:
+    /// an audio track (`Decode::Audio`) or a video's soundtrack.
+    Samples(u32),
 }
 
 /// A part of a model that a deployment places on ranks by name, as [`Model::blocks`] declares
