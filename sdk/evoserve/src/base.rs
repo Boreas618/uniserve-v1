@@ -540,7 +540,7 @@ pub fn expert_load(block: &str) -> Result<u32> {
     Proxy::<dyn DeviceObject>::startup()?.expert_load(block)
 }
 
-/// The handles of `axis`'s multicast memory (unicast, multicast, local) and this rank's place,
+/// The handles of `axis`'s multicast memory (unicast, multicast, peers, local) and this rank's place,
 /// `None` when the axis has none.
 pub fn multicast(axis: Axis) -> Result<Option<(Vec<u32>, u64, u64)>> {
     Proxy::<dyn DeviceObject>::startup()?.multicast(axis.code())

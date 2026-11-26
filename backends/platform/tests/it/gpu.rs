@@ -3,7 +3,7 @@
 //! `cargo test -p platform --test it -- --ignored --test-threads=1`.
 
 use std::ffi::{CString, c_char, c_int, c_void};
-use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 
 use platform::nccl::{Communicator, ReduceOp, UniqueId};
@@ -1055,6 +1055,9 @@ const CLUSTER_KERNELS: &[u8] = include_bytes!("fixtures/cluster.ptx");
 /// The source of the binary-image tests' kernel (`fixtures/add_constant.cu`).
 const ADD_CONSTANT: &str = include_str!("fixtures/add_constant.cu");
 
+/// The source of the multicast window's peer kernels (`fixtures/peer_reduce.cu`).
+const PEER_REDUCE: &str = include_str!("fixtures/peer_reduce.cu");
+
 /// The words of `buffer`, read after the writing stream was synchronized.
 fn words(buffer: &PinnedBuffer) -> Vec<u32> {
     let bytes = read(buffer);
@@ -1081,6 +1084,12 @@ const NVRTC_SUCCESS: c_int = 0;
 /// [`ADD_CONSTANT`] compiled by NVRTC into a cubin for `device`'s compute
 /// capability: a binary image, NUL bytes included.
 fn add_constant_cubin(device: &Device) -> Vec<u8> {
+    cubin(device, ADD_CONSTANT, c"add_constant.cu")
+}
+
+/// CUDA `source` compiled by NVRTC into a cubin for `device`'s compute
+/// capability.
+fn cubin(device: &Device, source: &str, name: &std::ffi::CStr) -> Vec<u8> {
     type Program = *mut c_void;
     type Create = unsafe extern "C" fn(
         *mut Program,
@@ -1111,8 +1120,7 @@ fn add_constant_cubin(device: &Device) -> Vec<u8> {
         )
     };
 
-    let source = CString::new(ADD_CONSTANT).unwrap();
-    let name = c"add_constant.cu";
+    let source = CString::new(source).unwrap();
     let (major, minor) = device.architecture();
     let architecture = CString::new(format!("--gpu-architecture=sm_{major}{minor}")).unwrap();
     let options = [architecture.as_ptr()];
@@ -2127,4 +2135,257 @@ fn local_communicator_reduces_mixed_sizes_eager_and_captured() {
         }
     }
     reclaim::flush().unwrap();
+}
+
+/// The ranks of a local communicator over the devices of the host, at most
+/// four, each run by `rank` on a thread of its own with the communicator's
+/// unique id and a barrier of all of them.
+fn on_local_ranks(rank: fn(i32, i32, UniqueId, &Barrier) -> Result<(), String>) {
+    let _driver = exclusive_driver();
+    let devices = Device::count().unwrap();
+    assert!(
+        devices >= 2,
+        "a local communicator test needs at least 2 CUDA devices, got {devices}"
+    );
+    let size = devices.min(4);
+    let id = UniqueId::new().unwrap();
+    let barrier = Arc::new(Barrier::new(size as usize));
+    let ranks: Vec<_> = (0..size)
+        .map(|index| {
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || rank(index, size, id, &barrier))
+        })
+        .collect();
+    for (index, handle) in ranks.into_iter().enumerate() {
+        match handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => panic!("rank {index}: {error}"),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+    reclaim::flush().unwrap();
+}
+
+/// A local communicator over `size` devices and the multicast memory it lends,
+/// which a host of NVSwitch-connected Blackwell devices always has.
+fn lent_window(
+    rank: i32,
+    size: i32,
+    id: UniqueId,
+) -> Result<(Communicator, platform::nccl::MulticastWindow), String> {
+    let comm =
+        Communicator::init_local(DeviceId(rank), size, rank, &id).map_err(|e| e.to_string())?;
+    let window = comm
+        .multicast()
+        .ok_or("the communicator lends no multicast memory on this host")?;
+    Ok((comm, window))
+}
+
+/// Launches `function` as one grid of `blocks` blocks of `threads` threads over
+/// `parameters`, each a pointer to a value of the kernel's signature.
+fn launch(
+    function: &platform::Function,
+    stream: &Stream,
+    (blocks, threads): (u32, u32),
+    parameters: &mut [*mut c_void],
+) -> Result<(), String> {
+    // SAFETY: each caller passes the parameters of the kernel's signature, over
+    // memory that stays mapped until its stream is synchronized.
+    unsafe {
+        function.launch_ex(
+            stream,
+            &LaunchConfig::new([blocks, 1, 1], [threads, 1, 1]),
+            parameters,
+        )
+    }
+    .map_err(|e| e.to_string())
+}
+
+fn peer_store_rank(rank: i32, size: i32, id: UniqueId, barrier: &Barrier) -> Result<(), String> {
+    const OFFSET: u64 = 1 << 20;
+
+    let (comm, window) = lent_window(rank, size, id)?;
+    let ranks = size as usize;
+    if window.ranks != ranks || window.unicast != window.peers + rank as u64 * window.bytes as u64 {
+        return Err(format!(
+            "rank {rank}'s window states {} ranks and its memory at {:#x} of peers {:#x}",
+            window.ranks, window.unicast, window.peers
+        ));
+    }
+
+    let device = Device::new(DeviceId(rank)).map_err(|e| e.to_string())?;
+    let library = Library::load(&device, &cubin(&device, PEER_REDUCE, c"peer_reduce.cu"))
+        .map_err(|e| e.to_string())?;
+    let store = library
+        .kernel("store_to_peers")
+        .map_err(|e| e.to_string())?;
+    let stream = Stream::new(DeviceId(rank)).map_err(|e| e.to_string())?;
+
+    let marker = |from: u64| 0x5eed_0000_0000_0000 | (from << 8) | 0xa5;
+    let (mut peers, mut bytes, mut offset) = (window.peers, window.bytes as u64, OFFSET);
+    let (mut own, mut count, mut value) = (rank as u32, size as u32, marker(rank as u64));
+    launch(
+        &store,
+        &stream,
+        (1, 32),
+        &mut [
+            (&raw mut peers).cast(),
+            (&raw mut bytes).cast(),
+            (&raw mut offset).cast(),
+            (&raw mut own).cast(),
+            (&raw mut count).cast(),
+            (&raw mut value).cast(),
+        ],
+    )?;
+    stream.synchronize().map_err(|e| e.to_string())?;
+    // Every rank's stores into this rank's memory completed.
+    barrier.wait();
+
+    let host = PinnedBuffer::new(DeviceId(rank), ranks * 8).map_err(|e| e.to_string())?;
+    // SAFETY: the copy reads `ranks` words of this rank's lent memory into the
+    // pinned buffer of that size, synchronized below.
+    unsafe { memcpy_async(host.address(), window.unicast + OFFSET, ranks * 8, &stream) }
+        .map_err(|e| e.to_string())?;
+    stream.synchronize().map_err(|e| e.to_string())?;
+    let got: Vec<u64> = read(&host)
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|word| u64::from_le_bytes(*word))
+        .collect();
+    let expected: Vec<u64> = (0..ranks as u64).map(marker).collect();
+    if got != expected {
+        return Err(format!("rank {rank} holds {got:#x?}, not {expected:#x?}"));
+    }
+
+    barrier.wait();
+    comm.destroy().map_err(|e| e.to_string())
+}
+
+/// The multicast memory a local communicator lends maps every rank's memory
+/// side by side at `peers`, this rank's own at `unicast`, and a kernel of each
+/// rank stores into every peer's memory through it.
+#[test]
+#[ignore = "requires at least two NVSwitch-connected CUDA devices and NCCL"]
+fn every_rank_stores_into_every_peer_through_the_lent_window() {
+    on_local_ranks(peer_store_rank);
+}
+
+/// Bits of the element type of the two-shot sum (FP32) as host bytes.
+fn f32_bytes(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_ne_bytes())
+        .collect()
+}
+
+fn two_shot_rank(rank: i32, size: i32, id: UniqueId, barrier: &Barrier) -> Result<(), String> {
+    /// Bytes of each of the kernel's three slots in every rank's memory.
+    const SLOT_BYTES: u64 = 1 << 20;
+    const MAX_COUNT: usize = 65_536;
+    /// Every launch takes the same grid, as the kernel's call counter requires.
+    const GRID: (u32, u32) = (8, 256);
+
+    let (comm, window) = lent_window(rank, size, id)?;
+    let ranks = size as usize;
+    let device = Device::new(DeviceId(rank)).map_err(|e| e.to_string())?;
+    let library = Library::load(&device, &cubin(&device, PEER_REDUCE, c"peer_reduce.cu"))
+        .map_err(|e| e.to_string())?;
+    let sum = library.kernel("two_shot_sum").map_err(|e| e.to_string())?;
+    let stream = Stream::new(DeviceId(rank)).map_err(|e| e.to_string())?;
+    let x = DeviceAllocation::linear(DeviceId(rank), MAX_COUNT * 4).map_err(|e| e.to_string())?;
+    let host = PinnedBuffer::new(DeviceId(rank), MAX_COUNT * 4).map_err(|e| e.to_string())?;
+
+    // Integer elements, zeros among them, so every order of the sum is exact.
+    let input = |from: usize, i: usize| ((i + from) % 5) as f32 - 2.0;
+    let total = |i: usize| (0..ranks).map(|from| input(from, i)).sum::<f32>();
+
+    let issue = |count: usize| -> Result<(), String> {
+        let (mut x, mut peers, mut multicast) = (x.address(), window.peers, window.multicast);
+        let (mut bytes, mut slot_bytes, mut state) =
+            (window.bytes as u64, SLOT_BYTES, window.local);
+        let (mut own, mut members, mut count) = (rank as u32, size as u32, count as u64);
+        launch(
+            &sum,
+            &stream,
+            GRID,
+            &mut [
+                (&raw mut x).cast(),
+                (&raw mut peers).cast(),
+                (&raw mut multicast).cast(),
+                (&raw mut bytes).cast(),
+                (&raw mut slot_bytes).cast(),
+                (&raw mut state).cast(),
+                (&raw mut own).cast(),
+                (&raw mut members).cast(),
+                (&raw mut count).cast(),
+            ],
+        )
+    };
+    let upload = |count: usize| -> Result<Vec<u8>, String> {
+        let values: Vec<f32> = (0..count).map(|i| input(rank as usize, i)).collect();
+        let bytes = f32_bytes(&values);
+        // SAFETY: the host bytes outlive the synchronization the caller makes
+        // before they drop.
+        unsafe { memcpy_async(x.address(), bytes.as_ptr() as u64, bytes.len(), &stream) }
+            .map_err(|e| e.to_string())?;
+        Ok(bytes)
+    };
+    let check = |count: usize, scale: f32, label: &str| -> Result<(), String> {
+        // SAFETY: the copy lies inside both allocations and is synchronized
+        // below.
+        unsafe { memcpy_async(host.address(), x.address(), count * 4, &stream) }
+            .map_err(|e| e.to_string())?;
+        stream.synchronize().map_err(|e| e.to_string())?;
+        let got = read(&host);
+        for (i, word) in got[..count * 4].as_chunks::<4>().0.iter().enumerate() {
+            let value = f32::from_ne_bytes(*word);
+            let expected = scale * total(i);
+            if value != expected {
+                return Err(format!(
+                    "rank {rank} {label} count {count} element {i}: {value} != {expected}"
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    // Seven eager calls rotate through the three slots twice, with counts a
+    // multiple of the ranks and not, one element, and the largest.
+    for count in [4096, 1000, 1, MAX_COUNT, 4096, 777, 33] {
+        let _bytes = upload(count)?;
+        issue(count)?;
+        check(count, 1.0, "eager")?;
+    }
+
+    // Three captured calls in place: the sum, then `ranks` times it, then
+    // `ranks²` times it; each replay continues the slots' rotation.
+    let count = 12_288;
+    let capture = Capture::begin(&stream, CaptureMode::Relaxed).map_err(|e| e.to_string())?;
+    for _ in 0..3 {
+        issue(count)?;
+    }
+    let graph = capture.end().map_err(|e| e.to_string())?;
+    let exec = graph.instantiate().map_err(|e| e.to_string())?;
+    let scale = (ranks * ranks) as f32;
+    for _ in 0..2 {
+        let _bytes = upload(count)?;
+        exec.launch(&stream).map_err(|e| e.to_string())?;
+        check(count, scale, "replayed")?;
+    }
+    drop(exec);
+    drop(graph);
+
+    barrier.wait();
+    comm.destroy().map_err(|e| e.to_string())
+}
+
+/// A barrier-free two-shot sum (the Lamport protocol: every rank stores its part
+/// of a shard straight into the memory of the rank that reduces it, through the
+/// lent `peers`, and that rank broadcasts the shard's sum through `multicast`)
+/// reduces exactly across eager calls and replays of a captured graph.
+#[test]
+#[ignore = "requires at least two NVSwitch-connected CUDA devices and NCCL"]
+fn a_barrier_free_two_shot_sum_reduces_through_the_lent_peers() {
+    on_local_ranks(two_shot_rank);
 }
