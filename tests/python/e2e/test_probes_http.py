@@ -22,7 +22,7 @@ greedy requests. One run shows the probes' whole life:
    the MLP's), which the rank's probed copy of the module brackets with the
    same stamps: ``forward_seconds`` by function.
 3. **Judged.** The crate gains the kernel package ``chunked-rms-norm``: the
-   update's paired forwards compute running batches whole with both sides, and
+   engine's shadow sandbox computes its probe steps whole with both sides, and
    ``agreement`` counts the positions compared and those chosen otherwise.
 4. **Detached.** The crate drops ``latency``: the update captures the graphs
    with no stamp, and ``kernel_seconds`` grows no more.
@@ -67,7 +67,7 @@ PROMPTS = [
 ]
 
 #: The tokens each request generates: long enough that the loop always holds
-#: running requests, whose steps an update's paired forward computes again.
+#: running requests while an update prepares, switches and stands its trial.
 MAX_TOKENS = 256
 
 #: How an update stands its trial: a quarter of a minute, after which it
