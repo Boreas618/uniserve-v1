@@ -40,6 +40,19 @@ operator! {
 }
 
 operator! {
+    /// `out = residual + gate[rows] · update`: an adaptive-norm block's gated residual, `gate`
+    /// a modulation table whose row `rows[i]` gates row `i`, the product rounded to the rows'
+    /// type before the sum.
+    GatedResidual, GatedResidualArgs = "gated_residual" {
+        residual: read,
+        update: read,
+        gate: read,
+        rows: read,
+        out: output,
+    }
+}
+
+operator! {
     /// Bidirectional attention over variable-length sequences.
     DenseAttentionVarlen, DenseAttentionVarlenArgs = "dense_attention_varlen" {
         query: read,
