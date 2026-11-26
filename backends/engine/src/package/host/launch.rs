@@ -541,6 +541,41 @@ impl TensorHost {
         Ok(adopt_slot(handles, Slot::Bound(made), Access::Write))
     }
 
+    /// A host F32 tensor of `shape` holding the normal draws of the generator seeded with
+    /// `seed` (`evoserve::noise`): the uniforms drawn in order, then each group of sixteen
+    /// transformed on the host's threads, the values the module's own generator draws.
+    fn tensor_normal(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        shape: &[u64],
+        seed: u64,
+    ) -> Result<u32, String> {
+        let shape: Vec<usize> = shape.iter().map(|extent| *extent as usize).collect();
+        let count: usize = shape.iter().product();
+        if count < 16 {
+            return Err(format!(
+                "normal draws of {count} elements: the grouped transform draws at least 16"
+            ));
+        }
+        let mut generator = evoserve::noise::Mt19937::new(seed);
+        let mut values = generator.uniforms(count);
+        let tail = generator.tail(count);
+        evoserve::noise::transform(&mut values, tail.as_ref(), |groups| {
+            let threads = std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(NOISE_THREADS);
+            let share = groups.len().div_ceil(threads).max(1);
+            std::thread::scope(|scope| {
+                for part in groups.chunks_mut(share) {
+                    scope.spawn(|| part.iter_mut().for_each(evoserve::noise::box_muller));
+                }
+            });
+        });
+        let bytes: Vec<u8> = values.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let made = host_tensor(&shape, DType::F32, &bytes)?;
+        Ok(adopt_slot(handles, Slot::Bound(made), Access::Write))
+    }
+
     pub(super) fn tensor_reshape(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
@@ -1930,10 +1965,18 @@ impl InterfaceBackend for DeviceBackend {
             }
             10 => ok_reply(&host.sampling(handles)),
             11 => reply(host.token_history(handles)),
+            12 => {
+                let (shape, seed): (Vec<u64>, u64) = evoserve::abi::decode(input)?;
+                reply(host.tensor_normal(handles, &shape, seed))
+            }
             other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }
 }
+
+/// The most host threads one draw of normal values transforms its groups on
+/// (`TensorHost::tensor_normal`).
+const NOISE_THREADS: usize = 16;
 
 struct ModuleBackend(Arc<Mutex<TensorHost>>);
 
