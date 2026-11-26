@@ -896,6 +896,133 @@ fn job_outputs(format: wire::FormatJob) -> Vec<evoserve::handler::Output> {
     outputs
 }
 
+/// The response of a synchronous video request to its events (`FormatEvents` of a
+/// [`handlers::VideoSession`]): its job's record, advanced by the events (its phase and steps,
+/// completed once it finished), then the video its `Artifact` carries, whose bytes the daemon
+/// writes after the handler's; or the request's failure.
+///
+/// # Errors
+///
+/// An event that does not decode, or a handler that cannot be checked out or that fails.
+fn format_video(
+    handlers: &HandlerPool,
+    (builtins, package): (&proto::config::Package, Option<&proto::config::Package>),
+    session: handlers::VideoSession,
+    events: Vec<wire::TimedEvent>,
+) -> Result<Option<wire::operated::Reports>> {
+    use evoserve::handler::{Failure, Output};
+    use proto::request::{Event, FinishReason, RejectionKind};
+
+    let handlers::VideoSession {
+        video,
+        model,
+        seconds,
+        num_frames,
+        fps,
+        size,
+        total_steps,
+    } = session;
+    let mut job = job_of(wire::JobRecord {
+        model,
+        seconds,
+        num_frames,
+        fps,
+        size,
+        total_steps,
+        ..wire::JobRecord::default()
+    });
+    let mut media = None;
+    let mut failure = None;
+    for timed in events {
+        let Some(event) = timed.event else {
+            continue;
+        };
+        // The artifact's bytes stay the daemon's, which it writes after the response: the event
+        // states their media type and length.
+        if let Some(wire::event::Kind::Artifact(artifact)) = &event.kind {
+            media = Some(Output::Media {
+                content_type: artifact.content_type.clone(),
+                length: artifact.bytes,
+            });
+            continue;
+        }
+        let (_, event) = Event::from_wire(event, None)
+            .map_err(|err| anyhow::anyhow!("decoding a video request's event: {err}"))?;
+        match event {
+            Event::MediaProgress {
+                phase,
+                completed_steps,
+            } => {
+                job.phase = Some(phase);
+                job.completed_steps = completed_steps;
+                job.status = evoserve::handler::JobStatus::InProgress;
+            }
+            Event::Finished {
+                reason: FinishReason::Completed,
+                ..
+            } => {
+                job.status = evoserve::handler::JobStatus::Completed;
+                job.completed_steps = job.total_steps;
+            }
+            Event::Rejected { kind, message } => {
+                let (status, code) = match kind {
+                    RejectionKind::Invalid => (400, "invalid_request_error"),
+                    _ => (503, "server_error"),
+                };
+                failure.get_or_insert(Failure {
+                    status,
+                    code: code.to_owned(),
+                    message,
+                    param: None,
+                });
+            }
+            Event::Error { message } => {
+                failure.get_or_insert(Failure {
+                    status: 500,
+                    code: "server_error".to_owned(),
+                    message,
+                    param: None,
+                });
+            }
+            Event::Finished { reason, .. } => {
+                failure.get_or_insert(Failure {
+                    status: 500,
+                    code: "server_error".to_owned(),
+                    message: format!("the video request ended with {reason:?} and no video"),
+                    param: None,
+                });
+            }
+            _ => {}
+        }
+    }
+    let failed = failure.is_some() || media.is_none();
+    let outputs = match (failure, media) {
+        (Some(failure), _) => vec![Output::Failed(failure)],
+        (None, Some(media)) => vec![Output::Job(Box::new(job)), media],
+        (None, None) => vec![Output::Failed(Failure {
+            status: 500,
+            code: "server_error".to_owned(),
+            message: "the video request ended with no video".to_owned(),
+            param: None,
+        })],
+    };
+
+    let mut pooled = handlers.checkout(builtins, package, handlers::HandlerContext::default())?;
+    let response = pooled
+        .get_mut()?
+        .respond(&video.key, &video.request, &outputs)
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    Ok(Some(wire::operated::Reports::FormattedEvents(
+        wire::FormattedEvents {
+            session: Vec::new(),
+            response: response.bytes,
+            finished: true,
+            failed,
+            samples: Vec::new(),
+        },
+    )))
+}
+
 /// Refuses a launch that states no epoch or host, or a world whose inherited sockets disagree
 /// with the role it states, by name rather than at the claim or the first collective.
 fn check(launch: &EngineArgs) -> Result<()> {
@@ -1614,13 +1741,26 @@ impl MainProcess {
                                 address: reply_to.address.clone(),
                                 preamble: reply_to.preamble.clone(),
                             });
-                            let session = handlers::Subscription {
+                            let subscription = handlers::Subscription {
                                 key,
                                 request: request.accepted(),
                             };
-                            let session = service::msgpack::encode(&session).map_err(|err| {
-                                anyhow::anyhow!("encoding a video session: {err}")
-                            })?;
+                            // A job's records are the daemon's; a synchronous request's response
+                            // states its record's facts, which its session carries.
+                            let session = if background {
+                                service::msgpack::encode(&subscription)
+                            } else {
+                                service::msgpack::encode(&handlers::VideoSession {
+                                    video: subscription,
+                                    model: record.model.clone(),
+                                    seconds: record.seconds.clone(),
+                                    num_frames: record.num_frames,
+                                    fps: record.fps,
+                                    size: record.size.clone(),
+                                    total_steps: record.total_steps,
+                                })
+                            }
+                            .map_err(|err| anyhow::anyhow!("encoding a video session: {err}"))?;
                             let task = wire::ComputeTask {
                                 request: proto::request::Request::from(lowered.request)
                                     .encode_wire(),
@@ -1855,6 +1995,18 @@ impl MainProcess {
 
         self.work_pooled(Box::new(move || {
             let result = (|| -> Result<Option<wire::operated::Reports>> {
+                // A synchronous video request's events are its job's: the handler responds to
+                // its record and its video once they ended.
+                if let Ok(video) =
+                    service::msgpack::decode::<handlers::VideoSession>(&req.session)
+                {
+                    return format_video(
+                        &handlers,
+                        (&builtins, package.as_ref()),
+                        video,
+                        req.events.clone(),
+                    );
+                }
                 let mut session: chat::ChatFormatSession =
                     service::msgpack::decode(&req.session)
                         .map_err(|err| anyhow::anyhow!("decoding chat session: {err}"))?;
