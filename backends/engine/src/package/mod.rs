@@ -55,6 +55,7 @@ use crate::memory::context::{self, AttentionPlanes, ContextLayout, IndexKeys, St
 use crate::memory::pool::Blocks;
 use crate::memory::pool::View;
 use crate::runner::model::Sampling;
+pub(crate) use host::element;
 use host::{Files, Overwritten, Paged, Replaced, ShapeHost, TensorHost};
 
 /// The interface a model is registered under.
@@ -84,9 +85,13 @@ const NEXT: u32 = 2;
 const FORWARD: u32 = 3;
 const COMPUTE_LOGITS: u32 = 4;
 const BLOCKS: u32 = 5;
+const WORKSPACE: u32 = 6;
 
 /// The requests a causal step lends its model's forward: none, its rows being in its tensors.
 const NO_REQUESTS: &[Request] = &[];
+
+/// The buffers a causal step lends its model's forward: none, being no media request's call.
+const NO_WORKSPACE: &[(String, u32)] = &[];
 
 /// The function of a model that computes an image's rows of its context keyed by content.
 const ENCODE: &str = "encode";
@@ -740,7 +745,15 @@ fn forward_one_token(
         MODEL,
         architecture,
         FORWARD,
-        &(model, "forward", 0u32, inputs, lent, NO_REQUESTS),
+        &(
+            model,
+            "forward",
+            0u32,
+            inputs,
+            lent,
+            NO_REQUESTS,
+            NO_WORKSPACE,
+        ),
     );
     match computed {
         Ok(outputs) => {
@@ -1030,6 +1043,28 @@ type Over<'a> = (
     Option<&'a View>,
 );
 
+/// One call of a media request as a runner lends it ([`PackageModel::call_media`]).
+pub struct MediaCall {
+    /// The function the call runs: the one the model named for the request's call at `index`.
+    pub function: String,
+    /// The request's record (`Request::media`); `None` for a call no request makes
+    /// (`initialize`), which is lent no request.
+    pub media: Option<Arc<evoserve::request::Media>>,
+    /// The call's index among the request's calls (`Request::computed`, whose calls are its
+    /// positions).
+    pub index: u32,
+    /// The prompt's ids, `[tokens]` U32, and the offsets of its one sequence, `[0, tokens]`
+    /// U32, on the call's device: the batch's `ids` and `offsets`; `None` for a call of no
+    /// request.
+    pub ids: Option<Tensor>,
+    pub offsets: Option<Tensor>,
+    /// Each context's halves by its name, past read-only: the request's storage of it on the
+    /// rank; `None` for a half the call is not lent.
+    pub contexts: Vec<(String, Option<Tensor>, Option<Tensor>)>,
+    /// The request's buffers on the rank by their names (`Model::workspace`).
+    pub workspace: Vec<(String, Tensor)>,
+}
+
 impl PackageModel {
     /// Kernel keys launched during a meta `Model::open` (such as `load/dummy`'s fill kernel).
     pub(crate) fn open_keys(&self) -> &crate::modules::kernels::Keys {
@@ -1094,7 +1129,15 @@ impl PackageModel {
                 MODEL,
                 &model.architecture,
                 FORWARD,
-                &(handle, ENCODE, 0u32, [0u32; 8], contexts, &requests[..]),
+                &(
+                    handle,
+                    ENCODE,
+                    0u32,
+                    [0u32; 8],
+                    contexts,
+                    &requests[..],
+                    NO_WORKSPACE,
+                ),
             );
             let ended = computed.map_err(refused).and_then(|outputs| {
                 let mut host = lock(&loaded.host);
@@ -1106,6 +1149,170 @@ impl PackageModel {
                 Ok(())
             });
             lock(&loaded.host).end_lending(loaded.registry.objects_mut().handles_mut());
+            ended
+        })
+    }
+
+    /// The buffers the calls of the media request `media` are lent on this rank
+    /// (`Model::workspace`), as the model states them for the request's record.
+    ///
+    /// # Errors
+    ///
+    /// The model's refusal.
+    pub fn workspace(
+        &self,
+        media: &Arc<evoserve::request::Media>,
+    ) -> nn::Result<Vec<evoserve::model::Workspace>> {
+        self.guarded(|model, loaded| {
+            let handle = loaded.model;
+            let record = host::Record {
+                media: Some(Arc::clone(media)),
+                ..host::Record::default()
+            };
+            let [request] = lock(&loaded.host).begin_media_call(record);
+            let stated = loaded
+                .registry
+                .call::<_, Vec<evoserve::model::Workspace>>(
+                    MODEL,
+                    &model.architecture,
+                    WORKSPACE,
+                    &(handle, request),
+                )
+                .map_err(refused);
+            lock(&loaded.host).end_media_call();
+            stated
+        })
+    }
+
+    /// The functions the model's `next` names for the media request `media`, one per call in
+    /// order: its plan, whose calls are its positions.
+    ///
+    /// # Errors
+    ///
+    /// The model's refusal, or a plan longer than `u32::MAX` calls.
+    pub fn plan(&self, media: &Arc<evoserve::request::Media>) -> nn::Result<Vec<String>> {
+        self.guarded(|model, loaded| {
+            let handle = loaded.model;
+            let mut plan = Vec::new();
+            loop {
+                let issued = u64::try_from(plan.len()).unwrap_or(u64::MAX);
+                let record = host::Record {
+                    media: Some(Arc::clone(media)),
+                    computed: issued,
+                    ..host::Record::default()
+                };
+                let [request] = lock(&loaded.host).begin_media_call(record);
+                let next = loaded
+                    .registry
+                    .call::<_, Option<evoserve::model::Forward>>(
+                        MODEL,
+                        &model.architecture,
+                        NEXT,
+                        &(handle, request),
+                    )
+                    .map_err(refused);
+                lock(&loaded.host).end_media_call();
+                match next? {
+                    Some(forward) => plan.push(forward.function().to_owned()),
+                    None => return Ok(plan),
+                }
+                if plan.len() > u32::MAX as usize {
+                    return Err(refused("a media request of more than u32::MAX calls"));
+                }
+            }
+        })
+    }
+
+    /// Runs `call`, one call of a media request (`Model::forward` of a batch of that one
+    /// request): the model reads the request's record and the call's index among its calls
+    /// through the request it is lent, its prompt's ids, each context's halves and the
+    /// request's buffers by name, and writes what it computes into them. Nothing it returns is
+    /// kept: a media call's results are what it wrote.
+    ///
+    /// # Errors
+    ///
+    /// The model's refusal or a failure of what it launched.
+    pub fn call_media(&self, call: &MediaCall) -> nn::Result<()> {
+        self.guarded(|model, loaded| {
+            let handle = loaded.model;
+            let record = host::Record {
+                media: call.media.clone(),
+                computed: u64::from(call.index),
+                ..host::Record::default()
+            };
+            let (requests, inputs, contexts, workspace) = {
+                let mut host = lock(&loaded.host);
+                // A call of no request is lent none.
+                let view = host.begin_media_call(record);
+                let requests: Vec<Request> = match call.media {
+                    Some(_) => view.into_iter().collect(),
+                    None => Vec::new(),
+                };
+                let handles = loaded
+                    .registry
+                    .objects_for(MODEL, &model.architecture)
+                    .handles_mut();
+                let mut lent = |tensor: &Option<Tensor>, access| match tensor {
+                    Some(tensor) => host.lend(handles, tensor.clone(), access),
+                    None => 0,
+                };
+                let inputs = [
+                    lent(&call.ids, Access::Read),
+                    0,
+                    0,
+                    lent(&call.offsets, Access::Read),
+                    0,
+                    0,
+                    0,
+                    0,
+                ];
+                let contexts: Vec<(String, u32, u32)> = call
+                    .contexts
+                    .iter()
+                    .map(|(name, past, present)| {
+                        (
+                            name.clone(),
+                            lent(past, Access::Read),
+                            lent(present, Access::Write),
+                        )
+                    })
+                    .collect();
+                let workspace: Vec<(String, u32)> = call
+                    .workspace
+                    .iter()
+                    .map(|(name, tensor)| {
+                        (name.clone(), lent(&Some(tensor.clone()), Access::Write))
+                    })
+                    .collect();
+                (requests, inputs, contexts, workspace)
+            };
+
+            let computed: Result<Outputs, _> = loaded.registry.call(
+                MODEL,
+                &model.architecture,
+                FORWARD,
+                &(
+                    handle,
+                    call.function.as_str(),
+                    0u32,
+                    inputs,
+                    contexts,
+                    &requests[..],
+                    workspace,
+                ),
+            );
+            let ended = computed.map_err(refused).and_then(|outputs| {
+                let mut host = lock(&loaded.host);
+                let handles = loaded.registry.objects_mut().handles_mut();
+                let returned = outputs.chosen().into_iter().chain(outputs.last_hidden());
+                for tensor in returned.chain(outputs.outputs().map(|(_, tensor)| tensor)) {
+                    host.take(handles, tensor.handle()).map_err(refused)?;
+                }
+                Ok(())
+            });
+            let mut host = lock(&loaded.host);
+            host.end_media_call();
+            host.end_lending(loaded.registry.objects_mut().handles_mut());
             ended
         })
     }
@@ -1369,7 +1576,15 @@ impl PackageModel {
             MODEL,
             &self.architecture,
             FORWARD,
-            &(model, function, 0u32, inputs, contexts, NO_REQUESTS),
+            &(
+                model,
+                function,
+                0u32,
+                inputs,
+                contexts,
+                NO_REQUESTS,
+                NO_WORKSPACE,
+            ),
         );
         let outputs = computed.map_err(refused).and_then(|outputs| {
             let mut host = lock(&loaded.host);

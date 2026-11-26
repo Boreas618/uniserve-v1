@@ -1268,6 +1268,22 @@ impl TensorHost {
         self.lend(handles, hidden.clone(), Access::Read)
     }
 
+    /// Begins a call of one media request, whose record is `record`: what the call's request
+    /// view reads (`Request::media`, `Request::computed`). Returns the view the call lends.
+    pub(crate) fn begin_media_call(&mut self, record: Record) -> [evoserve::request::Request; 1] {
+        self.launched = 0;
+        self.requests = vec![record];
+        [evoserve::request::Request::new(
+            evoserve::request::RequestId(0),
+            None,
+        )]
+    }
+
+    /// Ends a call [`Self::begin_media_call`] began: no request is lent past it.
+    pub(crate) fn end_media_call(&mut self) {
+        self.requests.clear();
+    }
+
     pub(crate) fn prepare_encode_content(
         &mut self,
         handles: &mut Handles<ObjectEntry>,

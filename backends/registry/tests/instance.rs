@@ -809,6 +809,8 @@ fn forward(
             ],
             vec![("kv".to_owned(), lent[8], present)],
             Vec::<evoserve::request::Request>::new(),
+            // No media request's buffers.
+            Vec::<(String, u32)>::new(),
         ),
     );
     registry.objects_mut().end_call();
@@ -1054,6 +1056,8 @@ fn a_handle_lent_to_another_module_instance_names_nothing_for_this_one() {
             ],
             vec![("kv".to_owned(), elsewhere[8], present)],
             Vec::<evoserve::request::Request>::new(),
+            // No media request's buffers.
+            Vec::<(String, u32)>::new(),
         ),
     );
     registry.objects_mut().end_call();

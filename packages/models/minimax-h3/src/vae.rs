@@ -12,6 +12,7 @@
 
 use std::ops::Range;
 
+use evoserve::primitives::{RgbBytes, RgbBytesArgs};
 use layers::nn::{Linear, Rotary};
 use layers::ops::{
     DenseAttentionVarlen, DenseAttentionVarlenArgs, Gemm, GemmArgs, GridPositions,
@@ -27,6 +28,14 @@ use crate::config::sidecar;
 
 /// The decoder's projections compute in FP16, its stream in FP32.
 const ACTIVATION: DType = DType::F16;
+
+/// The element type of a decoded raster ([`VideoDecoder::raster`]): the decoder's activations'.
+pub(crate) const RASTER: DType = ACTIVATION;
+
+/// The ImageNet statistics the video VAE's pixels are normalized by, each channel's mean and
+/// deviation in RGB order: what a decoded raster is de-normalized by into bytes.
+const PIXEL_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+const PIXEL_STD: [f32; 3] = [0.229, 0.224, 0.225];
 const STREAM: DType = DType::F32;
 
 /// The tiles a raster is decoded in: 256-pixel tiles whose neighbours share at least 64 pixels.
@@ -430,6 +439,49 @@ impl VideoDecoder {
             )?,
             rotary: Rotary::repeated(config.rope_theta, config.rotated as usize, 3)?,
             config,
+        })
+    }
+
+    /// The rows of a clip's latent block of `(frames, height, width)` latent cells: one per
+    /// voxel of each of its tiles, a voxel in an overlap once per tile that holds it
+    /// ([`Self::gather`]).
+    pub(crate) fn block_rows(&self, (frames, height, width): (usize, usize, usize)) -> usize {
+        let spatial = self.config.spatial as usize;
+        let rows = tile_ranges(height * spatial, spatial, spatial);
+        let columns = tile_ranges(width * spatial, spatial, spatial);
+
+        tile_voxels(&rows, &columns, (frames, height, width)).len()
+    }
+
+    /// The latent channels of a block's row.
+    pub(crate) fn latent_channels(&self) -> usize {
+        self.config.latent_channels as usize
+    }
+
+    /// The extents of the raster a clip of `(frames, height, width)` latent cells decodes to
+    /// ([`Self::decode`]): `[channels, frames, rows, columns]` in pixels, of [`RASTER`] elements.
+    pub(crate) fn raster(&self, (frames, height, width): (usize, usize, usize)) -> [usize; 4] {
+        let config = &self.config;
+        [
+            config.out_channels as usize,
+            frames * config.temporal as usize,
+            height * config.spatial as usize,
+            width * config.spatial as usize,
+        ]
+    }
+
+    /// Packs `frames`, a run of a decoded raster (`[3, frames, rows, columns]`, normalized by
+    /// the ImageNet statistics the VAE's pixels are written in), into `out`, `[frames, rows,
+    /// columns, 3]` 8-bit RGB, de-normalized and rounded as [`RgbBytes`] states.
+    pub(crate) fn rgb(&self, frames: &Tensor, out: &mut Tensor) -> Result<()> {
+        let mean = Tensor::host(&PIXEL_MEAN, &[PIXEL_MEAN.len()])?.to_device(frames)?;
+        let std = Tensor::host(&PIXEL_STD, &[PIXEL_STD.len()])?.to_device(frames)?;
+
+        call::<RgbBytes>(RgbBytesArgs {
+            input: frames,
+            mean: &mean,
+            std: &std,
+            out,
         })
     }
 

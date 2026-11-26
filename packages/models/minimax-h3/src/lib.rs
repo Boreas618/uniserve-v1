@@ -15,7 +15,6 @@
 //! | Function | Computes |
 //! | --- | --- |
 //! | `encode` | the prompt's features: the text encoder's retained layers over its tokens |
-//! | `initialize` | every level's modulation, once after the weights are read |
 //! | `noise` | the request's initial latents: its seed's normal draws, as the reference draws them |
 //! | `condition` | the refined prompt rows the network reads |
 //! | `condition_noise` | a visual condition's anchoring draw, as the reference draws it for the seed |
@@ -26,6 +25,13 @@
 //! | `decode_video` | a clip's frames from its latent block |
 //! | `decode_audio` | the track's waveform from its latents |
 //! | `splice` | a decoded clip's runs on the timeline, its head faded against its predecessor |
+//!
+//! The base lends every call the request's contexts whole: its latents' pages, which each
+//! function views at the request's extents ([`latent_view`]), and the rows of its prompt's
+//! features and conditioning. What one call writes and a later one reads beyond them, a clip's
+//! latent block and raster and the video and soundtrack the base muxes, are the request's
+//! buffers ([`Model::workspace`]): `text` and `conditioning` (the contexts' rows), `block`,
+//! `rasters`, `rgb`, `waveform` and `pcm`.
 //!
 //! A checkpoint is the released pipeline (the `transformer` network on its 50-point grid) or a
 //! FastH3 student export, whose `fastvideo_inference.json` states its DMD ladder and its
@@ -320,13 +326,19 @@ impl MinimaxH3 {
     fn noise(&self, batch: &mut Batch<'_, H3State>) -> Result<Outputs> {
         let (media, _) = self.call(batch)?;
         let seed = media.seed;
+        let (request, capacity) = video_request(media);
+        let layout = self.layout(&request, &capacity);
 
-        for latent in [&mut batch.contexts.video, &mut batch.contexts.audio] {
-            let (_, latent) = latent.split();
+        for (context, extents) in [
+            (&mut batch.contexts.video, layout.video),
+            (&mut batch.contexts.audio, layout.audio),
+        ] {
+            let (_, lent) = context.split();
+            let mut latent = latent_view(lent, extents)?;
             let shape = latent.shape();
             let draws = Mt19937::new(seed).normal(shape.iter().product())?;
 
-            let drawn = Tensor::host(&draws, &shape)?.to_device(latent)?;
+            let drawn = Tensor::host(&draws, &shape)?.to_device(&latent)?;
             latent.slice_set(&drawn, 0, 0)?;
         }
         Ok(Outputs::default())
@@ -339,18 +351,22 @@ impl MinimaxH3 {
         let Some((video_sigma, audio_sigma)) = self.config.schedule.start_sigmas() else {
             return Ok(Outputs::default());
         };
+        let (media, _) = self.call(batch)?;
+        let (request, capacity) = video_request(media);
+        let layout = self.layout(&request, &capacity);
 
-        for (latent, sigma) in [
-            (&mut batch.contexts.video, video_sigma),
-            (&mut batch.contexts.audio, audio_sigma),
+        for (context, extents, sigma) in [
+            (&mut batch.contexts.video, layout.video, video_sigma),
+            (&mut batch.contexts.audio, layout.audio, audio_sigma),
         ] {
-            let (_, latent) = latent.split();
-            if sigma == 1.0 || latent.handle() == 0 {
+            let (_, lent) = context.split();
+            if sigma == 1.0 || lent.handle() == 0 {
                 continue;
             }
+            let mut latent = latent_view(lent, extents)?;
             let scaled = made(|out| {
                 call::<ScaleNoise>(ScaleNoiseArgs {
-                    sample: latent,
+                    sample: &latent,
                     sigma,
                     out,
                 })
@@ -400,7 +416,8 @@ impl MinimaxH3 {
             .filter(|condition| packing::condition_rows(condition).1 > 0)
             .count();
 
-        let (_, draw) = batch.contexts.video.split();
+        let lent = batch.workspace("draw")?;
+        let mut draw = lent.reshape(&lent.shape())?;
         let &[channels, frames, height, width] = draw.shape().as_slice() else {
             return Err(Error::new(format!(
                 "a condition's draw is [channels, frames, height, width], not {:?}",
@@ -417,7 +434,7 @@ impl MinimaxH3 {
             .flat_map(|channel| &channel[..frames * cells])
             .copied()
             .collect();
-        let kept = Tensor::host(&kept, &[channels, frames, height, width])?.to_device(draw)?;
+        let kept = Tensor::host(&kept, &[channels, frames, height, width])?.to_device(&draw)?;
         draw.slice_set(&kept, 0, 0)?;
         Ok(Outputs::default())
     }
@@ -430,7 +447,7 @@ impl MinimaxH3 {
             return Err(Error::new("a visual condition's call states its rows"));
         };
 
-        let (pixels, draw) = batch.contexts.video.split();
+        let (pixels, draw) = (batch.workspace("pixels")?, batch.workspace("draw")?);
         let latent = part(&self.video_encoder, "video encoder")?.encode(pixels)?;
         let clean = Transformer::patchify(&latent)?;
         let anchor = Transformer::patchify(draw)?;
@@ -459,7 +476,7 @@ impl MinimaxH3 {
             return Err(Error::new("a soundtrack condition's call states its rows"));
         };
 
-        let (samples, _) = batch.contexts.audio.split();
+        let samples = batch.workspace("samples")?;
         let rows = part(&self.audio_encoder, "audio encoder")?.encode(samples)?;
         let projected = self.network()?.transformer.project_audio(&rows)?;
         drop(rows);
@@ -510,7 +527,8 @@ impl MinimaxH3 {
         }
 
         let (conditioning, _) = batch.contexts.conditioning.split();
-        let (_, video) = batch.contexts.video.split();
+        let (_, lent) = batch.contexts.video.split();
+        let mut video = latent_view(lent, layout.video)?;
         let video_dims = video.shape();
         let video_rows = video_dims.iter().product::<usize>() / transformer.patch_width() as usize;
         let audio_rows = layout.audio.elements() / transformer.audio_channels as usize;
@@ -521,13 +539,13 @@ impl MinimaxH3 {
         // The host tables of the layout, on the device: each row's coordinates, modulation row,
         // timestep group and conditioning row.
         let upload = |values: &[u32]| -> Result<Tensor> {
-            Tensor::host(values, &[values.len()])?.to_device(video)
+            Tensor::host(values, &[values.len()])?.to_device(&video)
         };
         let positions = packing::packed(&packing::positions(&request, &layout), &rows, [0.0; 3]);
         let positions: Vec<f32> = (0..3)
             .flat_map(|axis| positions.iter().map(move |row| row[axis] as f32))
             .collect();
-        let positions = Tensor::host(&positions, &[3, rows.len()])?.to_device(video)?;
+        let positions = Tensor::host(&positions, &[3, rows.len()])?.to_device(&video)?;
 
         let tags = packing::tags(&request, &layout);
         let groups = packing::groups(&request, &layout);
@@ -558,7 +576,7 @@ impl MinimaxH3 {
                 let (sizes, segments, keep) = packing::tile_table(&rows, &request, &layout, vsa);
                 vec![
                     upload(&sizes)?,
-                    Tensor::host(&segments, &[segments.len()])?.to_device(video)?,
+                    Tensor::host(&segments, &[segments.len()])?.to_device(&video)?,
                     upload(&keep)?,
                 ]
             }
@@ -581,9 +599,10 @@ impl MinimaxH3 {
         let stack = conditioning.dtype();
         let video_hidden = network
             .transformer
-            .project_video(&Transformer::patchify(video)?)?
+            .project_video(&Transformer::patchify(&video)?)?
             .to_dtype(stack)?;
-        let (_, audio) = batch.contexts.audio.split();
+        let (_, lent) = batch.contexts.audio.split();
+        let mut audio = latent_view(lent, layout.audio)?;
         let audio_shape = audio.shape();
         let audio_latent = audio.reshape(&[audio_rows, transformer.audio_channels as usize])?;
         let audio_hidden = network
@@ -597,8 +616,7 @@ impl MinimaxH3 {
 
         // The stack, modulated by the step's levels, over the sequence's rotary factors.
         let (cos, sin) = network.transformer.rotary_factors(&positions)?;
-        let (_, video) = batch.contexts.video.split();
-        let entries = network.modulation.entries(step, video)?;
+        let entries = network.modulation.entries(step, &video)?;
         let hidden = network.transformer.forward(
             &network.modulation,
             &entries,
@@ -635,15 +653,13 @@ impl MinimaxH3 {
         // Each modality's velocity rows in its own order, and the Euler step of its latents.
         let velocity =
             Transformer::unpatchify(&video_velocity.take(&video_places, 0)?, &video_dims)?;
-        let (_, video) = batch.contexts.video.split();
-        let advanced = euler_step(video, &velocity, schedule.video_step(step))?;
+        let advanced = euler_step(&video, &velocity, schedule.video_step(step))?;
         video.slice_set(&advanced, 0, 0)?;
 
         let velocity = audio_velocity
             .take(&audio_places, 0)?
             .reshape(&audio_shape)?;
-        let (_, audio) = batch.contexts.audio.split();
-        let advanced = euler_step(audio, &velocity, schedule.audio_step(step))?;
+        let advanced = euler_step(&audio, &velocity, schedule.audio_step(step))?;
         audio.slice_set(&advanced, 0, 0)?;
 
         Ok(Outputs::default())
@@ -665,6 +681,40 @@ fn euler_step(
         out: &mut out,
     })?;
     Ok(out)
+}
+
+/// The request's latents of `extents` within `lent`, the page the base lent of an overwritten
+/// context (`[channels, cells]` at the deployment's longest video): its first elements, viewed in
+/// place as `[channels, frames, height, width]`.
+///
+/// # Errors
+///
+/// A page of fewer elements than the request's latents.
+fn latent_view(lent: &Tensor, extents: packing::Latent) -> Result<Tensor> {
+    let held: usize = lent.shape().iter().product();
+    let elements = extents.elements();
+    if elements > held {
+        return Err(Error::new(format!(
+            "latents of {elements} elements in a page of {held}"
+        )));
+    }
+    let shape = [
+        extents.channels,
+        extents.frames,
+        extents.height,
+        extents.width,
+    ]
+    .map(|extent| extent as usize);
+
+    lent.reshape(&[held])?
+        .narrow(0, 0, elements)?
+        .reshape(&shape)
+}
+
+/// Clip `unit`'s raster of `extents` in `rasters`, the request's two rasters (`[2, ...]`): a
+/// clip's splice reads its own and its predecessor's, so consecutive clips take the two in turn.
+fn raster_of(rasters: &Tensor, unit: usize, extents: [usize; 4]) -> Result<Tensor> {
+    rasters.narrow(0, unit % 2, 1)?.reshape(&extents)
 }
 
 // NAME-PENDING: `Call`, `plan`.
@@ -691,10 +741,10 @@ enum Call {
     DecodeAudio,
     /// A clip's latent block, from latent frame `first` of the trajectory.
     GatherVideo { first: usize },
-    /// A clip's frames from its latent block.
-    DecodeVideo,
-    /// A decoded clip's runs on the timeline: its first `keep` frames.
-    Splice { keep: usize },
+    /// Clip `unit`'s frames from its latent block.
+    DecodeVideo { unit: usize },
+    /// Clip `unit`'s runs on the timeline: its first `keep` frames.
+    Splice { unit: usize, keep: usize },
 }
 
 impl Call {
@@ -711,7 +761,7 @@ impl Call {
             Self::Denoise { .. } => "denoise",
             Self::DecodeAudio => "decode_audio",
             Self::GatherVideo { .. } => "gather_video",
-            Self::DecodeVideo => "decode_video",
+            Self::DecodeVideo { .. } => "decode_video",
             Self::Splice { .. } => "splice",
         }
     }
@@ -761,8 +811,8 @@ fn plan(media: &Media, steps: u32) -> Vec<Call> {
             Call::GatherVideo {
                 first: unit * FRAMES.clip_latent_frames as usize,
             },
-            Call::DecodeVideo,
-            Call::Splice { keep },
+            Call::DecodeVideo { unit },
+            Call::Splice { unit, keep },
         ]);
     }
     calls
@@ -799,8 +849,7 @@ const VAE: &str = "vae";
 const AUDIO_VAE: &str = "audio_vae";
 
 /// The functions each block computes, in the order [`MinimaxH3::blocks`] declares the blocks.
-const DENOISER_FUNCTIONS: [&str; 8] = [
-    "initialize",
+const DENOISER_FUNCTIONS: [&str; 7] = [
     "noise",
     "start",
     "condition",
@@ -902,6 +951,13 @@ impl Model for MinimaxH3 {
                 })
             }
         };
+        // The tables the network computes from its weights (every level's modulation, a
+        // student's fused heads), computed once as the model opens over them: what a denoising
+        // step reads, which no call writes.
+        if let Some(network) = &network {
+            network.modulation.fill()?;
+            network.transformer.fill()?;
+        }
         let text_encoder = placed(TEXT_ENCODER)
             .map(|placed| {
                 TextEncoder::new(
@@ -981,6 +1037,82 @@ impl Model for MinimaxH3 {
         next_call(&self.plan(media), issued)
     }
 
+    /// The buffers of a request's calls on this rank, each of the parts the rank computes with
+    /// (a rank allocates nothing for a part it does not hold):
+    ///
+    /// | Buffer | Extents | Written by | Read by |
+    /// | --- | --- | --- | --- |
+    /// | `text` | `[text rows, text width]` BF16 | `encode` | `condition` |
+    /// | `conditioning` | `[prompt and condition rows + 1, hidden]` BF16, its last row zeros | the condition functions | `denoise` |
+    /// | `block` | `[clip voxels, latent channels]` F32 | `gather_video` | `decode_video` |
+    /// | `rasters` | `[2, 3, clip frames, rows, columns]` F16 | `decode_video` | `splice` |
+    /// | `rgb` | `[frames, rows, columns, 3]` U8 | `splice` | the base's mux |
+    /// | `waveform` | `[2, samples]` F32 | `decode_audio` | `decode_audio` |
+    /// | `pcm` | `[samples, 2]` I16 | `decode_audio` | the base's mux |
+    ///
+    /// `text` and `conditioning` are the rows of the contexts of those names. `rgb` and `pcm`
+    /// are the video and its soundtrack once the request's last call has run.
+    fn workspace(&self, request: &Request) -> Vec<Workspace> {
+        let Some(media) = request.media() else {
+            return Vec::new();
+        };
+        let (video, capacity) = video_request(media);
+        let layout = self.layout(&video, &capacity);
+        let transformer = &self.config.transformer;
+
+        let mut buffers = Vec::new();
+        if self.text_encoder.is_some() || self.network.is_some() {
+            buffers.push(Workspace::new(
+                "text",
+                DType::Bf16,
+                &[capacity.text_rows as usize, transformer.text_dim as usize],
+            ));
+        }
+        if self.network.is_some() {
+            // The prompt's and the conditions' rows, then the row of zeros the layout's generated
+            // rows follow (`Layout::zero_row`).
+            buffers.push(Workspace::new(
+                "conditioning",
+                DType::Bf16,
+                &[layout.zero_row() + 1, transformer.hidden_size as usize],
+            ));
+        }
+        if let Some(decoder) = &self.video_decoder {
+            let clip = self.latent_clip(media);
+            let [channels, frames, rows, columns] = decoder.raster(clip);
+            buffers.extend([
+                Workspace::new(
+                    "block",
+                    DType::F32,
+                    &[decoder.block_rows(clip), decoder.latent_channels()],
+                ),
+                Workspace::new(
+                    "rasters",
+                    vae::RASTER,
+                    &[2, channels, frames, rows, columns],
+                ),
+                Workspace::new(
+                    "rgb",
+                    DType::U8,
+                    &[
+                        media.frames as usize,
+                        rows,
+                        columns,
+                        evoserve::primitives::RGB_CHANNELS,
+                    ],
+                ),
+            ]);
+        }
+        if let Some(decoder) = &self.audio_decoder {
+            let samples = decoder.samples(layout.audio.frames as usize);
+            buffers.extend([
+                Workspace::new("waveform", DType::F32, &[AUDIO_CHANNELS as usize, samples]),
+                Workspace::new("pcm", DType::I16, &[samples, AUDIO_CHANNELS as usize]),
+            ]);
+        }
+        buffers
+    }
+
     fn forward(&self, batch: &mut Batch<H3State>) -> Result<Outputs> {
         match batch.function() {
             "encode" => {
@@ -994,18 +1126,22 @@ impl Model for MinimaxH3 {
                     .map(|vision| vision.grid.map(|extent| extent as usize))
                     .collect();
 
-                let (images, features) = batch.contexts.text.split();
+                // The pixels of the conditions the prompt presents, a buffer of the request's;
+                // a prompt that presents none reads none.
+                let images = match grids.is_empty() {
+                    true => Tensor::unbound(),
+                    false => {
+                        let lent = batch.workspace("vision")?;
+                        lent.reshape(&lent.shape())?
+                    }
+                };
+                let (ids, offsets) = (batch.ids, batch.offsets);
+                let (_, features) = batch.contexts.text.split();
                 part(&self.text_encoder, "text encoder")?.encode(
-                    (&prompt, batch.ids, batch.offsets),
-                    (&grids, images),
+                    (&prompt, ids, offsets),
+                    (&grids, &images),
                     features,
                 )?;
-                Ok(Outputs::default())
-            }
-            "initialize" => {
-                let network = self.network()?;
-                network.modulation.fill()?;
-                network.transformer.fill()?;
                 Ok(Outputs::default())
             }
             "noise" => self.noise(batch),
@@ -1021,40 +1157,83 @@ impl Model for MinimaxH3 {
                     return Err(Error::new("a clip's gather states its first latent frame"));
                 };
                 let clip = self.latent_clip(media);
-                let (trajectory, block) = batch.contexts.video.split();
-                part(&self.video_decoder, "video decoder")?
-                    .gather(clip, trajectory, first, block)?;
+                let (request, capacity) = video_request(media);
+                let extents = self.layout(&request, &capacity).video;
+                let (_, lent) = batch.contexts.video.split();
+                let trajectory = latent_view(lent, extents)?.reshape(&[
+                    extents.channels as usize,
+                    (extents.frames * extents.height * extents.width) as usize,
+                ])?;
+                let lent = batch.workspace("block")?;
+                let mut block = lent.reshape(&lent.shape())?;
+                part(&self.video_decoder, "video decoder")?.gather(
+                    clip,
+                    &trajectory,
+                    first,
+                    &mut block,
+                )?;
                 Ok(Outputs::default())
             }
             "decode_audio" => {
                 let (media, _) = self.call(batch)?;
                 let (request, capacity) = video_request(media);
-                let frames = self.layout(&request, &capacity).audio.frames as usize;
-                let (latents, waveform) = batch.contexts.audio.split();
-                part(&self.audio_decoder, "audio decoder")?.decode(frames, latents, waveform)?;
+                let extents = self.layout(&request, &capacity).audio;
+                let (_, lent) = batch.contexts.audio.split();
+                let latents = latent_view(lent, extents)?;
+                let lent = batch.workspace("waveform")?;
+                let mut waveform = lent.reshape(&lent.shape())?;
+                part(&self.audio_decoder, "audio decoder")?.decode(
+                    extents.frames as usize,
+                    &latents,
+                    &mut waveform,
+                )?;
+
+                // The soundtrack the base muxes: the waveform's interleaved 16-bit samples.
+                let lent = batch.workspace("pcm")?;
+                AudioDecoder::pcm(&waveform, &mut lent.reshape(&lent.shape())?)?;
                 Ok(Outputs::default())
             }
             "splice" => {
-                let Call::Splice { keep } = self.call(batch)?.1 else {
-                    return Err(Error::new("a splice states the frames it keeps"));
+                let (media, call) = self.call(batch)?;
+                let Call::Splice { unit, keep } = call else {
+                    return Err(Error::new(
+                        "a splice states its clip and the frames it keeps",
+                    ));
                 };
-                let (previous, clip) = batch.contexts.video.split();
-                let previous = (previous.handle() != 0).then_some(previous);
-                let runs = splice::splice(previous, clip, keep)?;
+                let decoder = part(&self.video_decoder, "video decoder")?;
+                let raster = decoder.raster(self.latent_clip(media));
+                let clip = raster_of(batch.workspace("rasters")?, unit, raster)?;
+                let previous = match unit {
+                    0 => None,
+                    unit => Some(splice::shared(&raster_of(
+                        batch.workspace("rasters")?,
+                        unit - 1,
+                        raster,
+                    )?)?),
+                };
+                let runs = splice::splice(previous.as_ref(), &clip, keep)?;
 
-                // Each run's destination frame, as a host tensor beside the runs.
-                let places: Vec<u32> = runs.iter().map(|(_, place)| *place).collect();
-                let mut outputs =
-                    Outputs::default().with("places", Tensor::host(&places, &[places.len()])?);
-                for ((run, _), name) in runs.into_iter().zip(["run0", "run1", "run2"]) {
-                    outputs = outputs.with(name, run);
+                // Each run's frames packed into the video's bytes from its place on the
+                // timeline: the clip's first frame is `unit` clips' bodies in.
+                let timeline = batch.workspace("rgb")?;
+                let first = unit * FRAMES.clip_frames as usize;
+                for (run, place) in runs {
+                    let frames = run.shape()[1];
+                    let mut frames_out = timeline.narrow(0, first + place as usize, frames)?;
+                    decoder.rgb(&run, &mut frames_out)?;
                 }
-                Ok(outputs)
+                Ok(Outputs::default())
             }
             "decode_video" => {
-                let clip = self.latent_clip(self.call(batch)?.0);
-                let (latents, raster) = batch.contexts.video.split();
-                part(&self.video_decoder, "video decoder")?.decode(clip, latents, raster)?;
+                let (media, call) = self.call(batch)?;
+                let Call::DecodeVideo { unit } = call else {
+                    return Err(Error::new("a clip's decode states its clip"));
+                };
+                let clip = self.latent_clip(media);
+                let decoder = part(&self.video_decoder, "video decoder")?;
+                let mut raster =
+                    raster_of(batch.workspace("rasters")?, unit, decoder.raster(clip))?;
+                decoder.decode(clip, batch.workspace("block")?, &mut raster)?;
                 Ok(Outputs::default())
             }
             other => Err(Error::new(format!(
@@ -1112,8 +1291,9 @@ mod tests {
         assert_eq!(calls[11], Call::Denoise { step: 7 });
         assert_eq!(calls[13], Call::GatherVideo { first: 0 });
         assert_eq!(calls[16], Call::GatherVideo { first: 5 });
-        assert_eq!(calls[15], Call::Splice { keep: 17 });
-        assert_eq!(calls[21], Call::Splice { keep: 22 });
+        assert_eq!(calls[14], Call::DecodeVideo { unit: 0 });
+        assert_eq!(calls[15], Call::Splice { unit: 0, keep: 17 });
+        assert_eq!(calls[21], Call::Splice { unit: 2, keep: 22 });
     }
 
     /// `next` names the call at the request's issued count: the consecutive denoising steps that
