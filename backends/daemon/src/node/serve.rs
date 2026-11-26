@@ -1039,9 +1039,17 @@ impl Node {
         let daemon = Arc::new(Mutex::new(daemon));
         status::watch(&leader, self.recorder.clone(), &status_stop);
         leader.spawn_room_maker(&token);
-        // The last lifecycle event the controllers were lent.
+        // The last lifecycle event the controllers were lent. They are lent the events after
+        // `from`, the last one recorded before the deployment serves, so the `serving` event
+        // recorded below reaches them however late their loop's task first runs.
         let (lent_to, lent) = tokio::sync::watch::channel(0);
-        tokio::spawn(Arc::clone(&self).control(Arc::clone(&leader), lent_to, status_stop.clone()));
+        let from = *self.recorder.store().subscribe().borrow();
+        tokio::spawn(Arc::clone(&self).control(
+            Arc::clone(&leader),
+            from,
+            lent_to,
+            status_stop.clone(),
+        ));
         self.recorder
             .store()
             .read_spans(Some(Arc::new(DeploymentSpans(Arc::downgrade(&leader)))));
@@ -1190,16 +1198,17 @@ impl Node {
         ended
     }
 
-    /// Calls the deployment's controllers while it serves, until `stop`
-    /// ([`controllers::run`], which states in `lent_to` the last event they were lent), and
-    /// submits what each proposes ([`Self::submit_tuned`]), one proposal after another, each
-    /// after the previous ended.
+    /// Calls the deployment's controllers while it serves, until `stop`, lending them the
+    /// lifecycle events after the event `from` ([`controllers::run`], which states in `lent_to`
+    /// the last event they were lent), and submits what each proposes
+    /// ([`Self::submit_tuned`]), one proposal after another, each after the previous ended.
     ///
     /// A proposal made while an update is in flight changes nothing: the controller reads at its
     /// next call what the update did. Nor does one made as the node comes down.
     async fn control(
         self: Arc<Self>,
         leader: Arc<Leader>,
+        from: u64,
         lent_to: tokio::sync::watch::Sender<u64>,
         stop: CancellationToken,
     ) {
@@ -1214,6 +1223,7 @@ impl Node {
         tokio::spawn(controllers::run(
             Arc::clone(&leader),
             self.recorder.store().clone(),
+            from,
             proposals,
             lent_to,
             stop.clone(),
