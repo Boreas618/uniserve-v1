@@ -310,15 +310,14 @@ impl Attention {
             }
 
             // The first ring row of each token's request, I32, −1 for a token of no page (a
-            // padding request, or a token past the last request).
+            // padding request, or a token past the last request). `named` is the U8 mask of the
+            // tokens whose request names a page: both comparisons are U8 masks, so their product
+            // is their conjunction, and a U8 mask is what `where_cond` selects by.
             let page = field.pages.take(&columns.state_entry, 0)?;
             let first = page
                 .binary(&int(row_bytes as i64, &page)?, Div)?
                 .to_dtype(DType::I32)?;
-            let named = page
-                .scalar(Ge, 0.0)?
-                .to_dtype(DType::I32)?
-                .binary(&columns.live, Mul)?;
+            let named = page.scalar(Ge, 0.0)?.binary(&columns.live, Mul)?;
             let none = int(-1, &first)?.broadcast_as(&[tokens])?;
             let view = field
                 .arena
