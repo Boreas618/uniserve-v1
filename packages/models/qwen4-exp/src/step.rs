@@ -54,8 +54,8 @@ pub struct Columns {
     /// `[tokens]` U32: the entry of the token's request in an overwritten context's columns
     /// (`evoserve::context::Field::pages`), clamped to the last entry for a token past them.
     pub state_entry: Tensor,
-    /// `[tokens]` I32: one for a token of a request entry, zero for a token past the last one,
-    /// whose request keeps no state.
+    /// `[tokens]` U8 mask, as a comparison yields it: one for a token of a request entry, zero
+    /// for a token past the last one, whose request keeps no state.
     pub live: Tensor,
     /// `[tokens]` I32: the tokens of the token's request entry before it, and after it.
     pub leading: Tensor,
