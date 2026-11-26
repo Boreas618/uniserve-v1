@@ -953,23 +953,6 @@ impl Updater {
         Some(steered)
     }
 
-    /// Stops the engine of launch `launch` of `group`, which the deployment serves with no more
-    /// (a replica whose engine stopped answering), outside an update: the stop is the machine's
-    /// output, and its end is the machine's input.
-    pub(crate) fn stop_engine(&self, group: &str, launch: u64) {
-        let mut state = self.lock();
-        let now_ns = self.now_ns();
-        let driven = self.drive(
-            &mut state,
-            core::Input::StopEngine {
-                group: group.to_owned(),
-                launch,
-            },
-            json!({"k": "stop_engine", "launch": launch}),
-        );
-        self.publish(&state, driven, now_ns);
-    }
-
     /// Keeps the weights of `epochs`, which no replica serves, on `hosts` and releases the rest of
     /// their storage there once every engine of theirs, `engines` by group and launch, is proven
     /// ended: the machine stops each that is not among `ended`, which their nodes reaped

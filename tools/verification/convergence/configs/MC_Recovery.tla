@@ -1,9 +1,9 @@
 ----------------------------- MODULE MC_Recovery -----------------------------
 (* The recovery of closed replicas: replicas 1 and 2 serve epoch 1 on hosts *)
-(* 1 and 2 (launches 1 and 2), one request. The leader may stop either      *)
-(* engine as serving no more, retain epoch 1's weights on both hosts (its   *)
-(* engines stopped first, the stop of launch 1 possibly ending without      *)
-(* proof while the engine runs on), and recover both replicas at epoch 3:   *)
+(* 1 and 2 (launches 1 and 2), one request. The leader may retain epoch     *)
+(* 1's weights on both hosts (its engines stopped first, the stop of launch *)
+(* 1 possibly ending without proof while the engine runs on), and recover   *)
+(* both replicas at epoch 3:                                                *)
 (* each starts again (launches 31 and 32) or fails to, at once; the epoch   *)
 (* serves the replicas that started and every host publishes it.           *)
 EXTENDS ConvergenceWitness

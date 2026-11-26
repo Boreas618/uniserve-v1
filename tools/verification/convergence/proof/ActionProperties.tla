@@ -49,8 +49,6 @@ LEMMA Frame ==
     BY <1>5 DEF TakeEnd, OutsideDaemon, Kept
   <1>6. CASE RetainWeights
     BY <1>6 DEF RetainWeights, OutsideDaemon, Kept
-  <1>7. CASE \E l \in StopEngines : StopEngine(l)
-    BY <1>7 DEF StopEngine, OutsideDaemon, Kept
   <1>8. CASE \E x \in Executors : Perform(x)
     BY <1>8 DEF Perform, Kept
   <1>9. CASE \E l \in Launches :
@@ -107,7 +105,7 @@ LEMMA Frame ==
   <1>12. CASE \E r \in Replicas : Follow(r) \/ \E x \in Roles : RoleSwitch(r, x)
     BY <1>12
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>3a, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
+    BY <1>1, <1>2, <1>3, <1>3a, <1>4, <1>5, <1>6, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
 
 -----------------------------------------------------------------------------
 (* The routes stay a function of the replicas.                              *)
