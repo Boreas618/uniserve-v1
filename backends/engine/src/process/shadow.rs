@@ -122,18 +122,19 @@ struct ShadowSpec {
 #[derive(Debug, Serialize, Deserialize)]
 enum ShadowRequest {
     /// Verify the candidate generation `generation` of graph options `stated` against the
-    /// serving generation of `serving`.
+    /// serving generation of `serving`. The options are boxed so every request stays small;
+    /// a box encodes as what it holds.
     Verify {
         generation: u64,
-        stated: GraphOptions,
-        serving: GraphOptions,
+        stated: Box<GraphOptions>,
+        serving: Box<GraphOptions>,
     },
     /// Name the operator of the verified candidate `generation` that diverged.
     Diagnose { generation: u64 },
     /// The candidate `generation` committed with graph options `options`: it is the baseline.
     Commit {
         generation: u64,
-        options: GraphOptions,
+        options: Box<GraphOptions>,
     },
     /// Drop the candidate `generation`.
     Discard { generation: u64 },
@@ -391,8 +392,8 @@ impl ShadowSandbox {
             };
             let request = ShadowRequest::Verify {
                 generation,
-                stated,
-                serving,
+                stated: Box::new(stated),
+                serving: Box::new(serving),
             };
             write_frame(&mut child.ipc, &request).with_context(|| {
                 format!(
@@ -484,7 +485,7 @@ impl ShadowSandbox {
         service::lock(&self.spec).serving = options.clone();
         let request = ShadowRequest::Commit {
             generation,
-            options,
+            options: Box::new(options),
         };
         self.acknowledged(&request, generation);
     }
@@ -824,7 +825,7 @@ fn read_frame<T: for<'de> Deserialize<'de>>(stream: &mut UnixStream) -> Result<T
     }
     let mut payload = vec![0_u8; length];
     stream.read_exact(&mut payload)?;
-    Ok(service::msgpack::decode(&payload).context("decoding a sandbox frame")?)
+    service::msgpack::decode(&payload).context("decoding a sandbox frame")
 }
 
 /// Reads one frame within `timeout`.
@@ -911,8 +912,12 @@ struct Candidate {
     kernels: Arc<ops::Generation>,
     keys: Keys,
     changed: Vec<String>,
-    replacement: Option<(Arc<PackageModel>, StepRunner, Option<(Arc<Storage>, usize)>)>,
+    replacement: Option<Replacement>,
 }
+
+/// A candidate's own model on a rank, its runner, and the region that runner computes in when
+/// it outgrew the rank's (the region's storage and its size in bytes).
+type Replacement = (Arc<PackageModel>, StepRunner, Option<(Arc<Storage>, usize)>);
 
 /// A verified candidate, kept until it commits or is discarded: its kernel sources, each rank's
 /// candidate and outputs, and the step whose logits diverged most with its difference.
@@ -1005,7 +1010,7 @@ pub(crate) fn run_shadow_worker(spec: RawFd, ipc: RawFd) -> Result<()> {
                 generation,
                 stated,
                 serving,
-            } => match session.verify(generation, (&stated, &serving), &mut ipc) {
+            } => match session.verify(generation, (&*stated, &*serving), &mut ipc) {
                 Ok(outcome) => {
                     write_frame(&mut ipc, &ShadowFrame::Verified(outcome))?;
                     None
@@ -1855,22 +1860,30 @@ fn read_outputs(
     stream.synchronize()?;
 
     let chosen: Vec<u32> = chosen_bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .take(rows)
-        .map(|word| u32::from_ne_bytes([word[0], word[1], word[2], word[3]]))
+        .map(|word| u32::from_ne_bytes(*word))
         .collect();
     let logits = match logits.dtype() {
         DType::F32 => logits_bytes
-            .chunks_exact(4)
-            .map(|word| f32::from_ne_bytes([word[0], word[1], word[2], word[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| f32::from_ne_bytes(*word))
             .collect(),
         DType::BF16 => logits_bytes
-            .chunks_exact(2)
-            .map(|half| bf16::from_bits(u16::from_ne_bytes([half[0], half[1]])).to_f32())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|half| bf16::from_bits(u16::from_ne_bytes(*half)).to_f32())
             .collect(),
         DType::F16 => logits_bytes
-            .chunks_exact(2)
-            .map(|half| f16::from_bits(u16::from_ne_bytes([half[0], half[1]])).to_f32())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|half| f16::from_bits(u16::from_ne_bytes(*half)).to_f32())
             .collect(),
         other => {
             return Err(crate::error::Error::Invariant(format!(
@@ -2399,22 +2412,35 @@ mod tests {
 
     #[test]
     fn a_candidate_of_another_model_changes_only_the_calls_it_launches_otherwise() {
-        let entry = |operator: &'static str, entry: &str| (Cow::Borrowed(operator), entry.to_owned());
+        let entry =
+            |operator: &'static str, entry: &str| (Cow::Borrowed(operator), entry.to_owned());
         let serving: Keys = [
             entry("gemm", "gemm builtin:gemm cuda:aaaa"),
-            entry("add_rms_norm", "add_rms_norm builtin:add_rms_norm cuda:bbbb"),
+            entry(
+                "add_rms_norm",
+                "add_rms_norm builtin:add_rms_norm cuda:bbbb",
+            ),
         ]
         .into();
         let candidate: Keys = [
             entry("gemm", "gemm builtin:gemm cuda:aaaa"),
-            entry("add_rms_norm", "add_rms_norm chunked:add_rms_norm triton:cccc"),
-            entry("all_reduce_add_rms_norm", "all_reduce_add_rms_norm chunked:reduced triton:dddd"),
+            entry(
+                "add_rms_norm",
+                "add_rms_norm chunked:add_rms_norm triton:cccc",
+            ),
+            entry(
+                "all_reduce_add_rms_norm",
+                "all_reduce_add_rms_norm chunked:reduced triton:dddd",
+            ),
         ]
         .into();
 
         assert_eq!(
             changed_paths(&serving, &candidate),
-            vec!["add_rms_norm".to_owned(), "all_reduce_add_rms_norm".to_owned()]
+            vec![
+                "add_rms_norm".to_owned(),
+                "all_reduce_add_rms_norm".to_owned()
+            ]
         );
     }
 

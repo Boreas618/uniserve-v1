@@ -2731,23 +2731,21 @@ impl MainProcess {
             if let Some(markers) = crate::profiling::markers::Markers::installed() {
                 markers.place(generation, next_probes.clone());
             }
-            let resolved: Result<Vec<String>> = (|| {
-                if let Some(options) = options.as_mut() {
-                    let serving_probes = crate::probes::device(
-                        &serving_options.builtins,
-                        serving_options.package.as_ref(),
-                    );
-                    options.recapture = next_probes != serving_probes;
-                }
-                // The generation is verified in the shadow sandbox before anything of it
-                // reaches the engine.
-                verify(
-                    sandbox.as_ref(),
-                    (generation, options.as_ref()),
-                    bound,
-                    (&serving_options, &engine_config),
-                )
-            })();
+            if let Some(options) = options.as_mut() {
+                let serving_probes = crate::probes::device(
+                    &serving_options.builtins,
+                    serving_options.package.as_ref(),
+                );
+                options.recapture = next_probes != serving_probes;
+            }
+            // The generation is verified in the shadow sandbox before anything of it reaches the
+            // engine.
+            let resolved: Result<Vec<String>> = verify(
+                sandbox.as_ref(),
+                (generation, options.as_ref()),
+                bound,
+                (&serving_options, &engine_config),
+            );
             let uncompared = match resolved {
                 Ok(uncompared) => uncompared,
                 Err(error) => {
