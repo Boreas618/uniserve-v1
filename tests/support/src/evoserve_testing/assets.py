@@ -10,13 +10,17 @@ same cache. A host without network access populates the cache beforehand
 and sets the standard ``HF_HUB_OFFLINE``; a mirror is named by the standard
 ``HF_ENDPOINT``, and a private repository's token by ``HF_TOKEN``.
 
-An asset that no repository publishes yet has no repository in its entry:
-a case that needs it is skipped with the entry's reason.
+An asset that no repository publishes yet has no repository in its entry.
+An input set of that kind may be provisioned into a local directory, which
+the environment variable its entry names states; a case that needs it reads
+its files there, fails when one is missing, and is skipped with the entry's
+reason when the variable is unset.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import os
 from pathlib import Path
 
 import huggingface_hub
@@ -31,7 +35,9 @@ class Checkpoint:
     names them).
 
     ``repository`` is ``None`` for an asset no repository publishes, and
-    ``unpublished`` then states what the asset is and why it has no entry.
+    ``unpublished`` then states what the asset is and why it has no entry;
+    ``directory`` names the environment variable that states the local
+    directory such an asset is provisioned into, if it may be.
     """  # noqa: D205
 
     repository: str | None
@@ -39,6 +45,7 @@ class Checkpoint:
     folder: str = ""
     kind: str = "model"
     unpublished: str = ""
+    directory: str = ""
 
     @property
     def model(self) -> str:
@@ -52,12 +59,21 @@ class Checkpoint:
         return f"{model}/{self.folder}" if self.folder else model
 
     def file(self, name: str) -> Path:
-        """The asset's file `name`, fetched into the Hugging Face cache.
+        """The asset's file `name`, fetched into the Hugging Face cache, or
+        read from the directory it is provisioned into.
 
-        Skips the calling case when no repository publishes the asset.
-        """
+        Fails the calling case when the provisioned directory lacks the file,
+        and skips it when no repository publishes the asset and no directory
+        is stated for it.
+        """  # noqa: D205
         if self.repository is None:
-            pytest.skip(self.unpublished)
+            local = os.environ.get(self.directory) if self.directory else None
+            if not local:
+                pytest.skip(self.unpublished)
+            path = Path(local) / name
+            if not path.is_file():
+                pytest.fail(f"{self.directory}={local} holds no {name}")
+            return path
         return Path(
             huggingface_hub.hf_hub_download(
                 self.repository,
@@ -132,9 +148,11 @@ CHECKPOINTS: dict[str, Checkpoint] = {
     "minimax-h3-inputs": Checkpoint(
         None,
         kind="dataset",
+        directory="MINIMAX_H3_INPUTS",
         unpublished="the MiniMax-H3 protocol's reference media are "
-        "published under no dataset repository: publish them, then name "
-        "the repository here",
+        "published under no dataset repository: provision them with "
+        "tools/minimax_h3/inputs.py and name the directory in "
+        "MINIMAX_H3_INPUTS",
     ),
 }
 
