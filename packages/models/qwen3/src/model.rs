@@ -171,7 +171,6 @@ impl Model for Qwen3 {
     type Contexts = Qwen3State;
 
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
-        layers::quantization::Quantization::check_own(checkpoint, "Qwen3")?;
         let config: Config = checkpoint.config()?;
         let dtype = config.dtype();
         let weights = checkpoint.weights(dtype).at("model");

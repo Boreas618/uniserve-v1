@@ -1005,8 +1005,7 @@ impl Model for MinimaxH3 {
             )));
         }
         let config = DenoiserConfig::read(checkpoint)?;
-        let policy = checkpoint.quantization();
-        let precisions = precision::validate(checkpoint, &[config.network], &policy)?;
+        let precisions = precision::precisions(checkpoint)?;
         let dense = layers::quantization::Quantization::DENSE;
         let precision_for = |component: &str| precisions.get(component).unwrap_or(&dense);
         // The rank's place in each block that holds it; it reads no weight of any other.

@@ -15,11 +15,10 @@ use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result};
 
 use crate::ops::{
-    DequantGemm, DequantGemmArgs, DynamicScale, DynamicScaleArgs, FP8_RANGE, Fp8Gemm, Fp8GemmArgs,
-    Fp8Quantize, Fp8QuantizeArgs, Gemm, GemmArgs, Linear as LinearOp, LinearArgs, NVFP4_BLOCK,
-    NVFP4_RANGE, Nvfp4Gemm, Nvfp4GemmArgs, Nvfp4Quantize, Nvfp4QuantizeArgs, TensorExt,
+    DequantGemm, DequantGemmArgs, Fp8Gemm, Fp8GemmArgs, Gemm, GemmArgs, Linear as LinearOp,
+    LinearArgs, NVFP4_BLOCK, Nvfp4Gemm, Nvfp4GemmArgs, TensorExt,
 };
-use crate::quantization::{Encoding, Quantization, Scheme};
+use crate::quantization::{Quantization, Scheme};
 
 /// The entries of a projection's `[output, input]` matrix one rank reads: runs of its rows (the
 /// output features), in order, and one run of its columns (the contraction).
@@ -103,44 +102,26 @@ impl Share {
     }
 }
 
-/// How a product over an encoded weight scales its activation into the weight's encoding.
-pub enum Input {
-    /// The calibration's activation tensor scale, `[1]` F32.
-    Calibrated(Tensor),
-    /// Measured from each activation, under the encoding's range ([`DynamicScale`]).
-    Measured { range: f32 },
-}
-
-impl Input {
-    /// The tensor scale of the activation `x`: the calibration's, or one measured into
-    /// `measured`.
-    fn scale<'s>(&'s self, x: &Tensor, measured: &'s mut Option<Tensor>) -> Result<&'s Tensor> {
-        match self {
-            Self::Calibrated(scale) => Ok(scale),
-            Self::Measured { range } => Ok(measured.insert(self::measured(x, *range)?)),
-        }
-    }
-}
-
 /// A projection's weight `[output, input]` (this rank's share of it), in the representation it
 /// is stored in, and every field its product reads (`crate::ops::quantized`).
 pub enum Weight {
     /// A floating-point matrix, the activations' element type.
     Dense(Tensor),
     /// NVFP4 with encoded activations: packed values `[output, input / 2]` U8, block scales in
-    /// [`Nvfp4Gemm::SCALES`], the weight's tensor scale `[1]` F32 and the activation's scaling.
+    /// [`Nvfp4Gemm::SCALES`], the weight's tensor scale `[1]` F32 and the calibration's
+    /// activation tensor scale `[1]` F32.
     Nvfp4 {
         values: Tensor,
         scales: Tensor,
         scale: Tensor,
-        input: Input,
+        input: Tensor,
     },
     /// Per-tensor FP8 with encoded activations: the E4M3 matrix, its tensor scale `[1]` F32 and
-    /// the activation's scaling.
+    /// the calibration's activation tensor scale `[1]` F32.
     Fp8 {
         weight: Tensor,
         scale: Tensor,
-        input: Input,
+        input: Tensor,
     },
     /// A weight-only encoding decoded inside the product ([`DequantGemm`]): NVFP4 values with
     /// linear block scales and a tensor scale, or E4M3 values with one FP32 scale per
@@ -182,7 +163,7 @@ impl Weight {
             Scheme::Fp8 => Ok(Self::Fp8 {
                 weight: share.read(module.at("weight").with_dtype(DType::Fp8), Layout::ROW_MAJOR)?,
                 scale: scalar("weight_scale")?,
-                input: Input::Calibrated(scalar("input_scale")?),
+                input: scalar("input_scale")?,
             }),
             Scheme::Nvfp4 => {
                 whole(NVFP4_BLOCK)?;
@@ -200,7 +181,7 @@ impl Weight {
                         Nvfp4Gemm::SCALES,
                     )?,
                     scale: scalar(fields.tensor_scale)?,
-                    input: Input::Calibrated(input),
+                    input,
                     values,
                 })
             }
@@ -233,9 +214,6 @@ impl Weight {
                     block: (block, block),
                 })
             }
-            Scheme::Converted(encoding) => {
-                converted(share.read(module.at("weight"), Layout::ROW_MAJOR)?, encoding)
-            }
         }
     }
 
@@ -260,7 +238,6 @@ impl Weight {
         let mut out = Tensor::temporary(&[x.len(), self.features()], x.dtype());
         let unbound = Tensor::unbound();
         let bias = bias.unwrap_or(&unbound);
-        let mut measured = None;
 
         match self {
             Self::Dense(weight) if bias.handle() == 0 => {
@@ -279,7 +256,7 @@ impl Weight {
                 input,
             } => call::<Nvfp4Gemm>(Nvfp4GemmArgs {
                 x,
-                x_scale: input.scale(x, &mut measured)?,
+                x_scale: input,
                 values,
                 scales,
                 scale,
@@ -292,7 +269,7 @@ impl Weight {
                 input,
             } => call::<Fp8Gemm>(Fp8GemmArgs {
                 x,
-                x_scale: input.scale(x, &mut measured)?,
+                x_scale: input,
                 weight,
                 scale,
                 bias,
@@ -336,60 +313,4 @@ fn tensor_scale(position: Weights<'_>) -> Result<Tensor> {
         .with_dtype(DType::F32)
         .tensor(&[], Parallel::None)?
         .reshape(&[1])
-}
-
-/// The tensor scale of `x` that spans an encoding of range `range`, measured on the device.
-fn measured(x: &Tensor, range: f32) -> Result<Tensor> {
-    let mut scale = Tensor::temporary(&[1], DType::F32);
-    call::<DynamicScale>(DynamicScaleArgs {
-        x,
-        range,
-        scale: &mut scale,
-    })?;
-    Ok(scale)
-}
-
-/// The dense share `dense` encoded once, at load, under its own largest magnitude, as a weight
-/// whose products measure each activation's scale.
-///
-/// The scale is the share's own: each rank encodes the entries it holds and its product
-/// decodes them by the same number, so a rank's partial product is exact to its encoding
-/// whatever the other ranks' magnitudes.
-fn converted(dense: Tensor, encoding: Encoding) -> Result<Weight> {
-    let (rows, columns) = (dense.len(), dense.width());
-
-    match encoding {
-        Encoding::Fp8 => {
-            let scale = measured(&dense, FP8_RANGE)?;
-            let mut weight = Tensor::temporary(&[rows, columns], DType::Fp8);
-            call::<Fp8Quantize>(Fp8QuantizeArgs {
-                x: &dense,
-                scale: &scale,
-                out: &mut weight,
-            })?;
-            Ok(Weight::Fp8 {
-                weight,
-                scale,
-                input: Input::Measured { range: FP8_RANGE },
-            })
-        }
-        Encoding::Nvfp4 => {
-            let scale = measured(&dense, NVFP4_RANGE)?;
-            let mut values = Tensor::temporary(&[rows, columns / 2], DType::U8);
-            let held = Nvfp4Quantize::SCALES.extents(&[rows, columns / NVFP4_BLOCK]);
-            let mut scales = Tensor::temporary(&held, DType::Fp8);
-            call::<Nvfp4Quantize>(Nvfp4QuantizeArgs {
-                x: &dense,
-                scale: &scale,
-                values: &mut values,
-                scales: &mut scales,
-            })?;
-            Ok(Weight::Nvfp4 {
-                values,
-                scales,
-                scale,
-                input: Input::Measured { range: NVFP4_RANGE },
-            })
-        }
-    }
 }

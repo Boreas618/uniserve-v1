@@ -1706,9 +1706,8 @@ impl InterfaceBackend for CheckpointBackend {
                 reply(host.checkpoint_mesh(component))
             }
             5 => ok_reply(&host.checkpoint_format()),
-            6 => ok_reply(&host.quantization),
-            7 => ok_reply(&host.drafts),
-            8 => ok_reply(&host.acceptance_rates),
+            6 => ok_reply(&host.drafts),
+            7 => ok_reply(&host.acceptance_rates),
             other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }

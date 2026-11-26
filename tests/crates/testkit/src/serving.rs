@@ -251,7 +251,6 @@ pub fn launch() -> EngineArgs {
             lora_path: None,
             max_model_len: 64,
             dtype: proto::request::ModelDtype::BFloat16,
-            quantization: Default::default(),
             generation_limits: Default::default(),
             bos: 1,
             eos: vec![2],

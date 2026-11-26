@@ -223,8 +223,6 @@ impl InterfaceBackend for TestCheckpoint {
             3 => ok_reply(&Some(vec![8u64])),
             // format(&self) -> String
             5 => ok_reply(&self.format),
-            // quantization(&self) -> Quantization
-            6 => ok_reply(&evoserve::options::Quantization::default()),
             other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }

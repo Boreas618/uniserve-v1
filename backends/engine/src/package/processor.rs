@@ -404,7 +404,6 @@ impl InterfaceBackend for FileBackend {
                 let (name,): (&str,) = decode_borrowed(input)?;
                 reply(self.0.read(name))
             }
-            6 => registry::ok_reply(&evoserve::options::Quantization::default()),
             other => Err(evoserve::Error::new(format!(
                 "a processor's checkpoint lends its files alone, not method {other} of {}",
                 self.interface()

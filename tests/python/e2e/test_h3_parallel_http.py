@@ -260,7 +260,6 @@ def _options(
         # deployment the default share is sized for.
         "mem_fraction_static": 0.92,
         "dtype": "bfloat16",
-        "quantization": {"mode": "balanced"},
     }
 
 

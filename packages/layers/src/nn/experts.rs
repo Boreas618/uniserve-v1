@@ -285,7 +285,7 @@ impl Held {
                     block: (block, block),
                 })
             }
-            Scheme::Fp8 | Scheme::Converted(_) => Err(Error::new(format!(
+            Scheme::Fp8 => Err(Error::new(format!(
                 "the experts at `{}` are stored as {scheme:?}, which no routed product reads",
                 experts.path()
             ))),

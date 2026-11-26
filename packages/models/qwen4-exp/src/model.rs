@@ -383,7 +383,6 @@ impl Model for Qwen4Exp {
     type Contexts = Qwen4ExpState;
 
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
-        Quantization::check_own(checkpoint, "Qwen4")?;
         let config: Config = checkpoint.config()?;
         let (text, quantization) = (config.text_config, config.quantization);
         let quantization = &quantization;

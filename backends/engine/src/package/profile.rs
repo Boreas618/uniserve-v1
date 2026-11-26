@@ -209,7 +209,6 @@ fn loaded(release: Release, root: Option<&str>, split: &TextSplit) -> nn::Result
         &loader,
         &[],
         "safetensors",
-        &proto::config::Quantization::default(),
         (split.draft_tokens, &[]),
     )
 }

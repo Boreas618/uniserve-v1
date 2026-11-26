@@ -35,8 +35,6 @@ pub trait CheckpointObject: Send {
     fn mesh(&self, block: &str) -> Result<DeviceMesh>;
     /// The deployment's weight load format (`load_format`, such as `"safetensors"` or `"dummy"`).
     fn format(&self) -> String;
-    /// The deployment's quantization policy (`model_config.quantization`).
-    fn quantization(&self) -> crate::options::Quantization;
     /// Maximum speculative draft tokens configured for the deployment (`0` when disabled).
     fn drafts(&self) -> u32;
     /// The conditional acceptance rate of each draft depth under synthetic rejection sampling
