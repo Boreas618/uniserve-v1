@@ -26,8 +26,12 @@
 //!
 //! An allocator learns an arena from the base the first time it names it: its bytes
 //! ([`arenas`]) and the pages the base already holds there ([`held`]), which an instance that
-//! takes over from another (a deployment's after an update, the built-in one after a fault) has
-//! never placed itself.
+//! takes over from another (a deployment's after an update or a promotion, the built-in one after
+//! a fault) has never placed itself. An arena two epochs share may be full of the other epoch's
+//! pages when an instance first names it, so the base delivers them a batch at a time
+//! ([`FETCH_MAX_PAGES`]), and each batch the call reads re-arms its budget: the budget bounds what
+//! an allocator does per batch of pages it learns, not per arena, and the call that learns an
+//! arena of any size runs within it as long as its work per page stays within the batch's share.
 
 use serde::{Deserialize, Serialize};
 
@@ -171,12 +175,45 @@ pub fn arenas() -> Vec<Arena> {
     base::allocator_arenas()
 }
 
-/// The pages the base holds in arena `arena`: every page placed there and not yet given to
-/// [`Allocator::deallocate`], whichever allocator instance placed it, both places of a move in
-/// flight included. An instance reads it the first time it names an arena, so that it places
-/// nothing over pages an instance before it placed; the base answers it during any call.
-pub fn held(arena: u32) -> Vec<Page> {
-    base::allocator_held(arena)
+// NAME-PENDING: `FETCH_MAX_PAGES`; `FETCH FORWARD n` (SQL cursors), the fetch size of a JDBC
+// `Statement` (`proto::FETCH_MAX_ROWS`).
+/// The pages one batch of [`held`] delivers at most. The calling instance's budget is re-armed as
+/// each batch arrives, so a batch bounds the work per page an allocator may do as it learns an
+/// arena: at the 10,000,000 instructions of a schedule's call (`scheduler_config.schedule_fuel`),
+/// a batch of this many pages leaves each about 9,700, seven times what the built-in `slab` takes
+/// to receive and record one (about 1,400: 33,772,179 for the 24,576 pages of a full 3 GiB arena
+/// of 128 KiB pages, measured through the built-in packages' module).
+pub const FETCH_MAX_PAGES: usize = 1024;
+
+/// The pages the base holds in arena `arena`, by offset: every page placed there and not yet
+/// given to [`Allocator::deallocate`], whichever allocator instance placed it, both places of a
+/// move in flight included. An instance reads them the first time it names an arena, so that it
+/// places nothing over pages an instance before it placed; the base answers during any call.
+///
+/// The pages are fetched from the base a batch of [`FETCH_MAX_PAGES`] at a time as the iterator
+/// is advanced, and each batch re-arms the call's budget the first time the call reads it: an
+/// allocator that records each page as it comes learns an arena of any size within its budget,
+/// while one that collects them all before its work does that work under one budget.
+pub fn held(arena: u32) -> impl Iterator<Item = Page> {
+    // The cursor: the byte the next batch starts at, and the batch being read; a batch of none
+    // ends the pages. Pages of one arena never overlap, so the byte after a batch's last page's
+    // first byte starts the next one.
+    let mut from = Some(0u64);
+    let mut batch = Vec::new().into_iter();
+
+    std::iter::from_fn(move || {
+        loop {
+            if let Some(page) = batch.next() {
+                return Some(page);
+            }
+            let start = from?;
+            let fetched = base::allocator_held(arena, start);
+            from = fetched
+                .last()
+                .and_then(|last| last.offset.max(start).checked_add(1));
+            batch = fetched.into_iter();
+        }
+    })
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

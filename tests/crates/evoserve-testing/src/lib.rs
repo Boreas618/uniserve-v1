@@ -615,12 +615,18 @@ impl AllocatorHostObject for Base {
         self.arenas.clone()
     }
 
-    fn held(&self, arena: u32) -> Vec<Page> {
-        self.held
+    fn held(&self, arena: u32, from: u64) -> Vec<Page> {
+        // The pages are stated in any order and served by offset, a batch at a time.
+        let mut pages: Vec<Page> = self
+            .held
             .iter()
-            .filter(|page| page.arena == arena)
+            .filter(|page| page.arena == arena && page.offset >= from)
             .copied()
-            .collect()
+            .collect();
+        pages.sort_unstable();
+        pages.truncate(evoserve::allocator::FETCH_MAX_PAGES);
+
+        pages
     }
 }
 

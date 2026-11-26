@@ -827,9 +827,10 @@ pub fn allocator_arenas() -> Vec<crate::allocator::Arena> {
     service::<dyn AllocatorHostObject>().arenas()
 }
 
-/// The pages the base holds in arena `arena` ([`crate::allocator::held`]).
-pub fn allocator_held(arena: u32) -> Vec<crate::allocator::Page> {
-    service::<dyn AllocatorHostObject>().held(arena)
+/// The next batch of the pages the base holds in arena `arena`, from byte `from` on
+/// ([`crate::allocator::held`]).
+pub fn allocator_held(arena: u32, from: u64) -> Vec<crate::allocator::Page> {
+    service::<dyn AllocatorHostObject>().held(arena, from)
 }
 
 /// What the base serves a video model with, as JSON; empty for any other model.
