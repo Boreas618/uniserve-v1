@@ -322,7 +322,7 @@ The model declares its blocks to the engine (`MinimaxH3::blocks`):
 | Block | Components it reads | Functions | Partition |
 | --- | --- | --- | --- |
 | `text_encoder` | `text_encoder` | `encode` | Tensor |
-| `transformer`, and `transformer_ref` for a release that holds the reference network (one for each network the checkpoint presents; a deployment places one) | the network, `vae`, `audio_vae` | `initialize`, `noise`, `start`, `condition`, `condition_noise`, `condition_media`, `condition_audio`, `denoise` | Ulysses, all-gather, tensor, pipeline |
+| `transformer`, and `transformer_ref` for a release that holds the reference network (one for each network the checkpoint presents; a deployment places one) | the network, `vae`, `audio_vae` | `initialize`, `noise`, `start`, `condition`, `condition_media`, `condition_audio`, `denoise` | Ulysses, all-gather, tensor, pipeline |
 | `video_decoder` | `vae` | `gather_video`, `decode_video`, `splice` | Units |
 | `audio_decoder` | `audio_vae` | `decode_audio` | Units |
 
@@ -334,8 +334,7 @@ The model reads its checkpoint itself, each component from its own directory of 
 | --- | --- |
 | `encode` | The prompt's features: Qwen3-VL's first 50 language layers over its tokens, each image's and video's merged patches from the vision tower in place of its placeholders and its DeepStack features added |
 | `initialize` | Every schedule level's modulation, and a parallel-decoding student's stacked output heads fused per block, once the weights are read |
-| `noise`, `start` | The request's initial latents, drawn as the reference draws them for the seed (`torch.randn` on a CPU generator seeded with it, one for each modality), and a parallel-decoding student's draw scaled to its first node's level |
-| `condition_noise` | A visual condition's anchoring draw as the reference draws it: a generator of its own seeded with the request's seed, its normals over the generated video's latent frames and one frame for each visual condition, the condition's leading frames kept |
+| `noise`, `start` | The request's draws from its seed as the reference serving path draws them (hao-ai-lab UniServe): one CPU generator seeded with it draws, in turn, each visual condition's anchoring draw in packed order, the video's initial latent and the audio's (`torch.randn` of each shape from `torch.Generator().manual_seed(seed)`); and a parallel-decoding student's draw scaled to its first node's level |
 | `condition`, `condition_media`, `condition_audio` | The refined prompt rows; a keyframe's, an image's or a video's rows: its pixels encoded by the video VAE's encoder, anchored at its draw and projected; a soundtrack's rows: its samples encoded by the audio VAE's encoder (the DAC encoder and the attention projection to the mean of its posterior) and projected |
 | `denoise` | One evaluation of the diffusion transformer over the request's packed rows and the Euler step of both latents |
 | `gather_video`, `decode_video` | A clip's latent block and its frames from the video VAE's ViT decoder, in 256-pixel tiles |

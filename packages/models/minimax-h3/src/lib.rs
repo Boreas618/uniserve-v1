@@ -15,9 +15,8 @@
 //! | Function | Computes |
 //! | --- | --- |
 //! | `encode` | the prompt's features: the text encoder's retained layers over its tokens |
-//! | `noise` | the request's initial latents: its seed's normal draws, as the reference draws them |
+//! | `noise` | the request's draws from its seed: each visual condition's anchoring draw, then the initial latents |
 //! | `condition` | the refined prompt rows the network reads |
-//! | `condition_noise` | a visual condition's anchoring draw, as the reference draws it for the seed |
 //! | `condition_media` | a visual condition's rows: its latent anchored at its draw, projected |
 //! | `condition_audio` | a condition's soundtrack rows: its posterior's mean, projected |
 //! | `denoise` | one evaluation of the network and the solver's step of both latents |
@@ -321,26 +320,42 @@ impl MinimaxH3 {
         )
     }
 
-    /// Draws the request's initial latents from its seed as the reference pipeline does: each
-    /// modality from a generator of its own seeded with the request's seed, the video's normals
-    /// over the latent `[channels, frames, height, width]` in that order, and the audio's over
-    /// its rows (`torch.randn` on a CPU `torch.Generator().manual_seed(seed)`, FP32).
+    /// Draws every normal value of the request from its seed as the reference serving path does
+    /// (hao-ai-lab UniServe's `MediaBuilder.stage_request`): one CPU generator seeded with the
+    /// request's seed (`torch.Generator().manual_seed(seed)`, FP32) draws, in turn and each
+    /// continuing the stream the previous left, each visual condition's anchoring draw in packed
+    /// order over its latent `[channels, frames, height, width]` (`condition_noise_shapes`), the
+    /// video's initial latent over `[channels, frames, height, width]`, and the audio's over its
+    /// rows. Audio references draw nothing: they are conditioned at their posterior's mean.
     fn noise(&self, batch: &mut Batch<'_, H3State>) -> Result<Outputs> {
         let (media, _) = self.call(batch)?;
         let seed = media.seed;
         let (request, capacity) = video_request(media);
         let layout = self.layout(&request, &capacity);
 
+        // The draws' destinations in stream order: the conditions' draw buffers, then the
+        // latents' pages viewed at the request's extents.
+        let mut targets = Vec::new();
+        for index in packing::condition_order(&request) {
+            if packing::condition_rows(&request.conditions[index]).1 > 0 {
+                let lent = batch.workspace(&buffer(DRAW, index))?;
+                targets.push(lent.reshape(&lent.shape())?);
+            }
+        }
         for (context, extents) in [
             (&mut batch.contexts.video, layout.video),
             (&mut batch.contexts.audio, layout.audio),
         ] {
             let (_, lent) = context.split();
-            let mut latent = latent_view(lent, extents)?;
-            let shape = latent.shape();
-            // The base draws the request's noise natively: millions of draws a clip.
-            let drawn = Tensor::normal(&shape, seed)?.to_device(&latent)?;
-            latent.slice_set(&drawn, 0, 0)?;
+            targets.push(latent_view(lent, extents)?);
+        }
+
+        // The base draws the normals natively: millions of draws a clip.
+        let shapes: Vec<Vec<usize>> = targets.iter().map(Tensor::shape).collect();
+        let shapes: Vec<&[usize]> = shapes.iter().map(Vec::as_slice).collect();
+        let drawn = Tensor::normals(&shapes, seed)?;
+        for (target, values) in targets.iter_mut().zip(drawn) {
+            target.slice_set(&values.to_device(target)?, 0, 0)?;
         }
         Ok(Outputs::default())
     }
@@ -395,48 +410,6 @@ impl MinimaxH3 {
         let (_, conditioning) = batch.contexts.conditioning.split();
         let dtype = conditioning.dtype();
         conditioning.slice_set(&refined.to_dtype(dtype)?, 0, 0)?;
-        Ok(Outputs::default())
-    }
-
-    /// Draws a visual condition's anchoring noise into its draw, `[channels, frames, height,
-    /// width]` at the condition's latent extents, as the reference draws it: a generator of its
-    /// own seeded with the request's seed for every condition, its normals drawn over `[channels,
-    /// span, height, width]` and the condition's leading frames of each channel kept. The span
-    /// is the generated video's latent frames and one frame for each visual condition of the
-    /// request (`torch.randn(1, 24, latent_t + conditions, h, w, generator=Generator("cpu")
-    /// .manual_seed(seed))[:, :, :frames]`); a condition longer than that span draws over its
-    /// own frames.
-    fn condition_noise(&self, batch: &mut Batch<'_, H3State>) -> Result<Outputs> {
-        let (media, call) = self.call(batch)?;
-        let Call::ConditionNoise { condition } = call else {
-            return Err(Error::new("a condition's draw states its condition"));
-        };
-        let seed = media.seed;
-        let (request, capacity) = video_request(media);
-        let layout = self.layout(&request, &capacity);
-        let visual = request
-            .conditions
-            .iter()
-            .filter(|condition| packing::condition_rows(condition).1 > 0)
-            .count();
-
-        let lent = batch.workspace(&buffer(DRAW, condition))?;
-        let mut draw = lent.reshape(&lent.shape())?;
-        let &[channels, frames, height, width] = draw.shape().as_slice() else {
-            return Err(Error::new(format!(
-                "a condition's draw is [channels, frames, height, width], not {:?}",
-                draw.shape()
-            )));
-        };
-        let span = (layout.video.frames as usize + visual).max(frames);
-        let cells = height * width;
-        // Each channel's leading `frames` latent frames of its `span`.
-        let kept = Tensor::normal(&[channels, span * cells], seed)?
-            .to_device(&draw)?
-            .narrow(1, 0, frames * cells)?
-            .contiguous()?
-            .reshape(&[channels, frames, height, width])?;
-        draw.slice_set(&kept, 0, 0)?;
         Ok(Outputs::default())
     }
 
@@ -749,8 +722,6 @@ enum Call {
     Noise,
     /// The schedule's start of the drawn latents.
     Start,
-    /// Visual condition `condition`'s anchoring draw.
-    ConditionNoise { condition: usize },
     /// Visual condition `condition`'s rows, written into the conditioning from row `start`.
     ConditionMedia { condition: usize, start: usize },
     /// Condition `condition`'s soundtrack rows, written into the conditioning from row `start`.
@@ -776,7 +747,6 @@ impl Call {
             Self::Encode => "encode",
             Self::Noise => "noise",
             Self::Start => "start",
-            Self::ConditionNoise { .. } => "condition_noise",
             Self::ConditionMedia { .. } => "condition_media",
             Self::ConditionAudio { .. } => "condition_audio",
             Self::Condition => "condition",
@@ -814,13 +784,10 @@ fn plan(media: &Media, steps: u32) -> Vec<Call> {
             });
         }
         if visual > 0 {
-            calls.extend([
-                Call::ConditionNoise { condition: index },
-                Call::ConditionMedia {
-                    condition: index,
-                    start: row + audio,
-                },
-            ]);
+            calls.push(Call::ConditionMedia {
+                condition: index,
+                start: row + audio,
+            });
         }
         row += audio + visual;
     }
@@ -929,11 +896,10 @@ const VAE: &str = "vae";
 const AUDIO_VAE: &str = "audio_vae";
 
 /// The functions each block computes, in the order [`MinimaxH3::blocks`] declares the blocks.
-const DENOISER_FUNCTIONS: [&str; 7] = [
+const DENOISER_FUNCTIONS: [&str; 6] = [
     "noise",
     "start",
     "condition",
-    "condition_noise",
     "condition_media",
     "condition_audio",
     "denoise",
@@ -1146,7 +1112,7 @@ impl Model for MinimaxH3 {
     /// | `pcm` | `[samples, 2]` I16 | `decode_audio` | the base's mux, after `splice` |
     /// | `pixels.i` | `[frames, height, width, 3]` U8 | the base: condition `i`'s frames | `condition_media`, `encode` |
     /// | `samples.i` | `[2, samples]` F32 | the base: condition `i`'s soundtrack | `condition_audio` |
-    /// | `draw.i` | `[channels, latent frames, height / 16, width / 16]` F32 | `condition_noise` | `condition_media` |
+    /// | `draw.i` | `[channels, latent frames, height / 16, width / 16]` F32 | `noise` | `condition_media` |
     ///
     /// `text` and `conditioning` are the rows of the contexts of those names. `rgb` and `pcm`
     /// are the video and its soundtrack once the request's last call has run. A condition's
@@ -1324,7 +1290,6 @@ impl Model for MinimaxH3 {
             "noise" => self.noise(batch),
             "start" => self.start(batch),
             "condition" => self.condition(batch),
-            "condition_noise" => self.condition_noise(batch),
             "condition_media" => self.condition_media(batch),
             "condition_audio" => self.condition_audio(batch),
             "denoise" => self.denoise(batch),
@@ -1529,8 +1494,7 @@ mod tests {
             .filter(|call| {
                 matches!(
                     call,
-                    Call::ConditionNoise { .. }
-                        | Call::ConditionMedia { .. }
+                    Call::ConditionMedia { .. }
                         | Call::ConditionAudio { .. }
                 )
             })
@@ -1541,7 +1505,6 @@ mod tests {
         assert_eq!(
             conditions,
             vec![
-                Call::ConditionNoise { condition: 1 },
                 Call::ConditionMedia {
                     condition: 1,
                     start: 1024
@@ -1550,7 +1513,6 @@ mod tests {
                     condition: 0,
                     start: 1024 + keyframe
                 },
-                Call::ConditionNoise { condition: 0 },
                 Call::ConditionMedia {
                     condition: 0,
                     start: 1024 + keyframe + 4

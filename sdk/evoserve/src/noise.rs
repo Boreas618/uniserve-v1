@@ -1,9 +1,10 @@
 //! Normal draws matching PyTorch's CPU MT19937 Box-Muller generator.
 //!
 //! The draws are a module's (a diffusion model's starting noise) and the base's alike: a module
-//! asks the base for them (`Tensor::normal`), which draws them natively, the transform of each
-//! group of sixteen on threads of its own, and the module may draw them itself
-//! ([`Mt19937::normal`]); both produce the same values, the transform being the same code.
+//! asks the base for them (`Tensor::normals`, consecutive draws of one generator), which draws
+//! them natively, the transform of each group of sixteen on threads of its own, and the module
+//! may draw them itself ([`Mt19937::normal`]); both produce the same values, the transform being
+//! the same code.
 
 use crate::{Error, Result};
 
@@ -144,5 +145,67 @@ mod tests {
             });
             assert_eq!(values, drawn, "{count} draws");
         }
+    }
+
+    /// Draws of one generator continue its stream as PyTorch's do: after a draw of seventeen
+    /// (its tail drawing sixteen more uniforms), a draw of thirty-seven is
+    /// `g = torch.Generator().manual_seed(42); torch.randn(17, generator=g);
+    /// torch.randn(37, generator=g)`.
+    #[test]
+    fn a_later_draw_continues_the_generator_as_torch_does() {
+        let mut generator = Mt19937::new(42);
+        generator.normal(17).unwrap();
+        let drawn = generator.normal(37).unwrap();
+
+        let expected = [-0.871_236_15, -0.223_365_93, 1.717_361_1];
+        for (value, expected) in drawn.iter().zip(expected) {
+            assert!((value - expected).abs() < 1e-6, "{drawn:?}");
+        }
+        assert!((drawn[36] - 1.056_300_2).abs() < 1e-6, "{drawn:?}");
+    }
+
+    /// The draws of `counts` in turn from one generator seeded with 7, their first, second and
+    /// last values.
+    fn in_turn(counts: &[usize]) -> Vec<[f32; 3]> {
+        let mut generator = Mt19937::new(7);
+        counts
+            .iter()
+            .map(|count| {
+                let drawn = generator.normal(*count).unwrap();
+                [drawn[0], drawn[1], drawn[count - 1]]
+            })
+            .collect()
+    }
+
+    /// A request's draws are one stream, as the reference serving path draws them: a
+    /// text-to-video request's video latent then its audio latent, and a conditioned request's
+    /// condition draw before both. The values are those of `g = torch.Generator()
+    /// .manual_seed(7)` and `torch.randn(count, generator=g)` for each count in turn.
+    #[test]
+    fn a_requests_draws_continue_one_stream_as_torch_draws_them() {
+        let close = |drawn: &[[f32; 3]], expected: &[[f32; 3]]| {
+            drawn
+                .iter()
+                .flatten()
+                .zip(expected.iter().flatten())
+                .all(|(value, expected)| (value - expected).abs() < 1e-6)
+        };
+
+        // Video (a multiple of sixteen), then audio (not one).
+        let drawn = in_turn(&[384, 50]);
+        let expected = [
+            [-0.820_134_5, 0.395_630_9, -0.979_839_1],
+            [0.501_100_2, -0.004_466_4, -0.852_245_9],
+        ];
+        assert!(close(&drawn, &expected), "{drawn:?}");
+
+        // A condition's draw, then the video, then the audio.
+        let drawn = in_turn(&[96, 384, 50]);
+        let expected = [
+            [-0.820_134_5, 0.395_630_9, 1.420_550_8],
+            [-0.536_822_4, 0.828_882_6, 0.392_758],
+            [-1.658_155_2, 1.227_079_4, 0.383_842_8],
+        ];
+        assert!(close(&drawn, &expected), "{drawn:?}");
     }
 }

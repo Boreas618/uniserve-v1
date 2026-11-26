@@ -643,11 +643,11 @@ pub fn tensor_host(bytes: &[u8], shape: &[usize], dtype: DType) -> Result<u32> {
     Proxy::<dyn DeviceObject>::startup()?.tensor_host(&shape, crate::abi::dtype_code(dtype), bytes)
 }
 
-/// A tensor on the host of `shape` F32 holding the normal draws of the generator seeded with
-/// `seed`, which the base draws natively (`noise`).
-pub fn tensor_normal(shape: &[usize], seed: u64) -> Result<u32> {
-    let shape = extents(shape);
-    Proxy::<dyn DeviceObject>::startup()?.tensor_normal(&shape, seed)
+/// A tensor on the host F32 of each of `shapes`, holding in turn the normal draws of one
+/// generator seeded with `seed`, which the base draws natively (`noise`).
+pub fn tensor_normal(shapes: &[&[usize]], seed: u64) -> Result<Vec<u32>> {
+    let shapes: Vec<Vec<u64>> = shapes.iter().map(|shape| extents(shape)).collect();
+    Proxy::<dyn DeviceObject>::startup()?.tensor_normal(&shapes, seed)
 }
 
 /// Ends the package's hold of the tensor `id`.
