@@ -6,6 +6,7 @@
 # ContextStep1 to ContextStep3, and their assembly ContextStep. Each runs in
 # proof/, which keeps the fingerprints of proved obligations (.tlacache), with
 # model/ and properties/ on its include path, and its log is proof/<module>.log.
+# A module is first parsed by SANY and fails unproved when it does not parse.
 # TLAPS_THREADS sets the threads of each (default 16).
 set -u
 source "$(dirname "$0")/../../scripts/env.sh"
@@ -16,6 +17,12 @@ modules=${*:-ContextProof ContextStep1 ContextStep2 ContextStep3 ContextStep}
 cd "$here/proof"
 status=0
 for module in $modules; do
+    # A module that SANY does not parse is not proved (`tla_parse` of env.sh).
+    if ! parsed=$(tla_parse "$here" "$module"); then
+        printf '%s\n' "$parsed"
+        status=1
+        continue
+    fi
     tlapm -I ../model -I ../properties --threads "${TLAPS_THREADS:-16}" --stretch 6 --smt-logic ALL \
         --solver "$here/scripts/z3-capped.sh \"\$file\"" "$module.tla" > "$module.log" 2>&1 || status=1
     reap_provers "$module" "$here"

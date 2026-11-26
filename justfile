@@ -113,6 +113,12 @@ test-python-sanitizer *pytest:
 verus-core *verus:
     tools/verification/scripts/verus_core.sh "$@"
 
+# Every TLA+ module of the formal models parsed by SANY, the TLA+ tools' front end, a symbol
+# that two imported modules declare differently counting as an error (tools/verification/README.md).
+[doc("Parse every TLA+ module of tools/verification with SANY")]
+verify-tla:
+    tools/verification/scripts/sany.sh
+
 # The crates each layer may reach through its normal dependencies (`tools/ownership/layers.sh`).
 # A dependency graph cargo cannot produce fails the check.
 [doc("Verify workspace crate layering and dependency boundaries")]
