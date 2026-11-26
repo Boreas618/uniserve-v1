@@ -366,6 +366,38 @@ fn filled(kv: u32, tokens: u32, fills: u64) -> Harness {
     harness
 }
 
+/// A prompt loaded from the host into every appended context counts its tokens once as host
+/// hits, not once per context (SD §7.5 "Hit statistics"): a deployment of two cache groups
+/// whose prompt of 13 tokens the host holds loads its 3 blocks of each group and counts 12
+/// tokens, as many as it counts hits.
+#[test]
+fn a_host_hit_of_several_contexts_counts_its_tokens_once() {
+    let mut harness = Deployment::tokens()
+        .cache(&[
+            (ContextPolicy::append(), BLOCK),
+            (ContextPolicy::append(), BLOCK),
+        ])
+        .host(64)
+        .build();
+    let first = harness.submit(token(1, 13, 3));
+    harness.settle(100);
+    assert_eq!(
+        keys_of(&commits(&harness, harness.owner(first, A).unwrap()), 1).len(),
+        3
+    );
+    let (reply, flushed) = crossbeam_channel::bounded(1);
+    harness.apply(Message::Flush(reply));
+    harness.run_until(10, |_| flushed.try_recv().is_ok());
+    harness.run(10);
+
+    let before = hits(&mut harness);
+    let reader = harness.submit(sharing(2, 1, 13, 2));
+    harness.run_until(200, |harness| harness.terminal(reader).is_some());
+    assert!(harness.finished_with(reader, FinishReason::MaxTokens));
+    let (hit, host) = hits(&mut harness);
+    assert_eq!((hit - before.0, host - before.1), (12, 12));
+}
+
 /// The hit counters of every report up to the next one: the tokens of the hits, and those
 /// loaded from the host.
 fn hits(harness: &mut Harness) -> (u64, u64) {
