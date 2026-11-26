@@ -43,9 +43,9 @@ use std::time::Instant;
 use evoserve::request::{Request as View, RequestId as ViewId};
 use evoserve::schedule::{Block, BlockId, Group, Shortage};
 use evoserve_core::Machine as _;
+use evoserve_core::contexts::KeyForm;
 use evoserve_core::decision::Pick;
 use evoserve_core::requests::Stop;
-use evoserve_core::contexts::KeyForm;
 use evoserve_core::serving::{
     Answer, Arrival, End, Event as Emitted, Forget, Grow, Input, Launch, LaunchRow, Map, Output,
     Publish, Reclaim, Release, RowOutcome,
@@ -59,8 +59,8 @@ use crate::package::Waiting;
 
 use super::Scheduler;
 use super::entry::Entry;
-use super::probes::{BlockEvent, DEVICE};
 use super::package::Fault;
+use super::probes::{BlockEvent, DEVICE};
 use super::types::Error;
 
 /// The rejection of a waiting request the deployment's schedule named in its `reject`.
@@ -914,9 +914,10 @@ impl Scheduler {
         let resumed = drafts == 0
             && view.in_flight == 0
             && view.computed.saturating_add(1) == view.prompt
-            && self.cache.get(&id).is_some_and(|entry| {
-                !entry.input.generated_token_ids.is_empty() && !entry.seen
-            });
+            && self
+                .cache
+                .get(&id)
+                .is_some_and(|entry| !entry.input.generated_token_ids.is_empty() && !entry.seen);
         let capacity = &self.groups.get(home)?.capacity;
         // The group's batch function of a step of the request now: its ingest function while
         // prompt positions are left, then its verification when the deployment drafts, else
@@ -951,9 +952,7 @@ impl Scheduler {
                 Some((function.to_owned(), positions))
             }
             Some(None) => return None,
-            None if issued < view.prompt => {
-                Some((step()?.to_owned(), count(view.prompt - issued)))
-            }
+            None if issued < view.prompt => Some((step()?.to_owned(), count(view.prompt - issued))),
             None => {
                 let verifies = drafts > 0 && capacity.verify_function().is_some();
                 Some((step()?.to_owned(), if verifies { 1 + drafts } else { 1 }))
@@ -1166,13 +1165,7 @@ impl Scheduler {
         let Some(index) = self.group_index(group) else {
             return;
         };
-        let Some(function) = self.groups[index]
-            .capacity
-            .functions
-            .keys()
-            .next()
-            .cloned()
-        else {
+        let Some(function) = self.groups[index].capacity.functions.keys().next().cloned() else {
             return;
         };
         let function: std::borrow::Cow<'static, str> = function.into();
@@ -1222,11 +1215,10 @@ impl Scheduler {
             // release reaches the tables as the next batch is submitted. The group's batches wait
             // in order until the answer is read ([`Scheduler::responded`]).
             let waits = group.queued.front().is_some_and(|batch| {
-                batch.requests.iter().any(|id| {
-                    self.cache
-                        .get(id)
-                        .is_some_and(|entry| entry.unanswered > 0)
-                })
+                batch
+                    .requests
+                    .iter()
+                    .any(|id| self.cache.get(id).is_some_and(|entry| entry.unanswered > 0))
             });
             if waits {
                 return;
@@ -1386,9 +1378,10 @@ impl Scheduler {
         }
         // A move's commit of a copied block.
         if let Some(moving) = self.moving.get_mut(owner)
-            && let Some(commit) = moving.commits.iter_mut().find(|commit| {
-                commit.0 == *class && commit.1 == *at && commit.3.is_none()
-            })
+            && let Some(commit) = moving
+                .commits
+                .iter_mut()
+                .find(|commit| commit.0 == *class && commit.1 == *at && commit.3.is_none())
         {
             commit.3 = Some(identity);
             if moving.commits.iter().all(|commit| commit.3.is_some()) {
@@ -1415,9 +1408,11 @@ impl Scheduler {
         // answered learns its blocks' identities.
         self.pin_committed();
         self.send_migrations();
-        while let Some(position) = self.publishing.iter().position(|waiting| {
-            waiting.blocks.iter().all(|block| block.4.is_some())
-        }) {
+        while let Some(position) = self
+            .publishing
+            .iter()
+            .position(|waiting| waiting.blocks.iter().all(|block| block.4.is_some()))
+        {
             let waiting = self.publishing.remove(position);
             let ids: Vec<usize> = waiting
                 .blocks
@@ -1479,9 +1474,11 @@ impl Scheduler {
             .collect();
         blocks.sort_by_key(|(context, index, _)| (*context, *index));
         if let Some(entry) = self.cache.get_mut(&id) {
-            entry
-                .shared
-                .extend(blocks.iter().map(|(context, index, key)| ((*context, *index), *key)));
+            entry.shared.extend(
+                blocks
+                    .iter()
+                    .map(|(context, index, key)| ((*context, *index), *key)),
+            );
         }
         for (context, index, key) in blocks {
             let Some(&class) = self.contexts.get(context) else {
@@ -1784,7 +1781,8 @@ impl Scheduler {
             }
         }
         if preempted {
-            let mut live: Vec<(u8, u32)> = self.overwritten.iter().map(|&class| (class, 0)).collect();
+            let mut live: Vec<(u8, u32)> =
+                self.overwritten.iter().map(|&class| (class, 0)).collect();
             live.sort_unstable();
             strays.splice(0..0, live);
         }
@@ -1864,7 +1862,10 @@ impl Scheduler {
         self.granted += 1;
         if let Some(key) = self.blocks.forget(reclaim.block()) {
             if Self::block_events_observed() {
-                self.block_event(BlockEvent::Changed { key: key.0, tiers: 0 });
+                self.block_event(BlockEvent::Changed {
+                    key: key.0,
+                    tiers: 0,
+                });
                 self.block_event(BlockEvent::Settled { key: key.0 });
             }
             self.pair
@@ -1999,7 +2000,10 @@ impl Scheduler {
         let id = RequestId(migrate.request());
         let to = migrate.to() as usize;
         let computed = self.serving.view(id.0).map_or(0, |view| view.computed);
-        let (Some(group), Some(entry)) = (self.groups.get(to).map(|group| group.id()), self.cache.get(&id)) else {
+        let (Some(group), Some(entry)) = (
+            self.groups.get(to).map(|group| group.id()),
+            self.cache.get(&id),
+        ) else {
             return;
         };
         let Some((from, _)) = entry.owner else {
@@ -2412,7 +2416,11 @@ impl Scheduler {
             {
                 if let Some(lend) = self.lending.remove(owner) {
                     let id = RequestId(lend.request());
-                    tracing::warn!(request = id.0, ?cause, "the buffer pool refused a lend: the request runs on here");
+                    tracing::warn!(
+                        request = id.0,
+                        ?cause,
+                        "the buffer pool refused a lend: the request runs on here"
+                    );
                     if let Some(entry) = self.cache.get_mut(&id) {
                         entry.keeps = true;
                     }
@@ -2492,7 +2500,10 @@ impl Scheduler {
                     tracing::warn!(?request, "the buffer pool refused a request");
                 }
             }
-            (runtime::Request::Import { owner, .. }, Completion::Failed | Completion::Refused { .. }) => {
+            (
+                runtime::Request::Import { owner, .. },
+                Completion::Failed | Completion::Refused { .. },
+            ) => {
                 if let Some(import) = self.importing.remove(owner) {
                     tracing::warn!(
                         request = import.request(),
@@ -2751,13 +2762,14 @@ impl Scheduler {
         let inputs = self.inputs();
         self.schedule.serve(inputs);
         let positions = u32::try_from(top).unwrap_or(u32::MAX);
-        let victims = match self
-            .schedule
-            .preempt(views, lent_blocks, Shortage::new(index, positions))
-        {
-            Ok(victims) => victims,
-            Err(fault) => return self.schedule_failed(fault),
-        };
+        let victims =
+            match self
+                .schedule
+                .preempt(views, lent_blocks, Shortage::new(index, positions))
+            {
+                Ok(victims) => victims,
+                Err(fault) => return self.schedule_failed(fault),
+            };
         self.shortages.insert(index);
 
         let mut preempted = false;
@@ -2784,7 +2796,11 @@ impl Scheduler {
                             yielding = true;
                         }
                         // The short request giving way itself needs no room any more.
-                        freed = if request == id { needed } else { freed + blocks };
+                        freed = if request == id {
+                            needed
+                        } else {
+                            freed + blocks
+                        };
                     }
                 }
             }
@@ -2930,7 +2946,9 @@ impl Scheduler {
     /// ([`Scheduler::kept`]). Each ends: the batches return, the pool answers, the kept blocks'
     /// releases retire.
     fn returning(&self) -> bool {
-        self.groups.iter().any(|group| group.in_flight > 0 || !group.queued.is_empty())
+        self.groups
+            .iter()
+            .any(|group| group.in_flight > 0 || !group.queued.is_empty())
             || self.pair.owes()
             || !self.kept.is_empty()
     }

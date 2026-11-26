@@ -25,8 +25,8 @@ use crate::storage::{Completion, GroupId, Open, OwnerId, Page, Request, RequestI
 
 #[cfg(verus_keep_ghost)]
 use super::bridge::spec_kv_conserved;
-use super::spec::SpecPoolState;
 use super::pages::{Allocate, Answer, Migrate, Move};
+use super::spec::SpecPoolState;
 use super::{BufferPool, ClientId, LentBlocks, QueueId, Revoke, Revoked};
 #[cfg(verus_keep_ghost)]
 use super::{completions_of_others, seq_extends};

@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::key::Key;
 use crate::storage::{
-    Cause, Completion, Context, GROUPS, GroupId, Groups, Lender, OwnerId, Page, Request,
-    RequestId, Medium,
+    Cause, Completion, Context, GROUPS, GroupId, Groups, Lender, Medium, OwnerId, Page, Request,
+    RequestId,
 };
 
 mod core;
@@ -101,7 +101,11 @@ fn page(unit: u32) -> Page {
 
 /// The number of a KV page of the KV arena.
 fn unit_of(page: &Page) -> u32 {
-    assert_eq!(page.arena, u32::from(UNITS), "a KV page lies in the KV arena");
+    assert_eq!(
+        page.arena,
+        u32::from(UNITS),
+        "a KV page lies in the KV arena"
+    );
     u32::try_from(page.offset / PAGE).unwrap()
 }
 
@@ -171,7 +175,15 @@ impl Fixture {
             pool.grant(space, 0, 1 << 20);
         }
         assert_eq!(
-            pool.open_region("units", Medium::Device, 0, (PAGE, PAGE), 0, units + 1, units + 1),
+            pool.open_region(
+                "units",
+                Medium::Device,
+                0,
+                (PAGE, PAGE),
+                0,
+                units + 1,
+                units + 1
+            ),
             UNITS
         );
         pool.open_region("prefill rows", Medium::Device, 1, (8, 8), 1, 2, 3);
@@ -243,7 +255,12 @@ impl Fixture {
     /// the pages from now on, which the fixture's one allocator gives out of the arena's one free
     /// list.
     fn lease(&mut self, queue: QueueId) {
-        let id = self.submit(queue, Request::Lease { arena: u32::from(UNITS) });
+        let id = self.submit(
+            queue,
+            Request::Lease {
+                arena: u32::from(UNITS),
+            },
+        );
         assert_eq!(self.response(id), Some(Completion::Done));
     }
 
@@ -270,7 +287,10 @@ impl Fixture {
                         // The demands of one page set are listed one after another, all in one
                         // arena: the set is placed whole or not at all.
                         let block = demands[d].block;
-                        let size = demands[d..].iter().take_while(|demand| demand.block == block).count();
+                        let size = demands[d..]
+                            .iter()
+                            .take_while(|demand| demand.block == block)
+                            .count();
                         let free = self.free_pages.get_mut(&demands[d].arena).unwrap();
                         let taken: Vec<u64> = free.iter().copied().take(size).collect();
                         if taken.len() == size {
@@ -380,7 +400,10 @@ impl Fixture {
         match self.grow(owner, at + count) {
             Some(Completion::Place { blocks, .. }) => {
                 assert!(blocks.iter().all(|block| block.0 == KV && block.1 >= at));
-                blocks.iter().flat_map(|block| block.2.iter().map(unit_of)).collect()
+                blocks
+                    .iter()
+                    .flat_map(|block| block.2.iter().map(unit_of))
+                    .collect()
             }
             other => panic!("grow responded {other:?}"),
         }

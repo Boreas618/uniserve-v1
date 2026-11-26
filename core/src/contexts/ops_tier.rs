@@ -697,4 +697,3 @@ impl Contexts {
 }
 
 } // verus!
-

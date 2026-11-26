@@ -1260,7 +1260,13 @@ fn a_continuation_clones_the_tail_its_predecessor_kept() {
 
     // Six positions: block 0 full, block 1 holding two.
     let tail = match take(&mut m, Input::KeepTail { request: a }).as_slice() {
-        [Output::TailKept { tokens: 2, published, .. }] => match published.as_slice() {
+        [
+            Output::TailKept {
+                tokens: 2,
+                published,
+                ..
+            },
+        ] => match published.as_slice() {
             [(0, 1, key)] => {
                 assert_eq!(key.form, KeyForm::Tail);
                 key.digest
@@ -1270,7 +1276,11 @@ fn a_continuation_clones_the_tail_its_predecessor_kept() {
         other => panic!("expected TailKept, got {other:?}"),
     };
     assert_ne!(tail, full);
-    assert_eq!(cell(&m, a, 0, 1), Cell::Own, "the tail stays the request's own block");
+    assert_eq!(
+        cell(&m, a, 0, 1),
+        Cell::Own,
+        "the tail stays the request's own block"
+    );
     assert!(matches!(
         take(&mut m, Input::KeepTail { request: a }).as_slice(),
         [Output::TailKept { published, .. }] if published.is_empty()
@@ -1280,7 +1290,14 @@ fn a_continuation_clones_the_tail_its_predecessor_kept() {
     // Its continuation holds its prompt and the token it generated.
     let b = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6, 7]);
     match take(&mut m, Input::Admit { request: b }).as_slice() {
-        [Output::Admitted { prefix, mapped, cloned, .. }] => {
+        [
+            Output::Admitted {
+                prefix,
+                mapped,
+                cloned,
+                ..
+            },
+        ] => {
             assert_eq!(*prefix, 6);
             assert_eq!(mapped, &vec![(0, 0, full)]);
             assert_eq!(cloned, &vec![(0, 1, tail)]);

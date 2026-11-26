@@ -157,7 +157,8 @@ pub fn cache() -> CacheLayout {
         head_dim: 64,
         index_keys: None,
     };
-    let keys = ContextLayout::appended_planes("kv", (0, 0), planes, vec![field("keys"), field("values")]);
+    let keys =
+        ContextLayout::appended_planes("kv", (0, 0), planes, vec![field("keys"), field("values")]);
     #[expect(clippy::expect_used, reason = "a fixture's one context lays out")]
     CacheLayout::new(&[keys], BLOCK_TOKENS, bf16).expect("the fixture's arena")
 }

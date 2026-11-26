@@ -2,22 +2,20 @@
 
 use std::cell::RefCell;
 
+use evoserve::compute::collective;
 use layers::nn::{Embedding, HyperStreams, RmsNorm, SinkhornConfig, sample};
 use layers::ops::{
-    Accept, AcceptArgs, IndexSelect, IndexSelectArgs, KEYS, KvWrite, KvWriteArgs,
-    VALUES, VocabUnpad, VocabUnpadArgs,
+    Accept, AcceptArgs, IndexSelect, IndexSelectArgs, KEYS, KvWrite, KvWriteArgs, VALUES,
+    VocabUnpad, VocabUnpadArgs,
 };
 use layers::prelude::*;
-use evoserve::compute::collective;
 
 use crate::attention::{Attention, Layout, Lent, PLANES, Rope};
 use crate::config::Config;
 use crate::dspark::{Dspark, TARGET_LAYERS};
 use crate::engram::{Engram, Hashing};
 use crate::hyper::{Connection, NormQuant, Spread, Streams};
-use crate::kernels::{
-    DsparkReduceArgmax, DsparkReduceArgmaxArgs, LocalArgmax, LocalArgmaxArgs,
-};
+use crate::kernels::{DsparkReduceArgmax, DsparkReduceArgmaxArgs, LocalArgmax, LocalArgmaxArgs};
 use crate::linear::BlockScaled;
 use crate::moe::Experts;
 
@@ -298,7 +296,12 @@ impl Model for DeepseekV41 {
         let split = mesh.tensor;
         let ranks = split.parts as usize;
         let head_proj = match ranks {
-            1 => BlockScaled::new(weights.at("head"), hidden, config.vocab_size, Parallel::None)?,
+            1 => BlockScaled::new(
+                weights.at("head"),
+                hidden,
+                config.vocab_size,
+                Parallel::None,
+            )?,
             _ if config.vocab_size.is_multiple_of(ranks) => BlockScaled::new(
                 weights.at("head"),
                 hidden,
@@ -446,11 +449,10 @@ impl Model for DeepseekV41 {
         let is_verify = batch.function() == "verify";
         let parents = batch.parents;
         let draws = batch.draws;
-        let drafter_ctx = batch
-            .contexts
-            .drafter
-            .as_mut()
-            .ok_or_else(|| Error::new("DSpark drafter enabled without lent `drafter` context"))?;
+        let drafter_ctx =
+            batch.contexts.drafter.as_mut().ok_or_else(|| {
+                Error::new("DSpark drafter enabled without lent `drafter` context")
+            })?;
         let main_x = dspark.combine_hidden(&captured)?;
         drop(captured);
 

@@ -34,10 +34,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use platform::{Buffer, DevicePtr, Event, EventFlags, PinnedBuffer, Stream};
 use tensor::DType;
 
+use crate::Operand;
 use crate::abi;
 use crate::allocator::ALIGNMENT;
 use crate::kernel::Packages;
-use crate::Operand;
 use crate::{Error, Result, context};
 
 /// The bytes one pair's difference takes: two FP32 numbers, the largest difference and the
@@ -755,7 +755,10 @@ pub fn without_comparison<T>(f: impl FnOnce() -> T) -> T {
         state.uncompared += 1;
         state.comparison.take()
     });
-    struct Restore(Option<Arc<context::Context>>, Option<Arc<dyn std::any::Any + Send + Sync>>);
+    struct Restore(
+        Option<Arc<context::Context>>,
+        Option<Arc<dyn std::any::Any + Send + Sync>>,
+    );
     impl Drop for Restore {
         fn drop(&mut self) {
             if let Some(ctx) = self.0.take() {
@@ -881,7 +884,10 @@ mod tests {
         tally.record_result("op_a", "module", 1, 1024, 0.33);
         tally.record_result("op_b", "module", 1, 1024, 0.001);
         assert_eq!(tally.compared(), (2, 0.33));
-        assert_eq!(tally.finish().expect("finite diffs pass to controller"), (2, 0.33));
+        assert_eq!(
+            tally.finish().expect("finite diffs pass to controller"),
+            (2, 0.33)
+        );
 
         // Non-finite outputs remain a deferred fatal refusal.
         tally.begin(vec!["op_a".into(), "op_b".into()]);
@@ -890,7 +896,10 @@ mod tests {
         let err = tally
             .finish()
             .expect_err("finish must return the deferred non-finite refusal");
-        assert!(err.to_string().contains("op_a"), "unexpected refusal: {err}");
+        assert!(
+            err.to_string().contains("op_a"),
+            "unexpected refusal: {err}"
+        );
 
         // Next paired forward resets refusal.
         tally.begin(vec!["op_a".into()]);

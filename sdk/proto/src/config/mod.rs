@@ -29,6 +29,8 @@ pub use engine::{
     EngineConfig, Layout, ModelConfig, ParallelConfig, SchedulerConfig, SchedulerOptions, Sockets,
     Tuning, World, fraction_effect, worker_groups_effect,
 };
+/// The precision policy a deployment states (`quantization`), which a model package reads too.
+pub use evoserve::options::{PrecisionMode, Quantization, WeightFormat};
 pub use media::{
     ChatConfig, ChatTemplateContentFormat, ChatTemplateSource, ConditionMedia,
     DEFAULT_FIRST_TEXT_CAPACITY, DEFAULT_LATENT_PAGE_BYTES, DEFAULT_TEXT_CAPACITY_STEP,
@@ -43,8 +45,6 @@ pub use serving::{
     STATS_LOG_INTERVAL, STREAM_KEEP_ALIVE, ServerConfig, SpeculativeConfig, VIDEO_JOBS, VideoJobs,
     chunked_body_bytes, dialable, request_buffer_bytes, switched_off, video_body_bytes,
 };
-/// The precision policy a deployment states (`quantization`), which a model package reads too.
-pub use evoserve::options::{PrecisionMode, Quantization, WeightFormat};
 pub use worker_group::{
     DEFAULT_BLOCK, WorkerGroupConfig, WorkerGroupId, WorkerGroupRole, WorkerRank,
 };

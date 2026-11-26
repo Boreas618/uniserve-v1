@@ -15,21 +15,22 @@
 
 use std::num::NonZeroU32;
 
-
-use registry::{Budget as WasmBudget, Objects, Registry as WasmRegistry};
-use tensor::{DType, Tensor};
 use evoserve_core::Machine as _;
 use evoserve_core::connections::{Connections, Input as ConnInput, recorded};
-use evoserve_core::contexts::{ContextDecl, Contexts, Input as CtxInput, Kind, Output as CtxOutput};
+use evoserve_core::contexts::{
+    ContextDecl, Contexts, Input as CtxInput, Kind, Output as CtxOutput,
+};
+use evoserve_core::decision::{Candidates, Pick};
 use evoserve_core::device_storage::{
     DeviceStorage, Done as DsDone, Input as DsInput, Output as DsOutput,
 };
 use evoserve_core::registry::Registry as CoreRegistry;
 use evoserve_core::requests::{Input as ReqInput, Requests, Stop};
-use evoserve_core::decision::{Candidates, Pick};
 use evoserve_core::scheduler::{
     Budget, Executor, ExecutorInput, Input as SchedInput, Output as SchedOutput, Scheduler,
 };
+use registry::{Budget as WasmBudget, Objects, Registry as WasmRegistry};
+use tensor::{DType, Tensor};
 
 /// A scheduler's step decision answered: each batch's group pick with its work, a request pick
 /// and its tokens.
@@ -381,7 +382,11 @@ fn os_independent_core_machines_compose_without_platform_handles() {
     assert!(
         matches!(
             outputs.as_slice(),
-            [DsOutput::Done(DsDone::Claimed { deployment: 1, secret: 7, .. })]
+            [DsOutput::Done(DsDone::Claimed {
+                deployment: 1,
+                secret: 7,
+                ..
+            })]
         ),
         "{outputs:?}"
     );

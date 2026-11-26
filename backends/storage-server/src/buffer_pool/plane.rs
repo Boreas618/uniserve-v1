@@ -22,11 +22,11 @@ use std::io::Write;
 use std::path::Path;
 
 use serde_json::{Value, json};
-use storage::runtime::{Request, Medium};
+use storage::runtime::{Medium, Request};
 
+use super::BufferPool;
 use super::replay::{SessionNames, apply, frames, stated_input};
 use super::trace::{CLOCK, HOLDINGS, Input};
-use super::BufferPool;
 
 /// A block's name: its runs.
 /// Projects `pool`'s snapshot into the JSON entries the data-plane model compares.

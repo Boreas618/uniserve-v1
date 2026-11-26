@@ -16,12 +16,12 @@
 //!     4. Packs `(d0, d1, d2)` into the step's `[rows, 3]` `Proposal`, which the forward
 //!        returns with the target's tokens (`Outputs::propose`).
 
-use layers::nn::{Embedding, RmsNorm};
-use layers::ops::{IndexSelect, IndexSelectArgs, KvWrite, KvWriteArgs};
-use layers::prelude::*;
 use evoserve::checkpoint::Selection;
 use evoserve::compute::{self, Arg, Constant, File, Grid, Source, Value, collective};
 use evoserve::model::Proposal;
+use layers::nn::{Embedding, RmsNorm};
+use layers::ops::{IndexSelect, IndexSelectArgs, KvWrite, KvWriteArgs};
+use layers::prelude::*;
 
 use crate::attention::{Rope, WIN_STRIDE_BF16};
 use crate::config::Config;
@@ -37,8 +37,10 @@ use crate::linear::{BlockScaled, quantize};
 use crate::model::{Head, MARK};
 use crate::moe::Experts;
 
-const DSPARK_PROPOSE_FILES: &[File] =
-    &[evoserve::kernel_file!("dspark_propose.py", "dspark_propose.py")];
+const DSPARK_PROPOSE_FILES: &[File] = &[evoserve::kernel_file!(
+    "dspark_propose.py",
+    "dspark_propose.py"
+)];
 
 const PREPARE_ENTRIES: Source = Source::Triton {
     files: DSPARK_PROPOSE_FILES,

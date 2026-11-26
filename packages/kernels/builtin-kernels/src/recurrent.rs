@@ -13,15 +13,15 @@
 //! zero state, any other from its page's. The programs read every page column as `int64`, a
 //! negative offset ([`context::NO_PAGE`]) naming no page.
 
-use layers::ops::{
-    CausalConv1d, CausalConv1dArgs, GatedDelta, GatedDeltaArgs, GatedDeltaRule, GatedDeltaRuleArgs,
-    GatedRmsNorm, GatedRmsNormArgs, MATRICES, WINDOW, axes::VALUE_KEY,
-};
 use evoserve::compute::{self, Arg, File, Grid, Source, Value};
 use evoserve::context::{self, Field};
 use evoserve::kernel::{Kernel, call};
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, register};
+use layers::ops::{
+    CausalConv1d, CausalConv1dArgs, GatedDelta, GatedDeltaArgs, GatedDeltaRule, GatedDeltaRuleArgs,
+    GatedRmsNorm, GatedRmsNormArgs, MATRICES, WINDOW, axes::VALUE_KEY,
+};
 
 use crate::triton::{F32_ARG, I32_ARG, I32_PTR_UNALIGNED, I64_PTR_UNALIGNED, ptr, ptr_unaligned};
 
@@ -730,8 +730,8 @@ fn chunked_rule(
         // Size stage two's value block so active CTAs cover the device's multiprocessors: by heads
         // alone on long single-sequence steps, and by heads * rows on shorter batched steps.
         let sms = usize::try_from(compute::properties()?.multiprocessors)
-        .unwrap_or(1)
-        .max(1);
+            .unwrap_or(1)
+            .max(1);
         let active_heads = if tokens >= CHUNK * 64 {
             value_heads
         } else {

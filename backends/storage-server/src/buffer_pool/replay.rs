@@ -16,12 +16,12 @@ use std::path::Path;
 use storage::protocol::{Key, Segment};
 use storage::runtime::{Completion, GroupId, Medium, OwnerId, Request, RequestId};
 
+use super::outstanding::Outstanding;
 use super::trace::{
     BORROW, BORROWER_GONE, CLOCK, CLOSE, COMPLETED, COMPLETION, DONE, ENDED, GIVE_BACK, GRANT,
     HOLD, HOLDINGS, IMAGE, Input, LOST, OPEN, PUBLISH, RELEASE_BORROWS, RELEASE_HOLDS, REQUEST,
     REVOKED, ROLL_BACK, START, TICK, Task, WITHDRAW,
 };
-use super::outstanding::Outstanding;
 use super::{BufferPool, ClientId, QueueId, Revoke};
 use evoserve_core::Machine;
 pub(crate) use evoserve_core::buffer_pool::model::{SessionNames, joined, stated_request};
@@ -537,7 +537,6 @@ impl Grants {
         pool.check_grants(&self.memory, &self.segments)
     }
 }
-
 
 fn take_out(ranges: &mut Vec<(u64, u64)>, offset: u64, bytes: u64) -> bool {
     let Some(at) = ranges

@@ -13,10 +13,10 @@
 
 use std::cell::RefCell;
 
+use evoserve::checkpoint::Selection;
 use layers::nn::RmsNorm;
 use layers::ops::{InvFreq, InvFreqArgs};
 use layers::prelude::*;
-use evoserve::checkpoint::Selection;
 
 use crate::config::Config;
 use crate::kernels::{
@@ -754,7 +754,8 @@ impl Indexer {
                         q_count,
                         out: &mut list,
                     })?;
-                    if let (Some(cand), Some(bscores)) = (cand_out.as_mut(), block_scores.as_mut()) {
+                    if let (Some(cand), Some(bscores)) = (cand_out.as_mut(), block_scores.as_mut())
+                    {
                         call::<SelectCandidateBlocks>(SelectCandidateBlocksArgs {
                             scores: &scores,
                             block_scores: bscores,

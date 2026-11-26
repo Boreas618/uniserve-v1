@@ -1,10 +1,10 @@
 //! Token history, top-k, and scatter built-in kernels.
 
-use layers::ops::{IndexPut, IndexPutArgs, TopK, TopKArgs};
 use evoserve::compute::{Arg, Constant, Grid, Source, Value};
 use evoserve::kernel::Kernel;
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, compute, register};
+use layers::ops::{IndexPut, IndexPutArgs, TopK, TopKArgs};
 
 use crate::triton::{I32_ARG, I32_PTR_UNALIGNED, I64_ARG, U32_ARG, ptr_unaligned};
 

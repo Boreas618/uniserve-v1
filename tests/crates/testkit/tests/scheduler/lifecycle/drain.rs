@@ -212,7 +212,10 @@ fn continued(harness: &Harness, id: RequestId, prompt: u32, batches: &[Batch], p
                 && batch.requests.contains(&id)
         })
         .unwrap();
-    assert_eq!(first.function, "decode", "its first call decodes its last token");
+    assert_eq!(
+        first.function, "decode",
+        "its first call decodes its last token"
+    );
     assert_eq!(first.columns.rows.cache_positions, positions);
 }
 
@@ -361,9 +364,9 @@ fn a_transferring_request_lends_its_prompt_and_its_continuation_imports_it() {
             .any(|request| matches!(request, Request::Lend { owner, .. } if owner.0 == lend.owner))
     );
     assert!(
-        !taken
-            .iter()
-            .any(|request| matches!(request, Request::Detach { owner, .. } if owner.0 == lend.owner)),
+        !taken.iter().any(
+            |request| matches!(request, Request::Detach { owner, .. } if owner.0 == lend.owner)
+        ),
         "the lent owner is the lend's"
     );
 
@@ -439,9 +442,17 @@ fn a_drained_request_s_terminal_waits_for_its_commits() {
 
     let replied = harness.drain(Instant::now());
     assert!(!replied_within(&mut harness, &replied, 10));
-    assert!(!drained(harness.events(id).last()), "{:?}", harness.events(id));
+    assert!(
+        !drained(harness.events(id).last()),
+        "{:?}",
+        harness.events(id)
+    );
 
     harness.pool.release();
     assert!(replied_within(&mut harness, &replied, 10));
-    assert!(drained(harness.events(id).last()), "{:?}", harness.events(id));
+    assert!(
+        drained(harness.events(id).last()),
+        "{:?}",
+        harness.events(id)
+    );
 }

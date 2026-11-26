@@ -369,21 +369,22 @@ fn capture(
                 stopped = true;
                 break;
             };
-            let needs_rehearsal = match primary
-                .graphs()
-                .first_uses(bucket, None, &work.kernels, used)
-            {
-                Ok(first) => !first.is_empty(),
-                Err(error) => {
-                    let _ = queue.submit(Job::Captured {
-                        generation,
-                        key: (*runner, bucket.clone()),
-                        result: Err(error),
-                    });
-                    stopped = true;
-                    break;
-                }
-            };
+            let needs_rehearsal =
+                match primary
+                    .graphs()
+                    .first_uses(bucket, None, &work.kernels, used)
+                {
+                    Ok(first) => !first.is_empty(),
+                    Err(error) => {
+                        let _ = queue.submit(Job::Captured {
+                            generation,
+                            key: (*runner, bucket.clone()),
+                            result: Err(error),
+                        });
+                        stopped = true;
+                        break;
+                    }
+                };
             if !*examined || held.is_some() || needs_rehearsal {
                 let result = capture_bucket(
                     device,
@@ -413,8 +414,10 @@ fn capture(
                 if work.cancelled.load(Ordering::Acquire) || buckets.is_empty() {
                     break;
                 }
-                let Some((primary, _)) =
-                    work.instances.get(&runner).or_else(|| instances.get(&runner))
+                let Some((primary, _)) = work
+                    .instances
+                    .get(&runner)
+                    .or_else(|| instances.get(&runner))
                 else {
                     break;
                 };
@@ -430,12 +433,8 @@ fn capture(
                         let Some(bucket) = buckets.get(idx) else {
                             break;
                         };
-                        let result = capture_bucket_recorded(
-                            device,
-                            capturer,
-                            (runner, bucket),
-                            kernels,
-                        );
+                        let result =
+                            capture_bucket_recorded(device, capturer, (runner, bucket), kernels);
                         let is_err = result.is_err();
                         let job = Job::Captured {
                             generation,
@@ -458,40 +457,40 @@ fn capture(
                             Some(d) => format!("capture-{}-w{}", d.0, slot + 1),
                             None => format!("capture-host-w{}", slot + 1),
                         };
-                        let _ = std::thread::Builder::new().name(name).spawn_scoped(
-                            scope,
-                            move || {
-                                let ctx = device.map(platform::PrimaryContext::retain);
-                                let _entered = match &ctx {
-                                    Some(Ok(c)) => c.enter().ok(),
-                                    _ => None,
-                                };
-                                while !cancelled.load(Ordering::Acquire)
-                                    && !failed_ref.load(Ordering::Acquire)
-                                {
-                                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                                    let Some(bucket) = buckets_ref.get(idx) else {
-                                        break;
+                        let _ =
+                            std::thread::Builder::new()
+                                .name(name)
+                                .spawn_scoped(scope, move || {
+                                    let ctx = device.map(platform::PrimaryContext::retain);
+                                    let _entered = match &ctx {
+                                        Some(Ok(c)) => c.enter().ok(),
+                                        _ => None,
                                     };
-                                    let result = capture_bucket_recorded(
-                                        device,
-                                        &*extra,
-                                        (runner, bucket),
-                                        kernels,
-                                    );
-                                    let is_err = result.is_err();
-                                    let job = Job::Captured {
-                                        generation,
-                                        key: (runner, bucket.clone()),
-                                        result,
-                                    };
-                                    if queue.submit(job).is_err() || is_err {
-                                        failed_ref.store(true, Ordering::Release);
-                                        break;
+                                    while !cancelled.load(Ordering::Acquire)
+                                        && !failed_ref.load(Ordering::Acquire)
+                                    {
+                                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                                        let Some(bucket) = buckets_ref.get(idx) else {
+                                            break;
+                                        };
+                                        let result = capture_bucket_recorded(
+                                            device,
+                                            &*extra,
+                                            (runner, bucket),
+                                            kernels,
+                                        );
+                                        let is_err = result.is_err();
+                                        let job = Job::Captured {
+                                            generation,
+                                            key: (runner, bucket.clone()),
+                                            result,
+                                        };
+                                        if queue.submit(job).is_err() || is_err {
+                                            failed_ref.store(true, Ordering::Release);
+                                            break;
+                                        }
                                     }
-                                }
-                            },
-                        );
+                                });
                     }
                     run_worker(&**primary);
                 });

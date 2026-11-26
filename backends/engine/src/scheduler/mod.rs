@@ -413,7 +413,12 @@ impl Scheduler {
         // The pool's number of each region of the layout, by its position there.
         let region_numbers: Vec<u8> = opened.regions.iter().map(|&(number, _)| number).collect();
         let number = |region: u8| {
-            u32::from(region_numbers.get(usize::from(region)).copied().unwrap_or(region))
+            u32::from(
+                region_numbers
+                    .get(usize::from(region))
+                    .copied()
+                    .unwrap_or(region),
+            )
         };
 
         // Each arena's group: the group whose context classes take their pages there.
@@ -559,10 +564,7 @@ type Declared = (Vec<ContextDecl>, Vec<u8>, Vec<u8>, usize);
 /// # Errors
 ///
 /// [`Error::InvalidRequest`] when the appended classes state different block sizes.
-fn declarations(
-    classes: &[runtime::Class],
-    capacity: &Capacity,
-) -> Result<Declared, Error> {
+fn declarations(classes: &[runtime::Class], capacity: &Capacity) -> Result<Declared, Error> {
     let mut decls = Vec::new();
     let mut contexts = Vec::new();
     let mut overwritten = Vec::new();
@@ -780,8 +782,7 @@ impl Scheduler {
             {
                 group.capacity.functions.clone_from(functions);
             }
-            let Some((_, buckets)) = limits.buckets.iter().find(|(id, _)| *id == group.id())
-            else {
+            let Some((_, buckets)) = limits.buckets.iter().find(|(id, _)| *id == group.id()) else {
                 continue;
             };
             if group.capacity.buckets != *buckets {

@@ -14,9 +14,9 @@ mod replay;
 mod scan;
 mod trace;
 
-use sha2::{Digest, Sha256};
 use evoserve::allocator::{Allocator, Arena, Demand, Medium, Move, Page};
 use evoserve_testing::Base;
+use sha2::{Digest, Sha256};
 
 use replay::{Measures, Model, replay};
 use trace::SEEDS;

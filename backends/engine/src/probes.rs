@@ -33,10 +33,10 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use arc_swap::ArcSwap;
+use evoserve::probe::Function;
 use proto::config::Package;
 use registry::{Budget, Closed, Module, Probes, Runtime, Sample};
 use service::lock;
-use evoserve::probe::Function;
 
 /// The most spans waiting for the probe thread: a probe slower than the calls it observes drops
 /// the spans beyond, counted in the log, and never slows the loop.
@@ -128,7 +128,6 @@ pub(crate) fn close_sync(closed: Closed) -> Vec<Sample> {
     }
     rx.recv().unwrap_or_default()
 }
-
 
 /// The probe thread: closes spans, loads the runtime again when the serving generation's
 /// packages change, and publishes what the probes wrote. It holds no runtime until the first

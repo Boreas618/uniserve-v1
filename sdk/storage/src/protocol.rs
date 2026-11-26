@@ -275,10 +275,7 @@ pub enum Request {
     /// Release every tensor the caller's scope retains in the caller's epoch
     /// that `keys` does not list; the copies of listed keys at the locations
     /// `at` lists are retained (every copy when `at` is empty).
-    Retain {
-        keys: Vec<Key>,
-        at: Vec<Location>,
-    },
+    Retain { keys: Vec<Key>, at: Vec<Location> },
     /// Epochs in the head's deployment retain their weights and the exact
     /// `cache_keys` holding completed rollback copies. Their retention of
     /// every other exclusive tensor ends. A tensor no other epoch retains
@@ -349,14 +346,10 @@ pub enum Request {
     },
     /// Make the caller the writer of exclusive tensors it holds in standby,
     /// once their previous writer is out.
-    Promote {
-        keys: Vec<Key>,
-    },
+    Promote { keys: Vec<Key> },
     /// Give up write access: the caller has drained its streams and
     /// unmapped or downgraded its mappings.
-    Release {
-        keys: Vec<Key>,
-    },
+    Release { keys: Vec<Key> },
     /// Every tensor, storage and claim the server holds.
     List,
     /// Serve with `settings` from now on, every one of which the running server takes
@@ -629,10 +622,7 @@ pub enum Request {
     /// the storages; refused, changing nothing, while a unit of it is in a
     /// region (a resize shrinks the regions first), or when the table holds
     /// no such segment.
-    Withdraw {
-        region: String,
-        segment: Segment,
-    },
+    Withdraw { region: String, segment: Segment },
     /// From a worker: part `part` of the host region `region` of its
     /// deployment's buffer pool, `bytes` of every unit, whose memfd the
     /// server creates at the first request (on `numa_node` when given) and
@@ -724,9 +714,7 @@ pub enum Request {
     /// pages held, and may lag what the tiers hold, which costs only reuse. A server that holds
     /// no directory (one that reports to another) knows its own node alone. Responded with
     /// [`Response::Hits`], one entry per chain in order.
-    Hits {
-        chains: Vec<Vec<Key>>,
-    },
+    Hits { chains: Vec<Vec<Key>> },
 }
 
 /// The pages one tier of a node holds, as a node reports them to the cluster directory

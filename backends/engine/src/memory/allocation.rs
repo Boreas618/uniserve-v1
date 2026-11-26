@@ -414,7 +414,6 @@ pub(crate) trait PoolAllocator {
         bytes: usize,
         parts: usize,
     ) -> Result<Vec<platform::Buffer>>;
-
 }
 
 impl PoolAllocator for platform::Allocator {
@@ -432,5 +431,4 @@ impl PoolAllocator for platform::Allocator {
             self, pool, bytes, parts,
         )?)
     }
-
 }

@@ -329,7 +329,12 @@ fn load_stack(checkpoint: &Checkpoint, store: &dyn RetainedWeights) -> Vec<Tenso
 
     let mut tensors = Vec::new();
     for layer in 0..LAYERS {
-        let up = root.pp("model").pp("layers").pp(layer).pp("mlp").pp("up_proj");
+        let up = root
+            .pp("model")
+            .pp("layers")
+            .pp(layer)
+            .pp("mlp")
+            .pp("up_proj");
         tensors.push(up.get((LAYER_ROWS, COLUMNS), "weight").unwrap());
     }
     tensors
@@ -387,7 +392,10 @@ fn an_offloaded_stack_lies_in_host_storage_once_for_every_store_of_it() {
     }
     let held = host_storage(&client);
     assert_eq!(held.0.len(), LAYERS, "{held:?}");
-    assert!(held.1 >= (LAYERS * LAYER_ROWS * COLUMNS * 4) as u64, "{held:?}");
+    assert!(
+        held.1 >= (LAYERS * LAYER_ROWS * COLUMNS * 4) as u64,
+        "{held:?}"
+    );
 
     let second = WeightStore::new(Arc::clone(&client), device).unwrap();
     second.offload(&loads, &Offloaded::Whole).unwrap();
@@ -542,7 +550,8 @@ fn two_epochs_of_one_region_address_the_same_pages() {
         head_dim: 256,
         index_keys: None,
     };
-    let keys = ContextLayout::appended_planes("kv", (0, 0), planes, vec![field("keys"), field("values")]);
+    let keys =
+        ContextLayout::appended_planes("kv", (0, 0), planes, vec![field("keys"), field("values")]);
     let layout = Arc::new(CacheLayout::new(&[keys], 64, DType::BF16).unwrap());
     let granularity = platform::DeviceAllocation::granularity(device).unwrap() as u64;
     let units = 8;

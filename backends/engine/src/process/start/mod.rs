@@ -74,8 +74,8 @@ use storage::QueuePair;
 use storage::runtime::{GroupId, Open, Opened, Segments};
 
 use super::ranks::{
-    Backing, FIRST_GENERATION, Keys, LoadedRank, Meeting, ModelRunner, Place, Placing, Resolved, bind,
-    capacities, group_numbers, layout, load_ranks, open_ranks, served, spawn, standby,
+    Backing, FIRST_GENERATION, Keys, LoadedRank, Meeting, ModelRunner, Place, Placing, Resolved,
+    bind, capacities, group_numbers, layout, load_ranks, open_ranks, served, spawn, standby,
 };
 use super::shapes::{lowered, step_budget};
 use super::{epoch, operations};

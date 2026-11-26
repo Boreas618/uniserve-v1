@@ -12,9 +12,7 @@ use vstd::prelude::*;
 use crate::key::Key;
 use crate::storage::{Cause, Completion, GroupId, Medium, OwnerId, Page, RequestId, Stamps};
 
-use super::util::{
-    bytes32_eq, div_ceil_u64, medium_eq, sat_add_u32,
-};
+use super::util::{bytes32_eq, div_ceil_u64, medium_eq, sat_add_u32};
 use super::{
     BlockId, BufferPool, ClientId, Copy, Deferred, Encoding, Held, Memories, QueueId, Taken,
     Target, Validity,

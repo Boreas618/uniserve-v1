@@ -2650,9 +2650,10 @@ mod tests {
         while stream.recv().await.is_some() {}
         drop(stream);
         drop(client);
-        let commands = commands_until(&engine, |kind| {
-            matches!(kind, wire::command::Kind::Consumed(consumed) if consumed.events == tokens as u64 + 1)
-        });
+        let commands = commands_until(
+            &engine,
+            |kind| matches!(kind, wire::command::Kind::Consumed(consumed) if consumed.events == tokens as u64 + 1),
+        );
         let cancelled = commands
             .iter()
             .position(|kind| matches!(kind, wire::command::Kind::Cancel(_)))

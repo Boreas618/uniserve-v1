@@ -1276,7 +1276,6 @@ fn a_host_copy_on_other_host_parts_is_neither_offered_nor_loaded_nor_restored() 
     ));
 }
 
-
 /// Each region an admission states takes a number of its own, a region stated with no unit yet
 /// (a KV region stated before its memory exists) among them; a region's number goes to a new
 /// region only once the region closed with the last session that named it, and a closed region

@@ -424,7 +424,10 @@ fn a_refused_commit_fails_its_request_with_the_cause() {
     else {
         panic!("{events:?}");
     };
-    assert!(message.contains("commit") && message.contains("Owner"), "{message}");
+    assert!(
+        message.contains("commit") && message.contains("Owner"),
+        "{message}"
+    );
 
     refusing.store(false, Ordering::Relaxed);
     let next = harness.submit(token(2, 9, 4));

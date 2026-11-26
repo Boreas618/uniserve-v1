@@ -1,11 +1,11 @@
 //! The model: open, declare, next, forward.
 
-use layers::quantization::Quantization;
 use layers::nn::{
     Embedding, GatedDeltaNet, Head, Linear, Mlp, Moe, Rotary, Routing, SparseMoe, sample,
     token_history,
 };
 use layers::prelude::*;
+use layers::quantization::Quantization;
 
 use crate::attention::Attention;
 use crate::config::{Config, LayerType, TextConfig};
@@ -93,14 +93,16 @@ impl DecoderLayer {
         Ok(Self {
             ple,
             attn_hyper_connection: HyperConnection::new(
-                weights.at("attn_hyper_connection"), quantization,
+                weights.at("attn_hyper_connection"),
+                quantization,
                 shape,
                 eps,
                 true,
             )?,
             mixer,
             mlp_hyper_connection: HyperConnection::new(
-                weights.at("mlp_hyper_connection"), quantization,
+                weights.at("mlp_hyper_connection"),
+                quantization,
                 shape,
                 eps,
                 true,
@@ -243,19 +245,22 @@ fn sparse_moe(
     Ok(SparseMoe::new(
         Moe::new(stacks, routing, &held, mesh)?,
         Linear::new(
-            weights.at("gate"), quantization,
+            weights.at("gate"),
+            quantization,
             config.hidden_size,
             experts,
             Parallel::None,
         )?,
         Mlp::new(
-            weights.at("shared_expert"), quantization,
+            weights.at("shared_expert"),
+            quantization,
             config.hidden_size,
             config.shared_expert_intermediate_size,
             shared,
         )?,
         Linear::new(
-            weights.at("shared_expert_gate"), quantization,
+            weights.at("shared_expert_gate"),
+            quantization,
             config.hidden_size,
             1,
             Parallel::None,
@@ -430,7 +435,8 @@ impl Model for Qwen4Exp {
 
         Ok(Self {
             hyper_connection_mixer: HyperConnection::new(
-                weights.at("hyper_connection_mixer"), quantization,
+                weights.at("hyper_connection_mixer"),
+                quantization,
                 (text.hidden_size, text.hc_count, text.hc_lowrank),
                 text.rms_norm_eps,
                 false,

@@ -289,7 +289,11 @@ fn a_borrow_holds_the_lent_blocks_until_its_peer_releases_them() {
     assert_eq!(
         blocks,
         [
-            (KV, 0, vec![(region.clone(), u64::from(lent[0]) * PAGE, PAGE)]),
+            (
+                KV,
+                0,
+                vec![(region.clone(), u64::from(lent[0]) * PAGE, PAGE)]
+            ),
             (KV, 1, vec![(region, u64::from(lent[1]) * PAGE, PAGE)])
         ]
     );
@@ -497,7 +501,7 @@ fn imports_across_two_replicas_that_wait_on_each_other_s_lends_end_with_the_leas
         };
         assert!(matches!(
             asked(&mut fixture, queue, attach(1)),
-            Some(Completion::Attached {.. })
+            Some(Completion::Attached { .. })
         ));
         let grow = Request::Grow {
             group: GroupId(0),
@@ -516,7 +520,7 @@ fn imports_across_two_replicas_that_wait_on_each_other_s_lends_end_with_the_leas
         assert_eq!(asked(&mut fixture, queue, lend), Some(Completion::Done));
         assert!(matches!(
             asked(&mut fixture, queue, attach(2)),
-            Some(Completion::Attached {.. })
+            Some(Completion::Attached { .. })
         ));
     }
 
@@ -585,9 +589,7 @@ fn a_prefetch_brings_the_leading_keys_into_the_host_tier_by_its_deadline() {
     fixture.pool.tick(50);
     assert_eq!(
         fixture.response(id),
-        Some(Completion::Prefetched {
-            found: 1
-        })
+        Some(Completion::Prefetched { found: 1 })
     );
     assert_eq!(drain_stopped(&mut fixture.pool), [(QUEUE, id)]);
     assert_eq!(fixture.free(HOST), 0);
@@ -605,9 +607,7 @@ fn a_prefetch_brings_the_leading_keys_into_the_host_tier_by_its_deadline() {
     };
     assert_eq!(
         fixture.ask(again),
-        Some(Completion::Prefetched {
-            found: 1
-        })
+        Some(Completion::Prefetched { found: 1 })
     );
 }
 
@@ -635,9 +635,7 @@ fn a_prefetch_whose_remote_get_failed_caches_nothing_and_frees_its_unit() {
 
     assert_eq!(
         fixture.response(id),
-        Some(Completion::Prefetched {
-            found: 1
-        })
+        Some(Completion::Prefetched { found: 1 })
     );
     assert_eq!(fixture.listing(), [(key(1), KV, 64, 0b010, 0, 0b11)]);
     assert_eq!(fixture.free(HOST), 1);
@@ -651,7 +649,7 @@ fn tasks_past_their_deadlines_at_one_tick_are_responded_to_in_the_order_of_their
     // keep them in, so a replay of its inputs produces the same completions.
     let mut fixture = Fixture::with_host_units(8);
     let ids: Vec<RequestId> = (0..8u64)
-.map(|index| {
+        .map(|index| {
             fixture.submit(
                 QUEUE,
                 Request::Prefetch {
@@ -663,30 +661,25 @@ fn tasks_past_their_deadlines_at_one_tick_are_responded_to_in_the_order_of_their
                 },
             )
         })
-.collect();
+        .collect();
     assert_eq!(drain_started(&mut fixture.pool).len(), 8);
 
     fixture.pool.tick(100);
     fixture.checked();
     let responded: Vec<RequestId> = fixture
-.drain_completions()
-.into_iter()
-.map(|(_, request, completion)| {
-            assert_eq!(
-                completion,
-                Completion::Prefetched {
-                    found: 0
-                }
-            );
+        .drain_completions()
+        .into_iter()
+        .map(|(_, request, completion)| {
+            assert_eq!(completion, Completion::Prefetched { found: 0 });
             request
         })
-.collect();
+        .collect();
     let by_deadline: Vec<RequestId> = ids.iter().rev().copied().collect();
     assert_eq!(responded, by_deadline);
     let stopped: Vec<RequestId> = drain_stopped(&mut fixture.pool)
-.into_iter()
-.map(|(_, request)| request)
-.collect();
+        .into_iter()
+        .map(|(_, request)| request)
+        .collect();
     assert_eq!(stopped, by_deadline);
 }
 

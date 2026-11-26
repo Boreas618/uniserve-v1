@@ -26,8 +26,8 @@ use vstd::prelude::*;
 
 use crate::storage::{Cause, Completion, Lender, OwnerId, Page, RequestId, Stamps, TransportCode};
 
-use super::util::{clone_lender, sat_add_u32, sat_add_u64, str_eq};
 use super::pages::{Continuation, Effect};
+use super::util::{clone_lender, sat_add_u32, sat_add_u64, str_eq};
 use super::{
     BlockId, BufferPool, ClientId, Copy, Deadline, Deferred, Held, QueueId, Taken, Target, Validity,
 };

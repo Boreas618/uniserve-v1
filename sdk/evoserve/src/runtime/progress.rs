@@ -580,8 +580,16 @@ impl Op for Accept {
     }
 
     fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<AcceptArgs<'a>> {
-        let [chosen, ids, parents, offsets, rates, draws, commit, committed] =
-            listed(Self::NAME, arguments)?;
+        let [
+            chosen,
+            ids,
+            parents,
+            offsets,
+            rates,
+            draws,
+            commit,
+            committed,
+        ] = listed(Self::NAME, arguments)?;
         Ok(AcceptArgs {
             chosen: chosen.read()?,
             ids: ids.read()?,

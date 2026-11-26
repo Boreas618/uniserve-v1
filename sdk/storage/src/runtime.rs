@@ -157,7 +157,10 @@ mod tests {
             Request::Grow {
                 group: GroupId(1),
                 stamp: 12,
-                items: vec![(OwnerId(1), vec![(0, 8192), (1, 8192)]), (OwnerId(2), vec![(0, 64)])],
+                items: vec![
+                    (OwnerId(1), vec![(0, 8192), (1, 8192)]),
+                    (OwnerId(2), vec![(0, 64)]),
+                ],
             },
             Request::Answer {
                 question: 3,

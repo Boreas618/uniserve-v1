@@ -504,9 +504,7 @@ pub(crate) fn load_with_format(
         Some(vocabulary) => vocabulary,
         None if placed_in_blocks => 0,
         None => {
-            return Err(refused(
-                "its forward computes no logits over a vocabulary",
-            ));
+            return Err(refused("its forward computes no logits over a vocabulary"));
         }
     };
     let backings = layout(&summary.paged, &summary.rows, &contexts)?;
@@ -1430,14 +1428,13 @@ impl PackageModel {
     pub fn compute_logits(&self, hidden: &Tensor) -> nn::Result<Tensor> {
         self.guarded(|model, loaded| {
             let handle = loaded.model;
-            let lent = lock(&loaded.host)
-                .prepare_logits(
-                    loaded
-                        .registry
-                        .objects_for(MODEL, &model.architecture)
-                        .handles_mut(),
-                    hidden,
-                );
+            let lent = lock(&loaded.host).prepare_logits(
+                loaded
+                    .registry
+                    .objects_for(MODEL, &model.architecture)
+                    .handles_mut(),
+                hidden,
+            );
 
             let computed: Result<u32, _> =
                 loaded

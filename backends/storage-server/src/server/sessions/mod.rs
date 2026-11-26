@@ -468,7 +468,11 @@ impl Sessions {
     /// # Errors
     ///
     /// The first page that covers no whole units.
-    pub(super) fn runs(&self, deployment: &str, pages: &[NamedPage]) -> Result<Vec<NamedRun>, String> {
+    pub(super) fn runs(
+        &self,
+        deployment: &str,
+        pages: &[NamedPage],
+    ) -> Result<Vec<NamedRun>, String> {
         pages
             .iter()
             .map(|page| self.units(deployment, page))

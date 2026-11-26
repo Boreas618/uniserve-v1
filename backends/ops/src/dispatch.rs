@@ -388,11 +388,7 @@ type NamedCall = (Named, Vec<(String, Value)>);
 
 /// Records what `key`, the key of a source a package names, stands for: the compile request of
 /// the files' texts, and the source by name with its constants.
-pub(crate) fn remember_named(
-    key: &Key,
-    request: compile::Request,
-    named: NamedCall,
-) {
+pub(crate) fn remember_named(key: &Key, request: compile::Request, named: NamedCall) {
     REQUESTS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

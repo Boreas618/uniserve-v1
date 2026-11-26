@@ -1270,7 +1270,9 @@ pub(crate) fn shadow(
                 bound.as_secs()
             )));
         }
-        std::thread::sleep(Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())));
+        std::thread::sleep(
+            Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
 }
 

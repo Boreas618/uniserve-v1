@@ -205,8 +205,8 @@ pub use self::sequences::Sequences;
 use crate::memory::tables::BlockTables;
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::{Graph, Launches};
-use crate::runner::{GraphOptions, Runner};
 use crate::runner::step::Scratch;
+use crate::runner::{GraphOptions, Runner};
 
 use self::capture::{Capturer, Key, Readiness};
 

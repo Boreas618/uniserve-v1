@@ -44,24 +44,23 @@ use vstd::prelude::*;
 use crate::collections::{DenseMap, FifoQueue};
 use crate::key::Key;
 use crate::storage::{
-    Cause, Completion, GroupId, Groups, Medium, OwnerId, Page, Request, RequestId, Segments,
-    Stamps,
+    Cause, Completion, GroupId, Groups, Medium, OwnerId, Page, Request, RequestId, Segments, Stamps,
 };
 
-pub use image::FORMATS;
-pub use lends::{ImportWork, LentBlocks, NamedPage, REVOKING, Revoke, Revoked};
 /// A kind of block, as a session states it in its layout; the pool keeps
 /// its host region by the pool's number of that region.
 pub use crate::storage::Class;
+pub use image::FORMATS;
+pub use lends::{ImportWork, LentBlocks, NamedPage, REVOKING, Revoke, Revoked};
 
 use arena::Arenas;
-use pages::{Paged, Placing};
-use region::{Region, Run};
-use util::{Queue, clone_stamps, clone_vec_usize, group_bit, sat_add_u32};
-#[cfg(verus_keep_ghost)]
-use util::ranges_wf;
 #[cfg(verus_keep_ghost)]
 use image::{blocks_state, regions_state, same_state};
+use pages::{Paged, Placing};
+use region::{Region, Run};
+#[cfg(verus_keep_ghost)]
+use util::ranges_wf;
+use util::{Queue, clone_stamps, clone_vec_usize, group_bit, sat_add_u32};
 
 verus! {
 

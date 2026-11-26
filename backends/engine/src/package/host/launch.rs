@@ -2063,7 +2063,11 @@ impl RequestStoreObject for RequestStoreService {
 
     fn media(&self, request: u64) -> Option<evoserve::request::Media> {
         let host = lock(&self.0);
-        host.requests.get(request as usize)?.media.as_deref().cloned()
+        host.requests
+            .get(request as usize)?
+            .media
+            .as_deref()
+            .cloned()
     }
 }
 

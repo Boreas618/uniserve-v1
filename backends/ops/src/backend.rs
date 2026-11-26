@@ -931,7 +931,10 @@ impl CudaStorage {
     ) -> Result<Self> {
         let lhs = self.operand(lhs_layout)?;
         let rhs = Self::of(rhs)?.operand(rhs_layout)?;
-        let (storage, out) = output(lhs_layout.shape(), crate::elementwise::output(function, self.dtype()))?;
+        let (storage, out) = output(
+            lhs_layout.shape(),
+            crate::elementwise::output(function, self.dtype()),
+        )?;
 
         if out.numel() > 0 {
             call::<ElementwiseBinary>(BinaryArgs {
@@ -979,7 +982,10 @@ impl CudaStorage {
         }
 
         let x = self.operand(layout)?;
-        let (storage, out) = output(&Shape::from_dims(&dims), reduce::output(function, self.dtype()))?;
+        let (storage, out) = output(
+            &Shape::from_dims(&dims),
+            reduce::output(function, self.dtype()),
+        )?;
 
         // A sum over an axis of no element still has outputs to write, which are zero.
         if out.numel() > 0 {
@@ -1316,27 +1322,15 @@ impl BackendStorage for CudaStorage {
         mul: f64,
         add: f64,
     ) -> tensor::Result<Box<dyn BackendStorage>> {
-        Ok(Box::new(self.map(
-            Unary::Affine,
-            [mul, add],
-            layout,
-        )?))
+        Ok(Box::new(self.map(Unary::Affine, [mul, add], layout)?))
     }
 
     fn powf(&self, layout: &Layout, exponent: f64) -> tensor::Result<Box<dyn BackendStorage>> {
-        Ok(Box::new(self.map(
-            Unary::Powf,
-            [exponent, 0.0],
-            layout,
-        )?))
+        Ok(Box::new(self.map(Unary::Powf, [exponent, 0.0], layout)?))
     }
 
     fn elu(&self, layout: &Layout, alpha: f64) -> tensor::Result<Box<dyn BackendStorage>> {
-        Ok(Box::new(self.map(
-            Unary::Elu,
-            [alpha, 0.0],
-            layout,
-        )?))
+        Ok(Box::new(self.map(Unary::Elu, [alpha, 0.0], layout)?))
     }
 
     fn unary(&self, op: UnaryOp, layout: &Layout) -> tensor::Result<Box<dyn BackendStorage>> {
@@ -1522,13 +1516,7 @@ impl BackendStorage for CudaStorage {
             let source = Self::of(src)?.operand(src_layout)?;
             let indices = Self::of(ids)?.along(ids_layout, src_layout.dims(), dim)?;
 
-            Self::scatter(
-                Indexing::ScatterAdd,
-                source,
-                indices,
-                destination,
-                dim,
-            )?;
+            Self::scatter(Indexing::ScatterAdd, source, indices, destination, dim)?;
         }
         Ok(Box::new(result))
     }

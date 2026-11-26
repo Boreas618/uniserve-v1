@@ -120,7 +120,10 @@ fn a_media_request_comes_back_from_its_message_unchanged() {
         },
     });
     assert_eq!(request.conditions(), 0);
-    assert_eq!(Request::decode_wire(&request.encode_wire()).unwrap(), request);
+    assert_eq!(
+        Request::decode_wire(&request.encode_wire()).unwrap(),
+        request
+    );
 }
 
 #[test]

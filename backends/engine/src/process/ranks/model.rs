@@ -470,7 +470,10 @@ impl ModelRunner {
                 evoserve::mesh::DeviceMesh::WHOLE,
                 super::blocks::unread(declared, &self.engine_config().parallel.worker_groups)?,
             ),
-            None => (crate::package::mesh(&split, self.union.is_some()), Vec::new()),
+            None => (
+                crate::package::mesh(&split, self.union.is_some()),
+                Vec::new(),
+            ),
         };
         // The deployment's module and the built-in packages' module of the configuration's
         // generation, which the model's registries layer one over the other.

@@ -1369,7 +1369,6 @@ impl TensorHost {
     }
 }
 
-
 /// The rank's place in the model's block `block`, which `blocks` binds for a model placed by its
 /// blocks (`Checkpoint::mesh`).
 ///

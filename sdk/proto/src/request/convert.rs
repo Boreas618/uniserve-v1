@@ -243,16 +243,16 @@ impl From<&Condition> for wire::MediaCondition {
             Role::LastFrame => wire::ConditionRole::LastFrame,
         };
         let decode = match &condition.decode {
-            Decode::Image { resized, crop } => wire::media_condition::Decode::Image(
-                wire::ImageDecode {
+            Decode::Image { resized, crop } => {
+                wire::media_condition::Decode::Image(wire::ImageDecode {
                     resized_width: resized.0,
                     resized_height: resized.1,
                     crop_left: crop.0,
                     crop_top: crop.1,
                     crop_width: crop.2,
                     crop_height: crop.3,
-                },
-            ),
+                })
+            }
             Decode::Video {
                 fps,
                 width,
@@ -277,12 +277,15 @@ impl From<&Condition> for wire::MediaCondition {
             width: condition.width,
             audio_samples: condition.audio_samples,
             decode: Some(decode),
-            vision: condition.vision.as_ref().map(|vision| wire::ConditionVision {
-                grid: vision.grid.to_vec(),
-                width: vision.width,
-                height: vision.height,
-                frames: vision.frames.clone(),
-            }),
+            vision: condition
+                .vision
+                .as_ref()
+                .map(|vision| wire::ConditionVision {
+                    grid: vision.grid.to_vec(),
+                    width: vision.width,
+                    height: vision.height,
+                    frames: vision.frames.clone(),
+                }),
         }
     }
 }

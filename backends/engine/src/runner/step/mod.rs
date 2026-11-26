@@ -642,9 +642,7 @@ impl Lander {
     /// as the rare case it is, when the thread has stopped.
     fn watch(&self, landing: Landing) -> std::result::Result<(), Box<Landing>> {
         match &self.steps {
-            Some(steps) => steps
-                .send(landing)
-                .map_err(|returned| Box::new(returned.0)),
+            Some(steps) => steps.send(landing).map_err(|returned| Box::new(returned.0)),
             None => Err(Box::new(landing)),
         }
     }

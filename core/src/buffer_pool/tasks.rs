@@ -14,9 +14,7 @@ use vstd::prelude::*;
 use crate::key::Key;
 use crate::storage::{Cause, Completion, GroupId, OwnerId, RequestId, Stamps};
 
-use super::util::{
-    clone_vec_u8, contains_u8, div_ceil_u64, sat_add_u64, sort_deadline_tasks,
-};
+use super::util::{clone_vec_u8, contains_u8, div_ceil_u64, sat_add_u64, sort_deadline_tasks};
 use super::{
     BlockId, BufferPool, ClientId, Copy, Deadline, Deferred, Encoding, Held, Memories, QueueId,
     Taken, Target, Validity,

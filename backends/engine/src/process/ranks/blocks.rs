@@ -866,7 +866,10 @@ mod tests {
         // Every block on the device keeps nothing in host storage.
         groups[0].blocks.get_mut("transformer").unwrap().weights = BlockWeights::Device;
         let placed = place(&declared, &groups[0], 0).unwrap();
-        assert_eq!(offloaded(Some(&declared), &groups[0], &placed).unwrap(), None);
+        assert_eq!(
+            offloaded(Some(&declared), &groups[0], &placed).unwrap(),
+            None
+        );
 
         // The model block of a text model, and the whole model on one rank.
         let whole = parse(
