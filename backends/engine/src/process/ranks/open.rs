@@ -20,6 +20,7 @@ use crate::memory::buffers::BufferMemory;
 use crate::memory::client::{StorageClient, unit_runs};
 use crate::memory::encoders;
 use crate::memory::graph_pool::GraphPool;
+use crate::memory::host_pages::HostParts;
 use crate::memory::pool::{CacheRegions, KvCacheMemory, Placement};
 use crate::memory::tables::BlockTables;
 use crate::process::binding::{self, Served};
@@ -89,18 +90,20 @@ pub(crate) fn open_ranks(
     }
 
     // The client of the process's first rank that encodes images, through which every rank that
-    // does maps the one part of the host region of encoder outputs the process copies with.
+    // does maps the one part of the host region of encoder outputs the process copies with: the
+    // first rank to reach it maps and registers it, and the others take that mapping.
     let holder = ranks
         .iter()
         .find(|rank| matches!(&rank.loaded, Loaded::Text(text) if text.has_content))
         .and_then(|rank| rank.client.clone());
+    let mapped = HostParts::default();
     let session = (layout, opened);
 
     let opened: Vec<Segments> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(ranks.len());
         for (index, (rank, region)) in ranks.iter_mut().zip(&regions).enumerate() {
             let region = region.as_ref().map(|(_, kv)| *kv);
-            let holder = holder.as_ref();
+            let holder = (&mapped, holder.as_ref());
             let handle = std::thread::Builder::new()
                 .name(format!("rank-open-{index}"))
                 .spawn_scoped(scope, move || open_rank(rank, region, session, holder))
@@ -141,14 +144,15 @@ pub(crate) fn open_ranks(
 /// the region's numbering, which is its own division's count unless an earlier epoch of the
 /// layout numbered the region otherwise. A rank that maps no region (`None`, a dedicated expert
 /// rank's) holds a cache of the fewest units a runner is built over, whose planes are not split.
-/// A rank that encodes images maps the part of the host region of encoder outputs through
-/// `holder` ([`encoder_memory`]). Returns the segments it created of its KV region, as
+/// A rank that encodes images takes the part of the host region of encoder outputs from the
+/// process's mappings of `holder`, mapped through its client when no rank of the process mapped
+/// it before ([`encoder_memory`]). Returns the segments it created of its KV region, as
 /// `(segment, first unit, units)`.
 fn open_rank(
     rank: &mut LoadedRank,
     region: Option<(u32, &Segments)>,
     (session, opened): (&Open, &Opened),
-    holder: Option<&Arc<StorageClient>>,
+    (mapped, holder): (&HostParts, Option<&Arc<StorageClient>>),
 ) -> Result<Segments> {
     let device = rank.device()?;
     let began = std::time::Instant::now();
@@ -383,7 +387,7 @@ fn open_rank(
                 (session, opened),
                 group,
                 (class, slots),
-                Some((&mut pool, holder.as_ref())),
+                Some((&mut pool, (mapped, holder.as_ref()))),
             )?;
             Some(Arc::new(memory))
         }
@@ -479,11 +483,11 @@ fn media_runner(
 /// over the group's region of encoder outputs, the same units on every rank of the group, and
 /// the group's slot rows of `slots` slots, which hold no trajectory, by the response's numbers;
 /// with the one part of the host region of encoder outputs its process copies with. On a device
-/// (`Some` allocator) it is taken from the allocator's resident pool and maps that part through
-/// the client given beside it, the client of the process's first rank that encodes images, so
-/// every rank of the process maps the one part that rank's index names, and an output one group
-/// stored is where every group of the process loads it; otherwise it holds no device and states
-/// the part.
+/// (`Some` allocator) it is taken from the allocator's resident pool and takes that part from the
+/// process's mappings given beside it, mapped through the client of the process's first rank
+/// that encodes images by the first rank to reach it, so every rank of the process copies with
+/// the one mapping of the part, and an output one group stored is where every group of the
+/// process loads it; otherwise it holds no device and states the part.
 ///
 /// # Errors
 ///
@@ -496,7 +500,7 @@ fn encoder_memory(
     (class, slots): (u8, u32),
     device: Option<(
         &mut dyn crate::memory::allocation::PoolAllocator,
-        &StorageClient,
+        (&HostParts, &StorageClient),
     )>,
 ) -> Result<BufferMemory> {
     let number = |index: u8| -> Result<u8> {
@@ -582,8 +586,14 @@ pub(crate) fn bind(
         let Loaded::Text(text) = &rank.loaded;
         text.has_content
     });
-    // Register each rank's host KV parts in parallel across GPUs (each rank calls
-    // `cuMemHostRegister_v2` on its own device context, avoiding N× serial host-pinning latency).
+    // Each rank takes its parts of the host KV regions on a thread of its own, so parts of other
+    // indices or regions are mapped and registered at the same time. A part several ranks of the
+    // process copy with (ranks of one index in several groups, as every one-rank group of a
+    // data-parallel deployment copies with part 0) is mapped and registered once, by the first
+    // rank to reach it, and the others wait for that mapping and share it: the registration is
+    // portable, page-locked for every device's context of the process, where a mapping of each
+    // rank's own would register the part once per rank that shares it.
+    let mapped = HostParts::default();
     let mut host_tasks = Vec::with_capacity(ranks.len());
     for rank in ranks.iter() {
         let task = (|| -> Result<Option<_>> {
@@ -624,6 +634,7 @@ pub(crate) fn bind(
         let handles: Vec<_> = host_tasks
             .into_iter()
             .map(|task| {
+                let mapped = &mapped;
                 scope.spawn(move || -> Result<Vec<Place>> {
                     let Some((client, cache, device, host, part, names)) = task else {
                         return Ok(Vec::new());
@@ -635,15 +646,15 @@ pub(crate) fn bind(
                     let stream = Stream::new(device)
                         .with_context(|| format!("creating device {}'s copy stream", device.0))?;
                     service::lock(&cache)
-                        .map_host_parts(&client, (&name_refs, part), stream)
+                        .map_host_parts((mapped, &client), (&name_refs, part), stream)
                         .context("mapping the rank's parts of the host KV regions")?;
-                    let mut mapped: Vec<Place> = Vec::new();
+                    let mut placed: Vec<Place> = Vec::new();
                     for (name, _) in names.into_iter().flatten() {
-                        if !mapped.iter().any(|(held, ..)| *held == name) {
-                            mapped.push((name, host.clone(), part, Vec::new(), None));
+                        if !placed.iter().any(|(held, ..)| *held == name) {
+                            placed.push((name, host.clone(), part, Vec::new(), None));
                         }
                     }
-                    Ok(mapped)
+                    Ok(placed)
                 })
             })
             .collect();
