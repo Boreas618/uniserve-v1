@@ -67,7 +67,9 @@ Sorted(S) ==
                 LET m == CHOOSE x \in st.rem : \A y \in st.rem : x <= y
                 IN [seq |-> Append(st.seq, m), rem |-> st.rem \ {m}]).seq
 
-Range(s) == {s[i] : i \in DOMAIN s}
+\* The elements of a sequence as a set (`ToSet` of the community module `SequencesExt`; the
+\* standard `Functions` module's `Range`, which the proofs extend, is the same set).
+ToSet(s) == {s[i] : i \in DOMAIN s}
 
 \* The first index of `s` whose element satisfies `P`, 0 when none does.
 FirstIndex(s, P(_)) == IF \E i \in DOMAIN s : P(s[i])
@@ -199,7 +201,7 @@ GrowsAcross(u, t) == ~\E i \in DOMAIN u.nodes : SharesRegions(u.nodes[i], t, u.t
 \* of `hosts`, once per world, in the order the engines are listed.
 Heads(engines, hosts, acc) ==
     Fold(engines, acc, LAMBDA a, e :
-           IF e.host \in hosts /\ e.head \notin Range(a) THEN Append(a, e.head) ELSE a)
+           IF e.host \in hosts /\ e.head \notin ToSet(a) THEN Append(a, e.head) ELSE a)
 
 GrowHeads(w, heads, engines) ==
     Fold(heads, w, LAMBDA x, h :
@@ -805,7 +807,7 @@ Hello(w, host, launch, build) ==
 KeepWeights(w, i) ==
     LET u == U(w)
         n == u.nodes[i]
-        shared == \E b \in Range(BystandersOf(u, n.epoch)) : b.host = n.host
+        shared == \E b \in ToSet(BystandersOf(u, n.epoch)) : b.host = n.host
         exited == u.prevExited \cup {i}
         all == \A m \in DOMAIN u.nodes : u.nodes[m].epoch = n.epoch /\ u.nodes[m].host = n.host => m \in exited
         asked == \E k \in u.weightsKept : u.nodes[k].host = n.host
@@ -1059,7 +1061,7 @@ ApplyUpdate(w, input) ==
 (***************************************************************************)
 Retains(w, ticket) ==
     w.d.retention.on /\ (\/ \E i \in DOMAIN w.d.retention.stopping : w.d.retention.stopping[i].ticket = ticket
-                         \/ ticket \in Range(w.d.retention.keeping))
+                         \/ ticket \in ToSet(w.d.retention.keeping))
 
 Retained(w, kept) == Send([w EXCEPT !.d.retention = NoRetention], [k |-> "retained", kept |-> kept])
 

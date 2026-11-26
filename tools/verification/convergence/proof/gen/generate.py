@@ -21,7 +21,8 @@ lemmas. `P` is a constant of `Convergence`, so a step-local `P` is renamed
     generate.py [route|rollback]...      (default: every pass)
 
 Run it after any change to `UpdaterTypeInvariant.tla` or to the inputs here,
-then parse the modules (scripts/sany.sh) before proving them
+then parse the modules (tools/verification/scripts/sany.sh convergence
+RouteInvariant RollbackInvariant) before proving them
 (scripts/prove-capped.sh).
 """
 

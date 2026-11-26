@@ -294,7 +294,7 @@ TakeEnd ==
 \* reaped already, which may be fewer than have ended.
 RetainWeights ==
     /\ Retention.engines # << >> /\ [k |-> "retain", launch |-> 0] \notin issued /\ ~d.active
-    /\ \E reaped \in SUBSET {l \in Range(Retention.engines) : eng[l].life \in {"stopped", "exited"}} :
+    /\ \E reaped \in SUBSET {l \in ToSet(Retention.engines) : eng[l].life \in {"stopped", "exited"}} :
           DaemonActs([k |-> "retain", engines |-> Retention.engines, reaped |-> reaped,
                       epochs |-> Retention.epochs, hosts |-> Retention.hosts], exits)
     /\ issued' = issued \cup {[k |-> "retain", launch |-> 0]}

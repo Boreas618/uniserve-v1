@@ -396,17 +396,17 @@ LEMMA DeliverOneRouted ==
 LEMMA DeliverRouted ==
   ASSUME NEW env, NEW s0, RoutedEnv(env, s0), NEW out, IsSeq(out), \A i \in 1..Len(out) : OutOK(out[i])
   PROVE  RoutedEnv(Deliver(env, out), s0)
-  <1> DEFINE P(x) == RoutedEnv(x, s0)
-  <1>1. \A acc : \A i \in 1..Len(out) : P(acc) => P(DeliverOne(acc, out[i]))
-    BY DeliverOneRouted DEF P
-  <1>2. P(Fold(out, env, DeliverOne))
-    <2>1. P(env)
-      BY DEF P
-    <2> HIDE DEF P
+  <1> DEFINE EnvRouted(x) == RoutedEnv(x, s0)
+  <1>1. \A acc : \A i \in 1..Len(out) : EnvRouted(acc) => EnvRouted(DeliverOne(acc, out[i]))
+    BY DeliverOneRouted DEF EnvRouted
+  <1>2. EnvRouted(Fold(out, env, DeliverOne))
+    <2>1. EnvRouted(env)
+      BY DEF EnvRouted
+    <2> HIDE DEF EnvRouted
     <2> QED
       BY ONLY <1>1, <2>1, IsSeq(out), FoldInv, IsaM("blast")
   <1> QED
-    BY <1>2 DEF Deliver, P
+    BY <1>2 DEF Deliver, EnvRouted
 
 (* A step of the daemon on an input its state and queues make true.        *)
 LEMMA DaemonStep ==

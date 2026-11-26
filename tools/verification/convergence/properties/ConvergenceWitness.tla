@@ -39,7 +39,7 @@ NoRetained == TRUE \notin retained
 \* A stop of unknown end leaves the storage of the engine it stopped held: the engine runs on
 \* and its epoch still owns its pages after the retention or the update that stopped it ended.
 NoHeldStorage ==
-    ~\E l \in Range(Retention.engines) \cup Undeliverable :
+    ~\E l \in ToSet(Retention.engines) \cup Undeliverable :
         /\ Alive(l)
         /\ (FALSE \in retained \/ Ends("committed"))
         /\ \E h \in DOMAIN pages : \E k \in DOMAIN pages[h] : Info[l].epoch \in pages[h][k].owners
