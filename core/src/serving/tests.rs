@@ -298,10 +298,12 @@ fn a_refused_answer_leaves_no_effect() {
     assert!(contains(&out, |o| matches!(o, Output::Grow(_))));
 }
 
-/// A reservation the pool cannot place launches nothing: its positions are released, and the
-/// request is lent again with the positions the model stated.
+/// A reservation the pool cannot place launches nothing: its positions are dropped, and the
+/// request is lent again with the positions the model stated. The pool gave up the blocks of a
+/// reservation it answered short, so nothing of it is released: a release would name positions
+/// the pool's table does not hold.
 #[test]
-fn a_short_reservation_launches_nothing_and_releases_its_positions() {
+fn a_short_reservation_launches_nothing_and_releases_nothing_the_pool_gave_up() {
     let mut s = serving(2);
     let out = arrive(&mut s, 1, &[1, 2, 3, 4, 5, 6], 8);
     let _ = answer_next(&mut s, out, 6);
@@ -313,11 +315,13 @@ fn a_short_reservation_launches_nothing_and_releases_its_positions() {
             released.extend(settled(&mut s));
         }
     }
-    assert!(contains(
-        &released,
-        |o| matches!(o, Output::Release(r) if !r.cells().is_empty())
-    ));
+    assert!(!contains(&released, |o| matches!(o, Output::Release(_))));
     assert!(!contains(&released, |o| matches!(o, Output::Launch(_))));
+    assert!(
+        s.contexts.requests()[0].tab[0]
+            .iter()
+            .all(|cell| *cell == crate::contexts::Cell::Empty)
+    );
     assert!(!s.deciding());
     assert_eq!(s.contexts.requests()[0].steps.len(), 0);
     assert_eq!(s.candidates().0, vec![1]);
@@ -1708,8 +1712,9 @@ fn an_imported_prompt_lands_as_a_step_and_publishes_under_the_layers_keys() {
     assert_eq!(s.refused, 0);
 }
 
-/// P/D, a copy that failed: the import's reservation is released, and the request computes the
-/// prompt here from what it maps.
+/// P/D, a copy that failed: the import's reservation is dropped, and the request computes the
+/// prompt here from what it maps. The pool enters an import's blocks in the owner's table only
+/// when every page was copied, so nothing of a failed one is released.
 #[test]
 fn a_failed_import_computes_the_prompt_here() {
     let mut s = serving(2);
@@ -1717,10 +1722,7 @@ fn a_failed_import_computes_the_prompt_here() {
     let (import, _) = take_import(out);
     s.take(import.failed());
     let out = settled(&mut s);
-    assert!(contains(
-        &out,
-        |o| matches!(o, Output::Release(r) if !r.cells().is_empty())
-    ));
+    assert!(!contains(&out, |o| matches!(o, Output::Release(_))));
     assert!(contains(
         &out,
         |o| matches!(o, Output::Next(n) if n.view().computed == 0)

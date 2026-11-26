@@ -250,9 +250,14 @@ NoVal == [c \in Contexts |-> Nothing]
 \* A step the schedule gave: its bound, whether the pool placed its
 \* reservation, and what the device fills in when it runs: the positions it
 \* computed from `base`, through `top`, over `inputs`, the positions `m` that
-\* stood and the record `out` they leave.
-Picked(k) == [bound |-> k, placed |-> FALSE, fwd |-> FALSE, base |-> 0,
-              top |-> 0, inputs |-> <<>>, m |-> 0, out |-> <<>>]
+\* stood and the record `out` they leave. Its reservation is stated per
+\* context: `watermark` is the context's reach before the step reserved
+\* (`UpperC`), below which the pool held every private block of the request;
+\* `grew` the blocks the reservation itself made private, which the pool's
+\* placement of it grows and gives up when it cannot place it.
+Picked(k, w, g) == [bound |-> k, placed |-> FALSE, fwd |-> FALSE, base |-> 0,
+                    top |-> 0, inputs |-> <<>>, m |-> 0, out |-> <<>>,
+                    watermark |-> w, grew |-> g]
 
 \* Sum of the bounds of a sequence of steps (written as a recursive function
 \* rather than a `RECURSIVE` operator so TLC and TLAPS check the same module).
@@ -412,7 +417,10 @@ Reserve(r, k) ==
     /\ tab' = [tab EXCEPT ![r] = [c \in Contexts |-> [i \in Indices |->
                  IF c \in Appended /\ i \in StepIndices(from, reach(c)) /\ tab[r][c][i] = None
                  THEN Own ELSE tab[r][c][i]]]]
-    /\ steps' = [steps EXCEPT ![r] = Append(steps[r], Picked(k))]
+    /\ steps' = [steps EXCEPT ![r] = Append(steps[r], Picked(k,
+                   [c \in Contexts |-> UpperC(r, c)],
+                   [c \in Contexts |-> {i \in Indices :
+                       c \in Appended /\ i \in StepIndices(from, reach(c)) /\ tab[r][c][i] = None}]))]
 
 \* The schedule gives a running request a step of at most `MaxBound` positions.
 Pick(r) ==
@@ -718,6 +726,31 @@ Short(r) ==
     /\ Trim(r, IF "ShortPlaced" \in Hazards THEN <<>> ELSE SubSeq(steps[r], 1, Least(Placing(r)) - 1))
     /\ seen' = seen \cup {"short"}
     /\ UNCHANGED <<phase, rec, n, grp, live, lval, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
+
+\* What `Short(r)` hands back to the pool. The pool gave up the blocks of the
+\* reservations it could not place when it answered short; every other
+\* private block it holds. Below the lowest watermark of the dropped steps
+\* (a commit between two reservations can lower a later one's) the base
+\* releases the private blocks past the kept reservation; at or past it, the
+\* blocks only a dropped reservation made private, which it drops without a
+\* release. `ShortReleasesUnplaced` releases every block past the kept
+\* reservation, those the pool gave up included.
+ShortKept(r) == SubSeq(steps[r], 1, Least(Placing(r)) - 1)
+ShortGone(r, c, k) ==
+    /\ c \in Appended
+    /\ tab[r][c][k] = Own
+    /\ (k - 1) * B >= n[r] + SumBounds(ShortKept(r)) + (IF ShortKept(r) # <<>> THEN Ahead[c] ELSE 0)
+ShortMark(r, c) == Least({steps[r][i].watermark[c] : i \in Placing(r)})
+ShortReleased(r) ==
+    {x \in Contexts \X Indices :
+        /\ ShortGone(r, x[1], x[2])
+        /\ \/ (x[2] - 1) * B < ShortMark(r, x[1])
+           \/ "ShortReleasesUnplaced" \in Hazards}
+ShortDropped(r) ==
+    {x \in Contexts \X Indices :
+        /\ ShortGone(r, x[1], x[2])
+        /\ (x[2] - 1) * B >= ShortMark(r, x[1])
+        /\ "ShortReleasesUnplaced" \notin Hazards}
 
 (***************************************************************************)
 (* What else happens to a request's contexts.                              *)

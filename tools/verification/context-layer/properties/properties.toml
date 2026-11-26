@@ -196,3 +196,18 @@ status = "proved"
 proof = "proof/ContextStep.tla"
 theorem = "Safe"
 verus = "core/src/contexts/spec.rs::Contexts::req_inv"
+
+[[property]]
+id = "C19"
+name = "ShortHeld"
+module = "ContextSafety"
+kind = "safety"
+formulas = ["UnplacedOwn", "ShortReleasesHeld"]
+states = "The private blocks of a running request at or past the lowest watermark of its unplaced reservations are exactly those they made private, so a shortage releases only blocks the pool holds and drops, without a release, the blocks the pool gave up when it answered short"
+violated_by = ["ShortReleasesUnplaced"]
+status = "checked"
+configurations = ["MC_Mtp"]
+not_proved = """Checked by TLC in a complete search of MC_Mtp (the configuration with a drafter's `ahead` and \
+two steps in flight, log.md entry 26), and in Verus for the shipped partition (`trim_request`'s \
+ensures); not part of IndInv, so TLAPS does not prove it."""
+verus = "core/src/contexts/ops_reserve.rs::trim_request"

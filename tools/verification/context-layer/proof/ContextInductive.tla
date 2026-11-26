@@ -53,7 +53,9 @@ StepRec ==
      top : 0 .. MaxLen,
      inputs : Seq(Vocab),
      m : 0 .. MaxLen,
-     out : Seq(Vocab)]
+     out : Seq(Vocab),
+     watermark : [Contexts -> Nat],
+     grew : [Contexts -> SUBSET Indices]]
 
 Keys ==
     {BlockKey(x[1], x[2], Salt[x[3]], x[4], x[5]) : x \in Nat \X Contexts \X Requests \X Seq(Vocab) \X Nat}

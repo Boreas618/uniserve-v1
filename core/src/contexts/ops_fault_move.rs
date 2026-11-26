@@ -79,6 +79,7 @@ spec fn step_body(decls: Seq<ContextDecl>, ni: usize, b: usize, max_len: usize, 
         let s = #[trigger] req.steps@[j];
         let prev_rec = spec_prev_record(req, j);
         &&& 1 <= s.bound <= max_len
+        &&& !s.placed ==> s.bound <= s.asked && s.asked <= max_len
         &&& s.forwarded ==> s.placed
         &&& !s.forwarded ==> s.out@.len() == 0
         &&& s.forwarded ==> {

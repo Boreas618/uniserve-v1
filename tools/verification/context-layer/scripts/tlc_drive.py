@@ -314,6 +314,12 @@ class Normalizer:
                         "m": s["m"],
                         "out": self.tokens(s["out"]),
                         "inputs": self.tokens(s["inputs"]),
+                        # Per context, the blocks the step's reservation made
+                        # private (TLA indices are 1-based).
+                        "grew": [
+                            sorted(i - 1 for i in fn_get(s["grew"], c)["$set"])
+                            for c in self.ctx
+                        ],
                     }
                     for s in seq
                 ]
@@ -565,6 +571,8 @@ struct TStep {
     m: usize,
     out: Vec<Token>,
     inputs: Vec<Token>,
+    /// Per context, the blocks the step's reservation made private.
+    grew: Vec<Vec<usize>>,
 }
 
 #[derive(Clone, Debug)]
@@ -673,6 +681,12 @@ fn parse_state(v: &JVal) -> TState {
                         m: s.get("m").as_usize(),
                         out: parse_tokens(s.get("out")),
                         inputs: parse_tokens(s.get("inputs")),
+                        grew: s
+                            .get("grew")
+                            .as_arr()
+                            .iter()
+                            .map(|row| row.as_arr().iter().map(|x| x.as_usize()).collect())
+                            .collect(),
                     })
                     .collect()
             })
@@ -753,9 +767,10 @@ fn canon(o: Output) -> Output {
             released.sort();
             Output::Committed { request, committed_pos, done, published, mapped, released }
         }
-        Output::Withdrawn { request, steps, mut released } => {
+        Output::Withdrawn { request, steps, mut released, mut dropped } => {
             released.sort();
-            Output::Withdrawn { request, steps, released }
+            dropped.sort();
+            Output::Withdrawn { request, steps, released, dropped }
         }
         Output::Discarded { request, mut released } => {
             released.sort();
@@ -911,7 +926,7 @@ impl Driver {
     }
 
     /// The cells of TLA request `r` private in `pre` and empty in `post`.
-    fn dropped(&self, pre: &TState, post: &TState, r: usize) -> Vec<(usize, usize)> {
+    fn emptied(&self, pre: &TState, post: &TState, r: usize) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         for (c, row) in pre.tab[r].iter().enumerate() {
             for (k, cell) in row.iter().enumerate() {
@@ -1310,16 +1325,21 @@ impl Driver {
             }
             "Withdraw" => {
                 let (r, s) = (r.unwrap(), s.unwrap());
-                let released = self.dropped(pre, post, r);
-                self.expect(Input::Withdraw { request: s }, vec![Output::Withdrawn { request: s, steps: 1, released }], ctx);
+                let released = self.emptied(pre, post, r);
+                let dropped = Vec::new();
+                self.expect(Input::Withdraw { request: s }, vec![Output::Withdrawn { request: s, steps: 1, released, dropped }], ctx);
                 self.asked[r].pop();
             }
             "Short" => {
                 let (r, s) = (r.unwrap(), s.unwrap());
                 let keep = pre.steps[r].iter().position(|t| !t.placed).expect("an unplaced step");
                 let steps = pre.steps[r].len() - keep;
-                let released = self.dropped(pre, post, r);
-                self.expect(Input::Short { request: s }, vec![Output::Withdrawn { request: s, steps, released }], ctx);
+                // The pool gave up what the unplaced reservations grew: those cells are
+                // dropped, every other one emptied is released.
+                let grown = |c: usize, k: usize| pre.steps[r][keep..].iter().any(|t| t.grew[c].contains(&k));
+                let (dropped, released): (Vec<_>, Vec<_>) =
+                    self.emptied(pre, post, r).into_iter().partition(|(c, k)| grown(*c, *k));
+                self.expect(Input::Short { request: s }, vec![Output::Withdrawn { request: s, steps, released, dropped }], ctx);
                 self.asked[r].truncate(keep);
             }
             "Preempt" => {
@@ -1424,7 +1444,7 @@ impl Driver {
                         released.extend(self.held(pre, r).into_iter().map(|(c, k)| (s, c, k)));
                     } else {
                         kept.push(s);
-                        released.extend(self.dropped(pre, post, r).into_iter().map(|(c, k)| (s, c, k)));
+                        released.extend(self.emptied(pre, post, r).into_iter().map(|(c, k)| (s, c, k)));
                     }
                     self.asked[r].clear();
                 }

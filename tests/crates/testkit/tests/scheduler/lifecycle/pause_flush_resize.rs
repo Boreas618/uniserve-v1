@@ -365,6 +365,17 @@ fn a_change_of_numerics_withdraws_the_answer_a_pause_split_the_placements_of() {
     harness.apply(Message::Resume);
     harness.settle(400);
 
+    // The withdrawn reservation's `Grow` was placed and its completion still on its way: the
+    // pool's table held its blocks, so their `Release` was taken, not refused.
+    let refused: Vec<_> = harness
+        .responses()
+        .into_iter()
+        .filter(|(request, completion)| {
+            matches!(request, Request::Release { .. })
+                && matches!(completion, Completion::Refused { .. })
+        })
+        .collect();
+    assert!(refused.is_empty(), "{refused:?}");
     assert_eq!(harness.failure(), None);
     for id in [first, second] {
         assert!(

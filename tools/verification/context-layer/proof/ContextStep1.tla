@@ -882,6 +882,14 @@ PkTab(r, k) ==
            /\ tab[r][c][i] = None
         THEN Own ELSE tab[r][c][i]]]
 
+\* The step the reservation of bound k queues: each context's reach before it
+\* as its watermark, and the blocks it makes private as what it grew.
+PkStep(r, k) ==
+    Picked(k,
+           [c \in Contexts |-> UpperC(r, c)],
+           [c \in Contexts |-> {i \in Indices :
+               c \in Appended /\ i \in StepIndices(Upper(r), Upper(r) + k + Ahead[c]) /\ tab[r][c][i] = None}])
+
 LEMMA PickAction ==
   ASSUME NEW r \in Requests, Pick(r)
   PROVE  /\ phase[r] = "running"
@@ -889,13 +897,13 @@ LEMMA PickAction ==
          /\ \E k \in 1 .. MaxBound :
                /\ Upper(r) + k <= MaxLen
                /\ tab' = [tab EXCEPT ![r] = PkTab(r, k)]
-               /\ steps' = [steps EXCEPT ![r] = Append(steps[r], Picked(k))]
+               /\ steps' = [steps EXCEPT ![r] = Append(steps[r], PkStep(r, k))]
          /\ UNCHANGED <<phase, rec, n, grp, live, pval, lval, shared, ver, faults, moves,
                         preempts, forgets, ever, pubs>>
   <1>1. "ReserveLanded" \notin Hazards /\ "AheadUnreserved" \notin Hazards
     BY Assumptions DEF Design
   <1> QED
-    BY <1>1 DEF Pick, Reserve, PkTab
+    BY <1>1 DEF Pick, Reserve, PkTab, PkStep
 
 (* Import: the reservation of a step of bound d - n[r] for a running       *)
 (* request with no step in flight, whose bound reaches into its record.     *)
@@ -908,13 +916,13 @@ LEMMA ImportAction ==
          /\ d <= Len(rec[r])
          /\ Upper(r) + (d - n[r]) <= MaxLen
          /\ tab' = [tab EXCEPT ![r] = PkTab(r, d - n[r])]
-         /\ steps' = [steps EXCEPT ![r] = Append(steps[r], Picked(d - n[r]))]
+         /\ steps' = [steps EXCEPT ![r] = Append(steps[r], PkStep(r, d - n[r]))]
          /\ UNCHANGED <<phase, rec, n, grp, live, pval, lval, shared, ver, faults, moves,
                         preempts, forgets, ever, pubs>>
   <1>1. "ReserveLanded" \notin Hazards /\ "AheadUnreserved" \notin Hazards
     BY Assumptions DEF Design
   <1> QED
-    BY <1>1 DEF Import, Reserve, PkTab
+    BY <1>1 DEF Import, Reserve, PkTab, PkStep
 
 (* The reservation of a step of any bound k that fits the request's length *)
 (* keeps IndInv: Pick's, of at most MaxBound positions, and Import's.      *)
@@ -924,7 +932,7 @@ LEMMA StepReserve ==
          Len(steps[r]) < MaxInFlight,
          Upper(r) + k <= MaxLen,
          tab' = [tab EXCEPT ![r] = PkTab(r, k)],
-         steps' = [steps EXCEPT ![r] = Append(steps[r], Picked(k))],
+         steps' = [steps EXCEPT ![r] = Append(steps[r], PkStep(r, k))],
          UNCHANGED <<phase, rec, n, grp, live, pval, lval, shared, ver, faults, moves,
                      preempts, forgets, ever, pubs>>
   PROVE  IndInv'
@@ -941,10 +949,10 @@ LEMMA StepReserve ==
     OBVIOUS
   <1>2. /\ Upper(r) + k <= MaxLen
         /\ tab' = [tab EXCEPT ![r] = PkTab(r, k)]
-        /\ steps' = [steps EXCEPT ![r] = Append(steps[r], Picked(k))]
+        /\ steps' = [steps EXCEPT ![r] = Append(steps[r], PkStep(r, k))]
     OBVIOUS
   <1> DEFINE top == Upper(r) + k
-             e == Picked(k)
+             e == PkStep(r, k)
   <1>3. /\ r \in Running
         /\ steps[r] \in Seq(StepRec) /\ Len(steps[r]) \in Nat
         /\ n[r] \in Nat /\ rec[r] \in Seq(Vocab)
@@ -966,8 +974,10 @@ LEMMA StepReserve ==
         BY EmptySeq
       <3>2. k \in 1 .. MaxLen
         BY <1>2, <2>3
+      <3>3. [c \in Contexts |-> UpperC(r, c)] \in [Contexts -> Nat]
+        BY <2>3, Assumptions DEF Sizes, UpperC
       <3> QED
-        BY <3>1, <3>2 DEF Picked, StepRec
+        BY <3>1, <3>2, <3>3 DEF PkStep, Picked, StepRec
     <2>5. DevN(r) <= Upper(r) /\ DevN(r) \in 0 .. MaxLen
       BY <1>0, <2>1, RanStepBounds
     <2> QED
@@ -1301,7 +1311,7 @@ THEOREM StepPick ==
   <1>1. PICK k \in 1 .. MaxBound :
           /\ Upper(r) + k <= MaxLen
           /\ tab' = [tab EXCEPT ![r] = PkTab(r, k)]
-          /\ steps' = [steps EXCEPT ![r] = Append(steps[r], Picked(k))]
+          /\ steps' = [steps EXCEPT ![r] = Append(steps[r], PkStep(r, k))]
     BY PickAction
   <1>2. k \in Nat /\ k >= 1
     BY Assumptions DEF Sizes
