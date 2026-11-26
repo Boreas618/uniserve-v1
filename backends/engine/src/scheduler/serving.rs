@@ -2060,10 +2060,11 @@ impl Scheduler {
             entry.moving = true;
             entry.seen = false;
         }
-        if let Some(home) = self.homes.get(&id).copied()
-            && let Some(left) = self.groups.get_mut(home)
-        {
-            left.held = left.held.saturating_sub(1);
+        // The old owner, lent for the import, holds its slot row of the group it leaves until
+        // the pool takes the import, which gives the lend back: the group counts it held until
+        // the import is answered ([`Scheduler::detached`]).
+        if let Some(home) = self.homes.get(&id).copied() {
+            self.detaching.insert(from, home);
         }
         self.homes.insert(id, to);
         if let Some(joined) = self.groups.get_mut(to) {
@@ -2207,8 +2208,8 @@ impl Scheduler {
         }
     }
 
-    /// The pool answered the `Detach` of `owner`: its slot row is free, and its home group takes
-    /// another owner.
+    /// The pool answered the `Detach` of `owner`, or the import of a move that `owner` lent to:
+    /// its slot row is free, and its home group takes another owner.
     fn detached(&mut self, owner: OwnerId) {
         let home = self.detaching.remove(&owner);
         self.unhold(home);
@@ -2275,8 +2276,15 @@ impl Scheduler {
         let Some(request) = request else {
             return self.unsolicited(completion);
         };
-        if let runtime::Request::Detach { owner, .. } = &request {
-            self.detached(*owner);
+        match &request {
+            runtime::Request::Detach { owner, .. } => self.detached(*owner),
+            // A move's import, answered, has given the old owner's slot row back. An import of
+            // another session's lend (a handoff) names a lender that is none of this scheduler's
+            // owners.
+            runtime::Request::Import { owner, lender, .. } if self.moving.contains_key(owner) => {
+                self.detached(lender.owner);
+            }
+            _ => {}
         }
         // A pin's answer, whatever it is, ends the wait of its request's queued batches: the
         // executor's tables now hold what the pin gave (a refusal ends the request instead).

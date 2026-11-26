@@ -168,10 +168,11 @@ pub struct Scheduler {
     pinning: Vec<Pinning>,
     /// The releases of each request stated while a pin of it was at the pool, submitted once
     /// its pins' answers are read ([`Scheduler::release_behind_pins`]).
-    /// The owners whose `Detach` is on its way to the pool, each with the index of its home group:
-    /// the pool gives the group's slot row back only once it takes the `Detach`, which waits for
-    /// the stamps of the owner's last batches, so the group counts the owner as held until the
-    /// `Detach` is answered ([`Scheduler::admit`] attaches no new owner to that row before).
+    /// The owners whose slot row is on its way back to the pool, each with the index of its home
+    /// group: a forgotten owner's, given back once the pool takes its `Detach` (which waits for
+    /// the stamps of the owner's last batches), and a moved request's old owner's, given back
+    /// once the pool takes the import it lent to. The group counts the owner held until then
+    /// ([`Scheduler::admit`] attaches no new owner to that row before).
     detaching: HashMap<OwnerId, usize>,
     behind_pins: HashMap<RequestId, Vec<runtime::Request>>,
     /// The owner of each tail's clone the pool is copying, by the number of its `Clone`: the

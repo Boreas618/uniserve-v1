@@ -117,3 +117,48 @@ fn a_session_opened_beside_another_replica_s_places_and_runs_its_requests() {
     );
     assert_eq!(harness.tokens(id).len(), 4);
 }
+
+/// A request that moves to another group leaves its old owner lent for the import, which holds
+/// that group's slot row until the move ends and the old owner is detached: a request that
+/// arrives meanwhile for the old group's one row is attached once the pool has taken that row
+/// back, and both requests run to their end (SD §3.5 "A change of group", BP §9).
+#[test]
+fn a_request_arriving_as_another_moves_away_is_attached_once_its_row_is_free() {
+    const MOVED: i32 = -4;
+    let mut harness = Deployment::tokens()
+        .copies(2)
+        .slots(1)
+        .schedule(crate::execution::schedule::ranked())
+        .build();
+    let mut request = token(1, 10, 6);
+    request.priority = MOVED;
+    // The second request arrives as the first one's move begins: its old owner is lent and the
+    // import has not reached the pool yet.
+    let moved = harness.submit(request);
+    harness.run_until(200, |harness| {
+        harness
+            .fake
+            .stamps()
+            .iter()
+            .any(|(_, request)| matches!(request, Request::Lend { .. }))
+    });
+    let second = harness.submit(token(2, 5, 3));
+    harness.settle(400);
+
+    for id in [moved, second] {
+        assert!(
+            harness.finished_with(id, proto::request::FinishReason::MaxTokens),
+            "{:?}",
+            harness.events(id)
+        );
+    }
+    let unattached: Vec<_> = harness
+        .responses()
+        .into_iter()
+        .filter(|(request, completion)| {
+            matches!(request, Request::Attach { .. })
+                && !matches!(completion, storage::runtime::Completion::Attached { .. })
+        })
+        .collect();
+    assert!(unattached.is_empty(), "{unattached:?}");
+}
