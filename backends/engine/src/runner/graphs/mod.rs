@@ -280,6 +280,10 @@ pub struct Graphs {
     inputs_at: Cell<u64>,
     /// Optional local-group spin barrier aligning TP ranks immediately before `cuGraphLaunch`.
     launch_barrier: RefCell<Option<Arc<LaunchBarrier>>>,
+    /// The page-locked buffer eager forwards stage their host values through
+    /// ([`Graphs::run_eager`]): allocated by the first forward that stages and kept for the
+    /// later ones, so serving allocates no page-locked memory a call.
+    eager_staging: RefCell<Option<platform::PinnedBuffer>>,
     state: RefCell<State>,
 }
 
@@ -296,6 +300,7 @@ impl Graphs {
             rehearses: false,
             inputs_at: Cell::new(0),
             launch_barrier: RefCell::new(None),
+            eager_staging: RefCell::new(None),
             state: RefCell::new(State::new(kernels, None)),
         }
     }
@@ -346,6 +351,7 @@ impl Graphs {
             rehearses: false,
             inputs_at: Cell::new(base),
             launch_barrier: RefCell::new(None),
+            eager_staging: RefCell::new(None),
             state: RefCell::new(State::new(kernels, Some(buffer))),
         })
     }
@@ -391,6 +397,7 @@ impl Graphs {
             rehearses: false,
             inputs_at: Cell::new(base),
             launch_barrier: RefCell::new(None),
+            eager_staging: RefCell::new(None),
             state: RefCell::new(State::new(kernels, None)),
         };
         self.apply_splits(&graphs)?;
@@ -442,6 +449,7 @@ impl Graphs {
             // No input tensor of a rehearsal's forward lies anywhere until it rehearses.
             inputs_at: Cell::new(0),
             launch_barrier: RefCell::new(None),
+            eager_staging: RefCell::new(None),
             state: RefCell::new(State::new(kernels, Some(buffer))),
         };
         self.apply_splits(&graphs)?;
@@ -519,6 +527,7 @@ impl Graphs {
             rehearses: false,
             inputs_at: Cell::new(base),
             launch_barrier: RefCell::new(None),
+            eager_staging: RefCell::new(None),
             state: RefCell::new(State::new(kernels, Some(buffer))),
         };
         self.apply_splits(&graphs)?;
@@ -634,6 +643,9 @@ impl Graphs {
             rehearses: false,
             inputs_at: Cell::new(base),
             launch_barrier: RefCell::new(self.launch_barrier.borrow().clone()),
+            // A rehearsal's graphs stage through a buffer of their own, made when they first
+            // stage, rather than the serving graphs' buffer a serving call may be using.
+            eager_staging: RefCell::new(None),
             state: RefCell::new(State::new(kernels, Some(buffer))),
         };
         self.apply_splits(&graphs)?;
@@ -1544,8 +1556,9 @@ impl Graphs {
 
     /// Runs an uncaptured closure eagerly under this graph runner's launching context and stream
     /// (falling back to direct execution when these graphs hold no device). When `staging_bytes`
-    /// is positive, lends a temporary page-locked host buffer for async host-to-device copies and
-    /// synchronizes the stream before releasing it.
+    /// is positive, lends the graphs' page-locked staging buffer of at least that many bytes for
+    /// async host-to-device copies and synchronizes the stream before it returns, so the next
+    /// forward may reuse the buffer.
     pub fn run_eager<T>(
         &self,
         staging_bytes: usize,
@@ -1554,10 +1567,20 @@ impl Graphs {
         let Ok(cuda) = self.cuda() else {
             return f().map_err(Error::from);
         };
-        let pinned = (staging_bytes > 0)
-            .then(|| platform::PinnedBuffer::new(cuda.stream.device(), staging_bytes))
-            .transpose()?;
-        if let Some(buf) = &pinned {
+        // The staging buffer outlives the forward: a page-locked allocation of a call's
+        // staging peak costs far more than the call's copies (a second for gigabytes), so it is
+        // made once, at the first forward that stages, and grown only for a larger peak. The
+        // stream is synchronized before this returns, so the next forward reuses it whole.
+        let mut staging = self.eager_staging.borrow_mut();
+        if staging_bytes > 0 && staging.as_ref().is_none_or(|held| held.len() < staging_bytes) {
+            *staging = None;
+            *staging = Some(platform::PinnedBuffer::new(
+                cuda.stream.device(),
+                staging_bytes,
+            )?);
+        }
+        let pinned = staging.as_ref().filter(|_| staging_bytes > 0);
+        if let Some(buf) = pinned {
             // SAFETY: `buf` stays alive and exclusively owned by this context until the stream
             // synchronizes below and the buffer pointer is cleared.
             unsafe {
@@ -1572,7 +1595,7 @@ impl Graphs {
         };
         if pinned.is_some() {
             let synced = cuda.stream.synchronize();
-            // SAFETY: null withdraws the temporary staging buffer once all copies completed.
+            // SAFETY: null withdraws the staging buffer once all copies completed.
             unsafe { cuda.launching.set_input_buffer(std::ptr::null_mut(), 0) };
             synced?;
         }
