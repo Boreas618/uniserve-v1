@@ -139,6 +139,35 @@ fn requests_that_end_before_the_deadline_end_on_this_engine() {
     assert!(replied_within(&mut harness, &replied, 10));
 }
 
+/// A drain that gives the device memory back shrinks the scheduler's arenas only after the
+/// owner of the request it ended was detached, so the shrink finds the request's pages given
+/// up: the buffer pool takes the owner's `Detach`, which waits for its group's stamp, before the
+/// `Resize` to nothing. The request writes no cache, so no commit holds the drain's reply back.
+#[test]
+fn a_shrinking_drain_resizes_the_arenas_after_its_requests_owners_left() {
+    let mut harness = Deployment::tokens().slots(1).build();
+    let mut unwritten = token(1, 6, 1_000);
+    unwritten.cache.write = false;
+    let running = harness.submit(unwritten);
+    harness.run_until(20, |harness| harness.tokens(running).len() >= 2);
+
+    let replied = harness.drain_to(Instant::now(), true);
+    assert!(replied_within(&mut harness, &replied, 50), "{}", harness.summary());
+    assert!(drained(harness.events(running).last()));
+
+    let taken = harness.taken();
+    let detached = taken
+        .iter()
+        .position(|request| matches!(request, Request::Detach { .. }));
+    let shrunk = taken
+        .iter()
+        .position(|request| matches!(request, Request::Resize { bytes: 0, .. }));
+    assert!(
+        matches!((detached, shrunk), (Some(detached), Some(shrunk)) if detached < shrunk),
+        "the pool took the Detach at {detached:?} and the shrink at {shrunk:?}"
+    );
+}
+
 /// The tokens a migrated request may generate in all.
 const BUDGET: usize = 12;
 
