@@ -330,6 +330,14 @@ impl Deployment {
     ///
     /// When the buffer pool refuses the layout or the scheduler refuses the deployment.
     pub(crate) fn build(self) -> Harness {
+        let pool = InProcessPool::new(self.ring_bytes);
+        self.open(pool, 1)
+    }
+
+    /// Opens the session of engine epoch `epoch` at `pool`, builds the scheduler as
+    /// [`Deployment::build`] does, and steps until its allocator answered the pool's first
+    /// question.
+    fn open(self, mut pool: InProcessPool, epoch: u64) -> Harness {
         // The scheduler's records go to the case's output, filtered by `RUST_LOG`. With
         // `engine::scheduler::steps=debug` they are its step trace, which
         // `tools/verification/scheduler/scripts/steps.py` checks against the scheduler's model.
@@ -339,7 +347,8 @@ impl Deployment {
             .with_test_writer()
             .try_init();
 
-        let layout = self.layout();
+        let mut layout = self.layout();
+        layout.epoch = epoch;
         let ids: Vec<GroupId> = (0..self.groups.len()).map(group_id).collect();
 
         let (inbox, messages) = unbounded();
@@ -352,7 +361,6 @@ impl Deployment {
         let responding = Arc::clone(&rule);
         let fake = fake.with_output(Arc::new(move |batch: &Batch| respond(&responding, batch)));
 
-        let mut pool = InProcessPool::new(self.ring_bytes);
         // Another replica's session first: regions of other names and groups of other ids,
         // whose executor no case reads.
         if self.beside {
@@ -425,6 +433,7 @@ impl Deployment {
             submitted: Vec::new(),
             window: None,
             steps: 0,
+            epoch,
         };
         // The buffer pool asks the queue pair's allocator at its first turn, the scheduler answers
         // at its first step, and the pool takes the answer at its second turn: every case starts
@@ -946,9 +955,33 @@ pub(crate) struct Harness {
     window: Option<u64>,
     /// The steps taken.
     pub(crate) steps: u64,
+    /// The engine epoch whose session the scheduler serves.
+    epoch: u64,
 }
 
 impl Harness {
+    /// The engine epoch that succeeds this one with `deployment`, as a change of the engine
+    /// alone makes it: a session of the next epoch opened at the same buffer pool, whose regions
+    /// of the same names it shares with this epoch's, with a scheduler of its own. This epoch's
+    /// scheduler ends and its session closes once the successor's is open, as the serving
+    /// engine's does when it drained, so the blocks it cached stay in the shared regions; the
+    /// successor's promotion then resizes each group's KV arena to its units, which leases the
+    /// arena's ledger to its queue pair.
+    ///
+    /// # Panics
+    ///
+    /// When this epoch has no session, or an arena's resize is not replied to.
+    pub(crate) fn succeed(self, deployment: Deployment) -> Harness {
+        let ended = self.epoch;
+        let (groups, units) = (deployment.groups.len(), deployment.kv_units);
+        let mut successor = deployment.open(self.pool, ended + 1);
+        assert!(successor.pool.close(ended), "epoch {ended} had no session");
+        for index in 0..groups {
+            successor.resize(&format!("kv-{index}"), units);
+        }
+        successor
+    }
+
     /// One pass of the engine's loop over the scheduler: the buffer pool's turn, every message of
     /// the scheduler's inbox applied, then the scheduler's step; returns whether the step formed
     /// a batch. Ends with the scheduler's side of A1 to A4 checked (SD §10, L5).

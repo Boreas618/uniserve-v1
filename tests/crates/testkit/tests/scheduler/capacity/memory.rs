@@ -439,3 +439,35 @@ fn a_host_hit_is_loaded_and_counted_as_a_host_hit() {
     assert_eq!(harness.tokens(reader).len(), 2);
     assert_eq!(hits(&mut harness), (12, 12));
 }
+
+/// A successor epoch learns the host copies of the blocks it finds cached on the device, not
+/// only the device copies (SD §4.4 "Learning the pool's catalogue"): a prompt the first epoch
+/// computed and stored on the host is found on the device by the successor's first request, and
+/// once the successor's flush evicted the device copies, a request of the same prompt loads it
+/// from the host, as deep as before.
+#[test]
+fn a_successor_finds_on_the_host_the_blocks_it_found_cached_once_they_leave_the_device() {
+    let mut first = Deployment::tokens().host(64).build();
+    let computed = first.submit(token(1, 13, 3));
+    first.settle(100);
+    let keys = keys_of(&commits(&first, first.owner(computed, A).unwrap()), 0);
+    let held = on_the_host(&first);
+    assert!(keys.iter().all(|key| held.contains(key)), "{held:?}");
+
+    let mut successor = first.succeed(Deployment::tokens().host(64));
+    let cached = successor.submit(sharing(2, 1, 13, 2));
+    successor.run_until(200, |harness| harness.terminal(cached).is_some());
+    let found = hits(&mut successor);
+    assert_eq!(found, (12, 0));
+
+    let (reply, flushed) = crossbeam_channel::bounded(1);
+    successor.apply(Message::Flush(reply));
+    successor.run_until(10, |_| flushed.try_recv().is_ok());
+    successor.settle(50);
+    let reader = successor.submit(sharing(3, 1, 13, 2));
+    successor.run_until(200, |harness| harness.terminal(reader).is_some());
+    assert!(successor.finished_with(reader, FinishReason::MaxTokens));
+    // The counters sum every report: the reader's are what they grew by.
+    let (hit, host) = hits(&mut successor);
+    assert_eq!((hit - found.0, host - found.1), (12, 12));
+}
