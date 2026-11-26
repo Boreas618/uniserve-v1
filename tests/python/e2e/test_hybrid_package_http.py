@@ -516,6 +516,7 @@ def _warmed_up(server: Server, replica: str) -> bool:
     return admitted >= 1 and busy == 0
 
 
+@pytest.mark.gpus(2)
 def test_a_hybrid_package_is_transferred_without_computing_its_prompt(
     deployments: Deployments, repository: Path
 ):
