@@ -566,3 +566,43 @@ fn rolled_back_reader_loads_from_the_host(deployment: impl Fn() -> Deployment) {
     let (hit, host) = hits(&mut serving);
     assert_eq!((hit - before.0, host - before.1), (12, 12));
 }
+
+/// A request whose commit finds its block already published, under a key whose device copy
+/// another session evicted since, keeps its own copy (SD §4.4 "Pins, loads, clones and
+/// prefetches"): the serving epoch's first request computed a prompt and the block its tokens
+/// fill past it; after the target beside it evicted every block and the deployment rolled back,
+/// a request of the same prompt that samples the same tokens loads the prompt from the host,
+/// computes that block again and commits it, and runs to its end with those tokens.
+#[test]
+fn a_commit_onto_a_block_another_session_evicted_keeps_the_request_s_own_copy() {
+    let mut serving = Deployment::tokens().host(64).build();
+    let computed = serving.submit(token(1, 13, 4));
+    serving.settle(100);
+    let generated = serving.tokens(computed);
+    let keys = keys_of(&commits(&serving, serving.owner(computed, A).unwrap()), 0);
+    assert_eq!(keys.len(), 4, "the prompt's three blocks and the one its tokens fill");
+    // Its stores to the host end before it is parked, as a drain waits for them.
+    serving.run_until(50, |harness| keys.iter().all(|key| on_the_host(harness).contains(key)));
+    serving.run(10);
+
+    let mut target = serving.beside(Deployment::tokens().host(64));
+    let reader = target.submit(sharing(2, 1, 13, 2));
+    target.run_until(200, |harness| harness.terminal(reader).is_some());
+    // The reader gives its blocks back with the steps after its end.
+    target.run(30);
+    let (reply, flushed) = crossbeam_channel::bounded(1);
+    target.apply(Message::Flush(reply));
+    target.run_until(10, |_| flushed.try_recv().is_ok());
+    target.run(10);
+
+    let mut serving = target.roll_back();
+    let again = serving.submit(sharing(3, 1, 13, 8));
+    serving.sample(again, &generated);
+    serving.run_until(200, |harness| harness.terminal(again).is_some());
+    assert!(
+        serving.finished_with(again, FinishReason::MaxTokens),
+        "{:?}",
+        serving.terminal(again)
+    );
+    assert_eq!(serving.tokens(again)[..4], generated[..]);
+}
