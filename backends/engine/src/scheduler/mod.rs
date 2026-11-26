@@ -166,15 +166,12 @@ pub struct Scheduler {
     block_events: bool,
     /// The runs of shared blocks maps named that wait for their keys' commits at the pool.
     pinning: Vec<Pinning>,
-    /// The releases of each request stated while a pin of it was at the pool, submitted once
-    /// its pins' answers are read ([`Scheduler::release_behind_pins`]).
     /// The owners whose slot row is on its way back to the pool, each with the index of its home
     /// group: a forgotten owner's, given back once the pool takes its `Detach` (which waits for
     /// the stamps of the owner's last batches), and a moved request's old owner's, given back
     /// once the pool takes the import it lent to. The group counts the owner held until then
     /// ([`Scheduler::admit`] attaches no new owner to that row before).
     detaching: HashMap<OwnerId, usize>,
-    behind_pins: HashMap<RequestId, Vec<runtime::Request>>,
     /// The owner of each tail's clone the pool is copying, by the number of its `Clone`: the
     /// copy's `Finish` names that number ([`Scheduler::copied`]).
     cloning: HashMap<u64, OwnerId>,
@@ -522,7 +519,6 @@ impl Scheduler {
             offers: Vec::new(),
             block_events: false,
             pinning: Vec::new(),
-            behind_pins: HashMap::new(),
             detaching: HashMap::new(),
             cloning: HashMap::new(),
             listing: std::collections::VecDeque::new(),

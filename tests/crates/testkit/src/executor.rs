@@ -811,8 +811,12 @@ impl Executor for FakeExecutor {
         state
             .mapped
             .push((group, slot, id, request.clone(), completion.clone()));
-        let responses = state.requests.get(&id.0) == Some(&request)
-            && state.responses.get(&id.0) == Some(&completion);
+        // The queue pair passes a response whole, or the part of it whose positions no later
+        // request of its owner took away (`Pair::map`, superseded entries).
+        let responses = match (state.requests.get(&id.0), state.responses.get(&id.0)) {
+            (Some(asked), Some(responded)) => part_of((&request, &completion), (asked, responded)),
+            _ => false,
+        };
         if !responses {
             state.violate(format!(
                 "group {} is passed {completion:?} for {request:?} as the response to request {}, \
@@ -944,6 +948,76 @@ impl Executor for FakeExecutor {
         if !stamped.is_empty() {
             state.send(Message::Submit(stamped));
         }
+    }
+}
+
+/// Whether `given` (a request and the completion passed for it) is the pool's response
+/// `responded` to it, or a part of it: a `Place` of some of its blocks, or a `Pin` of a run of its
+/// keys with the blocks pinned for them.
+fn part_of(given: (&Request, &Completion), responded: (&Request, &Completion)) -> bool {
+    if given == responded {
+        return true;
+    }
+    match (given, responded) {
+        (
+            (
+                request,
+                Completion::Place {
+                    owner,
+                    through,
+                    blocks,
+                },
+            ),
+            (
+                asked,
+                Completion::Place {
+                    owner: of,
+                    through: reached,
+                    blocks: placed,
+                },
+            ),
+        ) => {
+            request == asked
+                && owner == of
+                && through == reached
+                && blocks.iter().all(|block| placed.contains(block))
+        }
+        (
+            (
+                Request::Pin {
+                    owner,
+                    class,
+                    at,
+                    keys,
+                },
+                Completion::Pinned { blocks, host },
+            ),
+            (
+                Request::Pin {
+                    owner: of,
+                    class: of_class,
+                    at: from,
+                    keys: asked,
+                },
+                Completion::Pinned {
+                    blocks: pinned,
+                    host: held,
+                },
+            ),
+        ) => {
+            let Some(start) = at.checked_sub(*from).map(|start| start as usize) else {
+                return false;
+            };
+            let end = start + keys.len();
+            owner == of
+                && class == of_class
+                && host == held
+                && keys.len() == blocks.len()
+                && end <= pinned.len()
+                && asked.get(start..end) == Some(keys.as_slice())
+                && pinned.get(start..end) == Some(blocks.as_slice())
+        }
+        _ => false,
     }
 }
 

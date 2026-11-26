@@ -32,6 +32,11 @@
 //! - **Forgotten owners**: a completion that gives entries to an owner whose `Detach` was
 //!   submitted is dropped, since the `Detach` takes every entry of the owner back (BP §9,
 //!   obligation 1).
+//! - **Superseded entries**: an executor's tables take a release's entries away when they stamp
+//!   it, and enter a completion's when it is read. A completion read after a later request of
+//!   its owner took some of its positions away (a `Release` of them, a `Lend` or a `Detach`)
+//!   enters none of those positions, which the owner no longer holds: the rest of it is entered
+//!   ([`Pair::map`]).
 
 use std::collections::{HashMap, VecDeque};
 
@@ -109,6 +114,38 @@ pub(super) struct Pair {
     /// The owner whose pages each clone's copy fills, by the number of its `Clone`: the copy's
     /// `Finish` names that number, and its answer enters the filled pages under the owner's slot.
     filling: HashMap<u64, OwnerId>,
+    /// The requests written that take entries of an owner away (a `Release`'s positions, or every
+    /// position of a `Lend` or a `Detach`), each with the number it was written under, kept while
+    /// a completion that gives the owner entries and was submitted before it may still be read
+    /// (**Superseded entries**).
+    given_up: Vec<GivenUp>,
+}
+
+/// A written request that takes entries of `owner` away: the positions `[from, to)` of class
+/// `class`, or every position of the owner (`None`), and the number it was written under.
+#[derive(Clone, Copy, Debug)]
+struct GivenUp {
+    owner: OwnerId,
+    positions: Option<(u8, u32, u32)>,
+    number: u64,
+}
+
+/// The positions a request takes away from its owner: a `Release`'s, or every one of a `Lend`
+/// or a `Detach` (`Some(None)`); `None` for a request that takes none away.
+fn taken_away(request: &runtime::Request) -> Option<Option<(u8, u32, u32)>> {
+    match request {
+        runtime::Request::Release {
+            class, at, count, ..
+        } => Some(Some((*class, *at, at.saturating_add(*count)))),
+        runtime::Request::Lend { .. } | runtime::Request::Detach { .. } => Some(None),
+        _ => None,
+    }
+}
+
+/// Whether the positions `taken` (a request's, as [`taken_away`] states them) name position `at`
+/// of class `class`.
+fn names(taken: Option<(u8, u32, u32)>, class: u8, at: u32) -> bool {
+    taken.is_none_or(|(of, from, to)| of == class && from <= at && at < to)
 }
 
 /// A completion as the scheduler applies it: the number and request it responds (number 0 and
@@ -138,6 +175,7 @@ impl Pair {
             behind_stamps: Vec::new(),
             behind_grows: HashMap::new(),
             filling: HashMap::new(),
+            given_up: Vec::new(),
         }
     }
 
@@ -468,6 +506,13 @@ impl Pair {
             owed = owed.saturating_add(bytes);
             // `Instance` acts for no owner.
             let owner = super::types::owner_of(&request);
+            if let (Some(owner), Some(positions)) = (owner, taken_away(&request)) {
+                self.given_up.push(GivenUp {
+                    owner,
+                    positions,
+                    number,
+                });
+            }
             self.outstanding.insert(number, (owner, request, bytes));
         }
         self.held.extend(requests);
@@ -529,6 +574,7 @@ impl Pair {
                 continue;
             }
             self.map(executor, id, &request, &completion);
+            self.prune_given_up();
             return Ok(Some((id, Some(request), completion)));
         }
         Ok(None)
@@ -553,14 +599,78 @@ impl Pair {
                     executor.map(*group, *slot, number, Some(waited), given);
                 }
             }
-            (runtime::Request::Grow { .. }, Completion::Place { owner, blocks, .. })
-                if !blocks.is_empty() =>
-            {
-                self.give(executor, *owner, id, request, completion)
+            (
+                runtime::Request::Grow { .. },
+                Completion::Place {
+                    owner,
+                    through,
+                    blocks,
+                },
+            ) if !blocks.is_empty() => {
+                let gone = self.superseded(*owner, id.0);
+                let kept: Vec<_> = blocks
+                    .iter()
+                    .filter(|(class, at, _)| !gone.iter().any(|taken| names(*taken, *class, *at)))
+                    .cloned()
+                    .collect();
+                if !kept.is_empty() {
+                    let placed = Completion::Place {
+                        owner: *owner,
+                        through: *through,
+                        blocks: kept,
+                    };
+                    self.give(executor, *owner, id, request, &placed);
+                }
             }
-            (runtime::Request::Pin { owner, .. }, Completion::Pinned { .. })
-            | (runtime::Request::Import { owner, .. }, Completion::Imported { .. }) => {
-                self.give(executor, *owner, id, request, completion);
+            (
+                runtime::Request::Pin {
+                    owner,
+                    class,
+                    at,
+                    keys,
+                },
+                Completion::Pinned { blocks, host },
+            ) => {
+                // The pinned blocks lie at `at`, `at + 1`, ...: each run of them no later request
+                // took away is entered as a pin of its own keys.
+                let gone = self.superseded(*owner, id.0);
+                let mut run: Option<usize> = None;
+                for index in 0..=blocks.len() {
+                    let position = at.saturating_add(u32::try_from(index).unwrap_or(u32::MAX));
+                    let kept = index < blocks.len()
+                        && !gone.iter().any(|taken| names(*taken, *class, position));
+                    match (kept, run) {
+                        (true, None) => run = Some(index),
+                        (false, Some(start)) => {
+                            run = None;
+                            let first = at.saturating_add(u32::try_from(start).unwrap_or(u32::MAX));
+                            let pin = runtime::Request::Pin {
+                                owner: *owner,
+                                class: *class,
+                                at: first,
+                                keys: keys[start..index].to_vec(),
+                            };
+                            let pinned = Completion::Pinned {
+                                blocks: blocks[start..index].to_vec(),
+                                host: *host,
+                            };
+                            self.give(executor, *owner, id, &pin, &pinned);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (runtime::Request::Import { owner, tables, .. }, Completion::Imported { .. }) => {
+                // An import's pages are entered whole, or not at all once a later request took
+                // any of its positions away.
+                let gone = self.superseded(*owner, id.0);
+                let taken = tables.iter().any(|&(class, at, count)| {
+                    (at..at.saturating_add(count))
+                        .any(|position| gone.iter().any(|taken| names(*taken, class, position)))
+                });
+                if !taken {
+                    self.give(executor, *owner, id, request, completion);
+                }
             }
             // A clone's copy is queued for the next batch of its group's workers, and once its
             // `Finish` is answered `Cloned` the owner's pages it filled are entered writable.
@@ -577,6 +687,54 @@ impl Pair {
             }
             _ => {}
         }
+    }
+
+    /// The positions of `owner` that requests submitted after its request `number` take away
+    /// (as [`taken_away`] states each): those written under a later number, and every one being
+    /// stamped, waiting for the owner's growth or held, which reach the pool after every request
+    /// written.
+    fn superseded(&self, owner: OwnerId, number: u64) -> Vec<Option<(u8, u32, u32)>> {
+        let mut taken: Vec<Option<(u8, u32, u32)>> = self
+            .given_up
+            .iter()
+            .filter(|given| given.owner == owner && given.number > number)
+            .map(|given| given.positions)
+            .collect();
+        let pending = self
+            .stamping
+            .values()
+            .filter(|waiting| waiting.owner == owner)
+            .flat_map(|waiting| std::iter::once(&waiting.request).chain(&waiting.following))
+            .chain(
+                self.behind_grows
+                    .get(&owner)
+                    .into_iter()
+                    .flat_map(|(_, waiting)| waiting.iter()),
+            )
+            .chain(
+                self.held
+                    .iter()
+                    .filter(|request| super::types::owner_of(request) == Some(owner)),
+            );
+        taken.extend(pending.filter_map(taken_away));
+        taken
+    }
+
+    /// Drops each record of [`Pair::given_up`] written no later than every request of its owner
+    /// still outstanding: it supersedes no completion still to be read.
+    fn prune_given_up(&mut self) {
+        let mut earliest: HashMap<OwnerId, u64> = HashMap::new();
+        for (&number, (owner, ..)) in &self.outstanding {
+            if let Some(owner) = owner {
+                let first = earliest.entry(*owner).or_insert(number);
+                *first = (*first).min(number);
+            }
+        }
+        self.given_up.retain(|given| {
+            earliest
+                .get(&given.owner)
+                .is_some_and(|first| given.number > *first)
+        });
     }
 
     /// Hands a completion that gives entries of `owner` to the executor under its slot, or keeps

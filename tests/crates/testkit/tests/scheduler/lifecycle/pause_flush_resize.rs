@@ -373,13 +373,13 @@ fn a_change_of_numerics_withdraws_the_answer_a_pause_split_the_placements_of() {
 }
 
 /// A request whose pin of another request's published blocks is still at the buffer pool when
-/// the numerics change is preempted by the replacement: its release waits for the pin's answer,
-/// so the blocks the pin enters in the executor's tables leave them again, and the request
-/// resumes, computes its record again under the new numerics and runs to its end (the fake
-/// device checks that no completion reaches the tables after a request that gave up its
+/// the numerics change is preempted by the replacement: the pin's answer, read after the
+/// request's release of those positions, enters none of them in the executor's tables, and the
+/// request resumes, computes its record again under the new numerics and runs to its end (the
+/// fake device checks that no completion reaches the tables after a request that gave up its
 /// positions).
 #[test]
-fn a_change_of_numerics_releases_a_request_after_its_pin_in_flight_is_answered() {
+fn a_change_of_numerics_enters_no_block_a_preempted_request_s_pin_answers_late() {
     let mut harness = Deployment::tokens().build();
     let first = harness.submit(token(1, 13, 30));
     harness.run_until(80, |harness| harness.tokens(first).len() >= 3);
