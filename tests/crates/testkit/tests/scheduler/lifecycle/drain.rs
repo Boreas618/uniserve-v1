@@ -20,7 +20,7 @@ use proto::request::{Event, FinishReason, GenerationRequest, MigrationCause, Req
 use storage::Key;
 use storage::runtime::{Completion, Request};
 
-use crate::harness::{BLOCK, Deployment, Harness, token};
+use crate::harness::{BLOCK, Deployment, Harness, sharing, token};
 
 /// Whether `event` is the `Migratable` of a drain with no stored step.
 fn drained(event: Option<&Event>) -> bool {
@@ -492,6 +492,77 @@ fn a_drained_request_s_terminal_waits_for_its_commits() {
         drained(harness.events(id).last()),
         "{:?}",
         harness.events(id)
+    );
+}
+
+/// The keys of the host-tier `Store`s the scheduler asked the pool for.
+fn host_stores(harness: &Harness) -> Vec<Key> {
+    let taken = harness.taken().into_iter();
+    taken
+        .flat_map(|request| match request {
+            Request::Store { keys, .. } => keys,
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+/// A drain waits for the host-tier stores still copying, and only for those (SD §4.4 "The write
+/// policy"): a store the pool answers without a copy has ended. A successor epoch that computes
+/// again a prompt its predecessor computed and stored on the host publishes the prompt's blocks
+/// and offers them to the host tier, which holds them already; once its request ended, its
+/// drain is responded to.
+#[test]
+fn a_drain_is_responded_to_after_stores_the_host_already_held() {
+    let mut first = Deployment::tokens().host(64).build();
+    let computed = first.submit(token(1, 13, 3));
+    first.settle(100);
+    assert!(first.terminal(computed).is_some());
+    let stored = host_stores(&first);
+    assert!(!stored.is_empty(), "the first epoch stores its blocks");
+
+    let mut successor = first.succeed(Deployment::tokens().host(64));
+    // The same prompt, read from no cache: the successor computes and publishes its blocks.
+    let mut again = sharing(2, 1, 13, 3);
+    again.cache.read = false;
+    let id = successor.submit(again);
+    successor.run_until(200, |harness| harness.terminal(id).is_some());
+    assert!(successor.finished_with(id, FinishReason::MaxTokens));
+    successor.settle(50);
+    assert!(
+        host_stores(&successor)
+            .iter()
+            .any(|key| stored.contains(key)),
+        "the successor offers a block the host holds"
+    );
+
+    let replied = successor.drain(Instant::now() + Duration::from_secs(60));
+    assert!(
+        replied_within(&mut successor, &replied, 20),
+        "{}",
+        successor.summary()
+    );
+}
+
+/// A store the host tier has no room for has ended as well: a request whose prompt fills more
+/// blocks than a host tier of one block holds runs to its end, and the drain after it is
+/// responded to.
+#[test]
+fn a_drain_is_responded_to_after_stores_the_host_had_no_room_for() {
+    let mut harness = Deployment::tokens().host(1).build();
+    let id = harness.submit(token(1, 13, 3));
+    harness.run_until(200, |harness| harness.terminal(id).is_some());
+    assert!(harness.finished_with(id, FinishReason::MaxTokens));
+    harness.settle(50);
+    assert!(
+        host_stores(&harness).len() > 1,
+        "more blocks than the host holds are offered"
+    );
+
+    let replied = harness.drain(Instant::now() + Duration::from_secs(60));
+    assert!(
+        replied_within(&mut harness, &replied, 20),
+        "{}",
+        harness.summary()
     );
 }
 
