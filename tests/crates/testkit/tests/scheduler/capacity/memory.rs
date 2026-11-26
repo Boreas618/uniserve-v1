@@ -13,11 +13,11 @@ use std::collections::HashMap;
 use engine::batch::Batch;
 use engine::batch::cache::ContextPolicy;
 use engine::scheduler::Message;
-use proto::request::FinishReason;
+use proto::request::{FinishReason, RequestId};
 use storage::Key;
 use storage::runtime::{Completion, GroupId, Medium, OwnerId, Request};
 
-use crate::harness::{A, BLOCK, Deployment, Harness, token};
+use crate::harness::{A, BLOCK, Deployment, Harness, row_positions, sharing, token};
 
 /// A sliding window of eight tokens, two blocks.
 const WINDOW: ContextPolicy = ContextPolicy::windowed(8);
@@ -189,14 +189,17 @@ fn keys_of(commits: &HashMap<u8, Vec<(u32, Key)>>, class: u8) -> Vec<Key> {
 
 /// Every key a `Store` to the host tier the buffer pool took named, in order.
 fn host_stores(harness: &Harness) -> Vec<Key> {
-    let stores = harness.taken().into_iter().flat_map(|request| match request {
-        Request::Store {
-            keys,
-            tier: Medium::Host,
-            ..
-        } => keys,
-        _ => Vec::new(),
-    });
+    let stores = harness
+        .taken()
+        .into_iter()
+        .flat_map(|request| match request {
+            Request::Store {
+                keys,
+                tier: Medium::Host,
+                ..
+            } => keys,
+            _ => Vec::new(),
+        });
     stores.collect()
 }
 
@@ -212,13 +215,16 @@ fn on_the_host(harness: &Harness) -> Vec<Key> {
             _ => None,
         })
         .collect();
-    let stored = harness.responses().into_iter().flat_map(|response| match response {
-        (Request::Store { .. }, Completion::Stored { keys }) => keys,
-        (Request::Finish { copy, .. }, Completion::Stored { .. }) => {
-            stores.get(&copy.0).cloned().unwrap_or_default()
-        }
-        _ => Vec::new(),
-    });
+    let stored = harness
+        .responses()
+        .into_iter()
+        .flat_map(|response| match response {
+            (Request::Store { .. }, Completion::Stored { keys }) => keys,
+            (Request::Finish { copy, .. }, Completion::Stored { .. }) => {
+                stores.get(&copy.0).cloned().unwrap_or_default()
+            }
+            _ => Vec::new(),
+        });
     stored.collect()
 }
 
@@ -312,4 +318,78 @@ fn a_demotion_stores_the_cached_blocks_the_host_lacks_before_it_replies() {
     plain.apply(Message::Demote(kv, 0, reply));
     plain.step();
     assert_eq!(replied.try_recv().ok(), Some(0));
+}
+
+/// The hit counters of every report up to the next one: the tokens of the hits, and those
+/// loaded from the host.
+fn hits(harness: &mut Harness) -> (u64, u64) {
+    harness.next_report();
+    let reports = harness.reports();
+    let stats = reports.iter().map(|report| &report.prefix_cache_stats);
+    stats.fold((0, 0), |(hits, host), stats| {
+        (hits + stats.base.hits, host + stats.host_hits)
+    })
+}
+
+/// The first cache position request `id`'s first prefill or decode wrote.
+fn first_written(harness: &Harness, id: RequestId) -> Option<i32> {
+    let batches = harness.batches().into_iter();
+    let mut calls = batches.filter(|batch| {
+        (batch.function == "prefill" || batch.function == "decode") && batch.requests.contains(&id)
+    });
+    calls
+        .next()
+        .and_then(|first| row_positions(&first, id).first().copied())
+}
+
+/// A deployment with a host tier of 64 units where request 1, of a prompt of 13 tokens,
+/// committed its three prompt blocks and stored them on the host, whose device copies a flush
+/// then evicted: a request of the same prompt finds them on the host alone. Returns the harness
+/// and the blocks' keys.
+fn stored_on_the_host() -> (Harness, Vec<Key>) {
+    let mut harness = Deployment::tokens().host(64).build();
+    let first = harness.submit(token(1, 13, 3));
+    harness.settle(100);
+    let keys = keys_of(&commits(&harness, harness.owner(first, A).unwrap()), 0);
+    assert_eq!(keys.len(), 3);
+    let held = on_the_host(&harness);
+    assert!(keys.iter().all(|key| held.contains(key)), "{held:?}");
+    let (reply, flushed) = crossbeam_channel::bounded(1);
+    harness.apply(Message::Flush(reply));
+    harness.run_until(10, |_| flushed.try_recv().is_ok());
+    harness.settle(50);
+    (harness, keys)
+}
+
+/// A prefix the device no longer holds and the host does is loaded into the request's own pages
+/// at its positions, and the request computes from it; its hit is counted as a hit and a host
+/// hit (SD §4.4 "Pins, loads, clones and prefetches", "Hit statistics"; §7.5).
+#[test]
+fn a_host_hit_is_loaded_and_counted_as_a_host_hit() {
+    let (mut harness, keys) = stored_on_the_host();
+    let skip = harness.taken().len();
+    let reader = harness.submit(sharing(2, 1, 13, 2));
+    harness.settle(100);
+
+    let owner = harness.owner(reader, A).unwrap();
+    let loads: Vec<(u32, Vec<Key>)> = harness
+        .taken()
+        .into_iter()
+        .skip(skip)
+        .filter_map(|request| match request {
+            Request::Load {
+                owner: of,
+                at,
+                keys,
+                ..
+            } if of == owner => Some((at, keys)),
+            _ => None,
+        })
+        .collect();
+    let expected: Vec<(u32, Vec<Key>)> =
+        (0..).zip(&keys).map(|(at, key)| (at, vec![*key])).collect();
+    assert_eq!(loads, expected);
+    assert_eq!(first_written(&harness, reader), Some(12));
+    assert_eq!(harness.tokens(reader).len(), 2);
+    assert_eq!(hits(&mut harness), (12, 12));
 }

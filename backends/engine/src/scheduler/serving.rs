@@ -51,8 +51,8 @@ use evoserve_core::contexts::KeyForm;
 use evoserve_core::decision::Pick;
 use evoserve_core::requests::Stop;
 use evoserve_core::serving::{
-    Answer, Arrival, End, Event as Emitted, Forget, Grow, Input, Launch, LaunchRow, Map, Output,
-    Publish, Reclaim, Release, RowOutcome, Store,
+    Answer, Arrival, End, Event as Emitted, Forget, Grow, Input, Launch, LaunchRow, Load, Map,
+    Output, Publish, Reclaim, Release, RowOutcome, Store,
 };
 use proto::request::{Event, FinishReason, PositionLogprobs, RejectionKind, RequestId, StopReason};
 use storage::Key;
@@ -104,6 +104,14 @@ pub(super) struct Pinning {
     keys: Vec<Key>,
     replaces: bool,
     clone: bool,
+}
+
+/// A `Load` under way: the owner the host tier's blocks are loaded into and, per block, its
+/// class, position, key and whether its load ended well (`None`: not answered yet).
+pub(super) struct Loading {
+    load: Load,
+    owner: OwnerId,
+    blocks: Vec<(u8, u32, Key, Option<bool>)>,
 }
 
 /// A request's move to another group (`Migrate`) under way: the pool lends its old owner, the
@@ -304,6 +312,12 @@ impl Scheduler {
         self.reject_waiting();
 
         while let Some(&id) = self.waiting.front() {
+            // With a host tier, the first arrival asks the pool for its catalogue
+            // (`Arrival::continues`); the others wait for that answer, so that each finds what
+            // an engine before this one left on the host.
+            if self.lists_first() && !self.listing.is_empty() {
+                break;
+            }
             let home = (0..self.groups.len())
                 .filter(|&index| {
                     self.homes_request(index, id) && self.groups[index].held < self.slots(index)
@@ -356,7 +370,9 @@ impl Scheduler {
                 no_write: !input.cache.write,
                 // A migrated request's prompt holds what another engine generated: its blocks
                 // are in the pool, published through that engine's catalogue.
-                continues: !input.generated_token_ids.is_empty(),
+                // Until the scheduler first learned the pool's catalogue, a request's blocks may
+                // lie on the host tier from an engine before this one, which it outlives.
+                continues: !input.generated_token_ids.is_empty() || self.lists_first(),
                 // P/D: a request whose prompt a prefill replica computed imports the positions
                 // its lend holds.
                 import: input
@@ -720,7 +736,7 @@ impl Scheduler {
                 }
                 Output::Forget(forget) => self.forget(&forget),
                 Output::Migrate(migrate) => self.migrate(migrate),
-                Output::Load(load) => self.unasked("load host-tier blocks", load.request()),
+                Output::Load(load) => self.load(load),
                 Output::List(list) => {
                     self.pair.submit(runtime::Request::List);
                     self.listing.push_back(list);
@@ -1507,11 +1523,20 @@ impl Scheduler {
                     .map(|(context, index, key)| ((*context, *index), *key)),
             );
         }
+        // An admission's blocks its loads already put in the owner's pages are not pinned
+        // again.
+        let loaded = match self.cache.get_mut(&id) {
+            Some(entry) if admission => std::mem::take(&mut entry.loaded),
+            _ => Vec::new(),
+        };
         for (context, index, key) in blocks {
             let Some(&class) = self.contexts.get(context) else {
                 continue;
             };
             let at = self.position(class, index);
+            if loaded.contains(&(class, at)) {
+                continue;
+            }
             match runs.last_mut() {
                 Some((last, start, keys))
                     if *last == class
@@ -2123,11 +2148,27 @@ impl Scheduler {
             return;
         };
         let mut blocks = Vec::new();
+        let mut tiered = Vec::new();
         if let Completion::Listing { keys } = completion {
             let bit = 1u64.checked_shl(list.group()).unwrap_or(0);
             let decls = self.serving.contexts().decls().to_vec();
-            for (key, class, tokens, _, held, _) in keys {
+            for (key, class, tokens, _, held, hosts) in keys {
+                // A block the host tier holds and the group can load, of a class with a host
+                // tier, is learned as the tier's; a tail is never stored there.
                 if held & bit == 0 {
+                    let loadable = hosts & bit != 0
+                        && self.hosted.contains(&class)
+                        && usize::from(tokens) >= self.block_size;
+                    if let (true, Some(context)) =
+                        (loadable, self.contexts.iter().position(|of| *of == class))
+                    {
+                        let form = if decls.get(context).is_some_and(|decl| decl.by_content) {
+                            KeyForm::Content
+                        } else {
+                            KeyForm::Prefix
+                        };
+                        tiered.push((evoserve_core::key::Key(key.0), context, form));
+                    }
                     continue;
                 }
                 let Some(context) = self.contexts.iter().position(|of| *of == class) else {
@@ -2146,7 +2187,111 @@ impl Scheduler {
                 blocks.push((self.blocks.identity(key), digest, context, form));
             }
         }
-        self.take(list.listed(blocks, Vec::new()));
+        let first = !self.listed_once;
+        self.listed_once = true;
+        self.take(list.listed(blocks, tiered));
+        self.perform();
+        // The arrivals held for the first listing arrive now.
+        if first {
+            self.admit();
+            self.perform();
+        }
+    }
+
+    /// Whether an arrival asks the pool for its catalogue before any other does: with a host
+    /// tier, which outlives the engines, until the scheduler first learned the catalogue.
+    fn lists_first(&self) -> bool {
+        !self.hosted.is_empty() && !self.listed_once
+    }
+
+    /// `Load`: the host tier's blocks a waiting request's start reaches are copied into its
+    /// owner's pages at their positions, a `Load` per block; once every one is answered the
+    /// machine learns the identities of those loaded (`Load::loaded`), counted as host hits, and
+    /// admits the request, whose map finds those positions filled.
+    fn load(&mut self, load: Load) {
+        let id = RequestId(load.request());
+        let owner = self
+            .cache
+            .get(&id)
+            .and_then(|entry| entry.owner)
+            .map(|(owner, _)| owner);
+        let Some(owner) = owner else {
+            self.take(load.loaded(Vec::new()));
+            self.perform();
+            return;
+        };
+        let mut blocks = Vec::new();
+        for (context, index, digest) in load.blocks() {
+            let Some(&class) = self.contexts.get(*context) else {
+                continue;
+            };
+            let at = self.position(class, *index);
+            let key = Key(digest.0);
+            self.pair.submit(runtime::Request::Load {
+                owner,
+                class,
+                at,
+                keys: vec![key],
+            });
+            blocks.push((class, at, key, None));
+        }
+        if blocks.is_empty() {
+            self.take(load.loaded(Vec::new()));
+            self.perform();
+            return;
+        }
+        self.loading.push(Loading {
+            load,
+            owner,
+            blocks,
+        });
+    }
+
+    /// The pool's answer to a block's `Load` of `owner`, at `(class, at)`: loaded (`ok`) or not.
+    /// A `Load` whose blocks are all answered gives the machine the identities of those loaded,
+    /// in its order, up to the first not loaded.
+    fn loaded(&mut self, owner: OwnerId, class: u8, at: u32, ok: bool) {
+        let Some(position) = self.loading.iter().position(|loading| {
+            loading.owner == owner
+                && loading
+                    .blocks
+                    .iter()
+                    .any(|block| block.0 == class && block.1 == at && block.3.is_none())
+        }) else {
+            return;
+        };
+        let loading = &mut self.loading[position];
+        if let Some(block) = loading
+            .blocks
+            .iter_mut()
+            .find(|block| block.0 == class && block.1 == at && block.3.is_none())
+        {
+            block.3 = Some(ok);
+        }
+        if loading.blocks.iter().any(|block| block.3.is_none()) {
+            return;
+        }
+        let loading = self.loading.remove(position);
+        let id = RequestId(loading.load.request());
+        let mut ids = Vec::new();
+        let mut filled = Vec::new();
+        for (class, at, key, ok) in &loading.blocks {
+            if *ok != Some(true) {
+                break;
+            }
+            ids.push(self.blocks.identity(*key));
+            filled.push((*class, *at));
+        }
+        let tokens = (filled.len() * self.block_size) as u64;
+        self.stats.prefix_cache_stats.host_hits = self
+            .stats
+            .prefix_cache_stats
+            .host_hits
+            .saturating_add(tokens);
+        if let Some(entry) = self.cache.get_mut(&id) {
+            entry.loaded.extend(filled);
+        }
+        self.take(loading.load.loaded(ids));
         self.perform();
     }
 
@@ -2275,6 +2420,38 @@ impl Scheduler {
         completion: &Completion,
     ) {
         match (request, completion) {
+            // A host-tier block's load into a waiting request's owner: copied by the group's
+            // workers with their next batch, its `Finish` answered `Loaded` once the owner's
+            // pages hold it.
+            (
+                Some(runtime::Request::Load {
+                    owner, class, at, ..
+                }),
+                Completion::Copy { group, .. },
+            ) => {
+                self.load_copies.insert(number.0, (*owner, *class, *at));
+                self.carry(*group);
+            }
+            (
+                Some(runtime::Request::Load {
+                    owner, class, at, ..
+                }),
+                Completion::Loaded,
+            ) => self.loaded(*owner, *class, *at, true),
+            (
+                Some(runtime::Request::Load {
+                    owner, class, at, ..
+                }),
+                Completion::Refused { .. } | Completion::Done,
+            ) => self.loaded(*owner, *class, *at, false),
+            (Some(runtime::Request::Finish { copy, .. }), completion)
+                if self.load_copies.contains_key(&copy.0) =>
+            {
+                if let Some((owner, class, at)) = self.load_copies.remove(&copy.0) {
+                    let ok = matches!(completion, Completion::Loaded | Completion::Duplicate);
+                    self.loaded(owner, class, at, ok);
+                }
+            }
             (Some(runtime::Request::Store { keys, .. }), Completion::Copy { group, .. }) => {
                 self.store_copies.insert(number.0, keys.clone());
                 self.carry(*group);

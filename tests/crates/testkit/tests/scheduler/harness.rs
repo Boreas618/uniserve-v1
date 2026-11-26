@@ -494,7 +494,9 @@ impl Deployment {
             .iter()
             .map(|(policy, positions)| Class {
                 units: 0,
-                host: host.filter(|_| !policy.is_overwrite()).map(|host| (host, 1)),
+                host: host
+                    .filter(|_| !policy.is_overwrite())
+                    .map(|host| (host, 1)),
                 tensors: [0; 32],
                 encoding: [0; 32],
                 context: Some(if policy.is_overwrite() {
