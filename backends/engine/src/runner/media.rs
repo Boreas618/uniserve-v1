@@ -139,6 +139,23 @@ pub(crate) struct MediaRunner {
     ranks: BTreeMap<String, Vec<usize>>,
     /// The flows of the request each slot serves, by slot.
     flows: HashMap<u32, Flow>,
+    /// The video units of the request each slot serves that encode while its later calls run:
+    /// each of the frames a call finished (`Outputs::finishing` of the `rgb` buffer), from its
+    /// first frame, on a thread of its own; the rank that writes the container muxes them.
+    encoding: HashMap<u32, Encoding>,
+}
+
+/// A video unit encoding on a thread of its own: its first frame, its frames, and the thread
+/// that returns its encoded bytes.
+type Unit = (u32, u32, std::thread::JoinHandle<evoserve::Result<Vec<u8>>>);
+
+/// The video units of one request encoding beside its calls ([`MediaRunner::encode_finished`]).
+struct Encoding {
+    request: RequestId,
+    /// How the container is written, as the model's processor stated it.
+    muxing: Muxing,
+    /// Each unit's first frame, its frames and its encoding.
+    units: Vec<Unit>,
 }
 
 impl MediaRunner {
@@ -184,6 +201,7 @@ impl MediaRunner {
             position,
             ranks,
             flows: HashMap::new(),
+            encoding: HashMap::new(),
         }
     }
 
@@ -625,10 +643,12 @@ impl MediaRunner {
         let call = lent(&self.contexts, &pages, held, &media, (function, row.call));
         // Each call starts the region's allocator empty and stages its host values through the
         // graphs' page-locked staging buffer, which the stream passed once the call returns.
-        self.graphs
+        let finished = self
+            .graphs
             .run_eager(self.staging, || self.model.call_media(&call))?;
         drop(call);
         self.synchronize()?;
+        self.encode_finished(function, row, &finished)?;
 
         let mut output = performed();
         output.committed = 1;
@@ -642,7 +662,7 @@ impl MediaRunner {
     /// `pcm` buffers read and muxed by the model's processor; `None` on a rank that holds no
     /// `rgb` buffer of it, and on every rank of a split block but its first, which hold the same
     /// video.
-    fn mux(&self, function: &str, row: &MediaRow) -> Result<Option<MediaOutput>> {
+    fn mux(&mut self, function: &str, row: &MediaRow) -> Result<Option<MediaOutput>> {
         let first = self.ranks.get(function).and_then(|ranks| ranks.first());
         if first.is_some_and(|first| *first != self.position) {
             return Ok(None);
@@ -676,19 +696,151 @@ impl MediaRunner {
             frames: frames as u32,
             samples: u32::try_from(pcm.len() / 4).unwrap_or(u32::MAX),
         };
-        let muxing = self
-            .processors
-            .mux(&self.modules, &decoded)
-            .map_err(|error| {
-                Error::Invalid(format!("the model's processor muxes no video: {error}"))
-            })?;
-        let container = mp4(&decoded, &muxing, &self.read(rgb)?, &pcm)?;
+        let encoded = self.encoding.remove(&row.slot).filter(|encoding| {
+            encoding.request == row.request && covers(&encoding.units, decoded.frames)
+        });
+        let container = match encoded {
+            // Every frame encoded as its call finished it: the container joins the units.
+            Some(encoding) => {
+                let units = encoding
+                    .units
+                    .into_iter()
+                    .map(|(.., unit)| {
+                        unit.join().unwrap_or_else(|_| {
+                            Err(evoserve::Error::new("an encoding thread panicked"))
+                        })
+                    })
+                    .collect::<evoserve::Result<Vec<_>>>()
+                    .map_err(|error| Error::Invalid(format!("muxing the video: {error}")))?;
+                mux_units(&encoding.muxing, units, &pcm)?
+            }
+            None => {
+                let muxing = self.muxing(&decoded)?;
+                mp4(&decoded, &muxing, &self.read(rgb)?, &pcm)?
+            }
+        };
+        let muxing = self.muxing(&decoded)?;
         let medium = MappedMedia::copy(&container)
             .map_err(|error| Error::Invalid(format!("the muxed video is not kept: {error}")))?;
         Ok(Some(MediaOutput {
             media: Arc::new(medium),
             content_type: muxing.content_type,
         }))
+    }
+
+    /// How the model's processor writes the container of `decoded` (`Processor::mux`).
+    fn muxing(&self, decoded: &Decoded) -> Result<Muxing> {
+        self.processors
+            .mux(&self.modules, decoded)
+            .map_err(|error| Error::Invalid(format!("the model's processor muxes no video: {error}")))
+    }
+
+    /// Starts encoding the video frames the call of `function` of `row`'s request finished
+    /// (`finished`, from the model's `Outputs::finishing`), each run a unit of its own on a
+    /// thread, on the rank that writes the request's container: the frames are read now, and
+    /// the unit encodes while the request's later calls run. Other buffers' rows, and every
+    /// rank that writes no container, start nothing.
+    ///
+    /// # Errors
+    ///
+    /// A buffer the rank does not hold, or rows past it.
+    fn encode_finished(
+        &mut self,
+        function: &str,
+        row: &MediaRow,
+        finished: &[(String, u32, u32)],
+    ) -> Result<()> {
+        let first = self.ranks.get(function).and_then(|ranks| ranks.first());
+        if first.is_some_and(|first| *first != self.position) {
+            return Ok(());
+        }
+        let frames: Vec<(u32, u32)> = finished
+            .iter()
+            .filter(|(buffer, ..)| buffer == RGB)
+            .map(|(_, first, rows)| (*first, *rows))
+            .collect();
+        if frames.is_empty() || self.stream.is_none() {
+            return Ok(());
+        }
+        let Some(held) = self.held.get(&row.slot) else {
+            return Ok(());
+        };
+        let buffer = |name: &str| {
+            held.workspace
+                .iter()
+                .find(|(held, _)| held == name)
+                .map(|(_, tensor)| tensor.clone())
+        };
+        let Some(rgb) = buffer(RGB) else {
+            return Ok(());
+        };
+        let &[total, height, width, _] = rgb.dims() else {
+            return Err(Error::Invalid(format!(
+                "a request's `rgb` is [frames, rows, columns, 3], not {:?}",
+                rgb.dims()
+            )));
+        };
+        // The container's rates are the processor's for the whole video.
+        let samples = buffer(PCM).map_or(0, |pcm| pcm.dims().first().copied().unwrap_or(0));
+        let decoded = Decoded {
+            width: width as u32,
+            height: height as u32,
+            frames: total as u32,
+            samples: u32::try_from(samples).unwrap_or(u32::MAX),
+        };
+        if self
+            .encoding
+            .get(&row.slot)
+            .is_none_or(|encoding| encoding.request != row.request)
+        {
+            let muxing = self.muxing(&decoded)?;
+            self.encoding.insert(
+                row.slot,
+                Encoding {
+                    request: row.request,
+                    muxing,
+                    units: Vec::new(),
+                },
+            );
+        }
+        let frame_bytes = width * height * 3;
+        for (first, count) in frames {
+            let pixels = self.read_rows(&rgb, first as usize * frame_bytes, count as usize * frame_bytes)?;
+            let Some(encoding) = self.encoding.get_mut(&row.slot) else {
+                break;
+            };
+            let frame_rate = encoding.muxing.frame_rate;
+            let (width, height) = (width as u32, height as u32);
+            let unit = std::thread::Builder::new()
+                .name("media-encode".to_owned())
+                .spawn(move || {
+                    use evoserve::objects::MediaObject as _;
+                    crate::package::media::HostMedia.encode_video(&pixels, width, height, count, frame_rate)
+                })
+                .map_err(|error| Error::Invalid(format!("starting a unit's encoding: {error}")))?;
+            encoding.units.push((first, count, unit));
+        }
+        Ok(())
+    }
+
+    /// `bytes` bytes of `tensor`, a contiguous buffer on the runner's device, from byte
+    /// `offset`, read to the host.
+    fn read_rows(&self, tensor: &Tensor, offset: usize, bytes: usize) -> Result<Vec<u8>> {
+        let stream = self.stream.as_ref().ok_or(Error::State(
+            "a runner that holds no device reads no buffer",
+        ))?;
+        let mut host = vec![0u8; bytes];
+        let mut batch = CopyBatch::new(SourceOrder::DuringCall);
+        batch.push(
+            host.as_mut_ptr() as u64,
+            super::address(tensor)? + offset as u64,
+            bytes,
+        );
+        // SAFETY: the destination is `host`, alive until the stream synchronizes below, and the
+        // source lies in the buffer the runner holds, written by calls the stream ordered before.
+        unsafe { batch.submit(stream) }?;
+        stream.synchronize()?;
+        Ok(host)
     }
 
     /// The bytes of `tensor`, a contiguous buffer on the runner's device, read to the host.
@@ -770,6 +922,43 @@ fn mp4(decoded: &Decoded, muxing: &Muxing, rgb: &[u8], pcm: &[u8]) -> Result<Vec
             muxing.frame_rate,
             muxing.sample_rate,
         )
+        .map_err(failed)
+}
+
+/// Whether `units` (each its first frame and its frames) are every frame of a video of `frames`
+/// frames, once each, in order.
+fn covers(units: &[Unit], frames: u32) -> bool {
+    let mut next = 0;
+    for (first, count, _) in units {
+        if *first != next {
+            return false;
+        }
+        next += count;
+    }
+    next == frames
+}
+
+/// The MP4 of the encoded video `units`, in order, and the soundtrack `pcm` as `muxing` states.
+///
+/// # Errors
+///
+/// A container other than the base's MP4, or media the codec refuses.
+fn mux_units(muxing: &Muxing, units: Vec<Vec<u8>>, pcm: &[u8]) -> Result<Vec<u8>> {
+    use evoserve::objects::MediaObject as _;
+
+    if muxing.content_type != MP4 {
+        return Err(Error::Unsupported(format!(
+            "the model's processor muxes into `{}`, and the base writes `{MP4}` alone",
+            muxing.content_type
+        )));
+    }
+    let media = crate::package::media::HostMedia;
+    let failed = |error: evoserve::Error| Error::Invalid(format!("muxing the video: {error}"));
+    let audio = media
+        .encode_audio(pcm, muxing.sample_rate)
+        .map_err(failed)?;
+    media
+        .mux_mp4(&units, &audio, muxing.frame_rate, muxing.sample_rate)
         .map_err(failed)
 }
 
@@ -1028,6 +1217,7 @@ impl Runner for MediaRunner {
                 self.held.remove(&change.slot);
                 self.conditions.remove(&change.slot);
                 self.flows.remove(&change.slot);
+                self.encoding.remove(&change.slot);
             }
         }
         lock(&self.cache).apply(changes, self.stream.as_ref())

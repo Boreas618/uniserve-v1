@@ -350,6 +350,9 @@ pub struct Outputs {
     pub(crate) propose: Option<Proposal>,
     pub(crate) hidden: Option<Tensor>,
     pub(crate) named: Vec<(Cow<'static, str>, Tensor)>,
+    /// The rows of the request's buffers a media call finished: `(buffer, first, rows)`.
+    #[serde(default)]
+    pub(crate) finished: Vec<(Cow<'static, str>, u32, u32)>,
 }
 
 /// The tokens a function proposes for each row's next step, which that step takes after the
@@ -428,6 +431,22 @@ impl Outputs {
     pub fn with(mut self, name: &'static str, values: Tensor) -> Self {
         self.named.push((Cow::Borrowed(name), values));
         self
+    }
+
+    /// States that rows `first..first + rows` of the request's buffer `buffer` (along its first
+    /// axis) hold their final values once this media call ran: no later call of the request
+    /// writes them, so the base may read them while the request's later calls run (a video's
+    /// frames, which it encodes while the clips after them decode).
+    pub fn finishing(mut self, buffer: &'static str, first: u32, rows: u32) -> Self {
+        self.finished.push((Cow::Borrowed(buffer), first, rows));
+        self
+    }
+
+    /// The rows of the request's buffers this call finished ([`Outputs::finishing`]).
+    pub fn finished(&self) -> impl Iterator<Item = (&str, u32, u32)> {
+        self.finished
+            .iter()
+            .map(|(buffer, first, rows)| (buffer.as_ref(), *first, *rows))
     }
 
     /// The output named `name`, when the function stated one.

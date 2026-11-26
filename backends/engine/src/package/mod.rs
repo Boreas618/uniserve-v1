@@ -1226,13 +1226,14 @@ impl PackageModel {
     /// Runs `call`, one call of a media request (`Model::forward` of a batch of that one
     /// request): the model reads the request's record and the call's index among its calls
     /// through the request it is lent, its prompt's ids, each context's halves and the
-    /// request's buffers by name, and writes what it computes into them. Nothing it returns is
-    /// kept: a media call's results are what it wrote.
+    /// request's buffers by name, and writes what it computes into them. A media call's results
+    /// are what it wrote; it returns the rows of the request's buffers the call finished
+    /// (`Outputs::finishing`), as `(buffer, first, rows)`.
     ///
     /// # Errors
     ///
     /// The model's refusal or a failure of what it launched.
-    pub fn call_media(&self, call: &MediaCall) -> nn::Result<()> {
+    pub fn call_media(&self, call: &MediaCall) -> nn::Result<Vec<(String, u32, u32)>> {
         self.guarded(|model, loaded| {
             let handle = loaded.model;
             let record = host::Record {
@@ -1308,7 +1309,10 @@ impl PackageModel {
                 for tensor in returned.chain(outputs.outputs().map(|(_, tensor)| tensor)) {
                     host.take(handles, tensor.handle()).map_err(refused)?;
                 }
-                Ok(())
+                Ok(outputs
+                    .finished()
+                    .map(|(buffer, first, rows)| (buffer.to_owned(), first, rows))
+                    .collect())
             });
             let mut host = lock(&loaded.host);
             host.end_media_call();
