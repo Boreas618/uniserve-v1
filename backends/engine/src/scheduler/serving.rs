@@ -2408,7 +2408,7 @@ impl Scheduler {
             .and_then(|entry| entry.owner)
             .and_then(|(_, group)| self.group_index(group));
         if let Some(group) = group {
-            self.relieve(id, group, top);
+            self.relieve(id, group, top, "short of room for a host load");
         }
     }
 
