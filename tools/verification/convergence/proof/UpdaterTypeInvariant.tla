@@ -355,7 +355,7 @@ LEMMA PreviousRecordsSeq ==
 LEMMA HeadsSeq ==
   ASSUME NEW engines, IsSeq(engines), NEW hosts, NEW acc, IsSeq(acc)
   PROVE  IsSeq(Heads(engines, hosts, acc))
-  <1> DEFINE Op(a, e) == IF e.host \in hosts /\ e.head \notin Range(a) THEN Append(a, e.head) ELSE a
+  <1> DEFINE Op(a, e) == IF e.host \in hosts /\ e.head \notin ToSet(a) THEN Append(a, e.head) ELSE a
   <1>1. \A a : \A i \in 1..Len(engines) : IsSeq(a) => IsSeq(Op(a, engines[i]))
     BY IsSeqAppend
   <1>2. IsSeq(Fold(engines, acc, Op))
