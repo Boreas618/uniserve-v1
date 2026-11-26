@@ -21,7 +21,8 @@ use crate::moe::Experts;
 
 /// What one request keeps on the device:
 /// - `rows`: 16-plane compact MXFP8/NVFP4 target KV + index key context (`39,936 B/pos`).
-/// - `drafter`: optional 1-plane DSpark 3-stage MXFP8 context (`2,496 B/pos`, sharing `span = 16`).
+/// - `drafter`: the 1-plane DSpark 3-stage MXFP8 context (`2,496 B/pos`, sharing `span = 16`),
+///   declared when the checkpoint carries the drafter, whether or not the deployment speculates.
 pub struct DeepseekV41State {
     pub rows: Context,
     pub drafter: Option<Context>,
@@ -249,6 +250,10 @@ pub struct DeepseekV41 {
     layout: Layout,
     rope: Rope,
     dspark: Option<Dspark>,
+    /// Whether the checkpoint carries the DSpark drafter (`Config::has_dspark`): its draft
+    /// cache is declared whether or not the drafter is loaded, so a kernel generation that
+    /// starts speculating verifies over the layout the epoch laid out.
+    carries_drafter: bool,
 }
 
 impl Model for DeepseekV41 {
@@ -341,6 +346,7 @@ impl Model for DeepseekV41 {
             layout,
             rope,
             dspark,
+            carries_drafter: config.has_dspark(),
         })
     }
 
@@ -364,7 +370,7 @@ impl Model for DeepseekV41 {
         };
         DeepseekV41State {
             rows: planes(self.layout.planes),
-            drafter: self.dspark.as_ref().map(|_| planes(1)),
+            drafter: self.carries_drafter.then(|| planes(1)),
         }
     }
 

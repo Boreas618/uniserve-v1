@@ -24,8 +24,9 @@ pub struct Qwen36State {
     /// Each image's rows as the vision tower encodes them: one row of the model's width a
     /// position, a function of the image alone.
     pub image: Context,
-    /// The multi-token-prediction drafter's keys and values, declared only when speculative
-    /// drafting is enabled (`checkpoint.drafts() > 0`).
+    /// The multi-token-prediction drafter's keys and values (the draft cache), declared when the
+    /// checkpoint carries the drafter (`mtp_num_hidden_layers`), whether or not the deployment
+    /// speculates (`crate::mtp::draft_context`).
     pub mtp: Option<Context>,
 }
 
@@ -201,6 +202,10 @@ pub struct Qwen36 {
     visual: VisionTower,
     /// Optional 1-layer multi-token-prediction drafter, loaded when `checkpoint.drafts() > 0`.
     mtp: Option<Mtp>,
+    /// What the drafter's attention keeps on this rank (its key/value heads, their width and
+    /// element type), when the checkpoint carries a drafter: the draft cache is declared from
+    /// it whether or not the drafter is loaded.
+    draft_kv: Option<(usize, usize, DType)>,
     /// The attention layers this rank holds, the key/value heads it keeps of each and their
     /// width, of which `state` declares the appended context.
     kv: (usize, usize, usize),
@@ -346,6 +351,8 @@ impl Model for Qwen36 {
         .with_images(ImageRules::open(checkpoint)?)?;
         let (rotary, mrope) = text.rotaries()?;
         let drafts = checkpoint.drafts();
+        let draft_kv = (text.mtp_num_hidden_layers > 0)
+            .then(|| (text.kv_heads(mesh), text.head_dim, text.dtype()));
         let mtp = if drafts > 0 {
             Some(Mtp::open(&config, checkpoint, mesh, drafts)?)
         } else {
@@ -365,6 +372,7 @@ impl Model for Qwen36 {
             mrope,
             visual,
             mtp,
+            draft_kv,
             kv: text.attention_heads(held.clone(), mesh),
             gated_delta: (text.gated_delta_layers(held, mesh), embed_tokens.dtype()),
             image_width,
@@ -392,7 +400,12 @@ impl Model for Qwen36 {
                 ],
             )
             .content(),
-            mtp: self.mtp.as_ref().map(Mtp::context),
+            mtp: match &self.mtp {
+                Some(mtp) => Some(mtp.context()),
+                None => self
+                    .draft_kv
+                    .map(|kv| crate::mtp::draft_context(kv, 0)),
+            },
         }
     }
 
