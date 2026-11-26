@@ -736,6 +736,17 @@ pub fn launch(module: u32, grid: [u64; 3], arguments: &[Argument]) -> Result<()>
     Proxy::<dyn ModuleObject>::new(module).launch(grid, arguments)
 }
 
+/// Starts `module` over `grid` with `arguments` beside the forward; the value names it to
+/// [`finish`].
+pub fn start(module: u32, grid: [u64; 3], arguments: &[Argument]) -> Result<u32> {
+    Proxy::<dyn ModuleObject>::new(module).start(grid, arguments)
+}
+
+/// Orders the forward after the launch [`start`] returned `started` for.
+pub fn finish(started: u32) -> Result<()> {
+    Proxy::<dyn DeviceObject>::startup()?.finish(started)
+}
+
 /// Launches `module` over `grid` with `arguments` as a collective of the ranks of `axis`.
 pub fn launch_along(axis: Axis, module: u32, grid: [u64; 3], arguments: &[Argument]) -> Result<()> {
     Proxy::<dyn ModuleObject>::new(module).launch_along(axis.code(), grid, arguments)

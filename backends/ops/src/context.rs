@@ -738,6 +738,88 @@ impl Group {
 }
 
 // ---------------------------------------------------------------------------
+// Started launches
+// ---------------------------------------------------------------------------
+
+/// The priority of a context's branch stream: the forward's own, so a started launch shares the
+/// device with the forward's kernels as any of them does.
+const BRANCH_PRIORITY: i32 = 0;
+
+/// The stream a launching context's started launches run on beside its own
+/// ([`crate::compute::start`]), with the events that order it.
+///
+/// A started launch is issued on the branch after everything the context's stream issued so far
+/// (`fork`), and the stream waits for its end (one of `ends`) when the launch is finished
+/// ([`crate::compute::finish`]). Under a capture the two events make the launch a branch of the
+/// captured graph that joins it again where it is finished; outside one they order the two
+/// streams on the device. The branch is the context's alone: a context beside it, apart from it
+/// or a rehearsal of it makes its own, so two forwards computing at once never share one.
+pub(crate) struct Branch {
+    side: Stream,
+    fork: Event,
+    ends: Vec<Event>,
+    next: AtomicUsize,
+    /// The started launches not yet finished: a graph break refuses to end a captured segment
+    /// that has one, whose branch would not be joined.
+    outstanding: AtomicUsize,
+}
+
+impl Branch {
+    /// A branch on a stream of `device`, taken from the idle streams the worker reserved
+    /// ([`Context::reserve_branch_streams`]) when one is left.
+    fn new(device: platform::DeviceId) -> Result<Self> {
+        Ok(Self {
+            side: Stream::with_priority(device, BRANCH_PRIORITY)?,
+            fork: Event::new(EventFlags::default()),
+            ends: (0..ENDS)
+                .map(|_| Event::new(EventFlags::default()))
+                .collect(),
+            next: AtomicUsize::new(0),
+            outstanding: AtomicUsize::new(0),
+        })
+    }
+
+    /// Runs `issue` on the branch, ordered after everything `stream` issued so far, and returns
+    /// the index of the event that marks its end. The ends are taken in turn as a group's are
+    /// ([`ENDS`]): finishing a launch whose event a later one took waits for that later one,
+    /// which is later on the same branch, so the order still holds.
+    pub(crate) fn start(
+        &self,
+        stream: &Stream,
+        issue: impl FnOnce(&Stream) -> Result<()>,
+    ) -> Result<usize> {
+        self.fork.record(stream)?;
+        self.side.wait_event(&self.fork)?;
+
+        issue(&self.side)?;
+
+        let end = self.next.fetch_add(1, Ordering::Relaxed) % ENDS;
+        self.ends[end].record(&self.side)?;
+        self.outstanding.fetch_add(1, Ordering::AcqRel);
+        Ok(end)
+    }
+
+    /// Orders `stream` after the started launch whose end is `started`.
+    pub(crate) fn finish(&self, stream: &Stream, started: usize) -> Result<()> {
+        let end = self.ends.get(started).ok_or_else(|| Error::Unsupported {
+            operation: "finishing a started launch",
+            reason: format!("{started} names no started launch"),
+        })?;
+        stream.wait_event(end)?;
+        // A launch finished twice leaves the count at zero rather than below it.
+        let _ = self
+            .outstanding
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| held.checked_sub(1));
+        Ok(())
+    }
+
+    /// Whether a started launch is not finished yet.
+    pub(crate) fn outstanding(&self) -> bool {
+        self.outstanding.load(Ordering::Acquire) > 0
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Execution context
 // ---------------------------------------------------------------------------
 
@@ -766,6 +848,10 @@ pub struct Context {
     /// state's lock by what folds into a call's fingerprint ([`fold_installed`]), which runs for
     /// every kernel operand.
     recording: Arc<AtomicBool>,
+    /// The branch its started launches run on, made at the first one ([`Context::branch`]):
+    /// shared with a context over another region ([`Context::over`]), whose forwards issue on
+    /// the same stream in turn with this one's, and no other.
+    branch: Arc<Mutex<Option<Arc<Branch>>>>,
 }
 
 /// The part of a context that changes: what execution sets between forwards, and what a forward
@@ -936,6 +1022,7 @@ impl Context {
             rehearsal: false,
             apart: false,
             recording: Arc::default(),
+            branch: Arc::default(),
         }
     }
 
@@ -994,6 +1081,7 @@ impl Context {
             rehearsal: false,
             apart: false,
             recording: Arc::default(),
+            branch: Arc::default(),
         })
     }
 
@@ -1057,6 +1145,7 @@ impl Context {
             rehearsal: false,
             apart: true,
             recording: Arc::default(),
+            branch: Arc::default(),
         })
     }
 
@@ -1106,6 +1195,7 @@ impl Context {
             rehearsal: false,
             apart: false,
             recording: Arc::default(),
+            branch: Arc::clone(&self.branch),
         })
     }
 
@@ -1150,6 +1240,7 @@ impl Context {
             rehearsal: true,
             apart: false,
             recording: Arc::default(),
+            branch: Arc::default(),
         })
     }
 
@@ -1167,6 +1258,7 @@ impl Context {
             rehearsal: false,
             apart: false,
             recording: Arc::default(),
+            branch: Arc::default(),
         }
     }
 
@@ -1182,6 +1274,7 @@ impl Context {
             rehearsal: self.rehearsal,
             apart: self.apart,
             recording: Arc::clone(&self.recording),
+            branch: Arc::clone(&self.branch),
         });
         let previous = INSTALLED.with(|slot| slot.replace(Some(installed)));
 
@@ -1533,6 +1626,47 @@ impl Context {
             return None;
         }
         self.stream()
+    }
+
+    /// The branch the context's started launches run on, made on its first use; `None` under a
+    /// meta context, which launches nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Platform`] when the branch's stream cannot be made.
+    pub(crate) fn branch(&self) -> Result<Option<Arc<Branch>>> {
+        let Some((ordinal, _)) = &self.device else {
+            return Ok(None);
+        };
+        let mut held = self.branch.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.is_none() {
+            let device = platform::DeviceId(i32::try_from(*ordinal).map_err(|_| {
+                Error::Unsupported {
+                    operation: "a branch stream",
+                    reason: format!("GPU {ordinal} has no driver ordinal"),
+                }
+            })?);
+            *held = Some(Arc::new(Branch::new(device)?));
+        }
+        Ok(held.clone())
+    }
+
+    /// The branch made so far, without making one.
+    pub(crate) fn made_branch(&self) -> Option<Arc<Branch>> {
+        self.branch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Makes `count` streams of `device` at a branch's priority and leaves them idle
+    /// ([`Stream::reserve`]): the branches of contexts made beside serving later take them.
+    ///
+    /// # Errors
+    ///
+    /// When a stream cannot be created.
+    pub fn reserve_branch_streams(device: platform::DeviceId, count: usize) -> Result<()> {
+        Ok(Stream::reserve(device, BRANCH_PRIORITY, count)?)
     }
 
     /// The GPU a launching context's tensors are on; `None` under a meta context.

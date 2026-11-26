@@ -130,12 +130,24 @@ pub(crate) fn module(message: &[u8]) -> Result<Module, String> {
 ///
 /// An argument of a kind no kernel parameter takes, a tensor that is not on the device, or the
 /// launch's refusal.
+/// How a package's kernel is issued: launched on the forward's stream, or started beside it
+/// (`compute::start`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Issue {
+    Launch,
+    Start,
+}
+
+/// Issues `module` over `grid` with `arguments` as `issue` states, each tensor handle resolved by
+/// `tensor` (its handle and whether the kernel writes it). Returns a started launch's value for
+/// `ops::compute::finish`, zero for a launch.
 pub(crate) fn launch(
     module: &Module,
     grid: [u64; 3],
     arguments: &[Argument],
+    issue: Issue,
     mut tensor: impl FnMut(u32, bool) -> Result<Tensor, String>,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let mut operands = Vec::with_capacity(arguments.len());
     for argument in arguments {
         operands.push(match argument {
@@ -168,7 +180,11 @@ pub(crate) fn launch(
     }
 
     let grid = LaunchGrid::new(grid).map_err(|error| error.to_string())?;
-    ops::compute::launch(module, grid, &mut launched).map_err(|error| error.to_string())
+    match issue {
+        Issue::Launch => ops::compute::launch(module, grid, &mut launched).map(|()| 0),
+        Issue::Start => ops::compute::start(module, grid, &mut launched),
+    }
+    .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

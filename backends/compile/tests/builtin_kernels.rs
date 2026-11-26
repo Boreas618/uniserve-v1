@@ -491,11 +491,6 @@ fn cuda_build_py_metadata_sizes_match_c_abi_headers() {
             608,
         ),
         (
-            "packages/kernels/builtin-kernels/kernels/moe/shared_overlap_build.py",
-            "packages/kernels/builtin-kernels/kernels/moe/shared_overlap.h",
-            648,
-        ),
-        (
             "packages/kernels/builtin-kernels/kernels/moe/gate_up_build.py",
             "packages/kernels/builtin-kernels/kernels/moe/gate_up.h",
             680,

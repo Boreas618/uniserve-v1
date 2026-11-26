@@ -218,7 +218,6 @@ const SHARED_OVERLAP: Source = Source::Cuda {
     files: &[
         evoserve::kernel_file!("build.py", "moe/shared_overlap_build.py"),
         evoserve::kernel_file!("shared_overlap.cu", "moe/shared_overlap.cu"),
-        evoserve::kernel_file!("shared_overlap.h", "moe/shared_overlap.h"),
     ],
     module: "build",
 };
@@ -969,51 +968,49 @@ fn topk_sort_bf16(
 /// Routed BF16 tile products (`topk_sort`/`topk+sort -> gate_up -> down`) combined with the
 /// sigmoid-gated shared expert.
 ///
-/// For decode/verify steps (`tokens <= 512`), overlaps the shared-expert Tensor-Core MMA on a
-/// dedicated auxiliary stream during `topk_sort`/`sort_routing` (`SHARED_OVERLAP` phase 0) so it
-/// executes on the 151 idle SMs, then joins after `down` (`SHARED_OVERLAP` phase 1) with a
-/// zero-smem, 1-token-per-CTA coalesced `uint4` Blackwell PDL combine kernel. Larger prefill
-/// batches (`tokens > 512`) use the fused `combine_shared_expert_large_bf16` kernel.
+/// A decode or verification step (`tokens <= 512`) starts the shared expert's Tensor-Core product
+/// beside the forward (`compute::start`) before the routing sort, so it runs on the SMs the sort
+/// leaves idle, waits for it between the two routed products (`gate_up` and `down` cannot share
+/// an SM, so the shared expert is done by then, and waiting there leaves `down` the direct PDL
+/// predecessor of the combine), and adds it in a zero-smem, 1-token-per-CTA coalesced `uint4`
+/// PDL combine. A larger prefill (`tokens > 512`) adds it in the fused
+/// `combine_shared_expert_large_bf16` kernel.
 fn tiles_combine_shared(
     a: SparseExpertsArgs<'_>,
     (tokens, top, held): (usize, usize, usize),
     (width, hidden, shared_k): (usize, usize, usize),
     (tile, (cluster_rows, cluster_columns)): (usize, (usize, usize)),
 ) -> Result<()> {
-    let overlap_shared = tokens <= 512;
-    let shared_overlap = if overlap_shared {
-        Some(compute::module(SHARED_OVERLAP, &[])?)
-    } else {
-        None
-    };
-    let mut shared_out = if let Some(module) = &shared_overlap {
-        let mut buf = Tensor::temporary(&[tokens, hidden], DType::F32);
-        compute::launch(
-            module,
-            Grid::linear(1),
-            &mut [
-                Arg::Read(a.shared_gate),
-                Arg::Read(a.shared_up),
-                Arg::Read(a.router_gate),
-                Arg::Read(a.shared_down),
-                Arg::from(0),
-                Arg::from(0),
-                Arg::from(0),
-                Arg::Write(&mut buf),
-                Arg::from(0),
-                Arg::from(tokens),
-                Arg::from(shared_k),
-                Arg::from(hidden),
-                Arg::from(top),
-                Arg::from(row_stride(a.shared_gate)),
-                Arg::from(row_stride(a.shared_up)),
-                Arg::from(row_stride(a.router_gate)),
-                Arg::from(0usize),
-            ],
-        )?;
-        Some(buf)
-    } else {
-        None
+    // The shared expert's unrounded FP32 product, `[tokens, hidden]`, for a step that computes
+    // it beside the routed experts; the combine kernel reads whole 8-column vectors of it.
+    let mut shared_out = (tokens <= 512 && hidden.is_multiple_of(8))
+        .then(|| Tensor::temporary(&[tokens, hidden], DType::F32));
+    let started = match &mut shared_out {
+        Some(buf) => {
+            let (kernel, tile_rows) = match tokens {
+                0..=128 => ("evoserve_shared_expert_write_f32_32", 32),
+                _ => ("evoserve_shared_expert_write_f32_64", 64),
+            };
+            let module = compute::module(SHARED_OVERLAP, &[("KERNEL", Value::Text(kernel))])?;
+            Some(compute::start(
+                &module,
+                Grid::new([hidden.div_ceil(tile_rows), tokens.div_ceil(tile_rows), 1]),
+                vec![
+                    Arg::Read(a.shared_gate),
+                    Arg::Read(a.shared_up),
+                    Arg::Read(a.router_gate),
+                    Arg::Read(a.shared_down),
+                    Arg::Write(buf),
+                    Arg::from(tokens),
+                    Arg::from(shared_k),
+                    Arg::from(hidden),
+                    Arg::from(row_stride(a.shared_gate)),
+                    Arg::from(row_stride(a.shared_up)),
+                    Arg::from(row_stride(a.router_gate)),
+                ],
+            )?)
+        }
+        None => None,
     };
 
     let (weights, sorted) = if tokens <= 64
@@ -1098,35 +1095,9 @@ fn tiles_combine_shared(
     )?;
     drop(permuted_to_token);
 
-    // Join the overlapped shared-expert auxiliary stream between `gate_up` (FC1) and `down` (FC2):
-    // `write_f32` has already finished during `topk_sort + FC1`, FC1 and FC2 cannot co-reside on
-    // SMs (both 255-reg), and joining here preserves an unbroken Blackwell PDL edge from FC2 into
-    // `evoserve_combine_add_f32_bf16`.
-    if let (Some(module), Some(buf)) = (&shared_overlap, &shared_out) {
-        compute::launch(
-            module,
-            Grid::linear(1),
-            &mut [
-                Arg::from(0),
-                Arg::from(0),
-                Arg::from(0),
-                Arg::from(0),
-                Arg::from(0),
-                Arg::from(0),
-                Arg::from(0),
-                Arg::Read(buf),
-                Arg::from(0),
-                Arg::from(tokens),
-                Arg::from(shared_k),
-                Arg::from(hidden),
-                Arg::from(top),
-                Arg::from(0usize),
-                Arg::from(0usize),
-                Arg::from(0usize),
-                Arg::from(2usize),
-            ],
-        )?;
-    }
+    // The shared expert finished during the sort and `gate_up` (FC1); the forward waits for it
+    // here, before `down` (FC2), so `down` stays the direct PDL predecessor of the combine.
+    started.map(compute::Started::wait).transpose()?;
 
     let mut products = Tensor::temporary(&[rows, hidden], DType::Bf16);
     let down = compute::module(DOWN, &constants(width))?;
@@ -1160,28 +1131,24 @@ fn tiles_combine_shared(
     drop((gated, workspace, tile_to_expert, tile_to_limit));
     drop((permuted_to_expanded, padded, working));
 
-    if let (Some(module), Some(buf)) = (&shared_overlap, &mut shared_out) {
+    if let Some(buf) = &shared_out {
+        let module = compute::module(
+            SHARED_OVERLAP,
+            &[("KERNEL", Value::Text("evoserve_combine_add_f32_bf16"))],
+        )?;
+        // One CTA a token and 512 columns (64 threads of eight columns each).
         return compute::launch(
-            module,
-            Grid::linear(1),
+            &module,
+            Grid::new([hidden.div_ceil(512), tokens, 1]),
             &mut [
-                Arg::from(0),
-                Arg::from(0),
-                Arg::from(0),
-                Arg::from(0),
                 Arg::Read(&products),
                 Arg::Read(&expanded_to_permuted),
                 Arg::Read(&weights),
                 Arg::Read(buf),
                 Arg::Write(a.out),
                 Arg::from(tokens),
-                Arg::from(shared_k),
                 Arg::from(hidden),
                 Arg::from(top),
-                Arg::from(0usize),
-                Arg::from(0usize),
-                Arg::from(0usize),
-                Arg::from(1usize),
             ],
         );
     }

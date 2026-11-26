@@ -1236,6 +1236,8 @@ impl InterfaceBackend for ShapeDeviceBackend {
                 let (width, fill): (u32, u32) = evoserve::abi::decode(input)?;
                 ok_reply(&host.token_history(handles, width, fill))
             }
+            // A meta forward starts nothing, so it finishes nothing.
+            13 => ok_reply(&()),
             other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }
@@ -1271,9 +1273,10 @@ impl InterfaceBackend for ShapeModuleBackend {
         method: u32,
         input: &[u8],
     ) -> std::result::Result<evoserve::Result<Vec<u8>>, Fault> {
-        // A meta forward launches nothing, a collective launch (1) as little as another.
+        // A meta forward launches nothing, a collective launch (1) or a started one (2) as
+        // little as another; a started launch is named to its finish as none.
         let arguments: Vec<Argument> = match method {
-            0 => {
+            0 | 2 => {
                 let (_grid, arguments): ([u64; 3], Vec<Argument>) =
                     evoserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
                 arguments
@@ -1286,7 +1289,10 @@ impl InterfaceBackend for ShapeModuleBackend {
             _ => return Ok(self.call(handles, handle, method, input)),
         };
         check_operator_arguments(handles, &arguments)?;
-        Ok(ok_reply(&()))
+        match method {
+            2 => Ok(ok_reply(&0u32)),
+            _ => Ok(ok_reply(&())),
+        }
     }
 
     fn call(

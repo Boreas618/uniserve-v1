@@ -142,6 +142,9 @@ pub trait DeviceObject: Send {
     /// seeded with `seed` (`noise::Mt19937::normal`, PyTorch's CPU generator): each draw
     /// continues the stream the previous one left. Drawn by the base.
     fn tensor_normal(&mut self, shapes: &[Vec<u64>], seed: u64) -> Result<Vec<u32>>;
+    /// Orders the forward after the launch `Module::start` returned `started` for
+    /// (`compute::Started::wait`): what it wrote is readable from here on.
+    fn finish(&mut self, started: u32) -> Result<()>;
 }
 
 /// A compiled kernel module (`compute::module`), launched over tensor handles.
@@ -151,6 +154,9 @@ pub trait ModuleObject: Send {
     /// Launches the module as a collective of the ranks of axis `axis`: every rank launches it
     /// in the same order, and the base issues it where it issues the axis's collectives.
     fn launch_along(&self, axis: u32, grid: [u64; 3], arguments: &[Argument]) -> Result<()>;
+    /// Starts the module beside the forward, which goes on at once (`compute::start`), and
+    /// returns what `Device::finish` is given to order the forward after it.
+    fn start(&self, grid: [u64; 3], arguments: &[Argument]) -> Result<u32>;
 }
 
 /// The runner backend: capturing prepared shapes into graphs, executing steps, and exposing

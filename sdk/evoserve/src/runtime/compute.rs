@@ -203,6 +203,56 @@ pub fn launch(module: &Module, grid: Grid, arguments: &mut [Arg<'_>]) -> Result<
     base::launch(module.id, grid.extents(), &listed(arguments))
 }
 
+/// Starts a compiled kernel over `grid` beside the forward, which goes on at once, as a
+/// `torch.cuda.Stream` side stream joined by an event: the base runs it on a stream of the
+/// forward's own after everything the forward issued so far, and [`Started::wait`] orders the
+/// forward after it. A kernel independent of the work the forward issues meanwhile (a shared
+/// expert's product beside the routed experts' sort) runs on the device beside that work.
+///
+/// The returned launch holds `arguments`, and with them the borrows of their tensors, until it
+/// is waited for: the tensors it reads stay alive and unwritten, and what it writes is read
+/// after [`Started::wait`]. Dropping it waits for it too.
+///
+/// The base may run it in the forward's order instead, where running it beside would break
+/// that order's guarantees (a rehearsal, a step cut into parts, a launch reading a layer
+/// streamed from the host): the numbers are the same either way.
+pub fn start<'a>(module: &Module, grid: Grid, arguments: Vec<Arg<'a>>) -> Result<Started<'a>> {
+    let id = base::start(module.id, grid.extents(), &listed(&arguments))?;
+    Ok(Started {
+        id: Some(id),
+        _held: arguments,
+    })
+}
+
+/// A kernel started beside the forward ([`start`]), holding its arguments' tensors until it is
+/// waited for.
+#[must_use = "a started kernel is waited for before what it writes is read"]
+pub struct Started<'a> {
+    id: Option<u32>,
+    _held: Vec<Arg<'a>>,
+}
+
+impl Started<'_> {
+    /// Orders the forward after the kernel: what it wrote is readable from here on, and its
+    /// tensors are the caller's again.
+    pub fn wait(mut self) -> Result<()> {
+        match self.id.take() {
+            Some(id) => base::finish(id),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for Started<'_> {
+    /// Waits for a kernel dropped unwaited, so no forward goes on past its tensors' release
+    /// while it runs. The forward's next call reports a stream the base could not order.
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            let _ = base::finish(id);
+        }
+    }
+}
+
 impl Grid {
     /// The grid as the boundary states it.
     pub(crate) fn extents(self) -> [u64; 3] {

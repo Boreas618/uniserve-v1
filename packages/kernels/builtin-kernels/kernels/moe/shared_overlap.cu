@@ -1,31 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Two-stream overlapped BF16 shared-expert MMA + routed-MoE combine (`shared_overlap.cu`).
+// The shared expert of a routed MoE layer computed beside the routed experts, and the combine
+// that adds it to their products (`moe::tiles_combine_shared`).
 //
-// Because `topk_sort` / `sort_routing` occupy only 1 SM of the GPU while `FC1`/`FC2` use 255
-// registers/thread across all SMs, running the independent shared-expert MLP serially after `FC2`
-// leaves 151 SMs idle during routing and adds 4-5 us to every MoE layer's critical path.
+// The routing sort occupies one SM while the routed products use every SM, so the shared expert
+// computed after the routed products leaves the GPU idle during routing and lengthens every MoE
+// layer. Its product depends on the layer's input alone, so the operator starts it beside the
+// forward (`compute::start`), on the stream the base runs started launches on:
 //
-// - Phase 0 (fork, launched before `topk_sort`/`sort_routing`): forks a per-device auxiliary
-//   non-blocking stream via `cudaEventRecord` + `cudaStreamWaitEvent`, runs the shared-expert
-//   `silu(gate) * up @ weight^T * sigmoid(router_gate)` Tensor-Core MMA into an unrounded FP32
-//   buffer `shared_out[tokens, n]` on the idle SMs, and records `join_ev`.
-// - Phase 1 (join + combine, launched after `FC2`): waits on `join_ev` on the main stream (a
-//   pure CUDA-graph dependency edge under `CaptureMode::Relaxed` with zero runtime overhead)
-//   and launches a zero-smem, 1-token-per-CTA coalesced `uint4` Blackwell PDL kernel that sums
+// - `evoserve_shared_expert_write_f32_{32,64}` compute the shared expert's
+//   `silu(gate) * up @ weight^T * sigmoid(router_gate)` with Tensor-Core MMAs into an unrounded
+//   FP32 buffer `shared_out[tokens, n]`, while the routing sort and the first routed product run.
+// - `evoserve_combine_add_f32_bf16` runs after the second routed product, once the forward waited
+//   for the started launch: a zero-smem, 1-token-per-CTA coalesced `uint4` PDL kernel that sums
 //   the routed `products` into `shared_out` in FP32 and rounds once to BF16 (`out`).
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
-#include <cstdio>
-#include <cstring>
-#include <mutex>
-#include <unordered_map>
-#include <utility>
-
-#include "shared_overlap.h"
 
 namespace {
 
@@ -74,19 +67,11 @@ __device__ __forceinline__ void ldmatrix_x4(
                : "r"(addr));
 }
 
-__device__ __forceinline__ void ldmatrix_x2(
-    uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
-  const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
-               : "=r"(r0), "=r"(r1)
-               : "r"(addr));
-}
-
 // 4-warp double-buffered `cp.async` + `ldmatrix` + `mma.sync.m16n8k16` shared-expert writer:
 // writes unrounded FP32 `sigmoid(router_gate[m]) * ((silu(gate[m]) * up[m]) · weight[n])` into
 // `shared_out[m, n]` so the subsequent routed combine matches fused FP32 precision bit-for-bit.
 template <int kBM, int kBN>
-__global__ void __launch_bounds__(128) evoserve_shared_expert_write_f32(
+__device__ __forceinline__ void shared_expert_write_f32(
     const __nv_bfloat16* __restrict__ gate,
     const __nv_bfloat16* __restrict__ up,
     const __nv_bfloat16* __restrict__ router_gate,
@@ -332,6 +317,42 @@ __device__ __forceinline__ uint4 pack_f32x8_to_bf16(const float (&acc)[8]) {
   return out;
 }
 
+}  // namespace
+
+// The shared expert's FP32 product in `kBM x kBN` tiles of `shared_out`: 32 x 32 for steps of up
+// to 128 tokens, 64 x 64 above. Grid: `(ceil(n / kBN), ceil(tokens / kBM), 1)`, Block: 128.
+extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_write_f32_32(
+    const __nv_bfloat16* __restrict__ gate,
+    const __nv_bfloat16* __restrict__ up,
+    const __nv_bfloat16* __restrict__ router_gate,
+    const __nv_bfloat16* __restrict__ weight,
+    float* __restrict__ shared_out,
+    int32_t tokens,
+    int32_t k,
+    int32_t n,
+    int64_t gate_stride,
+    int64_t up_stride,
+    int64_t router_gate_stride) {
+  shared_expert_write_f32<32, 32>(gate, up, router_gate, weight, shared_out, tokens, k, n,
+                                  gate_stride, up_stride, router_gate_stride);
+}
+
+extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_write_f32_64(
+    const __nv_bfloat16* __restrict__ gate,
+    const __nv_bfloat16* __restrict__ up,
+    const __nv_bfloat16* __restrict__ router_gate,
+    const __nv_bfloat16* __restrict__ weight,
+    float* __restrict__ shared_out,
+    int32_t tokens,
+    int32_t k,
+    int32_t n,
+    int64_t gate_stride,
+    int64_t up_stride,
+    int64_t router_gate_stride) {
+  shared_expert_write_f32<64, 64>(gate, up, router_gate, weight, shared_out, tokens, k, n,
+                                  gate_stride, up_stride, router_gate_stride);
+}
+
 // Zero-smem, zero-barrier, 1-token-per-CTA Blackwell PDL routed-MoE combine + shared-expert add:
 //
 //   out[m, col] = bf16_rn(shared_out[m, col] + sum_{r=0..top-1} rw[m, r] * products[perm[m, r], col])
@@ -340,7 +361,9 @@ __device__ __forceinline__ uint4 pack_f32x8_to_bf16(const float (&acc)[8]) {
 // contiguous BF16 columns (`64` `uint4` vectors = 4 full 128-byte coalesced L2 cache lines per
 // warp), so `perm[m, r]` and `rw[m, r]` are warp-uniform with zero divergent gathers. Preloads
 // `shared_out`, `perm`, and `rw` BEFORE `griddepcontrol.wait` to overlap `FC2`'s tail.
-__global__ void __launch_bounds__(64) evoserve_combine_add_f32_bf16(
+//
+// Grid: `(ceil(n / 512), tokens, 1)`, Block: 64; `n` is a multiple of 8.
+extern "C" __global__ void __launch_bounds__(64) evoserve_combine_add_f32_bf16(
     const __nv_bfloat16* __restrict__ products,
     const int32_t* __restrict__ expanded_to_permuted,
     const float* __restrict__ route_weights,
@@ -424,191 +447,4 @@ __global__ void __launch_bounds__(64) evoserve_combine_add_f32_bf16(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
-}
-
-struct OverlapSlot {
-  cudaStream_t aux = nullptr;
-  cudaEvent_t fork_ev = nullptr;
-  cudaEvent_t join_ev = nullptr;
-};
-
-struct StreamKey {
-  int device;
-  uintptr_t stream;
-  bool operator==(const StreamKey& o) const { return device == o.device && stream == o.stream; }
-};
-
-struct StreamKeyHash {
-  size_t operator()(const StreamKey& k) const {
-    return std::hash<int>()(k.device) ^ (std::hash<uintptr_t>()(k.stream) << 1);
-  }
-};
-
-// Dedicated 1-to-1 `(device, main_stream) -> OverlapSlot` registry. Never shares an auxiliary
-// stream across distinct main streams so concurrent background CUDA graph captures under
-// `CaptureMode::Relaxed` can never collide with the serving stream.
-class StreamRegistry {
- public:
-  bool get_or_create(int device, cudaStream_t main_stream, OverlapSlot* out) {
-    const StreamKey key{device, reinterpret_cast<uintptr_t>(main_stream)};
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      auto it = slots_.find(key);
-      if (it != slots_.end()) {
-        *out = it->second;
-        return true;
-      }
-    }
-
-    OverlapSlot slot{};
-    if (cudaStreamCreateWithFlags(&slot.aux, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaEventCreateWithFlags(&slot.fork_ev, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&slot.join_ev, cudaEventDisableTiming) != cudaSuccess) {
-      if (slot.join_ev) cudaEventDestroy(slot.join_ev);
-      if (slot.fork_ev) cudaEventDestroy(slot.fork_ev);
-      if (slot.aux) cudaStreamDestroy(slot.aux);
-      return false;
-    }
-
-    std::lock_guard<std::mutex> lock(mu_);
-    auto [it, inserted] = slots_.emplace(key, slot);
-    if (!inserted) {
-      cudaEventDestroy(slot.join_ev);
-      cudaEventDestroy(slot.fork_ev);
-      cudaStreamDestroy(slot.aux);
-    }
-    *out = it->second;
-    return true;
-  }
-
-  bool find(int device, cudaStream_t main_stream, OverlapSlot* out) {
-    const StreamKey key{device, reinterpret_cast<uintptr_t>(main_stream)};
-    std::lock_guard<std::mutex> lock(mu_);
-    auto it = slots_.find(key);
-    if (it == slots_.end()) {
-      return false;
-    }
-    *out = it->second;
-    return true;
-  }
-
- private:
-  std::mutex mu_;
-  std::unordered_map<StreamKey, OverlapSlot, StreamKeyHash> slots_;
-};
-
-StreamRegistry& registry() {
-  static StreamRegistry instance;
-  return instance;
-}
-
-int fail(evoserve_shared_overlap_call* call, const char* msg) {
-  std::snprintf(call->error, sizeof(call->error), "%s", msg);
-  return 1;
-}
-
-}  // namespace
-
-extern "C" int32_t evoserve_launch(evoserve_shared_overlap_call* call, void* raw_stream) {
-  if (call == nullptr) {
-    return 1;
-  }
-  call->error[0] = '\0';
-
-  const int32_t tokens = static_cast<int32_t>(call->tokens);
-  const int32_t k = static_cast<int32_t>(call->k);
-  const int32_t n = static_cast<int32_t>(call->n);
-  const int32_t top = static_cast<int32_t>(call->top);
-  if (tokens <= 0 || k <= 0 || n <= 0) {
-    return 0;
-  }
-  if ((n & 7) != 0) {
-    return fail(call, "shared_overlap requires hidden width divisible by 8");
-  }
-
-  int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess) {
-    return fail(call, "shared_overlap failed to query active CUDA device");
-  }
-  const cudaStream_t main_stream = reinterpret_cast<cudaStream_t>(raw_stream);
-
-  if (call->phase == 0) {
-    OverlapSlot slot{};
-    const bool forked = registry().get_or_create(device, main_stream, &slot);
-    cudaStream_t run_stream = main_stream;
-    if (forked) {
-      if (cudaEventRecord(slot.fork_ev, main_stream) != cudaSuccess ||
-          cudaStreamWaitEvent(slot.aux, slot.fork_ev, 0) != cudaSuccess) {
-        return fail(call, "shared_overlap failed to fork auxiliary stream");
-      }
-      run_stream = slot.aux;
-    }
-
-    const auto* gate = static_cast<const __nv_bfloat16*>(call->gate);
-    const auto* up = static_cast<const __nv_bfloat16*>(call->up);
-    const auto* router_gate = static_cast<const __nv_bfloat16*>(call->router_gate);
-    const auto* weight = static_cast<const __nv_bfloat16*>(call->weight);
-
-    if (tokens <= 128) {
-      const dim3 grid((n + 31) / 32, (tokens + 31) / 32, 1);
-      evoserve_shared_expert_write_f32<32, 32><<<grid, 128, 0, run_stream>>>(
-          gate, up, router_gate, weight, call->shared_out, tokens, k, n, call->gate_stride,
-          call->up_stride, call->router_gate_stride);
-    } else {
-      const dim3 grid((n + 63) / 64, (tokens + 63) / 64, 1);
-      evoserve_shared_expert_write_f32<64, 64><<<grid, 128, 0, run_stream>>>(
-          gate, up, router_gate, weight, call->shared_out, tokens, k, n, call->gate_stride,
-          call->up_stride, call->router_gate_stride);
-    }
-
-    const cudaError_t launch_err = cudaGetLastError();
-    if (launch_err != cudaSuccess) {
-      return fail(call, cudaGetErrorString(launch_err));
-    }
-    if (forked) {
-      if (cudaEventRecord(slot.join_ev, slot.aux) != cudaSuccess) {
-        return fail(call, "shared_overlap failed to record auxiliary join event");
-      }
-    }
-    return 0;
-  }
-
-  // Phase 2: join auxiliary stream onto `main_stream` between FC1 (`gate_up`) and FC2 (`down`)
-  // so `write_f32` (which completes during `topk_sort` + `FC1`) joins BEFORE `FC2`, leaving a
-  // direct, unbroken Blackwell PDL dependency edge from `FC2` into `evoserve_combine_add_f32_bf16`.
-  if (call->phase == 2) {
-    OverlapSlot slot{};
-    if (registry().find(device, main_stream, &slot)) {
-      const cudaError_t wait_err = cudaStreamWaitEvent(main_stream, slot.join_ev, 0);
-      if (wait_err != cudaSuccess) {
-        return fail(call, "shared_overlap failed to join auxiliary stream");
-      }
-    }
-    return 0;
-  }
-
-  // Phase 1: launch PDL coalesced combine + add directly after FC2 (`aux` already joined in phase 2).
-  const auto* products = static_cast<const __nv_bfloat16*>(call->products);
-  auto* out = static_cast<__nv_bfloat16*>(call->out);
-  const int32_t n_u4 = n >> 3;
-  const dim3 grid((n_u4 + 63) / 64, tokens, 1);
-
-  cudaLaunchAttribute attr{};
-  attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  attr.val.programmaticStreamSerializationAllowed = 1;
-  cudaLaunchConfig_t cfg{};
-  cfg.gridDim = grid;
-  cfg.blockDim = dim3(64, 1, 1);
-  cfg.dynamicSmemBytes = 0;
-  cfg.stream = main_stream;
-  cfg.attrs = &attr;
-  cfg.numAttrs = 1;
-
-  const cudaError_t launch_err = cudaLaunchKernelEx(
-      &cfg, evoserve_combine_add_f32_bf16, products, call->expanded_to_permuted,
-      call->route_weights, call->shared_out, out, tokens, n, top);
-  if (launch_err != cudaSuccess) {
-    return fail(call, cudaGetErrorString(launch_err));
-  }
-  return 0;
 }
