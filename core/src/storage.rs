@@ -5584,14 +5584,11 @@ impl Request {
 
 #[cfg(not(verus_keep_ghost))]
 #[allow(dead_code)]
-#[cfg_attr(
-    all(not(verus_keep_ghost), feature = "serde"),
-    derive(serde::Deserialize)
-)]
-#[cfg_attr(
-    all(not(verus_keep_ghost), feature = "serde"),
-    serde(rename = "Versions")
-)]
+// The verification audit (`tools/verification/scripts/verus_core.sh`) admits a `serde`
+// attribute only as one line guarded by `cfg_attr`: the item keeps rustfmt off its attributes.
+#[rustfmt::skip]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(rename = "Versions"))]
 struct VersionsWire {
     oldest: u32,
     newest: u32,
