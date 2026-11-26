@@ -152,7 +152,11 @@ fn a_shrinking_drain_resizes_the_arenas_after_its_requests_owners_left() {
     harness.run_until(20, |harness| harness.tokens(running).len() >= 2);
 
     let replied = harness.drain_to(Instant::now(), true);
-    assert!(replied_within(&mut harness, &replied, 50), "{}", harness.summary());
+    assert!(
+        replied_within(&mut harness, &replied, 50),
+        "{}",
+        harness.summary()
+    );
     assert!(drained(harness.events(running).last()));
 
     let taken = harness.taken();

@@ -32,8 +32,8 @@ use ::storage::protocol::{
     TensorRecord,
 };
 use evoserve_core::device_storage::{
-    Allocate, ClaimantId, Close, DeploymentId, GetMode, ItemId, Kill, LocationId, Output, ProcId, Refusal,
-    Release, ScopeId, StorageHolder, StorageId, StorageState, TensorAccess,
+    Allocate, ClaimantId, Close, DeploymentId, GetMode, ItemId, Kill, LocationId, Output, ProcId,
+    Refusal, Release, ScopeId, StorageHolder, StorageId, StorageState, TensorAccess,
 };
 use evoserve_core::machine::{self, Machine as _};
 use serde::{Deserialize, Serialize};
