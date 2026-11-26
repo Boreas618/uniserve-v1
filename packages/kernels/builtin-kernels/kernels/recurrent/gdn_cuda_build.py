@@ -36,8 +36,20 @@ def compile(request):
     value_dim = int(request.field("VALUE_DIM"))
     tile_v = int(request.field("TILE_V"))
     value_rows = 1 if bool(request.field("VALUE_ROWS")) else 0
+    cluster_v = int(request.fields.get("CLUSTER_V", 1))
     kernel_name = str(request.fields.get("KERNEL", "gdn_recurrent_kernel"))
-    fused_norm = kernel_name == "gdn_recurrent_norm_kernel"
+    fused_conv = kernel_name in (
+        "gdn_conv_recurrent_norm_kernel",
+        "gdn_conv_recurrent_norm_cluster_kernel",
+    )
+    fused_norm = fused_conv or kernel_name == "gdn_recurrent_norm_kernel"
+    # A fused convolution's cluster holds every CTA of one key head: its
+    # value heads, each split over `cluster_v` CTAs in the cluster kernel.
+    cluster = 1
+    if kernel_name == "gdn_conv_recurrent_norm_kernel":
+        cluster = value_heads // key_heads
+    elif kernel_name == "gdn_conv_recurrent_norm_cluster_kernel":
+        cluster = cluster_v * (value_heads // key_heads)
 
     unit = cuda.Unit(
         source=request.package / "gdn_cuda.cu",
@@ -51,42 +63,82 @@ def compile(request):
             "EVOSERVE_VALUE_DIM": value_dim,
             "EVOSERVE_TILE_V": tile_v,
             "EVOSERVE_VALUE_ROWS": value_rows,
+            "EVOSERVE_CLUSTER_V": cluster_v,
         },
     )
-    signature = {
-        "query_ptr": ptr_ty,
-        "key_ptr": ptr_ty,
-        "value_ptr": ptr_ty,
-        "a_ptr": ptr_ty,
-        "b_ptr": ptr_ty,
-        "a_log_ptr": ptr_ty,
-        "dt_bias_ptr": ptr_ty,
-        "offsets_ptr": "*i32",
-        "queries_ptr": "*i32",
-        "seq_lens_ptr": "*i32",
-        "pages_ptr": "*i64",
-        "checkpoints_ptr": "*i32",
-        "checkpoint_pages_ptr": "*i64",
-        "token_pages_ptr": "*i64",
-        "state_ptr": state_ptr_ty,
-        "out_ptr": ptr_ty,
-        "row_stride": "i32",
-        "gate_stride": "i32",
-        "scale": "fp32",
-        "per_token": "i32",
-        "recurrent_tokens": "i32",
-        "tokens": "i32",
-    }
-    if fused_norm:
-        signature.update(
-            {
-                "z_ptr": ptr_ty,
-                "norm_weight_ptr": ptr_ty,
-                "z_stride": "i32",
-                "norm_eps": "fp32",
-                "sigmoid_gate": "i32",
-            }
-        )
+    if fused_conv:
+        # The fused convolution reads and writes two fields of the overwritten
+        # context, each through its own view of the device arena: `MATRICES`
+        # (`state_ptr`, the state's element type) and `WINDOW`
+        # (`conv_state_ptr`, the activations' element type).
+        signature = {
+            "qkv_ptr": ptr_ty,
+            "conv_weight_ptr": ptr_ty,
+            "a_ptr": ptr_ty,
+            "b_ptr": ptr_ty,
+            "a_log_ptr": ptr_ty,
+            "dt_bias_ptr": ptr_ty,
+            "offsets_ptr": "*i32",
+            "queries_ptr": "*i32",
+            "seq_lens_ptr": "*i32",
+            "pages_ptr": "*i64",
+            "checkpoints_ptr": "*i32",
+            "checkpoint_pages_ptr": "*i64",
+            "token_pages_ptr": "*i64",
+            "state_ptr": state_ptr_ty,
+            "conv_pages_ptr": "*i64",
+            "conv_checkpoint_pages_ptr": "*i64",
+            "conv_token_pages_ptr": "*i64",
+            "conv_state_ptr": ptr_ty,
+            "out_ptr": ptr_ty,
+            "qkv_stride": "i32",
+            "gate_stride": "i32",
+            "scale": "fp32",
+            "per_token": "i32",
+            "conv_per_token": "i32",
+            "recurrent_tokens": "i32",
+            "tokens": "i32",
+            "z_ptr": ptr_ty,
+            "norm_weight_ptr": ptr_ty,
+            "z_stride": "i32",
+            "norm_eps": "fp32",
+            "sigmoid_gate": "i32",
+        }
+    else:
+        signature = {
+            "query_ptr": ptr_ty,
+            "key_ptr": ptr_ty,
+            "value_ptr": ptr_ty,
+            "a_ptr": ptr_ty,
+            "b_ptr": ptr_ty,
+            "a_log_ptr": ptr_ty,
+            "dt_bias_ptr": ptr_ty,
+            "offsets_ptr": "*i32",
+            "queries_ptr": "*i32",
+            "seq_lens_ptr": "*i32",
+            "pages_ptr": "*i64",
+            "checkpoints_ptr": "*i32",
+            "checkpoint_pages_ptr": "*i64",
+            "token_pages_ptr": "*i64",
+            "state_ptr": state_ptr_ty,
+            "out_ptr": ptr_ty,
+            "row_stride": "i32",
+            "gate_stride": "i32",
+            "scale": "fp32",
+            "per_token": "i32",
+            "recurrent_tokens": "i32",
+            "tokens": "i32",
+        }
+        if fused_norm:
+            signature.update(
+                {
+                    "z_ptr": ptr_ty,
+                    "norm_weight_ptr": ptr_ty,
+                    "z_stride": "i32",
+                    "norm_eps": "fp32",
+                    "sigmoid_gate": "i32",
+                }
+            )
     cuda.cubin(
         request,
         unit,
@@ -96,5 +148,6 @@ def compile(request):
             signature=signature,
             shared=0,
             pdl=True,
+            num_ctas=cluster,
         ),
     )

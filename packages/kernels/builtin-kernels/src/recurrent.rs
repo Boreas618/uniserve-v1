@@ -40,6 +40,10 @@ const CONV_BLOCK: usize = 256;
 /// The tokens one Triton convolution program traverses at a time.
 const CONV_TOKENS: usize = 16;
 
+/// The most CTAs one thread-block cluster of the fused convolution and rule holds: the portable
+/// cluster size, which every architecture with clusters schedules without opting in.
+const MAX_CLUSTER: usize = 8;
+
 /// The chunk-state table's bound, in `chunk slots × value heads`: above it the chunked rule runs
 /// its two-stage form, which keeps no per-chunk state (at 128 × 128 BF16 states the table spans
 /// 512 MiB at the bound).
@@ -942,6 +946,145 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
             )));
         }
 
+        let value_rows = a.axes == VALUE_KEY;
+        let qkv_stride = a.qkv.strides()[0];
+        let gate_stride = a.a.strides()[0];
+        let z_width = value_heads * value_dim;
+        let z_ok = a.gate.shape() == [tokens, z_width]
+            && a.gate.dtype() == dtype
+            && a.gate.strides()[1] == 1
+            && a.norm_weight.shape() == [value_dim]
+            && a.norm_weight.dtype() == dtype
+            && a.norm_weight.strides() == [1];
+        let qkv_ok = a.qkv.strides()[1] == 1
+            && a.conv_weight.dtype() == dtype
+            && a.conv_weight.strides() == [conv_width, 1]
+            && a.a.shape() == [tokens, value_heads]
+            && a.b.shape() == [tokens, value_heads]
+            && a.a.strides() == [gate_stride, 1]
+            && a.b.strides() == [gate_stride, 1]
+            && a.a_log.shape() == [value_heads]
+            && a.dt_bias.shape() == [value_heads]
+            && [a.a, a.b, a.a_log, a.dt_bias]
+                .iter()
+                .all(|t| t.dtype() == dtype);
+
+        // Single-kernel fused `causal_conv1d (WIDTH=4, SiLU) + gdn_recurrent + gated_rms_norm`
+        // for recurrent `KeyValue` steps (`K=V=128`), eliminating 30 `causal_conv1d` launches and
+        // `[tokens, channels]` HBM round-trips per step.
+        if qkv_ok && z_ok && !value_rows && key_dim == 128 && value_dim == 128 && conv_width == 4 {
+            let z_stride = a.gate.strides()[0];
+            addressable(
+                NAME,
+                (qkv_stride * tokens)
+                    .max(gate_stride * tokens)
+                    .max(z_stride * tokens),
+            )?;
+            let mut matrices = context::field(a.present, a.layer, MATRICES)?;
+            let rows = requests(NAME, &matrices)?;
+            let state_dtype = matrices.arena.dtype();
+            let state_element = match state_dtype {
+                DType::F32 => Some("fp32"),
+                DType::Bf16 => Some("bf16"),
+                _ => None,
+            };
+            let (mat_pages, per_token) =
+                token_pages(NAME, (&matrices.token_pages, &matrices.pages), tokens)?;
+            let chunked =
+                per_token == 0 && matrices.span == 0 && matrices.page.is_multiple_of(CHUNK);
+            // The CTAs of one key head form one thread-block cluster (the kernels' comments):
+            // its value heads, each split over `cluster_v` CTAs, within the portable cluster
+            // size.
+            let group = value_heads / key_heads;
+            if !chunked
+                && group <= MAX_CLUSTER
+                && let Some(state_element) = state_element
+            {
+                let mut window = context::field(a.present, a.layer, WINDOW)?;
+                if requests(NAME, &window)? == rows && window.arena.dtype() == dtype {
+                    let elements = value_heads * key_dim * value_dim;
+                    arena(NAME, &matrices.arena, state_dtype, elements)?;
+                    arena(NAME, &window.arena, dtype, (conv_width - 1) * channels)?;
+                    let scale = (key_dim as f32).sqrt().recip();
+                    contiguous_output(NAME, a.out, &[tokens, value_heads, value_dim], dtype)?;
+                    let (conv_pages, conv_per_token) =
+                        token_pages(NAME, (&window.token_pages, &window.pages), tokens)?;
+                    // Split `V = 128` of each value head across 4 CTAs of the cluster with full
+                    // 64-bit `uint2` (`kVecV = 4`) coalesced state I/O and batched end-of-step
+                    // DSMEM RMSNorm (only 2 cluster barriers total for `count <= 8`) when
+                    // `rows * value_heads` severely under-subscribes the GPU's SMs
+                    // (`pairs * 8 <= sms`, e.g. BS=1..2). Wider batches (`BS >= 8`) run one CTA
+                    // a value head in `gdn_conv_recurrent_norm_kernel`.
+                    let sms = usize::try_from(compute::properties()?.multiprocessors)
+                        .unwrap_or(1)
+                        .max(1);
+                    let pairs = rows * value_heads;
+                    let cluster_v = if pairs * 8 <= sms && 4 * group <= MAX_CLUSTER {
+                        4usize
+                    } else {
+                        1usize
+                    };
+                    let kernel_name = if cluster_v > 1 {
+                        "gdn_conv_recurrent_norm_cluster_kernel"
+                    } else {
+                        "gdn_conv_recurrent_norm_kernel"
+                    };
+                    let module = compute::module(
+                        RULE_CUDA,
+                        &[
+                            ("KERNEL", Value::Text(kernel_name)),
+                            ("dtype", Value::Text(element)),
+                            ("state_dtype", Value::Text(state_element)),
+                            ("KEY_HEADS", Value::from(key_heads)),
+                            ("VALUE_HEADS", Value::from(value_heads)),
+                            ("KEY_DIM", Value::from(key_dim)),
+                            ("VALUE_DIM", Value::from(value_dim)),
+                            ("TILE_V", Value::from(32usize)),
+                            ("VALUE_ROWS", Value::from(false)),
+                            ("CLUSTER_V", Value::from(cluster_v)),
+                        ],
+                    )?;
+                    return compute::launch(
+                        &module,
+                        Grid::new([cluster_v * group, key_heads, rows]),
+                        &mut [
+                            Arg::Read(a.qkv),
+                            Arg::Read(a.conv_weight),
+                            Arg::Read(a.a),
+                            Arg::Read(a.b),
+                            Arg::Read(a.a_log),
+                            Arg::Read(a.dt_bias),
+                            Arg::Read(&matrices.offsets),
+                            Arg::Read(&matrices.queries),
+                            Arg::Read(&matrices.lengths),
+                            Arg::Read(&matrices.pages),
+                            Arg::Read(&matrices.checkpoints),
+                            Arg::Read(&matrices.checkpoint_pages),
+                            Arg::Read(mat_pages),
+                            Arg::Write(&mut matrices.arena),
+                            Arg::Read(&window.pages),
+                            Arg::Read(&window.checkpoint_pages),
+                            Arg::Read(conv_pages),
+                            Arg::Write(&mut window.arena),
+                            Arg::Write(&mut *a.out),
+                            Arg::from(qkv_stride),
+                            Arg::from(gate_stride),
+                            Arg::from(scale),
+                            Arg::from(per_token),
+                            Arg::from(conv_per_token),
+                            Arg::from(i32::MAX as usize),
+                            Arg::from(tokens),
+                            Arg::Read(a.gate),
+                            Arg::Read(a.norm_weight),
+                            Arg::from(z_stride),
+                            Arg::from(a.eps),
+                            Arg::from(usize::from(a.sigmoid_gate)),
+                        ],
+                    );
+                }
+            }
+        }
+
         let mut mixed = Tensor::temporary(&[tokens, channels], dtype);
         call::<CausalConv1d>(CausalConv1dArgs {
             x: a.qkv,
@@ -962,26 +1105,7 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
         let key = slice_heads(key_width, key_heads, key_dim)?;
         let value = slice_heads(2 * key_width, value_heads, value_dim)?;
 
-        let value_rows = a.axes == VALUE_KEY;
         let row_stride = query.strides()[0];
-        let gate_stride = a.a.strides()[0];
-        let z_width = value_heads * value_dim;
-        let z_ok = a.gate.shape() == [tokens, z_width]
-            && a.gate.dtype() == dtype
-            && a.gate.strides()[1] == 1
-            && a.norm_weight.shape() == [value_dim]
-            && a.norm_weight.dtype() == dtype
-            && a.norm_weight.strides() == [1];
-        let qkv_ok = a.a.shape() == [tokens, value_heads]
-            && a.b.shape() == [tokens, value_heads]
-            && a.a.strides() == [gate_stride, 1]
-            && a.b.strides() == [gate_stride, 1]
-            && a.a_log.shape() == [value_heads]
-            && a.dt_bias.shape() == [value_heads]
-            && [a.a, a.b, a.a_log, a.dt_bias]
-                .iter()
-                .all(|t| t.dtype() == dtype);
-
         if qkv_ok && z_ok && !value_rows && key_dim == 128 && value_dim == 128 {
             let z_stride = a.gate.strides()[0];
             addressable(
