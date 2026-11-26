@@ -814,6 +814,43 @@ fn prepare_inputs_writes_each_replay_s_host_values_where_the_input_copies_read()
 }
 
 #[test]
+fn a_matching_step_is_prepared_only_when_it_launches_what_its_graph_captured() {
+    let (runner, _) = captured();
+    let bucket = Bucket::decode(4, true);
+    let prepared = |runner: &TinyRunner| runner.graphs.state.borrow().prepared.is_some();
+
+    // The same launches over the same operands, whatever the step's host values: prepared, with
+    // this step's values where the capture's copy reads them.
+    runner.bound.set(40);
+    assert!(runner.graphs.prepare_matching(&runner, &bucket).unwrap());
+    let (_, _, bytes) = runner.graphs.input_copies(&bucket).unwrap()[0];
+    let expected: Vec<u8> = std::iter::repeat_n(40_f32, ROWS)
+        .flat_map(f32::to_ne_bytes)
+        .collect();
+    assert_eq!(prepared_values(&runner.graphs, bytes as usize), expected);
+    runner.graphs.state.borrow_mut().prepared = None;
+
+    // The same launch table over another operand, and another launch table: nothing prepared.
+    runner.model.regain.store(true, Ordering::Relaxed);
+    assert!(!runner.graphs.prepare_matching(&runner, &bucket).unwrap());
+    assert!(!prepared(&runner));
+    runner.model.regain.store(false, Ordering::Relaxed);
+    runner.model.deep.store(true, Ordering::Relaxed);
+    assert!(!runner.graphs.prepare_matching(&runner, &bucket).unwrap());
+    assert!(!prepared(&runner));
+    runner.model.deep.store(false, Ordering::Relaxed);
+
+    // A bucket with no graph prepares nothing.
+    assert!(
+        !runner
+            .graphs
+            .prepare_matching(&runner, &Bucket::decode(8, true))
+            .unwrap()
+    );
+    assert!(!prepared(&runner));
+}
+
+#[test]
 fn a_step_runs_the_smallest_bucket_that_holds_it() {
     let (mut runner, _) = captured();
 

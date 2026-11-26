@@ -22,6 +22,25 @@
 //! holds them for every slot beside one call's activations, which the rank's profile run measured
 //! ([`MediaRunner::profile`]).
 //!
+//! ## Captured calls
+//!
+//! A function whose calls follow each other in a request's plan (a diffusion's denoising steps)
+//! is served from CUDA graphs ([`Captures`]): one per request shape the deployment admits
+//! ([`media_bucket`]), captured when the worker warms the runner up (`Runner::warm`). In place of
+//! the request's contexts, such a call is lent fixed tensors of the runner's at the start of the
+//! media region (the captured state), so a graph reads and writes the same addresses for every
+//! request; a replay copies the slot's contexts into them before the launch and back after it,
+//! on the runner's stream. The call's host values (the step's levels, the layout's tables) are
+//! computed again before each replay by the call's forward under a meta context
+//! (`Graphs::prepare_inputs`), so they land where the graph reads them. A captured call is lent
+//! its contexts alone: no other buffer of the request's and no prompt ids.
+//!
+//! A captured forward issues its collectives inside its graph, so the started exchanges of a
+//! sequence-parallel network run beside the computation they overlap, and a replay launches a
+//! call's kernels with one launch. A bucket whose capture failed, and one whose graph an earlier
+//! generation of kernels captured, is computed eagerly; the latter is captured again once an
+//! eager call of it ran under the serving generation.
+//!
 //! After a request's last call, the rank that ran it holds the request's video and soundtrack in
 //! the buffers `rgb` (`[frames, rows, columns, 3]` U8) and `pcm` (`[samples, 2]` I16): it reads
 //! them and has the model's processor mux them (`Processor::mux`), and the call's output carries
@@ -40,10 +59,14 @@ use proto::request::RequestId;
 use service::lock;
 use tensor::{DType, Tensor};
 
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+
 use super::buckets::Bucket;
-use super::graphs::Graphs;
+use super::graphs::{FirstUses, Graphs};
 use super::{Forward, HostForward, Runner, performed};
 use crate::batch::{Batch, BatchOutput, MediaOutput, MediaRow};
+use crate::batch::{Extent, StepMode};
 use crate::error::{Error, Result};
 use crate::memory::context::ContextLayout;
 use crate::memory::pool::KvCacheMemory;
@@ -69,7 +92,141 @@ pub(crate) struct Measured {
     pub(crate) buffers: u64,
     /// The most bytes of host values one call copies to the device.
     pub(crate) inputs: u64,
+    /// The bytes of the captured state ([`Captures::state`]), which lies before every slot's
+    /// buffers.
+    pub(crate) state: u64,
 }
+
+/// What a rank captures of the calls it computes (module documentation, "Captured calls"): its
+/// buckets, each with the record its graph is captured over, and the bytes of the fixed tensor
+/// each context of a captured call is lent in.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Captures {
+    /// Each bucket, the record of the request shape it serves and the index of its function's
+    /// first call in that record's plan, in the order every rank of a group captures them.
+    buckets: Vec<(Bucket, Arc<Media>, u32)>,
+    /// Per context of the model, in declaration order: the element type and the extents of its
+    /// fixed tensor, or `None` for a context no captured call is lent: an overwritten context's
+    /// page in its field's extents, and a content context's rows flat, the most any bucket lends.
+    state: Vec<Option<(DType, Vec<usize>)>>,
+}
+
+impl Captures {
+    /// What a rank computing the calls of `computes` captures, over `records`, the deployment's
+    /// requests of every shape it admits: every function of `computes` two of whose calls follow
+    /// each other in a record's plan, one bucket for each distinct shape of record
+    /// ([`media_bucket`]).
+    ///
+    /// # Errors
+    ///
+    /// The model's refusal of a record's plan or workspace, or an overwritten context of more
+    /// than one field.
+    pub(crate) fn of(
+        model: &PackageModel,
+        computes: &[String],
+        records: &[Arc<Media>],
+    ) -> Result<Self> {
+        let contexts = model.contexts();
+        let mut buckets: Vec<(Bucket, Arc<Media>, u32)> = Vec::new();
+        let mut state: Vec<Option<(DType, Vec<usize>)>> = vec![None; contexts.len()];
+
+        for media in records {
+            let plan = model_plan(model, media)?;
+            let repeated: BTreeSet<&String> = plan
+                .windows(2)
+                .filter(|pair| pair[0] == pair[1] && computes.contains(&pair[0]))
+                .map(|pair| &pair[0])
+                .collect();
+            if repeated.is_empty() {
+                continue;
+            }
+            let workspace = model.workspace(media)?;
+
+            for function in repeated {
+                let bucket = media_bucket(function, media);
+                if buckets.iter().any(|(held, _, _)| *held == bucket) {
+                    continue;
+                }
+                let first = plan
+                    .iter()
+                    .position(|named| named == function)
+                    .and_then(|index| u32::try_from(index).ok())
+                    .ok_or(Error::Invariant(
+                        "a repeated function is in its plan".into(),
+                    ))?;
+                buckets.push((bucket, Arc::clone(media), first));
+            }
+
+            // A captured call is lent each overwritten context's page and each content
+            // context's rows of the request: their fixed tensors hold the largest any shape lends.
+            for (index, context) in contexts.iter().enumerate() {
+                match (context.is_overwrite(), context.is_content()) {
+                    (true, _) => {
+                        let field = one_field(context)?;
+                        state[index] = Some((field.dtype, field.dims.clone()));
+                    }
+                    (false, true) => {
+                        let Some(buffer) =
+                            workspace.iter().find(|buffer| buffer.name == context.name)
+                        else {
+                            continue;
+                        };
+                        let elements = buffer.extents.iter().product::<usize>();
+                        let most = match &state[index] {
+                            Some((_, held)) => held.iter().product::<usize>().max(elements),
+                            None => elements,
+                        };
+                        state[index] = Some((crate::package::element(buffer.dtype), vec![most]));
+                    }
+                    (false, false) => {}
+                }
+            }
+        }
+        Ok(Self { buckets, state })
+    }
+
+    /// Whether calls of `function` are captured.
+    fn captures(&self, function: &str) -> bool {
+        self.buckets
+            .iter()
+            .any(|(bucket, _, _)| bucket.function == function)
+    }
+
+    /// The bytes of the captured state: every fixed tensor in whole allocator blocks.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.state
+            .iter()
+            .flatten()
+            .map(|(dtype, extents)| {
+                (dtype.storage_bytes(extents.iter().product()).unwrap_or(0) as u64)
+                    .max(1)
+                    .next_multiple_of(BLOCK)
+            })
+            .sum()
+    }
+}
+
+/// The bucket a call of `function` of `media` is captured and replayed in: one per request shape
+/// the call's launches follow from ([`Extent::Media`]), its generated video's frames and
+/// resolution, its prompt capacity's rows and its condition rung's. A call whose launches are not
+/// its bucket's graph's nonetheless is told apart before its replay
+/// (`Graphs::prepare_matching`) and runs eagerly.
+pub(crate) fn media_bucket(function: &str, media: &Media) -> Bucket {
+    Bucket {
+        extent: Extent::Media {
+            frames: media.frames,
+            width: media.width,
+            height: media.height,
+            text_rows: media.capacity.text_rows,
+            condition_rows: media.capacity.condition_rows,
+        },
+        ..Bucket::step(function.to_owned(), StepMode::HOST, 1, 0)
+    }
+}
+
+/// What a call the rank computes begins with ([`MediaRunner::begin`]): the request's record and
+/// the slot's live pages, by context index.
+type Begun = (Arc<Media>, Vec<Option<Tensor>>);
 
 /// What the rank holds of a request it computes calls of: its buffers, and its prompt's ids.
 struct Held {
@@ -143,6 +300,24 @@ pub(crate) struct MediaRunner {
     /// each of the frames a call finished (`Outputs::finishing` of the `rgb` buffer), from its
     /// first frame, on a thread of its own; the rank that writes the container muxes them.
     encoding: HashMap<u32, Encoding>,
+    /// What the runner captures (module documentation, "Captured calls").
+    captures: Captures,
+    /// The captured state: per context, the fixed tensor a captured call is lent in its place,
+    /// allocated at the start of the media region before every slot's buffers.
+    state: Vec<Option<Tensor>>,
+    /// The generation of kernels each bucket's graph was captured under.
+    captured: HashMap<Bucket, u64>,
+    /// The buckets whose capture failed, whose calls run eagerly.
+    refused: BTreeSet<Bucket>,
+    /// The call a captured bucket's forward computes ([`Forward::forward`]): the record and the
+    /// index of the call being prepared or captured.
+    current: RefCell<Option<(Arc<Media>, u32)>>,
+    /// The native kernels whose first use ran on the device, which a capture records as they are.
+    used: FirstUses,
+    /// The rows of the request's buffers the call a captured bucket's forward last computed
+    /// finished (`Outputs::finishing`): a replayed call's, which its forward on the meta
+    /// device states as the eager call would.
+    finishing: RefCell<Vec<(String, u32, u32)>>,
 }
 
 /// A video unit encoding on a thread of its own: its first frame, its frames, and the thread
@@ -160,29 +335,46 @@ struct Encoding {
 
 impl MediaRunner {
     /// The runner of `model`'s calls of `functions` (every function of the model's blocks), of
-    /// which it computes those of `computes` and passes the rest, allocating its requests'
-    /// buffers in `buffers` and staging `staging` bytes of host values a call, computing in
-    /// `graphs` on
-    /// `stream` (`None` for graphs that hold no device) over the rank's arena `cache`, each
-    /// function's collectives along its block's `partitionings`, and muxing through the
-    /// processors of `modules`, moving buffers between blocks over `group`, in which the rank
-    /// is at `position` and each function computed by the ranks `ranks` name.
+    /// which it computes those of `computes` and passes the rest, capturing what `captures`
+    /// states, allocating its captured state and its requests' buffers in `buffers` and staging
+    /// `staging` bytes of host values a call, computing in `graphs` on `stream` (`None` for
+    /// graphs that hold no device) over the rank's arena `cache`, each function's collectives
+    /// along its block's `partitionings`, muxing through the processors of `modules`, and moving
+    /// buffers between blocks over `group`, in which the rank is at `position` and each function
+    /// computed by the ranks `ranks` name.
+    ///
+    /// # Errors
+    ///
+    /// When the captured state cannot be allocated.
     #[expect(
         clippy::too_many_arguments,
         reason = "the runner is joined to its model, graphs, stream, arena, partitions and processor"
     )]
     pub(crate) fn new(
         model: Arc<PackageModel>,
-        (functions, computes): (Vec<String>, Vec<String>),
+        (functions, computes, captures): (Vec<String>, Vec<String>, Captures),
         (graphs, buffers, staging): (Graphs, Option<ops::Context>, u64),
         stream: Option<Stream>,
         cache: Arc<Mutex<KvCacheMemory>>,
         partitionings: BTreeMap<String, Partitioning>,
         (processors, modules): (Arc<Processors>, Modules),
         (group, position, ranks): (Option<Arc<ops::Group>>, usize, BTreeMap<String, Vec<usize>>),
-    ) -> Self {
+    ) -> Result<Self> {
         let contexts = model.contexts();
-        Self {
+        // The captured state lies first in the region every slot's buffers are allocated in, and
+        // lives as long as the runner: a graph addresses it.
+        let state = match &buffers {
+            Some(buffers) => {
+                let _guard = buffers.enter();
+                allocate_state(&captures, stream.as_ref())?
+            }
+            None => {
+                let meta = ops::Context::meta(None);
+                let _guard = meta.enter();
+                allocate_state(&captures, None)?
+            }
+        };
+        Ok(Self {
             model,
             functions,
             computes,
@@ -202,7 +394,14 @@ impl MediaRunner {
             ranks,
             flows: HashMap::new(),
             encoding: HashMap::new(),
-        }
+            captures,
+            state,
+            captured: HashMap::new(),
+            refused: BTreeSet::new(),
+            current: RefCell::new(None),
+            used: FirstUses::new(),
+            finishing: RefCell::new(Vec::new()),
+        })
     }
 
     /// The kernels and the region one slot's request takes at most, measured by computing every
@@ -294,6 +493,15 @@ impl MediaRunner {
             peak: context.peak(),
             buffers,
             inputs: context.input_peak(),
+            state: Captures::of(
+                model,
+                functions,
+                &records
+                    .iter()
+                    .map(|(media, _)| Arc::clone(media))
+                    .collect::<Vec<_>>(),
+            )?
+            .bytes(),
         };
         Ok((keys, measured))
     }
@@ -607,6 +815,60 @@ impl MediaRunner {
     /// Computes `row`'s call of `function` and returns its output: the call performed, and for
     /// the request's last call on a rank that holds its video, the muxed container.
     fn call(&mut self, function: &str, row: &MediaRow) -> Result<crate::batch::CallOutput> {
+        // A call another rank computes is passed: its output joins that rank's
+        // (`crate::worker::completion`).
+        let Some((media, pages)) = self.begin(function, row)? else {
+            let mut output = performed();
+            output.committed = 1;
+            return Ok(output);
+        };
+        let held = self.held.get(&row.slot).ok_or(Error::Invariant(
+            "the slot's buffers were just allocated".into(),
+        ))?;
+        let captured = self.captures.captures(function);
+        let bucket = media_bucket(function, &media);
+        let replayed = captured && self.replayed(&bucket, (&pages, held), (&media, row.call))?;
+        let finished = if replayed {
+            self.finishing.take()
+        } else {
+            let call = lent(&self.contexts, &pages, held, &media, (function, row.call));
+            // Each call starts the region's allocator empty and stages its host values through
+            // the graphs' page-locked staging buffer, which the stream passed once the call
+            // returns.
+            self.graphs
+                .run_eager(self.staging, || self.model.call_media(&call))?
+        };
+        self.synchronize()?;
+        self.encode_finished(function, row, &finished)?;
+
+        // A captured function's bucket whose graph an earlier generation captured is captured
+        // again behind an eager call of it under the serving one, which ran its first uses.
+        let stale = captured
+            && !replayed
+            && !self.refused.contains(&bucket)
+            && self
+                .captured
+                .get(&bucket)
+                .is_some_and(|number| *number != self.graphs.generation());
+        if stale {
+            let index = row.call;
+            if let Err(error) = self.capture(&bucket, (&media, index), true) {
+                tracing::warn!(%bucket, %error, "a media call's bucket was not captured again");
+                self.refused.insert(bucket);
+            }
+        }
+
+        self.ended(function, row)
+    }
+
+    /// What every call of `row`'s request on the rank begins with: keeps the containers its row
+    /// carries, binds `function`'s partition, and returns the request's record and the slot's
+    /// live pages, the request's buffers held; `None` for a call another rank computes.
+    fn begin(
+        &mut self,
+        function: &str,
+        row: &MediaRow,
+    ) -> Result<Option<Begun>> {
         // The containers ride the request's first call: the rank keeps them for whichever of
         // the request's calls it computes first.
         if !row.media.is_empty() {
@@ -627,9 +889,7 @@ impl MediaRunner {
         // A call another rank computes is passed: its output joins that rank's
         // (`crate::worker::completion`).
         if !self.computes.iter().any(|computed| computed == function) {
-            let mut output = performed();
-            output.committed = 1;
-            return Ok(output);
+            return Ok(None);
         }
         self.partition(function)?;
         let pages = {
@@ -637,25 +897,227 @@ impl MediaRunner {
             live_pages(&cache, &self.contexts, row.slot)?
         };
         self.held(row, &media)?;
-        let held = self.held.get(&row.slot).ok_or(Error::Invariant(
-            "the slot's buffers were just allocated".into(),
-        ))?;
-        let call = lent(&self.contexts, &pages, held, &media, (function, row.call));
-        // Each call starts the region's allocator empty and stages its host values through the
-        // graphs' page-locked staging buffer, which the stream passed once the call returns.
-        let finished = self
-            .graphs
-            .run_eager(self.staging, || self.model.call_media(&call))?;
-        drop(call);
-        self.synchronize()?;
-        self.encode_finished(function, row, &finished)?;
+        Ok(Some((media, pages)))
+    }
 
+    /// The output of `row`'s call of `function`, which the device completed: performed, and for
+    /// the request's last call on the rank that muxes its video, the container.
+    fn ended(&mut self, function: &str, row: &MediaRow) -> Result<crate::batch::CallOutput> {
         let mut output = performed();
         output.committed = 1;
         if row.call + 1 == row.calls {
             output.media_output = self.mux(function, row)?;
         }
         Ok(output)
+    }
+
+    /// Captures every bucket the runner captures (module documentation, "Captured calls"), in
+    /// the order of [`Captures`], which every rank of a group shares: what the worker's warm-up
+    /// runs before the rank serves (`Runner::warm`). A bucket whose capture fails is computed
+    /// eagerly.
+    fn warm_buckets(&mut self) -> Result<()> {
+        let buckets = self.captures.buckets.clone();
+        for (bucket, media, index) in buckets {
+            if let Err(error) = self.capture(&bucket, (&media, index), false) {
+                tracing::warn!(%bucket, %error, "a media call's bucket was not captured");
+                self.refused.insert(bucket);
+            }
+        }
+        Ok(())
+    }
+
+    /// Captures `bucket`'s forward under the serving generation, computing the call at `index`
+    /// of `media` over the captured state, and installs its graph. The native kernels whose
+    /// first use has not run on the device first run in an eager forward of the call, unless
+    /// `warmed` states that an eager call of the bucket just ran them under that generation.
+    ///
+    /// # Errors
+    ///
+    /// What the forward, the eager run, the capture or the install refuses.
+    fn capture(
+        &mut self,
+        bucket: &Bucket,
+        (media, index): (&Arc<Media>, u32),
+        warmed: bool,
+    ) -> Result<()> {
+        self.partition(&bucket.function)?;
+        *self.current.borrow_mut() = Some((Arc::clone(media), index));
+        let captured = self.capture_current(bucket, warmed);
+        *self.current.borrow_mut() = None;
+        let number = captured?;
+        self.captured.insert(bucket.clone(), number);
+        Ok(())
+    }
+
+    /// [`MediaRunner::capture`] of the call [`MediaRunner::current`] holds: the generation its
+    /// graph was captured under.
+    fn capture_current(&mut self, bucket: &Bucket, warmed: bool) -> Result<u64> {
+        let kernels = self.graphs.kernels();
+        self.graphs
+            .profile_buckets(&*self, std::slice::from_ref(bucket))?;
+
+        let first = self.graphs.first_uses(bucket, None, &kernels, &self.used)?;
+        if !first.is_empty() && !warmed {
+            // Every rank of the group runs this forward at the same point (its warm-up, before
+            // any request), so its eager collectives meet.
+            let call = self.computed(bucket)?;
+            self.graphs
+                .run_eager(self.staging, || self.model.call_media(&call))?;
+            self.synchronize()?;
+        }
+        for kernel in &first {
+            self.used
+                .insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
+        }
+
+        let graph = self.graphs.capture(&*self, bucket, &kernels)?;
+        let costs = graph.costs();
+        self.graphs.install(bucket, kernels.number(), Some(graph))?;
+        tracing::info!(
+            %bucket,
+            generation = kernels.number(),
+            capture_ms = costs.capture.as_secs_f64() * 1e3,
+            kernel_nodes = costs.kernel_nodes,
+            segments = costs.segments,
+            "a media call's bucket was captured"
+        );
+        Ok(kernels.number())
+    }
+
+    /// Computes a call of `bucket` at `index` of `media` from the bucket's graph, `held` the
+    /// request's buffers and `pages` the slot's live pages: the slot's contexts copied into the
+    /// captured state, the graph replayed over them and the state copied back. Returns whether it
+    /// did: not for a bucket with no graph of the serving generation, nor for a call whose
+    /// launches are not the graph's, which the caller computes eagerly.
+    ///
+    /// # Errors
+    ///
+    /// What the forward of the call's host values or the replay refuses.
+    fn replayed(
+        &self,
+        bucket: &Bucket,
+        (pages, held): (&[Option<Tensor>], &Held),
+        (media, index): (&Arc<Media>, u32),
+    ) -> Result<bool> {
+        let serving = self.graphs.generation();
+        if self.refused.contains(bucket) || self.captured.get(bucket) != Some(&serving) {
+            return Ok(false);
+        }
+
+        *self.current.borrow_mut() = Some((Arc::clone(media), index));
+        let prepared = self.graphs.prepare_matching(self, bucket);
+        *self.current.borrow_mut() = None;
+        if !prepared? {
+            tracing::debug!(%bucket, "a media call launches otherwise than its bucket's graph");
+            return Ok(false);
+        }
+
+        // Into the captured state before the launch, and back to the slot's contexts after it.
+        let inward = self.state_copies(pages, held, media)?;
+        let outward: Vec<super::DeviceCopy> = inward
+            .iter()
+            .map(|&(slot, state, bytes)| (state, slot, bytes))
+            .collect();
+        // SAFETY: each run lies in the slot's live page, the request's buffer or the captured
+        // state, which the runner keeps mapped and nothing else writes while its stream passes
+        // the call.
+        unsafe { super::issue(&inward, self.stream.as_ref()) }?;
+        self.graphs.replay(bucket)?;
+        // SAFETY: as above.
+        unsafe { super::issue(&outward, self.stream.as_ref()) }?;
+        Ok(true)
+    }
+
+    /// The runs between the slot's contexts a captured call of `media` reads and writes and the
+    /// captured state, `(slot's address, state's address, bytes)`: each overwritten context's
+    /// live page in `pages` and each content context's rows among `held`'s buffers.
+    fn state_copies(
+        &self,
+        pages: &[Option<Tensor>],
+        held: &Held,
+        media: &Media,
+    ) -> Result<Vec<super::DeviceCopy>> {
+        let mut copies = Vec::new();
+        for ((context, page), state) in self.contexts.iter().zip(pages).zip(&self.state) {
+            let Some(state) = state else { continue };
+            let lent = match (context.is_overwrite(), context.is_content()) {
+                (true, _) => page.as_ref(),
+                (false, true) => held
+                    .workspace
+                    .iter()
+                    .find(|(name, _)| *name == context.name)
+                    .map(|(_, tensor)| tensor),
+                (false, false) => None,
+            };
+            let Some(lent) = lent else {
+                return Err(Error::Invariant(format!(
+                    "a captured call of request shape {}x{}x{} is lent no `{}`",
+                    media.frames, media.width, media.height, context.name
+                )));
+            };
+            copies.push((super::address(lent)?, super::address(state)?, bytes(lent)));
+        }
+        Ok(copies)
+    }
+
+    /// The call a captured bucket's forward computes: the one [`MediaRunner::current`] holds,
+    /// else the bucket's own record at its function's first call, lent the captured state in
+    /// place of the request's contexts (module documentation, "Captured calls").
+    fn computed(&self, bucket: &Bucket) -> Result<MediaCall> {
+        let (media, index) = match self.current.borrow().clone() {
+            Some(current) => current,
+            None => self
+                .captures
+                .buckets
+                .iter()
+                .find(|(held, _, _)| held == bucket)
+                .map(|(_, media, index)| (Arc::clone(media), *index))
+                .ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "bucket {bucket} is no media call's this runner captures"
+                    ))
+                })?,
+        };
+        let workspace = self.model.workspace(&media)?;
+
+        let contexts = self
+            .contexts
+            .iter()
+            .zip(&self.state)
+            .map(|(context, state)| {
+                let halves = match (state, context.is_overwrite(), context.is_content()) {
+                    (Some(state), true, _) => (None, Some(state.clone())),
+                    (Some(state), false, true) => {
+                        let buffer = workspace
+                            .iter()
+                            .find(|buffer| buffer.name == context.name)
+                            .ok_or_else(|| {
+                                Error::Invalid(format!(
+                                    "the model states no buffer of the context `{}` of a captured call",
+                                    context.name
+                                ))
+                            })?;
+                        let elements = buffer.extents.iter().product::<usize>();
+                        let rows = state
+                            .narrow(0, 0, elements)
+                            .and_then(|rows| rows.reshape(buffer.extents.clone()))
+                            .map_err(|error| Error::Invalid(error.to_string()))?;
+                        (Some(rows.clone()), Some(rows))
+                    }
+                    _ => (None, None),
+                };
+                Ok((context.name.clone(), halves.0, halves.1))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(MediaCall {
+            function: bucket.function.to_string(),
+            media: Some(media),
+            index,
+            ids: None,
+            offsets: None,
+            contexts,
+            workspace: Vec::new(),
+        })
     }
 
     /// The container of `row`'s request, whose last call, of `function`, ran: its `rgb` and
@@ -1046,6 +1508,34 @@ fn upload(values: &[u32], stream: Option<&Stream>) -> Result<Tensor> {
     Ok(tensor)
 }
 
+/// The captured state `captures` states, allocated in the context installed on the thread: per
+/// context, an overwritten context's page in its field's extents and a content context's rows
+/// flat, the largest any bucket lends, zeroed on `stream`; on a meta context left as they are.
+fn allocate_state(captures: &Captures, stream: Option<&Stream>) -> Result<Vec<Option<Tensor>>> {
+    captures
+        .state
+        .iter()
+        .map(|lent| {
+            let Some((dtype, extents)) = lent else {
+                return Ok(None);
+            };
+            let tensor = ops::empty(extents.clone(), *dtype)?;
+            if let Some(stream) = stream {
+                // SAFETY: the range is the tensor just allocated, which nothing else addresses.
+                unsafe {
+                    platform::memset_d8(
+                        super::address(&tensor)?,
+                        0,
+                        bytes(&tensor) as usize,
+                        stream,
+                    )?;
+                }
+            }
+            Ok(Some(tensor))
+        })
+        .collect()
+}
+
 /// Each overwritten context's present page of slot `slot` in `cache`, by context index.
 fn live_pages(
     cache: &KvCacheMemory,
@@ -1138,20 +1628,25 @@ fn lent(
 }
 
 impl Forward for MediaRunner {
+    /// None: the runner captures its buckets itself, at its warm-up (`Runner::warm`), after an
+    /// eager forward that runs its first uses with its group's ranks, which the capture thread's
+    /// rehearsal, issuing no collective, does not.
     fn buckets(&self) -> Vec<Bucket> {
         Vec::new()
     }
 
+    /// The captured call [`MediaRunner::computed`] states, over the captured state; it outputs
+    /// nothing but what it writes there, and keeps the rows the call finished
+    /// ([`MediaRunner::finishing`]).
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
-        Err(Error::Unsupported(format!(
-            "bucket {bucket} is a media call's, which runs eagerly and has no captured forward"
-        )))
+        let call = self.computed(bucket)?;
+        *self.finishing.borrow_mut() = self.model.call_media(&call)?;
+        Ok(Vec::new())
     }
 
-    fn idle_inputs(&self, bucket: &Bucket, _columns: &mut [u8]) -> Result<()> {
-        Err(Error::Unsupported(format!(
-            "bucket {bucket} is a media call's, which has no input tensors"
-        )))
+    /// Nothing: a media call's bucket has no input tensors, its host values being its forward's.
+    fn idle_inputs(&self, _bucket: &Bucket, _columns: &mut [u8]) -> Result<()> {
+        Ok(())
     }
 
     fn graphs(&self) -> &Graphs {
@@ -1166,6 +1661,10 @@ impl Runner for MediaRunner {
 
     fn capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
         Ok(Box::new(HostForward::new(graphs)))
+    }
+
+    fn warm(&mut self) -> Result<()> {
+        self.warm_buckets()
     }
 
     fn prepare_inputs(&mut self, batch: &Batch, _tables: &BlockTables) -> Result<Bucket> {

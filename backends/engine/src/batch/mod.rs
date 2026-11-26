@@ -894,6 +894,16 @@ impl fmt::Display for Shape {
 pub enum Extent {
     /// No special extent: sized by rows and tokens.
     None,
+    /// The request shape a captured media call's graph serves (`crate::runner::media`): the
+    /// generated video's frames and resolution, and the rows of the request's prompt capacity and
+    /// condition rung.
+    Media {
+        frames: u32,
+        width: u32,
+        height: u32,
+        text_rows: u32,
+        condition_rows: u32,
+    },
 }
 
 /// A request this group has not served before the batch: its slot's sampling state starts here.

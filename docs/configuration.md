@@ -176,7 +176,7 @@ fn main() {
 }
 ```
 
-`evoserve::runner::GraphRunner::new(buckets)` captures those of `buckets` the base prepared and executes a step none of them holds. A change of the runner is a change of the deployment's module: a kernel generation, whose new side warms the new runner up beside the serving one and switches at a step boundary. The runner decides for a causal model's steps and its drafter's; an expert join follows the step it runs beside, and the media runners capture every bucket they state.
+`evoserve::runner::GraphRunner::new(buckets)` captures those of `buckets` the base prepared and executes a step none of them holds. A change of the runner is a change of the deployment's module: a kernel generation, whose new side warms the new runner up beside the serving one and switches at a step boundary. The runner decides for a causal model's steps and its drafter's; an expert join follows the step it runs beside, and a media runner captures its repeated calls (a diffusion's denoising steps) itself, one graph per request shape, and runs its other calls eagerly.
 
 ### Controllers
 

@@ -63,6 +63,9 @@ pub(crate) struct Peaks {
     /// (`crate::runner::media`): every slot's lie before the region its calls compute in. Zero
     /// for a runner of no media call.
     pub(crate) buffers: u64,
+    /// The bytes of a media runner's captured state (`crate::runner::media::Captures`), which
+    /// lies before every slot's buffers. Zero for a runner of no media call.
+    pub(crate) state: u64,
 }
 
 impl ModelRunner {
