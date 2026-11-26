@@ -203,14 +203,15 @@ pub trait Forward: Send {
     /// step's ([`Graphs::keys`]), so every generation loads the modules its shadow pass
     /// launches. Like [`Forward::forward`], its launches follow from the bucket alone.
     ///
-    /// The default computes none: the runner's paired forward of a bucket is its step's forward.
+    /// Returns whether it computed one. The default computes none (`false`): the runner's
+    /// paired forward of a bucket is its step's forward.
     ///
     /// # Errors
     ///
     /// What [`Forward::forward`] refuses.
-    fn paired_forwards(&self, bucket: &Bucket) -> Result<()> {
+    fn paired_forwards(&self, bucket: &Bucket) -> Result<bool> {
         let _ = bucket;
-        Ok(())
+        Ok(false)
     }
 
     /// The graphs the forward computes under, given back once the forward is no longer needed: a
@@ -556,14 +557,15 @@ impl Graphs {
     /// Graphs that hold no device, or what `launch` fails with.
     /// Issues `launch` as [`Graphs::launch`] does under the serving generation's kernels: base
     /// work on the runner's stream that no generation's comparison reads, such as the copy of
-    /// the state a snapshot takes for a detached paired forward.
+    /// the state a snapshot takes for a detached paired forward. Its calls are outside any
+    /// comparison, so they carve no shadow output.
     ///
     /// # Errors
     ///
     /// As [`Graphs::launch`].
     pub(crate) fn launch_serving<T>(&self, launch: impl FnOnce() -> Result<T>) -> Result<T> {
         let serving = Arc::clone(&self.state.borrow().serving);
-        self.launch(&serving, launch)
+        ops::comparison::without_comparison(|| self.launch(&serving, launch))
     }
 
     pub(crate) fn launch<T>(
@@ -828,9 +830,10 @@ impl Graphs {
     /// either writes are the ones a shadow pass compares, so both state the layouts of the
     /// differences it computes ([`Graphs::written_layouts`]).
     fn profile(&self, runner: &dyn Forward, bucket: &Bucket) -> Result<Table> {
-        let (table, _, copies, shadow) = self.meta_forward(&self.profile, runner, bucket, true)?;
+        let (table, _, copies, stepped) = self.meta_forward(&self.profile, runner, bucket, true)?;
         let mut written = self.profile.take_written_layouts();
-        let paired = self.paired_launches(&self.profile, runner, bucket)?;
+        let (paired, shadow) = self.paired_launches(&self.profile, runner, bucket)?;
+        let shadow = shadow.unwrap_or(stepped);
         written.extend(self.profile.take_written_layouts());
 
         self.keep_profile(bucket, &table, &copies, shadow);
@@ -841,8 +844,16 @@ impl Graphs {
     }
 
     /// The launch table of `bucket`'s paired forwards ([`Forward::paired_forwards`]) under
-    /// `context`, a meta context, which records it. Their input copies are a step's of the
-    /// bucket and are not kept.
+    /// `context`, a meta context, which records it, and the most one call of them a comparison
+    /// carves ([`shadowed`]); `None` for that when the runner computes no paired forward of its
+    /// own, whose paired forward of the bucket is the step's forward. Their input copies are a
+    /// step's of the bucket and are not kept.
+    ///
+    /// The shadow region is sized by the forwards a comparison is installed on: a step's
+    /// forward lends its calls views of the whole arena (a recurrent field, the pages a commit
+    /// copies), which a paired forward replaces with the scratch pages' views, and the work a
+    /// paired forward issues outside the comparison carves nothing
+    /// (`ops::comparison::without_comparison`).
     ///
     /// # Errors
     ///
@@ -852,7 +863,7 @@ impl Graphs {
         context: &Context,
         runner: &dyn Forward,
         bucket: &Bucket,
-    ) -> Result<Table> {
+    ) -> Result<(Table, Option<u64>)> {
         context.reset();
         context.record_launches();
 
@@ -861,10 +872,9 @@ impl Graphs {
             runner.paired_forwards(bucket)
         };
 
-        let (table, _, _) = shadowed(context.take_launches());
+        let (table, _, shadow) = shadowed(context.take_launches());
         context.take_input_copies();
-        paired?;
-        Ok(table)
+        Ok((table, paired?.then_some(shadow)))
     }
 
     /// What the profile runs of these graphs found of every bucket ([`Profiles`]), those they
@@ -965,8 +975,9 @@ impl Graphs {
         };
         context.set_axes(self.splits()?)?;
         context.set_kernels(Arc::clone(kernels));
-        let (table, prints, copies, shadow) = self.meta_forward(&context, runner, bucket, true)?;
-        let paired = self.paired_launches(&context, runner, bucket)?;
+        let (table, prints, copies, stepped) = self.meta_forward(&context, runner, bucket, true)?;
+        let (paired, shadow) = self.paired_launches(&context, runner, bucket)?;
+        let shadow = shadow.unwrap_or(stepped);
 
         self.keep_profile(bucket, &table, &copies, shadow);
         self.state

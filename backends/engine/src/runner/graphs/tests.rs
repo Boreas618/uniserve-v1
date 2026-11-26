@@ -525,14 +525,14 @@ impl Forward for Pairing {
         self.runner.forward(bucket)
     }
 
-    fn paired_forwards(&self, bucket: &Bucket) -> Result<()> {
+    fn paired_forwards(&self, bucket: &Bucket) -> Result<bool> {
         let _packages = ops::packages::enter(packages());
         let staged = ops::empty((bucket.rows as usize, 512), DType::F32)?;
         ops::call::<fill::Fill>(fill::Args {
             destination: ops::operand(&staged)?,
             bits: 0,
         })?;
-        self.runner.forward(bucket).map(drop)
+        self.runner.forward(bucket).map(|_| true)
     }
 
     fn idle_inputs(&self, bucket: &Bucket, columns: &mut [u8]) -> Result<()> {
@@ -686,6 +686,69 @@ fn a_forward_s_shadow_region_holds_its_largest_call_s_shadow_outputs() {
         writes.graphs.shadow_peak(12_000),
         DIFFERENCES + 8192 + 12_000
     );
+}
+
+/// A runner whose step forward writes a view of a whole arena in place, as a recurrent field
+/// or a commit's page copies of a step do, and whose paired forward copies the rows' state into
+/// scratch pages outside the comparison and then computes over the scratch pages alone.
+struct Arena {
+    graphs: Graphs,
+}
+
+impl Arena {
+    /// The F32 elements of the arena: 4 MiB, far beyond what one row's call writes.
+    const ELEMENTS: usize = 1 << 20;
+
+    /// Fills `elements` F32 elements of a new tensor in place.
+    fn fill(elements: usize) -> Result<()> {
+        let written = ops::empty(elements, DType::F32)?;
+        ops::call::<fill::Fill>(fill::Args {
+            destination: ops::operand(&written)?,
+            bits: 0,
+        })?;
+        Ok(())
+    }
+}
+
+impl Forward for Arena {
+    fn buckets(&self) -> Vec<Bucket> {
+        vec![Bucket::decode(4, true)]
+    }
+
+    fn forward(&self, _bucket: &Bucket) -> Result<Vec<Tensor>> {
+        let _packages = ops::packages::enter(packages());
+        Self::fill(Self::ELEMENTS)?;
+        Ok(Vec::new())
+    }
+
+    fn paired_forwards(&self, bucket: &Bucket) -> Result<bool> {
+        let _packages = ops::packages::enter(packages());
+        ops::comparison::without_comparison(|| Self::fill(Self::ELEMENTS))?;
+        Self::fill(bucket.rows as usize * 512)?;
+        Ok(true)
+    }
+
+    fn idle_inputs(&self, _bucket: &Bucket, columns: &mut [u8]) -> Result<()> {
+        columns.fill(0);
+        Ok(())
+    }
+
+    fn graphs(&self) -> &Graphs {
+        &self.graphs
+    }
+}
+
+#[test]
+fn a_shadow_region_holds_the_largest_call_a_paired_forward_compares() {
+    // The paired forward of four rows compares its fill of 4 x 512 F32 elements, 8192 bytes:
+    // the region holds the pending differences and those, and neither the arena the step's
+    // forward writes in place nor the copy the paired forward makes outside its comparison.
+    const DIFFERENCES: u64 = 4096 * 8;
+    let arena = Arena {
+        graphs: Graphs::meta(Arc::new(crate::modules::kernels::generation(0)), 4 * 64 * 2),
+    };
+    arena.graphs.profile_run(&arena).unwrap();
+    assert_eq!(arena.graphs.shadow_peak(0), DIFFERENCES + 8192);
 }
 
 #[test]
