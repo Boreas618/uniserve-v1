@@ -125,6 +125,73 @@ fn a_shortage_preempts_a_running_request_which_resumes_once_there_is_room() {
     assert_eq!(preempted, 1);
 }
 
+/// The preemptions the scheduler's reports counted, once it sent its next report.
+fn resumed(harness: &mut Harness) -> usize {
+    harness.next_report();
+    harness
+        .reports()
+        .into_iter()
+        .map(|report| report.preempted_requests)
+        .sum::<u64>() as usize
+}
+
+/// Requests preempted together resume into the room the group's running requests do not still
+/// need, one after another when two of them do not fit together: five requests of 40 to 54
+/// prompt positions and 30 output tokens (18 to 21 blocks of four positions each) on 24 blocks,
+/// where at most one runs at a time once the cache is full. Resumed together, each would fall
+/// short and give way to the other for ever; resumed one at a time, each runs to its end.
+#[test]
+fn requests_preempted_together_resume_one_at_a_time_and_each_runs_to_its_end() {
+    let mut harness = Deployment::tokens().kv_units(24).build();
+    let ids: Vec<_> = (1..=5u64)
+        .map(|i| {
+            let prompt = 40 + (i as u32 % 3) * 7;
+            harness.submit(token(i, prompt, 30))
+        })
+        .collect();
+    harness.run_until(3000, |harness| {
+        ids.iter().all(|id| harness.terminal(*id).is_some())
+    });
+
+    for id in &ids {
+        assert!(
+            harness.finished_with(*id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(*id).len(), 30);
+    }
+    // Each preemption is of a request that then ran on: far fewer than one a step.
+    let preempted = resumed(&mut harness);
+    assert!(preempted < 20, "{preempted} preemptions");
+}
+
+/// With nothing else running on its group, the preempted request at the head of the queue
+/// resumes as soon as its record alone fits: the room the running requests still need, which
+/// holds back a request behind another, never holds back a lone one.
+#[test]
+fn a_lone_preempted_request_resumes_once_its_record_fits() {
+    // Twelve blocks of four positions: the first reaches 40 positions (ten blocks), the second
+    // 28 (seven); together they do not fit, and the second gives way.
+    let mut harness = Deployment::tokens().kv_units(12).build();
+    let first = harness.submit(token(1, 20, 20));
+    let mut second = token(2, 8, 20);
+    second.prompt_token_ids = (101..=108).collect();
+    let second = harness.submit(second);
+    harness.run_until(2000, |harness| {
+        harness.terminal(first).is_some() && harness.terminal(second).is_some()
+    });
+
+    for id in [first, second] {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+    }
+    assert!(resumed(&mut harness) >= 1, "a request gave way and resumed");
+}
+
 /// A request alone whose decode outgrows the whole cache ends where the cache is full, with the
 /// finish reason `cache_capacity`, its tokens sent: its next step needs a block the whole cache
 /// lacks, and no other request or cached block can give way (`FinishReason::CacheCapacity`).
