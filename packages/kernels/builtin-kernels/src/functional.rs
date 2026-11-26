@@ -24,9 +24,9 @@ use layers::ops::{
 };
 
 use crate::triton::{
-    F32_ARG, F32_PTR, F32_PTR_UNALIGNED, I32_ARG, I32_PTR, I32_PTR_UNALIGNED, I64_ARG,
-    I64_PTR_UNALIGNED, ROTARY_FACTORS_SECTIONED_SOURCE, ROTARY_FACTORS_SOURCE, U32_ARG, U64_ARG,
-    abi_dtype_name, cols, copy, dtype_of, extent, launch_gemm, launch_scaled_add,
+    EULER_STEP_SOURCE, F32_ARG, F32_PTR, F32_PTR_UNALIGNED, I32_ARG, I32_PTR, I32_PTR_UNALIGNED,
+    I64_ARG, I64_PTR_UNALIGNED, ROTARY_FACTORS_SECTIONED_SOURCE, ROTARY_FACTORS_SOURCE, U32_ARG,
+    U64_ARG, abi_dtype_name, cols, copy, dtype_of, extent, launch_gemm, launch_scaled_add,
     native_dtype_code, numel, parse_extents, parse_ranges, ptr, ptr_unaligned, row_stride,
     row_tile, row_warps, rows,
 };
@@ -967,10 +967,47 @@ struct BuiltinEulerStep;
 impl Kernel<EulerStep> for BuiltinEulerStep {
     fn launch(&self, a: EulerStepArgs<'_>) -> Result<()> {
         // The flow-matching Euler step:
-        // `out = sample + velocity * (sigma - sigma_next)` accumulated in FP32.
-        let mut out = Tensor::temporary(&a.sample.shape(), a.sample.dtype());
-        copy(a.sample, &mut out)?;
-        launch_scaled_add(&mut out, a.velocity, a.sigma - a.sigma_next, 1.0)?;
+        // `out = sample + velocity * (sigma - sigma_next)` accumulated in FP32, the two levels
+        // read from `sigmas` on the device.
+        const BLOCK: usize = 1024;
+        let shape = a.sample.shape();
+        if a.velocity.shape() != shape || a.sigmas.dtype() != DType::F32 || a.sigmas.len() != 2 {
+            return Err(Error::new(format!(
+                "euler_step reads a sample and a velocity of one shape and [2] F32 levels, got \
+                 {shape:?}, {:?} and {:?} {:?}",
+                a.velocity.shape(),
+                a.sigmas.shape(),
+                a.sigmas.dtype()
+            )));
+        }
+        let mut out = Tensor::temporary(&shape, a.sample.dtype());
+        let count = numel(&shape);
+        if count > 0 {
+            // No fused multiply-add: the velocity's product rounds before the sum, as the scaled
+            // step's `alpha * source` does before its add.
+            let constants: [Constant; 8] = [
+                ("out_ptr", ptr_unaligned(out.dtype())),
+                ("sample_ptr", ptr_unaligned(a.sample.dtype())),
+                ("velocity_ptr", ptr_unaligned(a.velocity.dtype())),
+                ("sigmas_ptr", ptr_unaligned(DType::F32)),
+                ("elements", I64_ARG),
+                ("BLOCK", Value::from(BLOCK)),
+                ("num_warps", Value::Integer(8)),
+                ("enable_fp_fusion", Value::Bool(false)),
+            ];
+            let program = compute::module(EULER_STEP_SOURCE, &constants)?;
+            compute::launch(
+                &program,
+                Grid::linear(count.div_ceil(BLOCK)),
+                &mut [
+                    Arg::Write(&mut out),
+                    Arg::Read(a.sample),
+                    Arg::Read(a.velocity),
+                    Arg::Read(a.sigmas),
+                    Arg::from(count),
+                ],
+            )?;
+        }
         *a.out = out;
         Ok(())
     }

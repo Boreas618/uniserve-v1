@@ -124,12 +124,13 @@ operator! {
 }
 
 operator! {
-    /// One Euler step of a flow-matching trajectory.
+    /// One Euler step of a flow-matching trajectory: `out = sample + velocity · (sigma −
+    /// sigma_next)` in FP32. `sigmas` is `[2]` FP32 on the device, `(sigma, sigma_next)`: a
+    /// device value, so one captured step serves every step of the schedule.
     EulerStep, EulerStepArgs = "euler_step" {
         sample: read,
         velocity: read,
-        sigma: float,
-        sigma_next: float,
+        sigmas: read,
         out: output,
     }
 }
