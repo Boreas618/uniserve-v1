@@ -869,9 +869,18 @@ impl MainProcess {
                 if room == 0 && !binding.touches_devices(&devices) {
                     return self.operated(front, id, Ok(None));
                 }
+                // The serving requests that hold the tail are waited for within the update's
+                // preparation bound.
+                let wait = self.launch.engine_config.worker.compare_timeout;
                 Box::new(move || {
-                    let made =
-                        operations::make_room(&schedulers, &head, &binding, room, &devices, false);
+                    let made = operations::make_room(
+                        &schedulers,
+                        &head,
+                        &binding,
+                        (room, &devices),
+                        false,
+                        wait,
+                    );
                     Completed::Operated {
                         front,
                         id,
@@ -884,9 +893,10 @@ impl MainProcess {
                     Ok(lowered) => lowered,
                     Err(error) => return self.operated(front, id, Err(error)),
                 };
+                let wait = self.launch.engine_config.worker.compare_timeout;
                 Box::new(move || {
                     let lowered =
-                        operations::lower_fractions(&schedulers, &head, &binding, &fractions);
+                        operations::lower_fractions(&schedulers, &head, &binding, &fractions, wait);
                     Completed::FractionsLowered {
                         front,
                         id,

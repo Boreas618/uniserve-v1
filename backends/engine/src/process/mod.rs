@@ -3019,7 +3019,7 @@ impl MainProcess {
             let (schedulers, head, binding) =
                 (schedulers.clone(), Arc::clone(head), Arc::clone(binding));
             let job = Box::new(move || {
-                operations::make_room(&schedulers, &head, &binding, 0, &lacking, true)
+                operations::make_room(&schedulers, &head, &binding, (0, &lacking), true, bound)
             });
             let (reply, replied) = crossbeam_channel::bounded(1);
             room_control

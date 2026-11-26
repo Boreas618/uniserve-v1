@@ -14,6 +14,10 @@
 //! position a request ends at, as SGLang's `--mamba-track-interval` keeps them. The allocator
 //! moves nothing on its own.
 //!
+//! An arena's bytes may end before pages the base holds past them: the base lowered its quota
+//! and waits for those pages to leave (a bound). The slabs past the end take no new page, and a
+//! run there takes none in its vacant slots; each is given up once its last page left.
+//!
 //! The first time it names an arena, the allocator reads the pages the base already holds there
 //! ([`allocator::held`]): a page that lies where a run of its size would hold it joins that run,
 //! and any other page keeps every slab it overlaps out of use until it leaves. It records each
@@ -226,7 +230,8 @@ struct Windows {
 impl Windows {
     /// The windows of `mirror` of `span` slabs that overlap none of `taken`.
     fn new(mirror: &Mirror, span: usize, taken: &[Range<usize>]) -> Self {
-        let count = mirror.slabs.len();
+        // A window past the arena's end frees no slab a page may take.
+        let count = mirror.end.min(mirror.slabs.len());
         let mut windows = Self {
             span,
             sums: Vec::new(),
@@ -376,20 +381,24 @@ impl Open {
         max
     }
 
-    /// The first slab of the fullest run whose `span` slabs lie outside `skip`.
-    fn fullest(&self, span: usize, skip: &Range<usize>) -> Option<usize> {
+    /// The first slab of the fullest run whose `span` slabs lie outside `skip` and before slab
+    /// `end`, the arena's end.
+    fn fullest(&self, span: usize, skip: &Range<usize>, end: usize) -> Option<usize> {
         let head = |key: u64| (key > 0).then_some((key & u64::from(u32::MAX)) as usize);
 
-        // The fullest run of all, unless it overlaps `skip`.
+        // The heads of the runs that end by `end`.
+        let limit = (end + 1).saturating_sub(span).min(self.leaves);
+
+        // The fullest run of all, unless it overlaps `skip` or reaches past the end.
         let root = self.nodes[1];
-        let outside = |head: usize| head + span <= skip.start || head >= skip.end;
+        let outside = |head: usize| head < limit && (head + span <= skip.start || head >= skip.end);
         if head(root).is_none_or(outside) {
             return head(root);
         }
 
-        let below = (skip.start + 1).saturating_sub(span);
-        let above = skip.end.min(self.leaves);
-        head(self.max_in(0..below).max(self.max_in(above..self.leaves)))
+        let below = (skip.start + 1).saturating_sub(span).min(limit);
+        let above = skip.end.min(limit);
+        head(self.max_in(0..below).max(self.max_in(above..limit)))
     }
 }
 
@@ -411,10 +420,14 @@ struct Class {
 struct Mirror {
     /// The arena's number, which every page this mirror records lies in.
     arena: u32,
+    /// The arena's slabs, and past `end` the slabs of the runs and held pages that still lie
+    /// there; the last is never a free slab past `end`.
     slabs: Vec<Slab>,
-    /// Bit `index % 64` of word `index / 64` is set while slab `index` is free.
+    /// The slabs the arena's bytes hold: no page is placed past them.
+    end: usize,
+    /// Bit `index % 64` of word `index / 64` is set while slab `index` is free and before `end`.
     free: Vec<u64>,
-    /// The free slabs.
+    /// The free slabs before `end`.
     unused: usize,
     /// The runs of each slot size the arena has held, in the order the sizes came: an arena
     /// holds pages of a few sizes, which a search of this list finds sooner than a map would.
@@ -437,6 +450,7 @@ impl Mirror {
         let mut mirror = Self {
             arena,
             slabs: vec![Slab::Free; count],
+            end: count,
             free,
             unused: count,
             classes: Vec::new(),
@@ -450,34 +464,55 @@ impl Mirror {
     }
 
     /// The arena now holds `bytes`: a grown arena's new slabs join it free, and a shrunk one
-    /// gives back its free tail slabs. The base shrinks an arena only past every page it holds
-    /// (`Resize`), so a slab of a run past the end never comes; one would be kept.
+    /// gives back its free slabs past the new end. A shrink below pages the base still holds
+    /// (a bound) keeps the runs and held pages past the end, which take no new page and are given
+    /// up as their last page leaves ([`Self::trim`]).
     fn resize(&mut self, bytes: u64) {
         let count = (bytes / SLAB) as usize;
-        let before = self.slabs.len();
-        if count > before {
-            self.slabs.resize(count, Slab::Free);
-            self.free.resize(count.div_ceil(64), 0);
-            for index in before..count {
-                self.set_free(index, true);
-            }
-            // Each size's tree of open runs covers the new slabs, where its runs may start.
-            for class in &mut self.classes {
-                if class.open.leaves < count {
-                    class.open = class.open.grown(count);
-                }
-            }
-            return;
+        let before = self.end;
+        self.end = count;
+        if count > self.slabs.len() {
+            self.cover(count);
         }
-        while self.slabs.len() > count && matches!(self.slabs.last(), Some(Slab::Free)) {
-            let index = self.slabs.len() - 1;
-            self.set_free(index, false);
+
+        // The free slabs between the two ends join the free ones before the end, or leave them.
+        for index in before.min(count)..before.max(count).min(self.slabs.len()) {
+            if matches!(self.slabs[index], Slab::Free) {
+                self.set_free(index, index < count);
+            }
+        }
+        self.trim();
+    }
+
+    /// Extends the slabs to `count`, the new ones free: the arena grew, or a page the base holds
+    /// past its end needs slabs to be recorded in.
+    fn cover(&mut self, count: usize) {
+        let before = self.slabs.len();
+        self.slabs.resize(count, Slab::Free);
+        self.free.resize(count.div_ceil(64), 0);
+        for index in before..count {
+            self.set_free(index, true);
+        }
+
+        // Each size's tree of open runs covers the new slabs, where its runs may start.
+        for class in &mut self.classes {
+            if class.open.leaves < count {
+                class.open = class.open.grown(count);
+            }
+        }
+    }
+
+    /// Gives up the free slabs past the end at the top of the slabs.
+    fn trim(&mut self) {
+        while self.slabs.len() > self.end && matches!(self.slabs.last(), Some(Slab::Free)) {
             self.slabs.pop();
         }
         self.free.truncate(self.slabs.len().div_ceil(64));
     }
 
+    /// Marks slab `index` free or not; a slab past the end is never free, so no run starts there.
     fn set_free(&mut self, index: usize, free: bool) {
+        let free = free && index < self.end;
         let bit = 1u64 << (index % 64);
         let word = &mut self.free[index / 64];
         if (*word & bit != 0) == free {
@@ -625,7 +660,7 @@ impl Mirror {
 
         let fullest = self
             .class_of(size)
-            .and_then(|class| class.open.fullest(span, skip));
+            .and_then(|class| class.open.fullest(span, skip, self.end));
         let head = match fullest {
             Some(head) => head,
             None => {
@@ -825,9 +860,14 @@ impl Mirror {
     /// slot; held over every slab it overlaps otherwise.
     fn adopt(&mut self, page: Page) {
         let index = (page.offset / SLAB) as usize;
-        if page.bytes == 0 || index >= self.slabs.len() {
-            // No slab holds its bytes, so no page this allocator places can overlap it.
+        if page.bytes == 0 {
             return;
+        }
+        // A page past the arena's end (a bound the base waits to shrink to) is recorded in slabs
+        // past it, so that the slabs it keeps stay out of use when the arena grows back.
+        let last = page.end().div_ceil(SLAB) as usize;
+        if last > self.slabs.len() {
+            self.cover(last);
         }
         let size = page.bytes;
         let span = span_of(size);
@@ -933,6 +973,7 @@ impl Mirror {
     fn release(&mut self, page: &Page) {
         if let Some(bytes) = self.pinned.remove(&page.offset) {
             self.unpin(page.offset, bytes);
+            self.trim();
             return;
         }
 
@@ -951,6 +992,8 @@ impl Mirror {
         if self.run_at(head).live == 0 {
             self.unmake(head);
         }
+        // A run past the end that emptied leaves the slabs.
+        self.trim();
     }
 }
 
@@ -995,7 +1038,7 @@ impl Slabs {
         let index = match self.mirrors.iter().position(|mirror| mirror.arena == arena) {
             Some(index) => {
                 let mirror = &mut self.mirrors[index];
-                if mirror.slabs.len() != (bytes / SLAB) as usize {
+                if mirror.end != (bytes / SLAB) as usize {
                     mirror.resize(bytes);
                 }
                 index

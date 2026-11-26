@@ -220,12 +220,14 @@ pub enum Message {
     /// it holds at those units, waits for the growth; `None` once no growth is outstanding, when
     /// such a request ends as one the region can never hold.
     Growing(u8, Option<u32>),
-    /// `Resize { region, units }` at the buffer pool, the region by its number, which bounds the
-    /// region to `units` as `Resize` does; the reply is sent once a `Resized` states that the
-    /// region holds no more than `units`, which it reaches as the requests holding units past
-    /// the bound let them go (`resize.rs`), with the units it holds then. A drain that ends the
-    /// bound first is responded to with the units the region holds at that moment.
-    Bound(u8, u32, Sender<u32>),
+    /// Bound the region (by number) to `units`, which the pages it holds may still reach past:
+    /// from now on the bound is its quota, within which its pages are placed and its requests
+    /// admitted, and `Resize { region, units }` is asked of the buffer pool as the places past
+    /// the bound are freed, one resize in flight at a time; once only pages no running request
+    /// placed lie past it, the cached blocks are evicted. The reply states how the bound ended
+    /// ([`Bounded`]): reached, held past the deadline, or ended first by a drain or a later
+    /// `Resize` or `Bound` of the region.
+    Bound(u8, u32, Instant, Sender<Bounded>),
     /// Before a region (by number) gives back its units past `units`, as a generation update's
     /// room does, store to the host tier the cached blocks the shrink to `units` evicts that have
     /// no host copy, so a later prompt finds them there; the reply is sent, with the blocks
@@ -234,6 +236,24 @@ pub enum Message {
     Demote(u8, u32, Sender<u32>),
     /// End every request the scheduler holds, aborted, and stop.
     Shutdown,
+}
+
+/// How a `Message::Bound` ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bounded {
+    /// A `Resized` stated that the region holds no more than the bound: the units it holds.
+    Reached(u32),
+    /// The deadline passed first, and the region keeps the quota it holds: the units it holds,
+    /// the units its pages reach, and how many running requests hold pages past the bound (the
+    /// rest are cached blocks a request still maps, or pages the pool stated without an owner).
+    Held {
+        units: u32,
+        reach: u32,
+        requests: usize,
+    },
+    /// A drain, or a later `Resize` or `Bound` of the region, ended the bound first: the units
+    /// the region holds.
+    Ended(u32),
 }
 
 /// What leaves the scheduler's thread, on its one channel (vLLM's `EngineCoreOutputs`).
