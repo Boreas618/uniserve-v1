@@ -62,7 +62,8 @@ const MP4: &str = "video/mp4";
 /// What a rank's profile run measured of its media calls ([`MediaRunner::profile`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Measured {
-    /// The furthest byte any call reached, one request's buffers held.
+    /// The furthest byte one call's activations reached, from an empty region: a request's
+    /// buffers lie beside them, at the region's start.
     pub(crate) peak: u64,
     /// The most bytes one request's buffers and prompt take, in whole allocation blocks.
     pub(crate) buffers: u64,
@@ -205,7 +206,13 @@ impl MediaRunner {
 
             let mut planned: Option<Media> = None;
             for media in records {
-                let held = allocate(model, media, None)?;
+                // The request's buffers, measured apart from the calls' activations: serving
+                // holds them in a context of their own at the region's start.
+                let held = {
+                    let buffers = ops::Context::meta(None);
+                    let _guard = buffers.enter();
+                    allocate(model, media, None)?
+                };
                 buffers = buffers.max(held.bytes());
                 let pages = meta_pages(&contexts)?;
                 // Every call of the plan of a request the profile has not computed in another
@@ -226,6 +233,10 @@ impl MediaRunner {
                     if functions.contains(&function) && (whole || !seen.contains(&function)) {
                         bind(&function)?;
                         let index = u32::try_from(index).unwrap_or(u32::MAX);
+                        // A call starts from an empty region and input cursor, as a serving
+                        // call does (`Graphs::run_eager`): the peaks are one call's, not the
+                        // calls' sum.
+                        context.reset();
                         model.call_media(&lent(
                             &contexts,
                             &pages,
@@ -413,8 +424,8 @@ impl MediaRunner {
             "the slot's buffers were just allocated".into(),
         ))?;
         let call = lent(&self.contexts, &pages, held, &media, (function, row.call));
-        // Each call starts the region's allocator empty and stages its host values through a
-        // page-locked buffer of its own, released once the stream passed the call.
+        // Each call starts the region's allocator empty and stages its host values through the
+        // graphs' page-locked staging buffer, which the stream passed once the call returns.
         self.graphs
             .run_eager(self.staging, || self.model.call_media(&call))?;
         drop(call);
