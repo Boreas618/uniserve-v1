@@ -2301,7 +2301,7 @@ impl Scheduler {
                     let id = RequestId(grow.request());
                     self.take(grow.short());
                     self.perform();
-                    self.relieve(id, index, top);
+                    self.relieve(id, index, top, "shortage");
                 }
             }
             (runtime::Request::Grow { items, .. }, Completion::Refused { cause }) => {
@@ -2331,7 +2331,7 @@ impl Scheduler {
                 }
                 self.perform();
                 for (id, index, top) in short {
-                    self.relieve(id, index, top);
+                    self.relieve(id, index, top, "refused for size");
                 }
             }
             // A pin that holds fewer blocks than it named leaves the request's prefix without
@@ -2649,7 +2649,10 @@ impl Scheduler {
     /// (`Input::Reclaim`, granted when no request of the group holds it), a request is
     /// preempted (`Input::Preempt`), giving every position it holds back, and resumed once its
     /// group has room again ([`Scheduler::resume_preempted`]).
-    fn relieve(&mut self, id: RequestId, index: usize, top: usize) {
+    ///
+    /// `answer` names what the pool answered the request's `Grow` with (`Shortage`, or a
+    /// refusal for size), which the shortage's record states.
+    fn relieve(&mut self, id: RequestId, index: usize, top: usize, answer: &'static str) {
         // A request whose decode outgrew the whole cache ends where the cache is full: its next
         // step needs more pages than the group's arenas hold at all.
         let decoding = self
@@ -2660,6 +2663,7 @@ impl Scheduler {
             .cache
             .get(&id)
             .is_none_or(|entry| entry.input.cache.write);
+        self.record_shortage(id, (index, top, writes), answer);
         if !self.fits(index, top, writes) && decoding {
             self.end_at_capacity(id);
             return;
@@ -2939,6 +2943,48 @@ impl Scheduler {
             }
         }
         holders
+    }
+
+    /// Records a shortage of request `id` for a `top`-position context on group `index`, of a
+    /// request that `writes` the cache or not, which the pool `answer`ed: each arena the context
+    /// takes pages of with the bytes they need, the bytes held there and the bytes it holds, and
+    /// the published blocks the scheduler knows, held by a request or not. Observation only: it
+    /// keeps nothing and decides nothing.
+    fn record_shortage(
+        &self,
+        id: RequestId,
+        (index, top, writes): (usize, usize, bool),
+        answer: &str,
+    ) {
+        let arenas: Vec<(u32, u64, u64, u64)> = self
+            .needs(index, top, writes)
+            .into_iter()
+            .flatten()
+            .map(|(arena, need)| {
+                let (held, bytes) = self.allocator.usage(arena);
+                (arena, need, held, bytes)
+            })
+            .collect();
+        let holders = self.holders(index);
+        let held_blocks = self
+            .blocks
+            .keys
+            .values()
+            .filter(|(key, _)| holders.get(&key.0).is_some_and(|holders| *holders > 0))
+            .count();
+        tracing::warn!(
+            request = id.0,
+            group = index,
+            top,
+            answer,
+            // Per arena: its number, the bytes the context needs there, those held, its bytes.
+            ?arenas,
+            published = self.blocks.keys.len(),
+            published_held = held_blocks,
+            published_unheld = self.blocks.keys.len() - held_blocks,
+            running = self.groups.get(index).map_or(0, |group| group.held),
+            "a request's pages found no room"
+        );
     }
 
     /// Whether group `index`'s arenas hold the pages a request's contexts need through `top`
