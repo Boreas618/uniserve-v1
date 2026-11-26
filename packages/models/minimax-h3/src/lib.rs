@@ -1087,8 +1087,12 @@ impl Model for MinimaxH3 {
 
     fn contexts(&self) -> H3State {
         let transformer = &self.config.transformer;
-        let frames = FRAMES.latent_frames(FRAMES.align_up(MAX_SECONDS * config::FPS)) as usize;
-        let steps = (MAX_SECONDS * config::AUDIO_LATENTS_PER_SECOND) as usize + 1;
+        // The longest clip a deployment admits, its frames aligned up to the frame rule as a
+        // request's are: its latents fill each page, the audio's over the aligned duration
+        // (362 frames, 603 steps, at 15 seconds).
+        let aligned = FRAMES.align_up(MAX_SECONDS * config::FPS);
+        let frames = FRAMES.latent_frames(aligned) as usize;
+        let steps = packing::clip_audio_steps(aligned) as usize;
         // A request's latents of each modality: one F32 value a channel and a latent cell.
         let latents = |channels: usize, cells: usize| {
             Context::overwrite(1, &[("latents", DType::F32, &[channels, cells])])
