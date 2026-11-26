@@ -25,6 +25,7 @@
 //! message, the next statistics second, or the buffer pool's ring of the queue pair's doorbell.
 
 mod allocator;
+mod bounds;
 pub(crate) mod cost;
 mod entry;
 mod group;
@@ -73,7 +74,7 @@ use queue::{ClassShape, Pair};
 use serving::{Blocks, Launched, Moving, Pinning, Publishing};
 pub(crate) use types::Budget;
 use types::Relay;
-pub use types::{Ceilings, Error, Executor, GraphLimits, Message, Output, ceilings};
+pub use types::{Bounded, Ceilings, Error, Executor, GraphLimits, Message, Output, ceilings};
 
 /// The bytes of a record's length word in a ring of a queue pair (`storage::queue`): a ring of
 /// `max_record()` bytes of record holds that many more.
@@ -96,6 +97,16 @@ struct Drain {
     shrinking: Option<Vec<u32>>,
     /// The arenas a give-back is resizing while requests still run ([`Scheduler::give_back`]).
     giving: Vec<u32>,
+}
+
+/// What the `Resized` of a `Resize` the scheduler submitted is owed to.
+enum Owed {
+    /// A `Message::Resize`'s reply: the units the arena reached.
+    Reply(Sender<u32>),
+    /// A shrinking drain's give-back or final shrink ([`Scheduler::give_back`]).
+    Drain,
+    /// A bound's shrink toward it ([`Scheduler::approach_bounds`]).
+    Bound,
 }
 
 /// The scheduler state for one data-parallel rank.
@@ -253,8 +264,11 @@ pub struct Scheduler {
     /// hold yet and holds at that size waits; once no growth is outstanding the arena reaches
     /// what it holds, and a context past it is refused for size or ends at capacity.
     growth: HashMap<u32, u64>,
-    /// Each `Resize` outstanding, by arena, with the reply owed at its `Resized`.
-    resizing: Vec<(u32, Sender<u32>)>,
+    /// Each `Resize` the pool has not answered, in the order submitted, by arena, with what its
+    /// `Resized` is owed to: the pool answers an arena's resizes in that order.
+    resizing: Vec<(u32, Owed)>,
+    /// The bounds the scheduler waits for its regions to reach (`Message::Bound`), one per arena.
+    bounds: Vec<bounds::Bound>,
 
     /// The schedule every step calls (`package`).
     schedule: Schedule,
@@ -527,6 +541,7 @@ impl Scheduler {
             part_bytes,
             growth: HashMap::new(),
             resizing: Vec::new(),
+            bounds: Vec::new(),
             schedule,
             step_times: HashMap::new(),
             executor,
@@ -723,6 +738,8 @@ impl Scheduler {
                     giving: Vec::new(),
                 });
                 self.end_waiting(cause);
+                // The drain ends every bound: the epoch's memory is given back or handed on.
+                self.end_bounds(None);
                 let deadline = deadline.map(registry::clock::at);
                 self.take(Input::Drain { deadline });
                 self.perform();
@@ -761,8 +778,13 @@ impl Scheduler {
                 self.flush();
                 let _ = reply.send(());
             }
-            Message::Resize(region, units, reply) | Message::Bound(region, units, reply) => {
+            Message::Resize(region, units, reply) => {
+                // A new quota of the region ends its bound.
+                self.end_bounds(Some(u32::from(region)));
                 self.resize(region, units, reply);
+            }
+            Message::Bound(region, units, deadline, reply) => {
+                self.bound(region, units, deadline, reply);
             }
             Message::Growing(region, units) => {
                 // The region by the pool's number, as `Resize` names it.
@@ -857,6 +879,7 @@ impl Scheduler {
         self.budget = Budget::of(&tuning, &self.ceilings, &self.config);
         self.retune(&tuning);
         self.seen = self.pair.queue().signals();
+        self.expire_bounds();
 
         loop {
             let response = match self.pair.next_completion(self.executor.as_ref()) {
@@ -942,6 +965,10 @@ impl Scheduler {
         if self.draining.is_some() {
             deadline = deadline.min(now + DRAIN_TICK);
         }
+        // A bound still owed is answered at its deadline.
+        if let Some(due) = self.bounds_due() {
+            deadline = deadline.min(due);
+        }
         deadline
     }
 
@@ -1020,8 +1047,7 @@ impl Scheduler {
                     }
                     self.flush();
                     for arena in arenas {
-                        self.pair
-                            .submit(runtime::Request::Resize { arena, bytes: 0 });
+                        self.submit_resize(arena, 0, Owed::Drain);
                     }
                     return;
                 }
@@ -1049,7 +1075,6 @@ impl Scheduler {
         if drain.shrinking.is_some() {
             return;
         }
-        let busy = drain.giving.clone();
         self.flush();
         let block = self.block_size.max(1);
         // The positions each running request may still take, as blocks of its classes.
@@ -1067,7 +1092,8 @@ impl Scheduler {
             })
             .sum();
         for arena in self.context_arenas() {
-            if busy.contains(&arena) {
+            // One resize of an arena is in flight at a time, whoever asked it.
+            if self.resizing(arena) {
                 continue;
             }
             let part = self.part_bytes.get(&arena).copied().unwrap_or(0);
@@ -1098,10 +1124,7 @@ impl Scheduler {
                 if let Some(drain) = self.draining.as_mut() {
                     drain.giving.push(arena);
                 }
-                self.pair.submit(runtime::Request::Resize {
-                    arena,
-                    bytes: target,
-                });
+                self.submit_resize(arena, target, Owed::Drain);
             }
         }
     }
@@ -1201,53 +1224,63 @@ impl Scheduler {
         if self.context_arenas().contains(&arena) {
             self.pair.submit(runtime::Request::Lease { arena });
         }
-        self.pair.submit(runtime::Request::Resize {
+        self.submit_resize(
             arena,
-            bytes: u64::from(units).saturating_mul(part),
-        });
-        self.resizing.push((arena, reply));
+            u64::from(units).saturating_mul(part),
+            Owed::Reply(reply),
+        );
     }
 
-    /// The reply owed to the first `Resize` of `arena`: the units its `bytes` hold. A shrinking
-    /// drain's resize is reported as `Output::Shrunk` with the units the arena reached, so the
-    /// engine withdraws the segments past them as the drain gives memory back.
+    /// Submits `Resize { arena, bytes }` to the pool, its `Resized` owed to `owed`.
+    fn submit_resize(&mut self, arena: u32, bytes: u64, owed: Owed) {
+        self.pair.submit(runtime::Request::Resize { arena, bytes });
+        self.resizing.push((arena, owed));
+    }
+
+    /// Whether a `Resize` of `arena` is still unanswered.
+    fn resizing(&self, arena: u32) -> bool {
+        self.resizing.iter().any(|(known, _)| *known == arena)
+    }
+
+    /// The `Resized` of the first unanswered `Resize` of `arena`, which takes `bytes`: a
+    /// `Message::Resize`'s reply is the units they hold; a shrinking drain's resize is reported as
+    /// `Output::Shrunk` with those units, so the engine withdraws the segments past them as the
+    /// drain gives memory back. Every `Resized` states the arena's bytes to its bound, which it
+    /// may have reached.
     fn resized(&mut self, arena: u32, bytes: u64) {
         let part = self.part_bytes.get(&arena).copied().unwrap_or(0).max(1);
         let units = u32::try_from(bytes / part).unwrap_or(u32::MAX);
-        if let Some(drain) = self.draining.as_mut().filter(|drain| drain.shrink) {
-            let given = drain.giving.iter().position(|known| *known == arena);
-            let shrunk = drain
-                .shrinking
-                .as_ref()
-                .and_then(|pending| pending.iter().position(|known| *known == arena));
-            // The pool answers an arena's resizes in the order they were taken: a give-back
-            // submitted before the final shrink is answered first.
-            if given.is_some() || shrunk.is_some() {
-                match (given, shrunk) {
-                    (Some(position), _) => {
-                        drain.giving.remove(position);
-                    }
-                    (None, Some(position)) => {
-                        if let Some(pending) = drain.shrinking.as_mut() {
-                            pending.remove(position);
-                        }
-                    }
-                    (None, None) => {}
-                }
-                if let Ok(region) = u8::try_from(arena) {
-                    self.emit(Output::Shrunk(region, units));
-                }
-                self.give_back();
-                self.respond_to_drain();
-                return;
+        let owed = self
+            .resizing
+            .iter()
+            .position(|(known, _)| *known == arena)
+            .map(|position| self.resizing.remove(position).1);
+        match owed {
+            Some(Owed::Reply(reply)) => {
+                let _ = reply.send(units);
             }
+            Some(Owed::Drain) => {
+                // A drain that ended before its resize was answered (a `Resume`) reports none.
+                if let Some(drain) = self.draining.as_mut().filter(|drain| drain.shrink) {
+                    // The pool answers an arena's resizes in the order they were taken: a
+                    // give-back submitted before the final shrink is answered first.
+                    if let Some(position) = drain.giving.iter().position(|known| *known == arena) {
+                        drain.giving.remove(position);
+                    } else if let Some(pending) = drain.shrinking.as_mut()
+                        && let Some(position) = pending.iter().position(|known| *known == arena)
+                    {
+                        pending.remove(position);
+                    }
+                    if let Ok(region) = u8::try_from(arena) {
+                        self.emit(Output::Shrunk(region, units));
+                    }
+                    self.give_back();
+                    self.respond_to_drain();
+                }
+            }
+            Some(Owed::Bound) | None => {}
         }
-        let Some(position) = self.resizing.iter().position(|(known, _)| *known == arena) else {
-            return;
-        };
-        let (_, reply) = self.resizing.remove(position);
-        let part = self.part_bytes.get(&arena).copied().unwrap_or(0).max(1);
-        let _ = reply.send(u32::try_from(bytes / part).unwrap_or(u32::MAX));
+        self.bound_resized(arena, bytes);
     }
 
     /// Stops the scheduler on a fault it cannot recover from (SD §3.7): `Output::Failed` tells

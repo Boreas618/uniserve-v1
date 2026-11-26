@@ -2588,8 +2588,10 @@ impl Scheduler {
             }
             Completion::Freed { pages } => {
                 let answers = self.allocator.freed(&pages);
-                // A shrinking drain gives back what the freed places leave unheld.
+                // A shrinking drain gives back, and each bound shrinks its region toward it,
+                // what the freed places leave unheld.
                 self.give_back();
+                self.approach_bounds(true);
                 answers
             }
             Completion::Move { page, to, .. } => {
@@ -2839,7 +2841,9 @@ impl Scheduler {
                 ?arenas,
                 "a shortage found nothing that gives way"
             );
-            if alone && decoding {
+            // A bound outstanding on the group's arenas returns their room to the request at its
+            // deadline at the latest ([`Scheduler::expire_bounds`]): the request waits for it.
+            if alone && decoding && !self.bounded(index) {
                 self.end_at_capacity(id);
                 return;
             }
@@ -3033,9 +3037,11 @@ impl Scheduler {
     /// (`Message::Growing`), what that growth brings it to when that is more. Growth is finite and
     /// known: the engine creating segments, or the memory of the deployment's other epochs
     /// returning to the quota as they drain; an arena below its numbering with none, as after a
-    /// warm give-back that stays, reaches what it holds.
+    /// warm give-back that stays, reaches what it holds. A bound outstanding (`Message::Bound`)
+    /// lowers what the arena places pages within, not what it reaches: no request is refused for
+    /// size, or ended at capacity, for a bound that its own pages may still be holding off.
     fn reach(&self, arena: u32) -> u64 {
-        let held = self.allocator.usage(arena).1;
+        let held = self.allocator.bytes(arena);
         self.growth.get(&arena).copied().unwrap_or(held).max(held)
     }
 
@@ -3048,7 +3054,7 @@ impl Scheduler {
         self.contexts.iter().any(|&class| {
             group.regions(class).first().is_some_and(|&region| {
                 let arena = self.arena(region);
-                self.allocator.usage(arena).1 < self.reach(arena)
+                self.allocator.bytes(arena) < self.reach(arena)
             })
         })
     }

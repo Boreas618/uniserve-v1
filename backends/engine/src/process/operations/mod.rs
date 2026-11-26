@@ -39,7 +39,7 @@ use service::lock;
 use super::epoch::{self, PeerModules, ask, at_boundary, resume, stopped};
 use crate::memory::client::StorageClient;
 use crate::process::binding::WeightBinding;
-use crate::scheduler::Message;
+use crate::scheduler::{Bounded, Message};
 use crate::worker::Worker;
 
 /// Puts the engine to sleep (`docs/admin.md`, `/admin/sleep`): every scheduler drains at once
@@ -106,8 +106,9 @@ pub(crate) fn wake(
 
 /// Gives the KV cache's tail segments back until every device of the engine has the room the
 /// device's quota must hold beside everything it reserves: `bytes`, or for a GPU `devices` names
-/// by its identity, the bytes stated for it (`ResizeCache { MakeRoom }`). The requests that hold the tail run on, and the release takes it once they let it
-/// go; [`epoch::grow`] takes it back. With `demote`, as a generation update's room asks, each
+/// by its identity, the bytes stated for it (`ResizeCache { MakeRoom }`). The requests that hold
+/// the tail run on, and the release takes it once they let it go (`Message::Bound`), within
+/// `wait`, the update's preparation bound; [`epoch::grow`] takes it back. With `demote`, as a generation update's room asks, each
 /// region's scheduler first stores to the host tier the cached blocks its shrink evicts that have
 /// no host copy (`Message::Demote`), so the prefixes the yield takes from the device stay
 /// reusable from host memory.
@@ -119,14 +120,17 @@ pub(crate) fn wake(
 /// # Errors
 ///
 /// When even a release of every segment past the first leaves a device too little room, with
-/// nothing changed; a scheduler that stopped, the Storage Server's refusal, or a rank's failure.
+/// nothing changed; a region whose pages still reach past what its release keeps once `wait`
+/// passed, naming the units past it and the running requests that hold them, or one whose bound
+/// a drain ended, with the regions decided before it released; a scheduler that stopped, the
+/// Storage Server's refusal, or a rank's failure.
 pub(crate) fn make_room(
     schedulers: &[Sender<Message>],
     head: &Mutex<StorageClient>,
     binding: &WeightBinding,
-    bytes: u64,
-    devices: &BTreeMap<[u8; 16], u64>,
+    (bytes, devices): (u64, &BTreeMap<[u8; 16], u64>),
     demote: bool,
+    wait: Duration,
 ) -> Result<()> {
     let needed = |gpu: &[u8; 16]| devices.get(gpu).copied().unwrap_or(bytes);
 
@@ -226,16 +230,28 @@ pub(crate) fn make_room(
                 "the KV cache demoted the blocks its yield evicts to the host tier"
             );
         }
-        let reached = ask(std::slice::from_ref(inbox), |reply| {
-            Message::Bound(number, kept, reply)
+        let deadline = Instant::now() + wait;
+        let bounded = ask(std::slice::from_ref(inbox), |reply| {
+            Message::Bound(number, kept, deadline, reply)
         })?;
-        if let Some(&reached) = reached.first()
-            && reached > kept
-        {
-            bail!(
-                "region {number} holds {reached} units, past the {kept} a release of its tail \
-                 keeps: a drain ended its bound before it reached them"
-            );
+        match bounded.first() {
+            Some(Bounded::Reached(_)) | None => {}
+            Some(Bounded::Held {
+                units,
+                reach,
+                requests,
+            }) => bail!(
+                "region {number} still holds {units} units after {} s, the update's preparation \
+                 bound: its pages reach unit {reach}, {} units past the {kept} a release of its \
+                 tail keeps, and {requests} running requests hold pages there",
+                wait.as_secs(),
+                reach.saturating_sub(kept)
+            ),
+            Some(Bounded::Ended(units)) => bail!(
+                "region {number} holds {units} units, past the {kept} a release of its tail \
+                 keeps: a drain or a new quota of the region ended its bound before its requests \
+                 let the units past it go"
+            ),
         }
 
         // Withdraw and release the whole tail in one batch: `WeightBinding::release_segments`
@@ -262,8 +278,8 @@ pub(crate) fn make_room(
 /// Lowers every rank's share of its GPU to `fractions`'s, by the rank's number
 /// (`ResizeCache { Fraction }`, `mem_fraction_static` lowered): each GPU's cache gives back its
 /// tail segments, the blocks the shrink evicts demoted to the host tier first, until the GPU's
-/// usage fits the lower limit ([`make_room`]), and every rank then reserves under it. A share
-/// that does not fall gives nothing back.
+/// usage fits the lower limit ([`make_room`], whose requests are waited for within `wait`), and
+/// every rank then reserves under it. A share that does not fall gives nothing back.
 ///
 /// # Errors
 ///
@@ -274,10 +290,11 @@ pub(crate) fn lower_fractions(
     head: &Mutex<StorageClient>,
     binding: &WeightBinding,
     fractions: &BTreeMap<u32, f64>,
+    wait: Duration,
 ) -> Result<()> {
     let lowered = binding.lowered_limits(fractions)?;
     if !lowered.is_empty() {
-        make_room(schedulers, head, binding, 0, &lowered, true)?;
+        make_room(schedulers, head, binding, (0, &lowered), true, wait)?;
     }
     binding
         .set_fractions(fractions)

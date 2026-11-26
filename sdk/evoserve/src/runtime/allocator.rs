@@ -54,7 +54,9 @@ pub struct Arena {
     /// The arena's number, which a [`Page`] and a [`Demand`] name it by.
     pub index: u32,
     pub medium: Medium,
-    /// The arena's bytes.
+    /// The arena's bytes: no page is placed past them. Pages the base holds may lie past them
+    /// while it waits for those pages to leave before it takes a lower quota (a bound); the
+    /// allocator places no new page there, nor in a vacant slot of its own past them.
     pub bytes: u64,
 }
 

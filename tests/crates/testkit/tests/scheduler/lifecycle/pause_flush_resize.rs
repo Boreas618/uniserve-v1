@@ -3,13 +3,17 @@
 //! every cached block the scheduler published that no request holds, while the requests it holds
 //! keep theirs; `Resize` asks the buffer pool for the arena's new quota in bytes and is responded
 //! to at its `Resized` with the units the arena takes, which bound the pages placed from then on:
-//! an arena shrinks only once no page it holds reaches past its new end.
+//! an arena shrinks only once no page it holds reaches past its new end. `Bound` makes a lower
+//! quota the arena's at once, places no page past it, and is responded to once the pages past it
+//! left and the arena took it, at its deadline, or when a drain ends it.
+
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, bounded};
-use engine::scheduler::Message;
+use engine::scheduler::{Bounded, Message};
 use proto::request::FinishReason;
 use storage::Key;
-use storage::runtime::{Completion, Request};
+use storage::runtime::{Completion, Page, Request};
 
 use crate::harness::{A, BLOCK, Deployment, Harness, KV_UNIT, sharing, token};
 
@@ -410,4 +414,164 @@ fn a_change_of_numerics_enters_no_block_a_preempted_request_s_pin_answers_late()
         );
         assert_eq!(harness.tokens(id).len(), 30);
     }
+}
+
+/// Sends `Bound` of the region `kv-0` to `units`, answered by `deadline` at the latest, and
+/// returns the receiver of its reply.
+fn bound(harness: &mut Harness, units: u32, deadline: Instant) -> Receiver<Bounded> {
+    let kv = harness.region("kv-0");
+    let (reply, replied) = bounded(1);
+    harness.apply(Message::Bound(kv, units, deadline, reply));
+    replied
+}
+
+/// The pages of region `kv-0` the buffer pool placed, from its `skip`th completion on.
+fn placed(harness: &mut Harness, skip: usize) -> Vec<Page> {
+    let kv = u32::from(harness.region("kv-0"));
+    let responses = harness.responses().into_iter().skip(skip);
+    let pages = responses.flat_map(|(_, completion)| match completion {
+        Completion::Place { blocks, .. } => {
+            blocks.into_iter().flat_map(|(_, _, pages)| pages).collect()
+        }
+        _ => Vec::new(),
+    });
+    pages.filter(|page| page.arena == kv).collect()
+}
+
+/// The unit the last byte of `pages` lies in: a bound to it leaves the last page past it.
+fn last_unit(pages: &[Page]) -> u32 {
+    let end = pages
+        .iter()
+        .map(|page| page.offset + page.bytes)
+        .max()
+        .unwrap();
+    u32::try_from((end - 1) / KV_UNIT).unwrap()
+}
+
+/// A bound below cached blocks no request holds evicts them and is responded to once the arena
+/// took it, with the units it holds; it waits for no request (SD §2.4 `Bound`).
+#[test]
+fn a_bound_below_cached_blocks_evicts_them_and_is_reached() {
+    let mut harness = Deployment::tokens().build();
+    for id in 1..=8 {
+        harness.submit(token(id, 64, 1));
+        harness.settle(200);
+    }
+    let units = last_unit(&placed(&mut harness, 0));
+
+    let replied = bound(
+        &mut harness,
+        units,
+        Instant::now() + Duration::from_secs(600),
+    );
+    harness.run_until(50, |_| !replied.is_empty());
+    match replied.try_recv().unwrap() {
+        Bounded::Reached(reached) => assert!(reached <= units, "{reached} > {units}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        !evicted(&harness).is_empty(),
+        "the cached blocks were evicted"
+    );
+}
+
+/// A bound below the pages a running request holds waits for it: the request runs to its end,
+/// every page placed from the bound on lies within the bound, and once the request ended the
+/// bound is responded to with units within it; a prompt arriving meanwhile runs within the bound
+/// too (SD §2.4 `Bound`).
+#[test]
+fn a_bound_waits_for_the_running_request_past_it_and_places_within_it() {
+    let mut harness = Deployment::tokens().build();
+    for id in 1..=8 {
+        harness.submit(token(id, 64, 1));
+        harness.settle(200);
+    }
+    let running = harness.submit(token(9, 40, 24));
+    harness.run_until(30, |harness| harness.tokens(running).len() >= 2);
+    let units = last_unit(&placed(&mut harness, 0));
+
+    let skip = harness.responses().len();
+    let replied = bound(
+        &mut harness,
+        units,
+        Instant::now() + Duration::from_secs(600),
+    );
+    harness.run(5);
+    assert!(
+        replied.is_empty(),
+        "the running request still holds pages past the bound"
+    );
+    let arriving = harness.submit(token(10, 8, 4));
+    harness.settle(400);
+    assert!(harness.finished_with(running, FinishReason::MaxTokens));
+    assert_eq!(harness.tokens(running).len(), 24);
+    assert!(harness.finished_with(arriving, FinishReason::MaxTokens));
+
+    harness.run_until(50, |_| !replied.is_empty());
+    match replied.try_recv().unwrap() {
+        Bounded::Reached(reached) => assert!(reached <= units, "{reached} > {units}"),
+        other => panic!("{other:?}"),
+    }
+    let bytes = u64::from(units) * KV_UNIT;
+    for page in placed(&mut harness, skip) {
+        assert!(page.offset + page.bytes <= bytes, "{page:?} past {bytes}");
+    }
+}
+
+/// A bound whose deadline passes before the pages past it left is responded to with the units
+/// the arena still holds, the unit its pages reach and the running requests that hold pages past
+/// the bound; the arena keeps its quota, and the request runs to its end.
+#[test]
+fn a_bound_past_its_deadline_states_what_holds_the_units_past_it() {
+    let mut harness = Deployment::tokens().build();
+    let running = harness.submit(token(1, 40, 60));
+    harness.run_until(30, |harness| harness.tokens(running).len() >= 2);
+    let pages = placed(&mut harness, 0);
+    let units = last_unit(&pages);
+    let reach = u32::try_from(
+        pages
+            .iter()
+            .map(|page| page.offset + page.bytes)
+            .max()
+            .unwrap()
+            .div_ceil(KV_UNIT),
+    )
+    .unwrap();
+
+    let replied = bound(&mut harness, units, Instant::now());
+    harness.run_until(5, |_| !replied.is_empty());
+    match replied.try_recv().unwrap() {
+        Bounded::Held {
+            units: held,
+            reach: reached,
+            requests,
+        } => {
+            assert_eq!(held, 256);
+            assert!(reached >= reach, "{reached} < {reach}");
+            assert_eq!(requests, 1);
+        }
+        other => panic!("{other:?}"),
+    }
+    harness.settle(400);
+    assert!(harness.finished_with(running, FinishReason::MaxTokens));
+    assert_eq!(harness.tokens(running).len(), 60);
+}
+
+/// A drain ends every bound: a bound still owed is responded to with the units its region holds.
+#[test]
+fn a_drain_responds_to_the_bounds_it_ends() {
+    let mut harness = Deployment::tokens().build();
+    let running = harness.submit(token(1, 40, 60));
+    harness.run_until(30, |harness| harness.tokens(running).len() >= 2);
+    let units = last_unit(&placed(&mut harness, 0));
+    let replied = bound(
+        &mut harness,
+        units,
+        Instant::now() + Duration::from_secs(600),
+    );
+    harness.run(3);
+    assert!(replied.is_empty());
+
+    let _drained = harness.drain(Instant::now() + Duration::from_secs(600));
+    assert_eq!(replied.try_recv(), Ok(Bounded::Ended(256)));
 }

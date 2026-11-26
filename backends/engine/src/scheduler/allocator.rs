@@ -40,7 +40,7 @@
 //! give back thousands of pages, so a fixed budget per call would fault the allocator under a
 //! load it serves; the budget per item keeps every call bounded.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use evoserve::allocator::{Arena, Demand, FETCH_MAX_PAGES, Location, Medium, Move, Page};
@@ -75,9 +75,16 @@ const MEMORY: usize = 256 << 20;
 /// What the host knows of the queue pair's arenas: their sizes, and every place held there.
 #[derive(Debug, Default)]
 struct Places {
+    /// The arenas with the bytes the pool's ledger gives each.
     arenas: Vec<Arena>,
+    /// The bytes each bounded arena places pages within, below what its ledger gives it while
+    /// pages past them are still held (`Message::Bound`).
+    bounds: BTreeMap<u32, u64>,
     /// Every place held, by arena and offset, with its bytes.
     held: BTreeMap<(u32, u64), u64>,
+    /// The owner of each place an answer of this host gave, by arena and offset; a place the
+    /// pool stated (another queue pair's, or one placed before an instance took over) has none.
+    owners: BTreeMap<(u32, u64), OwnerId>,
     /// The call being served's reach in each arena's held places: the byte after the first byte
     /// of the last page a batch delivered it. A batch from there on delivers pages the call has
     /// not read, and re-arms its budget; one from before it delivers none it has not read.
@@ -88,9 +95,27 @@ struct Places {
 #[derive(Clone, Debug, Default)]
 struct Host(Arc<Mutex<Places>>);
 
+impl Places {
+    /// The bytes arena `arena` places pages within: its ledger's, or its bound's when lower.
+    fn quota(&self, arena: &Arena) -> u64 {
+        self.bounds
+            .get(&arena.index)
+            .map_or(arena.bytes, |bound| arena.bytes.min(*bound))
+    }
+}
+
 impl AllocatorHostObject for Host {
+    /// The arenas with the bytes the allocator places within: a bounded arena's bound.
     fn arenas(&self) -> Vec<Arena> {
-        lock(&self.0).arenas.clone()
+        let places = lock(&self.0);
+        places
+            .arenas
+            .iter()
+            .map(|arena| Arena {
+                bytes: places.quota(arena),
+                ..*arena
+            })
+            .collect()
     }
 
     fn held(&self, arena: u32, from: u64) -> Vec<Page> {
@@ -158,7 +183,9 @@ impl Allocator {
     ) -> Result<Self, Fault> {
         let host = Host(Arc::new(Mutex::new(Places {
             arenas,
+            bounds: BTreeMap::new(),
             held: BTreeMap::new(),
+            owners: BTreeMap::new(),
             fetched: BTreeMap::new(),
         })));
         let registry = instance((&builtins, module.as_ref()), &host, &records, fuel)?;
@@ -194,7 +221,19 @@ impl Allocator {
         })
     }
 
-    /// The bytes held in `arena` and the arena's bytes.
+    /// Bounds arena `arena` to `bytes` (`Some`), or ends its bound (`None`): while bounded, the
+    /// allocator is stated the lower of its bytes and the bound, places no page past it, and the
+    /// scheduler admits within it ([`Self::usage`]).
+    pub(super) fn bound(&mut self, arena: u32, bytes: Option<u64>) {
+        let mut places = lock(&self.host.0);
+        match bytes {
+            Some(bytes) => places.bounds.insert(arena, bytes),
+            None => places.bounds.remove(&arena),
+        };
+    }
+
+    /// The bytes held in `arena` and the bytes it places pages within: its ledger's, or its
+    /// bound's when lower ([`Self::bound`]).
     pub(super) fn usage(&self, arena: u32) -> (u64, u64) {
         let places = lock(&self.host.0);
         let held = places
@@ -206,8 +245,35 @@ impl Allocator {
             .arenas
             .iter()
             .find(|known| known.index == arena)
-            .map_or(0, |known| known.bytes);
+            .map_or(0, |known| places.quota(known));
         (held, bytes)
+    }
+
+    /// The bytes the pool's ledger gives arena `arena`, whatever its bound.
+    pub(super) fn bytes(&self, arena: u32) -> u64 {
+        let places = lock(&self.host.0);
+        places
+            .arenas
+            .iter()
+            .find(|known| known.index == arena)
+            .map_or(0, |known| known.bytes)
+    }
+
+    /// The places held in `arena` that reach past byte `end`, and the owners this host placed
+    /// any of them for: what keeps a shrink to `end` from being taken.
+    pub(super) fn past(&self, arena: u32, end: u64) -> (usize, BTreeSet<OwnerId>) {
+        let places = lock(&self.host.0);
+        let mut count = 0;
+        let mut owners = BTreeSet::new();
+        for (&(_, offset), &bytes) in places.held.range((arena, 0)..=(arena, u64::MAX)) {
+            if offset.saturating_add(bytes) > end {
+                count += 1;
+                if let Some(owner) = places.owners.get(&(arena, offset)) {
+                    owners.insert(*owner);
+                }
+            }
+        }
+        (count, owners)
     }
 
     /// The answer to the pool's question `question` over `demands` (`Completion::Ask`), each
@@ -237,6 +303,7 @@ impl Allocator {
             let changed = {
                 let mut places = lock(&self.host.0);
                 let changed = places.held != stated;
+                places.owners.retain(|place, _| stated.contains_key(place));
                 places.held = stated;
                 changed
             };
@@ -280,9 +347,10 @@ impl Allocator {
         let (offsets, moves) = match answer {
             Asked::Offsets(offsets) => {
                 let mut places = lock(&self.host.0);
-                for (demand, offset) in asked.iter().zip(&offsets) {
+                for (demand, offset) in demands.iter().zip(&offsets) {
                     if let Some(offset) = offset {
                         places.held.insert((demand.arena, *offset), demand.bytes);
+                        places.owners.insert((demand.arena, *offset), demand.owner);
                     }
                 }
                 (offsets, Vec::new())
@@ -314,6 +382,7 @@ impl Allocator {
             let mut places = lock(&self.host.0);
             for page in &pages {
                 places.held.remove(&(page.arena, page.offset));
+                places.owners.remove(&(page.arena, page.offset));
             }
         }
         let items = pages.len();
@@ -334,9 +403,11 @@ impl Allocator {
     /// A move's destination is held from the pool's `Move` on; its source until it is freed.
     pub(super) fn moving(&mut self, page: &runtime::Page, to: &runtime::Location) {
         if let runtime::Location::Page(to) = to {
-            lock(&self.host.0)
-                .held
-                .insert((to.arena, to.offset), page.bytes);
+            let mut places = lock(&self.host.0);
+            places.held.insert((to.arena, to.offset), page.bytes);
+            if let Some(owner) = places.owners.get(&(page.arena, page.offset)).copied() {
+                places.owners.insert((to.arena, to.offset), owner);
+            }
         }
     }
 
