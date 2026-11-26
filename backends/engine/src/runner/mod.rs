@@ -1,9 +1,8 @@
 //! The runners: what serves one stage a rank holds, with what they share: [`graphs`],
 //! [`buckets`] and the [`sampler`].
 //!
-//! A causal runner owns a `TextModel` and a video stage runner owns a `VideoModel`, calling each
-//! function by name (`VideoModel::forward`), with its input tensors and its [`Graphs`], which hold
-//! the execution context its forwards compute under. It is called only on its device's worker
+//! A runner calls its model's functions by name, with its input tensors and its [`Graphs`], which
+//! hold the execution context its forwards compute under. It is called only on its device's worker
 //! thread, one job at a time.
 //!
 //! There is one implementation per capability. Everything the implementations share (the
@@ -75,23 +74,17 @@
 //!
 //! ## The runners
 //!
-//! A runner holds its model through `TextModel` or `VideoModel` and dispatches on nothing else.
+//! A runner holds its model through the loaded package (`crate::package::PackageModel`) and
+//! dispatches on nothing else. A rank holds one:
 //!
 //! | Runner | Model | Phases |
 //! | --- | --- | --- |
-//! | [`StepRunner`] | `crate::runner::model::TextModel` | every token step: prompt chunks, and steps continued from the device |
-//! | [`EncoderRunner`](encoder::EncoderRunner) | `nn::family::VideoModel` (`encode`) | a video request's text encoding |
-//! | [`VisionRunner`](vision::VisionRunner) | `TextModel::images`, `TextModel::encode_image` | a token request's image encoding |
-//! | [`MediaHost`](media::MediaHost) | none | a video request's host work: reading its condition media, encoding its video and audio, muxing its artifact |
-//! | [`DenoiserRunner`](denoiser::DenoiserRunner) | `nn::family::VideoModel` (`initialize`, `noise`, `condition*`, `start`, `denoise`) | a video request's latent preparation and its denoising steps, over its state in its slot's row |
-//! | [`DecoderRunner`](decoder::DecoderRunner) | `nn::family::VideoModel` (`gather_video`, `decode_video`, `splice`, `decode_audio`) | a video request's decode of its clips and its audio track, from the latents in the rank's media products |
-//!
-//! A media runner reads and writes a request's products and encoder outputs in the blocks the
-//! rank's device block tables hold (`crate::memory::buffers::BufferMemory`), and issues the copies
-//! that start with its batches through it, on its own stream.
+//! | [`StepRunner`] | a model that declares an appended context of attention planes | every token step: prompt chunks, steps continued from the device, a token request's image encodings |
+//! | [`MediaRunner`](media::MediaRunner) | a model that declares none (a diffusion pipeline) | every call of a media request, eagerly, over the request's latents in the arena and its buffers in the media region |
 
 pub mod buckets;
 pub mod graphs;
+pub(crate) mod media;
 pub mod model;
 pub(crate) mod policy;
 pub mod step;

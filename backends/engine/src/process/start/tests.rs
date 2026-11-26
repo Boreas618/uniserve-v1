@@ -547,6 +547,79 @@ fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefill
     );
 }
 
+/// The launch of FastH3 (`FastVideo-FastH3-8-Step-V2`, read from its shard headers alone) served
+/// by the MiniMax-H3 package on one meta rank of one group that holds every block MiniMax-H3
+/// declares, at the deployment's one size and prompt capacity.
+fn fast_h3_launch() -> EngineArgs {
+    let mut launch = launch();
+    let config = &mut launch.engine_config;
+    config.device.device = proto::config::DeviceKind::Meta;
+    config.model.model = testkit::assets::FAST_H3_8_STEP
+        .snapshot()
+        .to_string_lossy()
+        .into_owned();
+    config.model.max_model_len = 1024;
+    config.package = Some(testkit::layouts::package());
+    config.video = proto::config::VideoConfig {
+        max_seconds: Some(4.0),
+        sizes: Some(vec!["1344x768".to_owned()]),
+        text_capacities: Some(vec![std::num::NonZeroU32::new(1024).unwrap()]),
+        ..Default::default()
+    };
+    let groups = proto::config::WorkerGroupConfig::parse_file(
+        r#"
+[[worker_groups]]
+id = "model"
+ranks = ["cuda:0"]
+queue_depth = 2
+
+[worker_groups.blocks.transformer]
+[worker_groups.blocks.text_encoder]
+[worker_groups.blocks.video_decoder]
+[worker_groups.blocks.audio_decoder]
+"#,
+        "localhost",
+    )
+    .unwrap();
+    launch.group = groups[0].id.0.clone();
+    config.parallel.worker_groups = groups;
+    launch
+}
+
+/// A model whose contexts are no attention layer's keys and values (MiniMax-H3: its prompt's
+/// features and conditioning keyed by content, its video and audio latents overwritten) starts:
+/// its rank's arena holds the classes of its overwritten contexts alone, one checkpoint a
+/// position since no appended class sets a block size, and its group states no token phase.
+#[test]
+#[ignore = "reads the headers of a released FastH3 checkpoint, which the repository does not hold"]
+fn a_meta_start_of_a_model_of_overwritten_contexts_lays_out_their_classes_alone() {
+    let server = StorageServer::start();
+    let launch = fast_h3_launch();
+    let engine = start_on_meta(&server, &launch);
+
+    assert_eq!(engine.workers.len(), 1);
+    let (_, capacity) = &engine.capacities[0];
+    // The video and audio latents, each a class of one request's state.
+    assert_eq!(capacity.cache_groups.len(), 2);
+    assert!(capacity.ingest_function().is_none());
+    assert!(capacity.progress_function().is_none());
+    {
+        let head = service::lock(engine.head.as_ref().unwrap());
+        let (open, _) = head.session().unwrap();
+        let overwritten: Vec<_> = open
+            .classes
+            .iter()
+            .filter(|class| class.context == Some(storage::runtime::Context::Overwritten))
+            .collect();
+        assert_eq!(overwritten.len(), 2);
+        assert!(open.classes.iter().all(|class| !matches!(
+            class.context,
+            Some(storage::runtime::Context::Appended { .. })
+        )));
+    }
+    close(engine);
+}
+
 /// What a worker group serving `functions` states, with a prefill bucket of `tokens` tokens and
 /// encoder outputs of `feature_bytes` a token.
 fn capacity(functions: &[&str], tokens: u32, feature_bytes: u32) -> Capacity {

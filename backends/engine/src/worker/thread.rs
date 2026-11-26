@@ -1839,7 +1839,7 @@ impl Thread {
         let graphs = runner.graphs();
         let instances = (
             runner.capturer(graphs.beside()?)?,
-            runner.capturer(graphs.rehearsal()?)?,
+            runner.capturer(super::rehearsal(runner.as_ref())?)?,
         );
         // Graphs beside a shape the commit replaced lie over that shape's region: the paired
         // forwards of later generations take graphs beside the committed shape's.

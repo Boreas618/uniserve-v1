@@ -1748,6 +1748,9 @@ fn a_batch_a_rank_runs_alone_is_passed_by_the_others_and_ends_on_every_rank() {
         image: None,
         results: Vec::new(),
         reads: 0,
+        record: None,
+        call: 0,
+        calls: 0,
     }];
     let output = output_of(&route.submit(alone.clone()).unwrap());
     assert_eq!(output.calls[0].tokens, [1]);
@@ -2001,6 +2004,9 @@ fn passing_rank_waits_for_single_rank_batch_before_collective_but_not_for_anothe
             image: None,
             results: Vec::new(),
             reads: 0,
+            record: None,
+            call: 0,
+            calls: 0,
         }];
         b
     };

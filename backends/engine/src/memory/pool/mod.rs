@@ -139,17 +139,18 @@ impl KvCacheConfig {
             + self.workspace_bytes
     }
 
-    /// Checks what the arena's tensors rely on: a workspace, an appended class, and a region of
-    /// units.
+    /// Checks what the arena's tensors rely on: a class, the attention workspace of an arena of
+    /// appended classes (which attention reads beside its pages), and a region of units. An arena
+    /// of overwritten classes alone (a model whose contexts are no attention layer's keys and
+    /// values, such as a diffusion model's latents) needs no workspace.
     fn check(&self) -> Result<()> {
-        if self.layout.appended().next().is_none() {
-            return Err(Error::Invalid(
-                "an arena needs an appended context of keys and values".into(),
-            ));
+        if self.layout.classes.is_empty() {
+            return Err(Error::Invalid("an arena needs a context class".into()));
         }
-        if self.workspace_bytes == 0 {
+        if self.layout.appended().next().is_some() && self.workspace_bytes == 0 {
             return Err(Error::Invalid(
-                "an arena needs the attention workspace a forward is lent".into(),
+                "an arena of keys and values needs the attention workspace a forward is lent"
+                    .into(),
             ));
         }
         if self.units == 0 || self.unit_bytes == 0 {
@@ -206,7 +207,8 @@ pub struct KvCacheMemory {
     step: StepPages,
     tables: PageTables,
     per_page: Vec<PerPage>,
-    /// The attention workspace on the device; `None` for an arena that holds no device.
+    /// The attention workspace on the device; `None` for an arena that holds no device or no
+    /// appended class.
     workspace: Option<Arc<Storage>>,
     /// The regions of the arena's memory, once the buffer pool numbered them
     /// ([`Self::set_regions`]).
@@ -306,7 +308,11 @@ impl KvCacheMemory {
         )?;
         let tables = PageTables::open(&config.layout, config.slots, config.width, device, stream)?;
         let per_page = per_page(&config.layout, arena.bytes(), Some((device, stream)))?;
-        let workspace = Storage::linear(device, config.workspace_bytes as usize)?;
+        // An arena of no appended class is lent to no attention, so it holds no workspace.
+        let workspace = match config.workspace_bytes {
+            0 => None,
+            bytes => Some(Storage::linear(device, bytes as usize)?),
+        };
 
         let mut scratch = Vec::new();
         if config.step.scratch > 0 {
@@ -346,7 +352,7 @@ impl KvCacheMemory {
             step,
             tables,
             per_page,
-            workspace: Some(workspace),
+            workspace,
             regions: None,
             placement: None,
             host: None,
@@ -365,8 +371,17 @@ impl KvCacheMemory {
     }
 
     /// The attention workspace, `[workspace_bytes]` U8.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for an arena of no appended class, which holds no workspace.
     pub(crate) fn workspace(&self) -> Result<Tensor> {
         let shape = [self.config.workspace_bytes as usize];
+        if self.config.workspace_bytes == 0 {
+            return Err(Error::Invalid(
+                "the arena holds no appended class, so it holds no attention workspace".into(),
+            ));
+        }
 
         match &self.workspace {
             // SAFETY: the arena owns the workspace for as long as it lives, and only the forwards
@@ -538,6 +553,63 @@ impl KvCacheMemory {
     /// A row past the table's.
     pub(crate) fn live_pages(&self, rows: &[u32]) -> Result<Vec<i64>> {
         self.tables.live_pages(rows)
+    }
+
+    /// Slot `slot`'s live state of the overwritten context `context` (its index among the
+    /// model's contexts), a context of one layer of one field: the page the buffer pool placed
+    /// at the slot's column 0, as a tensor of the field's element type and extents over the
+    /// arena. What a media call is lent of the context (`crate::runner::media`).
+    ///
+    /// # Errors
+    ///
+    /// A context the arena holds no overwritten class of, one of several fields, or a slot that
+    /// holds no live page of it.
+    pub(crate) fn live_page(&self, slot: u32, context: usize) -> Result<Tensor> {
+        let layout = &self.config.layout;
+        let (_, overwritten) = layout
+            .class_of(context)
+            .and_then(|class| layout.overwritten().find(|(held, _)| *held == class))
+            .ok_or_else(|| {
+                Error::Invalid(format!(
+                    "context {context} is no overwritten class of the arena"
+                ))
+            })?;
+        let page = match overwritten.layers.as_slice() {
+            [layer] => match layer.as_slice() {
+                [page] => page,
+                _ => {
+                    return Err(Error::Unsupported(format!(
+                        "the overwritten context `{}` keeps {} fields, and a call is lent one",
+                        overwritten.name,
+                        layer.len()
+                    )));
+                }
+            },
+            layers => {
+                return Err(Error::Unsupported(format!(
+                    "the overwritten context `{}` keeps {} layers, and a call is lent one",
+                    overwritten.name,
+                    layers.len()
+                )));
+            }
+        };
+        let index = self.tables.live(slot, overwritten.first)?.ok_or_else(|| {
+            Error::Invalid(format!(
+                "request slot {slot} holds no live page of `{}`",
+                overwritten.name
+            ))
+        })?;
+
+        let offset = u64::from(index) * page.align;
+        let dims = &page.field.dims;
+        let mut strides = vec![1usize; dims.len()];
+        for axis in (0..dims.len().saturating_sub(1)).rev() {
+            strides[axis] = strides[axis + 1] * dims[axis + 1];
+        }
+        self.arena
+            .view()
+            .range(offset, page.bytes)
+            .strided(0, dims, &strides, page.field.dtype)
     }
 
     /// The token pages of a strided step of `tokens` tokens, `[fields, tokens]` byte offsets;

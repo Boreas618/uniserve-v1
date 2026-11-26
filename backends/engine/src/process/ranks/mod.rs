@@ -3,6 +3,7 @@
 mod blocks;
 mod layout;
 mod load;
+mod media;
 mod member;
 mod memory;
 mod model;

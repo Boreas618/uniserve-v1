@@ -1014,7 +1014,10 @@ fn completed(tokens: Vec<u32>, committed: u32) -> CallOutput {
 fn publish(bytes: &[u8]) -> Result<engine::batch::MediaOutput, String> {
     let medium = proto::MappedMedia::copy(bytes)
         .map_err(|error| format!("holding the artifact: {error}"))?;
-    Ok(engine::batch::MediaOutput(std::sync::Arc::new(medium)))
+    Ok(engine::batch::MediaOutput {
+        media: std::sync::Arc::new(medium),
+        content_type: "video/mp4".to_owned(),
+    })
 }
 
 /// A call that failed with `code`; only an input error states its reason.
