@@ -121,8 +121,13 @@ pub(crate) fn layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> 
     let tensor = u32::try_from(first.model_runner.world_size())
         .context("a worker group wider than a session states")?;
     let slots = first.model_runner.slots();
-    let slot_bytes =
-        StepRunner::slot_bytes(&text.config, text.model.as_ref())? / u64::from(slots.max(1));
+    // A media runner keeps no slot state: its requests' buffers lie in its media region.
+    let slot_bytes = match super::media::computes_tokens(text.model.as_ref()) {
+        true => {
+            StepRunner::slot_bytes(&text.config, text.model.as_ref())? / u64::from(slots.max(1))
+        }
+        false => 0,
+    };
     let images = first.model_runner.image_rows(text.model.as_ref());
     let vision = (images > 0).then_some((text.model.as_ref(), images));
     text_layout(

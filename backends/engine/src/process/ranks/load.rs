@@ -25,6 +25,7 @@ use crate::memory::weights::WeightStore;
 use crate::parallel::{HostGroup, Rendezvous};
 use crate::process::binding;
 use crate::runner::graphs::{Graphs, Profiles};
+use crate::runner::media::MediaRunner;
 use crate::runner::step::content::ContentState;
 use crate::runner::step::experts::JoinHook;
 use crate::runner::step::{StepConfig, StepRunner};
@@ -352,6 +353,9 @@ pub(crate) struct TextRank {
     pub(crate) cache: Arc<Mutex<KvCacheMemory>>,
     /// The rank's serving runner, from its opening until its worker takes it ([`spawn`]).
     pub(crate) runner: Option<StepRunner>,
+    /// The rank's media runner in place of [`Self::runner`], for a model of no token step
+    /// (`super::media`), from its opening until its worker takes it.
+    pub(crate) media: Option<MediaRunner>,
     /// The node's expert union this rank is a member of: the union's host group, the members'
     /// workers once [`spawn`] set them, the rank's place among them, and the multiprocessors of
     /// the rank's device its exchange is compiled for, as its start's backing stated them
@@ -418,7 +422,9 @@ impl LoadedRank {
     /// outputs the encoder identity of its group keys (`Capacity::encoder_identity`).
     pub(crate) fn encodes(&self) -> bool {
         let Loaded::Text(text) = &self.loaded;
-        text.has_content || text.config.buckets.iter().any(|bucket| bucket.mode.host)
+        // A media rank's host-mode buckets are its calls, which write no encoder output.
+        let tokens = super::media::computes_tokens(text.model.as_ref());
+        text.has_content || (tokens && text.config.buckets.iter().any(|bucket| bucket.mode.host))
     }
 
     /// The rank's one device.
@@ -937,6 +943,36 @@ fn load_rank(
             "the rank adopted its symmetric group's profile"
         );
         (shared.profiles, keys, shared.peaks, shared.has_content)
+    } else if !super::media::computes_tokens(meta.as_ref()) {
+        // A model of no token step: its calls are profiled once each over the deployment's
+        // largest requests, which states the kernels they launch and the media region one call's
+        // activations take beside every slot's buffers.
+        let (_, functions) = model_runner.media_functions()?;
+        let (processors, modules) = model_runner.processors();
+        let records = model_runner
+            .media_records(&processors, &modules)
+            .context("lowering the deployment's largest requests for the rank's profile run")?;
+        let partitionings = model_runner.partitionings(&block_axes);
+        let (mut keys, measured) =
+            MediaRunner::profile(meta.as_ref(), &functions, &partitionings, &records)
+                .context("profiling the rank's media calls")?;
+        keys.extend(meta.open_keys().iter().cloned());
+        let peaks = Peaks {
+            graph: model_runner.media_region(measured),
+            shadow: 0,
+            inputs: 0,
+        };
+        let profiles = Profiles::default();
+        if let Some(guard) = lead_guard {
+            guard.complete(SharedProfile {
+                multicast: has_multicast,
+                profiles: profiles.clone(),
+                keys: keys.clone(),
+                peaks,
+                has_content: false,
+            });
+        }
+        (profiles, keys, peaks, false)
     } else {
         let meta_member = match &union {
             Some((group, targets, place, multiprocessors)) => model_runner.union_member(
@@ -1079,6 +1115,7 @@ fn load_rank(
                     config: meta_config,
                     cache: meta_cache,
                     runner: None,
+                    media: None,
                     union,
                 })),
             });
@@ -1252,6 +1289,7 @@ fn load_rank(
             config: meta_config,
             cache: meta_cache,
             runner: None,
+            media: None,
             union,
         })),
     })

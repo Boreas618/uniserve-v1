@@ -662,6 +662,22 @@ impl std::fmt::Display for Job {
     }
 }
 
+/// The graphs `runner`'s rehearsal instance runs over: a rehearsal's, whose region of its own its
+/// captures' first uses run in (`Graphs::rehearsal`), for a runner that captures buckets; graphs
+/// beside the runner's, which hold no memory of their own, for one that captures none (a media
+/// runner, whose calls run eagerly), which rehearses nothing.
+///
+/// # Errors
+///
+/// As [`Graphs::rehearsal`](crate::runner::graphs::Graphs::rehearsal) and
+/// [`Graphs::beside`](crate::runner::graphs::Graphs::beside).
+pub(crate) fn rehearsal(runner: &dyn Runner) -> crate::error::Result<crate::runner::graphs::Graphs> {
+    match runner.buckets().is_empty() {
+        true => runner.graphs().beside(),
+        false => runner.graphs().rehearsal(),
+    }
+}
+
 /// The rank a batch runs on alone, when its media rows name one. `None` for a batch every rank of
 /// the group runs, a video decode round and its encode among them.
 ///
@@ -817,7 +833,7 @@ impl Worker {
                 index,
                 (
                     runner.capturer(graphs.beside()?)?,
-                    runner.capturer(graphs.rehearsal()?)?,
+                    runner.capturer(rehearsal(runner.as_ref())?)?,
                 ),
             );
         }

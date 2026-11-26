@@ -303,6 +303,9 @@ pub(crate) fn host_batch(id: u64, group: GroupId, function: &'static str, dealt:
         image: None,
         results: vec![0, 1],
         reads: 1,
+        record: None,
+        call: 0,
+        calls: 0,
     };
     Batch {
         id: BatchId(id),

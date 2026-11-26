@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use evoserve::interface::Interface;
 use evoserve::objects::{CheckpointObject, MediaObject, VocabularyObject};
-use evoserve::processor::{Completion, Messages, Prompt, Refusal, Served, Video};
+use evoserve::processor::{
+    Completion, Container, Decoded, Messages, Prompt, Refusal, Served, Video,
+};
 use evoserve::request::Media as Record;
 use registry::{
     Access, Budget, Extent, Handle, Handles, InterfaceBackend, Module, ObjectEntry, Term,
@@ -25,6 +27,7 @@ const PROCESSOR: &str = "Processor";
 const OPEN: u32 = 0;
 const RENDER: u32 = 1;
 const PARSE: u32 = 2;
+const MUX: u32 = 3;
 const PROCESS: u32 = 4;
 
 /// The generations whose pools stay open: the serving one and those requests in flight still
@@ -135,6 +138,13 @@ impl Processors {
         served: &Served,
     ) -> Result<Result<Record, Refusal>, String> {
         self.pool(modules)?.call(PROCESS, &(video, served))
+    }
+
+    /// The container the processor `modules` register makes of `decoded`, a media request's
+    /// frames and soundtrack once its last call ran (`Processor::mux`), through the base's media
+    /// object.
+    pub(crate) fn mux(&self, modules: &Modules, decoded: &Decoded) -> Result<Container, String> {
+        self.pool(modules)?.call(MUX, decoded)
     }
 
     /// Validates that any processor registered for this checkpoint's architecture opens cleanly

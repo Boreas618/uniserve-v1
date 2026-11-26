@@ -150,8 +150,9 @@ fn joined_status(
 }
 
 /// Joins `other`, another rank's output of the same batch, into `output`: each call `other`
-/// responded as failed where `output` responded to it as performed takes `other`'s response. A rank
-/// that passed the batch responds to no call, and leaves `output`'s calls as they are.
+/// responded as failed where `output` responded to it as performed takes `other`'s response, and
+/// a call `other` responded to with an artifact where `output` holds none takes the artifact. A
+/// rank that passed the batch responds to no call, and leaves `output`'s calls as they are.
 ///
 /// The expert tokens `other` states join `output`'s: the ranks of a group count the routes of
 /// distinct tokens or layers (pipeline stages, sequence members, a tensor group's first rank),
@@ -176,6 +177,10 @@ fn join_output(output: &mut BatchOutput, other: BatchOutput) {
     for (call, theirs) in output.calls.iter_mut().zip(other.calls) {
         if call.status == CallStatus::Ok && theirs.status == CallStatus::Error {
             *call = theirs;
+        } else if call.status == theirs.status && call.media_output.is_none() {
+            // A media call's artifact is the one rank's that ran its request's last call
+            // (`crate::runner::media`): the call's output carries it whichever rank that was.
+            call.media_output = theirs.media_output;
         }
     }
 }

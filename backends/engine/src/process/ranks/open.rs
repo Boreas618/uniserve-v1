@@ -9,8 +9,9 @@ use storage::QueuePair;
 use storage::runtime::{Group, GroupId, Open, Opened, Segments};
 
 use super::layout::group_numbers;
-use super::load::{Loaded, LoadedRank, encoder_bytes, join_hook};
+use super::load::{Loaded, LoadedRank, TextRank, encoder_bytes, join_hook};
 use super::memory::{fewest_units, plane_segments};
+use super::model::ModelRunner;
 use super::text::encoder_class;
 use crate::batch::Capacity;
 use crate::executor::Route;
@@ -23,6 +24,7 @@ use crate::memory::pool::{CacheRegions, KvCacheMemory, Placement};
 use crate::memory::tables::BlockTables;
 use crate::process::binding::{self, Served};
 use crate::runner::graphs::{Graphs, LaunchBarrier};
+use crate::runner::media::MediaRunner;
 use crate::runner::step::StepRunner;
 use crate::runner::{Runner, RunnerId};
 use crate::worker::{Sequences, Worker};
@@ -182,7 +184,12 @@ fn open_rank(
     rank.units = units;
     let config = model_runner.causal_config(rank.model.as_ref())?;
     let step = StepRunner::step_counts(&config, !layout.fields.is_empty());
-    let inputs = StepRunner::input_bytes(&config, rank.model.as_ref())?;
+    // A model of no token step is served by a media runner, which stages no input tensors.
+    let media = !super::media::computes_tokens(rank.model.as_ref());
+    let inputs = match media {
+        true => 0,
+        false => StepRunner::input_bytes(&config, rank.model.as_ref())?,
+    };
     let member = match &rank.union {
         Some((group, targets, place, multiprocessors)) => model_runner.union_member(
             (device, *multiprocessors),
@@ -226,6 +233,19 @@ fn open_rank(
     let Some(client) = client.clone() else {
         // Steps 18 and 21-22 over owners that hold no device.
         let cache = Arc::new(Mutex::new(meta_cache));
+        if media {
+            let runner = media_runner(
+                model_runner,
+                rank,
+                Graphs::meta(Arc::clone(kernels), 0),
+                None,
+                &cache,
+            )?;
+            rank.config = config;
+            rank.cache = cache;
+            rank.media = Some(runner);
+            return Ok(created);
+        }
         let media = match (rank.has_content, group) {
             (true, Some(group)) => Some(Arc::new(encoder_memory(
                 model_runner.rank(),
@@ -300,6 +320,34 @@ fn open_rank(
     );
     let cache = Arc::new(Mutex::new(cache));
 
+    // A media rank's runner computes in its media region, the graph pool's region of its one
+    // runner, on the rank's stream.
+    if media {
+        let graphs = Graphs::new(
+            stream.clone(),
+            Arc::clone(kernels),
+            pool.region(RunnerId(0))?,
+            0,
+            0,
+            2,
+        )?;
+        let runner = media_runner(model_runner, rank, graphs, Some(stream.clone()), &cache)?;
+        streams.push(("device", stream));
+        tracing::info!(
+            rank = model_runner.rank(),
+            elapsed_ms = began.elapsed().as_millis() as u64,
+            group = model_runner.group(),
+            units,
+            created = created.len(),
+            "the media rank opened its memory over the session's regions"
+        );
+        rank.config = config;
+        rank.cache = cache;
+        *rank_pool = Some(Arc::new(Mutex::new(pool)));
+        rank.media = Some(runner);
+        return Ok(created);
+    }
+
     // On a rank that encodes content, its media memory over its group's region of encoder
     // outputs, from the resident pool.
     let media = match (rank.has_content, group) {
@@ -363,6 +411,36 @@ fn open_rank(
     *rank_pool = Some(Arc::new(Mutex::new(pool)));
     rank.runner = Some(runner);
     Ok(created)
+}
+
+/// The media runner of `rank`, a rank of a model of no token step, computing in `graphs` on
+/// `stream` over its arena `cache`: the functions of the blocks that place it, each partitioned
+/// along its block's groups, muxing through the model's processors.
+///
+/// # Errors
+///
+/// A model that is not placed by blocks of its own, or a member of an expert union, which
+/// exchanges experts no media call routes.
+fn media_runner(
+    model_runner: &ModelRunner,
+    rank: &TextRank,
+    graphs: Graphs,
+    stream: Option<Stream>,
+    cache: &Arc<Mutex<KvCacheMemory>>,
+) -> Result<MediaRunner> {
+    if rank.union.is_some() {
+        bail!("a model of no token step routes no expert, so its ranks join no expert union");
+    }
+    let functions = model_runner.media_functions()?;
+    Ok(MediaRunner::new(
+        Arc::clone(&rank.model),
+        functions,
+        graphs,
+        stream,
+        Arc::clone(cache),
+        model_runner.partitionings(&rank.block_axes),
+        model_runner.processors(),
+    ))
 }
 
 /// The media memory of rank index `rank` that encodes images, in its group `group` of the
@@ -855,14 +933,20 @@ pub(crate) fn spawn(
         let (tables, runners) = {
             let Loaded::Text(text) = &mut rank.loaded;
             let mapped = text_regions(layout, opened, group);
-            let runner = text
-                .runner
-                .take()
-                .context("the rank's runner was spawned already, or the rank was never opened")?;
-            if let Some(barrier) = barriers.get(id) {
-                crate::runner::Forward::graphs(&runner).set_launch_barrier(Arc::clone(barrier));
-            }
-            let runners: Vec<Box<dyn Runner>> = vec![Box::new(runner)];
+            let runners: Vec<Box<dyn Runner>> = match text.media.take() {
+                // A media rank's calls run eagerly: no barrier aligns its graph launches.
+                Some(media) => vec![Box::new(media)],
+                None => {
+                    let runner = text.runner.take().context(
+                        "the rank's runner was spawned already, or the rank was never opened",
+                    )?;
+                    if let Some(barrier) = barriers.get(id) {
+                        crate::runner::Forward::graphs(&runner)
+                            .set_launch_barrier(Arc::clone(barrier));
+                    }
+                    vec![Box::new(runner)]
+                }
+            };
             let tables = BlockTables::new(*id, &mapped, &shapes).with_parts(&parts);
             (tables, runners)
         };

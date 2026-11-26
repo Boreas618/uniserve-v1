@@ -331,7 +331,13 @@ pub struct TimingCounters {
 /// through its descriptor. Within the process the artifact is shared, never copied; the peer link
 /// carries its bytes, which the receiving process writes into a memory file of its own.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct MediaOutput(#[serde(with = "medium_bytes")] pub Arc<MappedMedia>);
+pub struct MediaOutput {
+    /// The artifact's bytes.
+    #[serde(with = "medium_bytes")]
+    pub media: Arc<MappedMedia>,
+    /// Its media type, as the processor that made it states it (`video/mp4`).
+    pub content_type: String,
+}
 
 /// The serde form of a medium (`proto::MappedMedia`): its bytes as one byte string, which the peer
 /// link's MessagePack carries as binary, read back into a sealed memory file of the receiver's.
@@ -956,7 +962,7 @@ pub struct VisionRows {
 /// where its products lie as positions in the request's product table. What a model prepares on
 /// the device (the encoded conditioning rows, the latent trajectory) is the model's, in blocks the
 /// worker finds through its tables by slot and position.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MediaRow {
     /// The request the row advances.
     pub request: RequestId,
@@ -1004,6 +1010,37 @@ pub struct MediaRow {
     pub results: Vec<u32>,
     /// How many leading entries of `results` the call reads; the entries after them it writes.
     pub reads: u32,
+    /// A media request's record (`evoserve::request::Media`), on the row of each of its calls;
+    /// `None` on a token request's image row. The peer link carries its value.
+    #[serde(with = "record_value")]
+    pub record: Option<Arc<evoserve::request::Media>>,
+    /// The call's index among the media request's calls, which the model reads as the request's
+    /// computed positions (a media request's calls are its positions); zero on an image row.
+    pub call: u32,
+    /// The media request's calls, so a row whose `call` is the last says so: the rank that runs
+    /// it muxes the request's video. Zero on an image row.
+    pub calls: u32,
+}
+
+/// The serde form of a media row's record ([`MediaRow::record`]): the record's value.
+mod record_value {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        record: &Option<Arc<evoserve::request::Media>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        record.as_deref().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Arc<evoserve::request::Media>>, D::Error> {
+        let record: Option<evoserve::request::Media> = Deserialize::deserialize(deserializer)?;
+        Ok(record.map(Arc::new))
+    }
 }
 
 impl Batch {
@@ -1575,6 +1612,9 @@ mod tests {
             image: None,
             results: vec![0, 1],
             reads: 1,
+            record: None,
+            call: 0,
+            calls: 0,
         };
         let encode = Batch {
             id: BatchId(5),

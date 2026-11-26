@@ -31,6 +31,7 @@ use std::sync::Arc;
 
 use crate::memory::allocation::Storage;
 use crate::memory::client::{StorageClient, quota_limit};
+use crate::memory::context::ContextLayout;
 use crate::memory::division;
 use crate::memory::pool::segments::{self, PlaneSegment};
 use crate::memory::pool::{ATTENTION_WORKSPACE_BYTES, CacheLayout, KvCacheConfig, StepCounts};
@@ -179,8 +180,12 @@ impl ModelRunner {
                 first.name
             );
         }
-        CacheLayout::new(&contexts, self.page_tokens(), stored)
-            .context("laying the model's contexts out in the arena")
+        CacheLayout::new(
+            &contexts,
+            block_positions(&contexts, self.page_tokens()),
+            stored,
+        )
+        .context("laying the model's contexts out in the arena")
     }
 
     /// The arena of `layout` with `units` units of `unit_bytes`, made of `segments` on a device
@@ -197,7 +202,13 @@ impl ModelRunner {
             .engine_config()
             .model
             .max_model_len
-            .div_ceil(self.page_tokens());
+            .div_ceil(layout.positions.max(1));
+        // Only attention reads the workspace: an arena of no appended class is lent none.
+        let workspace_bytes = if layout.appended().next().is_some() {
+            ATTENTION_WORKSPACE_BYTES
+        } else {
+            0
+        };
 
         KvCacheConfig {
             layout,
@@ -206,7 +217,7 @@ impl ModelRunner {
             slots: self.slots(),
             width,
             segments,
-            workspace_bytes: ATTENTION_WORKSPACE_BYTES,
+            workspace_bytes,
             step,
         }
     }
@@ -244,6 +255,19 @@ impl ModelRunner {
         slots: u32,
     ) -> Result<u64> {
         let runner = self.with_slots(slots);
+        // A media runner keeps no slot state of its own: a slot's request holds its buffers in
+        // the media region, which the division counts as the graph pool's region.
+        if !super::media::computes_tokens(model) {
+            let fixed = runner
+                .cache_config(
+                    Arc::clone(layout),
+                    (fewest_units(layout, unit), unit),
+                    None,
+                    StepCounts::default(),
+                )
+                .fixed_bytes();
+            return Ok(fixed);
+        }
         let config = runner.causal_config(model)?;
         let step = StepRunner::step_counts(&config, !layout.fields.is_empty());
 
@@ -428,11 +452,14 @@ impl ModelRunner {
             .fold(storage, |sum, (_, bytes)| sum.saturating_add(*bytes));
         let mut units =
             u32::try_from(alone.saturating_sub(fixed) / cost.max(1)).unwrap_or(u32::MAX);
-        if let Some(capacity) = self.arena_capacity(unit) {
+        let state_units = u32::try_from(states.div_ceil(unit.max(1))).unwrap_or(u32::MAX);
+        if let Some(capacity) = self
+            .arena_capacity(unit)
+            .or_else(|| slot_states(layout, least, state_units))
+        {
             units = units.min(capacity);
         }
         let units = segments::segmented_units(units, unit, granularity);
-        let state_units = u32::try_from(states.div_ceil(unit.max(1))).unwrap_or(u32::MAX);
         let start_units = least.saturating_add(state_units);
         let initial_segments = startup_segment_bytes(units, start_units, unit, granularity);
         Ok(room::fewest(
@@ -520,11 +547,14 @@ impl ModelRunner {
         let states = u64::from(slots)
             .saturating_mul(state_bytes)
             .div_ceil(unit.max(1));
+        let capacity = self
+            .arena_capacity(unit)
+            .or_else(|| slot_states(layout, least, u32::try_from(states).unwrap_or(u32::MAX)));
         let units = division::cache_units(
             whole,
             cost,
             u64::from(least).saturating_add(states),
-            self.arena_capacity(unit).map(u64::from),
+            capacity.map(u64::from),
             host,
         )?;
 
@@ -572,6 +602,23 @@ impl ModelRunner {
             WorkerGroupConfig::device_fraction(groups, &group.ranks[position], deployment),
         ))
     }
+}
+
+/// The units an arena of `layout` holds when no capacity is stated: for an arena of no appended
+/// class, its fewest units `least` and its request slots' live states `states`, and no more; an
+/// arena of keys and values takes what remains of the rank's share (`None`).
+///
+/// Every page of an appended context a request may still hit as a cached prefix is worth the
+/// memory it takes, so such an arena grows into the rest. An arena of overwritten classes alone
+/// holds a live state a slot and nothing a later request reuses: a media request maps no snapshot
+/// (`crate::scheduler::media`), and the rest of its memory is its buffers in the rank's media
+/// region (`super::media`).
+fn slot_states(layout: &CacheLayout, least: u32, states: u32) -> Option<u32> {
+    layout
+        .appended()
+        .next()
+        .is_none()
+        .then(|| least.saturating_add(states))
 }
 
 /// The bytes of one unit of an arena of `layout` on a device of `granularity`-byte segments, and
@@ -857,6 +904,10 @@ impl ModelRunner {
     ///
     /// None at present: the config follows from the rank's buckets and the deployment.
     pub(crate) fn causal_config(&self, model: &crate::package::PackageModel) -> Result<StepConfig> {
+        // A model of no token step is served by a media runner, whose config states its calls.
+        if !super::media::computes_tokens(model) {
+            return self.media_config();
+        }
         let scratch_pages = StepRunner::scratch_pages(&self.buckets, self.page_tokens());
 
         Ok(StepConfig {
@@ -868,6 +919,23 @@ impl ModelRunner {
             candidates: self.engine_config().max_logprobs,
             scratch_pages,
         })
+    }
+}
+
+/// The positions one block of the arena holds for a model of `contexts`: the deployment's block
+/// size `block` (`kv_cache_config.block_tokens`) when the model declares an appended context of
+/// attention planes, whose blocks are pages of that many positions; one otherwise.
+///
+/// A model whose arena holds overwritten contexts alone (a diffusion model's latents, whose
+/// positions are its calls) has no appended class to set a block size, and the scheduler counts
+/// its positions in blocks of one (`crate::scheduler`'s declarations): a checkpoint of its
+/// overwritten contexts lies after every position, and the state table holds a column for each
+/// position of the model's length.
+pub(crate) fn block_positions(contexts: &[ContextLayout], block: u32) -> u32 {
+    if contexts.iter().any(|context| context.planes.is_some()) {
+        block
+    } else {
+        1
     }
 }
 

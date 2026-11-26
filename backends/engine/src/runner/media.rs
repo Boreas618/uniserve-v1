@@ -1,0 +1,586 @@
+//! The media runner: what serves the calls of a media request (a diffusion pipeline's, such as
+//! MiniMax-H3's) on a rank of a model whose contexts are no attention layer's keys and values.
+//!
+//! A media request's calls are its positions: the scheduler forms each call as a batch of the
+//! one function the model named for it, one request a batch, whose row states the request's
+//! record and the call's index among its calls ([`MediaRow::record`], [`MediaRow::call`]). The
+//! runner computes the call eagerly on its stream, in the media region of the rank's graph pool
+//! (its graphs' region), and returns once the device completed it.
+//!
+//! What a call is lent, from the model's declarations alone (`Model::contexts`,
+//! `Model::workspace`):
+//!
+//! | Context or buffer | Lent as | Lives in |
+//! | --- | --- | --- |
+//! | An overwritten context (the latents) | its present half: the slot's live page of its field | the rank's arena, whose page the buffer pool placed |
+//! | A context keyed by content (the prompt's features, the conditioning) | both halves, the past read-only: the request's rows of it | a buffer of the request's, the model's workspace of the context's name |
+//! | Any other buffer the model's workspace states | by its name | the media region |
+//! | The prompt's ids and their one offset pair | the batch's `ids` and `offsets` | the media region |
+//!
+//! The request's buffers are allocated zeroed at its first call on the rank and kept until
+//! another request takes its slot or the arena gives its slot's live pages back; the media region
+//! holds them for every slot beside one call's activations, which the rank's profile run measured
+//! ([`MediaRunner::profile`]).
+//!
+//! After a request's last call, the rank that ran it holds the request's video and soundtrack in
+//! the buffers `rgb` (`[frames, rows, columns, 3]` U8) and `pcm` (`[samples, 2]` I16): it reads
+//! them and has the model's processor mux them (`Processor::mux`), and the call's output carries
+//! the container ([`CallOutput::media_output`]).
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+
+use evoserve::processor::Decoded;
+use evoserve::request::Media;
+use platform::{CopyBatch, SourceOrder, Stream};
+use proto::MappedMedia;
+use proto::request::RequestId;
+use service::lock;
+use tensor::{DType, Tensor};
+
+use super::buckets::Bucket;
+use super::graphs::Graphs;
+use super::{Forward, HostForward, Runner, performed};
+use crate::batch::{Batch, BatchOutput, MediaOutput, MediaRow};
+use crate::error::{Error, Result};
+use crate::memory::context::ContextLayout;
+use crate::memory::pool::KvCacheMemory;
+use crate::memory::tables::{BlockTables, Change};
+use crate::package::processor::{Modules, Processors};
+use crate::package::{MediaCall, PackageModel};
+use crate::process::ranks::Partitioning;
+
+/// The buffers holding a media request's video and soundtrack once its last call ran.
+const RGB: &str = "rgb";
+const PCM: &str = "pcm";
+
+/// What the rank holds of a request it computes calls of: its buffers, and its prompt's ids.
+struct Held {
+    request: RequestId,
+    /// The request's buffers by name, as the model's workspace states them.
+    workspace: Vec<(String, Tensor)>,
+    /// The prompt's ids, `[tokens]` U32, and `[0, tokens]` U32.
+    ids: Tensor,
+    offsets: Tensor,
+}
+
+/// The rank's runner of media calls (module documentation).
+pub(crate) struct MediaRunner {
+    model: Arc<PackageModel>,
+    /// Every function the model's blocks compute: a batch of a call runs on every rank of the
+    /// request's group.
+    functions: Vec<String>,
+    /// The functions this rank computes the calls of; it passes a call of any other.
+    computes: Vec<String>,
+    graphs: Graphs,
+    stream: Option<Stream>,
+    cache: Arc<Mutex<KvCacheMemory>>,
+    contexts: Vec<ContextLayout>,
+    partitionings: BTreeMap<String, Partitioning>,
+    /// The request each slot holds buffers of, by slot.
+    held: HashMap<u32, Held>,
+    /// The model's processor, which muxes a request's video and soundtrack.
+    processors: Arc<Processors>,
+    modules: Modules,
+}
+
+impl MediaRunner {
+    /// The runner of `model`'s calls of `functions` (every function of the model's blocks), of
+    /// which it computes those of `computes` and passes the rest, computing in `graphs` on
+    /// `stream` (`None` for graphs that hold no device) over the rank's arena `cache`, each
+    /// function's collectives along its block's `partitionings`, and muxing through the
+    /// processors of `modules`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the runner is joined to its model, graphs, stream, arena, partitions and processor"
+    )]
+    pub(crate) fn new(
+        model: Arc<PackageModel>,
+        (functions, computes): (Vec<String>, Vec<String>),
+        graphs: Graphs,
+        stream: Option<Stream>,
+        cache: Arc<Mutex<KvCacheMemory>>,
+        partitionings: BTreeMap<String, Partitioning>,
+        (processors, modules): (Arc<Processors>, Modules),
+    ) -> Self {
+        let contexts = model.contexts();
+        Self {
+            model,
+            functions,
+            computes,
+            graphs,
+            stream,
+            cache,
+            contexts,
+            partitionings,
+            held: HashMap::new(),
+            processors,
+            modules,
+        }
+    }
+
+    /// The kernels and the region one slot's request takes at most, measured by computing every
+    /// function of `functions` once over each of `records` on the meta device, `model`'s
+    /// collectives along `partitionings`: the launch keys of every call and `(peak, buffers)`,
+    /// the furthest byte any call
+    /// reached with its request's buffers held, and the most bytes one request's buffers take.
+    /// A media region of `peak + (slots − 1) · buffers` holds every slot's buffers beside one
+    /// call's activations.
+    ///
+    /// `records` are requests of the largest extents the deployment admits, one of each size it
+    /// serves: the calls' launches and activations follow from a request's extents alone.
+    ///
+    /// # Errors
+    ///
+    /// The model's refusal of a call.
+    pub(crate) fn profile(
+        model: &PackageModel,
+        functions: &[String],
+        partitionings: &BTreeMap<String, Partitioning>,
+        records: &[Arc<Media>],
+    ) -> Result<(crate::modules::kernels::Keys, (u64, u64))> {
+        crate::modules::kernels::ensure_base();
+        let context = ops::Context::meta(None);
+        context.set_kernels(Arc::new(crate::modules::kernels::generation(0)));
+        context.record_launches();
+        let contexts = model.contexts();
+
+        let mut buffers = 0u64;
+        {
+            let _guard = context.enter();
+            let bind = |function: &str| -> Result<()> {
+                match partitionings.get(function) {
+                    Some(partitioning) => {
+                        let splits = partitioning
+                            .members
+                            .iter()
+                            .map(ops::Member::split)
+                            .collect();
+                        context.set_axes(splits).map_err(|error| {
+                            Error::Invariant(format!("binding {function}'s axes: {error}"))
+                        })?;
+                        model.partition(Some(partitioning.axes.clone()));
+                    }
+                    None => model.partition(None),
+                }
+                Ok(())
+            };
+
+            for media in records {
+                let held = allocate(model, media, None)?;
+                buffers = buffers.max(held.workspace.iter().map(|(_, t)| bytes(t)).sum());
+                let pages = meta_pages(&contexts)?;
+                // Each function once, at its first call of the request's plan: every call of a
+                // function computes over the same extents.
+                let mut seen: Vec<String> = Vec::new();
+                for (index, function) in model_plan(model, media)?.into_iter().enumerate() {
+                    if functions.contains(&function) && !seen.contains(&function) {
+                        bind(&function)?;
+                        let index = u32::try_from(index).unwrap_or(u32::MAX);
+                        model.call_media(&lent(
+                            &contexts,
+                            &pages,
+                            &held,
+                            media,
+                            (&function, index),
+                        ))?;
+                        seen.push(function);
+                    }
+                }
+            }
+        }
+        let keys = context
+            .take_launches()
+            .into_iter()
+            .map(|(operator, key, ..)| (operator, key))
+            .collect();
+        Ok((keys, (context.peak(), buffers)))
+    }
+
+    /// Binds `function`'s partition: its block's groups along its axes, and the model host the
+    /// axes' order; a function of a block of units runs whole on its rank.
+    fn partition(&self, function: &str) -> Result<()> {
+        match self.partitionings.get(function) {
+            Some(partitioning) => {
+                self.graphs
+                    .set_axes(partitioning.members.clone())
+                    .map_err(|error| {
+                        Error::Invariant(format!("binding {function}'s axes: {error}"))
+                    })?;
+                self.model.partition(Some(partitioning.axes.clone()));
+            }
+            None => self.model.partition(None),
+        }
+        Ok(())
+    }
+
+    /// Waits for everything the runner issued on its stream; nothing for graphs that hold no
+    /// device.
+    fn synchronize(&self) -> Result<()> {
+        if let Some(stream) = &self.stream {
+            stream.synchronize()?;
+        }
+        Ok(())
+    }
+
+    /// The buffers of `row`'s request on its slot: those it holds, or for a request the slot
+    /// does not hold yet, the model's workspace for its record allocated zeroed, the slot's
+    /// previous request's released.
+    fn held(&mut self, row: &MediaRow, media: &Arc<Media>) -> Result<&Held> {
+        if self
+            .held
+            .get(&row.slot)
+            .is_none_or(|held| held.request != row.request)
+        {
+            self.held.remove(&row.slot);
+            let held = {
+                let _guard = self.graphs.enter()?;
+                allocate(&self.model, media, self.stream.as_ref())?
+            };
+            let held = Held {
+                request: row.request,
+                ..held
+            };
+            self.held.insert(row.slot, held);
+        }
+        self.held.get(&row.slot).ok_or(Error::Invariant(
+            "the slot's buffers were just allocated".into(),
+        ))
+    }
+
+    /// Computes `row`'s call of `function` and returns its output: the call performed, and for
+    /// the request's last call on a rank that holds its video, the muxed container.
+    fn call(&mut self, function: &str, row: &MediaRow) -> Result<crate::batch::CallOutput> {
+        // A call another rank computes is passed: its output joins that rank's
+        // (`crate::worker::completion`).
+        if !self.computes.iter().any(|computed| computed == function) {
+            let mut output = performed();
+            output.committed = 1;
+            return Ok(output);
+        }
+        let media = row.record.clone().ok_or_else(|| {
+            Error::Invalid(format!(
+                "a call of `{function}` of request {} states no media record",
+                row.request.0
+            ))
+        })?;
+        self.partition(function)?;
+        let pages = {
+            let cache = lock(&self.cache);
+            live_pages(&cache, &self.contexts, row.slot)?
+        };
+        self.held(row, &media)?;
+        let held = self.held.get(&row.slot).ok_or(Error::Invariant(
+            "the slot's buffers were just allocated".into(),
+        ))?;
+        let call = lent(&self.contexts, &pages, held, &media, (function, row.call));
+        {
+            let _guard = self.graphs.enter()?;
+            self.model.call_media(&call)?;
+        }
+        drop(call);
+        self.synchronize()?;
+
+        let mut output = performed();
+        output.committed = 1;
+        if row.call + 1 == row.calls {
+            output.media_output = self.mux(row)?;
+        }
+        Ok(output)
+    }
+
+    /// The container of `row`'s request, whose last call ran: its `rgb` and `pcm` buffers read
+    /// and muxed by the model's processor; `None` on a rank that holds no `rgb` buffer of it.
+    fn mux(&self, row: &MediaRow) -> Result<Option<MediaOutput>> {
+        let Some(held) = self.held.get(&row.slot) else {
+            return Ok(None);
+        };
+        let buffer = |name: &str| {
+            held.workspace
+                .iter()
+                .find(|(held, _)| held == name)
+                .map(|(_, tensor)| tensor)
+        };
+        let Some(rgb) = buffer(RGB) else {
+            return Ok(None);
+        };
+        let &[frames, height, width, _] = rgb.dims() else {
+            return Err(Error::Invalid(format!(
+                "a request's `rgb` is [frames, rows, columns, 3], not {:?}",
+                rgb.dims()
+            )));
+        };
+        let pcm = match buffer(PCM) {
+            Some(pcm) => self.read(pcm)?,
+            None => Vec::new(),
+        };
+        let decoded = Decoded {
+            width: width as u32,
+            height: height as u32,
+            frames: frames as u32,
+            rgb: self.read(rgb)?,
+            pcm,
+        };
+        let container = self
+            .processors
+            .mux(&self.modules, &decoded)
+            .map_err(|error| {
+                Error::Invalid(format!("the model's processor muxes no video: {error}"))
+            })?;
+        let medium = MappedMedia::copy(&container.bytes)
+            .map_err(|error| Error::Invalid(format!("the muxed video is not kept: {error}")))?;
+        Ok(Some(MediaOutput {
+            media: Arc::new(medium),
+            content_type: container.content_type,
+        }))
+    }
+
+    /// The bytes of `tensor`, a contiguous buffer on the runner's device, read to the host.
+    fn read(&self, tensor: &Tensor) -> Result<Vec<u8>> {
+        let stream = self.stream.as_ref().ok_or(Error::State(
+            "a runner that holds no device reads no buffer",
+        ))?;
+        let size = bytes(tensor) as usize;
+        let mut host = vec![0u8; size];
+        let mut batch = CopyBatch::new(SourceOrder::DuringCall);
+        batch.push(host.as_mut_ptr() as u64, super::address(tensor)?, size);
+        // SAFETY: the destination is `host`, alive until the stream synchronizes below, and the
+        // source is the buffer the runner holds, written by calls the stream ordered before.
+        unsafe { batch.submit(stream) }?;
+        stream.synchronize()?;
+        Ok(host)
+    }
+}
+
+/// The calls of `media` the model plans, by function, in order: what the model's `next` names
+/// at each issued count.
+fn model_plan(model: &PackageModel, media: &Arc<Media>) -> Result<Vec<String>> {
+    model.plan(media).map_err(Error::from)
+}
+
+/// The bytes `tensor`'s elements take.
+fn bytes(tensor: &Tensor) -> u64 {
+    tensor
+        .dtype()
+        .storage_bytes(tensor.elem_count())
+        .map_or(0, |bytes| bytes as u64)
+}
+
+/// The buffers of `media`'s calls, as `model`'s workspace states them, allocated in the context
+/// installed on the thread, and its prompt's ids: zeroed on `stream`, and on a meta context
+/// left as they are.
+fn allocate(model: &PackageModel, media: &Arc<Media>, stream: Option<&Stream>) -> Result<Held> {
+    let mut workspace = Vec::new();
+    for buffer in model.workspace(media)? {
+        let dtype = crate::package::element(buffer.dtype);
+        let tensor = ops::empty(buffer.extents.clone(), dtype)?;
+        if let Some(stream) = stream {
+            // SAFETY: the range is the tensor just allocated, which nothing else addresses yet.
+            unsafe {
+                platform::memset_d8(super::address(&tensor)?, 0, bytes(&tensor) as usize, stream)?;
+            }
+        }
+        workspace.push((buffer.name, tensor));
+    }
+
+    let tokens = media.prompt.len();
+    let ids = upload(&media.prompt, stream)?;
+    let offsets = upload(&[0, u32::try_from(tokens).unwrap_or(u32::MAX)], stream)?;
+    Ok(Held {
+        request: RequestId(0),
+        workspace,
+        ids,
+        offsets,
+    })
+}
+
+/// `values` as a `[values]` U32 tensor of the context installed on the thread, copied on
+/// `stream`; on a meta context, a meta tensor of their extents.
+fn upload(values: &[u32], stream: Option<&Stream>) -> Result<Tensor> {
+    let tensor = ops::empty(vec![values.len()], DType::U32)?;
+    if let Some(stream) = stream {
+        let mut batch = CopyBatch::new(SourceOrder::DuringCall);
+        batch.push(
+            super::address(&tensor)?,
+            values.as_ptr() as u64,
+            values.len() * 4,
+        );
+        // SAFETY: the source is `values`, read during the call; the destination the tensor just
+        // allocated.
+        unsafe { batch.submit(stream) }?;
+    }
+    Ok(tensor)
+}
+
+/// Each overwritten context's present page of slot `slot` in `cache`, by context index.
+fn live_pages(
+    cache: &KvCacheMemory,
+    contexts: &[ContextLayout],
+    slot: u32,
+) -> Result<Vec<Option<Tensor>>> {
+    contexts
+        .iter()
+        .enumerate()
+        .map(|(index, context)| match context.is_overwrite() {
+            true => cache.live_page(slot, index).map(Some),
+            false => Ok(None),
+        })
+        .collect()
+}
+
+/// Each overwritten context's page as a meta tensor of its one field: what a profile run lends.
+fn meta_pages(contexts: &[ContextLayout]) -> Result<Vec<Option<Tensor>>> {
+    contexts
+        .iter()
+        .map(|context| match context.is_overwrite() {
+            true => {
+                let field = one_field(context)?;
+                Ok(Some(ops::meta_tensor(field.dims.clone(), field.dtype)?))
+            }
+            false => Ok(None),
+        })
+        .collect()
+}
+
+/// The one field of the one layer of `context`, an overwritten context a media call is lent.
+pub(crate) fn one_field(context: &ContextLayout) -> Result<&crate::memory::context::StateField> {
+    match context.fields.as_slice() {
+        [layer] => match layer.as_slice() {
+            [field] => Ok(field),
+            _ => Err(Error::Unsupported(format!(
+                "a media call is lent an overwritten context of one field, and `{}` keeps {}",
+                context.name,
+                layer.len()
+            ))),
+        },
+        layers => Err(Error::Unsupported(format!(
+            "a media call is lent an overwritten context of one layer, and `{}` keeps {}",
+            context.name,
+            layers.len()
+        ))),
+    }
+}
+
+/// What a call of `function` at `index` of `media` is lent (module documentation): each
+/// overwritten context's page of `pages`, each context keyed by content its rows among `held`'s
+/// buffers, and `held`'s buffers and prompt.
+fn lent(
+    contexts: &[ContextLayout],
+    pages: &[Option<Tensor>],
+    held: &Held,
+    media: &Arc<Media>,
+    (function, index): (&str, u32),
+) -> MediaCall {
+    let buffer = |name: &str| {
+        held.workspace
+            .iter()
+            .find(|(held, _)| held == name)
+            .map(|(_, tensor)| tensor.clone())
+    };
+    let contexts = contexts
+        .iter()
+        .zip(pages)
+        .map(|(context, page)| {
+            let halves = match (context.is_overwrite(), context.is_content()) {
+                (true, _) => (None, page.clone()),
+                (false, true) => {
+                    let rows = buffer(&context.name);
+                    (rows.clone(), rows)
+                }
+                (false, false) => (None, None),
+            };
+            (context.name.clone(), halves.0, halves.1)
+        })
+        .collect();
+    MediaCall {
+        function: function.to_owned(),
+        media: Some(Arc::clone(media)),
+        index,
+        ids: Some(held.ids.clone()),
+        offsets: Some(held.offsets.clone()),
+        contexts,
+        workspace: held.workspace.clone(),
+    }
+}
+
+impl Forward for MediaRunner {
+    fn buckets(&self) -> Vec<Bucket> {
+        Vec::new()
+    }
+
+    fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
+        Err(Error::Unsupported(format!(
+            "bucket {bucket} is a media call's, which runs eagerly and has no captured forward"
+        )))
+    }
+
+    fn idle_inputs(&self, bucket: &Bucket, _columns: &mut [u8]) -> Result<()> {
+        Err(Error::Unsupported(format!(
+            "bucket {bucket} is a media call's, which has no input tensors"
+        )))
+    }
+
+    fn graphs(&self) -> &Graphs {
+        &self.graphs
+    }
+}
+
+impl Runner for MediaRunner {
+    fn functions(&self) -> &[String] {
+        &self.functions
+    }
+
+    fn capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
+        Ok(Box::new(HostForward::new(graphs)))
+    }
+
+    fn prepare_inputs(&mut self, batch: &Batch, _tables: &BlockTables) -> Result<Bucket> {
+        Err(Error::Unsupported(format!(
+            "batch {} is a media call, which replays no graph",
+            batch.id.0
+        )))
+    }
+
+    fn execute(&mut self, batch: &Batch, _tables: &BlockTables) -> Result<BatchOutput> {
+        if !batch.shape.is_media() {
+            return Err(Error::Invalid(format!(
+                "batch {} is a token step, which a media runner serves none of",
+                batch.id.0
+            )));
+        }
+        let function = batch.function.clone();
+        let calls = batch
+            .media
+            .iter()
+            .map(|row| {
+                self.call(&function, row).or_else(|error| {
+                    Ok::<_, Error>(super::refused(format!(
+                        "the call of `{function}` of request {} failed: {error}",
+                        row.request.0
+                    )))
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(BatchOutput {
+            calls,
+            ..BatchOutput::default()
+        })
+    }
+
+    fn write_tables(&mut self, changes: &[Change]) -> Result<()> {
+        // A slot whose live pages the arena gave back holds no request: its buffers go with it.
+        for change in changes {
+            if change.position == 0 && change.pages.is_none() {
+                self.held.remove(&change.slot);
+            }
+        }
+        lock(&self.cache).apply(changes, self.stream.as_ref())
+    }
+
+    fn move_pages(
+        &mut self,
+        moves: &[(storage::runtime::Page, storage::runtime::Page)],
+    ) -> Result<()> {
+        lock(&self.cache).move_pages(moves, self.stream.as_ref())
+    }
+}

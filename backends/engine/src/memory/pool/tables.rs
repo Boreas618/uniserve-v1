@@ -279,6 +279,25 @@ impl PageTables {
         &self.state
     }
 
+    /// The page index slot `slot`'s live state of layer field `field` lies at (column 0 of the
+    /// state table), in units of the field's alignment; `None` while the slot holds no live page
+    /// of it.
+    ///
+    /// # Errors
+    ///
+    /// A slot outside the tables' slots or a field outside the state table's.
+    pub(crate) fn live(&self, slot: u32, field: usize) -> Result<Option<u32>> {
+        let row = self.row(slot)?;
+        let fields = self.aligns.len();
+        if field >= fields {
+            return Err(Error::Invalid(format!(
+                "layer field {field} of a state table of {fields}"
+            )));
+        }
+        let entry = self.state[(row * fields + field) * self.columns];
+        Ok((entry != NO_PAGE).then_some(entry))
+    }
+
     /// The row request slot `slot` owns.
     fn row(&self, slot: u32) -> Result<usize> {
         let slot = slot as usize;

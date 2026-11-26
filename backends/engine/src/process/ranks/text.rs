@@ -313,7 +313,17 @@ impl ModelRunner {
             feature_bytes = ContentState::row_bytes(text_model);
         }
 
-        let (calls, _) = config.buckets.bounds();
+        // A token step's rows bound the calls a batch holds; a media runner's calls are
+        // host-mode buckets of a row each.
+        let calls = match config.buckets.bounds() {
+            (0, _) => config
+                .buckets
+                .iter()
+                .map(|bucket| bucket.rows)
+                .max()
+                .unwrap_or(0),
+            (calls, _) => calls,
+        };
         let window = call_window(self.queue_depth()?, calls as usize)
             .context("bounding the calls of a request the group holds unresolved")?;
         let model = &self.engine_config().model;
