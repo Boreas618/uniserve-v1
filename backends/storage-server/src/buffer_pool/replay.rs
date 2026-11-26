@@ -20,7 +20,7 @@ use super::outstanding::Outstanding;
 use super::trace::{
     BORROW, BORROWER_GONE, CLOCK, CLOSE, COMPLETED, COMPLETION, DONE, ENDED, GIVE_BACK, GRANT,
     HOLD, HOLDINGS, IMAGE, Input, LOST, OPEN, PUBLISH, RELEASE_BORROWS, RELEASE_HOLDS, REQUEST,
-    REVOKED, ROLL_BACK, START, TICK, Task, WITHDRAW,
+    RETIRE_REGION, REVOKED, ROLL_BACK, START, TICK, Task, WITHDRAW,
 };
 use super::{BufferPool, ClientId, QueueId, Revoke};
 use evoserve_core::Machine;
@@ -160,6 +160,12 @@ fn act(
                     )
                 })?;
             pool.revoked(revoking.remove(asked).revoked());
+        }
+        // The server retires only a region the pool names.
+        Input::RetireRegion(region) => {
+            if let Some(number) = pool.region_number(region) {
+                pool.retire_region(number);
+            }
         }
     }
     Ok(None)
@@ -591,6 +597,7 @@ pub(crate) fn stated_input(pool: &BufferPool, names: &SessionNames, input: &Inpu
             format!("release-borrows o={}.{}", session(*client), owner.0)
         }
         Input::BorrowerGone(_) => "borrower-gone".into(),
+        Input::RetireRegion(region) => format!("retire-region r={region}"),
     }
 }
 
@@ -665,6 +672,7 @@ impl Input {
                 }
             }
             BORROWER_GONE => Self::BorrowerGone(u64::from_le_bytes(field(body)?)),
+            RETIRE_REGION => Self::RetireRegion(named(body)?),
             other => return Err(format!("no input is of the kind {other}")),
         };
         if body.is_empty() {

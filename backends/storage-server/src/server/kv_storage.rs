@@ -62,6 +62,9 @@ pub(super) struct KvStorage {
     next: u64,
     /// The pools the connected connector was given.
     offered: BTreeSet<u64>,
+    /// The pools of released host parts the connector still runs a task on: each is unmapped
+    /// once its last task ended ([`Self::release_due`]).
+    releasing: BTreeSet<u64>,
     /// The tasks of heads of other hosts that a connector lost, each with
     /// that connector's process, the head and the task's pages: each fails
     /// once the process has exited, since until then it may move pages.
@@ -76,6 +79,7 @@ impl KvStorage {
             tasks: HashMap::new(),
             next: 1,
             offered: BTreeSet::new(),
+            releasing: BTreeSet::new(),
             lost: Vec::new(),
         }
     }
@@ -185,6 +189,29 @@ impl KvStorage {
         Ok((id, connector, event))
     }
 
+    /// The host part the connector maps as pool `pool` is released: the event that has the
+    /// connected connector unmap it, now when it runs no task on it; later, from
+    /// [`Self::release_due`], when it does. None for a pool it was never given.
+    pub(super) fn release(&mut self, pool: u64) -> Option<(ClientId, Event)> {
+        if !self.offered.remove(&pool) {
+            return None;
+        }
+        self.releasing.insert(pool);
+        self.release_due(pool)
+    }
+
+    /// The event that has the connector unmap the released pool `pool` once it runs no task on
+    /// it ([`Self::release`]).
+    pub(super) fn release_due(&mut self, pool: u64) -> Option<(ClientId, Event)> {
+        let busy = self.tasks.values().any(|task| task.pool == pool);
+        if busy || !self.releasing.contains(&pool) {
+            return None;
+        }
+        self.releasing.remove(&pool);
+        let connector = self.client?;
+        Some((connector, Event::PoolReleased { pool }))
+    }
+
     /// Removes and returns an in-flight task reported finished by the connector.
     pub(super) fn finish(&mut self, task: u64) -> Option<Task> {
         self.tasks.remove(&task)
@@ -196,6 +223,8 @@ impl KvStorage {
     pub(super) fn disconnect(&mut self) -> DisconnectedTasks {
         self.client = None;
         self.offered.clear();
+        // A connector that starts again is given only the parts that are not released.
+        self.releasing.clear();
         let pid = self.process.pid();
         let mut pool = Vec::new();
         let mut clients = Vec::new();
