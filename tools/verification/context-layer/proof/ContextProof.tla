@@ -2025,7 +2025,9 @@ RetI(r) ==
 FillI(r) ==
     r \notin NoWrite =>
         \A c \in Appended, k \in Indices :
-            tab[r][c][k] = Own => k * B > n[r]
+            tab[r][c][k] = Own =>
+                \/ k * B > n[r]
+                \/ BlockKey(ver, c, Salt[r], rec[r], k) \in pubs
 
 WinI(r) ==
     \A c \in Appended, k \in Indices :
