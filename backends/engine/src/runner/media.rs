@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use evoserve::model::Decoding;
-use evoserve::processor::Decoded;
+use evoserve::processor::{Decoded, Muxing};
 use evoserve::request::Media;
 use platform::{CopyBatch, SourceOrder, Stream};
 use proto::MappedMedia;
@@ -55,6 +55,9 @@ use crate::process::ranks::Partitioning;
 /// The buffers holding a media request's video and soundtrack once its last call ran.
 const RGB: &str = "rgb";
 const PCM: &str = "pcm";
+
+/// The base's one container: H.264 video and AAC audio in MP4.
+const MP4: &str = "video/mp4";
 
 /// What a rank's profile run measured of its media calls ([`MediaRunner::profile`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -450,24 +453,25 @@ impl MediaRunner {
             Some(pcm) => self.read(pcm)?,
             None => Vec::new(),
         };
+        // Interleaved stereo 16-bit samples: four bytes a sample.
         let decoded = Decoded {
             width: width as u32,
             height: height as u32,
             frames: frames as u32,
-            rgb: self.read(rgb)?,
-            pcm,
+            samples: u32::try_from(pcm.len() / 4).unwrap_or(u32::MAX),
         };
-        let container = self
+        let muxing = self
             .processors
             .mux(&self.modules, &decoded)
             .map_err(|error| {
                 Error::Invalid(format!("the model's processor muxes no video: {error}"))
             })?;
-        let medium = MappedMedia::copy(&container.bytes)
+        let container = mp4(&decoded, &muxing, &self.read(rgb)?, &pcm)?;
+        let medium = MappedMedia::copy(&container)
             .map_err(|error| Error::Invalid(format!("the muxed video is not kept: {error}")))?;
         Ok(Some(MediaOutput {
             media: Arc::new(medium),
-            content_type: container.content_type,
+            content_type: muxing.content_type,
         }))
     }
 
@@ -486,6 +490,41 @@ impl MediaRunner {
         stream.synchronize()?;
         Ok(host)
     }
+}
+
+/// The MP4 of `decoded`'s frames `rgb` and soundtrack `pcm` as `muxing` states: the frames
+/// encoded to H.264 at its frame rate, the soundtrack to AAC at its sample rate, multiplexed by
+/// the base's media child (`crate::package::media::HostMedia`).
+///
+/// # Errors
+///
+/// A container other than the base's MP4, or media the codec refuses.
+fn mp4(decoded: &Decoded, muxing: &Muxing, rgb: &[u8], pcm: &[u8]) -> Result<Vec<u8>> {
+    use evoserve::objects::MediaObject as _;
+
+    if muxing.content_type != MP4 {
+        return Err(Error::Unsupported(format!(
+            "the model's processor muxes into `{}`, and the base writes `{MP4}` alone",
+            muxing.content_type
+        )));
+    }
+    let media = crate::package::media::HostMedia;
+    let failed = |error: evoserve::Error| Error::Invalid(format!("muxing the video: {error}"));
+    let video = media
+        .encode_video(
+            rgb,
+            decoded.width,
+            decoded.height,
+            decoded.frames,
+            muxing.frame_rate,
+        )
+        .map_err(failed)?;
+    let audio = media
+        .encode_audio(pcm, muxing.sample_rate)
+        .map_err(failed)?;
+    media
+        .mux_mp4(&[video], &audio, muxing.frame_rate, muxing.sample_rate)
+        .map_err(failed)
 }
 
 /// The block every allocation of a context's allocator takes whole (`ops::Allocator`).

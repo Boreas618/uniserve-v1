@@ -12,8 +12,7 @@ use qwen3_vl::ProcessorConfig;
 use serde_json::{Map, Value, json};
 use evoserve::checkpoint::Checkpoint;
 use evoserve::processor::{
-    Completion, Container, Decoded, Messages, Processor, Prompt as SdkPrompt, Refusal, Served,
-    Video,
+    Completion, Decoded, Messages, Muxing, Processor, Prompt as SdkPrompt, Refusal, Served, Video,
 };
 use evoserve::request::{
     AudioDecode, Capacity, Condition as RecordCondition, Decode, Media, Role, Span, Vision as Seen,
@@ -1170,43 +1169,22 @@ impl Processor for H3Processor {
     /// H.264 unit at [`FPS`], and its stereo soundtrack encoded as AAC at
     /// [`AUDIO_SAMPLE_RATE`], multiplexed into one file. Every MiniMax-H3 output has a
     /// soundtrack.
-    fn mux(&self, decoded: &Decoded) -> SdkResult<Container> {
-        let Decoded {
-            width,
-            height,
-            frames,
-            rgb,
-            pcm,
-        } = decoded;
-
-        if !FRAMES.is_legal(*frames) {
+    fn mux(&self, decoded: &Decoded) -> SdkResult<Muxing> {
+        if !FRAMES.is_legal(decoded.frames) {
             return Err(SdkError::new(format!(
-                "MiniMax-H3 generates a count of frames of the rule 17n + 5, not {frames}"
+                "MiniMax-H3 generates a count of frames of the rule 17n + 5, not {}",
+                decoded.frames
             )));
         }
-        let raster = [*frames, *height, *width, 3]
-            .into_iter()
-            .try_fold(1_usize, |bytes, extent| bytes.checked_mul(extent as usize));
-        if raster != Some(rgb.len()) {
-            return Err(SdkError::new(format!(
-                "{frames} frames of {width}x{height} RGB are not {} bytes",
-                rgb.len()
-            )));
+        if decoded.samples == 0 {
+            return Err(SdkError::new(
+                "every MiniMax-H3 video has a soundtrack, and this one has no sample",
+            ));
         }
-        // A stereo sample is two 16-bit values.
-        if pcm.is_empty() || pcm.len() % 4 != 0 {
-            return Err(SdkError::new(format!(
-                "a MiniMax-H3 soundtrack is whole stereo 16-bit samples, not {} bytes",
-                pcm.len()
-            )));
-        }
-
-        let video = evoserve::media::encode_video(rgb, *width, *height, *frames, FPS)?;
-        let audio = evoserve::media::encode_audio(pcm, AUDIO_SAMPLE_RATE)?;
-        let bytes = evoserve::media::mux_mp4(&[video], &audio, FPS, AUDIO_SAMPLE_RATE)?;
-        Ok(Container {
+        Ok(Muxing {
             content_type: "video/mp4".to_owned(),
-            bytes,
+            frame_rate: FPS,
+            sample_rate: AUDIO_SAMPLE_RATE,
         })
     }
 }
@@ -1471,161 +1449,37 @@ mod tests {
         ));
     }
 
-    /// The base's media codec as a test plays it at its process boundary (the FFmpeg child):
-    /// each encoded stream names what it was given, and the container names the streams and the
-    /// rates it was given, so a test reads what the processor asked of the codec.
-    struct Codec;
-
-    impl evoserve::objects::MediaObject for Codec {
-        fn decode_image(&self, _bytes: &[u8]) -> SdkResult<(u32, u32, Vec<u8>)> {
-            Err(SdkError::new("muxing decodes no image"))
-        }
-
-        fn probe(&self, _kind: &str, _bytes: &[u8]) -> SdkResult<Vec<u8>> {
-            Err(SdkError::new("muxing probes nothing"))
-        }
-
-        fn resize_image(
-            &self,
-            _rgb: &[u8],
-            _src: (u32, u32),
-            _resized: (u32, u32),
-            _crop: (u32, u32, u32, u32),
-        ) -> SdkResult<Vec<u8>> {
-            Err(SdkError::new("muxing resizes nothing"))
-        }
-
-        fn decode_video(
-            &self,
-            _bytes: &[u8],
-            _fps: u32,
-            _width: u32,
-            _height: u32,
-            _start_frame: u32,
-            _frames: u32,
-        ) -> SdkResult<Vec<u8>> {
-            Err(SdkError::new("muxing decodes no video"))
-        }
-
-        fn decode_audio(
-            &self,
-            _bytes: &[u8],
-            _native_rate: u32,
-            _target_rate: u32,
-            _start_sample: u64,
-            _source_samples: u64,
-            _samples: u64,
-        ) -> SdkResult<Vec<u8>> {
-            Err(SdkError::new("muxing decodes no audio"))
-        }
-
-        fn encode_video(
-            &self,
-            rgb: &[u8],
-            width: u32,
-            height: u32,
-            frames: u32,
-            fps: u32,
-        ) -> SdkResult<Vec<u8>> {
-            Ok(format!("h264 {width}x{height} {frames}@{fps} {}", rgb.len()).into_bytes())
-        }
-
-        fn encode_audio(&self, pcm: &[u8], sample_rate: u32) -> SdkResult<Vec<u8>> {
-            Ok(format!("aac {}@{sample_rate}", pcm.len() / 4).into_bytes())
-        }
-
-        fn mux_mp4(
-            &self,
-            units: &[Vec<u8>],
-            audio: &[u8],
-            frame_rate: u32,
-            audio_rate: u32,
-        ) -> SdkResult<Vec<u8>> {
-            let units: Vec<String> = units
-                .iter()
-                .map(|unit| String::from_utf8_lossy(unit).into_owned())
-                .collect();
-            let audio = String::from_utf8_lossy(audio);
-            Ok(format!(
-                "mp4 [{}] [{audio}] {frame_rate}/{audio_rate}",
-                units.join(",")
-            )
-            .into_bytes())
-        }
-    }
-
-    /// Serves [`Codec`] as the base's `Media` object on the test thread.
-    struct Media;
-
-    impl evoserve::base::test_objects::Dispatcher for Media {
-        fn call(
-            &mut self,
-            _handle: u32,
-            interface: &str,
-            method: u32,
-            input: &[u8],
-        ) -> SdkResult<Vec<u8>> {
-            use evoserve::interface::Interface;
-            assert_eq!(interface, "Media");
-            let mut codec: Box<dyn evoserve::objects::MediaObject> = Box::new(Codec);
-            <dyn evoserve::objects::MediaObject as Interface>::dispatch(&mut *codec, method, input)
-        }
-
-        fn startup(&mut self, interface: &str) -> SdkResult<u32> {
-            assert_eq!(interface, "Media");
-            Ok(1)
-        }
-    }
-
-    /// `decoded` muxed by a deployment's processor through the codec on the test thread.
-    fn muxed(decoded: &Decoded) -> SdkResult<Container> {
-        let processor = processor(&[VideoTask::TextToVideoAudio], 5.0).unwrap();
-        evoserve::base::test_objects::scope(Box::new(Media), || processor.mux(decoded)).1
-    }
-
-    /// A generated video's container is one MP4 of its frames, encoded whole at 24 fps, and its
-    /// stereo soundtrack at 32 kHz; frames off the frame rule, a raster that is not the frames'
-    /// RGB, and a missing or partial soundtrack are refused before anything is encoded.
+    /// A generated video's container is an MP4 of its frames at 24 fps and its stereo
+    /// soundtrack at 32 kHz; frames off the frame rule and a video without a soundtrack are
+    /// refused.
     #[test]
-    fn a_generated_video_is_muxed_with_its_soundtrack_at_the_rates_the_model_generates() {
-        let (width, height, frames) = (64_u32, 32_u32, 124_u32);
-        let samples = 5 * AUDIO_SAMPLE_RATE as usize;
+    fn a_generated_video_is_muxed_at_the_rates_the_model_generates() {
+        let processor = processor(&[VideoTask::TextToVideoAudio], 5.0).unwrap();
         let decoded = Decoded {
-            width,
-            height,
-            frames,
-            rgb: vec![7; (width * height * frames * 3) as usize],
-            pcm: vec![1; samples * 4],
+            width: 64,
+            height: 32,
+            frames: 124,
+            samples: 5 * AUDIO_SAMPLE_RATE,
         };
-        let container = muxed(&decoded).unwrap();
-        assert_eq!(container.content_type, "video/mp4");
         assert_eq!(
-            String::from_utf8(container.bytes).unwrap(),
-            format!(
-                "mp4 [h264 64x32 124@24 {}] [aac {samples}@32000] 24/32000",
-                decoded.rgb.len()
-            )
+            processor.mux(&decoded).unwrap(),
+            Muxing {
+                content_type: "video/mp4".to_owned(),
+                frame_rate: 24,
+                sample_rate: 32_000,
+            }
         );
 
         let off_rule = Decoded {
             frames: 123,
-            rgb: vec![7; (width * height * 123 * 3) as usize],
-            ..decoded.clone()
-        };
-        let short_raster = Decoded {
-            rgb: vec![7; decoded.rgb.len() - 3],
-            ..decoded.clone()
-        };
-        let silent = Decoded {
-            pcm: Vec::new(),
-            ..decoded.clone()
-        };
-        let partial_sample = Decoded {
-            pcm: vec![1; 6],
             ..decoded
         };
-        for refused in [off_rule, short_raster, silent, partial_sample] {
-            assert!(muxed(&refused).is_err(), "{} frames muxed", refused.frames);
+        let silent = Decoded {
+            samples: 0,
+            ..decoded
+        };
+        for refused in [off_rule, silent] {
+            assert!(processor.mux(&refused).is_err(), "{refused:?} muxed");
         }
     }
 
