@@ -447,7 +447,9 @@ fn a_host_unit_is_split_into_the_pages_of_its_block() {
         encodings: None,
         parts: Vec::new(),
     };
-    tables.map(u32::MAX, RequestId(7), Some(&store), &stored).unwrap();
+    tables
+        .map(u32::MAX, RequestId(7), Some(&store), &stored)
+        .unwrap();
     let (queued, bytes) = tables.queued_copies().next().unwrap();
     assert_eq!(
         queued.pages,
@@ -492,5 +494,9 @@ fn a_host_unit_is_split_into_the_pages_of_its_block() {
         encodings: None,
         parts: Vec::new(),
     };
-    assert!(tables.map(u32::MAX, RequestId(9), Some(&store), &short).is_err());
+    assert!(
+        tables
+            .map(u32::MAX, RequestId(9), Some(&store), &short)
+            .is_err()
+    );
 }
