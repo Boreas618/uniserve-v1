@@ -205,26 +205,76 @@ impl ModelRunner {
         }
         Ok(records)
     }
+}
 
-    /// What the division sizes the media runner of a rank by, whose profile run measured
-    /// `measured` ([`crate::runner::media::MediaRunner::profile`]): its region, the captured
-    /// state and every slot's buffers at its start and one call's activations after them (the
-    /// profile measures a call from an empty region, as a serving call starts); the host values
-    /// one call copies; one slot's buffers; and the captured state.
-    pub(crate) fn media_peaks(
-        &self,
-        measured: crate::runner::media::Measured,
-    ) -> super::memory::Peaks {
-        let slots = u64::from(self.slots());
-        super::memory::Peaks {
-            graph: measured
-                .peak
-                .saturating_add(slots.saturating_mul(measured.buffers))
-                .saturating_add(measured.state),
-            shadow: 0,
-            inputs: measured.inputs,
-            buffers: measured.buffers,
-            state: measured.state,
-        }
+/// What the division sizes the media runner of a rank by, whose profile run measured `measured`
+/// ([`crate::runner::media::MediaRunner::profile`]): the part of its region no request slot
+/// adds to, the captured state and one call's activations (the profile measures a call from an
+/// empty region, as a serving call starts); the host values one call copies; one slot's buffers,
+/// which the division counts per slot ([`ModelRunner::slot_storage`]), so the slots it chooses
+/// are the ones whose buffers fit; and the captured state.
+pub(crate) fn media_peaks(measured: crate::runner::media::Measured) -> super::memory::Peaks {
+    super::memory::Peaks {
+        graph: measured.peak.saturating_add(measured.state),
+        shadow: 0,
+        inputs: measured.inputs,
+        buffers: measured.buffers,
+        state: measured.state,
+    }
+}
+
+/// The bytes of a media runner's region for `slots` request slots: what its profile states
+/// (`peaks.graph`, the captured state and one call's activations) and every slot's buffers,
+/// which lie at the region's start.
+pub(crate) fn media_region(peaks: &super::memory::Peaks, slots: u32) -> u64 {
+    peaks
+        .graph
+        .saturating_add(u64::from(slots).saturating_mul(peaks.buffers))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{media_peaks, media_region};
+    use crate::memory::division;
+    use crate::runner::media::Measured;
+
+    const GB: u64 = 1 << 30;
+
+    /// A media rank whose deployment states more running requests than its share holds the
+    /// buffers of serves the slots that fit: the region one call computes in and the captured
+    /// state are reserved whatever the slots, each slot adds its buffers, and the region made for
+    /// the chosen slots fits the share. A share that holds every stated slot keeps them all, and
+    /// one that cannot hold a single slot beside one call is refused, naming the bytes.
+    #[test]
+    fn a_media_rank_serves_the_slots_whose_buffers_fit_beside_one_call() {
+        // The base MiniMax-H3 at 8 s, four ranks: 2 GiB of one call's activations, 1 GiB of
+        // captured state, about 1 GiB of buffers a request, and 45 GiB of the quota left to the
+        // rank's media region and its slots once its weights are mapped.
+        let peaks = media_peaks(Measured {
+            peak: 2 * GB,
+            buffers: GB + GB / 25,
+            inputs: 22 << 20,
+            state: GB,
+        });
+        let left = 45 * GB;
+        let stated = 128;
+
+        let slots = |left: u64| {
+            let free = division::remainder(left, &[("graph pool", peaks.graph)], 0, &[])?;
+            division::request_slots::<crate::error::Error>(stated, free, |slots| {
+                Ok(u64::from(slots) * peaks.buffers)
+            })
+        };
+
+        let held = slots(left).unwrap();
+        assert!((1..stated).contains(&held), "{held} slots of {stated}");
+        assert!(media_region(&peaks, held) <= left);
+        assert!(media_region(&peaks, held + 1) > left);
+        assert!(media_region(&peaks, 1) >= 3 * GB + peaks.buffers);
+
+        assert_eq!(slots(200 * GB).unwrap(), stated);
+
+        let refused = slots(3 * GB + peaks.buffers / 2).unwrap_err().to_string();
+        assert!(refused.contains("holds no request slot"), "{refused}");
     }
 }

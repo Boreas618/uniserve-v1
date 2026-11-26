@@ -50,7 +50,8 @@ use super::model::ModelRunner;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Peaks {
     /// The runner's region of the graph pool: its input tensors and its forwards' peak
-    /// (`Graphs::peak`).
+    /// (`Graphs::peak`); for a media runner, one call's activations and its captured state, the
+    /// region every request slot's `buffers` are added to.
     pub(crate) graph: u64,
     /// The runner's shadow region (`Graphs::shadow_peak`). The scratch pages of its paired
     /// forwards lie beside it in the scratch pool, in the extents of the device's pools
@@ -60,8 +61,10 @@ pub(crate) struct Peaks {
     /// the host values one call copies to the device.
     pub(crate) inputs: u64,
     /// The bytes one request slot's buffers take, at the start of a media runner's region
-    /// (`crate::runner::media`): every slot's lie before the region its calls compute in. Zero
-    /// for a runner of no media call.
+    /// (`crate::runner::media`): every slot's lie before the region its calls compute in. They
+    /// are not in `graph`: the division counts them per slot ([`ModelRunner::slot_storage`]) and
+    /// the region is made for the slots it chose (`super::media::media_region`). Zero for a
+    /// runner of no media call.
     pub(crate) buffers: u64,
     /// The bytes of a media runner's captured state (`crate::runner::media::Captures`), which
     /// lies before every slot's buffers. Zero for a runner of no media call.
@@ -263,8 +266,9 @@ impl ModelRunner {
         slots: u32,
     ) -> Result<u64> {
         let runner = self.with_slots(slots);
-        // A media runner keeps no slot state of its own: a slot's request holds its buffers in
-        // the media region, which the division counts as the graph pool's region.
+        // A media runner keeps no slot state of its own: a slot's request holds its buffers at
+        // the start of the media region, before what its calls compute in, so every slot adds
+        // them to the region the graph pool makes (`super::media::media_region`).
         if !super::media::computes_tokens(model) {
             let fixed = runner
                 .cache_config(
@@ -274,7 +278,7 @@ impl ModelRunner {
                     StepCounts::default(),
                 )
                 .fixed_bytes();
-            return Ok(fixed);
+            return Ok(fixed.saturating_add(u64::from(slots).saturating_mul(self.request_buffers)));
         }
         let config = runner.causal_config(model)?;
         let step = StepRunner::step_counts(&config, !layout.fields.is_empty());

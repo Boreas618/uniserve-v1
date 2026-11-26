@@ -29,6 +29,12 @@ pub(crate) struct ModelRunner {
     /// The request slots this rank holds: the deployment's `max_running_requests`, or the fewer
     /// the division of its GPU's share decides ([`ModelRunner::with_slots`]).
     pub(super) slots: u32,
+    /// The device bytes one request slot's buffers take in a media runner's region, as its
+    /// profile measured them (`crate::runner::media::Measured::buffers`): a slot's storage beside
+    /// the rank's pools, which the division counts per slot ([`ModelRunner::slot_storage`]).
+    /// Zero for a rank of token steps, and for a media rank until its profile ran
+    /// ([`ModelRunner::with_request_buffers`]).
+    pub(super) request_buffers: u64,
     /// The buckets every device of this rank captures: the build config's sizes within the
     /// batch bound, with a speculating deployment's verification and drafter buckets. The bound is
     /// the deployment's running requests whatever slots the division decides: the scheduling
@@ -177,6 +183,15 @@ impl ModelRunner {
     pub(crate) fn with_slots(&self, slots: u32) -> Self {
         Self {
             slots,
+            ..self.clone()
+        }
+    }
+
+    /// This rank, whose request slots each hold `bytes` of buffers in its media region, as its
+    /// media profile measured them: what the division counts per slot.
+    pub(crate) fn with_request_buffers(&self, bytes: u64) -> Self {
+        Self {
+            request_buffers: bytes,
             ..self.clone()
         }
     }
