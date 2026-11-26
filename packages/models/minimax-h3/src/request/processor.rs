@@ -1104,8 +1104,21 @@ impl Processor for H3Processor {
             f64::from(config.schedule.shifts.0),
             f64::from(config.schedule.shifts.1),
         );
+        // Each network the checkpoint presents serves its own tasks: the base network
+        // text-to-video and keyframes, the reference-conditioned one references. A student
+        // presents the one network it distils; a release presents both.
+        let networks = crate::config::networks(checkpoint)?;
+        let tasks: Vec<VideoTask> = VideoTask::ALL
+            .into_iter()
+            .filter(|task| {
+                networks.iter().any(|network| match task {
+                    VideoTask::ReferenceToVideoAudio => *network == "transformer_ref",
+                    _ => *network == "transformer",
+                })
+            })
+            .collect();
         let denoiser = DenoiserInfo {
-            tasks: VideoTask::ALL.to_vec(),
+            tasks,
             schedule_points: config.schedule.num_steps() as u32 + 1,
             video_shift,
             audio_shift,
