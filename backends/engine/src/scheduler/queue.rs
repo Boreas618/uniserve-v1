@@ -185,7 +185,14 @@ impl Pair {
             self.owners.remove(owner);
             self.unmapped.remove(owner);
         }
-        if matches!(request, runtime::Request::Evict { .. }) && !self.stamping.is_empty() {
+        // An eviction or an arena's resize reaches the pool after the releases and detaches
+        // submitted before it: a block or a page they give up is not still held when it is
+        // taken.
+        if matches!(
+            request,
+            runtime::Request::Evict { .. } | runtime::Request::Resize { .. }
+        ) && !self.stamping.is_empty()
+        {
             let waits = self.stamping.keys().copied().collect();
             self.behind_stamps.push((waits, request));
             return;

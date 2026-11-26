@@ -1410,11 +1410,10 @@ impl Scheduler {
         }) {
             block.4 = Some(identity);
         }
-        // The maps that waited for this block's commit are pinned now, and a migration that
-        // waited for its owner's commits leaves; then every `Publish` whose commits are all
-        // answered learns its blocks' identities.
+        // The maps that waited for this block's commit are pinned now; every `Publish` whose
+        // commits are all answered learns its blocks' identities; then a migration that waited
+        // for its owner's commits leaves.
         self.pin_committed();
-        self.send_migrations();
         while let Some(position) = self
             .publishing
             .iter()
@@ -1429,6 +1428,9 @@ impl Scheduler {
             self.take(waiting.publish.learned(ids));
             self.perform();
         }
+        // The terminals that waited for these commits leave once the machine knows the blocks'
+        // identities: a shrinking drain answered then reclaims every block it published.
+        self.send_migrations();
     }
 
     /// `Map`: a `Pin` of each run of consecutive shared blocks of a context; a map of a commit
@@ -2584,7 +2586,12 @@ impl Scheduler {
                         owners.get(&owner).copied()
                     })
             }
-            Completion::Freed { pages } => self.allocator.freed(&pages),
+            Completion::Freed { pages } => {
+                let answers = self.allocator.freed(&pages);
+                // A shrinking drain gives back what the freed places leave unheld.
+                self.give_back();
+                answers
+            }
             Completion::Move { page, to, .. } => {
                 self.allocator.moving(&page, &to);
                 Ok(Vec::new())
