@@ -165,6 +165,16 @@ impl Allocator {
         }
     }
 
+    /// The end of the last place held in `arena`, and the largest place held there: what a
+    /// shrink of the arena must keep, and the bytes one more page of it takes.
+    pub(super) fn reach(&self, arena: u32) -> (u64, u64) {
+        let places = lock(&self.host.0);
+        let held = places.held.range((arena, 0)..=(arena, u64::MAX));
+        held.fold((0, 0), |(end, page), (&(_, offset), &bytes)| {
+            (end.max(offset.saturating_add(bytes)), page.max(bytes))
+        })
+    }
+
     /// The bytes held in `arena` and the arena's bytes.
     pub(super) fn usage(&self, arena: u32) -> (u64, u64) {
         let places = lock(&self.host.0);

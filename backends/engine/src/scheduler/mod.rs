@@ -93,6 +93,8 @@ struct Drain {
     shrink: bool,
     /// The arenas whose shrink the pool has not answered; `None` before the shrink began.
     shrinking: Option<Vec<u32>>,
+    /// The arenas a give-back is resizing while requests still run ([`Scheduler::give_back`]).
+    giving: Vec<u32>,
 }
 
 /// The scheduler state for one data-parallel rank.
@@ -710,11 +712,13 @@ impl Scheduler {
                     cause,
                     shrink,
                     shrinking: None,
+                    giving: Vec::new(),
                 });
                 self.end_waiting(cause);
                 let deadline = deadline.map(registry::clock::at);
                 self.take(Input::Drain { deadline });
                 self.perform();
+                self.give_back();
                 self.respond_to_drain();
             }
             Message::Prepare(reply) => {
@@ -1023,6 +1027,77 @@ impl Scheduler {
         }
     }
 
+    /// Gives the context arenas' memory back while a drain to an epoch of another layout
+    /// (`shrink`) waits for its requests to end, one finished request at a time: the cached
+    /// blocks no request holds are evicted (`flush`), and each arena is asked to keep only the
+    /// bytes its places reach and the pages its running requests may still take, each block of
+    /// their remaining positions in each of the arena's classes. Called as the drain begins and
+    /// as the pool frees places; an arena with a resize under way is asked again once answered.
+    /// The final shrink to nothing, once no request remains, is [`Scheduler::respond_to_drain`]'s.
+    pub(super) fn give_back(&mut self) {
+        let Some(drain) = self.draining.as_ref().filter(|drain| drain.shrink) else {
+            return;
+        };
+        if drain.shrinking.is_some() {
+            return;
+        }
+        let busy = drain.giving.clone();
+        self.flush();
+        let block = self.block_size.max(1);
+        // The positions each running request may still take, as blocks of its classes.
+        let remaining: usize = self
+            .cache
+            .iter()
+            .filter(|(_, entry)| !entry.ended)
+            .map(|(id, entry)| {
+                let total = entry
+                    .prompt
+                    .len()
+                    .saturating_add(entry.input.max_und_tokens);
+                let computed = self.serving.view(id.0).map_or(0, |view| view.computed);
+                total.saturating_sub(computed).div_ceil(block)
+            })
+            .sum();
+        for arena in self.context_arenas() {
+            if busy.contains(&arena) {
+                continue;
+            }
+            let part = self.part_bytes.get(&arena).copied().unwrap_or(0);
+            if part == 0 {
+                continue;
+            }
+            // The classes of the scheduler's groups whose pages lie in the arena.
+            let mut classes: u64 = 0;
+            for group in &self.groups {
+                for &class in &self.contexts {
+                    if group
+                        .regions(class)
+                        .iter()
+                        .any(|region| self.arena(*region) == arena)
+                    {
+                        classes += 1;
+                    }
+                }
+            }
+            let (held, bytes) = self.allocator.usage(arena);
+            let (reach, page) = self.allocator.reach(arena);
+            let future = (remaining as u64)
+                .saturating_mul(classes)
+                .saturating_mul(page);
+            let keep = reach.max(held.saturating_add(future));
+            let target = keep.div_ceil(part).saturating_mul(part);
+            if target < bytes {
+                if let Some(drain) = self.draining.as_mut() {
+                    drain.giving.push(arena);
+                }
+                self.pair.submit(runtime::Request::Resize {
+                    arena,
+                    bytes: target,
+                });
+            }
+        }
+    }
+
     /// The arenas the scheduler's groups take context pages from, by number, each once.
     fn context_arenas(&self) -> Vec<u32> {
         let mut arenas: Vec<u32> = Vec::new();
@@ -1125,18 +1200,39 @@ impl Scheduler {
         self.resizing.push((arena, reply));
     }
 
-    /// The reply owed to the first `Resize` of `arena`: the units its `bytes` hold.
+    /// The reply owed to the first `Resize` of `arena`: the units its `bytes` hold. A shrinking
+    /// drain's resize is reported as `Output::Shrunk` with the units the arena reached, so the
+    /// engine withdraws the segments past them as the drain gives memory back.
     fn resized(&mut self, arena: u32, bytes: u64) {
-        // A drain's shrink of the arena is answered.
-        if let Some(pending) = self
-            .draining
-            .as_mut()
-            .and_then(|drain| drain.shrinking.as_mut())
-            && let Some(position) = pending.iter().position(|known| *known == arena)
-        {
-            pending.remove(position);
-            self.respond_to_drain();
-            return;
+        let part = self.part_bytes.get(&arena).copied().unwrap_or(0).max(1);
+        let units = u32::try_from(bytes / part).unwrap_or(u32::MAX);
+        if let Some(drain) = self.draining.as_mut().filter(|drain| drain.shrink) {
+            let given = drain.giving.iter().position(|known| *known == arena);
+            let shrunk = drain
+                .shrinking
+                .as_ref()
+                .and_then(|pending| pending.iter().position(|known| *known == arena));
+            // The pool answers an arena's resizes in the order they were taken: a give-back
+            // submitted before the final shrink is answered first.
+            if given.is_some() || shrunk.is_some() {
+                match (given, shrunk) {
+                    (Some(position), _) => {
+                        drain.giving.remove(position);
+                    }
+                    (None, Some(position)) => {
+                        if let Some(pending) = drain.shrinking.as_mut() {
+                            pending.remove(position);
+                        }
+                    }
+                    (None, None) => {}
+                }
+                if let Ok(region) = u8::try_from(arena) {
+                    self.emit(Output::Shrunk(region, units));
+                }
+                self.give_back();
+                self.respond_to_drain();
+                return;
+            }
         }
         let Some(position) = self.resizing.iter().position(|(known, _)| *known == arena) else {
             return;
