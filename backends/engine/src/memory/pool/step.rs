@@ -224,7 +224,7 @@ mod tests {
     use tensor::DType;
 
     use super::*;
-    use crate::memory::context::{AttentionPlanes, ContextLayout, StateField};
+    use crate::memory::context::{ContextLayout, StateField};
 
     fn layout() -> CacheLayout {
         let field = |name: &str, dims: &[usize]| StateField {
@@ -236,12 +236,7 @@ mod tests {
             ContextLayout::appended_planes(
                 "kv",
                 (0, 0),
-                AttentionPlanes {
-                    layers: 2,
-                    kv_heads: 1,
-                    head_dim: 64,
-                    index_keys: None,
-                },
+                2,
                 vec![field("keys", &[1, 64]), field("values", &[1, 64])],
             ),
             ContextLayout::overwritten(

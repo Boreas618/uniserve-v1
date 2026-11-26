@@ -120,21 +120,15 @@ impl Tiny {
 /// An appended context the test model attends over none of: one layer of one head of 8 F32
 /// elements, over an arena of no device.
 fn unread() -> Blocks {
-    use engine::memory::context::{AttentionPlanes, ContextLayout, StateField};
+    use engine::memory::context::{ContextLayout, StateField};
 
     let field = |name: &str| StateField {
         name: name.to_owned(),
         dtype: DType::F32,
         dims: vec![1, 8],
     };
-    let planes = AttentionPlanes {
-        layers: 1,
-        kv_heads: 1,
-        head_dim: 8,
-        index_keys: None,
-    };
     let keys =
-        ContextLayout::appended_planes("kv", (0, 0), planes, vec![field("keys"), field("values")]);
+        ContextLayout::appended_planes("kv", (0, 0), 1, vec![field("keys"), field("values")]);
     let arena =
         engine::memory::pool::meta_arena(&[keys], (16, DType::F32), (1, 1), Default::default())
             .expect("an arena of no device");

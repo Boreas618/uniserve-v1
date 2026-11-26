@@ -1784,16 +1784,10 @@ mod tests {
             dtype: DType::BF16,
             dims: vec![1, 8],
         };
-        let planes = crate::memory::context::AttentionPlanes {
-            layers: 1,
-            kv_heads: 1,
-            head_dim: 8,
-            index_keys: None,
-        };
         let keys = crate::memory::context::ContextLayout::appended_planes(
             "kv",
             (0, 0),
-            planes,
+            1,
             vec![field("keys"), field("values")],
         );
         let arena = crate::memory::pool::meta_arena(

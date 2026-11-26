@@ -51,7 +51,7 @@ use registry::{
 use service::lock;
 use tensor::{DType, Tensor};
 
-use crate::memory::context::{self, AttentionPlanes, ContextLayout, IndexKeys, StateField};
+use crate::memory::context::{self, ContextLayout, StateField};
 use crate::memory::pool::Blocks;
 use crate::memory::pool::View;
 use crate::runner::model::Sampling;
@@ -607,7 +607,7 @@ pub(crate) fn load_with_format(
         .map(|layout| {
             let kind = if layout.decl.by_content {
                 BackingKind::Content
-            } else if layout.planes.is_some() {
+            } else if layout.is_paged() {
                 BackingKind::Pages
             } else if !layout.fields.is_empty() {
                 BackingKind::State
@@ -872,62 +872,38 @@ fn layout(
     Ok(layouts)
 }
 
-/// The attention planes of the appended context `name`, from the fields the model declared for
-/// each of its layers: its first two fields, one entry of `[kv_heads, head_dim]` of one element
-/// type at every position, are the keys and values its attention reads, and a third, one entry
-/// of `[width]` every `ratio` positions, its index keys. The arena lays every field out by its
-/// declaration alone (`crate::memory::pool::layout`); these are the facts the attention kernels'
-/// workspace and the cache's report state.
-fn pages(name: &str, context: &Context) -> nn::Result<AttentionPlanes> {
-    let (fields, strides) = (context.fields(), context.strides());
+/// The layers of the appended context `name` the arena keeps in pages, as the model declared
+/// them, each keeping the context's fields (`Context::append`). The arena lays every field out by
+/// its declaration alone, whatever their number, shapes and element types
+/// (`crate::memory::pool::layout`), and a kernel borrows each by its name
+/// (`evoserve::context::pages`), so the base reads no role into a field: an attention layer's
+/// keys and values, an indexer's keys and a model's own encoded planes are all fields of a page.
+/// What no page can keep is refused: a context of no layer or no field, or a field whose entry
+/// holds no element.
+fn pages(name: &str, context: &Context) -> nn::Result<u32> {
+    let fields = context.fields();
     let refuse = |reason: String| {
         refused(format!(
-            "its appended context `{name}` declares {fields:?} every {strides:?} positions: \
-             {reason}"
+            "its appended context `{name}` declares {} layers of {fields:?}: {reason}",
+            context.layers()
         ))
     };
-    let (planes, index) = match fields {
-        [key, value] => ([key, value], None),
-        [key, value, index] => ([key, value], Some((index, strides[2]))),
-        _ => {
-            return Err(refuse(
-                "the pool keeps two planes and at most one field of index keys".to_owned(),
-            ));
-        }
-    };
-    let [(_, key_dtype, key), (_, value_dtype, value)] = planes;
-    let &[kv_heads, head_dim] = key.as_slice() else {
-        return Err(refuse("a plane's entry is [kv_heads, head_dim]".to_owned()));
-    };
-    if value != key || value_dtype != key_dtype || strides[..2] != [1, 1] {
+    if context.layers() == 0 || fields.is_empty() {
         return Err(refuse(
-            "the two planes keep an entry of one shape and type at every position".to_owned(),
+            "a context of pages keeps a layer of fields".to_owned(),
         ));
     }
-    if context.layers() == 0 || kv_heads == 0 || head_dim == 0 {
-        return Err(refuse(
-            "a context of pages keeps a layer of heads".to_owned(),
-        ));
+    if let Some((field, ..)) = fields
+        .iter()
+        .find(|(_, _, dims)| dims.iter().product::<usize>() == 0)
+    {
+        return Err(refuse(format!(
+            "its field `{field}` keeps no element at a position"
+        )));
     }
-    let index_keys = match index {
-        None => None,
-        Some(((_, _, dims), ratio)) => {
-            let &[width] = dims.as_slice() else {
-                return Err(refuse("an index key's entry is [width]".to_owned()));
-            };
-            Some(IndexKeys {
-                width: width as u32,
-                ratio: ratio as u32,
-            })
-        }
-    };
 
-    Ok(AttentionPlanes {
-        layers: context.layers() as u32,
-        kv_heads: kv_heads as u32,
-        head_dim: head_dim as u32,
-        index_keys,
-    })
+    u32::try_from(context.layers())
+        .map_err(|_| refuse("it states more layers than a u32 counts".to_owned()))
 }
 
 /// The layers an overwritten context `name` is laid out as: the fields the model declared for
@@ -1496,7 +1472,7 @@ impl PackageModel {
                     };
                     contexts.push((name.clone(), lent.0, lent.1));
                     continue;
-                } else if ctx.planes.is_some() {
+                } else if ctx.is_paged() {
                     let blocks = pages.get(page_index).ok_or_else(|| {
                         refused(format!(
                             "its appended context `{name}` needs cache group {page_index}, and \
@@ -1815,11 +1791,8 @@ mod tests {
         let [kv, gdn] = &backings[..] else {
             panic!("{backings:?}");
         };
-        let planes = kv.planes.expect("kv attention planes");
-        assert_eq!(
-            (planes.layers, planes.kv_heads, planes.head_dim),
-            (4, 8, 128)
-        );
+        assert!(kv.is_paged());
+        assert_eq!(kv.layers(), 4);
         assert!(gdn.is_overwrite());
         assert_eq!(gdn.fields.len(), 3);
         for fields in &gdn.fields {
@@ -1865,9 +1838,9 @@ mod tests {
         let lent = paged(&["kv", "mtp"]);
         let backings = layout(&lent, &BTreeMap::new(), &contexts).unwrap();
 
-        assert_eq!(backings[0].planes.unwrap().layers, 4);
+        assert!(backings[0].is_paged() && backings[2].is_paged());
+        assert_eq!((backings[0].layers(), backings[2].layers()), (4, 1));
         assert!(backings[1].is_overwrite());
-        assert_eq!(backings[2].planes.unwrap().layers, 1);
     }
 
     /// A drafter's cache (an appended context whose entries depend on the input after their
@@ -1884,7 +1857,8 @@ mod tests {
         let undrafted = layout(&paged(&["kv"]), &BTreeMap::new(), &contexts).unwrap();
         let drafted = layout(&paged(&["kv", "mtp"]), &BTreeMap::new(), &contexts).unwrap();
 
-        assert_eq!(undrafted[2].planes.unwrap().layers, 1);
+        assert!(undrafted[2].is_paged());
+        assert_eq!(undrafted[2].layers(), 1);
         assert_eq!(undrafted, drafted);
     }
 
@@ -1899,15 +1873,16 @@ mod tests {
         ]);
         let backings = layout(&paged(&["kv"]), &BTreeMap::new(), &contexts).unwrap();
 
-        assert!(backings[0].planes.is_some());
+        assert!(backings[0].is_paged());
         assert_eq!(backings[1].name, "image");
         assert!(backings[1].is_content());
     }
 
-    /// Pages are laid out from the declared fields: two planes of one entry a position and at
-    /// most one field of index keys, one entry every `ratio` positions. Other declarations, and
-    /// empty content contexts, are refused; sliding windows and several appended and content
-    /// contexts are laid out.
+    /// Pages are laid out from the declared fields, whatever their number, shapes and types: an
+    /// indexer's keys every `ratio` positions beside the keys and values, or one layer of a
+    /// model's own encoded planes beside the marks of its positions. A context of no field or of
+    /// an empty entry, and an empty content context, are refused; sliding windows and several
+    /// appended and content contexts are laid out.
     #[test]
     fn pages_are_laid_out_from_the_declared_fields_and_refuse_what_the_pool_cannot_keep() {
         let refused = |contexts: Vec<(&str, Context)>| match layout(
@@ -1918,17 +1893,38 @@ mod tests {
             Ok(_) => panic!("the declaration was laid out"),
             Err(error) => error.to_string(),
         };
+        let laid = |context: Context| {
+            let mut backings = layout(
+                &paged(&["kv"]),
+                &BTreeMap::new(),
+                &named(vec![("kv", context)]),
+            )
+            .unwrap();
+            backings.remove(0)
+        };
+        let declared = |layout: &ContextLayout| -> Vec<Vec<(String, DType, Vec<usize>)>> {
+            layout
+                .fields
+                .iter()
+                .map(|fields| {
+                    fields
+                        .iter()
+                        .map(|field| (field.name.clone(), field.dtype, field.dims.clone()))
+                        .collect()
+                })
+                .collect()
+        };
 
-        // Planes of two shapes, and a single field, are no pages of the pool.
-        let skewed = Context::append(
+        // A layer of no field, and a field of no element, are no page of the pool.
+        assert!(refused(vec![("kv", Context::append(2, &[]))]).contains("a layer of fields"));
+        let empty = Context::append(
             2,
             &[
                 ("key", Element::Bf16, &[8, 128]),
-                ("value", Element::Bf16, &[8, 64]),
+                ("value", Element::Bf16, &[8, 0]),
             ],
         );
-        assert!(refused(vec![("kv", skewed)]).contains("one shape and type"));
-        assert!(refused(vec![("kv", rows_of(WIDTH))]).contains("two planes"));
+        assert!(refused(vec![("kv", empty)]).contains("`value` keeps no element"));
         assert!(
             refused(vec![
                 ("kv", attention(4, 8)),
@@ -1938,32 +1934,50 @@ mod tests {
         );
 
         // An indexer's keys, one of 64 elements every four positions, beside the planes.
-        let indexed = Context::append(
-            4,
-            &[
-                ("key", Element::Bf16, &[8, 128]),
-                ("value", Element::Bf16, &[8, 128]),
-                ("index_keys", Element::Bf16, &[64]),
-            ],
-        )
-        .every("index_keys", 4);
-        let backings = layout(
-            &paged(&["kv"]),
-            &BTreeMap::new(),
-            &named(vec![("kv", indexed)]),
-        )
-        .unwrap();
-        let planes = backings[0].planes.expect("the indexed planes");
+        let indexed = laid(
+            Context::append(
+                4,
+                &[
+                    ("key", Element::Bf16, &[8, 128]),
+                    ("value", Element::Bf16, &[8, 128]),
+                    ("index_keys", Element::Bf16, &[64]),
+                ],
+            )
+            .every("index_keys", 4),
+        );
+        assert!(indexed.is_paged());
+        assert_eq!(indexed.layers(), 4);
+        assert_eq!(indexed.strides, [1, 1, 4]);
         assert_eq!(
-            planes.index_keys,
-            Some(IndexKeys {
-                width: 64,
-                ratio: 4
-            })
+            indexed.decl.bytes_per_position,
+            4 * (2 * 8 * 128 * 2 + 64 * 2 / 4)
+        );
+
+        // One layer of a position's marks and sixteen encoded planes of 1216 elements, every
+        // field of which a page of the layer keeps, in the declared order.
+        let mut fields = vec![
+            ("key".to_owned(), Element::Bf16, vec![1, 16]),
+            ("value".to_owned(), Element::Bf16, vec![1, 16]),
+        ];
+        fields.extend((0..16).map(|plane| (format!("plane{plane}"), Element::Bf16, vec![1216])));
+        let borrowed: Vec<(&str, Element, &[usize])> = fields
+            .iter()
+            .map(|(name, dtype, dims)| (name.as_str(), *dtype, dims.as_slice()))
+            .collect();
+        let planes = laid(Context::append(1, &borrowed));
+        assert!(planes.is_paged());
+        assert_eq!(planes.layers(), 1);
+        assert_eq!(planes.strides, [1; 18]);
+        assert_eq!(
+            declared(&planes),
+            [fields
+                .iter()
+                .map(|(name, _, dims)| (name.clone(), DType::BF16, dims.clone()))
+                .collect::<Vec<_>>()]
         );
         assert_eq!(
-            backings[0].decl.bytes_per_position,
-            4 * (2 * 8 * 128 * 2 + 64 * 2 / 4)
+            planes.decl.bytes_per_position,
+            (2 * 16 + 16 * 1216) as u64 * 2
         );
 
         // Sliding window, several appended contexts and several content contexts.

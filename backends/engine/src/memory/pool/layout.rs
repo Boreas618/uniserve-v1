@@ -216,7 +216,7 @@ impl CacheLayout {
                 };
                 fields.extend(overwritten.pages().cloned());
                 Class::Overwritten(overwritten)
-            } else if context.planes.is_some() {
+            } else if context.is_paged() {
                 Class::Appended(appended(context, positions, stored)?)
             } else {
                 continue;
@@ -521,7 +521,6 @@ fn appended(context: &ContextLayout, positions: u32, stored: DType) -> Result<Ap
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::context::AttentionPlanes;
 
     fn field(name: &str, dtype: DType, dims: &[usize]) -> StateField {
         StateField {
@@ -536,17 +535,7 @@ mod tests {
             field("keys", DType::BF16, &[heads, dim]),
             field("values", DType::BF16, &[heads, dim]),
         ];
-        ContextLayout::appended_planes(
-            "kv",
-            (0, 0),
-            AttentionPlanes {
-                layers,
-                kv_heads: heads as u32,
-                head_dim: dim as u32,
-                index_keys: None,
-            },
-            fields,
-        )
+        ContextLayout::appended_planes("kv", (0, 0), layers, fields)
     }
 
     /// Qwen3.6's attention context at one rank: 64 positions of two heads of 256 keep 64 KiB of

@@ -518,7 +518,7 @@ fn write_device(address: u64, bytes: &[u8], stream: &platform::Stream) {
 #[test]
 #[ignore = "requires a GPU"]
 fn two_epochs_of_one_region_address_the_same_pages() {
-    use engine::memory::context::{AttentionPlanes, ContextLayout, StateField};
+    use engine::memory::context::{ContextLayout, StateField};
 
     let device = DeviceId(0);
     let stream = platform::Stream::new(device).unwrap();
@@ -544,14 +544,8 @@ fn two_epochs_of_one_region_address_the_same_pages() {
         dtype: DType::BF16,
         dims: vec![2, 256],
     };
-    let planes = AttentionPlanes {
-        layers: 2,
-        kv_heads: 2,
-        head_dim: 256,
-        index_keys: None,
-    };
     let keys =
-        ContextLayout::appended_planes("kv", (0, 0), planes, vec![field("keys"), field("values")]);
+        ContextLayout::appended_planes("kv", (0, 0), 2, vec![field("keys"), field("values")]);
     let layout = Arc::new(CacheLayout::new(&[keys], 64, DType::BF16).unwrap());
     let granularity = platform::DeviceAllocation::granularity(device).unwrap() as u64;
     let units = 8;
@@ -636,7 +630,7 @@ fn two_epochs_of_one_region_address_the_same_pages() {
 #[test]
 #[ignore = "requires a GPU"]
 fn a_tables_write_resets_the_flags_of_the_placed_pages_alone() {
-    use engine::memory::context::{AttentionPlanes, ContextLayout, StateField};
+    use engine::memory::context::{ContextLayout, StateField};
 
     let device = DeviceId(0);
     let stream = platform::Stream::new(device).unwrap();
@@ -650,14 +644,8 @@ fn a_tables_write_resets_the_flags_of_the_placed_pages_alone() {
         dtype: DType::BF16,
         dims: vec![2, 256],
     };
-    let planes = AttentionPlanes {
-        layers: 2,
-        kv_heads: 2,
-        head_dim: 256,
-        index_keys: None,
-    };
     let keys =
-        ContextLayout::appended_planes("kv", (0, 0), planes, vec![field("keys"), field("values")]);
+        ContextLayout::appended_planes("kv", (0, 0), 2, vec![field("keys"), field("values")]);
     let layout = Arc::new(CacheLayout::new(&[keys], 64, DType::BF16).unwrap());
     let granularity = platform::DeviceAllocation::granularity(device).unwrap() as u64;
     let units = 8;

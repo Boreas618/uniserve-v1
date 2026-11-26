@@ -1660,8 +1660,8 @@ pub(super) fn refuse_drawn_rows(
     Ok(())
 }
 
-/// Refuses a cache that is not `model`'s layers over `config`'s page size and slots: all appended
-/// attention contexts the model declares of its attention layers' keys and values.
+/// Refuses a cache that is not `model`'s layers over `config`'s page size and slots: the layers of
+/// every appended context the model declares that the arena keeps in pages.
 pub(super) fn check_cache(
     model: &crate::package::PackageModel,
     config: &StepConfig,
@@ -1669,7 +1669,7 @@ pub(super) fn check_cache(
 ) -> Result<()> {
     let declared: u32 = context::all_pages(&model.contexts())
         .into_iter()
-        .map(|(_, (layers, ..))| layers)
+        .map(|(_, layers)| layers)
         .sum();
 
     let layers: usize = cache.iter().map(Blocks::layers).sum();

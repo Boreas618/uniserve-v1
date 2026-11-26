@@ -467,7 +467,7 @@ fn indices(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::context::{AttentionPlanes, ContextLayout, StateField};
+    use crate::memory::context::{ContextLayout, StateField};
 
     /// A model of two attention layers of one 64-wide head and one recurrent layer of a
     /// convolution window, in blocks of 16 positions: class 0 its keys and values, 4 KiB a page
@@ -480,17 +480,7 @@ mod tests {
         };
         let keys = vec![field("keys", &[1, 64]), field("values", &[1, 64])];
         let contexts = [
-            ContextLayout::appended_planes(
-                "kv",
-                (0, 0),
-                AttentionPlanes {
-                    layers: 2,
-                    kv_heads: 1,
-                    head_dim: 64,
-                    index_keys: None,
-                },
-                keys,
-            ),
+            ContextLayout::appended_planes("kv", (0, 0), 2, keys),
             ContextLayout::overwritten("conv", 0, vec![vec![field("window", &[2, 128])]]),
         ];
         CacheLayout::new(&contexts, 16, DType::BF16).unwrap()

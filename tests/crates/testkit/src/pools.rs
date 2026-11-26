@@ -142,7 +142,7 @@ pub fn launch(name: &str, schedulers: usize) -> EngineArgs {
 /// [`BLOCK_TOKENS`]-token blocks over one layer of one head of 64 BF16 elements. Its sizes are an
 /// accounting figure: no rank holds the memory.
 pub fn cache() -> CacheLayout {
-    use engine::memory::context::{AttentionPlanes, ContextLayout, StateField};
+    use engine::memory::context::{ContextLayout, StateField};
 
     let bf16 = ops::abi::from_wire(PrefixCacheDtype::BFloat16.dtype());
     let field = |name: &str| StateField {
@@ -150,14 +150,8 @@ pub fn cache() -> CacheLayout {
         dtype: bf16,
         dims: vec![1, 64],
     };
-    let planes = AttentionPlanes {
-        layers: 1,
-        kv_heads: 1,
-        head_dim: 64,
-        index_keys: None,
-    };
     let keys =
-        ContextLayout::appended_planes("kv", (0, 0), planes, vec![field("keys"), field("values")]);
+        ContextLayout::appended_planes("kv", (0, 0), 1, vec![field("keys"), field("values")]);
     #[expect(clippy::expect_used, reason = "a fixture's one context lays out")]
     CacheLayout::new(&[keys], BLOCK_TOKENS, bf16).expect("the fixture's arena")
 }
