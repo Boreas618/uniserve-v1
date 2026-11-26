@@ -176,7 +176,7 @@ type Model = Arc<crate::package::PackageModel>;
 /// root crate `tests/deployments/<root>` registers, built for wasm32, or for no root the base's
 /// built-in package.
 fn loaded(release: Release, root: Option<&str>, split: &TextSplit) -> nn::Result<Model> {
-    let checkpoint = release.checkpoint();
+    let checkpoint = Arc::new(release.checkpoint());
     let store = MetaWeights::new();
 
     let module = root.map(|root| {

@@ -25,7 +25,7 @@ use crate::error::{Error, Result};
 /// The index states each component's layout, not which directory holds it: a modular index's
 /// `pretrained_model_name_or_path` is its exporter's free text, and the released exports name the
 /// base release there for components they hold themselves. Which source holds each component is
-/// the model family's statement, read from the pipeline's manifests ([`Checkpoint::compose`]).
+/// decided by what each source holds ([`PipelineIndex::open`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PipelineIndex {
     /// The file the index was read from, which refusals name.
@@ -129,29 +129,48 @@ impl PipelineIndex {
         self.components.contains_key(name)
     }
 
-    /// The pipeline at `source` composed of every component the index declares that `source`
-    /// holds, each from `source` itself: a stage when its directory holds a shard set of its
-    /// library ([`PipelineIndex::stage`]), a directory of configuration otherwise
-    /// ([`PipelineIndex::directory`]). A declared component `source` does not hold (an export's
-    /// index declares every component of its pipeline class, such as a network it was not
-    /// distilled from) is not part of the pipeline, and a read of it is refused by its name.
+    /// The pipeline at `source`, and of the base release `base` it continues when it is an
+    /// export that omits some of its components, composed of every component the index declares
+    /// that either holds ([`Checkpoint::compose`]), its statements read from `source`'s root:
+    ///
+    /// - a stage from the first of `source` and `base` whose directory of the component holds a
+    ///   shard set of its library ([`PipelineIndex::stage`]): an export's own network, and the
+    ///   base's encoders and decoders, whatever stray configuration the export keeps of them;
+    /// - otherwise a directory of configuration from the first of them that holds the directory
+    ///   ([`PipelineIndex::directory`]): an export's own schedulers, and the base's tokenizer and
+    ///   processor.
+    ///
+    /// A declared component neither holds (an export's index declares every component of its
+    /// pipeline class, such as a network it was not distilled from) is not part of the
+    /// pipeline, and a read of it is refused by its name.
     ///
     /// # Errors
     ///
     /// A stage whose shards do not parse, or a pipeline of no stage.
-    pub fn open(&self, source: &Source) -> Result<Checkpoint> {
+    pub fn open(&self, source: &Source, base: Option<&Source>) -> Result<Checkpoint> {
+        let sources: Vec<&Source> = std::iter::once(source).chain(base).collect();
         let mut stages = BTreeMap::new();
         let mut directories = BTreeMap::new();
         for (name, component) in &self.components {
-            let Ok(directory) = self.directory(name, source) else {
-                continue;
-            };
-            let stored = Library::named(&component.library)
-                .is_some_and(|library| library.declares_shards(directory.directory()));
-            if stored {
-                stages.insert(name.clone(), self.stage(name, source)?);
-            } else {
-                directories.insert(name.clone(), directory);
+            let held: Vec<(&Source, Source)> = sources
+                .iter()
+                .filter_map(|from| Some((*from, self.directory(name, from).ok()?)))
+                .collect();
+            let library = Library::named(&component.library);
+            let stored = held
+                .iter()
+                .find(|(_, directory)| {
+                    library.is_some_and(|library| library.declares_shards(directory.directory()))
+                })
+                .map(|(from, _)| *from);
+            match (stored, held.into_iter().next()) {
+                (Some(from), _) => {
+                    stages.insert(name.clone(), self.stage(name, from)?);
+                }
+                (None, Some((_, directory))) => {
+                    directories.insert(name.clone(), directory);
+                }
+                (None, None) => {}
             }
         }
         Checkpoint::compose(source.clone(), stages, directories)

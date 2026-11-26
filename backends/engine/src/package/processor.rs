@@ -79,6 +79,9 @@ impl Modules {
 /// The processors of one checkpoint, by the generation whose modules register them.
 pub(crate) struct Processors {
     checkpoint: PathBuf,
+    /// The snapshot of the base release the checkpoint continues, whose components (its
+    /// tokenizer, its processor) it omits; `None` for a checkpoint that holds every component.
+    base: Option<PathBuf>,
     /// The architecture the checkpoint declares, `None` for one that declares none.
     architecture: Option<String>,
     /// The open pools, the most recently used first.
@@ -90,9 +93,10 @@ impl Processors {
     /// arrive. Each instance is lent the engine's media backend ([`HostMedia`]) as the base's
     /// `Media` object, as a charged service, so the time its calls take counts against the
     /// deadline of the call into the processor.
-    pub(crate) fn new(checkpoint: &Path) -> Self {
+    pub(crate) fn new(checkpoint: &Path, base: Option<&Path>) -> Self {
         Self {
             checkpoint: checkpoint.to_path_buf(),
+            base: base.map(Path::to_path_buf),
             architecture: super::architecture(checkpoint).ok(),
             pools: Mutex::new(VecDeque::new()),
         }
@@ -178,7 +182,10 @@ impl Processors {
             return Ok(());
         };
         let mut objects = crate::stats::objects();
-        objects.register_backend(FileBackend(Files::at(self.checkpoint.clone())));
+        objects.register_backend(FileBackend(Files::over(
+            self.checkpoint.clone(),
+            self.base.clone(),
+        )));
         objects.register_charged_service::<dyn MediaObject>(Box::new(HostMedia), Access::Read);
         let mut registry = Registry::with_builtins(
             &pool.builtins,
@@ -246,6 +253,7 @@ impl Processors {
             package,
             architecture: self.architecture.clone()?,
             checkpoint: self.checkpoint.clone(),
+            base: self.base.clone(),
             idle: Mutex::new(Vec::new()),
         }))
     }
@@ -257,6 +265,8 @@ struct Pool {
     package: Option<Module>,
     architecture: String,
     checkpoint: PathBuf,
+    /// The base release the checkpoint continues ([`Processors::new`]).
+    base: Option<PathBuf>,
     idle: Mutex<Vec<Instance>>,
 }
 
@@ -300,11 +310,14 @@ impl Pool {
 
     fn open(&self) -> Result<Instance, String> {
         let mut objects = crate::stats::objects();
-        objects.register_backend(FileBackend(Files::at(self.checkpoint.clone())));
+        objects.register_backend(FileBackend(Files::over(
+            self.checkpoint.clone(),
+            self.base.clone(),
+        )));
         objects.register_charged_service::<dyn MediaObject>(Box::new(HostMedia), Access::Read);
         // A processor that tokenizes prompts of its own (`Processor::process`) reads the
-        // checkpoint's tokenizer; a checkpoint without one lends none.
-        if let Some(vocabulary) = Vocabulary::of(&self.checkpoint) {
+        // checkpoint's tokenizer, or its base's; a checkpoint without one lends none.
+        if let Some(vocabulary) = Vocabulary::of(&self.checkpoint, self.base.as_deref()) {
             objects.register_service::<dyn VocabularyObject>(Box::new(vocabulary), Access::Read);
         }
         let mut registry = Registry::with_builtins(
@@ -334,15 +347,19 @@ impl Pool {
 }
 
 /// The checkpoint tokenizer's vocabulary a processor reads (`evoserve::base::vocabulary_encode`):
-/// the `tokenizer.json` of the checkpoint, or of its pipeline's `tokenizer` component.
+/// the `tokenizer.json` of the checkpoint, or of its pipeline's `tokenizer` component, or of the
+/// base release's where the checkpoint is an export that omits it.
 struct Vocabulary(tokenizers::Tokenizer);
 
 impl Vocabulary {
-    /// The vocabulary of the checkpoint at `checkpoint`; `None` when it holds no tokenizer.
-    fn of(checkpoint: &Path) -> Option<Self> {
-        ["tokenizer.json", "tokenizer/tokenizer.json"]
-            .iter()
-            .map(|name| checkpoint.join(name))
+    /// The vocabulary of the checkpoint at `checkpoint`, over the base release `base` it
+    /// continues; `None` when neither holds a tokenizer.
+    fn of(checkpoint: &Path, base: Option<&Path>) -> Option<Self> {
+        std::iter::once(checkpoint)
+            .chain(base)
+            .flat_map(|root| {
+                ["tokenizer.json", "tokenizer/tokenizer.json"].map(|name| root.join(name))
+            })
             .find(|path| path.is_file())
             .and_then(|path| tokenizers::Tokenizer::from_file(path).ok())
             .map(Self)

@@ -565,6 +565,7 @@ impl MainProcess {
             let model = &self.launch.engine_config.model;
             Arc::new(ChatEngine::load(
                 std::path::Path::new(&model.model),
+                model.base.as_deref().map(std::path::Path::new),
                 model.max_model_len,
                 &model.eos,
             ))

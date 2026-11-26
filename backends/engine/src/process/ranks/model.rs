@@ -207,6 +207,10 @@ impl ModelRunner {
         let mut model_runner = self.clone();
         let config = &mut Arc::make_mut(&mut model_runner.launch).engine_config;
         config.model.model = target.checkpoint.to_string_lossy().into_owned();
+        config.model.base = target
+            .base
+            .as_ref()
+            .map(|base| base.to_string_lossy().into_owned());
         config.speculative.num_draft_tokens = target.drafts;
         (
             config.speculative.rejection_sample_method,
@@ -220,6 +224,17 @@ impl ModelRunner {
     /// The checkpoint this rank serves.
     pub(super) fn checkpoint(&self) -> &Path {
         Path::new(&self.launch.engine_config.model.model)
+    }
+
+    /// The snapshot of the base release the checkpoint continues, whose components it omits;
+    /// `None` for a checkpoint that holds every component.
+    pub(super) fn base(&self) -> Option<&Path> {
+        self.launch
+            .engine_config
+            .model
+            .base
+            .as_deref()
+            .map(Path::new)
     }
 
     /// The stages of this rank's pipeline, one for a rank of no pipeline.
@@ -456,11 +471,11 @@ impl ModelRunner {
         drafts: u32,
     ) -> Result<Arc<crate::package::PackageModel>> {
         let load_format = self.engine_config().load.format.as_str();
-        let opened = if load_format == "dummy" {
+        let opened = Arc::new(if load_format == "dummy" {
             nn::Checkpoint::config_only(self.checkpoint())
         } else {
-            crate::package::open_checkpoint(self.checkpoint())?
-        };
+            crate::package::open_checkpoint(self.checkpoint(), self.base())?
+        });
 
         // The model the deployment's module or a built-in package registers for the
         // checkpoint's architecture, opened at the rank's place in the
@@ -634,7 +649,7 @@ impl ModelRunner {
         if self.engine_config().load.format == "dummy" {
             Ok(nn::Checkpoint::config_only(self.checkpoint()))
         } else {
-            crate::package::open_checkpoint(self.checkpoint())
+            crate::package::open_checkpoint(self.checkpoint(), self.base())
                 .with_context(|| format!("opening the checkpoint {}", self.checkpoint().display()))
         }
     }

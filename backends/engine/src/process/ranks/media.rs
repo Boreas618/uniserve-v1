@@ -155,7 +155,7 @@ impl ModelRunner {
     pub(crate) fn processors(&self) -> (Arc<Processors>, Modules) {
         let config = self.engine_config();
         (
-            Arc::new(Processors::new(self.checkpoint())),
+            Arc::new(Processors::new(self.checkpoint(), self.base())),
             Modules::of(&config.builtins, config.package.as_ref()),
         )
     }
