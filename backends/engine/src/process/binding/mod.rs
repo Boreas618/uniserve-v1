@@ -126,6 +126,9 @@ pub(crate) const KV_POOL: &str = "kv";
 pub(crate) struct Target {
     /// The checkpoint's directory.
     pub checkpoint: PathBuf,
+    /// The snapshot of the base release the checkpoint continues, whose components it omits;
+    /// `None` for a checkpoint that holds every component.
+    pub base: Option<PathBuf>,
     /// Each routed expert layer's logical expert ids in physical slot order, by module path. A
     /// layer this map does not name keeps the checkpoint's order.
     pub experts: BTreeMap<String, Vec<u32>>,
@@ -154,6 +157,7 @@ impl Target {
     ) -> Self {
         Self {
             checkpoint: PathBuf::from(&config.model.model),
+            base: config.model.base.as_ref().map(PathBuf::from),
             experts,
             drafts: config.speculative.num_draft_tokens,
             rejection_sampling: (

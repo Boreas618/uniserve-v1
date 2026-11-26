@@ -34,6 +34,27 @@ impl Files {
         }
     }
 
+    /// The files of the directory `root` and, for each component directory it does not hold,
+    /// that of `base`, the snapshot of the base release `root` continues: what a processor reads
+    /// of an export that omits its tokenizer and processor.
+    pub(crate) fn over(root: PathBuf, base: Option<PathBuf>) -> Self {
+        let mut files = Self::at(root);
+        let Some(base) = base else {
+            return files;
+        };
+        let held = std::fs::read_dir(&base).into_iter().flatten().flatten();
+        for entry in held {
+            let path = entry.path();
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if path.is_dir() && !files.root.join(&name).is_dir() {
+                files.components.insert(name, path);
+            }
+        }
+        files
+    }
+
     /// Sets the deployment weight load format (`"safetensors"` or `"dummy"`).
     pub(crate) fn with_format(mut self, format: impl Into<String>) -> Self {
         self.load_format = format.into();

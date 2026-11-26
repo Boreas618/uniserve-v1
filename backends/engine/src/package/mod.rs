@@ -303,20 +303,22 @@ pub(crate) fn loader<'a>(
 /// The checkpoint at `root` as a model package reads it, by the root file it is classified by
 /// (`proto::checkpoint::RootFile::of`, the rule the leader classified the launch by): the shard
 /// set of a transformers checkpoint, or the pipeline a diffusers modular pipeline's
-/// `modular_model_index.json` declares, each of its components from its own directory under
-/// `root` with its own shards (`nn::PipelineIndex::open`). A pipeline holds no shard set at its
-/// root.
+/// `modular_model_index.json` declares, each of its components from its own directory with its
+/// own shards (`nn::PipelineIndex::open`): under `root`, or under `base`, the snapshot of the base
+/// release an export continues (`proto::config::ModelConfig::base`), for a component the export
+/// omits. A pipeline holds no shard set at its root.
 ///
 /// # Errors
 ///
-/// A directory that states neither, a pipeline component it does not hold, or shards that do
-/// not parse.
-pub(crate) fn open_checkpoint(root: &Path) -> nn::Result<nn::Checkpoint> {
+/// A directory that states neither, a pipeline component neither holds, or shards that do not
+/// parse.
+pub(crate) fn open_checkpoint(root: &Path, base: Option<&Path>) -> nn::Result<nn::Checkpoint> {
     match RootFile::of(root).map_err(unstated)? {
         RootFile::Config => nn::Checkpoint::open(root),
         RootFile::ModularIndex => {
             let source = nn::Source::Local(root.to_path_buf());
-            nn::PipelineIndex::read(&source, RootFile::ModularIndex)?.open(&source)
+            let base = base.map(|base| nn::Source::Local(base.to_path_buf()));
+            nn::PipelineIndex::read(&source, RootFile::ModularIndex)?.open(&source, base.as_ref())
         }
     }
 }
@@ -420,7 +422,7 @@ pub(crate) fn serves(
 /// Where a model loads from and onto: its checkpoint, the mesh of its ranks, each block's mesh
 /// with the weights no block reads, and the order of its experts.
 type Placement<'a> = (
-    &'a nn::Checkpoint,
+    &'a Arc<nn::Checkpoint>,
     DeviceMesh,
     (&'a BTreeMap<String, DeviceMesh>, &'a [String]),
     &'a ExpertOrder,
@@ -454,11 +456,9 @@ pub(crate) fn load_with_format(
             "no model is registered for {architecture}"
         )));
     }
-    let opened = if load_format == "dummy" {
-        Arc::new(nn::Checkpoint::config_only(checkpoint.root()))
-    } else {
-        Arc::new(open_checkpoint(checkpoint.root())?)
-    };
+    // The shapes are read over the checkpoint the caller opened, composed with the base it
+    // continues where it is an export of one.
+    let opened = Arc::clone(checkpoint);
     let shape_host = ShapeHost::new(Arc::clone(&opened))
         .with_format(load_format)
         .with_drafts(drafts)

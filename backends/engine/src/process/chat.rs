@@ -404,13 +404,15 @@ impl ChatEngine {
 
     /// Loads the tokenizer, generation defaults and multimodal image processor of the checkpoint
     /// at `checkpoint_dir`, beside its model packages' processors, which open as their
-    /// generations' requests arrive.
+    /// generations' requests arrive and read the components an export omits from `base`, the
+    /// snapshot of the base release it continues.
     ///
     /// Checkpoints that serve only pre-tokenized `prompt_token_ids` requests may omit
     /// `tokenizer.json`; when `tokenizer.json` is present and unreadable, the load error is
     /// recorded and surfaced to text-tokenizing callers.
     pub(super) fn load(
         checkpoint_dir: &Path,
+        base: Option<&Path>,
         configured_max_model_len: u32,
         _configured_eos: &[u32],
     ) -> Self {
@@ -461,7 +463,7 @@ impl ChatEngine {
         Self {
             tokenizer,
             tokenizer_error,
-            processors: Processors::new(checkpoint_dir),
+            processors: Processors::new(checkpoint_dir, base),
             generation_config,
             max_model_len,
             max_token_id,
@@ -2343,7 +2345,7 @@ mod tests {
     /// The chat engine of the checkpoint at `dir`, its requests processed by the processors the
     /// tree's built-in packages register, which read images through the engine's media backend.
     fn engine(dir: &Path, max_model_len: u32) -> ChatEngine {
-        let engine = ChatEngine::load(dir, max_model_len, &[]);
+        let engine = ChatEngine::load(dir, None, max_model_len, &[]);
         let builtins = registry::tree_builtins().expect("the built-in packages build");
         engine
             .processors
