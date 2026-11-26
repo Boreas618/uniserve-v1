@@ -672,6 +672,18 @@ impl Pair {
                     self.give(executor, *owner, id, request, completion);
                 }
             }
+            // A host-tier store's copy is queued for the next batch of the group whose device
+            // copy it reads; it names no owner's entry.
+            (runtime::Request::Store { group, .. }, Completion::Copy { .. }) => {
+                self.flush(executor);
+                executor.map(
+                    *group,
+                    u32::MAX,
+                    id,
+                    Some(request.clone()),
+                    completion.clone(),
+                );
+            }
             // A clone's copy is queued for the next batch of its group's workers, and once its
             // `Finish` is answered `Cloned` the owner's pages it filled are entered writable.
             (runtime::Request::Clone { owner, .. }, Completion::Copy { .. }) => {

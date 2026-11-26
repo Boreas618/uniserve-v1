@@ -4,12 +4,18 @@
 //! A full-attention context holds every block before its request's end, so a prompt longer than
 //! its arena is refused its pages; a sliding window gives up the blocks behind its window as its
 //! request runs (`Release`), never one a later row reads, so that a prompt longer than the arena
-//! is computed in chunks within it.
+//! is computed in chunks within it. With a host tier, the write policy stores every block a
+//! commit publishes of a class with a host copy, each once, a sliding window's only where it
+//! still reads it at an aligned boundary of its prompt (SD §4.4 "The write policy").
+
+use std::collections::HashMap;
 
 use engine::batch::Batch;
 use engine::batch::cache::ContextPolicy;
+use engine::scheduler::Message;
 use proto::request::FinishReason;
-use storage::runtime::{GroupId, Request};
+use storage::Key;
+use storage::runtime::{Completion, GroupId, Medium, OwnerId, Request};
 
 use crate::harness::{A, BLOCK, Deployment, Harness, token};
 
@@ -154,4 +160,156 @@ fn a_recurrent_state_s_checkpoints_count_toward_the_pages_a_prompt_needs() {
         "{:?}",
         harness.events(unwritten)
     );
+}
+
+/// The commits of `owner` the buffer pool took, per class, each class's keys by position.
+fn commits(harness: &Harness, owner: OwnerId) -> HashMap<u8, Vec<(u32, Key)>> {
+    let mut commits: HashMap<u8, Vec<(u32, Key)>> = HashMap::new();
+    for request in harness.taken() {
+        if let Request::Commit {
+            owner: of,
+            class,
+            at,
+            key,
+            ..
+        } = request
+            && of == owner
+        {
+            commits.entry(class).or_default().push((at, key));
+        }
+    }
+    commits
+}
+
+/// The keys of class `class` among `commits`, by position.
+fn keys_of(commits: &HashMap<u8, Vec<(u32, Key)>>, class: u8) -> Vec<Key> {
+    let keys = commits.get(&class).into_iter().flatten();
+    keys.map(|(_, key)| *key).collect()
+}
+
+/// Every key a `Store` to the host tier the buffer pool took named, in order.
+fn host_stores(harness: &Harness) -> Vec<Key> {
+    let stores = harness.taken().into_iter().flat_map(|request| match request {
+        Request::Store {
+            keys,
+            tier: Medium::Host,
+            ..
+        } => keys,
+        _ => Vec::new(),
+    });
+    stores.collect()
+}
+
+/// The keys the host tier holds a copy of: those of a `Store` answered `Stored`, at once or
+/// once the `Finish` of its copy (which names the `Store` by its number) was.
+fn on_the_host(harness: &Harness) -> Vec<Key> {
+    let stores: HashMap<u64, Vec<Key>> = harness
+        .pool
+        .requests()
+        .iter()
+        .filter_map(|(_, number, request)| match request {
+            Request::Store { keys, .. } => Some((number.0, keys.clone())),
+            _ => None,
+        })
+        .collect();
+    let stored = harness.responses().into_iter().flat_map(|response| match response {
+        (Request::Store { .. }, Completion::Stored { keys }) => keys,
+        (Request::Finish { copy, .. }, Completion::Stored { .. }) => {
+            stores.get(&copy.0).cloned().unwrap_or_default()
+        }
+        _ => Vec::new(),
+    });
+    stored.collect()
+}
+
+/// With a host tier, every committed full-attention block is stored to the host, and a sliding
+/// window's block only when it lies in the window before an aligned boundary: here the last
+/// boundary a reissue of the prompt can reuse and the last of the prompt, both 20 tokens, so the
+/// window's blocks 3 and 4, and not block 5, which the request still holds in its window; no
+/// block is offered twice, and every block offered reaches the host (SD §4.4 "The write
+/// policy", §7.4).
+#[test]
+fn full_attention_blocks_are_stored_and_windows_only_before_aligned_boundaries_each_once() {
+    let mut harness = Deployment::tokens().cache(&HYBRID).host(64).build();
+    let id = harness.submit(token(1, 21, 20));
+    harness.run_until(40, |harness| harness.tokens(id).len() >= 6);
+    let (pause, _paused) = crossbeam_channel::bounded(1);
+    harness.apply(Message::Pause(pause));
+    harness.run(10);
+    let cached = commits(&harness, harness.owner(id, A).unwrap());
+
+    let stored = host_stores(&harness);
+    let full = keys_of(&cached, 0);
+    assert!(full.len() >= 6, "at least 24 tokens fill blocks");
+    assert!(full.iter().all(|key| stored.contains(key)));
+    // A window publishes the blocks it still reads as they fill: blocks 3 and 4 of the prompt's
+    // commit, block 5 of a decode's.
+    let window = |at: u32| {
+        cached[&1]
+            .iter()
+            .find(|(position, _)| *position == at)
+            .map(|(_, key)| *key)
+            .expect("the window's block is published")
+    };
+    assert!(stored.contains(&window(3)) && stored.contains(&window(4)));
+    assert!(!stored.contains(&window(5)), "past the aligned boundaries");
+
+    harness.apply(Message::Resume);
+    harness.run_until(100, |harness| harness.terminal(id).is_some());
+    harness.settle(100);
+    let stored = host_stores(&harness);
+    let mut unique = stored.clone();
+    unique.sort_unstable_by_key(|key| key.0);
+    unique.dedup();
+    assert_eq!(unique.len(), stored.len(), "each block is offered once");
+    let held = on_the_host(&harness);
+    assert!(
+        stored.iter().all(|key| held.contains(key)),
+        "every block offered reaches the host"
+    );
+}
+
+/// Before a region gives memory back (`Message::Demote`), every cached block the write policy
+/// has not stored is stored to the host tier, and the reply, the blocks it stored, waits for
+/// those stores; a deployment without a host tier demotes nothing.
+#[test]
+fn a_demotion_stores_the_cached_blocks_the_host_lacks_before_it_replies() {
+    let mut harness = Deployment::tokens().cache(&HYBRID).host(64).build();
+    let id = harness.submit(token(1, 21, 2));
+    harness.settle(100);
+    assert!(harness.terminal(id).is_some());
+    let cached = commits(&harness, harness.owner(id, A).unwrap());
+    let before = host_stores(&harness);
+    // The window's blocks past the aligned boundary were not offered by the write policy.
+    let window = keys_of(&cached, 1);
+    let unstored: Vec<Key> = window
+        .iter()
+        .filter(|key| !before.contains(key))
+        .copied()
+        .collect();
+    assert!(!unstored.is_empty(), "{window:?} {before:?}");
+
+    let kv = harness.region("kv-0");
+    let (reply, replied) = crossbeam_channel::bounded(1);
+    harness.apply(Message::Demote(kv, 0, reply));
+    let mut demoted = None;
+    for _ in 0..50 {
+        harness.step();
+        demoted = replied.try_recv().ok();
+        if demoted.is_some() {
+            break;
+        }
+    }
+    let held = on_the_host(&harness);
+    assert!(unstored.iter().all(|key| held.contains(key)), "{held:?}");
+    assert_eq!(demoted, Some(u32::try_from(unstored.len()).unwrap()));
+
+    let mut plain = Deployment::tokens().build();
+    plain.submit(token(1, 13, 2));
+    plain.settle(100);
+    let kv = plain.region("kv-0");
+    let (reply, replied) = crossbeam_channel::bounded(1);
+    plain.apply(Message::Demote(kv, 0, reply));
+    plain.step();
+    assert_eq!(replied.try_recv().ok(), Some(0));
 }
