@@ -1,16 +1,21 @@
 //! Drain (SD §8.1): leaving the engine (SD §3.8). A drain admits nothing; the requests that wait
 //! leave at once as migratable, and those that run end by themselves or leave as migratable at
 //! the deadline; the daemon resubmits a migrated request with what it generated, and it continues
-//! its budget and its usage from the blocks it committed.
+//! its budget and its usage from the blocks it committed. With `shrink` (a drain to an epoch of
+//! another layout), the scheduler gives its device memory back as its requests end: it evicts the
+//! cached blocks no request holds, asks each context arena to keep only what its live requests
+//! hold and may still take (`Resize`), reports each `Resized` as `Output::Shrunk`, and responds
+//! to the drain once no request remains and every arena answered a shrink to nothing.
 //!
 //! A drain's reply is the engine's signal that the epoch is drained; after it the scheduler forms
 //! no batch until `Resume`. Every step of every case checks the scheduler's side of A1 to A4.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use engine::batch::cache::ContextPolicy;
 use engine::batch::{Batch, ErrorCode};
-use engine::scheduler::Message;
+use engine::scheduler::{Message, Output};
 use proto::request::{Event, FinishReason, GenerationRequest, MigrationCause, RequestId};
 use storage::Key;
 use storage::runtime::{Completion, Request};
@@ -455,4 +460,199 @@ fn a_drained_request_s_terminal_waits_for_its_commits() {
         "{:?}",
         harness.events(id)
     );
+}
+
+/// The committed keys whose `Commit` the buffer pool responded to with `Committed`.
+fn committed(harness: &Harness) -> HashSet<Key> {
+    let responses = harness.responses().into_iter();
+    responses
+        .filter_map(|response| match response {
+            (Request::Commit { key, .. }, Completion::Committed) => Some(key),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A deployment where three requests committed ten full blocks each and ended, thirty blocks no
+/// request holds, and a fourth request running. Returns the committed keys and the running
+/// request.
+fn cached_and_running(harness: &mut Harness, max_tokens: usize) -> (HashSet<Key>, RequestId) {
+    for id in 1..=3 {
+        harness.submit(token(id, 40, 2));
+    }
+    harness.settle(100);
+    let cached = committed(harness);
+    assert_eq!(cached.len(), 30);
+
+    let running = harness.submit(token(4, 6, max_tokens));
+    harness.run_until(20, |harness| !harness.tokens(running).is_empty());
+    (cached, running)
+}
+
+/// The `(region, units)` of each `Output::Shrunk` the scheduler reported, in order.
+fn shrunk(harness: &Harness) -> Vec<(u8, u32)> {
+    harness
+        .outputs()
+        .iter()
+        .filter_map(|output| match output {
+            Output::Shrunk(region, units) => Some((*region, *units)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Steps until the drain is responded to; returns how many completions the buffer pool had
+/// written by then.
+///
+/// # Panics
+///
+/// When the drain is not responded to within 200 steps.
+fn responded_after(harness: &mut Harness, replied: &crossbeam_channel::Receiver<()>) -> usize {
+    for _ in 0..200 {
+        harness.step();
+        if replied.try_recv().is_ok() {
+            return harness.pool.completions().len();
+        }
+    }
+    panic!("the drain was not responded to: {}", harness.summary());
+}
+
+/// A drain to an epoch of another layout gives the device memory back as requests end (SD §3.8
+/// "A drain to an epoch of another layout"): the cached blocks no request holds are evicted;
+/// every `Resized` of a context arena is reported as `Output::Shrunk` with the units the arena
+/// reached; once no request remains the arena gives back everything; and the drain is responded
+/// to only after an arena's `Resize` taken after the last `Detach` was answered.
+#[test]
+fn a_shrinking_drain_gives_the_device_memory_back_as_requests_end() {
+    let mut harness = Deployment::tokens().build();
+    let kv = harness.region("kv-0");
+    let (cached, running) = cached_and_running(&mut harness, 30);
+
+    // At its deadline the running request leaves once its call in flight returned.
+    let replied = harness.drain_to(Instant::now(), true);
+    let responded_at = responded_after(&mut harness, &replied);
+    assert!(drained(harness.events(running).last()));
+
+    // The shrink evicted every cached block.
+    let evicted: HashSet<Key> = harness
+        .responses()
+        .into_iter()
+        .filter_map(|response| match response {
+            (Request::Evict { .. }, Completion::Evicted { keys }) => Some(keys),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(
+        cached.is_subset(&evicted),
+        "the shrink evicts the cached blocks"
+    );
+
+    // Every `Resized` of the arena is reported, with the units it reached, the last nothing.
+    let resized: Vec<u64> = harness
+        .responses()
+        .into_iter()
+        .filter_map(|response| match response {
+            (Request::Resize { arena, .. }, Completion::Resized { bytes })
+                if arena == u32::from(kv) =>
+            {
+                Some(bytes)
+            }
+            _ => None,
+        })
+        .collect();
+    let reported: Vec<(u8, u32)> = shrunk(&harness)
+        .into_iter()
+        .filter(|(region, _)| *region == kv)
+        .collect();
+    assert_eq!(reported.len(), resized.len(), "{reported:?} {resized:?}");
+    assert_eq!(
+        reported.last(),
+        Some(&(kv, 0)),
+        "the arena gives back everything"
+    );
+
+    // The reply waited for a `Resize` taken after the last `Detach`, and for its response.
+    let numbered = harness.pool.requests().to_vec();
+    let last_detach = numbered
+        .iter()
+        .filter(|(_, _, request)| matches!(request, Request::Detach { .. }))
+        .map(|(_, number, _)| number.0)
+        .max()
+        .unwrap();
+    let responded: HashSet<u64> = harness.pool.completions()[..responded_at]
+        .iter()
+        .map(|(_, number, _)| number.0)
+        .collect();
+    let after = numbered.iter().any(|(_, number, request)| {
+        matches!(request, Request::Resize { .. })
+            && number.0 > last_detach
+            && responded.contains(&number.0)
+    });
+    assert!(
+        after,
+        "no `Resize` taken after the last `Detach` was answered before the reply"
+    );
+}
+
+/// A request running when a drain to an epoch of another layout begins steps on to its end, as
+/// the shrink gives back only what no live request holds or may still take: no request fails or
+/// leaves for the shrink before the deadline, and the drain is responded to once it ended.
+#[test]
+fn a_request_running_through_a_shrinking_drain_steps_on_to_its_end() {
+    let mut harness = Deployment::tokens().build();
+    let (_, running) = cached_and_running(&mut harness, 30);
+    let replied = harness.drain_to(Instant::now() + Duration::from_secs(60), true);
+    responded_after(&mut harness, &replied);
+
+    let Some(Event::Finished {
+        reason,
+        completion_tokens,
+        ..
+    }) = harness.terminal(running)
+    else {
+        panic!("{:?}", harness.events(running));
+    };
+    assert_eq!((reason, completion_tokens), (FinishReason::MaxTokens, 30));
+}
+
+/// A shrinking drain gives memory back while a request still runs, not only once the last one
+/// ended (SD §3.8): once the cached blocks are evicted, the arena is reported shrunk below what
+/// it took before the drain while the running request steps on, and the request, whose blocks
+/// grow past what it held when the drain began, still reaches its end.
+#[test]
+fn a_shrinking_drain_gives_memory_back_while_a_request_runs_and_keeps_what_it_takes() {
+    // Blocks of sixteen tokens: the running request fills none when the drain begins and three
+    // by its end.
+    const WIDE_BLOCK: u32 = 16;
+    let mut harness = Deployment::tokens()
+        .cache(&[(ContextPolicy::append(), WIDE_BLOCK)])
+        .build();
+    let kv = harness.region("kv-0");
+    for id in 1..=3 {
+        harness.submit(token(id, 40, 2));
+    }
+    harness.settle(100);
+    let running = harness.submit(token(4, 6, 40));
+    harness.run_until(20, |harness| !harness.tokens(running).is_empty());
+
+    let replied = harness.drain_to(Instant::now() + Duration::from_secs(60), true);
+    harness.run_until(50, |harness| {
+        shrunk(harness).iter().any(|(region, _)| *region == kv)
+    });
+    assert!(
+        harness.terminal(running).is_none(),
+        "the arena was shrunk while the request ran: {:?}",
+        shrunk(&harness)
+    );
+    responded_after(&mut harness, &replied);
+    let Some(Event::Finished {
+        reason,
+        completion_tokens,
+        ..
+    }) = harness.terminal(running)
+    else {
+        panic!("{:?}", harness.events(running));
+    };
+    assert_eq!((reason, completion_tokens), (FinishReason::MaxTokens, 40));
 }
