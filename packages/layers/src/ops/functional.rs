@@ -295,7 +295,9 @@ operator! {
 }
 
 operator! {
-    /// Cell coordinates of a `[frames, height, width]` grid, `[3, cells]` FP32 on the host.
+    /// Cell coordinates of a `[frames, height, width]` grid, `[3, cells]` FP32 on the host: row
+    /// `a` holds axis `a`'s coordinate of every cell in raster order, each the cell's centre
+    /// normalized to `[-1, 1)` along its axis (`2 · (i + 0.5) / n − 1`) and multiplied by `scale`.
     GridPositions, GridPositionsArgs = "grid_positions" {
         frames: integer,
         height: integer,
