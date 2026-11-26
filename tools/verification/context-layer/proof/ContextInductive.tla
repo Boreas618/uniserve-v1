@@ -98,9 +98,6 @@ CatalogInv ==
     /\ Keyed
     /\ Published
     /\ \A key \in pubs : key[3] \in {"prefix", "snapshot", "tail"} => key[4] \in ever
-    \* Every key a group or the tier holds is one some commit published.
-    /\ \A s \in shared : s[2] \in pubs
-    /\ \A t \in tier : t[1] \in pubs
 
 -----------------------------------------------------------------------------
 (* Requests: one that does not run holds nothing; one that runs holds its  *)

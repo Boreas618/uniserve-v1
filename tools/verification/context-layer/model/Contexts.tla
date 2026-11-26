@@ -564,24 +564,29 @@ Commit(r) ==
             /\ tab[r][c][k] = Own
             /\ ((k - 1) * B >= reserved(c) \/ passed(c, k))
         unheld(c, k) == c \in Appended /\ IsRef(tab[r][c][k]) /\ passed(c, k)
-        \* A private block the kept positions fill. `KeepFilled` leaves it
-        \* private instead of publishing it. A request of `NoWrite` publishes
-        \* nothing: its filled blocks stay its own. `PublishNoWrite` publishes
-        \* them all the same.
+        \* A private block the kept positions fill, which the committed
+        \* positions did not fill before. `KeepFilled` leaves it private instead
+        \* of publishing it. A request of `NoWrite` publishes nothing: its filled
+        \* blocks stay its own. `PublishNoWrite` publishes them all the same.
         full(c, k) ==
             /\ c \in Appended
             /\ tab[r][c][k] = Own
+            /\ k * B > n[r]
             /\ k * B <= kept
             /\ ~passed(c, k)
             /\ "KeepFilled" \notin Hazards
             /\ r \notin NoWrite \/ "PublishNoWrite" \in Hazards
         pubKey(c, k) == BlockKey(ver, c, Salt[r], r2, k)
         \* A filled block whose key a shared block of the group holds already
-        \* stays the request's own: it holds what the group's block holds, and
-        \* the pool keeps whichever copy it still holds under the key. A later
-        \* commit publishes it once the group holds the key no more.
+        \* stays the request's own: it holds what the group's block holds. The
+        \* commit hands it to the pool all the same, which keeps whichever copy
+        \* it still holds under the key (the request's own when another session
+        \* evicted the group's), so its key is one the commit published. It
+        \* stays private until the request ends or its window passes it: no
+        \* later commit hands it to the pool again.
         dup(c, k) == full(c, k) /\ Found(g, pubKey(c, k))
         fresh == {x \in Appended \X Indices : full(x[1], x[2]) /\ ~dup(x[1], x[2])}
+        filled == {x \in Appended \X Indices : full(x[1], x[2])}
         \* Positions the step computed past what was kept, which no later step
         \* that ran wrote again, are dropped from the positions that stay.
         clear(c, k, j) ==
@@ -623,7 +628,9 @@ Commit(r) ==
               \cup {<<g, snapKey(c),
                       [j \in Slots |-> IF j = 1 THEN StateAt(ver, c, s.inputs, boundary) ELSE Nothing]>> :
                       c \in newSnaps}
-        /\ pubs' = pubs \cup {pubKey(x[1], x[2]) : x \in fresh} \cup {snapKey(c) : c \in newSnaps}
+        \* Every block and snapshot the commit takes goes to the pool's commit
+        \* under its key, a duplicate's too.
+        /\ pubs' = pubs \cup {pubKey(x[1], x[2]) : x \in filled} \cup {snapKey(c) : c \in snaps}
         /\ tab' = [tab EXCEPT ![r] = IF done THEN Empty ELSE t]
         /\ pval' = [pval EXCEPT ![r] =
               IF done THEN BlankTab

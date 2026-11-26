@@ -151,11 +151,11 @@ Released ==
 \* No private block of a running request that writes lies wholly within its
 \* committed positions unless its key is one some commit published: each commit
 \* publishes the blocks it fills, but one whose key a shared block of the group
-\* holds already stays the request's own (the same content twice), so the blocks
-\* below the committed positions are shared, dropped or such duplicates, and a
-\* commit changes none of them but those the window passes or whose key the
-\* group no longer holds. A request of `NoWrite` keeps the blocks it fills as
-\* its own.
+\* holds already stays the request's own (the same content twice) and its key
+\* goes to the pool's commit all the same, so the blocks below the committed
+\* positions are shared, dropped or such duplicates, and a commit changes none
+\* of them but those the window passes. A request of `NoWrite` keeps the blocks
+\* it fills as its own.
 Filled ==
     \A r \in Running \ NoWrite : \A c \in Appended, k \in Indices :
         tab[r][c][k] = Own =>

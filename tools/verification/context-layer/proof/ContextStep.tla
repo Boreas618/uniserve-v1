@@ -824,8 +824,8 @@ LEMMA CommitWritesAround ==
   <1>1. \A c, k : ~CmFull(r, c, k)
     BY <1>0 DEF CmFull
   <1>2. CmPubs(r) = {} /\ CmPubKeys(r) = {}
-    <2>1. CmFresh(r) = {}
-      BY <1>1 DEF CmFresh
+    <2>1. CmFresh(r) = {} /\ CmFilled(r) = {}
+      BY <1>1 DEF CmFresh, CmFilled
     <2> QED
       BY <2>1 DEF CmPubs, CmPubKeys
   <1>3. PICK snaps \in SUBSET Overwritten :
@@ -839,7 +839,7 @@ LEMMA CommitWritesAround ==
     <2>1. CmNewSnaps(r, snaps) = {}
       BY <1>4 DEF CmNewSnaps
     <2> QED
-      BY <2>1 DEF CmSnaps, CmSnapKeys
+      BY <1>4, <2>1 DEF CmSnaps, CmSnapKeys
   <1> QED
     BY <1>2, <1>3, <1>5
 
