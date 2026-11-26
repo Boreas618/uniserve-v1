@@ -314,6 +314,9 @@ impl Serving {
                 },
                 Some(CtxOutput::Withdrawn { released, .. }) => {
                     // A withdrawn step never launched: nothing on the device writes its cells.
+                    // Only the cells whose pages the pool holds are released; the cells a short
+                    // reservation alone reserved (`dropped`) the pool gave up when it answered
+                    // short, so a release of them would name positions its table does not hold.
                     if released.len() > 0 {
                         self.emit(Output::Release(Release { request: id, slot, group, cells: released }));
                     }
@@ -1449,7 +1452,8 @@ impl Serving {
     /// commits it, publishing the blocks and snapshots it filled under the layer's own keys
     /// ([`Publish`]); `Requests` takes the same step, commits its positions and records the
     /// tokens, which reach the client ([`Emit`]). When the copy failed, the reservation is
-    /// dropped ([`Release`]) and the request computes those positions here. A request that ended
+    /// dropped and the request computes those positions here; the pool entered none of the
+    /// import's blocks in the owner's table, so nothing of the reservation is released. A request that ended
     /// while its positions were copied is forgotten now.
     fn imported(&mut self, imported: Imported)
         requires

@@ -50,6 +50,10 @@
 (*                  continues from a tail writes its own copy, so          *)
 (*                  reclaiming, demoting or moving a tail never touches a  *)
 (*                  request's positions                                    *)
+(*   C19 ShortHeld the private blocks of a request at or past the lowest   *)
+(*                  watermark of its unplaced reservations are those they  *)
+(*                  made private: a shortage releases only blocks the pool *)
+(*                  holds and drops, unreleased, the ones it gave up       *)
 (***************************************************************************)
 EXTENDS Contexts
 
@@ -186,6 +190,29 @@ WriteAround ==
 TailPrivate ==
     \A r \in Requests, c \in Contexts, k \in Indices :
         IsRef(tab[r][c][k]) => KeyOf(tab[r][c][k])[3] # "tail"
+
+\* Whether a reservation of request r the pool has not placed made block k of
+\* context c private: the pool's placement of it holds that block until the
+\* pool answers, and gives it up when the pool answers short.
+UnplacedGrew(r, c, k) == \E i \in Placing(r) : k \in steps[r][i].grew[c]
+
+\* C19: the private blocks of a running request at or past the lowest
+\* watermark of its unplaced reservations (`ShortMark`) are exactly those its
+\* unplaced reservations made private; every other private block the pool
+\* holds.
+UnplacedOwn ==
+    \A r \in Running : Placing(r) # {} =>
+        \A c \in Appended, k \in Indices :
+            tab[r][c][k] = Own => ((k - 1) * B >= ShortMark(r, c) <=> UnplacedGrew(r, c, k))
+
+\* C19: a shortage hands the pool back only blocks the pool holds, and drops,
+\* without a release, only blocks the reservations it could not place made
+\* private.
+ShortReleasesHeld ==
+    [][\A r \in Requests :
+          Short(r) =>
+              /\ \A x \in ShortReleased(r) : ~UnplacedGrew(r, x[1], x[2])
+              /\ \A x \in ShortDropped(r) : UnplacedGrew(r, x[1], x[2])]_vars
 
 HandoffKeeps ==
     [][\A r \in Requests :

@@ -530,22 +530,25 @@ fn withdraw_and_short_release_their_reservations() {
     pick(&mut m, a, 2);
     assert_eq!(cell(&m, a, 0, 2), Cell::Own);
 
-    // Withdrawing the newest step releases what it alone reserved; the first keeps its
-    // drafter's position 2 (cell 1).
+    // Withdrawing the newest step releases what it alone reserved, whether or not the pool
+    // placed it (its table holds the blocks of a reservation it has not answered); the first
+    // keeps its drafter's position 2 (cell 1).
     let out = take(&mut m, Input::Withdraw { request: a });
     assert_eq!(
         out,
         vec![Output::Withdrawn {
             request: a,
             steps: 1,
-            released: vec![(0, 2)]
+            released: vec![(0, 2)],
+            dropped: Vec::new(),
         }]
     );
     assert_eq!((m.in_flight(a), m.upper(a)), (1, 2));
     assert_eq!(cell(&m, a, 0, 1), Cell::Own);
 
     // The pool places the first step but cannot place the second: Short drops the unplaced
-    // one and its positions, and keeps the placed one.
+    // one and its positions, and keeps the placed one. Cell 2 only the dropped reservation
+    // reserved, and the pool gave it up when it answered short: it is dropped, not released.
     pick(&mut m, a, 2);
     place(&mut m, a, first);
     let out = take(&mut m, Input::Short { request: a });
@@ -554,7 +557,8 @@ fn withdraw_and_short_release_their_reservations() {
         vec![Output::Withdrawn {
             request: a,
             steps: 1,
-            released: vec![(0, 2)]
+            released: Vec::new(),
+            dropped: vec![(0, 2)],
         }]
     );
     assert_eq!(m.in_flight(a), 1);
@@ -573,13 +577,98 @@ fn withdraw_and_short_release_their_reservations() {
         vec![Output::Withdrawn {
             request: a,
             steps: 1,
-            released: vec![(0, 1), (0, 2)]
+            released: vec![(0, 1), (0, 2)],
+            dropped: Vec::new(),
         }]
     );
     assert!(
         m.requests()[a].tab[0][1..]
             .iter()
             .all(|c| *c == Cell::Empty)
+    );
+}
+
+/// A Short with no step left in flight releases the positions an earlier, placed step reserved
+/// through its drafter's `ahead` (the pool holds their pages), and only drops the cells the
+/// short reservation itself reserved (the pool gave them up when it answered short).
+#[test]
+fn short_releases_only_what_the_pool_placed() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![mtp()], 1);
+    let a = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6, 7]);
+    admit_request(&mut m, a);
+
+    // The first step reserves positions 0 .. 2 and its drafter's position 2 (cells 0 and 1),
+    // and the pool places it. The second reserves 2 .. 4 and position 4: cell 2 is its own.
+    let first = pick(&mut m, a, 2);
+    place(&mut m, a, first);
+    pick(&mut m, a, 2);
+    assert_eq!(cell(&m, a, 0, 2), Cell::Own);
+
+    // The first lands at position 2: the second still reserves through position 4.
+    forward(&mut m, a, Vec::new());
+    let landed = commit(&mut m, a, Vec::new());
+    assert_eq!(landed.committed_pos, 2);
+    assert!(landed.released.is_empty());
+
+    // The pool cannot place the second. Cell 1 (the first step's drafter's position) the pool
+    // holds and is released; cell 2 only the short reservation reserved and is dropped.
+    let out = take(&mut m, Input::Short { request: a });
+    assert_eq!(
+        out,
+        vec![Output::Withdrawn {
+            request: a,
+            steps: 1,
+            released: vec![(0, 1)],
+            dropped: vec![(0, 2)],
+        }]
+    );
+    assert_eq!(m.in_flight(a), 0);
+    assert!(
+        m.requests()[a].tab[0][1..]
+            .iter()
+            .all(|c| *c == Cell::Empty)
+    );
+}
+
+/// When several unplaced reservations are dropped, a later one may start below an earlier
+/// one (a commit between them shortened the reservation): what Short drops starts at the
+/// lowest of their watermarks, so a block a later reservation took back after a commit released
+/// it is dropped too.
+#[test]
+fn short_drops_from_the_lowest_watermark() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![mtp()], 1);
+    let a = add(&mut m, 0, vec![1]);
+    admit_request(&mut m, a);
+
+    // The first step reserves positions 0 .. 4 and position 4 (cells 0, 1 and 2) and is placed;
+    // the second reserves 4 .. 5 and position 5, within cell 2: its watermark is 5.
+    let first = pick(&mut m, a, 4);
+    place(&mut m, a, first);
+    pick(&mut m, a, 1);
+
+    // The first lands at position 1, past the one-token record: the reservation now ends at
+    // position 2 and its drafter's 3, so cell 2 is released.
+    forward(&mut m, a, vec![9]);
+    let landed = commit(&mut m, a, Vec::new());
+    assert_eq!(landed.committed_pos, 1);
+    assert_eq!(landed.released, [(0, 2)]);
+
+    // A third step reserves positions 2 .. 5 and position 5 from watermark 3: cell 2 is its own
+    // again, below the second step's watermark.
+    pick(&mut m, a, 3);
+    assert_eq!(cell(&m, a, 0, 2), Cell::Own);
+
+    // The pool cannot place either. Cell 1, held since the first step, is released; cell 2,
+    // which only the third reserved, is dropped.
+    let out = take(&mut m, Input::Short { request: a });
+    assert_eq!(
+        out,
+        vec![Output::Withdrawn {
+            request: a,
+            steps: 2,
+            released: vec![(0, 1)],
+            dropped: vec![(0, 2)],
+        }]
     );
 }
 

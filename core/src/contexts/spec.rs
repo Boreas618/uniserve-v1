@@ -908,6 +908,9 @@ impl Contexts {
                 let s = #[trigger] req.steps@[j];
                 let prev_rec = spec_prev_record(req, j);
                 &&& 1 <= s.bound <= self.max_len
+                // A reservation the pool has not placed asked for positions through `asked`,
+                // past the `bound` it reserved, within the length limit.
+                &&& !s.placed ==> s.bound <= s.asked && s.asked <= self.max_len
                 // C6 Placement: a step runs only over positions the pool placed.
                 &&& s.forwarded ==> s.placed
                 &&& !s.forwarded ==> s.out@.len() == 0
@@ -1611,6 +1614,7 @@ pub open(crate) spec fn spec_reserve(pre: Contexts, post: Contexts, r: usize, bo
             &&& s.bound == bound
             &&& s.asked as int == top
             &&& !s.placed
+            &&& s.pipelined == (p.steps@.len() > 0)
             &&& !s.forwarded
             &&& s.base == 0
             &&& s.top == 0
@@ -1685,6 +1689,38 @@ pub open(crate) spec fn spec_trim(pre: Contexts, p: Request, q: Request, keep: i
         &&& #[trigger] q.tab@[c]@[k] == if gone { Cell::Empty } else { p.tab@[c]@[k] }
         &&& q.pval@[c][k] == if gone { blank_val(pre.block_size as nat) } else { p.pval@[c][k] }
     }
+}
+
+/// The reach of an appended context of `ahead` before step `s` reserved (`Contexts.tla` step
+/// `watermark`): the positions past the committed ones and every step then in flight
+/// (`asked - bound`), and the context's `ahead` past them when steps were in flight. The pool
+/// held the pages of every private block starting below it before `s` asked for more; the
+/// blocks `s` itself made private start at or past it.
+pub open(crate) spec fn spec_watermark(s: Step, ahead: nat) -> int {
+    s.asked as int - s.bound as int + if s.pipelined { ahead as int } else { 0 }
+}
+
+/// The lowest watermark of steps `lo .. hi` (`lo < hi`) in an appended context of `ahead`. A
+/// commit between two reservations can lower `Upper(r)`, so a later step's watermark may lie
+/// below an earlier one's.
+pub open(crate) spec fn spec_low_mark(steps: Seq<Step>, lo: int, hi: int, ahead: nat) -> int
+    decreases hi - lo,
+{
+    if hi <= lo + 1 {
+        spec_watermark(steps[lo], ahead)
+    } else {
+        let m = spec_low_mark(steps, lo, hi - 1, ahead);
+        let w = spec_watermark(steps[hi - 1], ahead);
+        if w < m { w } else { m }
+    }
+}
+
+/// The position in context `c` from which `Short(r)` releases nothing (`Contexts.tla`
+/// `ShortMark`): the lowest watermark of the steps it drops, the unplaced ones. Every private
+/// block starting below it the pool holds; every one at or past it only a dropped reservation
+/// made private, and the pool gave its blocks up when it answered short.
+pub open(crate) spec fn spec_short_mark(pre: Contexts, p: Request, c: int) -> int {
+    spec_low_mark(p.steps@, spec_placed_count(p.steps@) as int, p.steps@.len() as int, pre.decls@[c].ahead as nat)
 }
 
 /// `Contexts.tla` `Short(r)`: the pool could not place the unplaced reservations; their steps

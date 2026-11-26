@@ -404,3 +404,68 @@ fn a_request_arriving_as_another_leaves_is_attached_once_its_row_is_free() {
         .collect();
     assert!(unattached.is_empty(), "{unattached:?}");
 }
+
+/// The `Release`s the buffer pool refused, each with the cause it stated.
+fn refused_releases(harness: &Harness) -> Vec<String> {
+    let responses = harness.responses().into_iter();
+    responses
+        .filter_map(|(request, completion)| match (&request, completion) {
+            (Request::Release { .. }, Completion::Refused { cause }) => {
+                Some(format!("{request:?}: {cause:?}"))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Requests on a small arena whose `Grow`s fall short again and again, the pages each short one
+/// gives back reused by the others: the scheduler releases, for a short `Grow`, only the blocks
+/// the pool still holds for the request, never one the pool gave up when it answered short, so
+/// the pool refuses no `Release`. Every request runs to its end, and once all have ended the pool
+/// holds no private block for any of them: nothing a short `Grow` reserved leaks.
+fn short_grows_release_only_what_the_pool_holds(deployment: Deployment) {
+    let mut harness = deployment.kv_units(16).slots(8).build();
+    let ids: Vec<_> = (1..=5u64)
+        .map(|i| harness.submit(token(i, 10 + (i as u32 % 3) * 7, 30)))
+        .collect();
+    harness.run_until(3000, |harness| {
+        ids.iter().all(|id| harness.terminal(*id).is_some())
+    });
+
+    let shorts = harness
+        .responses()
+        .into_iter()
+        .filter(|response| {
+            matches!(
+                response,
+                (Request::Grow { .. }, Completion::Shortage { .. })
+            )
+        })
+        .count();
+    assert!(shorts >= 2, "{shorts} short grows");
+    assert_eq!(refused_releases(&harness), Vec::<String>::new());
+    assert_eq!(harness.failure(), None);
+    for id in &ids {
+        assert!(
+            harness.finished_with(*id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(*id).len(), 30);
+    }
+    harness.settle(50);
+    assert_eq!(harness.held(), 0, "private blocks left in the pool");
+}
+
+#[test]
+fn short_grows_on_a_small_arena_release_only_what_the_pool_holds() {
+    short_grows_release_only_what_the_pool_holds(Deployment::tokens());
+}
+
+/// With speculation each step reserves its drafter's positions past its bound too: a short
+/// `Grow` of a request whose earlier steps landed still releases the drafter's blocks those
+/// placed steps reserved, and only those.
+#[test]
+fn short_speculative_grows_on_a_small_arena_release_only_what_the_pool_holds() {
+    short_grows_release_only_what_the_pool_holds(Deployment::tokens().speculative(2));
+}

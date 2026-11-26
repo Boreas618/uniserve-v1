@@ -176,6 +176,11 @@ pub struct Step {
     pub asked: usize,
     /// Whether the buffer pool placed the reservation (`Input::Placed`).
     pub placed: bool,
+    /// Whether steps were in flight when this step reserved (it was pipelined behind them): each
+    /// appended context's reservation then already reached its `ahead` past `asked - bound`. With
+    /// `asked - bound` it fixes the context's reach before this step reserved, below which the
+    /// buffer pool already held every private block (`spec_watermark`).
+    pub pipelined: bool,
     /// Whether `Forward` has computed this step on device.
     pub forwarded: bool,
     /// Device committed position when this step ran (`0` until `forwarded`).
@@ -393,11 +398,16 @@ pub enum Output {
         /// Cells the request no longer holds (`(context, index)`).
         released: Vec<(usize, usize)>,
     },
-    /// Steps of `request` withdrawn (`Withdraw` or `Short`), releasing `released` cells.
+    /// Steps of `request` withdrawn (`Withdraw` or `Short`). `released` names the cells whose
+    /// pages the buffer pool holds for the request, which it releases. `dropped` names the cells
+    /// only a reservation the pool could not place reserved (`Short`): the pool already gave
+    /// their blocks up when it answered short, so nothing of them is released (empty for
+    /// `Withdraw`, whose reservation the pool's table holds until it answers).
     Withdrawn {
         request: usize,
         steps: usize,
         released: Vec<(usize, usize)>,
+        dropped: Vec<(usize, usize)>,
     },
     /// Waiting or running request `request` ended and released every cell.
     Discarded { request: usize, released: Vec<(usize, usize)> },
@@ -720,6 +730,7 @@ impl Clone for Step {
             bound: self.bound,
             asked: self.asked,
             placed: self.placed,
+            pipelined: self.pipelined,
             forwarded: self.forwarded,
             base: self.base,
             top: self.top,
@@ -737,6 +748,7 @@ impl core::fmt::Debug for Step {
             .field("bound", &self.bound)
             .field("asked", &self.asked)
             .field("placed", &self.placed)
+            .field("pipelined", &self.pipelined)
             .field("forwarded", &self.forwarded)
             .field("base", &self.base)
             .field("top", &self.top)
@@ -751,6 +763,7 @@ impl PartialEq for Step {
         self.bound == other.bound
             && self.asked == other.asked
             && self.placed == other.placed
+            && self.pipelined == other.pipelined
             && self.forwarded == other.forwarded
             && self.base == other.base
             && self.top == other.top
@@ -1007,10 +1020,12 @@ impl Clone for Output {
                 request,
                 steps,
                 released,
+                dropped,
             } => Self::Withdrawn {
                 request: *request,
                 steps: *steps,
                 released: released.clone(),
+                dropped: dropped.clone(),
             },
             Self::Discarded { request, released } => Self::Discarded {
                 request: *request,

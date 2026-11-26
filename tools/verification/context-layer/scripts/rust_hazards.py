@@ -359,12 +359,28 @@ HAZARDS: tuple[Hazard, ...] = (
         mutations=(
             Mutation(
                 rel_path=f"{CONTEXTS}/ops_reserve.rs",
-                old="""        let released = trim_request(
+                old="""        let (released, dropped) = trim_request(
             &mut req,
             keep,""",
-                new="""        let released = trim_request(
+                new="""        let (released, dropped) = trim_request(
             &mut req,
             0,""",
+            ),
+        ),
+        verus=("contexts::ops_reserve", "*Contexts::short"),
+    ),
+    Hazard(
+        name="ShortReleasesUnplaced",
+        prop="ShortReleasesHeld",
+        # A shortage releases only the blocks below the lowest watermark of the
+        # steps it drops, which the pool holds; the others it drops unreleased.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_reserve.rs",
+                old="""            keep,
+            true,""",
+                new="""            keep,
+            false,""",
             ),
         ),
         verus=("contexts::ops_reserve", "*Contexts::short"),

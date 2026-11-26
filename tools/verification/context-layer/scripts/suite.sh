@@ -41,6 +41,7 @@ MC_Mtp ForgetRunning Released
 MC_Mtp AheadUnreserved Reserved|Isolated
 MC_Mtp AheadKept Released
 MC_Mtp KeyShort Coherent|Keyed
+MC_Mtp ShortReleasesUnplaced ShortReleasesHeld
 MC_Text KeepFilled Filled
 MC_Window WindowLate Windowed
 MC_Tenants Saltless SaltIsolated

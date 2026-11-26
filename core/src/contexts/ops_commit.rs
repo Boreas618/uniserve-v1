@@ -2257,6 +2257,7 @@ proof fn lemma_commit_step_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq
             let s = #[trigger] req.steps@[j];
             let prev_rec = spec_prev_record(req, j);
             &&& 1 <= s.bound <= post.max_len
+            &&& !s.placed ==> s.bound <= s.asked && s.asked <= post.max_len
             &&& s.forwarded ==> s.placed
             &&& !s.forwarded ==> s.out@.len() == 0
             &&& s.forwarded ==> {
@@ -2291,6 +2292,7 @@ proof fn lemma_commit_step_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq
                 let s = #[trigger] q.steps@[j];
                 let prev_rec = spec_prev_record(q, j);
                 &&& 1 <= s.bound <= post.max_len
+                &&& !s.placed ==> s.bound <= s.asked && s.asked <= post.max_len
                 &&& s.forwarded ==> s.placed
                 &&& !s.forwarded ==> s.out@.len() == 0
                 &&& s.forwarded ==> {
