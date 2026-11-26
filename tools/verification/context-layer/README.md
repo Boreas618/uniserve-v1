@@ -27,7 +27,7 @@ The model of the context layer: the operations the base performs on the contexts
 | C10 `Published` | A shared block of a prefix, a snapshot or a tail holds positions some request committed: a step in flight, and the positions its `ahead` wrote, publish nothing |
 | C11 `Recorded` | A request's record grows only by tokens the model samples |
 | C12 `Released` | A request holds private positions only through its committed ones and the reservation of its steps in flight; one that is not running holds no step and no private position |
-| C13 `Filled` | No private block of a running request that writes is filled by its committed positions: a commit publishes the blocks it fills; a request of `NoWrite` keeps them as its own |
+| C13 `Filled` | A private block of a running request that writes lies within its committed positions only under a key some commit published (`pubs`): a commit publishes the blocks it newly fills, and one whose key the group holds already (a duplicate) goes to the pool's commit under that key and stays the request's own until the request ends or its window passes it; a request of `NoWrite` keeps the blocks it fills as its own |
 | C14 `Windowed` | A running request holds no block of an appended context its window passed: a commit drops what leaves the window |
 | C15 `SaltIsolated` | Every shared block a request holds is named under the request's own isolation key (its salt: an adapter's identity, a client's cache salt): requests of different salts share no block |
 | C16 `TierKeyed` | A block the host tier holds holds what its key names, and a prefix or snapshot key there names tokens some request committed: a block loaded from the tier into a group is keyed there too |
@@ -58,7 +58,7 @@ The model of the context layer: the operations the base performs on the contexts
 | `AheadKept` | A commit releases the landed step's `ahead` when no step stays | `Released` |
 | `KeyShort` | A key of a context declared `after` covers the token after its block | `Keyed` (also `Coherent`) |
 | `ShortReleasesUnplaced` | A shortage releases only the private blocks below the lowest watermark of the steps it drops, which the pool holds (`ShortReleased` releases every block past the kept reservation) | `ShortReleasesHeld` |
-| `KeepFilled` | A commit publishes the private blocks the kept positions fill | `Filled` |
+| `KeepFilled` | A commit hands the pool the private blocks the kept positions newly fill | `Filled` |
 | `WindowLate` | A commit drops the blocks the window passed | `Windowed` |
 | `Saltless` | A key carries the isolation key of the request that computes the block | `SaltIsolated` |
 | `ReplaceInFlight` | A declaration changes only at a step boundary | `Released` |
