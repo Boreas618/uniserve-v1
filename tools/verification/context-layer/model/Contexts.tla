@@ -577,7 +577,9 @@ Commit(r) ==
             /\ r \notin NoWrite \/ "PublishNoWrite" \in Hazards
         pubKey(c, k) == BlockKey(ver, c, Salt[r], r2, k)
         \* A filled block whose key a shared block of the group holds already
-        \* maps that block, and its own positions are released.
+        \* stays the request's own: it holds what the group's block holds, and
+        \* the pool keeps whichever copy it still holds under the key. A later
+        \* commit publishes it once the group holds the key no more.
         dup(c, k) == full(c, k) /\ Found(g, pubKey(c, k))
         fresh == {x \in Appended \X Indices : full(x[1], x[2]) /\ ~dup(x[1], x[2])}
         \* Positions the step computed past what was kept, which no later step
@@ -591,7 +593,7 @@ Commit(r) ==
         boundary == IF (reach \div B) * B > s.base THEN (reach \div B) * B ELSE 0
         newTab(c, k) ==
             IF dropped(c, k) \/ unheld(c, k) THEN None
-            ELSE IF full(c, k) THEN Ref(pubKey(c, k))
+            ELSE IF full(c, k) /\ ~dup(c, k) THEN Ref(pubKey(c, k))
             ELSE tab[r][c][k]
         \* A request that reaches its length ends, and the steps still in
         \* flight behind it are discarded.
