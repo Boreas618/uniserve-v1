@@ -27,11 +27,13 @@ pytestmark = [pytest.mark.e2e, pytest.mark.gpu, pytest.mark.model("qwen3")]
 NAME = "qwen3-locked"
 
 #: Qwen3 under :data:`NAME` at its pinned commit, with few captured graphs
-#: and a small KV cache: the case starts it twice.
+#: and a small device arena: the case starts it twice. 3 GiB holds 32768
+#: tokens of Qwen3-30B-A3B's BF16 keys and values (48 layers, 4 KV heads of
+#: 128 dimensions: 96 KiB a token).
 OPTIONS: dict[str, Any] = {
     "model": CHECKPOINTS["qwen3"].model,
     "served_model_name": NAME,
-    "kv_cache_config": {"max_tokens": 32768},
+    "kv_cache_config": {"arena_bytes": 3 << 30},
     "chat_config": {"reasoning_parser": "none"},
     "cuda_graph_config": {
         "prefill_token_sizes": [512],
