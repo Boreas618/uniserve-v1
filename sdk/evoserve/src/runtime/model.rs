@@ -10,7 +10,7 @@ use crate::context::Context;
 use crate::mesh::{Axis, DeviceMesh};
 pub use crate::request::Forward;
 use crate::request::Request;
-use crate::tensor::Tensor;
+use crate::tensor::{DType, Tensor};
 
 /// The contexts one request keeps on the device between its steps, as a struct of them, which
 /// the base owns and lends each forward. `#[derive(Contexts)]` implements this for a struct whose
@@ -74,6 +74,24 @@ pub trait Model: Sized + 'static {
     /// once and replay it.
     fn forward(&self, batch: &mut Batch<Self::Contexts>) -> Result<Outputs>;
 
+    /// The buffers the calls of a media request (`Request::media`) are lent beside its contexts,
+    /// as the model states them from the request's record: each one's name, element type and
+    /// extents ([`Workspace`]). The base allocates every one when the request's first call runs on
+    /// a rank, zeroed, keeps it for the request's life on that rank and releases it with the
+    /// request; the model holds none of it, and states only what it computes in.
+    ///
+    /// A buffer named after a context keyed by content ([`Context::content`]) is that context's
+    /// rows of the request: the base lends them as both halves of the context, the past read-only
+    /// ([`Batch`]). Every other buffer is lent by its name to every call of the request
+    /// ([`Batch::workspace`]): what one call writes and a later one reads, such as a clip a decode
+    /// writes and a splice reads, or what a call computes in.
+    ///
+    /// The default states none: a model whose calls read only their contexts and inputs.
+    fn workspace(&self, request: &Request) -> Vec<Workspace> {
+        let _ = request;
+        Vec::new()
+    }
+
     /// The logits of `hidden`, rows of the last hidden states a step returned
     /// ([`Outputs::hidden`]): `[rows, vocabulary]` FP32, each row the distribution of the token
     /// after its own.
@@ -88,6 +106,31 @@ pub trait Model: Sized + 'static {
         Err(crate::Error::new(
             "the model computes no logits of hidden states, so it scores no prompt",
         ))
+    }
+}
+
+// NAME-PENDING: `Workspace`, `Model::workspace`.
+/// One buffer of a media request's calls ([`Model::workspace`]): the name a call asks for it by,
+/// its element type and its extents. The base lays it out contiguous, row-major.
+///
+/// Its precedent is a library's workspace: the operator states the bytes it computes in
+/// (cuDNN's `cudnnGetConvolutionForwardWorkspaceSize`, cuBLAS's workspace), and the caller owns,
+/// allocates and lends them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Workspace {
+    pub name: String,
+    pub dtype: DType,
+    pub extents: Vec<usize>,
+}
+
+impl Workspace {
+    /// The buffer `name` of `dtype` elements of `extents`.
+    pub fn new(name: impl Into<String>, dtype: DType, extents: &[usize]) -> Self {
+        Self {
+            name: name.into(),
+            dtype,
+            extents: extents.to_vec(),
+        }
     }
 }
 
@@ -188,6 +231,9 @@ pub struct Batch<'step, S = ()> {
     pub requests: &'step [Request],
     /// The requests' contexts: what earlier steps wrote and what this step writes.
     pub contexts: &'step mut S,
+    /// The buffers of a media request's call by their names ([`Model::workspace`]); empty for
+    /// every other batch.
+    pub(crate) workspace: &'step [(String, Tensor)],
     pub(crate) function: &'step str,
     /// The tokens of the step, which pick the shape it runs at.
     pub(crate) tokens: u32,
@@ -208,6 +254,7 @@ impl<S> Batch<'_, S> {
             following: self.following,
             requests: self.requests,
             contexts: part(self.contexts),
+            workspace: self.workspace,
             function: self.function,
             tokens: self.tokens,
             id: self.id,
@@ -222,6 +269,20 @@ impl<S> Batch<'_, S> {
     /// The tokens of the step.
     pub fn tokens(&self) -> u32 {
         self.tokens
+    }
+
+    /// The buffer `name` of the media request this call computes ([`Model::workspace`]): the
+    /// base's storage, which the call reads and writes through views of it.
+    ///
+    /// # Errors
+    ///
+    /// A name the model's workspace did not state for the request.
+    pub fn workspace(&self, name: &str) -> Result<&Tensor> {
+        self.workspace
+            .iter()
+            .find(|(lent, _)| lent == name)
+            .map(|(_, tensor)| tensor)
+            .ok_or_else(|| crate::Error::new(format!("the base lent no workspace `{name}`")))
     }
 }
 

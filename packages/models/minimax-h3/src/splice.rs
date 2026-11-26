@@ -19,6 +19,23 @@ const OVERLAP: usize = (FRAMES.min_frames - FRAMES.clip_frames) as usize;
 /// Frames a clip decodes beyond its body and its tail, which the timeline never shows.
 const PADDING: usize = (FRAMES.clip_latent_frames - FRAMES.tail_latent_frames) as usize;
 
+/// The frames of `clip` (`[3, frames, rows, columns]`) its successor shares: its own decode of
+/// the frames after its body, which the successor's splice fades its head against.
+///
+/// # Errors
+///
+/// A clip of fewer frames than the frame rule decodes.
+pub(crate) fn shared(clip: &Tensor) -> Result<Tensor> {
+    let native = PADDING + BODY + OVERLAP;
+    let decoded = clip.shape()[1];
+    if decoded < native {
+        return Err(Error::new(format!(
+            "a decoded clip holds at least {native} frames, not {decoded}"
+        )));
+    }
+    clip.narrow(1, decoded - native + BODY + PADDING, OVERLAP)
+}
+
 /// The runs of `clip` (`[3, frames, rows, columns]`) a splice that keeps `keep` frames places,
 /// each with the destination frame of its first frame counted from the splice's first;
 /// `previous` is the predecessor's own decode of the frames the two share.

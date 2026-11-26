@@ -30,6 +30,20 @@
 //!
 //! A step whose tokens can hold no row of it (a decode) is lent neither half: both are unbound.
 //!
+//! ## A call of a media request
+//!
+//! A media request's calls are its positions (`Request::media`): each batch of a call computes
+//! one request, whose record and call index it reads through its request. Such a call is lent
+//! the request's storage whole:
+//!
+//! | Context | `past` | `present` |
+//! | --- | --- | --- |
+//! | Overwritten, of one field | unbound | the request's live state: the field's declared extents, which a model of extents varying by request (a video's latents) views at the request's own within them |
+//! | Keyed by content | the request's rows, read-only | the same rows: the buffer of the context's name the model's workspace states (`Model::workspace`) |
+//!
+//! What its calls compute in beyond its contexts are the request's other buffers, lent by name
+//! (`Batch::workspace`).
+//!
 //! ## Positions past a step's commit
 //!
 //! Two more facts of an appended context concern the positions around the ones a step commits,
