@@ -1375,6 +1375,80 @@ fn a_recovery_records_and_publishes_its_epoch_from_the_updaters_outputs() {
     assert_eq!(status["unserved"][0], "replica 1: no device is free");
 }
 
+/// An engine a recovery starts, which no serving epoch stands beside, asks for room as its load
+/// finds the quota held: the ask reaches the leader, which makes the room from the closed epochs'
+/// storage, and the engine is answered as the leader made it, the recovery going on.
+#[test]
+fn a_recoverys_start_is_answered_the_room_the_leader_makes_for_it() {
+    const GPU: [u8; 16] = [7; 16];
+
+    let mut deployment = Deployment::new(Refusals::default());
+    let mut asks = deployment
+        .updater
+        .room_asks()
+        .expect("the asks are read once");
+    let record = EpochRecord {
+        config: deployment.target.engine.clone(),
+        previous: None,
+        status: EpochState::Preparing,
+        generation: None,
+    };
+    let update = Update::recovery(
+        4,
+        deployment.target.clone(),
+        SERVING,
+        "engine".to_owned(),
+        Recovery {
+            epoch: TARGET,
+            record,
+            replicas: vec![(0, HOST.to_owned())],
+            hosts: vec![HOST.to_owned()],
+        },
+    );
+    deployment.apply(update);
+
+    // The engine the leader starts loads its weights and lacks room for them.
+    deployment.engines.start_controlled(HOST, RECOVERED, BUILD);
+    let ask = deployment
+        .engines
+        .engine(RECOVERED)
+        .room_wanted(1, &[(GPU, 30 << 30)]);
+    deployment.engines.report(RECOVERED, ask);
+    deployment.run();
+    let wanted = asks.try_recv().expect("the start's ask reached the leader");
+    assert_eq!(
+        (
+            wanted.update(),
+            wanted.host(),
+            wanted.launch(),
+            wanted.id(),
+            wanted.devices()
+        ),
+        (4, HOST, RECOVERED, 1, [(GPU, 30 << 30)].as_slice())
+    );
+    assert!(deployment.engines.received(RECOVERED).is_empty());
+
+    deployment.updater.done(|now_ns| wanted.made(now_ns));
+    deployment.run();
+    assert_eq!(
+        deployment.engines.received(RECOVERED),
+        [command::Kind::Room(process::Room {
+            id: 1,
+            refused: String::new(),
+        })]
+    );
+    assert_eq!(deployment.updater.in_flight(), Some((4, Phase::Preparing)));
+
+    let restart = deployment
+        .updater
+        .restarts()
+        .pop()
+        .expect("the recovery's start");
+    deployment.updater.restarted(restart, RECOVERED, Some(3));
+    deployment.run();
+    assert_eq!(deployment.record(TARGET).status, EpochState::Serving);
+}
+
 /// A generation update's report names the replicas it left serving nothing and the storage it
 /// left held, as an epoch update's does.
 #[test]

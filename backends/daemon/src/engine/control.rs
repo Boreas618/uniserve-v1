@@ -59,6 +59,15 @@ pub enum NodeOp<'a> {
         epochs: &'a [u64],
         hosts: &'a [String],
     },
+    /// Retires `retire` on `host`: the deployment's claim there is made for `epoch`, keeping its
+    /// `scopes`, and the storage of the retired epochs on the node ends, but for what an epoch
+    /// that stays maps. The caller states only epochs whose engines are proven ended.
+    RetireEpochs {
+        host: &'a str,
+        epoch: u64,
+        scopes: &'a [process::Scope],
+        retire: &'a [u64],
+    },
     /// Halves (`true`) or restores (`false`) transfer link byte budgets on every node.
     ThrottleTransfers { halve: bool },
     /// Updates Storage Server settings on every joined node.
@@ -689,6 +698,15 @@ impl EngineControl {
                 self.publish_epochs(epochs, hosts)?;
                 Ok(NodeReply::Empty)
             }
+            NodeOp::RetireEpochs {
+                host,
+                epoch,
+                scopes,
+                retire,
+            } => {
+                self.retire_epochs(host, epoch, scopes, retire)?;
+                Ok(NodeReply::Empty)
+            }
             NodeOp::ThrottleTransfers { halve } => self
                 .throttle_transfers(halve)
                 .map(NodeReply::ThrottledHosts),
@@ -782,6 +800,51 @@ impl EngineControl {
                 "the daemon returned no publication result"
             );
         }
+        Ok(())
+    }
+
+    /// Claims the deployment at the Storage Server of `host` for `epoch`, keeping `scopes`, and
+    /// retires `retire` there with the claim ([`NodeOp::RetireEpochs`]).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the daemon cannot be reached, or the node refuses the claim or does not reply.
+    fn retire_epochs(
+        &self,
+        host: &str,
+        epoch: u64,
+        scopes: &[process::Scope],
+        retire: &[u64],
+    ) -> anyhow::Result<()> {
+        let (mut connection, _) = self.processes.connect()?;
+        connection.deliver(&process::Upstream {
+            kind: Some(upstream::Kind::Request(process::Request {
+                id: 1,
+                kind: Some(request::Kind::Claim(process::Claim {
+                    host: host.to_owned(),
+                    deployment: self.processes.deployment.clone(),
+                    scopes: scopes.to_vec(),
+                    // The node's daemon states the deployment's Storage Server settings, the
+                    // leader's the deployment's peer secret.
+                    storage: None,
+                    epoch,
+                    retire: retire.to_vec(),
+                    release: Vec::new(),
+                    peer_secret: Vec::new(),
+                })),
+            })),
+        })?;
+        let message: process::Downstream = connection
+            .recv_next()
+            .context("the daemon closed the connection before it replied to the claim")?;
+        let Some(downstream::Kind::Reply(reply)) = message.kind else {
+            anyhow::bail!("the daemon did not reply to the claim");
+        };
+        anyhow::ensure!(
+            reply.error.is_empty(),
+            "retiring epochs {retire:?} at {host}: {}",
+            reply.error
+        );
         Ok(())
     }
 

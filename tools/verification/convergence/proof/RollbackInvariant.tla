@@ -2301,10 +2301,16 @@ LEMMA EventsR ==
   <1> QED
     BY <1>3 DEF Events
 
+LEMMA RecoveryRoomR ==
+  ASSUME NEW b, NEW w, WorldR(w, b), NEW e
+  PROVE  WorldR(RecoveryRoom(w, e), b)
+  BY AskR, RefuseRoomR DEF RecoveryRoom, GenCmd
+
 LEMMA AdvanceUpdaterR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW es, EventsOK(es), \A j \in 1..Len(es) : EvFact(es[j], b)
   PROVE  WorldR(AdvanceUpdater(w, es), b)
   <1> DEFINE Op(x, e) == IF e.k = "report" THEN RefuseRoom(x, e.launch, e.r) ELSE x
+             RecoveryOp(x, e) == IF e.k = "report" THEN RecoveryRoom(x, e) ELSE x
   <1>1. IsSeq(es)
     BY DEF EventsOK
   <1>2. \A acc : \A j \in 1..Len(es) : WorldR(acc, b) => WorldR(Op(acc, es[j]), b)
@@ -2313,10 +2319,16 @@ LEMMA AdvanceUpdaterR ==
     <2> HIDE DEF Op
     <2> QED
       BY ONLY <1>1, <1>2, WorldR(w, b), FoldInv, IsaM("blast")
+  <1>2a. \A acc : \A j \in 1..Len(es) : WorldR(acc, b) => WorldR(RecoveryOp(acc, es[j]), b)
+    BY RecoveryRoomR
+  <1>3a. WorldR(Fold(es, w, RecoveryOp), b)
+    <2> HIDE DEF RecoveryOp
+    <2> QED
+      BY ONLY <1>1, <1>2a, WorldR(w, b), FoldInv, IsaM("blast")
   <1>4. WorldR(Settle(Progress(ResolveStops(Events(w, es), 0))), b)
     BY EventsR, ResolveStopsR, ProgressR, SettleR
   <1> QED
-    BY <1>3, <1>4 DEF AdvanceUpdater
+    BY <1>3, <1>3a, <1>4 DEF AdvanceUpdater
 
 LEMMA ClaimPreparedR ==
   ASSUME NEW b, NEW w, WorldR(w, b), U(w).phase \in {"preparing", "abandoned"}
@@ -2833,6 +2845,11 @@ LEMMA RoomMadeR ==
   PROVE  WorldR(RoomMade(w, e, outcome), b)
   BY SendR, AbandonR, SettleR DEF RoomMade
 
+LEMMA RecoveryRoomMadeR ==
+  ASSUME NEW b, NEW w, WorldR(w, b), NEW e, NEW outcome
+  PROVE  WorldR(RecoveryRoomMade(w, e, outcome), b)
+  BY SendR DEF RecoveryRoomMade, GenCmd
+
 LEMMA RevocationDoneR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW launch, NEW outcome, outcome.k = "done" => Dead(launch)
   PROVE  WorldR(RevocationDone(w, launch, outcome), b)
@@ -2873,8 +2890,8 @@ LEMMA HandleDoneR ==
       BY <1>1, <2>1, RelaunchedR
   <1> HIDE DEF w0
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, RecoveryRestartDoneR, RecoveryPublishedR, RetentionKeptR,
-       RetentionStoppedR, ReplyR, RoomMadeR, ProgramDoneR
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, RecoveryRestartDoneR, RecoveryRoomMadeR, RecoveryPublishedR,
+       RetentionKeptR, RetentionStoppedR, ReplyR, RoomMadeR, ProgramDoneR
     DEF HandleDone, w0, DoneKinds
 
 LEMMA CommitUpdateR ==
@@ -2956,8 +2973,6 @@ THEOREM ActR ==
       BY <1>0, <1>10, <2>1, <2>2 DEF Act, RevisionInputs
   <1>11. CASE input.k = "promote"
     BY <1>0, <1>1, <1>11, PromoteCmdR, ProgramAskR DEF Act, RevisionInputs
-  <1>12. CASE input.k = "stop_engine"
-    BY <1>0, <1>1, <1>12, StopR DEF Act, RevisionInputs
   <1>13. CASE input.k = "retain"
     BY <1>0, <1>1, <1>13, RetainR DEF Act, RevisionInputs, InputOK
   <1>14. CASE input.k \in RevisionInputs
@@ -2969,7 +2984,7 @@ THEOREM ActR ==
       <3> QED
         BY <1>1, <3>1, RevisionFrameR, FrameR DEF U
     <2>3. input.k \notin {"adopt", "apply", "advance", "commit", "rollback", "threshold", "begin_trial",
-                          "done", "promote", "stop_engine", "retain"}
+                          "done", "promote", "retain"}
       BY <1>14 DEF RevisionInputs
     <2>4. Act(x, input) = [[d |-> x, out |-> << >>] EXCEPT !.d = RevisionStep(x, input)]
       BY <1>14, <2>3 DEF Act
@@ -2978,7 +2993,7 @@ THEOREM ActR ==
   <1>15. CASE input.k = "steer"
     BY <1>0, <1>1, <1>15, SteerUpdateR DEF Act, RevisionInputs
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14, <1>15
+    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>13, <1>14, <1>15
     DEF InputKinds
 
 =============================================================================

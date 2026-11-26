@@ -88,10 +88,13 @@ pub(crate) fn unsupervised(engine: u64) -> EngineProcess {
 
 /// The daemon's process socket as a test plays it, at a socket of a directory of its own: it
 /// welcomes every connection and responds to each stop of an engine process once `stop` returned
-/// for its launch number, with the error `stop` returns, if any. Every other request is
-/// responded to with an error.
+/// for its launch number, with the error `stop` returns, if any, and holds every claim it is
+/// asked for ([`Self::claims`]). Every other request is responded to with an error.
 pub(crate) struct Supervision {
     pub(crate) processes: ProcessSocket,
+    /// The process socket's endpoint, as an engine control names it.
+    pub(crate) endpoint: service::Endpoint,
+    claims: Arc<std::sync::Mutex<Vec<proto::process::Claim>>>,
     _directory: tempfile::TempDir,
 }
 
@@ -102,6 +105,8 @@ impl Supervision {
         let directory = tempfile::tempdir().expect("a directory for the process socket");
         let path = directory.path().join("processes.sock");
         let listener = std::os::unix::net::UnixListener::bind(&path).expect("a process socket");
+        let claims = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let held = Arc::clone(&claims);
         std::thread::Builder::new()
             .name("test-supervision".into())
             .spawn(move || {
@@ -142,7 +147,15 @@ impl Supervision {
                                 }
                                 Err(error) => responded.error = error,
                             },
-                            _ => responded.error = "the test serves stops alone".to_owned(),
+                            Some(request::Kind::Claim(claim)) => {
+                                service::lock(&held).push(claim);
+                                responded.kind =
+                                    Some(reply::Kind::Claimed(proto::process::Claimed::default()));
+                            }
+                            _ => {
+                                responded.error =
+                                    "the test serves stops and claims alone".to_owned();
+                            }
                         }
                         let message = proto::process::Downstream {
                             kind: Some(downstream::Kind::Reply(responded)),
@@ -156,8 +169,15 @@ impl Supervision {
             .expect("start the test's supervision");
         Self {
             processes: ProcessSocket::new(service::Endpoint::unix(&path), "test".to_owned()),
+            endpoint: service::Endpoint::unix(&path),
+            claims,
             _directory: directory,
         }
+    }
+
+    /// Every claim the socket was asked for, in order.
+    pub(crate) fn claims(&self) -> Vec<proto::process::Claim> {
+        service::lock(&self.claims).clone()
     }
 }
 
