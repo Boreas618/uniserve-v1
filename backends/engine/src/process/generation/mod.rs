@@ -13,12 +13,10 @@
 //!   compiles and loads the modules the generation's launch tables name that the serving one
 //!   lacks and has every worker hand the buckets whose kernels changed to its capture thread,
 //!   which captures them while the worker serves; [`schedule`] builds the deployment's module and
-//!   registers it once, so that a module that fails fails the preparation and not the switch;
-//!   [`compare`] computes every call of a function the
-//!   generation changes by both sides on the batches the schedulers serve ([`shadow`]), or on
-//!   steps the engine forms of its own when no running request presents one that pairs
-//!   ([`drive`]), and collects what no rank could compare. Serving is untouched, and
-//!   [`discard`] gives back what a preparation built.
+//!   registers it once, so that a module that fails fails the preparation and not the switch.
+//!   The generation was verified before any of this in the engine's resident shadow sandbox
+//!   (`process::shadow`), which judges its outputs against the serving ones. Serving is
+//!   untouched, and [`discard`] gives back what a preparation built.
 //! - **Switch**: [`switch`]: the schedule and the batches' stamps at one boundary of every
 //!   scheduler, then the hottest group of the buckets the generation captures again as soon as
 //!   every rank installed it, then the kernels whole: the trial begins there. The other groups
@@ -34,7 +32,7 @@
 //! regions at once ([`profile`], `Worker::profile`), and only the buckets whose launches it
 //! changes (the kernels an entry names, the grid and every argument a launch takes,
 //! `ops::fingerprint`) are captured again beside the serving graphs; every other bucket keeps
-//! its graph, and the generation compares only the functions whose launches changed.
+//! its graph.
 //!
 //! A generation of other graph options (the buckets, the candidates, the drafts, the acceptance
 //! rule its model opens with) shapes the runners otherwise, and so does one of other modules
@@ -50,21 +48,18 @@
 //!
 //! The ranks of the epoch's peers switch, commit and roll back with this process's, in the order
 //! of every group's jobs, through the node's route (`Route::switch`); each peer prepares from its
-//! own daemon's command, and a shadow pass waits for every
-//! peer's preparation before its shadow batches reach them (`WeightBinding::prepared`); what a
-//! peer's ranks could not compare is asked once the pass ended, so it covers the shadow batches
-//! that reached them (`WeightBinding::uncompared_by_peers`).
+//! own daemon's command, and the switch waits until every rank, a peer's included, installed the
+//! buckets it moves first ([`ready_first`]).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::worker::completion::{Status, Submission};
 use anyhow::{Context as _, Result, anyhow, bail};
-use crossbeam_channel::{RecvTimeoutError, Sender, TryRecvError};
-use service::lock;
+use crossbeam_channel::Sender;
 
 use crate::batch::{Generations, Numerics};
 use crate::runner::model::Model;
@@ -74,7 +69,7 @@ use crate::worker::capture::Key;
 use crate::worker::{Change, Measured, Profiled, Recaptured, Replacement, Reshape, Worker};
 
 use super::epoch::{PeerModules, ask, at_boundary, every, stopped};
-use crate::executor::{Route, Shadow};
+use crate::executor::Route;
 use crate::process::binding::{UpdateRoom, WeightBinding};
 use crate::scheduler::Message;
 
@@ -97,11 +92,6 @@ pub(crate) struct Options {
     /// Whether CUPTI samples the graphs' program counters otherwise than for the serving ones,
     /// so every bucket of every runner is captured again.
     pub(crate) recapture: bool,
-    /// The functions a generation that reshapes the runners with other modules changes, by the
-    /// paths their kernels are registered at (every path a changed module registers: a shape's
-    /// launches pair with no serving graph's). A generation of other modules that keeps the shapes
-    /// finds the functions it changes by profiling them ([`Profiled::paths`]) and compares those.
-    pub(crate) compared: Vec<String>,
     /// The graph options the serving generation was prepared with: whether the generation's
     /// modules are the serving ones byte for byte decides whether it computes the serving model
     /// with other kernel sources ([`Plan::Sources`]).
@@ -129,9 +119,8 @@ enum Plan {
 }
 
 /// Makes generation `generation` of kernels ready beside the serving one on every worker
-/// (`Prepare`, the architecture documentation), and returns the functions it changes on this
-/// process's ranks, which its shadow pass compares ([`compare`]), and, for a generation of
-/// other graph options, the kernel sources of its packages, which every generation made once
+/// (`Prepare`, the architecture documentation), and returns, for a generation of other graph
+/// options, the kernel sources of its packages, which every generation made once
 /// it committed starts from (`ops::set_sources`).
 ///
 /// Every call a launch table of the devices names the modules its kernel reached (`ops::call`):
@@ -177,7 +166,7 @@ pub(crate) fn kernels(
     peer_modules: Option<&Arc<PeerModules>>,
     boundary: &dyn Fn(Box<dyn FnOnce() -> Result<()> + Send>) -> Result<()>,
     room: &dyn Fn(&[Recaptured], &Shapes) -> Result<()>,
-) -> Result<(Vec<String>, Option<Arc<ops::compute::Sources>>)> {
+) -> Result<Option<Arc<ops::compute::Sources>>> {
     let began = Instant::now();
     let staged = stage_kernels(workers, (generation, options), binding, room);
     let staged_at = began.elapsed();
@@ -197,12 +186,11 @@ pub(crate) fn kernels(
         recaptured,
         prepared,
         sources,
-        serving_entries,
     }) = staged
     else {
         if let Some(peer_modules) = peer_modules {
             peer_modules.finish_early(generation, Ok(()));
-            return Ok((Vec::new(), None));
+            return Ok(None);
         }
         // Even when the scheduler node's own ranks lack no modules, a peer (e.g. another pipeline
         // stage) may need to load new modules inside the scheduler node's batch boundary.
@@ -214,7 +202,7 @@ pub(crate) fn kernels(
                     .map_err(anyhow::Error::from)
             }))?;
         }
-        return Ok((Vec::new(), None));
+        return Ok(None);
     };
     // What the staging loaded for the generation is given back with it when anything after
     // fails, so a model held for it never outlives its preparation.
@@ -332,61 +320,43 @@ pub(crate) fn kernels(
             .map_err(given_back)?;
     }
 
-    let (changes, changed): (Vec<Change>, Vec<String>) = match (plan, options) {
+    let changes: Vec<Change> = match (plan, options) {
         (Plan::Shapes(shapes), Some(options)) => {
             // The model a generation of other drafts or modules serves its shapes with loads into
-            // the room made for it, before any region is mapped.
+            // the room made for it, before any region is mapped, using `nexts` so any open-time
+            // kernel compiled for this generation runs on GPU during `Model::open`.
             let models = binding
-                .load_models(workers, generation, &options.runners)
+                .load_models(workers, generation, &options.runners, &nexts)
                 .context("loading the model the generation serves with")?;
             let reshapes = regions(workers, binding, generation, options, (&shapes, models));
             let reshapes = reshapes.map_err(given_back)?;
-            let changes = reshapes
+            reshapes
                 .into_iter()
                 .map(|reshape| reshape.map_or(Change::Kernels, Change::Shapes))
-                .collect();
-            (changes, options.compared.clone())
+                .collect()
         }
         (Plan::Sources(replaced), Some(_options)) => {
-            let changed = replaced_paths(&serving_entries, &replaced);
             let sources = Arc::new(crate::worker::Sources {
                 replaced: (*replaced).clone(),
-                compared: changed.clone(),
             });
-            let changes = workers
+            workers
                 .iter()
                 .map(|_| Change::Sources(Arc::clone(&sources)))
-                .collect();
-            (changes, changed)
+                .collect()
         }
-        (Plan::Model(models, profiles), Some(options)) => {
-            // The functions the model changes on any of this process's ranks.
-            let changed: BTreeSet<String> = profiles
-                .iter()
-                .flatten()
-                .flatten()
-                .flat_map(|profiled| profiled.paths.iter().cloned())
-                .collect();
-            let changed: Vec<String> = changed.into_iter().collect();
-            let changes = models
-                .into_iter()
-                .zip(profiles)
-                .map(|(model, runners)| match model {
-                    Some(model) => Change::Model(Box::new(Replacement {
-                        model,
-                        runners,
-                        recapture: options.recapture,
-                        compared: changed.clone(),
-                    })),
-                    None => Change::Kernels,
-                })
-                .collect();
-            (changes, changed)
-        }
-        _ => (
-            workers.iter().map(|_| Change::Kernels).collect(),
-            Vec::new(),
-        ),
+        (Plan::Model(models, profiles), Some(options)) => models
+            .into_iter()
+            .zip(profiles)
+            .map(|(model, runners)| match model {
+                Some(model) => Change::Model(Box::new(Replacement {
+                    model,
+                    runners,
+                    recapture: options.recapture,
+                })),
+                None => Change::Kernels,
+            })
+            .collect(),
+        _ => workers.iter().map(|_| Change::Kernels).collect(),
     };
 
     // One generation per device: a kernel belongs to the context that loaded it. Beginning a
@@ -397,7 +367,7 @@ pub(crate) fn kernels(
         .map(|(next, (worker, change))| worker.prepare(next, change))
         .collect();
     if let Err(failure) = ended(submitted, &format!("preparing generation {generation}")) {
-        if let Err(error) = discard(&[], workers, binding, generation) {
+        if let Err(error) = discard(workers, binding, generation) {
             tracing::warn!(%error, generation, "a preparation that failed was not given back");
         }
         return Err(failure);
@@ -409,7 +379,7 @@ pub(crate) fn kernels(
         prepared_ms = (began.elapsed() - loaded_at).as_millis() as u64,
         "a generation's kernels were staged, loaded and prepared on every worker"
     );
-    Ok((changed, sources))
+    Ok(sources)
 }
 
 /// What the host-side staging of a generation made ready for [`kernels`]: each device's serving
@@ -422,8 +392,6 @@ struct Staged {
     prepared: Vec<Option<(platform::DeviceId, crate::modules::kernels::PreparedModules)>>,
     /// The kernel sources of the generation's packages, for a generation of other graph options.
     sources: Option<Arc<ops::compute::Sources>>,
-    /// The launch table entries the serving generation's buckets hold, by operator.
-    serving_entries: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Host-side staging for [`kernels`]: releases stale regions/models, measures reshaped options
@@ -472,16 +440,24 @@ fn stage_kernels(
         Some(options) if options.reshapes => Plan::Shapes(measure(
             workers,
             binding,
+            Some(&held),
             &options.runners,
             sources.as_ref(),
         )?),
         Some(options) => match sourced(&held, &serving_keys, (generation, options), &sources)? {
             Some(plan) => plan,
-            None => match remodel(workers, binding, (generation, options), (moved, &sources))? {
+            None => match remodel(
+                workers,
+                binding,
+                &held,
+                (generation, options),
+                (moved, &sources),
+            )? {
                 Some(plan) => plan,
                 None => Plan::Shapes(measure(
                     workers,
                     binding,
+                    Some(&held),
                     &options.runners,
                     sources.as_ref(),
                 )?),
@@ -517,7 +493,6 @@ fn stage_kernels(
             recaptured,
             prepared,
             sources,
-            serving_entries: serving_keys,
         })),
         Ok(None) => Ok(None),
         Err(error) => {
@@ -529,16 +504,44 @@ fn stage_kernels(
     }
 }
 
+/// Whether the modules of `stated`, a generation's graph options, are those of `serving` byte
+/// for byte: the deployment's module and the built-in packages' module each. A generation whose
+/// modules are the serving ones computes the serving model with other kernel sources at most
+/// ([`Plan::Sources`]); any other computes another model.
+///
+/// The bytes decide, not the digests: a module is a function of what it is built from, so a
+/// module of another digest whose build gives the same bytes computes the same forward, and a
+/// module never reads a kernel source (`registry::Module::build`).
+///
+/// # Errors
+///
+/// A module that does not build.
+pub(crate) fn same_modules(
+    stated: &proto::config::GraphOptions,
+    serving: &proto::config::GraphOptions,
+) -> Result<bool> {
+    let same = |next: &proto::config::Package, kept: &proto::config::Package| -> Result<bool> {
+        if next.module() == kept.module() {
+            return Ok(true);
+        }
+        let next = crate::modules::module(next).context("building the generation's module")?;
+        let kept = crate::modules::module(kept).context("building the serving module")?;
+        Ok(next.bytes() == kept.bytes())
+    };
+    let package = match (&stated.package, &serving.package) {
+        (None, None) => true,
+        (Some(next), Some(kept)) => same(next, kept)?,
+        _ => false,
+    };
+    Ok(package && same(&stated.builtins, &serving.builtins)?)
+}
+
 /// The plan of a generation whose modules are the serving ones byte for byte
 /// ([`Plan::Sources`]): the serving model with `sources`, the kernel sources of the
 /// generation's packages, whose replaced keys are those of the serving modules, among the ones the
 /// serving launch tables name (`entries`), that the same calls compute under other keys with
 /// them. `None` when a module differs from the serving one's bytes: the generation computes
 /// another model.
-///
-/// The bytes decide, not the digests: a module is a function of what it is built from, so a
-/// module of another digest whose build gives the same bytes computes the same forward, and a
-/// module never reads a kernel source (`registry::Module::build`).
 ///
 /// # Errors
 ///
@@ -553,21 +556,7 @@ fn sourced(
     let (Some(serving), Some(sources)) = (held.first(), sources) else {
         return Ok(None);
     };
-    let same = |next: &proto::config::Package, kept: &proto::config::Package| -> Result<bool> {
-        if next.module() == kept.module() {
-            return Ok(true);
-        }
-        let next = crate::modules::module(next).context("building the generation's module")?;
-        let kept = crate::modules::module(kept).context("building the serving module")?;
-        Ok(next.bytes() == kept.bytes())
-    };
-    let (stated, kept) = (&options.stated, &options.serving);
-    let package = match (&stated.package, &kept.package) {
-        (None, None) => true,
-        (Some(next), Some(kept)) => same(next, kept)?,
-        _ => false,
-    };
-    if !package || !same(&stated.builtins, &kept.builtins)? {
+    if !same_modules(&options.stated, &options.serving)? {
         return Ok(None);
     }
 
@@ -612,27 +601,6 @@ fn captures(
     )
 }
 
-/// The paths of the calls among `entries`, the serving launch tables' entries by operator, whose
-/// modules a generation of other kernel sources replaces (`replaced`): the functions its paired
-/// forwards compare.
-fn replaced_paths(
-    entries: &BTreeMap<String, BTreeSet<String>>,
-    replaced: &BTreeMap<compile::Key, compile::Key>,
-) -> Vec<String> {
-    let paths: BTreeSet<String> = entries
-        .values()
-        .flatten()
-        .filter(|entry| {
-            entry
-                .split(' ')
-                .skip(2)
-                .any(|word| compile::Key::parse(word).is_ok_and(|key| replaced.contains_key(&key)))
-        })
-        .filter_map(|entry| entry.split(' ').next().map(str::to_owned))
-        .collect();
-    paths.into_iter().collect()
-}
-
 /// The plan of a generation of other modules that keeps the shapes ([`kernels`]): its model,
 /// loaded on every rank of `workers` over the weights the rank serves, and every runner profiled
 /// with it ([`profile`]); `None` when a runner's forwards with it do not fit the runner's region
@@ -645,12 +613,43 @@ fn replaced_paths(
 fn remodel(
     workers: &[Arc<Worker>],
     binding: &WeightBinding,
+    held: &[Arc<ops::Generation>],
     (generation, options): (u64, &Options),
     (moved, sources): (bool, &Option<Arc<ops::compute::Sources>>),
 ) -> Result<Option<Plan>> {
-    let models = binding
-        .load_models(workers, generation, &options.runners)
-        .context("loading the model the generation serves with")?;
+    // Key the serving generations against this update's kernel sources so `Model::open` launches
+    // unchanged open-time kernels directly from `held` and detects any new or source-modified
+    // open-time kernel that must first be compiled and loaded in `Plan::Shapes`.
+    let keyed: Vec<Arc<ops::Generation>> = held
+        .iter()
+        .map(|serving| match sources {
+            Some(sources) => Arc::new(
+                serving
+                    .next(serving.number())
+                    .with_sources(Arc::clone(sources)),
+            ),
+            None => Arc::clone(serving),
+        })
+        .collect();
+    let models = match binding.load_models(workers, generation, &options.runners, &keyed) {
+        Ok(models) => models,
+        Err(error)
+            if error
+                .to_string()
+                .contains("the generation loaded no module ") =>
+        {
+            tracing::info!(
+                generation,
+                %error,
+                "the generation's model open requires an unloaded module: staging it in shapes \
+                 of its own"
+            );
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(error).context("loading the model the generation serves with");
+        }
+    };
     // A video pipeline's runners reopen their pipelines in shapes of their own: only a causal
     // language model computes another model's forwards in the serving shapes' graphs.
     if models.iter().flatten().any(|model| model.text().is_none()) {
@@ -883,13 +882,18 @@ fn finish_prepared(
 pub(crate) fn measure(
     workers: &[Arc<Worker>],
     binding: &WeightBinding,
+    held: Option<&[Arc<ops::Generation>]>,
     options: &GraphOptions,
     sources: Option<&Arc<ops::compute::Sources>>,
 ) -> Result<Shapes> {
     std::thread::scope(|scope| {
         let measured: Vec<_> = workers
             .iter()
-            .map(|worker| scope.spawn(move || measure_one(worker, binding, options, sources)))
+            .enumerate()
+            .map(|(index, worker)| {
+                let serving = held.and_then(|generations| generations.get(index));
+                scope.spawn(move || measure_one(worker, binding, serving, options, sources))
+            })
             .collect();
         measured
             .into_iter()
@@ -908,21 +912,35 @@ pub(crate) fn measure(
 fn measure_one(
     worker: &Arc<Worker>,
     binding: &WeightBinding,
+    serving: Option<&Arc<ops::Generation>>,
     options: &GraphOptions,
     sources: Option<&Arc<ops::compute::Sources>>,
 ) -> Result<Vec<Option<Measured>>> {
+    let keyed = serving.map(|serving| match sources {
+        Some(sources) => Arc::new(
+            serving
+                .next(serving.number())
+                .with_sources(Arc::clone(sources)),
+        ),
+        None => Arc::clone(serving),
+    });
     let model = binding
-        .meta_models(std::slice::from_ref(worker), options)
+        .meta_models(
+            std::slice::from_ref(worker),
+            options,
+            keyed.as_ref().map(std::slice::from_ref),
+        )
         .context("loading the model the generation serves with over meta weights")?
         .pop()
         .flatten();
-    let (model, weights) = match model {
-        Some((model, weights)) => (Some(model), weights),
-        None => (None, 0),
+    let (model, weights, open_keys) = match model {
+        Some((model, weights, open_keys)) => (Some(model), weights, open_keys),
+        None => (None, 0, crate::modules::kernels::Keys::new()),
     };
     let mut shapes = worker.measure(options, model, sources.cloned())?;
     if let Some(first) = shapes.iter_mut().flatten().next() {
         first.extra = first.extra.saturating_add(weights);
+        first.keys.extend(open_keys);
     }
     Ok(shapes)
 }
@@ -993,7 +1011,6 @@ fn regions(
             model,
             regions,
             recapture: options.recapture,
-            compared: options.compared.clone(),
         })));
     }
     Ok(reshapes)
@@ -1044,7 +1061,9 @@ pub(crate) fn room(
     let shapes = match options {
         // The room a shape takes follows from its forwards' allocations, whatever keys its
         // modules are compiled under.
-        Some(options) if options.reshapes => measure(workers, binding, &options.runners, None)?,
+        Some(options) if options.reshapes => {
+            measure(workers, binding, None, &options.runners, None)?
+        }
         _ => Shapes::new(),
     };
     if !recapture && options.is_none() {
@@ -1108,172 +1127,6 @@ pub(crate) fn schedule(
     crate::scheduler::Scheduler::check_schedule(&built, module.as_ref())
         .map_err(|fault| anyhow!("the generation's schedule: {fault}"))?;
     Ok((built, module))
-}
-
-/// What judges a shadow pass's measured differences, refusing the generation when they are
-/// beyond its tolerance.
-type Judge<'a> = &'a dyn Fn(&[f64]) -> Result<()>;
-
-/// Compares the functions generation `generation` changes (`changed` on this process's ranks,
-/// and what every peer's preparation found changed on its ranks: the paths their kernels are
-/// registered at) with the serving ones on every rank, this process's and its peers': waits until
-/// every peer's own preparation of the generation ended, runs the shadow pass when a function
-/// changed ([`shadow`]), and returns what the ranks could not compare once the pass ended, this
-/// process's workers' then every peer's in rank order, without repeats. Nothing is uncompared
-/// when no function changed.
-///
-/// # Errors
-///
-/// A peer whose preparation failed or did not end within its bound, the shadow pass's failure,
-/// or a peer's failure to respond.
-pub(crate) fn compare(
-    shadows: &[Arc<Mutex<Shadow>>],
-    workers: &[Arc<Worker>],
-    binding: &WeightBinding,
-    generation: u64,
-    changed: &[String],
-    bound: Duration,
-    judge: Option<Judge<'_>>,
-) -> Result<Vec<String>> {
-    // No shadow batch of the generation reaches a peer's ranks before they hold it.
-    let mut changed: BTreeSet<String> = changed.iter().cloned().collect();
-    changed.extend(binding.prepared(generation)?);
-    if changed.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let changed: Vec<String> = changed.into_iter().collect();
-    shadow(shadows, workers, generation, &changed, bound)?;
-    if let Some(judge) = judge {
-        let diffs: Vec<f64> = workers
-            .iter()
-            .flat_map(|worker| worker.comparison_diffs())
-            .collect();
-        if !diffs.is_empty() {
-            judge(&diffs)?;
-        }
-    }
-    let mut uncompared = self::uncompared(workers);
-    for entry in binding.uncompared_by_peers()? {
-        if !uncompared.contains(&entry) {
-            uncompared.push(entry);
-        }
-    }
-    Ok(uncompared)
-}
-
-/// What `workers` have no comparison for in the generation update in flight, each with the
-/// reason, in the workers' order and without repeats ([`Worker::uncompared`]).
-pub(crate) fn uncompared(workers: &[Arc<Worker>]) -> Vec<String> {
-    let mut uncompared: Vec<String> = Vec::new();
-    for worker in workers {
-        for entry in worker.uncompared() {
-            if !uncompared.contains(&entry) {
-                uncompared.push(entry);
-            }
-        }
-    }
-    uncompared
-}
-
-/// Compares each changed function of generation `generation`, which every rank has prepared, with
-/// the serving one on the batches the schedulers serve: a pass of every scheduler's [`Shadow`]
-/// runs each batch of a group and shape it has not shadowed as a shadow batch of the generation,
-/// whose paired forward computes every call of a changed function by both sides and records its
-/// largest relative difference for the `trial` controller. What a rank could not compare its
-/// worker states once the pass ended ([`uncompared`]).
-///
-/// Paired forwards follow served batches alone (when no client traffic is active, the controller /
-/// daemon submits a normal probe request through the ordinary request path). A pass responds once
-/// its shadow batches ended and, for a scheduler that forms progress batches, one of them was a
-/// decode or a verification ([`Shadow::open`]). A pass still open at `bound` is closed on the
-/// batches it shadowed when they all ended ([`Shadow::close`]): its scheduler's running requests
-/// formed prompts alone meanwhile. Until a paired forward of this process's `workers` compared a
-/// call of a changed function (`Worker::paired`; for a generation that changes none, a probe's
-/// judgement of a whole step), a further pass is opened over the next batches until `bound`
-/// elapses: a paired forward that reached no changed call compared nothing, so it does not end
-/// the comparison, and its shape is shadowed no more (`Worker::barren`).
-pub(crate) fn shadow(
-    shadows: &[Arc<Mutex<Shadow>>],
-    workers: &[Arc<Worker>],
-    generation: u64,
-    changed: &[String],
-    bound: Duration,
-) -> Result<()> {
-    let deadline = Instant::now() + bound;
-    let paired = || workers.iter().map(|worker| worker.paired()).sum::<u64>();
-    let end = || {
-        for shadow in shadows {
-            lock(shadow).end();
-        }
-    };
-    let nothing = |why: String| {
-        let unpaired = uncompared(workers);
-        anyhow!(
-            "the shadow pass of the changed functions ({}) {why}, so nothing was compared, and \
-             the update is abandoned rather than passed without the comparison{}",
-            changed.join(", "),
-            match unpaired.is_empty() {
-                true => String::new(),
-                false => format!(" ({})", unpaired.join("; ")),
-            }
-        )
-    };
-
-    loop {
-        let mut replies = Vec::with_capacity(shadows.len());
-        for shadow in shadows {
-            let (reply, replied) = crossbeam_channel::bounded(1);
-            lock(shadow).open(generation, reply);
-            replies.push(replied);
-        }
-
-        for (index, replied) in replies.iter().enumerate() {
-            // At the bound, a pass that shadowed batches which all ended, none of them a
-            // progress batch, responds with what they compared; one that shadowed none, or
-            // whose shadow batches are still in flight, stays unanswered and times out.
-            let response = match replied.recv_deadline(deadline) {
-                Err(RecvTimeoutError::Timeout) => {
-                    lock(&shadows[index]).close();
-                    replied.try_recv().map_err(|error| match error {
-                        TryRecvError::Empty => RecvTimeoutError::Timeout,
-                        TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
-                    })
-                }
-                received => received,
-            };
-            let failed = match response {
-                Ok(Ok(())) => None,
-                Ok(Err(error)) => Some(anyhow!("scheduler {index}: {error}")),
-                Err(RecvTimeoutError::Disconnected) => Some(anyhow!(
-                    "the shadow pass of scheduler {index} was ended without a response"
-                )),
-                Err(RecvTimeoutError::Timeout) => Some(nothing(format!(
-                    "waited {}s: no running request ran a step on scheduler {index} that pairs",
-                    bound.as_secs()
-                ))),
-            };
-            if let Some(failure) = failed {
-                end();
-                return Err(failure);
-            }
-        }
-
-        // A process of no worker of its own (its ranks are its peers') pairs nothing here.
-        if workers.is_empty() || paired() > 0 {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            end();
-            return Err(nothing(format!(
-                "waited {}s: no paired forward of the served batches reached a changed call",
-                bound.as_secs()
-            )));
-        }
-        std::thread::sleep(
-            Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())),
-        );
-    }
 }
 
 /// What a generation update that captures `recaptured` again on each of this process's workers
@@ -2067,8 +1920,7 @@ pub(crate) fn reclaim_at_boundary(
 }
 
 /// Gives back what was prepared of generation `generation`, which never served (a `Rollback`
-/// before the switch, or a preparation that failed or was abandoned): every scheduler's shadow
-/// pass ends without a response, every worker releases the generation's graphs, its runners' shapes and
+/// before the switch, or a preparation that failed or was abandoned): every worker releases the generation's graphs, its runners' shapes and
 /// the kernels only they held, and `binding` the regions the shapes mapped. The policy was only
 /// tried, and nothing of it is held.
 ///
@@ -2076,15 +1928,10 @@ pub(crate) fn reclaim_at_boundary(
 ///
 /// A device that did not release the generation, or a region that was not given back.
 pub(crate) fn discard(
-    shadows: &[Arc<Mutex<Shadow>>],
     workers: &[Arc<Worker>],
     binding: &WeightBinding,
     generation: u64,
 ) -> Result<()> {
-    for shadow in shadows {
-        lock(shadow).end();
-    }
-
     let released = ended(
         workers
             .iter()

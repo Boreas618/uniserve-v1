@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::device::{
     CompileConfig, CudaGraphConfig, DEFAULT_REPORT_PERIOD, DeviceConfig, DeviceKind, GraphOptions,
-    MoeConfig, Package, WorkerConfig, positive,
+    MoeConfig, Package, ShadowBounds, WorkerConfig, positive,
 };
 use super::media::{MediaConfig, VideoConfig};
 use super::serving::{
@@ -572,6 +572,7 @@ impl EngineConfig {
             watchdog_timeout: _,
             join_timeout: _,
             compare_timeout: _,
+            shadow: _,
             standby,
             standby_storage,
             report_period: _,
@@ -999,9 +1000,12 @@ pub struct Tuning {
     /// How long a job may stay in flight before it is reported stalled
     /// (`worker_config.watchdog_timeout`).
     pub watchdog_timeout: Duration,
-    /// How long a generation update's shadow pass and a peer's own preparation are waited for
-    /// (`worker_config.compare_timeout`).
+    /// How long the resident shadow sandbox's probe steps of a generation, and a peer's wait for
+    /// the generation's staged modules, may take (`worker_config.compare_timeout`).
     pub compare_timeout: Duration,
+    /// The bounds the resident shadow sandbox judges a kernel generation by
+    /// (`worker_config.shadow`).
+    pub shadow: ShadowBounds,
     /// Whether the processes emit their NVTX ranges (`profiling_config.nvtx_ranges`).
     pub nvtx_ranges: bool,
     /// Where and how the schedulers publish their KV events (`kv_events_config`).
@@ -1047,6 +1051,7 @@ impl Tuning {
             report_period: config.worker.report_period,
             watchdog_timeout: config.worker.watchdog_timeout,
             compare_timeout: config.worker.compare_timeout,
+            shadow: config.worker.shadow,
             nvtx_ranges: config.profiling.nvtx_ranges,
             kv_events: config.kv_events.clone(),
             starvation_timeout: config.scheduler.starvation_timeout,
@@ -1081,6 +1086,15 @@ impl Tuning {
             report_period_ms: millis(self.report_period),
             watchdog_timeout_ms: millis(self.watchdog_timeout),
             compare_timeout_ms: millis(self.compare_timeout),
+            shadow: Some(crate::request::wire::ShadowBounds {
+                strict_tolerance: self.shadow.strict_tolerance,
+                logit_ceiling: self.shadow.logit_ceiling,
+                js_max: self.shadow.js_max,
+                l1_mean: self.shadow.l1_mean,
+                top1_dlogp_p95: self.shadow.top1_dlogp_p95,
+                near_tie: self.shadow.near_tie,
+                operator_tolerance: self.shadow.operator_tolerance,
+            }),
             nvtx_ranges: self.nvtx_ranges,
             kv_events_endpoint: self.kv_events.endpoint.clone(),
             kv_events_replay_endpoint: self.kv_events.replay_endpoint.clone(),
@@ -1126,6 +1140,18 @@ impl Tuning {
             report_period: Duration::from_millis(command.report_period_ms),
             watchdog_timeout: Duration::from_millis(command.watchdog_timeout_ms),
             compare_timeout: Duration::from_millis(command.compare_timeout_ms),
+            shadow: command
+                .shadow
+                .as_ref()
+                .map_or_else(ShadowBounds::default, |bounds| ShadowBounds {
+                    strict_tolerance: bounds.strict_tolerance,
+                    logit_ceiling: bounds.logit_ceiling,
+                    js_max: bounds.js_max,
+                    l1_mean: bounds.l1_mean,
+                    top1_dlogp_p95: bounds.top1_dlogp_p95,
+                    near_tie: bounds.near_tie,
+                    operator_tolerance: bounds.operator_tolerance,
+                }),
             nvtx_ranges: command.nvtx_ranges,
             kv_events: KvEventsConfig {
                 endpoint: command.kv_events_endpoint.clone(),

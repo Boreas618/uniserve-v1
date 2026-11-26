@@ -267,6 +267,7 @@ pub(crate) fn listed(arguments: &[Arg<'_>]) -> Vec<Argument> {
         .map(|arg| match arg {
             Arg::Read(tensor) => Argument::Read(tensor.id),
             Arg::Write(tensor) => Argument::Write(tensor.id),
+            Arg::Clobber(tensor) => Argument::Clobber(tensor.id),
             Arg::Float(value) => Argument::Float(*value),
             Arg::Integer(value) => Argument::Integer(*value),
             Arg::Output(_) => Argument::Output,

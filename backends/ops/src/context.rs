@@ -506,12 +506,6 @@ pub struct Group {
     meet: Option<Meet>,
     /// Optional intra-process pre-launch step barrier aligning local ranks before `cuGraphLaunch`.
     step_barrier: Option<Arc<StepBarrier>>,
-    /// The group of the same members over a communicator of their own that a context apart from
-    /// this group's ([`Context::apart`]) issues its collectives through: the detached paired
-    /// forwards of a generation update, whose collectives a shadow thread issues while the
-    /// serving forwards issue theirs through this group, so the two never share a
-    /// communicator's order. `None` for a group made without one ([`Group::with_apart`]).
-    apart: Option<Arc<Group>>,
 }
 
 impl Group {
@@ -533,7 +527,6 @@ impl Group {
             next: AtomicUsize::new(0),
             meet: None,
             step_barrier: None,
-            apart: None,
         })
     }
 
@@ -546,43 +539,6 @@ impl Group {
     /// When a stream cannot be created.
     pub fn reserve_side_streams(device: platform::DeviceId, count: usize) -> Result<()> {
         Ok(Stream::reserve(device, SIDE_PRIORITY, count)?)
-    }
-
-    /// The group with `apart`, a group of the same members over a communicator split from this
-    /// one's, as the group a context apart from this group's issues its collectives through
-    /// ([`Context::apart`]).
-    #[must_use]
-    pub fn with_apart(self, apart: Group) -> Self {
-        Self {
-            apart: Some(Arc::new(apart)),
-            ..self
-        }
-    }
-
-    /// A group of the same members over a communicator of their own, split from this group's
-    /// (`ncclCommSplit`), with a side stream of its own and meeting as `meet` states: what
-    /// [`Group::with_apart`] takes. Collective over the communicator: every member calls it at
-    /// the same point of its start, from a thread of its own.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Platform`] when the communicator cannot be split or the side stream made.
-    pub fn split_apart(&self, meet: Option<Meet>) -> Result<Self> {
-        let child = {
-            let communicator = self.communicator();
-            let members: Vec<i32> = (0..communicator.size()).collect();
-            communicator
-                .split(&members, communicator.rank())?
-                .ok_or_else(|| Error::Unsupported {
-                    operation: "a group apart from another",
-                    reason: "the communicator's split gave this member no communicator".to_owned(),
-                })?
-        };
-        let group = Self::new(child)?;
-        Ok(match meet {
-            Some(meet) => group.with_meet(meet),
-            None => group,
-        })
     }
 
     /// Attaches a lock-free intra-process pre-launch step barrier to align local ranks before
@@ -637,7 +593,6 @@ impl Group {
             next: AtomicUsize::new(0),
             meet: None,
             step_barrier: None,
-            apart: None,
         })
     }
 
@@ -676,18 +631,7 @@ impl Group {
     /// [`Error::Unsupported`] while a group beside this one ([`Group::beside`]) is still held,
     /// which leaves the communicator to it; the side stream's or NCCL's failure, after which the
     /// communicator's remaining resources are leaked.
-    pub fn destroy(mut self) -> Result<()> {
-        // The communicator split from this one goes first: a parent cannot retire while a child
-        // still communicates.
-        if let Some(apart) = self.apart.take() {
-            Arc::into_inner(apart)
-                .ok_or_else(|| Error::Unsupported {
-                    operation: "destroying a group's communicator",
-                    reason: "a context apart from it still holds the group apart from it"
-                        .to_owned(),
-                })?
-                .destroy()?;
-        }
+    pub fn destroy(self) -> Result<()> {
         self.side.synchronize()?;
 
         let communicator =
@@ -752,8 +696,8 @@ const BRANCH_PRIORITY: i32 = 0;
 /// (`fork`), and the stream waits for its end (one of `ends`) when the launch is finished
 /// ([`crate::compute::finish`]). Under a capture the two events make the launch a branch of the
 /// captured graph that joins it again where it is finished; outside one they order the two
-/// streams on the device. The branch is the context's alone: a context beside it, apart from it
-/// or a rehearsal of it makes its own, so two forwards computing at once never share one.
+/// streams on the device. The branch is the context's alone: a context beside it or a rehearsal
+/// of it makes its own, so two forwards computing at once never share one.
 pub(crate) struct Branch {
     side: Stream,
     fork: Event,
@@ -841,9 +785,6 @@ pub struct Context {
     /// Whether this is a rehearsal ([`Context::rehearsal`]): it launches, and its collectives and
     /// expert exchanges issue nothing.
     rehearsal: bool,
-    /// Whether this context is apart from the one it was made from ([`Context::apart`]): every
-    /// group set on it later ([`Context::set_axes`]) is replaced by the group apart from it.
-    apart: bool,
     /// Whether a launch table is being recorded ([`Context::record_launches`]): read outside the
     /// state's lock by what folds into a call's fingerprint ([`fold_installed`]), which runs for
     /// every kernel operand.
@@ -865,7 +806,7 @@ pub(crate) struct State {
     /// nesting of [`crate::call`] and [`crate::dispatch::begin_call`]/`end_call` so an inner call
     /// (e.g. a copy inside a package kernel) never discards modules reached by its enclosing call.
     pub(crate) reached: Vec<Vec<compile::Key>>,
-    /// The comparison of an update's two sides a paired forward computes under
+    /// The comparison of an update's two sides a diagnostic forward computes under
     /// ([`crate::comparison`]).
     pub(crate) comparison: Option<Arc<dyn Any + Send + Sync>>,
     /// How deep the calls in progress lie inside work no comparison reads
@@ -1020,7 +961,6 @@ impl Context {
             allocator: Arc::new(allocator(region)),
             state: Arc::new(Mutex::new(State::new(Some(kernels)))),
             rehearsal: false,
-            apart: false,
             recording: Arc::default(),
             branch: Arc::default(),
         }
@@ -1079,71 +1019,6 @@ impl Context {
             allocator: Arc::new(self.allocator.alike()),
             state: Arc::new(Mutex::new(state)),
             rehearsal: false,
-            apart: false,
-            recording: Arc::default(),
-            branch: Arc::default(),
-        })
-    }
-
-    /// A launching context apart from this one, for the detached paired forwards of a
-    /// generation update on a thread of their own: the same GPU, kernels, axes, expert exchange
-    /// and expert load, each group's collectives issued through the group apart from it
-    /// ([`Group::with_apart`]), on `stream`, and an allocator of its own over `region`. Its
-    /// forwards launch while this context's run, on another stream, through other
-    /// communicators, into other memory: nothing of this context's is read or written but the
-    /// kernels and the expert exchange's description.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Unsupported`] for a meta context, a rehearsal, or a group made with no group
-    /// apart from it.
-    pub fn apart(&self, stream: Stream, region: DeviceRange) -> Result<Self> {
-        let ordinal = match &self.device {
-            Some((ordinal, _)) if !self.rehearsal => *ordinal,
-            _ => {
-                return Err(Error::Unsupported {
-                    operation: "a context apart from another",
-                    reason: "only a launching context that is no rehearsal has one".to_owned(),
-                });
-            }
-        };
-
-        let state = {
-            let held = self.state();
-            let mut state = State::new(held.kernels.clone());
-            let mut apart = Vec::with_capacity(held.axes.len());
-            for (group, split, _) in &held.axes {
-                let group =
-                    match group {
-                        Some(group) => Some(group.apart.clone().ok_or_else(|| {
-                            Error::Unsupported {
-                                operation: "a context apart from another",
-                                reason: "a collective group was made with no group apart from it"
-                                    .to_owned(),
-                            }
-                        })?),
-                        None => None,
-                    };
-                // The multicast memory is the given group's communicator's, which the group
-                // apart from it does not share.
-                apart.push((group, *split, None));
-            }
-
-            // The first axis is the one a forward's collectives go along outside any other.
-            (state.group, state.split, state.multicast) =
-                apart.first().cloned().unwrap_or((None, None, None));
-            state.axes = apart;
-            state.exchange = held.exchange;
-            state.load = held.load.clone();
-            state
-        };
-
-        Ok(Self {
-            device: Some((ordinal, stream)),
-            allocator: Arc::new(allocator(region)),
-            state: Arc::new(Mutex::new(state)),
-            rehearsal: false,
-            apart: true,
             recording: Arc::default(),
             branch: Arc::default(),
         })
@@ -1193,7 +1068,6 @@ impl Context {
             allocator: Arc::new(allocator(region)),
             state: Arc::new(Mutex::new(state)),
             rehearsal: false,
-            apart: false,
             recording: Arc::default(),
             branch: Arc::clone(&self.branch),
         })
@@ -1238,7 +1112,6 @@ impl Context {
             allocator: Arc::new(allocator(region)),
             state: Arc::new(Mutex::new(state)),
             rehearsal: true,
-            apart: false,
             recording: Arc::default(),
             branch: Arc::default(),
         })
@@ -1256,7 +1129,6 @@ impl Context {
             allocator: Arc::new(region.map_or_else(Allocator::counting, allocator)),
             state: Arc::new(Mutex::new(State::new(Some(Arc::new(Generation::new(0)))))),
             rehearsal: false,
-            apart: false,
             recording: Arc::default(),
             branch: Arc::default(),
         }
@@ -1272,7 +1144,6 @@ impl Context {
             allocator: Arc::clone(&self.allocator),
             state: Arc::clone(&self.state),
             rehearsal: self.rehearsal,
-            apart: self.apart,
             recording: Arc::clone(&self.recording),
             branch: Arc::clone(&self.branch),
         });
@@ -1449,19 +1320,6 @@ impl Context {
     pub fn set_axes(&self, axes: Vec<Member>) -> Result<()> {
         let mut checked = Vec::with_capacity(axes.len());
         for member in axes {
-            // A context apart from another communicates through the groups apart from the ones
-            // it is given, with no multicast memory: that is the given group's communicator's.
-            let member = match (self.apart, &member.group) {
-                (true, Some(group)) => Member {
-                    group: Some(group.apart.clone().ok_or_else(|| Error::Unsupported {
-                        operation: "an axis of a context apart from another",
-                        reason: "the axis's group was made with no group apart from it".to_owned(),
-                    })?),
-                    multicast: None,
-                    ..member
-                },
-                _ => member,
-            };
             checked.push(self.axis(member)?);
         }
 

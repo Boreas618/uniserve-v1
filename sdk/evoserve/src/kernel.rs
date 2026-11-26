@@ -24,6 +24,9 @@ use crate::{Result, abi, base};
 pub enum Arg<'a> {
     Read(&'a Tensor),
     Write(&'a mut Tensor),
+    /// A tensor the kernel may overwrite as scratch: an input the call consumes, whose content
+    /// after it is no part of its result ([`crate::abi::Argument::Clobber`]).
+    Clobber(&'a mut Tensor),
     Float(f64),
     Integer(i128),
     /// A tensor the kernel creates and binds into this unbound handle.
@@ -139,6 +142,14 @@ impl<'a> Arg<'a> {
         }
     }
 
+    /// The tensor an [`Arg::Clobber`] names.
+    pub fn clobbered(self) -> Result<&'a mut Tensor> {
+        match self {
+            Self::Clobber(tensor) => Ok(tensor),
+            other => Err(expected_arg("a tensor clobbered", &other)),
+        }
+    }
+
     /// The unbound tensor an [`Arg::Output`] names.
     pub fn output(self) -> Result<&'a mut Tensor> {
         match self {
@@ -217,6 +228,7 @@ pub fn entries(arguments: &mut [Arg<'_>]) -> (Vec<u8>, usize) {
         let (kind, value): (ArgKind, u128) = match argument {
             Arg::Read(tensor) => (ArgKind::Read, u128::from(tensor.id)),
             Arg::Write(tensor) => (ArgKind::Write, u128::from(tensor.id)),
+            Arg::Clobber(tensor) => (ArgKind::Clobber, u128::from(tensor.id)),
             Arg::Borrow(handle) => (ArgKind::Borrow, u128::from(*handle)),
             Arg::Float(value) => (ArgKind::Float, u128::from(value.to_bits())),
             Arg::Integer(value) => (ArgKind::Integer, *value as u128),
@@ -377,7 +389,7 @@ fn default_launch_listed<O: Op>(kernel: &dyn Kernel<O>, listed: &[Argument]) -> 
     let mut tensors: Vec<ManuallyDrop<Tensor>> = listed
         .iter()
         .filter_map(|argument| match argument {
-            Argument::Read(handle) | Argument::Write(handle) => {
+            Argument::Read(handle) | Argument::Write(handle) | Argument::Clobber(handle) => {
                 Some(ManuallyDrop::new(Tensor::from_handle(*handle)))
             }
             Argument::Output => Some(ManuallyDrop::new(Tensor::unbound())),
@@ -403,6 +415,7 @@ fn default_launch_listed<O: Op>(kernel: &dyn Kernel<O>, listed: &[Argument]) -> 
                     match tensor {
                         Argument::Read(_) => Arg::Read(held),
                         Argument::Write(_) => Arg::Write(held),
+                        Argument::Clobber(_) => Arg::Clobber(held),
                         _ => Arg::Output(held),
                     }
                 }
@@ -419,7 +432,7 @@ fn default_launch_listed<O: Op>(kernel: &dyn Kernel<O>, listed: &[Argument]) -> 
         .filter(|argument| {
             matches!(
                 argument,
-                Argument::Read(_) | Argument::Write(_) | Argument::Output
+                Argument::Read(_) | Argument::Write(_) | Argument::Clobber(_) | Argument::Output
             )
         })
         .zip(tensors)

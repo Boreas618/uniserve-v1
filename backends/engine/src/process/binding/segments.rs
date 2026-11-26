@@ -705,6 +705,28 @@ impl WeightBinding {
         Ok(facts)
     }
 
+    /// Returns how many leading segments of a shared region's segment `table` are still retained by
+    /// at least one other epoch across all local ranks of `groups` that hold a device cache,
+    /// keeping at least segment 0. Returns `None` when no local rank of `groups` holds a device
+    /// cache.
+    pub(crate) fn shared_tail_kept(
+        &self,
+        groups: &[GroupId],
+        table: &[(storage::Segment, u32, u32)],
+    ) -> Result<Option<usize>> {
+        let mut kept: Option<usize> = None;
+        for rank in &self.ranks {
+            let rank = lock(rank);
+            if !rank.of(groups) || rank.cache.is_none() {
+                continue;
+            }
+            let (quota, _) = rank.client.usage(rank.device)?;
+            let rank_kept = shared_tail_kept_in_quota(table, &quota, rank.client.epoch());
+            kept = Some(kept.map_or(rank_kept, |current| current.min(rank_kept)));
+        }
+        Ok(kept)
+    }
+
     /// The ranks' side of a sleep (module documentation): the graph pools are suspended and every
     /// segment of every rank's KV planes is released. Returns each rank's segment
     /// table of its KV region.
@@ -761,4 +783,37 @@ fn place_units(client: &StorageClient, cache: &Mutex<KvCacheMemory>) -> Result<(
                 placement.region
             ))
         })
+}
+
+/// Returns how many leading segments of a shared region's segment `table` are still retained by
+/// at least one other epoch in `quota` (or were created by `epoch` itself), keeping at least
+/// segment 0.
+///
+/// After `epoch::ask_warm_room` asks a serving predecessor epoch to release tail segments from a
+/// shared buffer-pool region, those tail segments have already been withdrawn from the buffer pool
+/// and dropped by the predecessor, leaving only `epoch` retaining them in `quota`. Truncating to
+/// the returned count lets `epoch` drop its retention of those withdrawn tail segments before
+/// reserving its warm process.
+pub(super) fn shared_tail_kept_in_quota(
+    table: &[(storage::Segment, u32, u32)],
+    quota: &storage::Quota,
+    epoch: u64,
+) -> usize {
+    let mut kept = table.len();
+    while kept > 1 {
+        let segment = table[kept - 1].0;
+        if segment.epoch == epoch {
+            break;
+        }
+        let held_by_other = quota.reservations.iter().any(|reservation| {
+            reservation.item == storage::Item::CacheSegment
+                && reservation.segment == Some(segment)
+                && reservation.epochs.iter().any(|&holder| holder != epoch)
+        });
+        if held_by_other {
+            break;
+        }
+        kept -= 1;
+    }
+    kept
 }

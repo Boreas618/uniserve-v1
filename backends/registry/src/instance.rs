@@ -1172,7 +1172,7 @@ fn check_raw_operator_arguments(
 
         let borrow = match ArgKind::of(kind) {
             Some(ArgKind::Read) => (value as u32, Access::Read),
-            Some(ArgKind::Write) => (value as u32, Access::Write),
+            Some(ArgKind::Write | ArgKind::Clobber) => (value as u32, Access::Write),
             Some(ArgKind::Borrow) => {
                 let handle = value as u32;
                 let checked = handles
@@ -1229,6 +1229,7 @@ fn decode_arguments(
         arguments.push(match ArgKind::of(kind) {
             Some(ArgKind::Read) => Argument::Read(value as u32),
             Some(ArgKind::Write) => Argument::Write(value as u32),
+            Some(ArgKind::Clobber) => Argument::Clobber(value as u32),
             Some(ArgKind::Borrow) => Argument::Borrow(value as u32),
             Some(ArgKind::Float) => Argument::Float(f64::from_bits(value as u64)),
             Some(ArgKind::Integer) => Argument::Integer(value as i128),
@@ -1339,7 +1340,7 @@ fn launch_cross_instance(
     for argument in arguments {
         let (handle, access) = match argument {
             Argument::Read(handle) | Argument::Borrow(handle) => (*handle, Access::Read),
-            Argument::Write(handle) => (*handle, Access::Write),
+            Argument::Write(handle) | Argument::Clobber(handle) => (*handle, Access::Write),
             other => {
                 listed.push(other.clone());
                 continue;
@@ -1373,6 +1374,7 @@ fn launch_cross_instance(
         listed.push(match argument {
             Argument::Read(_) => Argument::Read(callee_handle),
             Argument::Write(_) => Argument::Write(callee_handle),
+            Argument::Clobber(_) => Argument::Clobber(callee_handle),
             _ => Argument::Borrow(callee_handle),
         });
     }
@@ -1476,10 +1478,19 @@ fn compared_module(
             "the call at `{key}` makes tensors, which a comparison of its two sides cannot lend"
         )));
     }
+    // Every tensor the call may write is lent as a shadow to the candidate and restored after
+    // it; the clobbered ones are scratch, no part of the call's result, so they are not compared.
     let written: Vec<u32> = arguments
         .iter()
         .filter_map(|arg| match arg {
-            Argument::Write(handle) => Some(*handle),
+            Argument::Write(handle) | Argument::Clobber(handle) => Some(*handle),
+            _ => None,
+        })
+        .collect();
+    let clobbered: Vec<u32> = arguments
+        .iter()
+        .filter_map(|arg| match arg {
+            Argument::Clobber(handle) => Some(*handle),
             _ => None,
         })
         .collect();
@@ -1487,7 +1498,7 @@ fn compared_module(
     let lent = {
         let (handles, operators) = caller.data_mut().objects.handles_and_operators();
         match operators {
-            Some(operators) => operators.lend(handles, &written),
+            Some(operators) => operators.lend(handles, (&written, &clobbered)),
             None => return Ok(Err("this host does not compare updates".to_owned())),
         }
     };
@@ -1495,8 +1506,8 @@ fn compared_module(
     // The candidate runs only over the shadow outputs it was lent. A candidate that fails (its
     // lend, its launch) refuses the update without abandoning the forward: the reference still
     // runs over the real tensors, so every rank goes on to the same next launch, collectives
-    // included, and the step the paired forward shadows is never left behind a collective that
-    // one rank skipped.
+    // included, and the diagnostic forward is never left behind a collective that one rank
+    // skipped.
     let candidate = match lent {
         Ok(()) => {
             let start = caller.data().observer.is_some().then(Clock::now);

@@ -32,8 +32,7 @@ pub struct Blocks {
     /// the block (a private block of the row's), zero where it only reads it (a shared block, one
     /// committed or replicated) and where it holds none.
     pub writable: Tensor,
-    /// The arena every field is a view of: one view every layer's table addresses, or for a
-    /// paired forward's scratch pages one view per layer, each over the layer's pages alone.
+    /// The arena every field is a view of: one view every layer's table addresses.
     arena: Vec<View>,
     /// `[indices]` U8, by page index at the class's alignment: whether a page was written. A
     /// writer raises the flag of every page it writes into.

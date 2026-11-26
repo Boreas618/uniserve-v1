@@ -234,7 +234,7 @@ pub(crate) struct Rank {
     /// a warm start asks the serving epoch for room rather than shrinking below one runnable
     /// request before `Grow` completes.
     pub min_cache_units: u32,
-    /// The device's graph, scratch and resident pools.
+    /// The device's graph and resident pools.
     pub graphs: Arc<Mutex<GraphPool>>,
     /// A stream of the device that only the weight binding's control operations issue on: the
     /// resets of the units of segments created again.
@@ -249,9 +249,9 @@ pub(crate) struct Rank {
     /// instantiates every graph a second time and releases the copies, whose memory the driver
     /// keeps for later instantiations (`Graphs::instantiate`): the measurement of the process
     /// counts it, so the KV cache never grows into it and an update finds it without giving
-    /// back a segment ([`Self::update_rooms`]). The room's other parts, the rehearsal region and
-    /// the detached paired forwards' memory, are device memory the process holds from the
-    /// worker's start (`Graphs::rehearsal`, `Runner::detach`), which the measurement counts too.
+    /// back a segment ([`Self::update_rooms`]). The room's other part, the rehearsal region, is
+    /// device memory the process holds from the worker's start (`Graphs::rehearsal`), which the
+    /// measurement counts too.
     pub update_reserve: u64,
     /// How the rank loads its model.
     pub model: Arc<dyn ModelLoad>,
@@ -1264,46 +1264,6 @@ impl WeightBinding {
         }
         let responses = self.ask_peers(None, || DataOperation::Reclaim)?;
         expect_unit(responses)
-    }
-
-    /// Waits until every peer's own preparation of generation `generation` ended, which its
-    /// daemon commands (`docs/architecture.md`, "Generations"), and returns the functions the
-    /// generation changes on the peers' ranks, each once: no shadow batch of the generation
-    /// reaches a peer's ranks before they hold it, and the shadow pass compares what any rank's
-    /// preparation found changed.
-    ///
-    /// # Errors
-    ///
-    /// A peer whose preparation failed, or did not end within its bound.
-    pub(crate) fn prepared(&self, generation: u64) -> Result<Vec<String>> {
-        let responses = self.ask_peers(None, || DataOperation::Prepared { generation })?;
-        let changed: BTreeSet<String> = collect_replies(responses, |reply| match reply {
-            OperatedReply::Changed(changed) => Ok(changed),
-            other => Err(other),
-        })?
-        .into_iter()
-        .flatten()
-        .collect();
-        Ok(changed.into_iter().collect())
-    }
-
-    /// The operators every peer's ranks have no comparison for in the generation update in
-    /// flight, in rank order: those their preparation added, and those the shadow batches that
-    /// reached them could not compare, so the caller asks once its shadow pass ended. None on an
-    /// epoch of one process.
-    ///
-    /// # Errors
-    ///
-    /// A peer's failure.
-    pub(crate) fn uncompared_by_peers(&self) -> Result<Vec<String>> {
-        let responses = self.ask_peers(None, || DataOperation::Uncompared)?;
-        Ok(collect_replies(responses, |reply| match reply {
-            OperatedReply::Uncompared(operators) => Ok(operators),
-            other => Err(other),
-        })?
-        .into_iter()
-        .flatten()
-        .collect())
     }
 
     /// What this process's ranks serve, in rank order; a rank whose worker closed serves none.

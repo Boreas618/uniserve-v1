@@ -1819,3 +1819,71 @@ fn a_probe_that_faults_attaching_leaves_the_others_attached() {
         probes.probes()
     );
 }
+
+/// A kernel of the built-in packages called from another instance takes its arguments as its
+/// operator lists them: `all_reduce` the tensor it reduces in place as written, and
+/// `all_reduce_add_rms_norm` the partial sum it consumes as clobbered, beside the residual and
+/// the output it writes.
+#[test]
+fn the_built_in_reductions_take_their_arguments_as_their_operators_list_them() {
+    let launched = Arc::default();
+    let objects = model_objects(Arc::clone(&launched));
+    let mut registry = Registry::with_builtins(
+        registry::tree_builtins().expect("the built-in packages build"),
+        Some(&module()),
+        objects,
+        BUDGET,
+    )
+    .expect("instantiates");
+    let lend = |registry: &mut Registry, key: &str, access| {
+        registry
+            .objects_for("Kernel", key)
+            .lend_payload(
+                Objects::TENSOR_INTERFACE,
+                Shaped::contiguous(vec![4u64, 8], dtype_code(DType::Bf16)),
+                Extent::whole(),
+                access,
+                Term::Call,
+            )
+            .expect("the instance's table has room")
+    };
+
+    let fused = "all_reduce_add_rms_norm";
+    let (x, residual) = (
+        lend(&mut registry, fused, Access::Write),
+        lend(&mut registry, fused, Access::Write),
+    );
+    let (weight, out) = (
+        lend(&mut registry, fused, Access::Read),
+        lend(&mut registry, fused, Access::Write),
+    );
+    let made: Vec<u32> = registry
+        .call(
+            "Kernel",
+            fused,
+            1,
+            &vec![
+                Argument::Integer(1),
+                Argument::Clobber(x),
+                Argument::Write(residual),
+                Argument::Read(weight),
+                Argument::Float(1e-6),
+                Argument::Integer(0),
+                Argument::Write(out),
+            ],
+        )
+        .expect("the fused norm takes its consumed input clobbered");
+    assert!(made.is_empty());
+    registry.objects_mut().end_call();
+
+    let reduced = lend(&mut registry, "all_reduce", Access::Write);
+    let made: Vec<u32> = registry
+        .call(
+            "Kernel",
+            "all_reduce",
+            1,
+            &vec![Argument::Integer(1), Argument::Write(reduced)],
+        )
+        .expect("the reduction takes its tensor written");
+    assert!(made.is_empty());
+}

@@ -6,7 +6,7 @@
 //! things true:
 //!
 //! - **Order.** A job is taken after every job submitted before it. A job of several turns (a
-//!   warm-up, a generation being prepared, a shadow batch) goes back to the tail after each
+//!   warm-up, a generation being prepared) goes back to the tail after each
 //!   turn, so whatever was submitted meanwhile runs between two of its turns, and its
 //!   submission completes with its last turn. A batch whose work runs on another thread (host
 //!   work on a thread pool, or a step a runner's lander lands) is held aside after its first

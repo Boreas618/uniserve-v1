@@ -3,11 +3,12 @@
 //!
 //! A rank divides what its GPU's quota leaves it once its weights are mapped, from figures that
 //! are stated or measured by then (`crate::memory::division`): the process's own bytes, the
-//! graph regions and shadow regions the runners' profile runs state, the expert transport of a
-//! union member, on a rank that encodes images its runner's content staging, and the storages its request slots and its arena's tables and step
-//! pages take, within its own share of the GPU (its worker group's `mem_fraction_static`). The
-//! request slots are the deployment's running requests, or as many as the share holds beside the
-//! rest and the arena's fewest units when fewer fit (`division::request_slots`).
+//! graph regions the runners' profile runs state, the expert transport of a union member, on a
+//! rank that encodes images its runner's content staging, and the storages its request slots and
+//! its arena's tables and step pages take, within its own share of the GPU (its worker group's
+//! `mem_fraction_static`). The request slots are the deployment's running requests, or as many
+//! as the share holds beside the rest and the arena's fewest units when fewer fit
+//! (`division::request_slots`).
 //!
 //! The arena takes `kv_cache_config.arena_bytes`, or what remains when it is unset, in whole
 //! units agreed over the rank's host group. A unit is one allocation of the device's granularity
@@ -52,10 +53,6 @@ pub(crate) struct Peaks {
     /// (`Graphs::peak`); for a media runner, one call's activations and its captured state, the
     /// region every request slot's `buffers` are added to.
     pub(crate) graph: u64,
-    /// The runner's shadow region (`Graphs::shadow_peak`). The scratch pages of its paired
-    /// forwards lie beside it in the scratch pool, in the extents of the device's pools
-    /// ([`ModelRunner::pools`]).
-    pub(crate) shadow: u64,
     /// The bytes of host values one replay copies (`Graphs::input_peak`); for a media runner,
     /// the host values one call copies to the device.
     pub(crate) inputs: u64,
@@ -232,20 +229,17 @@ impl ModelRunner {
         }
     }
 
-    /// The bytes the graph pool and the scratch pool of `device` map for runners of `peaks`
-    /// (step 13): each runner's region and shadow region, in the whole extents the device's pools
-    /// map. A causal runner's scratch pages for paired forwards are step pages of the arena, which
-    /// its fixed bytes count ([`KvCacheConfig::fixed_bytes`]).
+    /// The bytes the graph pool of `device` maps for runners of `peaks` (step 13): each runner's
+    /// region, in the whole extents the device's pools map.
     ///
     /// # Errors
     ///
     /// When the device states no pool granularity.
-    pub(crate) fn pools(&self, device: DeviceId, peaks: &[Peaks]) -> Result<(u64, u64)> {
+    pub(crate) fn pools(&self, device: DeviceId, peaks: &[Peaks]) -> Result<u64> {
         let granularity = pool_granularity(device)?;
         let regions: Vec<u64> = peaks.iter().map(|peaks| peaks.graph).collect();
-        let shadows: Vec<u64> = peaks.iter().map(|peaks| peaks.shadow).collect();
 
-        Ok(division::pool_bytes(granularity, &regions, &shadows))
+        Ok(division::pool_bytes(granularity, &regions))
     }
 
     /// The device bytes the storages of `slots` request slots take on this rank, serving `model`
@@ -298,8 +292,8 @@ impl ModelRunner {
     /// with the units of them the rank's start creates: `(slots, (units, first))`.
     ///
     /// `regions` are the `(name, bytes)` of the rank's regions that do not grow with the request
-    /// slots, made at its start: its graph and scratch pools ([`Self::pools`]) and, on a rank that
-    /// encodes images, its runner's content staging, and the expert transport of a union member
+    /// slots, made at its start: its graph pool ([`Self::pools`]) and, on a rank that encodes
+    /// images, its runner's content staging, and the expert transport of a union member
     /// ([`ModelRunner::transport_bytes`]).
     ///
     /// The request slots are the deployment's running requests, or as many as what the GPU's
@@ -490,7 +484,7 @@ impl ModelRunner {
 
     /// [`Self::divide`] over the bytes the GPU's quota leaves the rank, `(now, alone)` as
     /// [`unreserved`] states them, for a device of multiples of the allocation granularity `granularity`:
-    /// the fixed `regions` (the graph and scratch pools, the expert transport, and on a rank that
+    /// the fixed `regions` (the graph pool, the expert transport, and on a rank that
     /// encodes images its encoder outputs and image features) are taken out, then the request
     /// slots', and the cache's planes take the rest.
     ///
@@ -832,7 +826,7 @@ pub(crate) fn plane_segments(
 }
 
 /// The extent in which the pools of `device`'s allocator map their storage, which every
-/// allocation of the graph and scratch pools takes whole (`platform::Allocator::granularity`).
+/// allocation of the graph pool takes whole (`platform::Allocator::granularity`).
 pub(crate) fn pool_granularity(device: DeviceId) -> Result<u64> {
     let granularity = platform::Allocator::granularity(device)
         .with_context(|| format!("reading device {}'s pool granularity", device.0))?;
@@ -904,11 +898,8 @@ pub(super) fn cache_dtype(
 
 impl ModelRunner {
     /// The config of the rank's runner of `model` (step 7): the phases its buckets serve
-    /// (`StepRunner::served_phases`), the rank's request slots, pages and longest sequence, the
-    /// candidates a scored row reports, and the scratch pages of its paired forwards,
-    /// `ceil(T / page) + R` per layer of each appended context for the `T` tokens and `R` rows of
-    /// the largest bucket (`StepRunner::scratch_pages`); a batch whose rows' contexts need more is
-    /// not compared.
+    /// (`StepRunner::served_phases`), the rank's request slots, pages and longest sequence, and
+    /// the candidates a scored row reports.
     ///
     /// # Errors
     ///
@@ -918,8 +909,6 @@ impl ModelRunner {
         if !super::media::computes_tokens(model) {
             return self.media_config();
         }
-        let scratch_pages = StepRunner::scratch_pages(&self.buckets, self.page_tokens());
-
         Ok(StepConfig {
             functions: StepRunner::served_functions(&self.buckets, model),
             buckets: self.buckets.clone(),
@@ -927,7 +916,6 @@ impl ModelRunner {
             page_size: self.page_tokens(),
             max_kv_len: self.engine_config().model.max_model_len,
             candidates: self.engine_config().max_logprobs,
-            scratch_pages,
         })
     }
 }

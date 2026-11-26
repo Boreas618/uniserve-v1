@@ -5,8 +5,8 @@
 //! forward is lent nor the order of a batch's page work:
 //!
 //! - [`StepRunner::over`] builds a runner from the arena: each appended context's page tables,
-//!   per-page state and workspace, what a model that keeps a recurrent state is lent ([`State`]),
-//!   and the scratch pages when the arena keeps them;
+//!   per-page state and workspace, and what a model that keeps a recurrent state is lent
+//!   ([`State`]);
 //! - [`page_work`] builds the hook that issues a batch's page work on the runner's stream, in
 //!   the order the arena module documents.
 //!
@@ -75,10 +75,8 @@ impl StepRunner {
     /// A runner of `model` under `config` over the rank's `cache`.
     ///
     /// The runner is lent every appended context of the arena in class order, with its page
-    /// tables, and for a model that keeps a recurrent state the arena's view, the state table,
-    /// its token pages and, when the arena keeps scratch pages, its scratch state pages; `graphs`
-    /// and `stream` are as [`StepRunner::new`] takes them. An arena that keeps scratch pages
-    /// lends them for paired forwards when the config states scratch pages.
+    /// tables, and for a model that keeps a recurrent state the arena's view, the state table and
+    /// its token pages; `graphs` and `stream` are as [`StepRunner::new`] takes them.
     ///
     /// The owners outlive the runner, and their memory is written only on `stream`.
     ///
@@ -108,10 +106,7 @@ impl StepRunner {
         }
         let state = state(cache, &config, stream.as_ref(), None)?;
 
-        let mut runner = Self::new(model, config, graphs, stream, contexts, state)?;
-        if cache.scratch_capacity() > 0 && runner.config.scratch_pages > 0 {
-            runner.lend_scratch(cache)?;
-        }
+        let runner = Self::new(model, config, graphs, stream, contexts, state)?;
         Ok(runner)
     }
 
@@ -153,9 +148,9 @@ impl StepRunner {
             let needed = Self::step_counts(config, true);
             return match &self.state {
                 Some(state) if !state.holds(needed) => Err(Error::Unsupported(format!(
-                    "a shape whose steps keep the recurrent state after {} tokens and pair {} \
-                     rows, over a runner lent fewer step pages and no arena to take more from",
-                    needed.tokens, needed.rows
+                    "a shape whose steps keep the recurrent state after {} tokens, over a runner \
+                     lent fewer step pages and no arena to take more from",
+                    needed.tokens
                 ))),
                 state => Ok(state.clone()),
             };
@@ -164,43 +159,22 @@ impl StepRunner {
         let cache = lock(arena);
         let needed = Self::step_counts(config, true);
         let laid = cache.step_counts();
-        let pages = match cache.state_table()?.is_some()
-            && (needed.tokens > laid.tokens || needed.rows > laid.rows)
-        {
+        let pages = match cache.state_table()?.is_some() && needed.tokens > laid.tokens {
             true => Some(cache.shape_pages(needed, device)?),
             false => None,
         };
         state(&cache, config, stream, pages)
     }
-
-    /// Lends the runner the scratch pages `cache` keeps, for its paired forwards: each appended
-    /// context's views over its layers' scratch pages and their table.
-    ///
-    /// # Errors
-    ///
-    /// An arena that keeps no scratch pages, or what [`StepRunner::set_scratch`] refuses: pages
-    /// of other counts than the config's.
-    pub(crate) fn lend_scratch(&mut self, cache: &KvCacheMemory) -> Result<()> {
-        let mut contexts = Vec::new();
-        for (class, _) in cache.layout().appended() {
-            let blocks = cache.scratch_blocks(class)?.ok_or(Error::State(
-                "the arena keeps no scratch pages to lend a paired forward",
-            ))?;
-            contexts.push(blocks);
-        }
-        self.set_scratch(contexts)
-    }
 }
 
 /// What `cache` lends a runner of `config` of a model that keeps a recurrent state ([`State`]),
 /// its constants written on `stream` ([`constants`]); `None` for a model of no overwritten
-/// context. The token pages and scratch state pages are `pages`, step pages a shape holds of its
-/// own past the arena's, which the state then holds and addresses through their view, or the
-/// arena's for `None`.
+/// context. The token pages are `pages`, step pages a shape holds of its own past the arena's,
+/// which the state then holds and addresses through their view, or the arena's for `None`.
 ///
 /// # Errors
 ///
-/// Step pages of fewer token or scratch state pages than the config's buckets need.
+/// Step pages of fewer token pages than the config's buckets need.
 fn state(
     cache: &KvCacheMemory,
     config: &StepConfig,
@@ -230,34 +204,13 @@ fn state(
             })?)
         }
     };
-    let scratch = match counts.rows {
-        0 => None,
-        rows => {
-            let held = match &pages {
-                Some(pages) => pages.scratch_state(rows),
-                None => cache.scratch_state(rows),
-            };
-            Some(held.ok_or_else(|| {
-                Error::Invalid(format!(
-                    "the step pages keep fewer scratch state pages than a paired forward of \
-                     {rows} rows takes"
-                ))
-            })?)
-        }
-    };
 
-    // The constants in one storage: the page bytes, then the token pages, then the scratch
-    // state pages from the scratch view's first byte and from the arena's.
+    // The constants in one storage: the page bytes, then the token pages.
     let field_shape = [fields];
     let token_shape = [fields, counts.tokens as usize];
-    let row_shape = [fields, counts.rows as usize];
     let mut stated: Vec<(&[i64], &[usize])> = vec![(&bytes, &field_shape)];
     if let Some(tokens) = &tokens {
         stated.push((tokens, &token_shape));
-    }
-    if let Some((_, relative, absolute)) = &scratch {
-        stated.push((relative, &row_shape));
-        stated.push((absolute, &row_shape));
     }
     let (mut tensors, storage) = constants(&stated, stream)?;
     let mut tensors = tensors.drain(..);
@@ -269,10 +222,6 @@ fn state(
 
     let bytes = next()?;
     let tokens = tokens.map(|_| next()).transpose()?;
-    let scratch = match scratch {
-        Some((view, _, _)) => Some((view, next()?, next()?)),
-        None => None,
-    };
     Ok(Some(State {
         arena: pages
             .as_ref()
@@ -281,7 +230,6 @@ fn state(
         aligns,
         bytes,
         tokens,
-        scratch,
         constants: storage,
         pages,
     }))
@@ -289,15 +237,11 @@ fn state(
 
 impl State {
     /// Whether the state's step pages hold what steps of `counts` step through: the token pages
-    /// of its largest strided step and the scratch state pages of its largest paired forward.
+    /// of its largest strided step.
     fn holds(&self, counts: crate::memory::pool::StepCounts) -> bool {
-        // `[fields, tokens]` and `[fields, rows]`: the counts are the second extent.
+        // `[fields, tokens]`: the count is the second extent.
         let tokens = self.tokens.as_ref().map_or(0, |tokens| tokens.dims()[1]);
-        let rows = self
-            .scratch
-            .as_ref()
-            .map_or(0, |(_, rows, _)| rows.dims()[1]);
-        counts.tokens as usize <= tokens && counts.rows as usize <= rows
+        counts.tokens as usize <= tokens
     }
 
     /// The device bytes the state holds beside the arena's: its constants, and the step pages it
@@ -306,11 +250,6 @@ impl State {
         let constants: usize = [Some(&self.bytes), self.tokens.as_ref()]
             .into_iter()
             .flatten()
-            .chain(
-                self.scratch
-                    .iter()
-                    .flat_map(|(_, relative, absolute)| [relative, absolute]),
-            )
             .map(|tensor| tensor.dims().iter().product::<usize>() * 8)
             .sum();
         let pages = self.pages.as_ref().map_or(0, ShapePages::bytes);
@@ -333,9 +272,6 @@ impl State {
 /// - [`PageWork::Ended`]: the copies issued since the last end are waited for.
 /// - [`PageWork::Holds`]: the flag is set when the region is the arena's
 ///   (`KvCacheMemory::holds`).
-/// - [`PageWork::BeforeShadow`]: what the rows of a paired forward have cached is copied into
-///   the scratch pages each row takes, from the first page the hook is given for it, for every
-///   appended context.
 pub(crate) fn page_work(cache: Arc<Mutex<KvCacheMemory>>, stream: Option<Stream>) -> PageWorkHook {
     // In-flight copy waits kept for `settle()` barriers; overlapping batches await their own
     // `CopyWait`s on the lander thread and completed entries are pruned on subsequent copy issues.
@@ -380,74 +316,9 @@ pub(crate) fn page_work(cache: Arc<Mutex<KvCacheMemory>>, stream: Option<Stream>
                 }
             }
             PageWork::Holds(region, held) => held.set(cache.holds(region)),
-            PageWork::LivePages(rows, pages) => *pages = cache.live_pages(rows)?,
-            PageWork::BeforeShadow(batch, first, tables) => {
-                let Some(stream) = &stream else {
-                    return Ok(());
-                };
-                let history = history(&cache, batch, first, tables)?;
-                cache.copy_history(&history, stream)?;
-            }
         }
         Ok(())
     })
-}
-
-/// What the rows of a paired forward of `batch` have cached, as [`KvCacheMemory::copy_history`]
-/// copies it: per row, the first scratch page `first` hands it, and the pages of each appended
-/// context its slot holds for the keys before its own tokens, layer by layer. A row on no slot,
-/// or of no such key, copies nothing.
-///
-/// # Errors
-///
-/// A row whose slot holds no entry at a block its keys reach.
-fn history(
-    cache: &KvCacheMemory,
-    batch: &Batch,
-    first: &[u32],
-    tables: &BlockTables,
-) -> Result<Vec<crate::memory::pool::RowHistory>> {
-    let rows = &batch.columns.rows;
-    let positions = cache.layout().positions;
-    let mut history = Vec::with_capacity(rows.rows());
-
-    let spans = rows.query_offsets.windows(2);
-    for (((keys, span), slot), first) in rows
-        .seq_lens
-        .iter()
-        .zip(spans)
-        .zip(&batch.columns.slots)
-        .zip(first)
-    {
-        // A row's history is the keys before its own tokens, which the forward writes itself.
-        let held = (keys - (span[1] - span[0])).max(0) as u32;
-        let Ok(slot) = u32::try_from(*slot) else {
-            continue;
-        };
-        if held == 0 {
-            continue;
-        }
-        let blocks = held.div_ceil(positions);
-
-        let mut classes = Vec::new();
-        for (class, appended) in cache.layout().appended() {
-            let mut layers = vec![Vec::with_capacity(blocks as usize); appended.layers as usize];
-            for block in 0..blocks {
-                let pages = tables.own(slot, class, block).ok_or_else(|| {
-                    Error::Invalid(format!(
-                        "request slot {slot} holds no entry at block {block} of class {class}, \
-                         which a paired forward's history reads"
-                    ))
-                })?;
-                for (layer, page) in layers.iter_mut().zip(pages) {
-                    layer.push(page);
-                }
-            }
-            classes.push((class, layers));
-        }
-        history.push((*first, classes));
-    }
-    Ok(history)
 }
 
 /// The state restores of `batch` resolved through `tables`: each the pages of the checkpoint at

@@ -8,8 +8,7 @@
 //! the device tables. [`KvCacheMemory`] owns:
 //!
 //! - the **arena** ([`arena`]): the region's memory at the host's Storage Server, and the rank's
-//!   step pages after it ([`step`]): the token pages of a strided step and the scratch pages of
-//!   a paired forward, which no request holds;
+//!   step pages after it ([`step`]): the token pages of a strided step, which no request holds;
 //! - the **page tables** ([`tables`]): per appended context `[layers, slots + 1, width]` of page
 //!   indices with the blocks' writable bits, and the state table `[slots + 1, fields, columns]`
 //!   of the overwritten contexts' pages;
@@ -86,10 +85,6 @@ use crate::memory::exclusive::{CachePlaneRun, ExclusiveStorage};
 use crate::memory::host_pages::HostParts;
 use crate::memory::lend;
 use crate::memory::tables::Change;
-
-/// The pages a row's first call reads of the positions before it: the first position, then per
-/// context class the pages of each layer's blocks (`KvCacheMemory::copy_history`).
-pub(crate) type RowHistory = (u32, Vec<(u8, Vec<Vec<Page>>)>);
 
 /// The bytes the trtllm-gen paged-attention kernel takes as its workspace: what
 /// [`KvCacheConfig::workspace_bytes`] is for a model that attends through it.
@@ -189,8 +184,7 @@ pub(crate) struct Placement {
 }
 
 /// Step pages a shape of a runner holds of its own ([`KvCacheMemory::shape_pages`]): its token
-/// pages and scratch state pages in a spare segment of the arena, every offset a byte of the
-/// arena. Clones share the storage, which is freed when the last of them drops: every forward
+/// pages in a spare segment of the arena, every offset a byte of the arena. Clones share the storage, which is freed when the last of them drops: every forward
 /// of the shape, and so every graph captured over the pages, holds one.
 #[derive(Clone, Debug)]
 pub(crate) struct ShapePages {
@@ -216,15 +210,6 @@ impl ShapePages {
     /// the arena (`StepPages::token_pages`); `None` when the shape holds fewer.
     pub(crate) fn token_pages(&self, tokens: u32) -> Option<Vec<i64>> {
         self.pages.token_pages(&self.layout, tokens)
-    }
-
-    /// The scratch state pages of a paired forward of `rows` rows, as
-    /// [`KvCacheMemory::scratch_state`] states the arena's; `None` when the shape holds fewer.
-    pub(crate) fn scratch_state(&self, rows: u32) -> Option<(View, Vec<i64>, Vec<i64>)> {
-        let relative = self.pages.state_pages(&self.layout, rows, false)?;
-        let absolute = self.pages.state_pages(&self.layout, rows, true)?;
-        let (offset, bytes) = self.pages.state_range();
-        Some((self.view.range(offset, bytes), relative, absolute))
     }
 }
 
@@ -260,9 +245,6 @@ pub struct KvCacheMemory {
     /// Where the rank's part of the arena's units is stated at a Storage Server, once its open
     /// stated it ([`Self::set_placement`]).
     placement: Option<Placement>,
-    /// Each appended class's scratch page table on the device, `[layers, scratch, width]`; empty
-    /// for an arena of no scratch pages.
-    scratch: Vec<(u8, Option<Arc<Storage>>)>,
 }
 
 impl KvCacheMemory {
@@ -300,12 +282,6 @@ impl KvCacheMemory {
         let arena = Arena::meta(config.units, config.unit_bytes, step.bytes())?;
         let tables = PageTables::meta(&config.layout, config.slots, config.width)?;
         let per_page = per_page(&config.layout, arena.bytes(), None)?;
-        let scratch = config
-            .layout
-            .appended()
-            .filter(|_| config.step.scratch > 0)
-            .map(|(class, _)| (class, None))
-            .collect();
 
         Ok(Self {
             config,
@@ -317,14 +293,13 @@ impl KvCacheMemory {
             regions: None,
             placement: None,
             host: None,
-            scratch,
         })
     }
 
     /// Opens the arena of `config` on `device`: takes its storage from `owner` (the rank's
     /// Storage Server client, or storage local to the process), addressed by `device` and each
     /// of `peers`, its step pages keyed by `epoch`, the rank's own; allocates its tables, its
-    /// per-page state, its scratch tables and its workspace on `stream`, which is synchronized
+    /// per-page state and its workspace on `stream`, which is synchronized
     /// before returning.
     ///
     /// # Errors
@@ -358,36 +333,6 @@ impl KvCacheMemory {
             bytes => Some(Storage::linear(device, bytes as usize)?),
         };
 
-        let mut scratch = Vec::new();
-        if config.step.scratch > 0 {
-            for (class, _) in config.layout.appended() {
-                let layer = step
-                    .scratch_table(&config.layout, class, config.width)
-                    .ok_or_else(|| {
-                        Error::Invariant(format!("the scratch table of class {class}"))
-                    })?;
-                // Every layer's table alike: each addresses its own view's pages.
-                let layers = config
-                    .layout
-                    .appended()
-                    .find(|(held, _)| *held == class)
-                    .map_or(0, |(_, appended)| appended.layers as usize);
-                // The table, then its writable bits `[scratch, width]`, all set: every scratch
-                // page is the paired forward's to write.
-                let mut table = layer.repeat(layers);
-                table.extend(std::iter::repeat_n(
-                    1,
-                    config.step.scratch as usize * config.width as usize,
-                ));
-                let storage = Storage::linear(device, table.len() * 4)?;
-                let mut batch = CopyBatch::new(SourceOrder::DuringCall);
-                batch.push(storage.address(), table.as_ptr() as u64, table.len() * 4);
-                // SAFETY: the destination is the storage just allocated, and the host table is
-                // read during the call.
-                unsafe { batch.submit(stream) }?;
-                scratch.push((class, Some(storage)));
-            }
-        }
         stream.synchronize()?;
 
         Ok(Self {
@@ -400,7 +345,6 @@ impl KvCacheMemory {
             regions: None,
             placement: None,
             host: None,
-            scratch,
         })
     }
 
@@ -507,76 +451,6 @@ impl KvCacheMemory {
             .ok_or_else(|| Error::Invalid(format!("class {class} is no appended class")))
     }
 
-    /// The scratch pages of appended class `class` as a paired forward is lent them: each layer's
-    /// view over its own scratch pages ([`step`]), the scratch table `[layers, scratch, width]`,
-    /// every layer's alike and every entry of which the paired forward may write, and the
-    /// per-page state. `None` for an arena of no scratch pages.
-    ///
-    /// # Errors
-    ///
-    /// A class that is no appended class of the arena.
-    pub(crate) fn scratch_blocks(&self, class: u8) -> Result<Option<Blocks>> {
-        let pages = self.config.step.scratch as usize;
-        let Some((_, storage)) = self.scratch.iter().find(|(held, _)| *held == class) else {
-            return Ok(None);
-        };
-        let appended = self.appended(class)?;
-        let width = self.config.width as usize;
-        let shape = [appended.layers as usize, pages, width];
-        let bits = [pages, width];
-        let (tables, writable) = match storage {
-            // SAFETY: the arena owns the scratch table and its writable bits after it, written
-            // once when it opened.
-            Some(storage) => unsafe {
-                (
-                    storage.external(0, shape.as_slice(), DType::U32)?,
-                    storage.external(
-                        shape.iter().product::<usize>() * 4,
-                        bits.as_slice(),
-                        DType::U32,
-                    )?,
-                )
-            },
-            // SAFETY: a meta tensor has no data and its address is never read.
-            None => unsafe {
-                (
-                    lend(0, shape.as_slice(), DType::U32, None)?,
-                    lend(0, bits.as_slice(), DType::U32, None)?,
-                )
-            },
-        };
-        let views = (0..appended.layers)
-            .map(|layer| {
-                let (offset, bytes) = self
-                    .step
-                    .scratch_range(&self.config.layout, class, layer)
-                    .ok_or_else(|| {
-                        Error::Invariant(format!("the scratch pages of class {class}"))
-                    })?;
-                Ok(self.arena.view().range(offset, bytes))
-            })
-            .collect::<Result<_>>()?;
-
-        Ok(Some(Blocks::new(
-            (appended, self.config.layout.positions),
-            views,
-            (tables, writable),
-            self.per_page_tensors(class)?,
-            self.workspace()?,
-        )))
-    }
-
-    /// The scratch state pages of a paired forward of `rows` rows: the view over them alone, and
-    /// their `[fields, rows]` byte offsets from its first byte and from the arena's. `None` for
-    /// an arena that keeps fewer.
-    pub(crate) fn scratch_state(&self, rows: u32) -> Option<(View, Vec<i64>, Vec<i64>)> {
-        let layout = &self.config.layout;
-        let relative = self.step.state_pages(layout, rows, false)?;
-        let absolute = self.step.state_pages(layout, rows, true)?;
-        let (offset, bytes) = self.step.state_range();
-        Some((self.arena.view().range(offset, bytes), relative, absolute))
-    }
-
     /// The step pages the arena laid out at its open: what a runner's shapes step through unless
     /// they hold step pages of their own ([`Self::shape_pages`]).
     pub(crate) fn step_counts(&self) -> StepCounts {
@@ -585,19 +459,17 @@ impl KvCacheMemory {
 
     /// Step pages of `counts` for a shape of a runner that steps through more of them than the
     /// arena laid out at its open (a generation that starts speculating, or speculates over more
-    /// drafts, of a model that keeps a recurrent state): the token pages and the scratch state
-    /// pages in a spare segment of the arena's addresses (`Arena::spare`), past every page the
-    /// arena holds and in the same range, which a shape's forwards address through
-    /// [`ShapePages::view`]. The scratch pages of appended contexts stay the arena's. The pages
-    /// are freed when the value drops. Unless `map`, nothing is mapped: the pages of a shape
-    /// measured over meta tensors, laid out where they would lie.
+    /// drafts, of a model that keeps a recurrent state): the token pages in a spare segment of
+    /// the arena's addresses (`Arena::spare`), past every page the arena holds and in the same
+    /// range, which a shape's forwards address through [`ShapePages::view`]. The pages are freed
+    /// when the value drops. Unless `map`, nothing is mapped: the pages of a shape measured over
+    /// meta tensors, laid out where they would lie.
     ///
     /// # Errors
     ///
     /// The arena's refusal of a spare segment: none reserved or every one held, or storage the
     /// device does not hold.
     pub(crate) fn shape_pages(&self, counts: StepCounts, map: bool) -> Result<ShapePages> {
-        let counts = Self::shape_counts(counts);
         let bytes = StepPages::new(&self.config.layout, counts, 0).bytes();
         let spare = self.arena.spare(bytes, map)?;
         let pages = StepPages::new(&self.config.layout, counts, spare.offset());
@@ -611,35 +483,11 @@ impl KvCacheMemory {
         })
     }
 
-    /// The step pages of `counts` a shape holds of its own: its token pages and scratch state
-    /// pages, without scratch pages of appended contexts, which stay the arena's.
-    fn shape_counts(counts: StepCounts) -> StepCounts {
-        StepCounts {
-            scratch: 0,
-            ..counts
-        }
-    }
-
-    /// The scratch pages a paired forward's rows take of each appended class.
-    pub(crate) fn scratch_capacity(&self) -> u32 {
-        self.config.step.scratch
-    }
-
     /// The state table `[slots + 1, fields, columns]` U32 and the fields' alignments `[fields]`
     /// U32 (`evoserve::progress::PrepareArgs::state_tables`); `None` for a model of no
     /// overwritten context.
     pub(crate) fn state_table(&self) -> Result<Option<(Tensor, Tensor)>> {
         self.tables.state()
-    }
-
-    /// The live page of each layer field of the state table's rows `rows`, `[fields, rows]`
-    /// byte offsets of the arena, -1 for none (`Tables::live_pages`).
-    ///
-    /// # Errors
-    ///
-    /// A row past the table's.
-    pub(crate) fn live_pages(&self, rows: &[u32]) -> Result<Vec<i64>> {
-        self.tables.live_pages(rows)
     }
 
     /// Slot `slot`'s live state of the overwritten context `context` (its index among the
@@ -865,6 +713,35 @@ impl KvCacheMemory {
         self.tables.apply(&held, stream)
     }
 
+    /// Resets the whole arena on `stream`: every byte of the region's memory to zero, and every
+    /// page's per-page state as a page placed anew holds it (written flags cleared, scales one).
+    /// The resident shadow sandbox begins each probe suite from an arena reset so
+    /// (`process::shadow`), so the serving generation's suite and a candidate's read the same
+    /// memory, a recurrent state's live page starting from zero among it.
+    ///
+    /// # Errors
+    ///
+    /// An arena that holds no device, or the driver's refusal of the fills.
+    pub(crate) fn reset_arena(&self, stream: &Stream) -> Result<()> {
+        let bytes = self.arena.region_bytes();
+        let address = self.arena.range(0, bytes)?;
+        // SAFETY: the fill spans the arena's region, which this value owns; the batches that
+        // read it after run on the same stream.
+        unsafe { memset_d8(address, 0, bytes as usize, stream) }?;
+        for per_page in &self.per_page {
+            // SAFETY: each fill spans a per-page storage this value owns, `indices` entries long.
+            unsafe {
+                if let Some(written) = &per_page.written {
+                    memset_d8(written.address(), 0, per_page.indices, stream)?;
+                }
+                for scales in per_page.scales.iter().flatten() {
+                    memset_d32(scales.address(), UNIT_SCALE, per_page.indices, stream)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Copies each page of `moves` to its new place, `(from, to)` in the arena's region, with the
     /// per-page state of an appended class's page, on `stream`, the batch's: behind every batch
     /// that read the page before, ahead of the table write that repoints it and of every batch
@@ -987,44 +864,6 @@ impl KvCacheMemory {
         // SAFETY: every range lies in the arena, checked above. The sources are checkpoints the
         // buffer pool holds shared, which nothing writes, and the destinations live pages of the
         // batch's own requests, which the forward that follows on `stream` reads after the copy.
-        unsafe { batch.submit(stream) }?;
-        Ok(())
-    }
-
-    /// Copies what a paired forward's rows have cached into the scratch pages each row takes, on
-    /// `stream`: `history` holds, per row, the first scratch page it takes and the pages of each
-    /// appended class its slot holds, layer by layer and block by block (`[class][layer][block]`).
-    ///
-    /// # Errors
-    ///
-    /// An arena whose scratch pages do not hold the rows' blocks, or the driver's refusal.
-    pub(crate) fn copy_history(&self, history: &[RowHistory], stream: &Stream) -> Result<()> {
-        let mut batch = CopyBatch::new(SourceOrder::Stream);
-        for (first, classes) in history {
-            for (class, layers) in classes {
-                for (layer, blocks) in layers.iter().enumerate() {
-                    for (block, page) in blocks.iter().enumerate() {
-                        let scratch = first + block as u32;
-                        let target = self
-                            .step
-                            .scratch_page(&self.config.layout, *class, layer as u32, scratch)
-                            .ok_or_else(|| {
-                                Error::Invalid(format!(
-                                    "scratch page {scratch} of layer {layer} of class {class} \
-                                     lies past the arena's scratch pages"
-                                ))
-                            })?;
-                        batch.push(
-                            self.arena.range(target, page.bytes)?,
-                            self.arena.range(page.offset, page.bytes)?,
-                            page.bytes as usize,
-                        );
-                    }
-                }
-            }
-        }
-        // SAFETY: the sources are pages the rows' slots hold and the destinations scratch pages
-        // only paired forwards write, both in the arena, checked by `range`.
         unsafe { batch.submit(stream) }?;
         Ok(())
     }
@@ -1332,39 +1171,25 @@ mod tests {
     use crate::memory::context::{ContextLayout, StateField};
 
     /// The arena of a model that keeps a recurrent state of two layers of one field each, laid
-    /// out for strided steps of `tokens` tokens and paired forwards of `rows` rows.
-    fn arena((tokens, rows): (u32, u32)) -> KvCacheMemory {
+    /// out for strided steps of `tokens` tokens.
+    fn arena(tokens: u32) -> KvCacheMemory {
         let field = StateField {
             name: "conv".to_owned(),
             dtype: DType::BF16,
             dims: vec![2, 128],
         };
         let state = ContextLayout::overwritten("state", 0, vec![vec![field]; 2]);
-        let step = StepCounts {
-            tokens,
-            scratch: 0,
-            rows,
-        };
-        meta_arena(&[state], (64, DType::BF16), (4, 2), step).unwrap()
+        meta_arena(&[state], (64, DType::BF16), (4, 2), StepCounts { tokens }).unwrap()
     }
 
     /// Step pages a shape holds of its own lie past every byte of the arena, inside the view its
-    /// forwards address them through, one page per field and token or row, none overlapping
-    /// another; the arena's own step pages keep the counts it was laid out for.
+    /// forwards address them through, one page per field and token, none overlapping another;
+    /// the arena's own step pages keep the counts it was laid out for.
     #[test]
     fn a_shape_s_own_step_pages_lie_past_the_arena_in_the_view_it_addresses() {
-        let cache = arena((4, 2));
-        let (tokens, rows) = (16, 8);
-        let pages = cache
-            .shape_pages(
-                StepCounts {
-                    tokens,
-                    scratch: 0,
-                    rows,
-                },
-                false,
-            )
-            .unwrap();
+        let cache = arena(4);
+        let tokens = 16;
+        let pages = cache.shape_pages(StepCounts { tokens }, false).unwrap();
 
         let fields: Vec<u64> = cache
             .layout()
@@ -1378,30 +1203,14 @@ mod tests {
         assert!(view.bytes() > arena_end);
         assert!(pages.bytes() > 0);
 
-        // Every page as `(first byte, bytes)` of the arena: the token pages field by field, then
-        // the scratch state pages.
+        // Every token page as `(first byte, bytes)` of the arena, field by field.
         let token_pages = pages.token_pages(tokens).unwrap();
         assert_eq!(token_pages.len(), fields.len() * tokens as usize);
-        let (scratch_view, relative, absolute) = pages.scratch_state(rows).unwrap();
-        assert_eq!(absolute.len(), fields.len() * rows as usize);
         let mut held: Vec<(u64, u64)> = Vec::new();
         for (field, bytes) in fields.iter().enumerate() {
             let at = field * tokens as usize;
             for offset in &token_pages[at..at + tokens as usize] {
                 held.push((*offset as u64, *bytes));
-            }
-            let at = field * rows as usize;
-            for (from_view, from_arena) in relative[at..at + rows as usize]
-                .iter()
-                .zip(&absolute[at..at + rows as usize])
-            {
-                // A scratch state page's offset in its view is its offset in the arena less the
-                // view's first byte.
-                assert_eq!(
-                    scratch_view.offset() + *from_view as u64,
-                    *from_arena as u64
-                );
-                held.push((*from_arena as u64, *bytes));
             }
         }
         held.sort_unstable();
@@ -1421,7 +1230,6 @@ mod tests {
 
         // The shape's pages hold its counts and no more; the arena's hold what it laid out.
         assert!(pages.token_pages(tokens + 1).is_none());
-        assert!(pages.scratch_state(rows + 1).is_none());
         assert!(cache.token_pages(4).is_some());
         assert!(cache.token_pages(tokens).is_none());
         assert_eq!(cache.step_counts().tokens, 4);

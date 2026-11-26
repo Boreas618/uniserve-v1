@@ -114,8 +114,6 @@ fn recorded_step(
         let strided = batch.span() > 1;
         let step = StepCounts {
             tokens: if strided { tokens as u32 } else { 0 },
-            scratch: 0,
-            rows: 0,
         };
         let arena = meta_arena(
             &contexts,

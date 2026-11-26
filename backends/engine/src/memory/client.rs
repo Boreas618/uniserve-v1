@@ -400,8 +400,8 @@ impl StorageClient {
     }
 
     /// The scope's retained device bytes on `device`, which NVML attributes to no process: the
-    /// bytes of the storages the rank uses (its weights and the exclusive storages it took),
-    /// and the bytes of the exclusive storages a predecessor left that the rank has not taken.
+    /// bytes of the storages the rank uses (its weights and the exclusive storages it took), and
+    /// the bytes of the exclusive storages a predecessor left that the rank has not taken.
     ///
     /// The owners take the second again, or release them when their shape changed, before
     /// allocating storage of their own, so a rank sizing its memory counts the first as its
@@ -969,6 +969,16 @@ impl StorageClient {
             table.retain(|(held, _, _)| *held != segment);
         });
         Ok(())
+    }
+
+    /// Truncates this head's cached segment table for `region`'s memory space to `kept` segments
+    /// without issuing a `Withdraw` RPC: used when another epoch sharing the same buffer-pool
+    /// region already withdrew those tail segments during `MakeRoom` and this epoch is only
+    /// dropping its own local retention of them.
+    pub(crate) fn truncate_table(&mut self, region: &str, kept: usize) {
+        self.change_table(region, |table| {
+            table.truncate(kept);
+        });
     }
 
     /// Applies `change` to the segment table of the memory space of the region named `region`,

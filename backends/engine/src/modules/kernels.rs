@@ -548,9 +548,22 @@ impl Compiler {
             let guard = service::lock(&self.images);
             return evictable_count(&guard.1, MAX_UNUSED_IMAGES);
         }
+        self.unload_unused_images(MAX_UNUSED_IMAGES)
+    }
+
+    /// Unloads every image no generation references any more: what the shadow sandbox does once
+    /// a candidate committed or was dropped, between its own requests, where no forward runs and
+    /// no image is kept for a re-attach. Returns the number of images unloaded.
+    pub(crate) fn release_unused_images(&self) -> usize {
+        self.unload_unused_images(0)
+    }
+
+    /// Unloads the oldest unreferenced images above `kept`, outside the cache lock, and forgets
+    /// their remembered compile requests.
+    fn unload_unused_images(&self, kept: usize) -> usize {
         let (evicted_images, evicted_keys) = {
             let mut guard = service::lock(&self.images);
-            prune_unused_entries(&mut guard.1, MAX_UNUSED_IMAGES)
+            prune_unused_entries(&mut guard.1, kept)
         };
         let unloaded = evicted_images.len();
         drop(evicted_images);
