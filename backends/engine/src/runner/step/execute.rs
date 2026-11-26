@@ -1055,6 +1055,9 @@ impl Runner for StepRunner {
 
         shape.graphs.take_over(&self.graphs)?;
         self.exchange(&mut shape);
+        // The shape that serves now reads the slots' next tokens from its own future when the
+        // two hold them apart: they are handed over behind the steps the kept shape launched.
+        shape.slots.carry(&self.slots)?;
         self.kept = Some((number, shape));
         Ok(true)
     }
@@ -1088,6 +1091,7 @@ impl Runner for StepRunner {
             Some((kept, mut shape)) if kept == number => {
                 shape.graphs.take_over(&self.graphs)?;
                 self.exchange(&mut shape);
+                shape.slots.carry(&self.slots)?;
                 // The rolled-back shape's graphs are released once the device passed them.
                 shape.graphs.wait()?;
                 drop(shape);

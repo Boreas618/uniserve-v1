@@ -168,8 +168,12 @@
 //! The request slots' state, the cache and the recurrent state's views of it, the scratch page
 //! set, the page work and the expert union are the runner's whatever shape serves; a step lands
 //! with the candidates of the shape that launched it. A slot's future holds as many tokens as the
-//! widest stride of the shape it was made for; a shape of a wider stride is not prepared beside
-//! it.
+//! widest stride of the shape it was made for. A shape of a wider stride (a generation that starts
+//! speculating, or speculates over more drafts) holds a future of its own, made beside the
+//! serving one while that serves ([`Slots::with_width`]); the switch hands each slot's next token
+//! to it on the stream, behind the steps launched before, and a rollback hands it back
+//! ([`Slots::carry`]), a proposal in the handed-over future being dropped, so the slot's next
+//! step verifies no drafts.
 
 mod columns;
 mod execute;
@@ -1205,9 +1209,8 @@ impl StepRunner {
     /// # Errors
     ///
     /// [`Error::Invalid`] for a bucket that is no causal forward or of more tokens than a member
-    /// of an expert union sends; [`Error::Unsupported`] for buckets of a wider stride than the
-    /// slots' future holds, or of a stride above one of a model that reads token ids; what
-    /// `graphs` and the allocations refuse.
+    /// of an expert union sends; [`Error::Unsupported`] for buckets of a stride above one of a
+    /// model that reads token ids; what `graphs` and the allocations refuse.
     fn shape(
         &self,
         options: &GraphOptions,
@@ -1232,14 +1235,7 @@ impl StepRunner {
         }
         let (mut buckets, layout) = stated(&config, model)?;
         strided_history(model, &layout)?;
-        if layout.width() > self.layout.width() {
-            return Err(Error::Unsupported(format!(
-                "a shape of {} tokens a row continued from the device beside slots whose future \
-                 holds {}",
-                layout.width(),
-                self.layout.width()
-            )));
-        }
+        self.lent_steps(&config)?;
 
         // A member of an expert union captures every bucket at each capacity class, which bound
         // what the member sends a step.
@@ -1261,9 +1257,17 @@ impl StepRunner {
         }
 
         let stream = if device { self.stream.as_ref() } else { None };
-        let slots = match device {
+        let serving = match device {
             true => self.slots.with_rows(layout.logits() as u32)?,
             false => self.slots.shared().with_rows(layout.logits() as u32)?,
+        };
+        // A shape whose rows continue from more next input tokens than the slots' future holds
+        // (a generation that starts speculating, or speculates over more drafts) holds a future
+        // of its own, which the switch hands the slots' next tokens to (`Slots::carry`).
+        let width = layout.width() as u32;
+        let slots = match width > serving.width() {
+            true => serving.with_width(width)?,
+            false => serving,
         };
         if config.candidates > model.vocabulary() {
             return Err(Error::Invalid(format!(
@@ -1300,8 +1304,41 @@ impl StepRunner {
         })
     }
 
+    /// Checks that the step pages the arena lent the runner's recurrent state hold what a runner
+    /// under `config` steps through: the token pages of its largest strided step and the scratch
+    /// state pages of its largest paired forward (`step_counts`). A runner of a model that keeps
+    /// no recurrent state needs none.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] for a config that steps through more of either than the arena
+    /// lent: a shape that starts speculating, or speculates over more drafts, over an arena laid
+    /// out for fewer.
+    fn lent_steps(&self, config: &StepConfig) -> Result<()> {
+        let Some(state) = &self.state else {
+            return Ok(());
+        };
+        let needed = Self::step_counts(config, true);
+        // `[fields, tokens]` and `[fields, rows]`: the counts are the second extent.
+        let tokens = state.tokens.as_ref().map_or(0, |tokens| tokens.dims()[1]);
+        let rows = state
+            .scratch
+            .as_ref()
+            .map_or(0, |(_, rows, _)| rows.dims()[1]);
+        if needed.tokens as usize > tokens || needed.rows as usize > rows {
+            return Err(Error::Unsupported(format!(
+                "a shape whose steps keep the recurrent state after {} tokens and pair {} rows, \
+                 over an arena whose step pages hold {tokens} tokens and {rows} rows",
+                needed.tokens, needed.rows
+            )));
+        }
+        Ok(())
+    }
+
     /// The device bytes `shape` allocates beside its graphs' region: its ban masks when they
-    /// are not the serving shape's, and a content staging buffer larger than the serving one.
+    /// are not the serving shape's, its future tokens and their parents when its rows continue
+    /// from more next input tokens than the serving slots hold, and a content staging buffer
+    /// larger than the serving one.
     fn shape_bytes(&self, shape: &Form) -> Result<u64> {
         let vocabulary = self.model.vocabulary();
         let rows = shape.layout.logits() as u32;
@@ -1310,6 +1347,12 @@ impl StepRunner {
         } else {
             Slots::ban_bytes(vocabulary, rows)
         };
+        let width = shape.layout.width() as u32;
+        let future = if width > self.slots.width() {
+            self.slots.future_bytes(width)
+        } else {
+            0
+        };
         let content = match &self.content {
             Some(_) if shape.layout.tokens() > self.layout.tokens() => {
                 ContentState::staging_bytes(&shape.model, shape.layout.tokens())?
@@ -1317,7 +1360,7 @@ impl StepRunner {
             _ => 0,
         };
 
-        Ok(bans + content)
+        Ok(bans + future + content)
     }
 
     /// Graphs beside the runner's for an instance of a paired forward: the last of `free`, the
