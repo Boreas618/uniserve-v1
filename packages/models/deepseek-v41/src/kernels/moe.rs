@@ -277,81 +277,18 @@ fn expert_gemm(a: ExpertGemm<'_>) -> Result<()> {
     )
 }
 
-operator! {
-    /// Fused route alignment and one-time self-initializing UE8M0 scale packer for one MoE layer:
-    /// packs `up_scale` and `down_scale` into 1D-TMA `32x128b` slabs on the first GPU pass
-    /// (`state[0] == 0`), then skips straight into route alignment on every subsequent step with
-    /// zero extra kernel launches.
-    AlignPacked, AlignPackedArgs = "align_and_pack_sm100" {
-        routes: read,
-        first: integer,
-        held: integer,
-        up_scale: read,
-        down_scale: read,
-        up_packed: write,
-        down_packed: write,
-        state: write,
-        out: write,
-    }
-}
-
-struct AlignPackedKernel;
-
-impl Kernel<AlignPacked> for AlignPackedKernel {
-    fn launch(&self, a: AlignPackedArgs<'_>) -> Result<()> {
-        let (tokens, top) = (a.routes.len(), a.routes.width() / 2);
-        let routes = tokens * top;
-        if routes == 0 {
-            return Ok(());
-        }
-        let grouping = Grouping::new(routes, a.held);
-        let up_shape = a.up_scale.shape();
-        let dn_shape = a.down_scale.shape();
-        let inter = up_shape[1] / 2;
-        let up_ks = up_shape[2];
-        let dn_rows = dn_shape[1];
-        let dn_ks = dn_shape[2];
-        launch_moe_cuda(
-            &[
-                ("kernel", Value::Text("align_and_pack_sm100")),
-                ("top", Value::from(top)),
-                ("block_m", Value::from(grouping.tile)),
-            ],
-            [1, 1, 1],
-            &mut [
-                Arg::Read(a.routes),
-                Arg::Write(a.out),
-                Arg::Read(a.up_scale),
-                Arg::Write(a.up_packed),
-                Arg::Read(a.down_scale),
-                Arg::Write(a.down_packed),
-                Arg::Write(a.state),
-                Arg::from(routes),
-                Arg::from(grouping.capacity),
-                Arg::from(grouping.tiles),
-                Arg::from(a.first),
-                Arg::from(a.held),
-                Arg::from(inter),
-                Arg::from(up_ks),
-                Arg::from(dn_rows),
-                Arg::from(dn_ks),
-            ],
-        )
-    }
-}
-
-/// Launches the Blackwell `sm_100a` `tcgen05` `ExpertUp` cubin over pre-packed `ws_pack` scales:
+/// Launches the Blackwell `sm_100a` `tcgen05` `ExpertUp` cubin directly over raw UE8M0 scales:
 /// - `tokens <= 8, tile == 16` (BS=1): 7-warp direct-A-load `SPLIT_K=2` + SwiGLU-quant reduce.
-/// - `8 < tokens <= 128, tile == 16` (BS=8..32): 7-warp direct-A-load `SPLIT_K=1` (zero `gather_a`).
-/// - `tokens > 128` or prefill (`tile == 32`): `gather_a_sm100` + 6-warp ALL-TMA `expert_up_sm100`.
+/// - `8 < tokens <= 256, tile == 16` (BS=8..32): 7-warp direct-A-load `SPLIT_K=1` (zero `gather_a`).
+/// - `tokens > 256` or prefill (`tile == 32`): `gather_a_sm100` + 6-warp persistent `expert_up_sm100`.
 #[allow(clippy::too_many_arguments)]
-fn launch_sm100_expert_up_packed(
+fn launch_sm100_expert_up(
     codes: &Tensor,
     scales: &Tensor,
     aligned: &Tensor,
     routes: &Tensor,
     up_gate: &Tensor,
-    ws_pack: &Tensor,
+    ws_raw: &Tensor,
     limit: f32,
     h_codes: &mut Tensor,
     h_scales: &mut Tensor,
@@ -390,7 +327,7 @@ fn launch_sm100_expert_up_packed(
                 Arg::Read(scales),
                 Arg::Read(aligned),
                 Arg::Read(up_gate),
-                Arg::Read(ws_pack),
+                Arg::Read(ws_raw),
                 Arg::Write(&mut part),
                 Arg::Write(&mut tmap_ws),
                 Arg::from(width),
@@ -440,7 +377,7 @@ fn launch_sm100_expert_up_packed(
                 Arg::Read(aligned),
                 Arg::Read(routes),
                 Arg::Read(up_gate),
-                Arg::Read(ws_pack),
+                Arg::Read(ws_raw),
                 Arg::Write(h_codes),
                 Arg::Write(h_scales),
                 Arg::Write(&mut tmap_ws),
@@ -491,7 +428,7 @@ fn launch_sm100_expert_up_packed(
             Arg::Read(aligned),
             Arg::Read(routes),
             Arg::Read(up_gate),
-            Arg::Read(ws_pack),
+            Arg::Read(ws_raw),
             Arg::Write(h_codes),
             Arg::Write(h_scales),
             Arg::Write(&mut tmap_ws),
@@ -505,13 +442,13 @@ fn launch_sm100_expert_up_packed(
     )
 }
 
-/// Launches the Blackwell `sm_100a` `tcgen05` `ExpertDown` cubin (`N=256`, pre-packed `ws_pack`).
-fn launch_sm100_expert_down_packed(
+/// Launches the Blackwell `sm_100a` `tcgen05` `ExpertDown` cubin (`N=256`, raw `ws_raw` scales).
+fn launch_sm100_expert_down(
     h_codes: &Tensor,
     h_scales: &Tensor,
     aligned: &Tensor,
     down: &Tensor,
-    ws_pack: &Tensor,
+    ws_raw: &Tensor,
     out: &mut Tensor,
     grouping: Grouping,
 ) -> Result<()> {
@@ -538,7 +475,7 @@ fn launch_sm100_expert_down_packed(
             Arg::Read(h_scales),
             Arg::Read(aligned),
             Arg::Read(down),
-            Arg::Read(ws_pack),
+            Arg::Read(ws_raw),
             Arg::Write(out),
             Arg::Write(&mut tmap_ws),
             Arg::from(width),
@@ -550,79 +487,22 @@ fn launch_sm100_expert_down_packed(
     )
 }
 
-operator! {
-    /// Pre-packed-scale variant of [`ExpertUp`], reading 1D-TMA-packed UE8M0 scales produced
-    /// once by [`AlignPacked`].
-    ExpertUpPacked, ExpertUpPackedArgs = "expert_up_packed" {
-        codes: read,
-        scales: read,
-        aligned: read,
-        routes: read,
-        up_gate: read,
-        scale: read,
-        limit: float,
-        h_codes: write,
-        h_scales: write,
-    }
-}
-
-struct ExpertUpPackedKernel;
-
-impl Kernel<ExpertUpPacked> for ExpertUpPackedKernel {
-    fn launch(&self, a: ExpertUpPackedArgs<'_>) -> Result<()> {
-        if a.codes.is_empty() {
-            return Ok(());
-        }
-        let top = a.routes.width() / 2;
-        let routes = a.codes.len() * top;
-        let held = a.up_gate.len();
-        let grouping = Grouping::new(routes, held);
-        launch_sm100_expert_up_packed(
-            a.codes, a.scales, a.aligned, a.routes, a.up_gate, a.scale, a.limit, a.h_codes,
-            a.h_scales, grouping, top,
-        )
-    }
-}
-
-operator! {
-    /// Pre-packed-scale variant of [`ExpertDown`], reading 1D-TMA-packed UE8M0 scales from
-    /// [`EnsurePackedExpertScales`].
-    ExpertDownPacked, ExpertDownPackedArgs = "expert_down_packed" {
-        h_codes: read,
-        h_scales: read,
-        aligned: read,
-        down: read,
-        scale: read,
-        out: write,
-    }
-}
-
-struct ExpertDownPackedKernel;
-
-impl Kernel<ExpertDownPacked> for ExpertDownPackedKernel {
-    fn launch(&self, a: ExpertDownPackedArgs<'_>) -> Result<()> {
-        let routes = a.out.len();
-        if routes == 0 {
-            return Ok(());
-        }
-        let held = a.down.len();
-        let grouping = Grouping::new(routes, held);
-        launch_sm100_expert_down_packed(
-            a.h_codes, a.h_scales, a.aligned, a.down, a.scale, a.out, grouping,
-        )
-    }
-}
-
 struct ExpertUpKernel;
 
 impl Kernel<ExpertUp> for ExpertUpKernel {
     fn launch(&self, a: ExpertUpArgs<'_>) -> Result<()> {
-        let (width, top) = (a.h_codes.width(), a.routes.width() / 2);
+        let (width, depth, top) = (a.h_codes.width(), a.codes.width(), a.routes.width() / 2);
         let routes = a.codes.len() * top;
         let held = a.up_gate.len();
         let grouping = Grouping::new(routes, held);
         if a.codes.is_empty() {
             return Ok(());
+        }
+        if supports_sm100_moe(held, depth, width, grouping.tile) {
+            return launch_sm100_expert_up(
+                a.codes, a.scales, a.aligned, a.routes, a.up_gate, a.scale, a.limit, a.h_codes,
+                a.h_scales, grouping, top,
+            );
         }
 
         let swap_grid = routes > DECODE_ROUTES;
@@ -688,6 +568,11 @@ impl Kernel<ExpertDown> for ExpertDownKernel {
         let grouping = Grouping::new(routes, held);
         if routes == 0 {
             return Ok(());
+        }
+        if supports_sm100_moe(held, a.out.width(), a.h_codes.width(), grouping.tile) {
+            return launch_sm100_expert_down(
+                a.h_codes, a.h_scales, a.aligned, a.down, a.scale, a.out, grouping,
+            );
         }
 
         let swap_grid = routes > DECODE_ROUTES;
@@ -922,9 +807,6 @@ impl Kernel<Combine> for CombineKernel {
 pub(super) fn register() {
     register::kernel::<Route>("", RouteKernel);
     register::kernel::<Align>("", AlignKernel);
-    register::kernel::<AlignPacked>("", AlignPackedKernel);
-    register::kernel::<ExpertUpPacked>("", ExpertUpPackedKernel);
-    register::kernel::<ExpertDownPacked>("", ExpertDownPackedKernel);
     register::kernel::<ExpertUp>("", ExpertUpKernel);
     register::kernel::<ExpertDown>("", ExpertDownKernel);
     register::kernel::<SharedUpSwigluQuant>("", SharedUpSwigluQuantKernel);

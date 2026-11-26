@@ -252,11 +252,14 @@ pub(super) fn launch(
                 arguments.push(Arg::Write(tensor));
             }
             Param::Int(name, value) => {
+                // Integers are not specialized on their divisibility by 16: a rank's own offset
+                // (its first expert or n-gram row) would otherwise give each tensor-parallel rank
+                // a module key of its own; unspecialized, every rank shares one key per program.
                 compiled.push((
                     name,
                     Value::Type {
                         name: "i64",
-                        aligned: value % 16 == 0,
+                        aligned: false,
                     },
                 ));
                 arguments.push(Arg::from(value));
