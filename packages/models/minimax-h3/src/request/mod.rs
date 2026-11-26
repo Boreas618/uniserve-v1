@@ -202,6 +202,16 @@ impl VideoTask {
         }
     }
 
+    /// The network that computes the task's denoising: the reference-conditioned
+    /// `transformer_ref` for references, the base `transformer` otherwise. A checkpoint presents
+    /// each network as a component of that name, and a deployment places each as a block of it.
+    pub const fn network(self) -> &'static str {
+        match self {
+            Self::ReferenceToVideoAudio => "transformer_ref",
+            Self::TextToVideoAudio | Self::FirstLastToVideoAudio => "transformer",
+        }
+    }
+
     /// The task named `name`, if any.
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|task| task.as_str() == name)
