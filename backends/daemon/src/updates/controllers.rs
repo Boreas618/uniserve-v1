@@ -81,20 +81,26 @@ enum Wake {
 }
 
 /// Calls the controllers of `leader`'s deployment until `stop`, lending the lifecycle events
-/// `store` records from now on, and sends each answer that proposes other options to
+/// `store` records after the event `from`, and sends each answer that proposes other options to
 /// `proposals`. States in `lent_to` the last event the controllers were lent or the loop passed
 /// over. Ends when `stop` is cancelled or the store is gone.
+///
+/// `from` is the caller's, read before the deployment serves: the loop starts on a task of its
+/// own, whose first poll may come after the node recorded its `serving` event, and the
+/// controllers are lent that event and every later one whenever the loop starts.
 pub(crate) async fn run(
     leader: std::sync::Arc<Leader>,
     store: Store,
+    from: u64,
     proposals: mpsc::UnboundedSender<Proposal>,
     lent_to: tokio::sync::watch::Sender<u64>,
     stop: CancellationToken,
 ) {
     let mut appended = store.subscribe();
+    appended.borrow_and_update();
     // The last event the controllers were lent, or that the loop passed over: the controllers
     // observe what happens from when the deployment serves.
-    let mut lent = *appended.borrow_and_update();
+    let mut lent = from;
     lent_to.send_replace(lent);
     let mut due = Instant::now();
     let mut readings: Option<(u64, Vec<tokio::sync::watch::Receiver<u64>>)> = None;
@@ -392,7 +398,15 @@ mod tests {
             let (proposals, proposed) = mpsc::unbounded_channel();
             let stop = CancellationToken::new();
             let (lent_to, _) = tokio::sync::watch::channel(0);
-            tokio::spawn(run(leader, store.clone(), proposals, lent_to, stop.clone()));
+            let from = *store.subscribe().borrow();
+            tokio::spawn(run(
+                leader,
+                store.clone(),
+                from,
+                proposals,
+                lent_to,
+                stop.clone(),
+            ));
             Self {
                 engine,
                 proposed,
