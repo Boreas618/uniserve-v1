@@ -511,7 +511,30 @@ fn a_successor_finds_on_the_host_the_blocks_it_found_cached_once_they_leave_the_
 /// again without them, loads the prompt from the host and runs to its end.
 #[test]
 fn a_map_of_blocks_another_session_evicted_loads_them_from_the_host_instead() {
-    let mut serving = Deployment::tokens().host(64).build();
+    rolled_back_reader_loads_from_the_host(|| Deployment::tokens().host(64));
+}
+
+/// A map of several runs (one per cache group) whose every run another session evicted is one
+/// miss: the request waits for every run's answer and is admitted again once, without any of
+/// the vanished blocks, rather than ending at the second short run.
+#[test]
+fn a_map_of_several_runs_another_session_evicted_is_one_miss() {
+    rolled_back_reader_loads_from_the_host(|| {
+        Deployment::tokens()
+            .cache(&[
+                (ContextPolicy::append(), BLOCK),
+                (ContextPolicy::append(), BLOCK),
+            ])
+            .host(64)
+    });
+}
+
+/// The rollback case of [`a_map_of_blocks_another_session_evicted_loads_them_from_the_host_instead`]
+/// on deployments `deployment` makes: the serving epoch computes and stores a prompt, the
+/// target beside it finds the prompt on the device and evicts it there, and after the rollback
+/// the serving epoch's request of the prompt loads it from the host and runs to its end.
+fn rolled_back_reader_loads_from_the_host(deployment: impl Fn() -> Deployment) {
+    let mut serving = deployment().build();
     let computed = serving.submit(token(1, 13, 3));
     serving.settle(100);
     let keys = keys_of(&commits(&serving, serving.owner(computed, A).unwrap()), 0);
@@ -519,7 +542,7 @@ fn a_map_of_blocks_another_session_evicted_loads_them_from_the_host_instead() {
     assert!(keys.iter().all(|key| held.contains(key)), "{held:?}");
 
     // The target finds the prompt on the device, then evicts it there.
-    let mut target = serving.beside(Deployment::tokens().host(64));
+    let mut target = serving.beside(deployment());
     let reader = target.submit(sharing(2, 1, 13, 2));
     target.run_until(200, |harness| harness.terminal(reader).is_some());
     // Once the reader ended and gave its blocks back, the flush evicts them; its evictions

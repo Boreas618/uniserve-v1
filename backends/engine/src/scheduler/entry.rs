@@ -96,9 +96,13 @@ pub(super) struct Entry {
     /// step until none is left.
     pub(super) pins: u32,
     /// Whether an admission map of the request found blocks the pool no longer holds and the
-    /// request was admitted again without them ([`Scheduler::map_missed`]): a second such map
+    /// request was admitted again without them ([`Scheduler::map_settled`]): a second such map
     /// ends it.
     pub(super) missed: bool,
+    /// The runs of its admission map the pool answered short, until every run is answered:
+    /// each its class, the positions `[first, end)` the pool did not pin, and the machine's
+    /// identities of the blocks there ([`Scheduler::map_short`]).
+    pub(super) missing: Vec<(u8, u32, u32, Vec<usize>)>,
     /// The `(class, position)` of the blocks the host tier's loads put in the owner's pages
     /// before its admission: its admission's map pins none of them again.
     pub(super) loaded: Vec<(u8, u32)>,
@@ -167,6 +171,7 @@ impl Entry {
             generated: Vec::new(),
             pins: 0,
             missed: false,
+            missing: Vec::new(),
             loaded: Vec::new(),
             unanswered: 0,
             checkpoints: std::collections::BTreeSet::new(),
