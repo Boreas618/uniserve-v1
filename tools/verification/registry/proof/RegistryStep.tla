@@ -568,7 +568,7 @@ THEOREM R5_Guarantee == Spec => R5_UnregisterFallback
     BY Invariant
   <1>2. Spec => [][Next]_vars
     BY PTL DEF Spec
-  <1>3. [](IndInv /\ [Next]_vars) => [][UnregisterAction]_vars
+  <1>3. []IndInv /\ [][Next]_vars => [][UnregisterAction]_vars
     BY OtherActionsKeepRemoved, PTL
   <1> QED
     BY <1>1, <1>2, <1>3, PTL DEF R5_UnregisterFallback
