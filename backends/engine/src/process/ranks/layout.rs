@@ -8,13 +8,9 @@ use storage::runtime::{Class, Group, GroupId, Medium, Open, Region, VERSIONS};
 
 use super::load::{Loaded, LoadedRank};
 use super::model::member_order;
-use super::text::{encodes, feature_tensors};
-use crate::memory::buffers::UNIT_BYTES;
-use crate::memory::encoders;
 use crate::memory::pool::CacheLayout;
 use crate::memory::pool::layout::{Class as ArenaClass, Part};
 use crate::runner::step::StepRunner;
-use crate::runner::step::content::ContentState;
 
 /// The session's numbers of the deployment's worker groups `groups` and each scheduler's groups,
 /// for `data_parallel` schedulers: the groups that serve requests in the order the schedulers
@@ -106,9 +102,8 @@ pub(super) fn short(digest: &[u8; 32]) -> String {
 /// The layout the engine epoch `launch` states to open its session with its host's buffer pool
 /// (`storage::runtime::Open`, the architecture documentation, §14.1), from `ranks`, this process's
 /// ranks loaded to their division: [`text_layout`] for the ranks of a text deployment, from the
-/// first rank's cache layout and units, its group's width, its request slots and their bytes,
-/// and its model when it has a vision tower whose images the engine admits, which every rank of
-/// the deployment's one configuration states alike. It is the one statement of a session's
+/// first rank's cache layout and units, its group's width, and its request slots and their bytes,
+/// which every rank of the deployment's one configuration states alike. It is the one statement of a session's
 /// layout, whoever builds the ranks behind it.
 ///
 /// # Errors
@@ -128,8 +123,6 @@ pub(crate) fn layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> 
         }
         false => 0,
     };
-    let images = first.model_runner.image_rows(text.model.as_ref());
-    let vision = (images > 0).then_some((text.model.as_ref(), images));
 
     // The host tier's parts are made as the session opens, before the warm-up, whose graphs this
     // process's ranks capture then, each holding its template and executable in host memory.
@@ -150,7 +143,6 @@ pub(crate) fn layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> 
         (&cache, text.units, text.unit),
         tensor,
         (slots, slot_bytes),
-        vision,
         host,
     )
 }
@@ -170,10 +162,8 @@ const HOST_SHARE: u64 = 4;
 /// The layout of a text deployment's session ([`layout`]), for ranks of the deployment's one
 /// configuration whose caches are laid out as `cache` with `units` units, the padding unit
 /// included, whose worker groups are `tensor` ranks wide, whose groups each hold `slots`
-/// request slots, each taking `slot_bytes` of one rank's device memory, and, when the engine
-/// admits images, whose model with a vision tower and the most rows of an image it encodes are
-/// `vision` (`ModelRunner::image_rows`; `None` otherwise), on a host whose host tier may take
-/// `host` bytes when `host_ratio` sizes it:
+/// request slots, each taking `slot_bytes` of one rank's device memory, on a host whose host tier
+/// may take `host` bytes when `host_ratio` sizes it:
 ///
 /// - **Regions.** Per scheduler, the device region of its arena, the same on every rank and group
 ///   of it, named by the layout alone (`units_region`) and numbered `units`: every page of its
@@ -191,38 +181,28 @@ const HOST_SHARE: u64 = 4;
 ///   ([`host_kv`]), the deployment's on the host, shared by every scheduler and by the ranks of
 ///   one index of every group: a unit is one block, its pages on one rank back to back in a part,
 ///   and its parts are the ranks of a group. Its units are sized by [`host_blocks`].
-/// - **Encoder outputs.** When a group encodes images (a group that prefills, of a model with a
-///   vision tower, [`encodes`]): per such group, the region of its encoder outputs, the engine's
-///   own memory of its ranks, the same units on every rank of it (the tower is whole on each,
-///   and each holds every output whole), sized by `VisionRunner::region_units`; and the host
-///   region of encoder outputs ([`host_encoders`]), numbered for the outputs of every request
-///   slot of each such group, and as many again for requests that resume.
 /// - **Classes**, in the numbering the worker uses: the model's context `c` is class `c`, its pages
 ///   placed in the arena (an appended context's a block of positions each, an overwritten
 ///   context's its live value and checkpoints) and a host copy of a block one unit of its host
-///   region when it has one, then the class of encoder outputs when a group
-///   encodes images, sized per
-///   request, with its host copies in the host region of encoder outputs; then the class of
-///   stored trajectories, which every session states. A text deployment holds no product (no
-///   pipeline declares any) and stores no trajectory: that class names no region.
+///   region when it has one, then the class of stored trajectories, which every session states.
+///   A text deployment holds no product (no pipeline declares any) and stores no trajectory: that
+///   class names no region. An image's encoder output is no class: a prefill computes it into
+///   its runner's content staging.
 /// - **Groups**, numbered for the session ([`group_numbers`]), each with its memory, its slot
 ///   region, per class its device regions, and per class with a host region the host parts its
 ///   ranks copy with: part `i` on the host of its rank `i` for a cache group's pages, of which
-///   each rank holds its share, and part 0 on each host of its ranks for encoder outputs, which
-///   each rank holds whole; and **per scheduler** its groups.
+///   each rank holds its share; and **per scheduler** its groups.
 ///
 /// The epoch states no trial: the launch states none.
 ///
 /// # Errors
 ///
-/// Worker groups no scheduler block holds, a layout the regions' numbering cannot state, or a
-/// vision tower that sizes no image.
+/// Worker groups no scheduler block holds, or a layout the regions' numbering cannot state.
 pub fn text_layout(
     launch: &EngineArgs,
     (cache, units, unit): (&CacheLayout, u32, u64),
     tensor: u32,
     (slots, slot_bytes): (u32, u64),
-    vision: Option<(&crate::package::PackageModel, u32)>,
     host: u64,
 ) -> Result<Open> {
     let config = &launch.engine_config;
@@ -233,28 +213,6 @@ pub fn text_layout(
     let mut regions: Vec<Region> = Vec::new();
     let region_index = |regions: &Vec<Region>| -> Result<u8> {
         u8::try_from(regions.len()).context("more regions than a session numbers")
-    };
-
-    // The listed groups that encode images, by their index in the deployment.
-    let mut encoding: Vec<usize> = Vec::new();
-    for id in schedulers.iter().flatten() {
-        let index = numbers
-            .iter()
-            .position(|number| number == id)
-            .context("a listed group is numbered")?;
-        if vision.is_some() && encodes(groups[index].role) {
-            encoding.push(index);
-        }
-    }
-    // The largest encoder output the session holds, the units of each group's region of them
-    // on one rank, and the tensors they hold.
-    let images = match vision.filter(|_| !encoding.is_empty()) {
-        Some((model, rows)) => Some((
-            ContentState::output_bytes(model, rows)?,
-            ContentState::region_units(model, rows)?,
-            feature_tensors(model),
-        )),
-        None => None,
     };
 
     // Per class with host copies, the host region of its blocks; `None` for a class without.
@@ -276,21 +234,7 @@ pub fn text_layout(
         vec![None; cache.classes.len()]
     };
 
-    // The host region of encoder outputs: the outputs of every request slot of each group that
-    // encodes images, and as many again for requests that resume.
-    let encoders_region = match &images {
-        Some((largest, _, tensors)) => {
-            let units = encoders::pool_pages(&[*largest], slots as usize)
-                .saturating_mul(encoding.len() as u64);
-            let index = region_index(&regions)?;
-            regions.push(host_encoders(tensors, units)?);
-            Some(index)
-        }
-        None => None,
-    };
-
-    // Per scheduler, the region of its KV units; per group, its slot rows and, on a group that
-    // encodes images, its region of encoder outputs.
+    // Per scheduler, the region of its KV units; per group, its slot rows.
     let slot_bytes = slot_bytes.max(1);
     let mut stated: Vec<Group> = Vec::new();
     for (scheduler, listed) in schedulers.iter().enumerate() {
@@ -335,8 +279,7 @@ pub fn text_layout(
             });
             // The host parts the group's ranks copy each class's host copies with: a KV page's
             // share of the member at position `i` of the group's member order lies in part `i` on
-            // that member's host; an encoder output, which every rank holds whole, in part 0 on
-            // each host of the group's ranks.
+            // that member's host.
             let ranks: Vec<(String, u32)> = (0..)
                 .zip(member_order(group))
                 .map(|(part, member)| (group.ranks[member].host.clone(), part))
@@ -348,43 +291,10 @@ pub fn text_layout(
                     None => Vec::new(),
                 })
                 .collect();
-            if images.is_some() {
-                let mut hosts: Vec<(String, u32)> = Vec::new();
-                if encoding.contains(&index) {
-                    for (host, _) in &ranks {
-                        if !hosts.iter().any(|(held, _)| held == host) {
-                            hosts.push((host.clone(), 0));
-                        }
-                    }
-                }
-                parts.push(hosts);
-            }
             parts.push(Vec::new());
 
             // Every cache group's class takes its blocks from the KV region.
             let mut per_class: Vec<Vec<u8>> = vec![vec![kv_region]; cache.classes.len()];
-            if let Some((_, units, _)) = images {
-                let outputs = if encoding.contains(&index) {
-                    let name = format!("encoders {} {}", session_engine(launch), id.0);
-                    let region = region_index(&regions)?;
-                    regions.push(Region {
-                        space: name.clone(),
-                        name,
-                        tier: Medium::Device,
-                        unit_bytes: UNIT_BYTES * tensor,
-                        part_bytes: UNIT_BYTES,
-                        reserved: 0,
-                        units,
-                        limit: units,
-                        segments: Vec::new(),
-                        memory: String::new(),
-                    });
-                    vec![region]
-                } else {
-                    Vec::new()
-                };
-                per_class.push(outputs);
-            }
             per_class.push(Vec::new());
             stated.push(Group {
                 id: *id,
@@ -398,9 +308,8 @@ pub fn text_layout(
     }
 
     // Class `c` is the arena's class `c`, a context the model declares, its blocks pages of the
-    // arena; then the encoder outputs of a deployment that encodes images; then the stored
-    // trajectories, which a text deployment holds none of.
-    let mut classes: Vec<Class> = Vec::with_capacity(cache.classes.len() + 2);
+    // arena; then the stored trajectories, which a text deployment holds none of.
+    let mut classes: Vec<Class> = Vec::with_capacity(cache.classes.len() + 1);
     let ranks_per_unit = u32::try_from(tensor).unwrap_or(u32::MAX);
     for (index, (class, host)) in cache.classes.iter().zip(&host_regions).enumerate() {
         let (tensors, encoding) = cache.class_digests(index, ranks_per_unit);
@@ -417,18 +326,6 @@ pub fn text_layout(
             encoding,
             context: Some(context),
             pages: class.pages(),
-        });
-    }
-    // An encoder output's bytes are its rows in order under every parallel configuration, so
-    // its class states one encoding everywhere (`crate::memory::encoders`).
-    if let Some((_, _, tensors)) = images {
-        classes.push(Class {
-            units: 0,
-            host: encoders_region.map(|region| (region, 0)),
-            tensors,
-            encoding: encoders::layout(),
-            context: None,
-            pages: Vec::new(),
         });
     }
     // A text deployment stores no trajectory, so no host copy of its class is written or
@@ -454,39 +351,6 @@ pub fn text_layout(
         trajectory,
         groups: stated,
         schedulers,
-    })
-}
-
-/// The host region of encoder outputs of `units` units whose class's tensors `tensors` digests
-/// (`storage::runtime::Class::tensors`): the deployment's on the host, its unit one part of
-/// `crate::memory::encoders::PAGE_BYTES`, since an output lies whole in one rank's memory and
-/// has one host copy, in the one part its process copies with. It is named by the outputs'
-/// tensors, the layout of its units and its numbering, not by the ranks of a layout, so another
-/// epoch of any parallel configuration that numbers it alike finds what this one stored; the
-/// buffer pool keeps a region's numbering under its name.
-///
-/// # Errors
-///
-/// A region of more units than a session numbers.
-pub(super) fn host_encoders(tensors: &[u8; 32], units: u64) -> Result<Region> {
-    let mut digest = storage::key::Digest::new(b"evoserve.host-encoders");
-    digest.bytes(tensors);
-    digest.bytes(&encoders::layout());
-    digest.number(units);
-    let name = format!("host encoders {}", short(&digest.finish()));
-
-    let units = u32::try_from(units.max(1)).context("a host region of more units than u32")?;
-    Ok(Region {
-        space: name.clone(),
-        name,
-        tier: Medium::Host,
-        unit_bytes: encoders::PAGE_BYTES,
-        part_bytes: encoders::PAGE_BYTES,
-        reserved: 0,
-        units,
-        limit: units,
-        segments: Vec::new(),
-        memory: String::new(),
     })
 }
 

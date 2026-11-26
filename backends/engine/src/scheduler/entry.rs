@@ -18,6 +18,8 @@ use proto::request::{
 use storage::Key;
 use storage::runtime::{GroupId, OwnerId};
 
+use super::images::ImageBlock;
+
 /// The events a request's window keeps free for its terminal events (SD §7.1).
 pub(super) const TERMINAL_RESERVE: u32 = 2;
 
@@ -26,9 +28,13 @@ pub(super) struct Entry {
     /// What the daemon submitted: prompt, sampling, limits, priority, cache policy, and what a
     /// resumed request generated. Immutable.
     pub(super) input: GenerationRequest,
-    /// The prompt as the machine records it: the prompt's tokens, then those a resumed request
-    /// generated before it came here.
+    /// The prompt as the machine records it: the prompt's tokens with the rows of each image's
+    /// block at its place ([`super::images`]), then those a resumed request generated before it
+    /// came here.
     pub(super) prompt: Vec<u32>,
+    /// The blocks of the request's input images in `prompt`, in record order; empty for a
+    /// request without images.
+    pub(super) images: Vec<ImageBlock>,
     pub(super) arrival: Instant,
     /// When the machine admitted it.
     pub(super) admitted: Option<Instant>,
@@ -143,6 +149,7 @@ impl Entry {
         Self {
             input,
             prompt,
+            images: Vec::new(),
             arrival,
             admitted: None,
             emitted: arrival,

@@ -16,8 +16,8 @@
 //! ([`crate::runner::model::Sampling`]).
 //!
 //! A model that declares a context keyed by content takes images: the context is its encoder's
-//! output, which the base lays out as the rank's encoder outputs, keyed by the image's digest
-//! and kept on the device and in the host encoder pool (`crate::runner::step::content`). The
+//! output, which the base computes into the rank's content staging for the prefill that writes
+//! the image's block, and which lives for that prefill (`crate::runner::step::content`). The
 //! model's processor sized the image's block from its probed dimensions; the rank decodes the
 //! client's container into a frame and the model's function `encode` resizes, normalizes and
 //! patches it on the device and computes the rows ([`PackageModel::encode_content`]). A prefill
@@ -1889,7 +1889,8 @@ mod tests {
     }
 
     /// A model that takes images declares its encoder's output, appended fields keyed
-    /// by content, beside its cache: the base keeps it as the rank's encoder outputs.
+    /// by content, beside its cache: the base keeps it as the rank's encoder outputs, which a
+    /// prefill computes into its content staging.
     #[test]
     fn a_context_keyed_by_content_is_the_encoder_outputs() {
         let contexts = named(vec![

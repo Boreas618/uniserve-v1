@@ -12,8 +12,7 @@
 //! The scratch pool holds what no serving forward reads: the regions the shadow outputs of
 //! paired forwards are written in ([`GraphPool::shadow`]), and the scratch page set of paired
 //! forwards, which its owner maps through the pool's allocator ([`GraphPool::allocator`]). The
-//! resident pool holds a rank's region of encoder outputs and a media rank's buffers, mapped the
-//! same way.
+//! resident pool holds a media rank's buffers, mapped the same way.
 //!
 //! ## The quota
 //!
@@ -38,7 +37,6 @@ use proto::request::wire::{DeviceMemory, PoolMemory};
 use storage::Item;
 
 use crate::error::{Error, Result};
-use crate::memory::allocation::PoolAllocator;
 use crate::memory::client::{StorageClient, quota_limit};
 use crate::runner::RunnerId;
 use service::lock;
@@ -143,7 +141,7 @@ impl GraphPool {
     /// `regions` are each runner's bytes, the peak of its profile run; `scratch` is the bytes
     /// the scratch pool is divided ([`pool_bytes`](super::division::pool_bytes)), and zero
     /// reserves none, for a rank that never shadows. `resident` is the bytes of the rank's
-    /// resident buffers (a region of encoder outputs, a media rank's buffers), and zero reserves
+    /// resident buffers (a media rank's buffers), and zero reserves
     /// no resident pool. `fraction` is the deployment's
     /// `mem_fraction_static`, whose limit the pools' reservation restates. Every block the pools
     /// map is addressed by `device` and each of `peers`, the other devices of the process that
@@ -422,20 +420,5 @@ impl GraphPool {
     /// the restore may be tried again.
     pub fn restore(&mut self) -> Result<()> {
         Ok(self.allocator.restore()?)
-    }
-}
-
-impl PoolAllocator for GraphPool {
-    fn device(&self) -> DeviceId {
-        self.allocator.device()
-    }
-
-    fn allocate_parts(
-        &mut self,
-        pool: PoolKind,
-        bytes: usize,
-        parts: usize,
-    ) -> Result<Vec<Buffer>> {
-        Ok(self.allocator.allocate_parts(pool, bytes, parts)?)
     }
 }

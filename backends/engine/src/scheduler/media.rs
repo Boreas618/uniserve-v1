@@ -387,7 +387,6 @@ impl Scheduler {
                     rounds: 0,
                     unit: 0,
                     rank: None,
-                    image: None,
                     results: Vec::new(),
                     reads: 0,
                     record: Some(Arc::clone(&work.record)),

@@ -5,10 +5,10 @@
 //! rows of a media phase ([`MediaRow`]), and the requests the group starts ([`NewSlot`]). It is
 //! plain data: no device address, block table, copy list or free list. A row names a request's
 //! memory by positions in the request's tables at the buffer pool (a token's cache position, a
-//! recurrent-state checkpoint's position in the state table, an encoder output's position in the
-//! encoder-output table, a media product's position in the product table), and the worker
-//! computes every address from its device block tables, which only the buffer pool's completions
-//! feed.
+//! recurrent-state checkpoint's position in the state table, a media product's position in the
+//! product table), and the worker computes every address from its device block tables, which only
+//! the buffer pool's completions feed. An image block of a prefill carries its image, which the
+//! batch encodes before its forward ([`VisionRows`]).
 //!
 //! A [`BatchOutput`] responds to a batch with one [`CallOutput`] per request, in the batch's order.
 //!
@@ -145,7 +145,7 @@ pub struct Batch {
     /// The worker group whose ranks run the batch.
     pub group: GroupId,
     /// What every call of the batch computes: an opaque model-defined function name
-    /// (for example `"prefill"`, `"decode"`, `"verify"`, `"refill"`, `"encode_image"`).
+    /// (for example `"prefill"`, `"decode"`, `"verify"`, `"refill"`).
     pub function: Cow<'static, str>,
     /// The newest kernel generation whose graphs the batch may replay. Each bucket serves from
     /// the newest generation its graphs were switched to on the group's ranks, at most this one:
@@ -400,28 +400,25 @@ mod media_bytes {
     }
 }
 
-/// The serde form of a media row's image: the encoded file as one byte string, which the peer
-/// link's MessagePack carries as binary rather than as a sequence of integers.
+/// The serde form of an image block's encoded file: one byte string, which the peer link's
+/// MessagePack carries as binary rather than as a sequence of integers.
 mod image_bytes {
     use std::sync::Arc;
 
     use serde::{Deserialize, Deserializer, Serializer};
 
     pub(super) fn serialize<S: Serializer>(
-        image: &Option<Arc<[u8]>>,
+        image: &Arc<[u8]>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        match image {
-            Some(bytes) => serializer.serialize_some(serde_bytes::Bytes::new(bytes)),
-            None => serializer.serialize_none(),
-        }
+        serializer.serialize_bytes(image)
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<Option<Arc<[u8]>>, D::Error> {
-        let image: Option<serde_bytes::ByteBuf> = Deserialize::deserialize(deserializer)?;
-        Ok(image.map(|bytes| Arc::from(bytes.into_vec())))
+    ) -> Result<Arc<[u8]>, D::Error> {
+        let image: serde_bytes::ByteBuf = Deserialize::deserialize(deserializer)?;
+        Ok(Arc::from(image.into_vec()))
     }
 }
 
@@ -864,17 +861,6 @@ impl Shape {
             extent: Extent::None,
         }
     }
-
-    /// A vision/image encoding shape of `rows` rows and `tokens` patches.
-    pub const fn encode_image(rows: u32, tokens: u32) -> Self {
-        Self {
-            function: Cow::Borrowed("encode_image"),
-            mode: StepMode::HOST,
-            rows,
-            tokens,
-            extent: Extent::None,
-        }
-    }
 }
 
 impl fmt::Display for Shape {
@@ -949,20 +935,34 @@ pub struct StateCopy {
     pub position: u32,
 }
 
-/// One image block of a prefill batch: `rows` consecutive token rows from `token`, holding the
-/// rows of an encoder output, which rotate from logical position `start`.
+/// One image block of a prefill batch: `rows` consecutive token rows from `token`, which rotate
+/// from logical position `start`, and the image whose encoder output they hold: its `encoded`
+/// rows from row `skip` on. A block is whole (`skip` 0, `rows` its `encoded` rows) unless the
+/// row starts past a cached prefix that ends inside it, when it holds the output's rows past
+/// that prefix.
+///
+/// The batch computes the encoder output itself: before the forward, on the batch's stream, the
+/// runner decodes `image` and encodes it into its content staging at the block's token rows,
+/// which the forward reads there (`runner::step::content`). An encoder output lives for the
+/// batch alone; a later request reuses an image only through the cached blocks of a prefix that
+/// holds it, whose keys cover the image's encoding digest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisionRows {
     /// The batch's token index of the block's first row.
     pub token: u32,
-    /// The block's rows: the encoder output's rows, one cache position each.
+    /// The block's rows: rows of the encoder output, one cache position each.
     pub rows: u32,
+    /// The rows of the encoder output before the block's first: past a cached prefix that ends
+    /// inside the image, 0 otherwise.
+    pub skip: u32,
+    /// The rows of the image's whole encoder output, which its encode computes.
+    pub encoded: u32,
     /// The logical position the block's first row rotates from: the position after the context
-    /// before it.
+    /// before the image.
     pub start: u32,
-    /// The encoder output's position in the encoder-output table of the request whose row holds
-    /// the block.
-    pub feature: u32,
+    /// The image's encoded file, as the request carried it.
+    #[serde(with = "image_bytes")]
+    pub image: Arc<[u8]>,
 }
 
 /// One request's row of a media batch: what the scheduler owns of the request and its call.
@@ -1009,10 +1009,6 @@ pub struct MediaRow {
     /// in an odd one, each decoding its own, and the encode of a round, which each process runs
     /// over the units its ranks decoded ([`StepMode::dealt`]).
     pub rank: Option<u32>,
-    /// A chat image's encoded file, for the vision or latent encoding of a token request's
-    /// image; `None` for every other row.
-    #[serde(with = "image_bytes")]
-    pub image: Option<Arc<[u8]>>,
     /// The declared results the call reads, then those it writes, as positions in the request's
     /// product table, which holds one block per declared result in the order the scheduler asked
     /// for them at admission. A video decode round after the first reads the splice tail its
@@ -1602,7 +1598,7 @@ mod tests {
         assert!(refusal(&one_request).contains("2 call rows for 1 requests"));
     }
 
-    /// A media batch has one row per request and requires a host mode or encode function.
+    /// A media batch has one row per request.
     #[test]
     fn a_media_batch_has_one_row_per_request() {
         let row = MediaRow {
@@ -1619,7 +1615,6 @@ mod tests {
             rounds: 0,
             unit: 0,
             rank: None,
-            image: None,
             results: vec![0, 1],
             reads: 1,
             record: None,
@@ -1629,12 +1624,12 @@ mod tests {
         let encode = Batch {
             id: BatchId(5),
             group: GroupId(0),
-            function: Cow::Borrowed("encode_image"),
+            function: Cow::Borrowed("mux"),
             kernels: 0,
             schedule: 0,
             revision: 0,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
-            shape: Shape::encode_image(1, 64),
+            shape: Shape::host("mux", 1, false),
             requests: vec![RequestId(3)],
             columns: Columns::default(),
             media: vec![row.clone()],

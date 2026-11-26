@@ -20,7 +20,7 @@ use engine::batch::{NewSlot, Row, StateCopy, StepMode};
 use proto::request::{FinishReason, GenerationRequest, SamplingParams};
 use storage::runtime::{Completion, Request};
 
-use crate::harness::{BLOCK, Deployment, Harness, prompt, token};
+use crate::harness::{BLOCK, Deployment, Harness, chat_image, prompt, token};
 
 /// The slot rows the buffer pool gave the session's owners, in the order it gave them.
 fn attached(harness: &Harness) -> Vec<u32> {
@@ -324,4 +324,64 @@ fn a_recurrent_request_decodes_to_its_length() {
         harness.events(id)
     );
     assert_eq!(harness.tokens(id).len(), 8);
+}
+
+/// An image block in a prefill row is named in the batch's vision rows: the token of the batch
+/// its rows start at, its rows, the rotary position they all share and the image the batch
+/// encodes; the text after it continues the rotary positions after the image's, and the row's
+/// ids hold the prompt's text around the block and no id for its rows.
+#[test]
+fn an_image_block_is_named_in_the_vision_rows_of_its_prefill() {
+    let mut harness = Deployment::tokens().images().build();
+    let chat = harness.submit(chat_image(1, 8, 6, 2));
+    harness.settle(100);
+
+    let batch = harness.batches_of_function(chat, "prefill").remove(0);
+    assert_eq!(batch.requests, [chat]);
+    let columns = &batch.columns;
+    // Its image lies at prompt position 4 and takes 6 rows and 6 positions.
+    let blocks: Vec<(u32, u32, u32, &[u8])> = columns
+        .vision
+        .iter()
+        .map(|block| (block.token, block.rows, block.start, &*block.image))
+        .collect();
+    assert_eq!(blocks, [(4, 6, 4, &b"image"[..])]);
+    let positions: Vec<i32> = (0..4).chain([4; 6]).chain(10..14).collect();
+    assert_eq!(columns.rows.positions, positions);
+    assert_eq!(columns.rows.cache_positions, (0..14).collect::<Vec<i32>>());
+    assert_eq!(columns.rows.seq_lens, [14]);
+    assert_eq!(columns.draws[0].position, 14);
+
+    let text = prompt(1, 8);
+    let ids: Vec<i32> = text[..4]
+        .iter()
+        .map(|token| *token as i32)
+        .chain([0; 6])
+        .chain(text[4..].iter().map(|token| *token as i32))
+        .collect();
+    assert_eq!(columns.input_ids, ids);
+}
+
+/// An image whose logical positions are fewer than its rows: every row rotates from the image's
+/// start, and the text after it, and the decodes after the prompt, continue from the start plus
+/// the image's positions.
+#[test]
+fn the_text_after_an_image_rotates_on_from_its_logical_positions() {
+    let mut harness = Deployment::tokens().images().build();
+    let mut request = chat_image(1, 8, 6, 2);
+    request.multimodal_inputs.images[0].num_positions = 2;
+    let chat = harness.submit(request);
+    harness.settle(100);
+
+    let prefill = harness.batches_of_function(chat, "prefill").remove(0);
+    let positions: Vec<i32> = (0..4).chain([4; 6]).chain(6..10).collect();
+    assert_eq!(prefill.columns.rows.positions, positions);
+    assert_eq!(
+        prefill.columns.rows.cache_positions,
+        (0..14).collect::<Vec<i32>>()
+    );
+
+    let decode = harness.batches_of_function(chat, "decode").remove(0);
+    assert_eq!(decode.columns.rows.cache_positions, [14]);
+    assert_eq!(decode.columns.rows.positions, [10]);
 }

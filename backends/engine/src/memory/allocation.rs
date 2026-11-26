@@ -408,35 +408,3 @@ impl Storage {
         Ok(tensor)
     }
 }
-
-/// Device pool allocation operations provided by [`GraphPool`](super::graph_pool::GraphPool) and
-/// by standalone [`platform::Allocator`] instances in tests.
-pub(crate) trait PoolAllocator {
-    /// The device the pool allocates on.
-    fn device(&self) -> DeviceId;
-
-    /// Allocates `parts` independently releasable parts of `bytes` each from `pool`.
-    fn allocate_parts(
-        &mut self,
-        pool: platform::PoolKind,
-        bytes: usize,
-        parts: usize,
-    ) -> Result<Vec<platform::Buffer>>;
-}
-
-impl PoolAllocator for platform::Allocator {
-    fn device(&self) -> DeviceId {
-        platform::Allocator::device(self)
-    }
-
-    fn allocate_parts(
-        &mut self,
-        pool: platform::PoolKind,
-        bytes: usize,
-        parts: usize,
-    ) -> Result<Vec<platform::Buffer>> {
-        Ok(platform::Allocator::allocate_parts(
-            self, pool, bytes, parts,
-        )?)
-    }
-}

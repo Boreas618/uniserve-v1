@@ -13,14 +13,12 @@
 //! and a member of an expert union joins it before its buckets are profiled.
 //!
 //! A rank whose model has a vision tower and whose group prefills ([`encodes`]) also encodes the
-//! images of the requests it prefills: its vision runner (`RunnerId(1)`) writes each image's
-//! encoder output into the rank's region of encoder outputs, and its causal runner, lent a
-//! feature buffer (`StepRunner::set_features`), copies the output of every image block of a
-//! prefill into it before the replay. Both read and
-//! write that region through one media memory of the rank (`BufferMemory`), and both are
-//! profiled with it, the meta runners over a media memory that holds no device. The tower is
-//! whole on every rank of a tensor group, so each rank encodes the whole output into its own
-//! region, at the units the session gives every rank of the group alike.
+//! images of the requests it prefills: its runner holds a content staging
+//! (`StepRunner::set_content`), into which, before a prefill's forward and on the batch's stream,
+//! it encodes each image block the batch carries at the block's token rows, and from which the
+//! forward reads them (`crate::runner::step::content`). Both runners hold it, so the profile run
+//! states the encode's kernels and the staging's bytes. The tower is whole on every rank of a
+//! tensor group, so each rank encodes the whole output into its own staging.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -158,37 +156,6 @@ pub(crate) fn encodes(role: WorkerGroupRole) -> bool {
     role == WorkerGroupRole::Model
 }
 
-/// The class of encoder outputs in the session of a text deployment whose arena is laid out as
-/// `layout`: the one after the arena's classes, before the product classes, where the scheduler
-/// finds it.
-///
-/// # Errors
-///
-/// More classes than a session numbers.
-pub(crate) fn encoder_class(layout: &CacheLayout) -> Result<u8> {
-    u8::try_from(layout.classes.len()).context("more classes than a session numbers")
-}
-
-/// Digest of the content-keyed context fields declared by `model`, used as the storage class
-/// tensor descriptor (`storage::runtime::Class::tensors`).
-pub(crate) fn feature_tensors(model: &crate::package::PackageModel) -> [u8; 32] {
-    let mut tensors = storage::key::Digest::new(b"evoserve.content-fields");
-    if let Some(ctx) = model.content_context() {
-        tensors.text(&ctx.name);
-        tensors.number(ctx.decl.bytes_per_position);
-        if let Some(fields) = ctx.fields.first() {
-            for field in fields {
-                tensors.text(&field.name);
-                tensors.text(ops::abi::name(field.dtype));
-                for &dim in &field.dims {
-                    tensors.number(dim as u64);
-                }
-            }
-        }
-    }
-    tensors.finish()
-}
-
 /// Runs the rank's one profile pass over `runner` and the instances `beside` it, each an instance
 /// of the rank's runner computing over a meta model, owners and graphs of its own: every bucket
 /// the runner states, the ones it runs eagerly included, is profiled once, the buckets dealt to
@@ -267,9 +234,8 @@ impl ModelRunner {
     ///
     /// A rank that encodes images of at most `rows` rows with the vision tower of `text_model`,
     /// given as `images: Some(rows)` (`None` on a rank that encodes none,
-    /// `ModelRunner::encodes_images`), also serves their encodings, held by every request slot,
-    /// in the shapes its vision runner captures, and states the bytes of a row of their encoder
-    /// outputs (`Capacity::feature_bytes`).
+    /// `ModelRunner::encodes_images`), also serves their encodings, which its prefills compute,
+    /// and states the bytes of a row of their encoder outputs (`Capacity::feature_bytes`).
     ///
     /// Every rank of a group states the same: its config and layout are the deployment's.
     ///
@@ -291,25 +257,23 @@ impl ModelRunner {
         }
 
         // The shapes a batch is formed against: auxiliary join buckets serve no scheduled call.
-        let mut buckets: Vec<_> = config
+        let buckets: Vec<_> = config
             .buckets
             .iter()
             .filter(|bucket| !bucket.mode.join)
             .map(|bucket| bucket.shape())
             .collect();
 
+        // A rank that encodes images serves its vision encoder within its prefills, which compute
+        // each image block's encoder output before their forward: the function names what the
+        // group computes, and no batch of its own carries it.
         let mut encoders = BTreeMap::new();
         let mut feature_bytes = 0;
         if images.is_some()
             && let Some(function) = ContentState::function_name(text_model)
         {
             functions.insert(function.clone(), config.slots.max(1));
-            encoders.insert(proto::request::ImageEncoder::Vision, function.clone());
-            buckets.push(crate::batch::Shape::host_tokens(
-                function,
-                config.slots.max(1),
-                0,
-            ));
+            encoders.insert(proto::request::ImageEncoder::Vision, function);
             feature_bytes = ContentState::row_bytes(text_model);
         }
 

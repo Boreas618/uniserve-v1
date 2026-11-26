@@ -77,15 +77,7 @@ fn rank_cache_of(kv_heads: usize, tensor: usize, stored: DType) -> CacheLayout {
 /// The layout of the session of `launch`'s groups of `tensor` ranks, each rank laying its cache
 /// out as `cache`, on a host whose host tier may take every byte it asks for.
 fn session(launch: &EngineArgs, cache: &CacheLayout, tensor: u32) -> Open {
-    text_layout(
-        launch,
-        (cache, UNITS, UNIT),
-        tensor,
-        (4, 1 << 20),
-        None,
-        u64::MAX,
-    )
-    .unwrap()
+    text_layout(launch, (cache, UNITS, UNIT), tensor, (4, 1 << 20), u64::MAX).unwrap()
 }
 
 /// The bytes one block of each class of `cache` takes on one rank: its pages, back to back.
@@ -348,15 +340,7 @@ fn host_ratio_and_host_gib_size_the_host_regions() {
         .zip(&bytes)
         .map(|(units, bytes)| u64::from(*units) * bytes * 2)
         .sum();
-    let bounded = text_layout(
-        &launch,
-        (&cache, UNITS, UNIT),
-        2,
-        (4, 1 << 20),
-        None,
-        asked / 4,
-    )
-    .unwrap();
+    let bounded = text_layout(&launch, (&cache, UNITS, UNIT), 2, (4, 1 << 20), asked / 4).unwrap();
     let quarter: Vec<u32> = expected
         .iter()
         .map(|units| (u128::from(*units) * u128::from(asked / 4) / u128::from(asked)) as u32)
@@ -377,7 +361,7 @@ fn host_ratio_and_host_gib_size_the_host_regions() {
     // One GiB over the classes: each class takes its half over a block's bytes on both ranks,
     // however little host memory the layout is given.
     launch.engine_config.kv_cache.host_gib = Some(std::num::NonZeroU64::MIN);
-    let stated = text_layout(&launch, (&cache, UNITS, UNIT), 2, (4, 1 << 20), None, 0).unwrap();
+    let stated = text_layout(&launch, (&cache, UNITS, UNIT), 2, (4, 1 << 20), 0).unwrap();
     let expected: Vec<u32> = bytes
         .iter()
         .map(|bytes| ((1u64 << 30) / (bytes * 2 * 2)) as u32)

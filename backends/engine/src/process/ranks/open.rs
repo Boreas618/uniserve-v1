@@ -9,16 +9,13 @@ use storage::QueuePair;
 use storage::runtime::{Group, GroupId, Open, Opened, Segments};
 
 use super::layout::group_numbers;
-use super::load::{Loaded, LoadedRank, TextRank, encoder_bytes, join_hook};
+use super::load::{Loaded, LoadedRank, TextRank, join_hook};
 use super::memory::{fewest_units, plane_segments};
 use super::model::ModelRunner;
-use super::text::encoder_class;
 use crate::batch::Capacity;
 use crate::executor::Route;
 use crate::executor::peers::Remote;
-use crate::memory::buffers::BufferMemory;
-use crate::memory::client::{StorageClient, unit_runs};
-use crate::memory::encoders;
+use crate::memory::client::unit_runs;
 use crate::memory::graph_pool::GraphPool;
 use crate::memory::host_pages::HostParts;
 use crate::memory::pool::{CacheRegions, KvCacheMemory, Placement};
@@ -43,9 +40,8 @@ use crate::worker::{Sequences, Worker};
 ///   recurrent state's blocks among its units), the scratch pages of paired forwards, and the serving runner in its region
 ///   of the graph pool with its shadow region beside it, which takes the launch tables of the
 ///   rank's one profile pass (`TextRank::profiles`) and profiles nothing again;
-/// - on a rank that encodes images, its media memory over its group's region of encoder outputs
-///   ([`encoder_memory`]), which its causal runner is lent with a feature buffer, and its vision
-///   runner in its own region of the graph pool, which takes its profile pass's tables too.
+/// - on a rank that encodes images, its runner's content staging, into which a prefill encodes
+///   the images it writes.
 ///
 /// A rank of a dedicated expert group maps no region: its group serves no request, so the
 /// session states it nowhere, and each forward of its runner is the expert layers of a step of
@@ -89,24 +85,13 @@ pub(crate) fn open_ranks(
         regions.push(Some(region_of(kv)?));
     }
 
-    // The client of the process's first rank that encodes images, through which every rank that
-    // does maps the one part of the host region of encoder outputs the process copies with: the
-    // first rank to reach it maps and registers it, and the others take that mapping.
-    let holder = ranks
-        .iter()
-        .find(|rank| matches!(&rank.loaded, Loaded::Text(text) if text.has_content))
-        .and_then(|rank| rank.client.clone());
-    let mapped = HostParts::default();
-    let session = (layout, opened);
-
     let opened: Vec<Segments> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(ranks.len());
         for (index, (rank, region)) in ranks.iter_mut().zip(&regions).enumerate() {
             let region = region.as_ref().map(|(_, kv)| *kv);
-            let holder = (&mapped, holder.as_ref());
             let handle = std::thread::Builder::new()
                 .name(format!("rank-open-{index}"))
-                .spawn_scoped(scope, move || open_rank(rank, region, session, holder))
+                .spawn_scoped(scope, move || open_rank(rank, region))
                 .context("starting a rank's opening")?;
             handles.push(handle);
         }
@@ -139,29 +124,15 @@ pub(crate) fn open_ranks(
 }
 
 /// Opens one rank over `region`, its KV region of `units` units, the padding unit included, as
-/// the session numbers it, and the region's segment table `table` (steps 16-22, [`open_ranks`]),
-/// in the session whose layout is `session` and whose response is `opened`. The rank's cache takes
+/// the session numbers it, and the region's segment table `table` (steps 16-22, [`open_ranks`]).
+/// The rank's cache takes
 /// the region's numbering, which is its own division's count unless an earlier epoch of the
 /// layout numbered the region otherwise. A rank that maps no region (`None`, a dedicated expert
 /// rank's) holds a cache of the fewest units a runner is built over, whose planes are not split.
-/// A rank that encodes images takes the part of the host region of encoder outputs from the
-/// process's mappings of `holder`, mapped through its client when no rank of the process mapped
-/// it before ([`encoder_memory`]). Returns the segments it created of its KV region, as
-/// `(segment, first unit, units)`.
-fn open_rank(
-    rank: &mut LoadedRank,
-    region: Option<(u32, &Segments)>,
-    (session, opened): (&Open, &Opened),
-    (mapped, holder): (&HostParts, Option<&Arc<StorageClient>>),
-) -> Result<Segments> {
+/// Returns the segments it created of its KV region, as `(segment, first unit, units)`.
+fn open_rank(rank: &mut LoadedRank, region: Option<(u32, &Segments)>) -> Result<Segments> {
     let device = rank.device()?;
     let began = std::time::Instant::now();
-    // The session's statement of the rank's group: none for a rank that maps no region, whose
-    // group the session states nowhere and which encodes no image.
-    let group = match region {
-        Some(_) => Some(stated_group(rank, session)?),
-        None => None,
-    };
     let LoadedRank {
         model_runner,
         client,
@@ -194,6 +165,8 @@ fn open_rank(
         true => 0,
         false => StepRunner::input_bytes(&config, rank.model.as_ref())?,
     };
+    // The request slots of the rank's group, whose buffers a media rank's region holds.
+    let slots = model_runner.slots();
     let member = match &rank.union {
         Some((group, targets, place, multiprocessors)) => model_runner.union_member(
             (device, *multiprocessors),
@@ -203,11 +176,6 @@ fn open_rank(
         )?,
         None => None,
     };
-    // The class of a rank's encoder outputs, the request slots its media memory's slot rows
-    // number, and the most rows of an image it encodes.
-    let class = encoder_class(&layout)?;
-    let slots = model_runner.slots();
-    let images = model_runner.image_rows(rank.model.as_ref());
 
     // Step 16: the segments of the region the table states, mapped, and the rest, created as
     // far as the quota held them at the division. A segment's every part is multiples of the allocation granularity of
@@ -250,17 +218,6 @@ fn open_rank(
             rank.media = Some(runner);
             return Ok(created);
         }
-        let media = match (rank.has_content, group) {
-            (true, Some(group)) => Some(Arc::new(encoder_memory(
-                model_runner.rank(),
-                (session, opened),
-                group,
-                (class, slots),
-                None,
-            )?)),
-            (true, None) => bail!("a rank that encodes content maps no region of its group"),
-            (false, _) => None,
-        };
         let mut runner = model_runner.runner(
             Arc::clone(&rank.model),
             config.clone(),
@@ -271,8 +228,8 @@ fn open_rank(
             member,
             kernels,
         )?;
-        if let Some(memory) = &media {
-            runner.set_content(Arc::clone(memory), class)?;
+        if rank.has_content {
+            runner.set_content()?;
         }
         runner.set_partitionings(model_runner.partitionings(&rank.block_axes));
         crate::runner::Forward::graphs(&runner).adopt_profiles(&rank.profiles);
@@ -283,17 +240,11 @@ fn open_rank(
         return Ok(created);
     };
 
-    // Step 17: the graph pool, with a region for the runner and the scratch and resident pools
-    // it reserves; the resident pool holds, on a rank that encodes content, its region of
-    // content outputs.
+    // Step 17: the graph pool, with a region for the runner and the scratch pool it reserves; a
+    // text rank keeps nothing in the resident pool.
     let peaks = [rank.peaks];
     let (_, scratch) = model_runner.pools(device, &peaks)?;
-    let outputs = if rank.has_content {
-        encoder_bytes(rank.model.as_ref(), images)?
-    } else {
-        0
-    };
-    let resident = outputs;
+    let resident = 0;
     // A media runner's region holds every request slot's buffers the division chose beside one
     // call's activations and the captured state.
     let regions: Vec<(RunnerId, u64)> = (0..)
@@ -387,24 +338,6 @@ fn open_rank(
         return Ok(created);
     }
 
-    // On a rank that encodes content, its media memory over its group's region of encoder
-    // outputs, from the resident pool.
-    let media = match (rank.has_content, group) {
-        (true, Some(group)) => {
-            let holder = holder.unwrap_or(&client);
-            let memory = encoder_memory(
-                model_runner.rank(),
-                (session, opened),
-                group,
-                (class, slots),
-                Some((&mut pool, (mapped, holder.as_ref()))),
-            )?;
-            Some(Arc::new(memory))
-        }
-        (true, None) => bail!("a rank that encodes content maps no region of its group"),
-        (false, _) => None,
-    };
-
     // Steps 21-22: the serving runner in its region of the graph pool, its shadow region beside
     // it (the profile run's shadow figure less the scratch pages, which the scratch pool holds),
     // with the launch tables of the rank's one profile pass, which its captures are checked
@@ -427,8 +360,8 @@ fn open_rank(
         member,
         kernels,
     )?;
-    if let Some(memory) = &media {
-        runner.set_content(Arc::clone(memory), class)?;
+    if rank.has_content {
+        runner.set_content()?;
     }
     // A model of blocks computes each function over the groups of the block that computes it.
     runner.set_partitionings(model_runner.partitionings(&rank.block_axes));
@@ -496,87 +429,6 @@ fn media_runner(
     )?)
 }
 
-/// The media memory of rank index `rank` that encodes images, in its group `group` of the
-/// session `session` opened and `opened` responded, whose encoder outputs are of class `class`:
-/// over the group's region of encoder outputs, the same units on every rank of the group, and
-/// the group's slot rows of `slots` slots, which hold no trajectory, by the response's numbers;
-/// with the one part of the host region of encoder outputs its process copies with. On a device
-/// (`Some` allocator) it is taken from the allocator's resident pool and takes that part from the
-/// process's mappings given beside it, mapped through the client of the process's first rank
-/// that encodes images by the first rank to reach it, so every rank of the process copies with
-/// the one mapping of the part, and an output one group stored is where every group of the
-/// process loads it; otherwise it holds no device and states the part.
-///
-/// # Errors
-///
-/// A group the session states no region of encoder outputs for, a region the response does not
-/// number, or the resident pool's or the server's refusal.
-fn encoder_memory(
-    rank: u32,
-    (session, opened): (&Open, &Opened),
-    group: &Group,
-    (class, slots): (u8, u32),
-    device: Option<(
-        &mut dyn crate::memory::allocation::PoolAllocator,
-        (&HostParts, &StorageClient),
-    )>,
-) -> Result<BufferMemory> {
-    let number = |index: u8| -> Result<u8> {
-        opened
-            .regions
-            .get(usize::from(index))
-            .map(|(number, _)| *number)
-            .with_context(|| format!("the response numbers no region {index}"))
-    };
-    let outputs = group
-        .regions
-        .get(usize::from(class))
-        .and_then(|regions| regions.first())
-        .copied()
-        .with_context(|| {
-            format!(
-                "the session states no region of encoder outputs of group {}",
-                group.id.0
-            )
-        })?;
-    let products = (
-        number(outputs)?,
-        session.regions[usize::from(outputs)].units,
-    );
-    let slot_rows = (number(group.slots)?, slots);
-    let host = session
-        .classes
-        .get(usize::from(class))
-        .and_then(|class| class.host)
-        .map(|(region, _)| region);
-
-    let Some((allocator, holder)) = device else {
-        let part = match host {
-            Some(region) => {
-                let units = session.regions[usize::from(region)].units;
-                Some((number(region)?, encoders::PAGE_BYTES, units))
-            }
-            None => None,
-        };
-        return Ok(BufferMemory::meta(
-            rank,
-            products,
-            slot_rows,
-            0,
-            part.as_slice(),
-        )?);
-    };
-
-    // The region of encoder outputs is the group's whole, not a part per slot.
-    let mut memory = BufferMemory::open(allocator, rank, (products, None), slot_rows, 0, 1)
-        .context("opening the rank's memory of encoder outputs")?;
-    if let Some(region) = host {
-        let name = &session.regions[usize::from(region)].name;
-        memory.map_encoder_part(holder, (number(region)?, name))?;
-    }
-    Ok(memory)
-}
-
 pub(crate) use crate::executor::messages::Place;
 
 /// Who states where a process's ranks keep their units at a Storage Server.
@@ -600,10 +452,6 @@ pub(crate) fn bind(
 ) -> Result<Vec<Place>> {
     let place = matches!(placing, Placing::Here);
     let mut places = Vec::new();
-    let holder = ranks.iter().position(|rank| {
-        let Loaded::Text(text) = &rank.loaded;
-        text.has_content
-    });
     // Each rank takes its parts of the host KV regions on a thread of its own, so parts of other
     // indices or regions are mapped and registered at the same time. A part several ranks of the
     // process copy with (ranks of one index in several groups, as every one-rank group of a
@@ -690,14 +538,13 @@ pub(crate) fn bind(
         host_places.push(mapped?);
     }
 
-    for ((index, rank), mapped_host) in ranks.iter_mut().enumerate().zip(host_places) {
+    for (rank, mapped_host) in ranks.iter_mut().zip(host_places) {
         let Some(client) = rank.client.clone() else {
             if let Some((_, devices, host)) = stated_regions(rank, layout)? {
                 set_regions(rank, (devices, host), opened)?;
             }
             continue;
         };
-        let host = rank_host(rank)?;
         let mut stated = |stated: Place| -> Result<()> {
             if place {
                 let (region, memory, part, runs, layout) = &stated;
@@ -708,13 +555,6 @@ pub(crate) fn bind(
             places.push(stated);
             Ok(())
         };
-
-        // The parts of the host regions of whole blocks, which the holder took for its process.
-        if Some(index) == holder {
-            for region in whole_host_regions(rank, layout)? {
-                stated((region, host.clone(), 0, Vec::new(), None))?;
-            }
-        }
 
         let Loaded::Text(text) = &rank.loaded;
         let Some((group, kv, host_regions)) = stated_regions(rank, layout)? else {
@@ -781,29 +621,6 @@ fn set_regions(
     Ok(())
 }
 
-/// The host regions of blocks one rank holds whole that the session `layout` states and the
-/// process of `rank` copies with, by name: one part of each, part 0, which the process's first
-/// rank that encodes images takes ([`encoder_memory`]). A deployment's host regions of KV pages
-/// are each rank's own.
-///
-/// # Errors
-///
-/// A text rank whose cache states no layout.
-fn whole_host_regions(rank: &LoadedRank, layout: &Open) -> Result<Vec<String>> {
-    let Loaded::Text(text) = &rank.loaded;
-    let first = service::lock(&text.cache).layout().classes.len();
-    let mut names: Vec<String> = Vec::new();
-    for class in layout.classes.iter().skip(first) {
-        if let Some((region, _)) = class.host {
-            let name = &layout.regions[usize::from(region)].name;
-            if !names.contains(name) {
-                names.push(name.clone());
-            }
-        }
-    }
-    Ok(names)
-}
-
 /// The host the deployment places `rank` on, as its worker groups name it: the name the layout's
 /// host parts (`storage::runtime::Group::parts`) and media memories give it.
 ///
@@ -846,16 +663,6 @@ fn stated_regions<'a>(
 /// Per class of the arena, the index of its host region in a session's layout, `None` where it
 /// has none.
 type HostRegions = Vec<Option<u8>>;
-
-/// The session's statement of `rank`'s group.
-fn stated_group<'a>(rank: &LoadedRank, layout: &'a Open) -> Result<&'a Group> {
-    let id = session_group(rank, layout)?;
-    layout
-        .groups
-        .iter()
-        .find(|group| group.id == id)
-        .with_context(|| format!("the session states no group {}", id.0))
-}
 
 /// The session's number of `rank`'s worker group.
 /// Restricts each group's buckets in `capacities` to the shapes its ranks' runners serve, the

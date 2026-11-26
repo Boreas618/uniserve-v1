@@ -2,15 +2,16 @@
 //! are delayed and reordered. Every request ends, with every token it may generate.
 //!
 //! Each case runs a mixed load of token requests of several lengths under one pace of the buffer
-//! pool, on two groups that prefill in chunks beside the decodes, with or without speculation.
-//! Every step of every case also checks the scheduler's side of A1 to A4 (the harness's step).
+//! pool, on two groups that prefill in chunks beside the decodes, with or without speculation,
+//! with a chat image request among them in the cases of a deployment that encodes images. Every
+//! step of every case also checks the scheduler's side of A1 to A4 (the harness's step).
 
 use std::collections::HashSet;
 
 use proto::request::{Event, FinishReason, RequestId};
 use storage::runtime::Completion;
 
-use crate::harness::{Deployment, Harness, token};
+use crate::harness::{Deployment, Harness, chat_image, token};
 
 /// How the buffer pool paces its completions.
 #[derive(Clone, Copy, Debug)]
@@ -26,6 +27,10 @@ enum Pace {
 const TOKENS: [(u64, u32, usize); 5] =
     [(1, 5, 3), (2, 17, 12), (3, 40, 24), (4, 9, 30), (5, 3, 16)];
 
+/// The chat image request of the cases with images: its id, its prompt's tokens, its image's
+/// rows and the tokens it may generate.
+const CHAT: (u64, u32, u32, usize) = (6, 12, 6, 8);
+
 /// The steps a case may take: far more than the load needs at any pace.
 const STEPS: u64 = 2_000;
 
@@ -36,28 +41,37 @@ struct Run {
 }
 
 /// The deployment the load runs on: two groups that prefill in chunks of 8 tokens in steps of
-/// 32, speculating `drafts` drafts per verification when it is above zero.
-fn deployment(drafts: u32) -> Deployment {
+/// 32, speculating `drafts` drafts per verification when it is above zero, and encoding images
+/// when `images`.
+fn deployment(drafts: u32, images: bool) -> Deployment {
     let deployment = Deployment::tokens().copies(2).batch(8, 32).chunk(8);
-    match drafts {
+    let deployment = match drafts {
         0 => deployment,
         drafts => deployment.speculative(drafts),
+    };
+    match images {
+        true => deployment.images(),
+        false => deployment,
     }
 }
 
-/// Submits the load on `deployment` and steps under `pace` until every request ended and the
-/// buffer pool holds nothing of any of them.
-fn run(deployment: Deployment, pace: Pace) -> Run {
+/// Submits the load (with the chat image request when `images`) on `deployment` and steps under
+/// `pace` until every request ended and the buffer pool holds nothing of any of them.
+fn run(deployment: Deployment, pace: Pace, images: bool) -> Run {
     let mut harness = deployment.build();
     match pace {
         Pace::Delayed(steps) => harness.pool.delay(steps),
         Pace::Reordered(steps) => harness.reorder(Some(steps)),
     }
 
-    let ids: Vec<RequestId> = TOKENS
+    let mut ids: Vec<RequestId> = TOKENS
         .iter()
         .map(|&(id, prompt, max)| harness.submit(token(id, prompt, max)))
         .collect();
+    if images {
+        let (id, prompt, rows, max) = CHAT;
+        ids.push(harness.submit(chat_image(id, prompt, rows, max)));
+    }
     for _ in 0..STEPS {
         let ended = ids.iter().all(|id| harness.terminal(*id).is_some());
         if ended && harness.held() == 0 {
@@ -77,7 +91,8 @@ fn ended(mut run: Run) {
     let harness = &run.harness;
     assert_eq!(harness.failure(), None);
 
-    for (id, (_, _, max)) in run.ids.iter().zip(TOKENS) {
+    let budgets = TOKENS.iter().map(|(_, _, max)| *max).chain([CHAT.3]);
+    for (id, max) in run.ids.iter().zip(budgets) {
         let events = harness.events(*id);
         let Some(Event::Finished {
             reason,
@@ -114,20 +129,35 @@ fn ended(mut run: Run) {
 
 #[test]
 fn delayed_completions_end_every_request() {
-    ended(run(deployment(0), Pace::Delayed(6)));
+    ended(run(deployment(0, false), Pace::Delayed(6), false));
 }
 
 #[test]
 fn reordered_completions_end_every_request() {
-    ended(run(deployment(0), Pace::Reordered(5)));
+    ended(run(deployment(0, false), Pace::Reordered(5), false));
 }
 
 #[test]
 fn delayed_completions_under_speculation_end_every_request() {
-    ended(run(deployment(2), Pace::Delayed(6)));
+    ended(run(deployment(2, false), Pace::Delayed(6), false));
 }
 
 #[test]
 fn reordered_completions_under_speculation_end_every_request() {
-    ended(run(deployment(2), Pace::Reordered(5)));
+    ended(run(deployment(2, false), Pace::Reordered(5), false));
+}
+
+#[test]
+fn delayed_completions_end_every_request_with_a_chat_image() {
+    ended(run(deployment(0, true), Pace::Delayed(6), true));
+}
+
+#[test]
+fn reordered_completions_end_every_request_with_a_chat_image() {
+    ended(run(deployment(0, true), Pace::Reordered(5), true));
+}
+
+#[test]
+fn delayed_completions_under_speculation_end_every_request_with_a_chat_image() {
+    ended(run(deployment(2, true), Pace::Delayed(6), true));
 }

@@ -17,11 +17,10 @@
 //!   [`Harness::pool`], and [`Harness::reorder`] for completions reordered within a window.
 //!
 //! The session's layout, by region index: per group `g` its KV arena (`kv-g`) and its slot rows
-//! (`slots-g`); the device buffers every group shares, which hold the sized classes (encoder
-//! outputs); the host latent pool of stored trajectories. Its classes, in order: one context
+//! (`slots-g`); the host latent pool of stored trajectories. Its classes, in order: one context
 //! class per cache group of the model (class `c` is cache group `c`), each block one page of a
-//! KV unit placed in its group's arena by the queue pair's allocator; the encoder outputs, and
-//! the stored trajectories.
+//! KV unit placed in its group's arena by the queue pair's allocator; and the stored
+//! trajectories. An image's encoder output is no class: a prefill computes it.
 
 use engine::batch::Generations;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -70,11 +69,13 @@ pub(crate) const EOS: u32 = testkit::EOS;
 /// The bytes of one token of a chat image's encoder output.
 const FEATURE_BYTES: u32 = 64;
 
+/// The beginning-of-sequence token of every deployment of the harness.
+pub(crate) const BOS: u32 = 1;
+
 /// The bytes of a unit of each kind of region. A KV unit is one page of a block, and one slab of
 /// the built-in allocator (`slab::SLAB`), which cuts an arena into slabs of its bytes: an arena
 /// of `n` units holds `n` blocks.
 pub(crate) const KV_UNIT: u64 = slab::SLAB;
-const BUFFER_UNIT: u64 = 256;
 const LATENT_UNIT: u64 = 4096;
 
 /// A deployment of one scheduler, stated in a few parameters; [`Deployment::build`] makes the
@@ -126,6 +127,9 @@ pub(crate) struct Deployment {
     /// Whether the scheduler asks the suite's media model ([`MEDIA_ARCHITECTURE`]) what each
     /// request computes next, its groups serving that model's calls ([`Deployment::media`]).
     media: bool,
+    /// The identity of the weights of the groups' vision encoder (`Capacity::encoder_identity`);
+    /// empty unless a case states one.
+    encoder_identity: String,
 }
 
 impl Deployment {
@@ -157,6 +161,7 @@ impl Deployment {
             ranks: Vec::new(),
             beside: false,
             media: false,
+            encoder_identity: String::new(),
         }
     }
 
@@ -239,8 +244,15 @@ impl Deployment {
         self
     }
 
-    /// Chat images encoded on a group of their own: one more group, of the `Model` role, that
-    /// serves image encodes alone; the token groups read the encoder outputs it writes.
+    /// The identity of the weights of the groups' vision encoder, which the keys of the blocks
+    /// holding an image's rows cover.
+    pub(crate) fn encoder_identity(mut self, identity: &str) -> Self {
+        self.encoder_identity = identity.to_owned();
+        self
+    }
+
+    /// A group of its own that serves image encodes alone: one more group, of the `Model` role,
+    /// which serves no token function.
     pub(crate) fn encoder(mut self) -> Self {
         self.groups
             .push((WorkerGroupRole::Model, vec!["encode_image".to_owned()]));
@@ -480,14 +492,6 @@ impl Deployment {
                 self.slots,
             ));
         }
-        let buffers = index(regions.len());
-        regions.push(region(
-            "buffers".into(),
-            Medium::Device,
-            BUFFER_UNIT,
-            0,
-            1 << 16,
-        ));
         let latents = index(regions.len());
         regions.push(region(
             "latents".into(),
@@ -511,8 +515,7 @@ impl Deployment {
 
         // Each cache group is a context class whose block is one page of a KV unit, placed in its
         // group's arena by the queue pair's allocator: a KV region of `kv_units` units holds
-        // that many blocks. A sized block (an encoder output, a trajectory) states its units
-        // when it is asked for.
+        // that many blocks. A sized block (a trajectory) states its units when it is asked for.
         let mut classes: Vec<Class> = self
             .cache
             .iter()
@@ -541,8 +544,7 @@ impl Deployment {
             context: None,
             pages: Vec::new(),
         };
-        // The class of encoder outputs and the trajectory class.
-        classes.push(sized(None));
+        // The trajectory class.
         classes.push(sized(Some((latents, 0))));
         let trajectory = index(classes.len() - 1);
 
@@ -552,8 +554,6 @@ impl Deployment {
                 let per_class = (0..classes.len()).map(|class| {
                     if class < self.cache.len() {
                         vec![kv]
-                    } else if class < usize::from(trajectory) {
-                        vec![buffers]
                     } else {
                         Vec::new()
                     }
@@ -673,12 +673,13 @@ impl Deployment {
                 tokens,
             ));
         }
+        // A group that encodes images computes them within its prefills: its vision encoder
+        // states no bucket of its own.
         if serves("encode_image") {
             encoders.insert(
                 proto::request::ImageEncoder::Vision,
                 "encode_image".to_owned(),
             );
-            buckets.push(Shape::host_tokens("encode_image", self.rows, self.tokens));
         }
         if self.media {
             for function in &functions {
@@ -712,8 +713,13 @@ impl Deployment {
             seeds: Vec::new(),
             buckets: buckets.into(),
             max_model_len: 4096,
-            bos_token_id: 1,
+            bos_token_id: BOS,
             encoders,
+            encoder_identity: if serves("encode_image") {
+                self.encoder_identity.clone()
+            } else {
+                String::new()
+            },
             eos_token_ids: vec![EOS],
             token_history: 0,
             feature_bytes: if serves("encode_image") {
@@ -722,7 +728,6 @@ impl Deployment {
                 0
             },
             call_window: 2,
-            ..Capacity::default()
         }
     }
 

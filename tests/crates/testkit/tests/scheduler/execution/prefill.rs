@@ -8,7 +8,9 @@
 use engine::batch::{Batch, StepMode};
 use proto::request::{Event, FinishReason, RequestId};
 
-use crate::harness::{Deployment, EOS, Harness, prompt, row_positions, row_span, token};
+use crate::harness::{
+    BOS, Deployment, EOS, Harness, chat_image, prompt, row_positions, row_span, token,
+};
 
 /// Tokens a case scripts: below the fake's sampled window, above every prompt's ids.
 const FIRST: u32 = 950;
@@ -314,4 +316,43 @@ fn a_request_banning_a_word_of_several_tokens_has_one_call_in_flight() {
     assert!(!pipelined(&steps, banning));
     assert_eq!(harness.tokens(banning).len(), 12);
     assert_eq!(harness.tokens(plain).len(), 12);
+}
+
+/// A context that ends with an image block samples nothing from its prompt: its prefill names no
+/// logits row, and its first decode reads the beginning-of-sequence token after the block, where
+/// its output starts, at the rotary position after the image's.
+#[test]
+fn a_context_that_ends_with_an_image_samples_nothing_and_decodes_from_the_first_token() {
+    let mut harness = Deployment::tokens().images().build();
+    let mut request = chat_image(1, 6, 4, 3);
+    request.multimodal_inputs.images[0].position = 6;
+    let id = harness.submit(request);
+    harness.settle(100);
+
+    let prefills = harness.batches_of_function(id, "prefill");
+    assert_eq!(prefills.len(), 1);
+    assert_eq!(
+        row_positions(&prefills[0], id),
+        (0..10).collect::<Vec<i32>>()
+    );
+    assert_eq!(logits_row(&prefills[0], id), -1);
+
+    // Every token is a decode's; the first decode reads BOS after the block.
+    let decodes = harness.batches_of_function(id, "decode");
+    assert_eq!(decodes.len(), 3);
+    let first = &decodes[0];
+    let at = row_span(first, id).unwrap().start;
+    assert_eq!(first.columns.input_ids[at], BOS as i32);
+    assert_eq!(first.columns.rows.cache_positions[at], 10);
+    assert_eq!(first.columns.rows.positions[at], 10);
+    assert_eq!(harness.tokens(id).len(), 3);
+    let Some(Event::Finished {
+        reason,
+        completion_tokens,
+        ..
+    }) = harness.terminal(id)
+    else {
+        panic!("{:?}", harness.events(id));
+    };
+    assert_eq!((reason, completion_tokens), (FinishReason::MaxTokens, 3));
 }

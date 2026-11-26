@@ -73,8 +73,9 @@ impl WorkerGroup {
 }
 
 /// The generation features the groups serve: text generation where a group ingests prompts and
-/// a group computes tokens. Image encodings are not served: the serving machine has no rows of
-/// encoder outputs yet.
+/// a group computes tokens, and vision encoding where a group that ingests prompts also encodes
+/// images with a vision encoder, on the stream of the prefill that reads them. Latent encodings
+/// are not served.
 pub(super) fn served_features(groups: &[WorkerGroup]) -> GenerationFeatures {
     let ingests = groups
         .iter()
@@ -82,10 +83,20 @@ pub(super) fn served_features(groups: &[WorkerGroup]) -> GenerationFeatures {
     let progresses = groups
         .iter()
         .any(|group| group.capacity.progress_function().is_some());
-    if ingests && progresses {
-        GenerationFeatures::UNDERSTANDING
+    if !(ingests && progresses) {
+        return GenerationFeatures::empty();
+    }
+    let encodes = groups.iter().any(|group| {
+        group.capacity.ingest_function().is_some()
+            && group
+                .capacity
+                .encoder_function(proto::request::ImageEncoder::Vision)
+                .is_some()
+    });
+    if encodes {
+        GenerationFeatures::UNDERSTANDING | GenerationFeatures::VISION_ENCODE
     } else {
-        GenerationFeatures::empty()
+        GenerationFeatures::UNDERSTANDING
     }
 }
 
