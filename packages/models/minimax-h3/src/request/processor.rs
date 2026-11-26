@@ -22,10 +22,10 @@ use evoserve::{Error as SdkError, Result as SdkResult};
 use super::{Vocabulary, VocabularyError};
 use super::prompt::present;
 use super::rules::{
-    Generation, KEYFRAME_ANCHORS, Preparation, PreparedCondition, REFERENCES, ReferenceSizing,
-    SIZE, Vision, VisualRows, audio_clip, check_media, check_references, condition_tiles,
-    frame_count, is_keyframe, reference, reference_image_size, soundtrack, start_offset, task,
-    unstated_length, video_reference,
+    Generation, KEYFRAME_ANCHORS, PROMPT, Preparation, PreparedCondition, REFERENCES,
+    ReferenceSizing, SIZE, Vision, VisualRows, audio_clip, check_media, check_references,
+    condition_tiles, frame_count, is_keyframe, reference, reference_image_size, soundtrack,
+    start_offset, task, unstated_length, video_reference,
 };
 use super::video::{
     AudioClip, AudioMetadata, ConditionInput, ConditionMedia, ConditionRole, FrameRate,
@@ -51,6 +51,10 @@ pub struct H3Processor {
     sizing: ReferenceSizing,
     /// The conditioner's vision processor.
     vision: ProcessorConfig,
+    /// The deployment's longest prompt capacity, in prompt rows (the request's text and its
+    /// references' vision tokens); `None` until a deployment binds the processor
+    /// ([`H3Processor::deployed`]).
+    prompt_capacity: Option<u32>,
 }
 
 impl H3Processor {
@@ -94,6 +98,7 @@ impl H3Processor {
             max_seconds,
             sizing,
             vision,
+            prompt_capacity: None,
         })
     }
 
@@ -468,8 +473,9 @@ impl H3Processor {
 impl H3Processor {
     /// The processor bound to what the deployment `served` serves: the sizes it prepared (a
     /// subset of the resolutions MiniMax-H3 generates, the first a request's that names none),
-    /// its longest output, the condition rows one request may take, and the tasks of the
-    /// networks it places (of those the checkpoint presents, the ones `served.blocks` names).
+    /// its longest output, its longest prompt capacity, the condition rows one request may take,
+    /// and the tasks of the networks it places (of those the checkpoint presents, the ones
+    /// `served.blocks` names).
     ///
     /// When the deployment states no condition capacity, a request may take the rows of two
     /// keyframes at the largest resolution it serves: every `fl2va` request fits.
@@ -531,6 +537,7 @@ impl H3Processor {
             .denoiser
             .tasks
             .retain(|task| served.blocks.iter().any(|block| block == task.network()));
+        deployed.prompt_capacity = served.text_capacities.iter().copied().max();
         Ok(deployed)
     }
 
@@ -751,7 +758,9 @@ fn media_facts(facts: &Value) -> Result<MediaMetadata, String> {
 fn refusal(error: InputError) -> Refusal {
     match error {
         InputError::Invalid { param, message } => Refusal::of(param, message),
-        InputError::Capacity { ref param, .. } => Refusal::of(param.clone(), error.to_string()),
+        InputError::Capacity { ref param, .. } | InputError::PromptCapacity { ref param, .. } => {
+            Refusal::of(param.clone(), error.to_string())
+        }
         InputError::Internal(message) => Refusal::new(message),
     }
 }
@@ -785,6 +794,7 @@ impl H3Processor {
             max_seconds,
             sizing,
             vision,
+            prompt_capacity: None,
         }
     }
 
@@ -837,7 +847,23 @@ impl H3Processor {
             });
         }
 
+        // The prompt's rows are the request's text and every vision block of its references:
+        // the deployment computes it in a prompt capacity that holds them all.
         let prompt = present(vocabulary, &generation, &request.prompt)?;
+        let rows = u32::try_from(prompt.token_ids.len()).unwrap_or(u32::MAX);
+        if let Some(capacity) = self.prompt_capacity
+            && rows > capacity
+        {
+            let param = match prompt.vision_spans.is_empty() {
+                true => PROMPT,
+                false => REFERENCES,
+            };
+            return Err(InputError::PromptCapacity {
+                param: param.to_owned(),
+                rows,
+                capacity,
+            });
+        }
         let conditions = generation
             .conditions
             .iter()
@@ -868,8 +894,9 @@ impl H3Processor {
     /// `fl2va` request both keyframes, images of the size; a `ref2va` request its references,
     /// each of the largest facts the rules admit (a video of the longest length with its
     /// soundtrack, an audio track of that length, an image whose short edge is the deployment's
-    /// image edge), added a video, an image and an audio reference in turn while the limits and
-    /// the condition capacity admit one more of the kind.
+    /// image edge), added a video, an image and an audio reference in turn while the limits, the
+    /// condition capacity and the longest prompt capacity admit one more of the kind; a video
+    /// they refuse at the longest length is added at the longest length they hold.
     ///
     /// Each request's media are facts alone: what the base's profile run computes the model's
     /// functions over, reading no medium. `vocabulary` tokenizes the requests' prompt.
@@ -961,20 +988,31 @@ impl H3Processor {
                 .tasks
                 .contains(&VideoTask::ReferenceToVideoAudio)
             {
-                let video = MediaMetadata::Video(VideoMetadata {
-                    display_width: u64::from(size.width),
-                    display_height: u64::from(size.height),
-                    width: size.width,
-                    height: size.height,
-                    frame_rate: FrameRate {
-                        numerator: FPS,
-                        denominator: 1,
-                    },
-                    frames,
-                    soundtrack: Some(track),
-                });
+                // A video reference of `frames` frames at the size, with its soundtrack: the
+                // longest length's track, or one as long as a shorter video.
+                let video_of = |video_frames: u64| {
+                    let soundtrack = match video_frames == frames {
+                        true => track,
+                        false => AudioMetadata {
+                            sample_rate: AUDIO_SAMPLE_RATE,
+                            samples: video_frames * u64::from(AUDIO_SAMPLE_RATE) / u64::from(FPS),
+                        },
+                    };
+                    MediaMetadata::Video(VideoMetadata {
+                        display_width: u64::from(size.width),
+                        display_height: u64::from(size.height),
+                        width: size.width,
+                        height: size.height,
+                        frame_rate: FrameRate {
+                            numerator: FPS,
+                            denominator: 1,
+                        },
+                        frames: video_frames,
+                        soundtrack: Some(soundtrack),
+                    })
+                };
                 let mut kinds = vec![
-                    (ReferenceKind::Video, video, limits.videos),
+                    (ReferenceKind::Video, video_of(frames), limits.videos),
                     (
                         ReferenceKind::Image,
                         image(limits.image_short_edge),
@@ -1002,7 +1040,37 @@ impl H3Processor {
                             return false;
                         }
                         references.push(reference_of(*kind, None, facts.clone()));
-                        match lowered(&references, longest) {
+                        let mut result = lowered(&references, longest);
+                        // A video of the longest length the capacities refuse is tried at the
+                        // longest length they hold (its vision tokens and condition rows grow
+                        // with its frames), so the profile computes a video reference wherever
+                        // the deployment admits one.
+                        if result.is_none() && *kind == ReferenceKind::Video {
+                            references.pop();
+                            let (mut held, mut refused) = (0, frames);
+                            let mut longest_held = None;
+                            while held + 1 < refused {
+                                let tried = (held + refused) / 2;
+                                references.push(reference_of(*kind, None, video_of(tried)));
+                                match lowered(&references, longest) {
+                                    Some(input) => {
+                                        longest_held = Some((tried, input));
+                                        held = tried;
+                                    }
+                                    None => refused = tried,
+                                }
+                                references.pop();
+                            }
+                            let held_facts = match longest_held {
+                                Some((frames, input)) => {
+                                    result = Some(input);
+                                    video_of(frames)
+                                }
+                                None => facts.clone(),
+                            };
+                            references.push(reference_of(*kind, None, held_facts));
+                        }
+                        match result {
                             Some(input) => {
                                 admitted = Some(input);
                                 true
@@ -1150,6 +1218,7 @@ impl Processor for H3Processor {
             max_seconds: MAX_SECONDS,
             sizing,
             vision,
+            prompt_capacity: None,
         })
     }
 
@@ -1461,6 +1530,88 @@ mod tests {
             tasks(&["transformer", "transformer_ref"]),
             ["t2va", "fl2va", "ref2va"]
         );
+    }
+
+    /// A prompt is computed in a prompt capacity that holds its text and its references' vision
+    /// tokens: a request whose prompt rows exceed the deployment's longest capacity by one is
+    /// refused naming its references, the rows and the capacity; at the capacity it is served.
+    #[test]
+    fn a_prompt_beyond_the_longest_prompt_capacity_is_refused() {
+        let mut processor = processor(&[VideoTask::ReferenceToVideoAudio], 5.0).unwrap();
+        processor.denoiser.references = REFERENCE_LIMITS;
+        let deployed = |capacity: u32| {
+            let served = Served {
+                sizes: vec![(1344, 768)],
+                max_seconds: Some(5.0),
+                text_capacities: vec![capacity],
+                max_condition_rows: Some(1 << 20),
+                blocks: placed(),
+            };
+            processor.deployed(&served).unwrap()
+        };
+        let mut request = spec(Some((1344, 768)), Some(Length::Seconds(5.0)));
+        request.references.push(Reference {
+            kind: ReferenceKind::Image,
+            frame_index: None,
+            start_time_seconds: None,
+        });
+        let picture = [MediaMetadata::Image(ImageMetadata {
+            width: 1344,
+            height: 768,
+        })];
+
+        // The request's prompt rows, measured where any prompt fits.
+        let rows = deployed(u32::MAX)
+            .process_with(&request, &picture, &CharacterTokenizer)
+            .unwrap()
+            .prompt_token_ids
+            .len() as u32;
+
+        let refused = deployed(rows - 1)
+            .process_with(&request, &picture, &CharacterTokenizer)
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            InputError::PromptCapacity {
+                param: "input_references".to_owned(),
+                rows,
+                capacity: rows - 1,
+            }
+        );
+        deployed(rows)
+            .process_with(&request, &picture, &CharacterTokenizer)
+            .unwrap();
+    }
+
+    /// The profile's requests are requests the deployment computes: when the longest prompt
+    /// capacity holds half of the largest request's prompt, the `ref2va` requests stop adding
+    /// references at what the capacity holds, and each fits it.
+    #[test]
+    fn the_dummy_inputs_fit_the_longest_prompt_capacity() {
+        let mut processor = processor(&[VideoTask::ReferenceToVideoAudio], 5.0).unwrap();
+        processor.denoiser.references = REFERENCE_LIMITS;
+        let served = |capacity: u32| Served {
+            sizes: vec![(1344, 768)],
+            max_seconds: Some(5.0),
+            text_capacities: vec![capacity],
+            max_condition_rows: Some(1 << 20),
+            blocks: placed(),
+        };
+        let longest = |capacity: u32| {
+            processor
+                .deployed(&served(capacity))
+                .unwrap()
+                .dummy_inputs(&CharacterTokenizer)
+                .iter()
+                .map(|input| input.prompt_token_ids.len() as u32)
+                .max()
+        };
+
+        // Unbounded, the largest request's prompt; half of it holds fewer references.
+        let unbounded = longest(u32::MAX).unwrap();
+        let capacity = unbounded / 2;
+        let bounded = longest(capacity).expect("a request the capacity holds");
+        assert!(bounded <= capacity, "{bounded} rows, capacity {capacity}");
     }
 
     /// The profile's requests: one of each served task at each served size, each of the

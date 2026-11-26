@@ -1028,7 +1028,9 @@ pub(super) mod tests {
     /// The parameter a refusal names.
     fn param(error: InputError) -> String {
         match error {
-            InputError::Invalid { param, .. } | InputError::Capacity { param, .. } => param,
+            InputError::Invalid { param, .. }
+            | InputError::Capacity { param, .. }
+            | InputError::PromptCapacity { param, .. } => param,
             InputError::Internal(message) => panic!("not a refusal: {message}"),
         }
     }
