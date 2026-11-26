@@ -705,7 +705,8 @@ impl Kernel<ModulatedRmsNorm> for BuiltinModulatedRmsNorm {
                     Arg::Read(a.scale),
                     Arg::Read(a.rows),
                     Arg::Write(&mut out),
-                    Arg::Read(a.weight),
+                    // No FP8 output: the kernel stores no row scale, so its pointer is null.
+                    Arg::from(0),
                     Arg::Read(a.x),
                     Arg::from(0),
                     Arg::from(shift_stride),
@@ -772,7 +773,8 @@ impl Kernel<ModulatedRmsNormResidual> for BuiltinModulatedRmsNormResidual {
                     Arg::Read(a.scale),
                     Arg::Read(a.rows),
                     Arg::Write(&mut normalized),
-                    Arg::Read(a.weight),
+                    // No FP8 output: the kernel stores no row scale, so its pointer is null.
+                    Arg::from(0),
                     Arg::Read(a.hidden),
                     Arg::from(gate_stride),
                     Arg::from(shift_stride),
@@ -1652,7 +1654,9 @@ impl Kernel<ValueFirstSwiglu> for BuiltinValueFirstSwiglu {
                     Arg::Read(a.value_gate),
                     Arg::Read(a.value_gate),
                     Arg::Write(&mut out),
-                    Arg::Read(a.value_gate),
+                    // No absolute maximum is returned: the kernel stores no partials, so its
+                    // pointer is null.
+                    Arg::from(0),
                     Arg::from(elements),
                     Arg::from(stride),
                 ],
