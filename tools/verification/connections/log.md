@@ -108,3 +108,10 @@ Each entry is written before the run it names and is not edited afterwards; the 
   - **TLC → Rust:** `MC_Stream` 25 traces / 657 steps / 15 actions (this seed's behaviours reach no `AcceptCommit` there; `MC_Recovery` and `MC_MultiRecovery` do), `MC_Recovery` 30 / 859 / 21, `MC_MultiRecovery` 30 / 905 / 21, 0 mismatches.
   - **Rust-side hazards:** baseline passes; 16/16 break their target properties.
   - **Tests:** `cargo test -p evoserve-core` passes (`c5_small_reads_hand_each_byte_once` among the 205 unit tests); `cargo test -p daemon --lib -- connections::` 22 passed, and `a_request_read_a_byte_at_a_time_is_handed_whole_on_every_call` passed.
+
+## 8. Every module parsed by SANY; `C3_Survival`'s temporal step restated (`ConnectionsStep`, `prove.sh`), 2026-12-01
+
+- **Finding:** SANY, the TLA+ tools' standard front end, rejected `ConnectionsStep`, which `tlapm` accepted and proved: step `<1>3` of `Survival` stated `[](IndInv /\ [Next]_vars) => [][SurvivalAction]_vars`, `[]` applied to an action not of the form `[A]_v`, which is not a TLA formula.
+- **Change:** the step states `[]IndInv /\ [][Next]_vars => [][SurvivalAction]_vars`, the two facts `<1>1` and `<1>2` establish, still by `NextSurvival` and `PTL`. `tools/verification/scripts/sany.sh` (also `just verify-tla`) parses every module of every model with SANY, failing a module on an error or on a symbol two of its imports declare differently (warnings 4800 and 4801); every `prove.sh` now parses a module this way before proving it and fails it unproved when it does not parse. No model module changed, so the TLC drivers are not rerun.
+- **Run:** `sany.sh connections`; `prove.sh ConnectionsStep` (rank-4, 16 threads, stretch 6, logs under `artifacts/verification/sany/connections/`).
+- **Outcome:** all 12 modules parsed. `ConnectionsStep` all 452 obligations proved, none failed; tlapm took each obligation whose fingerprint an earlier run had proved from the cache it seeded `proof/.tlacache` with, and proved the rest.
