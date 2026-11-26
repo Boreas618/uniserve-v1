@@ -206,7 +206,7 @@ impl MediaRunner {
         model: &PackageModel,
         functions: &[String],
         partitionings: &BTreeMap<String, Partitioning>,
-        records: &[Arc<Media>],
+        records: &[(Arc<Media>, bool)],
     ) -> Result<(crate::modules::kernels::Keys, Measured)> {
         crate::modules::kernels::ensure_base();
         let context = ops::Context::meta(None);
@@ -235,9 +235,8 @@ impl MediaRunner {
                 Ok(())
             };
 
-            // The plans already computed whole, each normalized to its size and kind.
-            let mut planned: Vec<Media> = Vec::new();
-            for media in records {
+            for (media, whole) in records {
+                let whole = *whole;
                 // The request's buffers, measured apart from the calls' activations: serving
                 // holds them in a context of their own at the region's start.
                 let held = {
@@ -247,24 +246,6 @@ impl MediaRunner {
                 };
                 buffers = buffers.max(held.bytes());
                 let pages = meta_pages(&contexts)?;
-                // Every call of the plan of a request the profile has not computed in another
-                // prompt capacity or at another length: a call's place in its plan may launch
-                // kernels another of its function does not (a clip joined onto the one before
-                // it). In another capacity or at a shorter length, each function once: only the
-                // extents its prompt rows or its frames set change.
-                let plan = Media {
-                    capacity: evoserve::request::Capacity {
-                        text_rows: 0,
-                        ..media.capacity
-                    },
-                    frames: 0,
-                    units: 0,
-                    ..Media::clone(media)
-                };
-                let whole = !planned.contains(&plan);
-                if whole {
-                    planned.push(plan);
-                }
                 let mut seen: Vec<String> = Vec::new();
                 for (index, function) in model_plan(model, media)?.into_iter().enumerate() {
                     if functions.contains(&function) && (whole || !seen.contains(&function)) {
@@ -297,6 +278,34 @@ impl MediaRunner {
             inputs: context.input_peak(),
         };
         Ok((keys, measured))
+    }
+
+    /// Which of `records` the profile computes whole: the first of each plan, normalized to its
+    /// size and kind. A call's place in its plan may launch kernels another of its function does
+    /// not (a clip joined onto the one before it), so a plan's every call runs once; in another
+    /// prompt capacity or at another length, each function once, since only the extents its
+    /// prompt rows or its frames set change.
+    pub(crate) fn whole_plans(records: &[Arc<Media>]) -> Vec<(Arc<Media>, bool)> {
+        let mut planned: Vec<Media> = Vec::new();
+        records
+            .iter()
+            .map(|media| {
+                let plan = Media {
+                    capacity: evoserve::request::Capacity {
+                        text_rows: 0,
+                        ..media.capacity
+                    },
+                    frames: 0,
+                    units: 0,
+                    ..Media::clone(media)
+                };
+                let whole = !planned.contains(&plan);
+                if whole {
+                    planned.push(plan);
+                }
+                (Arc::clone(media), whole)
+            })
+            .collect()
     }
 
     /// Binds `function`'s partition: its block's groups along its axes, and the model host the
