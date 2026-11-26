@@ -2163,21 +2163,24 @@ impl Scheduler {
             let decls = self.serving.contexts().decls().to_vec();
             for (key, class, tokens, _, held, hosts) in keys {
                 // A block the host tier holds and the group can load, of a class with a host
-                // tier, is learned as the tier's; a tail is never stored there.
+                // tier, is learned as the tier's, whether or not the group's device holds it
+                // too: once the device copy leaves, the host copy still serves the prefix. A
+                // tail is never stored there. A host copy is not offered for storing again.
+                let loadable = hosts & bit != 0
+                    && self.hosted.contains(&class)
+                    && usize::from(tokens) >= self.block_size;
+                if let (true, Some(context)) =
+                    (loadable, self.contexts.iter().position(|of| *of == class))
+                {
+                    let form = if decls.get(context).is_some_and(|decl| decl.by_content) {
+                        KeyForm::Content
+                    } else {
+                        KeyForm::Prefix
+                    };
+                    tiered.push((evoserve_core::key::Key(key.0), context, form));
+                    self.offered.insert(key);
+                }
                 if held & bit == 0 {
-                    let loadable = hosts & bit != 0
-                        && self.hosted.contains(&class)
-                        && usize::from(tokens) >= self.block_size;
-                    if let (true, Some(context)) =
-                        (loadable, self.contexts.iter().position(|of| *of == class))
-                    {
-                        let form = if decls.get(context).is_some_and(|decl| decl.by_content) {
-                            KeyForm::Content
-                        } else {
-                            KeyForm::Prefix
-                        };
-                        tiered.push((evoserve_core::key::Key(key.0), context, form));
-                    }
                     continue;
                 }
                 let Some(context) = self.contexts.iter().position(|of| *of == class) else {
