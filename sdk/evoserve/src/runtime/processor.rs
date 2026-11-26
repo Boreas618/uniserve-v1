@@ -191,13 +191,16 @@ pub enum ReferenceKind {
 /// What the deployment serves media requests in, from its options (`video_config`): the sizes
 /// it prepared (the first is a request's that names none), its longest output, the prompt
 /// capacities it captured, and the most condition rows a request may take; `None` where the
-/// deployment states nothing and the model's own bound applies.
+/// deployment states nothing and the model's own bound applies. `blocks` names the blocks its
+/// worker groups place: a model serves the requests of the networks these blocks compute, which
+/// may be fewer than its checkpoint presents.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Served {
     pub sizes: Vec<(u32, u32)>,
     pub max_seconds: Option<f64>,
     pub text_capacities: Vec<u32>,
     pub max_condition_rows: Option<u32>,
+    pub blocks: Vec<String>,
 }
 
 /// What a media model's decoders generated for one request, in the formats the base encodes

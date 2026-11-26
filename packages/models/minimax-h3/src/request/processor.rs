@@ -468,7 +468,8 @@ impl H3Processor {
 impl H3Processor {
     /// The processor bound to what the deployment `served` serves: the sizes it prepared (a
     /// subset of the resolutions MiniMax-H3 generates, the first a request's that names none),
-    /// its longest output and the condition rows one request may take.
+    /// its longest output, the condition rows one request may take, and the tasks of the
+    /// networks it places (of those the checkpoint presents, the ones `served.blocks` names).
     ///
     /// When the deployment states no condition capacity, a request may take the rows of two
     /// keyframes at the largest resolution it serves: every `fl2va` request fits.
@@ -523,6 +524,13 @@ impl H3Processor {
                 2 * keyframe * packing.tile_rows.get()
             }
         };
+
+        // A deployment serves the tasks of the networks it places: a release that presents both
+        // networks serves references only where its `transformer_ref` block is placed.
+        deployed
+            .denoiser
+            .tasks
+            .retain(|task| served.blocks.iter().any(|block| block == task.network()));
         Ok(deployed)
     }
 
@@ -1110,12 +1118,7 @@ impl Processor for H3Processor {
         let networks = crate::config::networks(checkpoint)?;
         let tasks: Vec<VideoTask> = VideoTask::ALL
             .into_iter()
-            .filter(|task| {
-                networks.iter().any(|network| match task {
-                    VideoTask::ReferenceToVideoAudio => *network == "transformer_ref",
-                    _ => *network == "transformer",
-                })
-            })
+            .filter(|task| networks.iter().any(|network| *network == task.network()))
             .collect();
         let denoiser = DenoiserInfo {
             tasks,
@@ -1275,6 +1278,11 @@ mod tests {
         }
     }
 
+    /// The blocks of a deployment that places both denoising networks.
+    fn placed() -> Vec<String> {
+        vec!["transformer".to_owned(), "transformer_ref".to_owned()]
+    }
+
     /// The processor of a deployment of [`description`] serving `tasks` for at most
     /// `max_seconds`.
     fn processor(tasks: &[VideoTask], max_seconds: f64) -> Result<H3Processor, String> {
@@ -1414,6 +1422,47 @@ mod tests {
         );
     }
 
+    /// A deployment states and serves the tasks of the networks it places: of a checkpoint
+    /// that presents both networks, `t2va` and `fl2va` where the base `transformer` is placed,
+    /// `ref2va` where `transformer_ref` is, all three where both are.
+    #[test]
+    fn a_deployment_serves_the_tasks_of_the_networks_it_places() {
+        let processor = processor(&VideoTask::ALL, 5.0).unwrap();
+        let tasks = |blocks: &[&str]| -> Vec<String> {
+            let served = Served {
+                sizes: vec![(1344, 768)],
+                blocks: blocks.iter().map(|block| (*block).to_owned()).collect(),
+                ..Served::default()
+            };
+            let stated = Processor::capabilities(&processor, &served).unwrap();
+            let stated: Value = serde_json::from_slice(&stated).unwrap();
+            serde_json::from_value(stated["tasks"].clone()).unwrap()
+        };
+
+        assert_eq!(
+            tasks(&[
+                "audio_decoder",
+                "text_encoder",
+                "transformer",
+                "video_decoder"
+            ]),
+            ["t2va", "fl2va"]
+        );
+        assert_eq!(
+            tasks(&[
+                "audio_decoder",
+                "text_encoder",
+                "transformer_ref",
+                "video_decoder"
+            ]),
+            ["ref2va"]
+        );
+        assert_eq!(
+            tasks(&["transformer", "transformer_ref"]),
+            ["t2va", "fl2va", "ref2va"]
+        );
+    }
+
     /// The profile's requests: one of each served task at each served size, each of the
     /// longest length, then the same requests at every shorter length a request may ask for,
     /// down to the shortest; the `ref2va` one holds references of every kind, its video's
@@ -1427,6 +1476,7 @@ mod tests {
             max_seconds: Some(5.0),
             text_capacities: vec![4096],
             max_condition_rows: Some(1 << 20),
+            blocks: placed(),
         };
         let deployed = processor.deployed(&served).unwrap();
         let inputs = deployed.dummy_inputs(&CharacterTokenizer);
@@ -1696,6 +1746,7 @@ mod tests {
         let served = Served {
             sizes: vec![(1344, 768)],
             text_capacities: vec![4, 1024, 4096],
+            blocks: placed(),
             ..Served::default()
         };
         let media = lowered(&[VideoTask::TextToVideoAudio], &video, &served).unwrap();
@@ -1729,6 +1780,7 @@ mod tests {
         };
         let served = Served {
             sizes: vec![(1344, 768)],
+            blocks: placed(),
             ..Served::default()
         };
         let media = lowered(&[VideoTask::FirstLastToVideoAudio], &video, &served).unwrap();
@@ -1759,6 +1811,7 @@ mod tests {
         };
         let served = Served {
             sizes: vec![(1344, 768)],
+            blocks: placed(),
             ..Served::default()
         };
         let refusal = lowered(&[VideoTask::TextToVideoAudio], &video, &served).unwrap_err();

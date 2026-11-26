@@ -120,15 +120,17 @@ fn invalid(param: Option<&str>, message: impl Into<String>) -> Failure {
 
 /// What the deployment serves media requests in, from its options: the sizes it prepared, its
 /// longest output, its prompt capacities (the stated ladder completed with `max_model_len`, the
-/// largest) and the condition rows one request may take.
+/// largest), the condition rows one request may take, and the blocks its worker groups place,
+/// whose networks decide the requests it serves.
 ///
 /// # Errors
 ///
 /// A stated size that is not `WxH`.
 pub(crate) fn served(
-    video: &proto::config::VideoConfig,
+    config: &proto::config::EngineConfig,
     max_model_len: u32,
 ) -> Result<Served, String> {
+    let video = &config.video;
     let sizes = video
         .sizes
         .iter()
@@ -139,11 +141,19 @@ pub(crate) fn served(
     if text_capacities.last() != Some(&max_model_len) {
         text_capacities.push(max_model_len);
     }
+    // Every block any worker group places, once each, in name order.
+    let blocks: std::collections::BTreeSet<&String> = config
+        .parallel
+        .worker_groups
+        .iter()
+        .flat_map(|group| group.blocks.keys())
+        .collect();
     Ok(Served {
         sizes,
         max_seconds: video.max_seconds,
         text_capacities,
         max_condition_rows: video.max_condition_rows,
+        blocks: blocks.into_iter().cloned().collect(),
     })
 }
 
@@ -156,12 +166,12 @@ pub(crate) fn capabilities(
     daemon: Vec<u8>,
     (processors, max_model_len): (&Processors, u32),
     modules: &Modules,
-    video: &proto::config::VideoConfig,
+    config: &proto::config::EngineConfig,
 ) -> Vec<u8> {
     let Ok(Value::Object(mut stated)) = serde_json::from_slice::<Value>(&daemon) else {
         return daemon;
     };
-    let model = served(video, max_model_len)
+    let model = served(config, max_model_len)
         .ok()
         .and_then(|served| processors.capabilities(modules, &served))
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
@@ -733,19 +743,35 @@ mod tests {
         );
     }
 
-    /// What the deployment serves: its sizes, and its prompt capacities completed with the
-    /// longest prompt.
+    /// What the deployment serves: its sizes, its prompt capacities completed with the longest
+    /// prompt, and the blocks its worker groups place, each once.
     #[test]
-    fn the_deployment_serves_its_sizes_and_completed_capacities() {
-        let video = proto::config::VideoConfig {
+    fn the_deployment_serves_its_sizes_capacities_and_placed_blocks() {
+        use proto::config::BlockConfig;
+
+        let mut config = testkit::serving::launch().engine_config;
+        config.video = proto::config::VideoConfig {
             sizes: Some(vec!["1344x768".to_owned()]),
             max_seconds: Some(5.0),
             text_capacities: Some(vec![std::num::NonZeroU32::new(1024).unwrap()]),
             ..proto::config::VideoConfig::default()
         };
-        let served = served(&video, 4096).unwrap();
+        // Two groups, the second placing a block the first places too.
+        let mut second = config.parallel.worker_groups[0].clone();
+        config.parallel.worker_groups[0].blocks = [
+            ("transformer_ref", BlockConfig::parallel(vec![0])),
+            ("text_encoder", BlockConfig::parallel(vec![0])),
+        ]
+        .into_iter()
+        .map(|(name, block)| (name.to_owned(), block))
+        .collect();
+        second.blocks = [("text_encoder".to_owned(), BlockConfig::parallel(vec![0]))].into();
+        config.parallel.worker_groups.push(second);
+
+        let served = served(&config, 4096).unwrap();
         assert_eq!(served.sizes, [(1344, 768)]);
         assert_eq!(served.text_capacities, [1024, 4096]);
         assert_eq!(served.max_seconds, Some(5.0));
+        assert_eq!(served.blocks, ["text_encoder", "transformer_ref"]);
     }
 }

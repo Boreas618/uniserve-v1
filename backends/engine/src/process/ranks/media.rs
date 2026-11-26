@@ -176,7 +176,7 @@ impl ModelRunner {
         modules: &Modules,
     ) -> Result<Vec<Arc<Media>>> {
         let config = self.engine_config();
-        let served = crate::process::video::served(&config.video, config.model.max_model_len)
+        let served = crate::process::video::served(config, config.model.max_model_len)
             .map_err(|error| anyhow::anyhow!("reading the deployment's video sizes: {error}"))?;
         if served.sizes.is_empty() {
             bail!("the deployment serves no video size (`video_config.sizes`)");

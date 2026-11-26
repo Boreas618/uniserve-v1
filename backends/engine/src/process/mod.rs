@@ -1555,12 +1555,8 @@ impl MainProcess {
             // meanwhile (the media a processor reads) records its stages under the request's id.
             let _attached = service::span::attach(trace);
             let result = (|| -> Result<Option<wire::operated::Reports>> {
-                let capabilities = video::capabilities(
-                    req.capabilities,
-                    chat.media(),
-                    &modules,
-                    &engine_config.video,
-                );
+                let capabilities =
+                    video::capabilities(req.capabilities, chat.media(), &modules, &engine_config);
                 let context = handlers::HandlerContext {
                     models: req.models,
                     capabilities,
@@ -1770,7 +1766,7 @@ impl MainProcess {
                                 )));
                             }
                             let (processors, max_model_len) = chat.media();
-                            let lowered = video::served(&engine_config.video, max_model_len)
+                            let lowered = video::served(&engine_config, max_model_len)
                                 .map_err(|message| evoserve::handler::Failure {
                                     status: 500,
                                     code: "server_error".to_owned(),
