@@ -213,11 +213,17 @@ impl ModelRunner {
     ///
     /// # Errors
     ///
-    /// As [`Self::placed`] fails for this rank.
+    /// As [`Self::placed`] fails for a rank of a text group.
     pub(crate) fn parallel_groups(&self) -> Result<Option<Collective>> {
-        // A member of an expert union, and a rank placed by its blocks, whose communicators are
-        // its blocks' ([`Self::block_collectives`]).
-        if self.union.is_some() || self.declared.is_some() {
+        // A member of an expert union, and a rank placed by the one block of its model, whose
+        // communicators are its blocks' ([`Self::block_collectives`]). A model of several blocks
+        // keeps the group's communicator too: what one block's call writes reaches the ranks of
+        // another block that read it over it (`crate::runner::media`).
+        let several = self
+            .declared
+            .as_ref()
+            .is_some_and(|blocks| blocks.len() > 1);
+        if self.union.is_some() || (self.declared.is_some() && !several) {
             return Ok(None);
         }
         let groups = &self.engine_config().parallel.worker_groups;
@@ -232,14 +238,28 @@ impl ModelRunner {
                     .collect()
             })
             .collect();
-        let placed = self.placed(self.rank)?;
         let (group, _) =
             WorkerGroupConfig::member_rank(groups, self.rank as usize).with_context(|| {
                 format!("the deployment's worker groups place no rank {}", self.rank)
             })?;
+        // A text group's rank is placed along its group's one axis. A rank its model's blocks
+        // placed is at its index in its group's rank list ([`Self::block_members`]), and its
+        // place in the communicator is that index's in the member order.
+        let position = match &self.declared {
+            None => self.placed(self.rank)?.member.position as usize,
+            Some(_) => {
+                let index = self.member.position as usize;
+                member_order(&groups[group])
+                    .iter()
+                    .position(|member| *member == index)
+                    .with_context(|| {
+                        format!("worker group {} orders no member {index}", groups[group].id)
+                    })?
+            }
+        };
         Ok(Some(Collective {
             groups: members,
-            member: Some((group, placed.member.position as usize)),
+            member: Some((group, position)),
         }))
     }
 

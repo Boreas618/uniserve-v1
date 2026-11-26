@@ -51,6 +51,14 @@ impl AudioVaeConfig {
     pub(crate) fn read(checkpoint: &Checkpoint) -> Result<Self> {
         sidecar(checkpoint, "audio_vae/config.json")
     }
+
+    /// The samples a track of `frames` latent frames decodes to: each decoder stage upsamples
+    /// by its rate.
+    pub(crate) fn samples(&self, frames: usize) -> usize {
+        self.rates
+            .iter()
+            .fold(frames, |samples, rate| samples * *rate as usize)
+    }
 }
 
 /// A one-dimensional convolution and its config.

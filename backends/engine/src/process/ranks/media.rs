@@ -18,6 +18,7 @@
 //!   call's activations beside every slot's buffers ([`ModelRunner::media_region`]), over
 //!   requests of the largest extents the deployment admits ([`ModelRunner::media_records`]).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
@@ -29,6 +30,38 @@ use crate::memory::context;
 use crate::package::processor::{Modules, Processors};
 use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::step::StepConfig;
+
+/// Every function of the blocks `declared`, in the order they declare them, and the positions
+/// of the ranks of the group whose statement is `stated` that compute each, ascending: every
+/// rank of a model-parallel block, and the first rank of a block of units.
+fn function_ranks(
+    declared: &[evoserve::model::Block],
+    stated: &BTreeMap<String, proto::config::BlockConfig>,
+) -> (Vec<String>, BTreeMap<String, Vec<usize>>) {
+    let mut functions: Vec<String> = Vec::new();
+    let mut ranks: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for block in declared {
+        let computing: Vec<usize> = match stated.get(&block.name) {
+            None => Vec::new(),
+            Some(config) => match (&block.partition, config.distribution) {
+                (evoserve::model::Partition::Units, _) | (_, Some(_)) => {
+                    config.ranks.first().copied().into_iter().collect()
+                }
+                (evoserve::model::Partition::Mesh(_), None) => config.ranks.clone(),
+            },
+        };
+        for function in &block.functions {
+            if !functions.contains(function) {
+                functions.push(function.clone());
+            }
+            let held = ranks.entry(function.clone()).or_default();
+            held.extend(&computing);
+            held.sort_unstable();
+            held.dedup();
+        }
+    }
+    (functions, ranks)
+}
 
 /// Whether `model` computes token steps: it declares an appended context of attention planes,
 /// whose pages its steps write. A model that declares none computes calls of media requests.
@@ -45,7 +78,9 @@ impl ModelRunner {
     /// A batch of a call runs on every rank of the request's group, so every rank serves every
     /// function; a rank that computes none of a call passes it. A block of units deals its calls
     /// to its first rank: it computes a request's units in order there, a splice reading its
-    /// predecessor's raster on the same rank.
+    /// predecessor's raster on the same rank. A block may hold some of the group's ranks: what
+    /// its calls write that another block's ranks read is sent to them over the group's
+    /// communicator (`crate::runner::media`).
     ///
     /// # Errors
     ///
@@ -63,49 +98,31 @@ impl ModelRunner {
         let stated = super::blocks::stated(declared, group)?;
         let position = self.member.position as usize;
 
-        // A request's calls read what earlier calls wrote on the same rank (its prompt's
-        // features, its conditioning, its latents): no rank receives a context another rank
-        // wrote. Every model-parallel block therefore holds every rank of the group, and a block
-        // of units, whose calls read the latents, deals them to one of those ranks.
-        let ranks = group.ranks.len();
-        for (name, config) in &stated {
-            let parallel = declared.iter().any(|block| {
-                block.name == *name
-                    && matches!(block.partition, evoserve::model::Partition::Mesh(_))
-                    && config.distribution.is_none()
-            });
-            if parallel && config.ranks.len() != ranks {
-                bail!(
-                    "worker group {} places the block `{name}` of a model of no token step on {} \
-                     of its {ranks} ranks: a request's calls read the contexts earlier calls \
-                     wrote on their own ranks, and no rank receives a context another wrote, so \
-                     each model-parallel block holds every rank of its group",
-                    group.id,
-                    config.ranks.len()
-                );
-            }
-        }
-
-        let (mut functions, mut computes) = (Vec::new(), Vec::new());
-        for block in declared.iter() {
-            let computed = stated.get(&block.name).is_some_and(|config| {
-                match (&block.partition, config.distribution) {
-                    (evoserve::model::Partition::Units, _) | (_, Some(_)) => {
-                        config.ranks.first() == Some(&position)
-                    }
-                    (evoserve::model::Partition::Mesh(_), None) => config.ranks.contains(&position),
-                }
-            });
-            for function in &block.functions {
-                if !functions.contains(function) {
-                    functions.push(function.clone());
-                }
-                if computed && !computes.contains(function) {
-                    computes.push(function.clone());
-                }
-            }
-        }
+        let (functions, ranks) = function_ranks(declared, &stated);
+        let computes = functions
+            .iter()
+            .filter(|function| ranks[*function].contains(&position))
+            .cloned()
+            .collect();
         Ok((functions, computes))
+    }
+
+    /// The positions in the rank's group of the ranks that compute each function of the model
+    /// ([`Self::media_functions`]), ascending.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::media_functions`].
+    pub(crate) fn media_ranks(&self) -> Result<BTreeMap<String, Vec<usize>>> {
+        let declared = self
+            .declared
+            .as_ref()
+            .context("a model of no token step is placed by its blocks")?;
+        let group = self
+            .worker_group()
+            .with_context(|| format!("the deployment states no worker group {}", self.group))?;
+        let stated = super::blocks::stated(declared, group)?;
+        Ok(function_ranks(declared, &stated).1)
     }
 
     /// The config of the runner of a rank of a model of no token step: a host-mode bucket of
