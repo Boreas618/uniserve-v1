@@ -850,7 +850,7 @@ pub(crate) proof fn lemma_admit_preserves(pre: Contexts, post: Contexts, r: usiz
         && #[trigger] q.tab@[c]@[k] == Cell::Own implies {
         &&& pre.decls@[c].kind == Kind::Append
         &&& k * b < spec_upper_c(q, pre.decls@[c].ahead as nat)
-        &&& spec_filled_own(q, b, pre.decls@[c].window as int, k)
+        &&& spec_filled_cell(post, q, c, k)
     } by {
         assert(spec_upper_c(q, pre.decls@[c].ahead as nat) == e);
         assert((k + 1) * b == d + b) by (nonlinear_arith) requires k * b == d;
@@ -2140,6 +2140,8 @@ impl Contexts {
 
         // The request committed its first `n` positions.
         self.ever = Ghost(self.ever@.insert(p.rec@.subrange(0, n as int)));
+        // Each tail the group did not know goes to the pool under its key.
+        self.pubs = Ghost(keep_tail_pubs(pre, p));
         proof {
             reveal(tails_kept);
             assert(tails_kept(pre, *self, p, g, 0));
@@ -2155,6 +2157,7 @@ impl Contexts {
                 self.reqs@ == pre.reqs@,
                 self.outputs == pre.outputs,
                 self.ever@ == pre.ever@.insert(p.rec@.subrange(0, p.n as int)),
+                self.pubs@ == keep_tail_pubs(pre, p),
                 (request as int) < pre.reqs@.len(),
                 p == pre.reqs@[request as int],
                 p.state != RequestState::Free,

@@ -761,11 +761,10 @@ fn canon(o: Output) -> Output {
             published.sort_by_key(|(c, k, _)| (*c, *k));
             Output::TailKept { request, tokens, published }
         }
-        Output::Committed { request, committed_pos, done, mut published, mut mapped, mut released } => {
+        Output::Committed { request, committed_pos, done, mut published, mut released } => {
             published.sort_by_key(|(c, k, _)| (*c, *k));
-            mapped.sort();
             released.sort();
-            Output::Committed { request, committed_pos, done, published, mapped, released }
+            Output::Committed { request, committed_pos, done, published, released }
         }
         Output::Withdrawn { request, steps, mut released, mut dropped } => {
             released.sort();
@@ -1021,7 +1020,7 @@ impl Driver {
     /// `Committed` output, the keys of the cells it publishes, and whether a window dropped a
     /// cell. Recomputes TLA's `Commit` over the pre-state and checks the table it gives against
     /// the post-state's.
-    fn commit(&self, pre: &TState, post: &TState, r: usize, ctx: &str) -> (Vec<usize>, Output, Vec<(usize, usize, TKey)>, bool, bool) {
+    fn commit(&self, pre: &TState, post: &TState, r: usize, ctx: &str) -> (Vec<usize>, Output, Vec<(usize, usize, TKey)>, bool, bool, bool) {
         let b = self.b as i64;
         let nc = self.decls.len();
         let ni = self.ni();
@@ -1048,9 +1047,16 @@ impl Driver {
             append(c) && *cell(c, k) == TCell::Own && ((k as i64) * b >= reserved(c) || passed(c, k))
         };
         let unheld = |c: usize, k: usize| append(c) && matches!(cell(c, k), TCell::Ref(_)) && passed(c, k);
-        // A request of `NoWrite` keeps the blocks it fills as its own.
+        // A block the kept positions newly fill (an earlier commit's duplicate stays as it is). A
+        // request of `NoWrite` keeps the blocks it fills as its own.
+        let n = pre.n[r] as i64;
         let full = |c: usize, k: usize| {
-            append(c) && *cell(c, k) == TCell::Own && (k as i64 + 1) * b <= kept && !passed(c, k) && !self.no_writes[r]
+            append(c)
+                && *cell(c, k) == TCell::Own
+                && (k as i64 + 1) * b > n
+                && (k as i64 + 1) * b <= kept
+                && !passed(c, k)
+                && !self.no_writes[r]
         };
         // Every key the request publishes is named under its own salt.
         let salt = self.salts[r].clone();
@@ -1103,7 +1109,7 @@ impl Driver {
                     TCell::Ref(snap_key(c))
                 } else if append(c) && (dropped(c, k) || unheld(c, k)) {
                     TCell::None
-                } else if full(c, k) {
+                } else if full(c, k) && !pre.has(g, &pub_key(c, k)) {
                     TCell::Ref(pub_key(c, k))
                 } else {
                     cell(c, k).clone()
@@ -1114,24 +1120,20 @@ impl Driver {
             assert_eq!(table, post.tab[r], "{ctx}: the driver's Commit disagrees with TLC's table");
         }
 
-        // Published, mapped and released cells. A filled block whose key the group knows (or
-        // a block of this commit published under the same key) is mapped.
+        // The cells handed the pool under their keys, and released cells. Every block the kept
+        // positions newly fill and every snapshot taken goes to the pool, a duplicate (its key
+        // the group knows) too; the group gains the keys it did not know.
         let mut published: Vec<(usize, usize, TKey)> = Vec::new();
-        let mut mapped: Vec<(usize, usize, Key)> = Vec::new();
         let mut released: Vec<(usize, usize)> = Vec::new();
-        let mut fresh: BTreeSet<TKey> = BTreeSet::new();
+        let mut duplicated = false;
         let mut window = false;
         for c in 0..nc {
             for k in 0..ni {
                 window |= *cell(c, k) != TCell::None && append(c) && passed(c, k);
                 if full(c, k) {
                     let key = pub_key(c, k);
-                    if pre.has(g, &key) || fresh.contains(&key) {
-                        mapped.push((c, k, self.digest(&key)));
-                    } else {
-                        fresh.insert(key.clone());
-                        published.push((c, k, key));
-                    }
+                    duplicated |= pre.has(g, &key);
+                    published.push((c, k, key));
                 }
                 if dropped(c, k) || unheld(c, k) {
                     released.push((c, k));
@@ -1142,11 +1144,8 @@ impl Driver {
             if snaps.contains(&c) {
                 let key = snap_key(c);
                 let idx = boundary / self.b - 1;
-                if pre.has(g, &key) {
-                    mapped.push((c, idx, self.digest(&key)));
-                } else {
-                    published.push((c, idx, key));
-                }
+                duplicated |= pre.has(g, &key);
+                published.push((c, idx, key));
             }
         }
 
@@ -1165,7 +1164,6 @@ impl Driver {
                 .iter()
                 .map(|(c, k, key)| (*c, *k, BlockKey::stated(key.ver, key.ctx, key.form, self.digest(key))))
                 .collect(),
-            mapped,
             released,
         };
         // The contexts the driver lists: those TLA took at a crossed boundary; at none, every
@@ -1177,7 +1175,7 @@ impl Driver {
             snaps.clone()
         };
         let drafts = boundary == 0 && (s.top / self.b) * self.b > s.base && (0..nc).any(|c| !append(c));
-        (listed, out, published, window, drafts)
+        (listed, out, published, window, drafts, duplicated)
     }
 
     /// Replays one TLA step from `pre` to `post`.
@@ -1270,7 +1268,7 @@ impl Driver {
             }
             "Commit" => {
                 let (r, s) = (r.unwrap(), s.unwrap());
-                let (snapshots, want, keys, window, drafts) = self.commit(pre, post, r, ctx);
+                let (snapshots, want, keys, window, drafts, duplicated) = self.commit(pre, post, r, ctx);
                 let snapped = matches!(&want, Output::Committed { published, .. }
                     if published.iter().any(|(c, _, _)| self.decls[*c].kind == Kind::Overwrite));
                 self.note("draftBoundary", drafts);
@@ -1278,9 +1276,9 @@ impl Driver {
                 self.note("rejected", s0.top > pre.rec[r].len() && s0.m < s0.top);
                 self.note("window", window);
                 let got = self.expect(Input::Commit { request: s, snapshots }, vec![want], ctx);
-                let Output::Committed { published, mapped, released, done, .. } = &got[0] else { unreachable!() };
+                let Output::Committed { published, released, done, .. } = &got[0] else { unreachable!() };
                 self.note("published", !published.is_empty());
-                self.note("deduplicated", !mapped.is_empty());
+                self.note("deduplicated", duplicated);
                 self.note("snapshot", snapped);
                 self.note("released", !released.is_empty());
                 self.note("ended", *done);

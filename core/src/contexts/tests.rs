@@ -102,12 +102,11 @@ fn forward(m: &mut Contexts, request: usize, tokens: Vec<Token>) {
     assert_eq!(out, vec![Output::Forwarded { request }]);
 }
 
-/// What a commit reported: the committed position, the keys it published, the shared blocks
-/// it mapped, and the cells it released.
+/// What a commit reported: the committed position, the keys it handed the pool, and the cells
+/// it released.
 struct Landed {
     committed_pos: usize,
     published: Vec<(usize, usize, BlockKey)>,
-    mapped: Vec<(usize, usize, Key)>,
     released: Vec<(usize, usize)>,
 }
 
@@ -119,13 +118,11 @@ fn commit(m: &mut Contexts, request: usize, snapshots: Vec<usize>) -> Landed {
         Some(Output::Committed {
             committed_pos,
             published,
-            mapped,
             released,
             ..
         }) => Landed {
             committed_pos,
             published,
-            mapped,
             released,
         },
         other => panic!("expected Committed, got {other:?}"),
@@ -219,10 +216,10 @@ fn requests_of_different_salts_share_no_block_or_snapshot() {
     let b = add_salted(&mut m, 0, prompt.clone(), b"tenant-b".to_vec());
     assert_eq!(admit_request(&mut m, b), (0, Vec::new()));
     let landed_b = step(&mut m, b, 4, Vec::new());
+    assert!(!landed_b.published.is_empty());
     for (_, _, key) in &landed_b.published {
         assert!(!published.contains(&key.digest));
     }
-    assert!(landed_b.mapped.is_empty());
 
     // The same prompt under the first salt starts after the four positions it published,
     // mapping its four blocks and its snapshot.
@@ -260,7 +257,6 @@ fn a_request_that_writes_nothing_keeps_the_blocks_it_fills() {
     let landed = commit(&mut m, unwritten, Vec::new());
     assert_eq!(landed.committed_pos, 4);
     assert!(landed.published.is_empty());
-    assert!(landed.mapped.is_empty());
     assert_eq!(cell(&m, unwritten, 0, 0), Cell::Own);
     assert_eq!(cell(&m, unwritten, 0, 1), Cell::Own);
     assert!(catalogue(&m, 0).is_empty());
@@ -393,30 +389,48 @@ fn commit_keeps_only_the_positions_that_stood() {
 }
 
 #[test]
-fn commit_publishes_filled_blocks_and_dedups_an_identical_prompt() {
+fn a_commit_hands_the_pool_a_duplicate_once_and_keeps_it_the_requests_own() {
     let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
-    let a = add(&mut m, 0, vec![1, 2, 3, 4, 5]);
-    let b = add(&mut m, 0, vec![1, 2, 3, 4, 5]);
+    let a = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6, 7]);
+    let b = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6, 7]);
     // Both start before either published anything.
     assert_eq!(admit_request(&mut m, a), (0, Vec::new()));
     assert_eq!(admit_request(&mut m, b), (0, Vec::new()));
 
     let first = step(&mut m, a, 4, Vec::new());
     assert_eq!(first.published.len(), 2);
-    assert!(first.mapped.is_empty());
+    assert_eq!(cell(&m, a, 0, 0), Cell::Shared(first.published[0].2.digest));
 
-    // The second request's filled blocks are under keys the group holds: it maps those
-    // blocks and its own positions there are released, publishing nothing new.
+    // The second request's filled blocks are under keys the group holds: it hands the pool
+    // its own copies under the same keys, and they stay its own cells, holding the same
+    // positions; it releases nothing and the catalogue gains nothing.
     let second = step(&mut m, b, 4, Vec::new());
-    assert!(second.published.is_empty());
-    let digests: Vec<(usize, usize, Key)> = first
-        .published
-        .iter()
-        .map(|(c, k, key)| (*c, *k, key.digest))
-        .collect();
-    assert_eq!(second.mapped, digests);
-    assert_eq!(m.requests()[b].tab[0][..2], m.requests()[a].tab[0][..2]);
+    assert_eq!(second.published, first.published);
+    assert!(second.released.is_empty());
+    assert_eq!(cell(&m, b, 0, 0), Cell::Own);
+    assert_eq!(cell(&m, b, 0, 1), Cell::Own);
     assert_eq!(catalogue(&m, 0).len(), 2);
+
+    // A later commit neither hands the pool the duplicates again nor gives them up.
+    let third = step(&mut m, b, 2, Vec::new());
+    assert_eq!(third.committed_pos, 6);
+    assert!(third.published.iter().all(|(_, k, _)| *k >= 2));
+    assert_eq!(cell(&m, b, 0, 0), Cell::Own);
+    assert_eq!(cell(&m, b, 0, 1), Cell::Own);
+
+    // The pool's answer to a duplicate's commit names the block it kept under the key: a known
+    // block takes that identity even when it has one; an identity another block holds is
+    // refused.
+    let key = first.published[0].2.clone();
+    let other = first.published[1].2.clone();
+    for (block, key) in [(10, key.clone()), (11, other.clone()), (10, key.clone()), (12, key.clone())] {
+        let digest = key.digest;
+        assert_eq!(
+            take(&mut m, Input::Learned { group: 0, block, key }),
+            vec![Output::Learned { group: 0, block, digest }]
+        );
+    }
+    assert!(refused(&take(&mut m, Input::Learned { group: 0, block: 12, key: other })));
 }
 
 #[test]

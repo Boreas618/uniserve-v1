@@ -15,7 +15,7 @@ use engine::batch::cache::ContextPolicy;
 use engine::scheduler::Message;
 use proto::request::{Event, FinishReason, GenerationRequest, MigrationCause, RequestId};
 use storage::Key;
-use storage::runtime::{OwnerId, Request};
+use storage::runtime::{Completion, OwnerId, Request};
 
 use crate::harness::{A, BLOCK, Deployment, Harness, prompt, row_positions, token};
 
@@ -135,8 +135,8 @@ fn an_admission_pins_its_hit_within_the_reuse_limit_and_its_prefill_starts_there
     assert_eq!(keys.len(), 3);
 
     // The same prompt: its reuse limit is 8, two blocks of the three cached. Its admission pins
-    // them; its prefill computes the third, which its commit maps to the block the group already
-    // holds under that key.
+    // them; its prefill computes the third, which its commit keeps as its own: the group already
+    // holds a block under that key.
     let mut same = token(2, 12, 1);
     same.prompt_token_ids = prompt(1, 12);
     let skip = (harness.batches().len(), harness.taken().len());
@@ -150,16 +150,10 @@ fn an_admission_pins_its_hit_within_the_reuse_limit_and_its_prefill_starts_there
             keys: pinned,
             ..
         },
-        Request::Pin {
-            at: 2,
-            keys: computed,
-            ..
-        },
     ] = &pinned[..]
     else {
         panic!("{pinned:?}");
     };
-    assert_eq!(computed, &keys[2..]);
     assert!(harness.finished_with(same, FinishReason::MaxTokens));
     assert_eq!((*class, *at, &pinned[..]), (0, 0, &keys[..2]));
     assert_eq!(first_written(&harness, same, skip.0), 8);
@@ -187,11 +181,12 @@ fn an_admission_pins_its_hit_within_the_reuse_limit_and_its_prefill_starts_there
     assert_eq!(cached(&harness, longer), 12);
 }
 
-/// A request that computes a block its group already holds under the same key gives up its own
-/// pages there for that block and runs on: it decodes to its budget on the shared block (SD §4.4
-/// "Commit": a commit's mapped blocks release the request's own pages, then pin the group's).
+/// A request that computes a block its group already holds under the same key keeps its own
+/// copy and runs on: its commit hands the block to the pool under that key, which keeps the
+/// group's block (`Duplicate`), and the request decodes to its budget over its own pages, pinning
+/// nothing for the block (SD §4.4 "Commit").
 #[test]
-fn a_request_whose_computed_block_the_group_holds_runs_on_over_that_block() {
+fn a_request_whose_computed_block_the_group_holds_runs_on_over_its_own_copy() {
     let mut harness = Deployment::tokens().build();
     let first = served(&mut harness, token(1, 12, 1));
     let keys = committed(&harness, first);
@@ -202,15 +197,25 @@ fn a_request_whose_computed_block_the_group_holds_runs_on_over_that_block() {
     same.prompt_token_ids = prompt(1, 12);
     let skip = harness.taken().len();
     let same = harness.submit(same);
+    harness.run_until(10, |harness| harness.owner(same, A).is_some());
+    let owner = harness.owner(same, A).unwrap();
     harness.settle(100);
 
     let pinned = pins(&harness, skip);
     assert!(
-        pinned
+        !pinned
             .iter()
-            .any(|pin| matches!(pin, Request::Pin { at: 2, keys: of, .. } if of[..] == keys[2..])),
+            .any(|pin| matches!(pin, Request::Pin { at: 2, .. })),
         "{pinned:?}"
     );
+    let kept = harness.responses().into_iter().any(|response| {
+        matches!(
+            response,
+            (Request::Commit { owner: of, at: 2, key, .. }, Completion::Duplicate)
+                if of == owner && key == keys[2]
+        )
+    });
+    assert!(kept, "the computed block is committed under the group's key and kept as a duplicate");
     assert!(
         harness.finished_with(same, FinishReason::MaxTokens),
         "{:?}",

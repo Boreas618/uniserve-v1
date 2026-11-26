@@ -316,9 +316,9 @@ impl Contexts {
 
     /// Checks the executable part of the invariant against the current state: the shape of
     /// every request, C2 (Retained), C5 (a held shared block is one its group knows), C6
-    /// (Placement), C9 (Reserved), C12 (Released), C13 (Filled), C14 (Windowed), the chain of
-    /// every step that ran, and the uniqueness of the identities the buffer pool named. The
-    /// ghost parts (contents and `ever`) are Verus's to prove.
+    /// (Placement), C9 (Reserved), C12 (Released), C13 (Filled) but for its published key,
+    /// C14 (Windowed), the chain of every step that ran, and the uniqueness of the identities the
+    /// buffer pool named. The ghost parts (contents, `ever` and `pubs`) are Verus's to prove.
     ///
     /// # Errors
     ///
@@ -435,10 +435,14 @@ impl Contexts {
                                     "request {r} ({c}, {k}) private past its reservation (C12)"
                                 ));
                             }
-                            // A request that writes nothing keeps the blocks it fills.
-                            if !req.no_write && (k + 1) * b <= req.n {
+                            // A private block within the committed positions (a duplicate a
+                            // commit kept, or a block of a request that writes nothing) is one
+                            // the window still reads (C13, C14). That a duplicate's key is
+                            // published is the ghost part (`pubs`), Verus's to prove.
+                            let w = decl.window;
+                            if (k + 1) * b <= req.n && w > 0 && (k + 1) * b + w <= req.n {
                                 return Err(format!(
-                                    "request {r} ({c}, {k}) private and filled (C13)"
+                                    "request {r} ({c}, {k}) private and passed by its window (C13)"
                                 ));
                             }
                         }

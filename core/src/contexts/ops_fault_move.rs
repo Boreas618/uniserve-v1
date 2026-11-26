@@ -49,7 +49,7 @@ spec fn req_body(s: Contexts, req: Request) -> bool {
                 Cell::Empty => true,
                 Cell::Own => s.decls@[c].kind == Kind::Append
                     && k * b < spec_upper_c(req, s.decls@[c].ahead as nat)
-                    && spec_filled_own(req, b, s.decls@[c].window as int, k),
+                    && spec_filled_cell(s, req, c, k),
                 Cell::Shared(d) => s.has(req.group as int, d)
                     && (s.decls@[c].kind == Kind::Append ==> {
                         &&& (k + 1) * b <= req.n as int
@@ -394,6 +394,7 @@ spec fn fault_post(pre: Contexts, post: Contexts, group: usize) -> bool {
     &&& spec_same_config(pre, post)
     &&& post.ver == pre.ver
     &&& post.ever@ == pre.ever@
+    &&& post.pubs@ == pre.pubs@
     &&& spec_shared_same(pre, post)
     &&& post.reqs@.len() == pre.reqs@.len()
     &&& forall|r: int| 0 <= r < pre.reqs@.len() ==> fault_req(pre, #[trigger] pre.reqs@[r], post.reqs@[r], group)
@@ -412,6 +413,7 @@ spec fn fault_frame(pre: Contexts, cur: Contexts) -> bool {
     &&& cur.tier == pre.tier
     &&& cur.ver == pre.ver
     &&& cur.ever@ == pre.ever@
+    &&& cur.pubs@ == pre.pubs@
     &&& cur.outputs == pre.outputs
     &&& cur.reqs@.len() == pre.reqs@.len()
 }
@@ -500,6 +502,7 @@ proof fn lemma_shared_same_inv(pre: Contexts, post: Contexts)
         pre.shared_inv(),
         post.block_size == pre.block_size,
         post.ever@ == pre.ever@,
+        post.pubs@ == pre.pubs@,
         forall|g: int, d: Key| #[trigger] post.has(g, d) == pre.has(g, d),
         forall|g: int, d: Key| post.has(g, d) ==> #[trigger] post.entry(g, d) == pre.entry(g, d),
     ensures
@@ -608,6 +611,7 @@ proof fn lemma_fault_kept(pre: Contexts, post: Contexts, r: int)
         pre.state_wf(),
         spec_same_config(pre, post),
         post.ver == pre.ver,
+        post.pubs@ == pre.pubs@,
         forall|g: int, d: Key| #[trigger] post.has(g, d) == pre.has(g, d),
         0 <= r < pre.reqs@.len(),
         r < post.reqs@.len(),
@@ -672,6 +676,16 @@ proof fn lemma_fault_kept(pre: Contexts, post: Contexts, r: int)
                 assert(q.pval@[c][k][j] == if k * b + j >= n { None } else { p.pval@[c][k][j] });
             };
         }
+    };
+    // C13: a private block the fault keeps is one the request held, at the same committed
+    // positions and record.
+    assert forall|c: int, k: int| 0 <= c < nc && 0 <= k < ni && #[trigger] q.tab@[c]@[k] == Cell::Own implies
+        spec_filled_cell(post, q, c, k)
+    by {
+        assert(q.tab@[c]@[k] == fault_cell(pre, p, c, k));
+        assert(p.tab@[c]@[k] == Cell::Own);
+        assert(spec_filled_cell(pre, p, c, k));
+        assert(spec_own_digest(pre, p, c, k) == spec_own_digest(post, q, c, k));
     };
     assert(req_body(post, q));
 
@@ -883,6 +897,7 @@ spec fn move_copied(pre: Contexts, cur: Contexts, r: int, g2: int, c: int, k: in
     &&& cur.tier == pre.tier
     &&& cur.ver == pre.ver
     &&& cur.ever@ == pre.ever@
+    &&& cur.pubs@ == pre.pubs@
     &&& cur.outputs == pre.outputs
     &&& cur.reqs@ == pre.reqs@
     &&& cur.shared@.len() == pre.shared@.len()
@@ -988,6 +1003,7 @@ proof fn lemma_move_spec(pre: Contexts, cur: Contexts, post: Contexts, request: 
         post.tier == cur.tier,
         post.ver == cur.ver,
         post.ever@ == cur.ever@,
+        post.pubs@ == cur.pubs@,
         post.shared@ == cur.shared@,
         post.reqs@.len() == cur.reqs@.len(),
         forall|rr: int| 0 <= rr < cur.reqs@.len() && rr != request as int ==>
