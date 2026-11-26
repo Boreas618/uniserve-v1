@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from evoserve_testing import assets, media, packages
+from evoserve_testing import assets, client, media, packages
 from evoserve_testing.deployments import Deployments
 from evoserve_testing.packages import merged
 
@@ -133,3 +133,63 @@ def test_every_admitted_duration_and_prompt_length_replays(
                 isolated.content,
                 tolerance=media.BF16_COMPOSITION,
             )
+
+
+@pytest.mark.gpus(1)
+def test_a_clip_shorter_than_the_longest_admitted_is_served(
+    deployments: Deployments, repository: Path
+) -> None:
+    """A deployment admitting 10-second clips serves the shortest one.
+
+    A clip's length sets the denoiser's sequence extents, for which kernels
+    are compiled (the sparse attention's tile selection compiles one module
+    per power-of-two of its key tiles), and serving compiles nothing: the
+    start's profile computes every admitted length, so a 4-second clip, far
+    below the longest, is served with the modules it needs.
+    """
+    layout = client.layout(
+        [
+            {
+                "id": "model",
+                "ranks": ["cuda:0"],
+                "queue_depth": 2,
+                "blocks": {
+                    "transformer": {},
+                    "text_encoder": {},
+                    "video_decoder": {"distribution": "temporal_units"},
+                    "audio_decoder": {"distribution": "temporal_units"},
+                },
+            }
+        ]
+    )
+    shortest = FRAME_COUNTS[0]
+    with (
+        deployments.serve(
+            merged(
+                {
+                    "model": assets.CHECKPOINTS["fasth3"].model,
+                    "served_model_name": "FastH3",
+                    "max_running_requests": 1,
+                    "max_model_len": 1024,
+                    # One GPU holds the weights and a 10-second clip's calls only beside a
+                    # larger share of its memory than the default.
+                    "mem_fraction_static": 0.9,
+                    "video_config": {
+                        "max_seconds": 10,
+                        "sizes": [SIZE],
+                        "text_capacities": TEXT_CAPACITIES,
+                    },
+                },
+                layout,
+            ),
+            **packages.minimax_h3(repository),
+        ) as server,
+        media.api(server) as api,
+    ):
+        request = media.t2va_request(
+            "FastH3", "A heron lands on a misty pond.", shortest, 41, size=SIZE
+        )
+        response = api.post("/v1/videos/sync", json=request)
+        media.assert_generated(
+            response, size=SIZE, frames=shortest, media_format=media.MINIMAX_H3
+        )
