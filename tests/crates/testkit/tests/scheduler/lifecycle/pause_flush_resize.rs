@@ -575,3 +575,50 @@ fn a_drain_responds_to_the_bounds_it_ends() {
     let _drained = harness.drain(Instant::now() + Duration::from_secs(600));
     assert_eq!(replied.try_recv(), Ok(Bounded::Ended(256)));
 }
+
+/// A bound evicts the cached blocks no request holds as it begins, while a running request still
+/// holds pages past it: within the bound those blocks may hold the only room the request can grow
+/// into, and a request that cannot grow never lets its pages past the bound go. The request then
+/// runs to its end and the bound is reached.
+#[test]
+fn a_bound_evicts_the_unheld_cached_blocks_as_it_begins() {
+    let mut harness = Deployment::tokens().build();
+    let mut cached = Vec::new();
+    for id in 1..=3 {
+        let ended = harness.submit(token(id, 64, 1));
+        harness.run_until(10, |harness| harness.owner(ended, A).is_some());
+        let owner = harness.owner(ended, A).unwrap();
+        harness.settle(200);
+        cached.extend(harness.committed(owner));
+    }
+    let running = harness.submit(token(9, 40, 40));
+    harness.run_until(30, |harness| harness.tokens(running).len() >= 2);
+    let units = last_unit(&placed(&mut harness, 0));
+
+    let before = evicted(&harness).len();
+    let replied = bound(
+        &mut harness,
+        units,
+        Instant::now() + Duration::from_secs(600),
+    );
+    harness.run(3);
+    let gone: Vec<Key> = evicted(&harness).into_iter().skip(before).collect();
+    for key in &cached {
+        assert!(
+            gone.contains(key),
+            "{key:?} was not evicted as the bound began"
+        );
+    }
+    assert!(
+        harness.terminal(running).is_none(),
+        "the request still runs"
+    );
+
+    harness.settle(400);
+    assert!(harness.finished_with(running, FinishReason::MaxTokens));
+    harness.run_until(50, |_| !replied.is_empty());
+    match replied.try_recv().unwrap() {
+        Bounded::Reached(reached) => assert!(reached <= units, "{reached} > {units}"),
+        other => panic!("{other:?}"),
+    }
+}
