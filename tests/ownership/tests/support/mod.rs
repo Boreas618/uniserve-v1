@@ -456,6 +456,8 @@ pub fn arrive(
         skip_reading_prefix_cache: false,
         no_write: false,
         import: None,
+        // A fresh arrival: it continues no request another engine generated for.
+        continues: false,
     }));
     settled(machine)
 }
