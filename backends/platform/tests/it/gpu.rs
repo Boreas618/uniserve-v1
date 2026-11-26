@@ -164,6 +164,63 @@ fn during_call_batches_read_host_sources_before_returning() {
     assert_eq!(read(&readback), (0..64).collect::<Vec<u8>>());
 }
 
+/// A batch read during the call takes rows of a pageable host buffer as the block tables write
+/// theirs (whole rows of tens of kilobytes, scattered over a table), and the buffer is freed,
+/// its pages unmapped, before the stream reaches the copies: what the device copies is still
+/// what the rows held when `submit` returned, and the device reads no host page after it.
+#[test]
+#[ignore = "requires a CUDA device"]
+fn during_call_batches_copy_rows_of_a_freed_pageable_buffer() {
+    const ROW: usize = 61_680;
+    // 640 rows, 39.5 MB: above glibc's largest mmap threshold, so every round's buffer is a
+    // mapping of its own, which dropping it unmaps.
+    const ROWS: usize = 640;
+    const ROUNDS: usize = 64;
+
+    let _driver = exclusive_driver();
+    let stream = Stream::new(DEVICE).unwrap();
+    let device = DeviceAllocation::linear(DEVICE, ROW * ROWS).unwrap();
+    let readback = PinnedBuffer::new(DEVICE, ROW * ROWS).unwrap();
+
+    let mut expected = vec![0_u8; ROW * ROWS];
+    for round in 0..ROUNDS {
+        let source: Vec<u8> = (0..ROW * ROWS)
+            .map(|byte| (byte / ROW + round * 7 + byte) as u8)
+            .collect();
+        // Every fifteenth row from a different start each round, as a step touches the rows of
+        // the requests it placed pages for: 43 rows, 2.6 MB, which the driver stages while the
+        // stream is held (a payload of 13 MB waits for the stream instead).
+        let rows: Vec<usize> = (round % 15..ROWS).step_by(15).collect();
+
+        let release = block(&stream);
+        let mut batch = CopyBatch::new(SourceOrder::DuringCall);
+        for &row in &rows {
+            batch.push(
+                device.address() + (row * ROW) as u64,
+                source[row * ROW..].as_ptr() as u64,
+                ROW,
+            );
+            expected[row * ROW..(row + 1) * ROW].copy_from_slice(&source[row * ROW..][..ROW]);
+        }
+        // SAFETY: the device range outlives the synchronization below; the pageable source is
+        // read before submit returns, so it may be freed right after.
+        unsafe { batch.submit(&stream).unwrap() };
+        drop(source);
+        release.send(()).unwrap();
+        stream.synchronize().unwrap();
+    }
+
+    let mut back = CopyBatch::new(SourceOrder::Stream);
+    back.push(readback.address(), device.address(), ROW * ROWS);
+    // SAFETY: both ranges outlive the synchronization below.
+    unsafe { back.submit(&stream).unwrap() };
+    stream.synchronize().unwrap();
+    assert!(
+        read(&readback) == expected,
+        "the copied rows differ from the rows submitted"
+    );
+}
+
 /// One stream tells another that work is done by writing a 32-bit flag the
 /// other waits on, and nothing on the host polls or synchronizes in between: the
 /// reading stream's copy observes the fill only because the wait held it until
