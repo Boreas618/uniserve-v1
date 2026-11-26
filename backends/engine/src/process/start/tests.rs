@@ -589,7 +589,10 @@ queue_depth = 2
 /// A model whose contexts are no attention layer's keys and values (MiniMax-H3: its prompt's
 /// features and conditioning keyed by content, its video and audio latents overwritten) starts:
 /// its rank's arena holds the classes of its overwritten contexts alone, one checkpoint a
-/// position since no appended class sets a block size, and its group states no token phase.
+/// position since no appended class sets a block size, and its group states no token phase. The
+/// rank places that arena's units at its Storage Server as a token model's rank places its own:
+/// a successor epoch of the layout finds the region holding every unit past those it reserves,
+/// over the segments the start's rank created.
 #[test]
 #[ignore = "reads the headers of a released FastH3 checkpoint, which the repository does not hold"]
 fn a_meta_start_of_a_model_of_overwritten_contexts_lays_out_their_classes_alone() {
@@ -617,6 +620,38 @@ fn a_meta_start_of_a_model_of_overwritten_contexts_lays_out_their_classes_alone(
             Some(storage::runtime::Context::Appended { .. })
         )));
     }
+
+    let (open, opened) = {
+        let head = service::lock(engine.head.as_ref().unwrap());
+        let (open, opened) = head.session().unwrap();
+        (open.clone(), opened.clone())
+    };
+    let regions = kv_regions(&open);
+    assert_eq!(regions.len(), 1, "the overwritten classes' one arena");
+    let arena = regions[0];
+
+    open_admission(&engine);
+    let mut successor = launch.clone();
+    successor.epoch = 2;
+    let next_open = layout(&successor, &loaded(&successor)).unwrap();
+    let mut next =
+        StorageClient::connect_head(&server.socket, DEPLOYMENT, 2, 2, server.claim(2)).unwrap();
+    let _pairs = next.open(next_open).unwrap();
+    let (_, next_opened) = next.session().unwrap();
+    let limit = open.regions[arena].limit;
+    assert_eq!(
+        next_opened.regions[arena],
+        (
+            opened.regions[arena].0,
+            limit - open.regions[arena].reserved
+        )
+    );
+    let units: u32 = next_opened.segments[arena]
+        .iter()
+        .map(|(_, _, units)| units)
+        .sum();
+    assert_eq!(units, limit);
+    next.close().unwrap();
     close(engine);
 }
 
