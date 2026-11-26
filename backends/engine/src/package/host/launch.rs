@@ -29,6 +29,7 @@ use registry::{
 use service::lock;
 use tensor::{DType, Device, Shape, Tensor};
 
+use super::super::compute::Issue;
 use super::files::{holds, host_tensor, read_bytes_of};
 use super::{
     FIELD, Overwritten, PAGES, PlaneSnapshot, Slot, StoredRead, TensorHost, adopt_slot, code,
@@ -1234,6 +1235,39 @@ impl TensorHost {
         grid: [u64; 3],
         arguments: &[Argument],
     ) -> Result<(), String> {
+        self.issue_module(handles, module, grid, arguments, Issue::Launch)
+            .map(|_| ())
+    }
+
+    /// Starts `module` beside the forward (`compute::start`): the value names it to
+    /// [`TensorHost::finish`].
+    fn start_module(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        module: u32,
+        grid: [u64; 3],
+        arguments: &[Argument],
+    ) -> Result<u32, String> {
+        let started = self.issue_module(handles, module, grid, arguments, Issue::Start)?;
+        u32::try_from(started).map_err(|_| format!("started launch {started} has no handle"))
+    }
+
+    /// Orders the forward after the launch [`TensorHost::start_module`] named `started`.
+    fn finish(&self, started: u32) -> Result<(), String> {
+        ops::compute::finish(started as usize)
+            .map_err(|error| format!("finishing a started launch: {error}"))
+    }
+
+    /// Issues `module` over `grid` with `arguments` as `issue` states, each tensor handle
+    /// resolved to the tensor it names; a started launch's value, zero for a launch.
+    fn issue_module(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        module: u32,
+        grid: [u64; 3],
+        arguments: &[Argument],
+        issue: Issue,
+    ) -> Result<usize, String> {
         self.launched += 1;
         let held = handles
             .check(module, Objects::MODULE_INTERFACE, Access::Read)
@@ -1247,7 +1281,7 @@ impl TensorHost {
             Ok(None) => Some(ops::meta()),
             Err(_) => None,
         };
-        super::super::compute::launch(&held, grid, arguments, |handle, written| {
+        super::super::compute::launch(&held, grid, arguments, issue, |handle, written| {
             let tensor = if written {
                 self.storage(handles, handle)?
             } else {
@@ -1973,6 +2007,10 @@ impl InterfaceBackend for DeviceBackend {
                 let (shapes, seed): (Vec<Vec<u64>>, u64) = evoserve::abi::decode(input)?;
                 reply(host.tensor_normal(handles, &shapes, seed))
             }
+            13 => {
+                let (started,): (u32,) = evoserve::abi::decode(input)?;
+                reply(host.finish(started))
+            }
             other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }
@@ -2032,6 +2070,13 @@ impl InterfaceBackend for ModuleBackend {
                     &arguments,
                 )))
             }
+            2 => {
+                let (grid, arguments): ([u64; 3], Vec<Argument>) =
+                    evoserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                check_operator_arguments(handles, &arguments)?;
+                let mut host = lock(&self.0);
+                Ok(reply(host.start_module(handles, handle, grid, &arguments)))
+            }
             _ => Ok(self.call(handles, handle, method, input)),
         }
     }
@@ -2053,6 +2098,10 @@ impl InterfaceBackend for ModuleBackend {
                 let (axis, grid, arguments): (u32, [u64; 3], Vec<Argument>) =
                     evoserve::abi::decode(input)?;
                 reply(host.launch_along(handles, (handle, axis), grid, &arguments))
+            }
+            2 => {
+                let (grid, arguments): ([u64; 3], Vec<Argument>) = evoserve::abi::decode(input)?;
+                reply(host.start_module(handles, handle, grid, &arguments))
             }
             other => Err(evoserve::interface::unknown(self.interface(), other)),
         }

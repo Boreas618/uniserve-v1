@@ -858,10 +858,11 @@ impl Worker {
             }
         }
 
-        // The streams an update makes beside serving (the graphs of its instances and their
-        // groups' side streams) are taken from streams made here, before serving, and each is
-        // kept for reuse when its graphs are released (`platform::Stream::reserve`), so no
-        // thread of the worker waits for the driver to make one beside serving.
+        // The streams an update makes beside serving (the graphs of its instances, their groups'
+        // side streams and the branches their started launches run on) are taken from streams
+        // made here, before serving, and each is kept for reuse when its graphs are released
+        // (`platform::Stream::reserve`), so no thread of the worker waits for the driver to make
+        // one beside serving.
         if let Some(device) = device {
             platform::Stream::reserve(device, 0, STREAMS_RESERVED * runners.len()).map_err(
                 |error| Error::transport_source("reserving the update's streams", error),
@@ -869,6 +870,10 @@ impl Worker {
             ops::Group::reserve_side_streams(device, STREAMS_RESERVED * groups.len()).map_err(
                 |error| Error::transport_source("reserving the update's streams", error),
             )?;
+            ops::Context::reserve_branch_streams(device, STREAMS_RESERVED * runners.len())
+                .map_err(|error| {
+                    Error::transport_source("reserving the update's streams", error)
+                })?;
         }
 
         let readiness = Arc::new(Readiness::default());

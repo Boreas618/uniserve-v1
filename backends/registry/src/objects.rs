@@ -366,15 +366,16 @@ pub fn tensor_extra_borrows(
     }
 }
 
-/// Computes the tensor handle borrows for `ModuleObject::launch(grid, arguments)`.
+/// Computes the tensor handle borrows for `ModuleObject::launch(grid, arguments)` and its kin.
 pub fn module_extra_borrows(
     _handle: Handle,
     method: u32,
     input: &[u8],
 ) -> std::result::Result<HandleBorrows, Fault> {
-    // `launch` (0) takes `(grid, arguments)`, `launch_along` (1) `(axis, grid, arguments)`.
+    // `launch` (0) and `start` (2) take `(grid, arguments)`, `launch_along` (1)
+    // `(axis, grid, arguments)`.
     let arguments: Vec<Argument> = match method {
-        0 => {
+        0 | 2 => {
             let (_grid, arguments): ([u64; 3], Vec<Argument>) =
                 evoserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
             arguments
