@@ -28,6 +28,7 @@ mod allocator;
 pub(crate) mod cost;
 mod entry;
 mod group;
+mod media;
 mod package;
 mod probes;
 mod queue;
