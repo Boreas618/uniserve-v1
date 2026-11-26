@@ -140,6 +140,9 @@ pub trait DeviceObject: Send {
     /// width]` U32, the oldest id first, lent read-only. The base keeps each request's ids for
     /// the history the model's forward over extents declares (`Model::state`'s trace).
     fn token_history(&mut self, width: u32, fill: u32) -> Result<u32>;
+    /// A host tensor of `shape` F32 holding the normal draws of the generator seeded with
+    /// `seed` (`noise::Mt19937::normal`, PyTorch's CPU generator), drawn by the base.
+    fn tensor_normal(&mut self, shape: &[u64], seed: u64) -> Result<u32>;
 }
 
 /// A compiled kernel module (`compute::module`), launched over tensor handles.

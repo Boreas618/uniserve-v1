@@ -49,7 +49,6 @@ mod splice;
 mod text;
 mod vae;
 
-use layers::nn::Mt19937;
 use layers::ops::{
     AddNoise, AddNoiseArgs, EulerStep, EulerStepArgs, ScaleNoise, ScaleNoiseArgs, made,
 };
@@ -339,9 +338,8 @@ impl MinimaxH3 {
             let (_, lent) = context.split();
             let mut latent = latent_view(lent, extents)?;
             let shape = latent.shape();
-            let draws = Mt19937::new(seed).normal(shape.iter().product())?;
-
-            let drawn = Tensor::host(&draws, &shape)?.to_device(&latent)?;
+            // The base draws the request's noise natively: millions of draws a clip.
+            let drawn = Tensor::normal(&shape, seed)?.to_device(&latent)?;
             latent.slice_set(&drawn, 0, 0)?;
         }
         Ok(Outputs::default())
@@ -432,15 +430,12 @@ impl MinimaxH3 {
         };
         let span = (layout.video.frames as usize + visual).max(frames);
         let cells = height * width;
-        let drawn = Mt19937::new(seed).normal(channels * span * cells)?;
-
         // Each channel's leading `frames` latent frames of its `span`.
-        let kept: Vec<f32> = drawn
-            .chunks_exact(span * cells)
-            .flat_map(|channel| &channel[..frames * cells])
-            .copied()
-            .collect();
-        let kept = Tensor::host(&kept, &[channels, frames, height, width])?.to_device(&draw)?;
+        let kept = Tensor::normal(&[channels, span * cells], seed)?
+            .to_device(&draw)?
+            .narrow(1, 0, frames * cells)?
+            .contiguous()?
+            .reshape(&[channels, frames, height, width])?;
         draw.slice_set(&kept, 0, 0)?;
         Ok(Outputs::default())
     }

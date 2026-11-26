@@ -7,7 +7,6 @@ mod hyper;
 mod layers;
 mod moe;
 mod ngram;
-mod noise;
 mod quantized;
 pub mod ulysses;
 
@@ -18,5 +17,4 @@ pub use hyper::*;
 pub use layers::*;
 pub use moe::*;
 pub use ngram::*;
-pub use noise::Mt19937;
 pub use quantized::{Input, Share, Weight};
