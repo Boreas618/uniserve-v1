@@ -165,9 +165,22 @@
 //! ([`Runner::reshaped_capturer`]), while the serving shape serves. The switch exchanges the two
 //! whole at a batch boundary ([`Runner::switch_shape`]), the serving one kept until the commit
 //! ([`Runner::commit_shape`]) and served again after a rollback ([`Runner::rollback_shape`]).
-//! The request slots' state, the cache and the recurrent state's views of it, the scratch page
+//! The request slots' state, the cache and the recurrent state's pages, the scratch page
 //! set, the page work and the expert union are the runner's whatever shape serves; a step lands
-//! with the candidates of the shape that launched it. A slot's future holds as many tokens as the
+//! with the candidates of the shape that launched it.
+//!
+//! A model that keeps a recurrent state also steps through the arena's step pages: the token
+//! pages a strided step keeps the state after each of its tokens in, and the scratch state pages
+//! of a paired forward, which the arena lays out at its open for the shape the epoch starts with.
+//! Each shape holds what its forwards address them through ([`State`]). A shape that steps
+//! through more of them (a generation that starts speculating, or speculates over more drafts)
+//! holds step pages of its own past the arena's (`KvCacheMemory::shape_pages`): mapped when the
+//! shape is prepared and counted in its room, and freed once the last forward of the shape is
+//! dropped, after its graphs, whether a commit replaces the shape or a rollback discards it. They
+//! live in this process alone: an epoch that starts with such a shape lays its step pages out for
+//! it at its open.
+//!
+//! A slot's future holds as many tokens as the
 //! widest stride of the shape it was made for. A shape of a wider stride (a generation that starts
 //! speculating, or speculates over more drafts) holds a future of its own, made beside the
 //! serving one while that serves ([`Slots::with_width`]); the switch hands each slot's next token
@@ -367,6 +380,10 @@ pub(crate) struct State {
     /// The device storage `bytes`, `tokens` and the scratch rows' pages lie in; `None` for a
     /// runner that holds no device.
     pub(crate) constants: Option<Arc<crate::memory::allocation::Storage>>,
+    /// The step pages `tokens` and `scratch` lie in when the shape holds its own, past the
+    /// arena's (`KvCacheMemory::shape_pages`); `None` for the arena's. Every clone holds them,
+    /// so they are freed once no forward of the shape is left.
+    pub(crate) pages: Option<crate::memory::pool::ShapePages>,
 }
 
 /// The runner of a causal language model (module documentation).
@@ -386,9 +403,13 @@ pub struct StepRunner {
     /// The model's appended contexts, as the arena lends them, in class order: each one's page
     /// tables `[layers, slots + 1, width]` with their writable bits.
     cache: Vec<Blocks>,
-    /// What the arena lends a model that keeps a recurrent state: what every shape's forwards
-    /// address the rows' pages in.
+    /// What the arena lends a model that keeps a recurrent state: what the serving shape's
+    /// forwards address the rows' pages in.
     state: Option<State>,
+    /// The rank's arena, which a shape that steps through more step pages than it laid out takes
+    /// its own from (`StepRunner::shape_state`); `None` for a runner built over an arena it does
+    /// not share ([`StepRunner::over`]).
+    arena: Option<Arc<Mutex<crate::memory::pool::KvCacheMemory>>>,
     /// What issues a batch's page work; `None` for a runner that serves no batch with any.
     page_work: Option<PageWorkHook>,
     /// The scratch pages of paired forwards, context for context as `cache`; empty for a runner
@@ -543,6 +564,11 @@ struct Form {
     buckets: Buckets,
     policy: Arc<Mutex<Policy>>,
     content: Option<ContentState>,
+    /// What the shape's forwards address a recurrent state through, with the step pages the
+    /// shape holds of its own when it steps through more than the arena laid out
+    /// (`StepRunner::shape_state`). Declared after `graphs`, so a shape's graphs are released
+    /// before the pages they were captured over.
+    state: Option<State>,
 }
 
 /// A step the runner launched and has not landed: what its landing reads beside its batch.
@@ -947,6 +973,7 @@ impl StepRunner {
             slots,
             cache,
             state,
+            arena: None,
             page_work: None,
             scratch: Vec::new(),
             paired: Cell::new(false),
@@ -1235,7 +1262,6 @@ impl StepRunner {
         }
         let (mut buckets, layout) = stated(&config, model)?;
         strided_history(model, &layout)?;
-        self.lent_steps(&config)?;
 
         // A member of an expert union captures every bucket at each capacity class, which bound
         // what the member sends a step.
@@ -1291,6 +1317,11 @@ impl StepRunner {
             )));
         }
 
+        // The recurrent state the shape steps through, its own step pages mapped on the device
+        // when it needs more than the arena laid out; last, so nothing after it can refuse the
+        // shape while it holds them.
+        let state = self.shape_state(&config, device)?;
+
         let policy = Policy::new((model.builtins(), model.module().as_ref()), buckets.iter())?;
         Ok(Form {
             model: Arc::clone(model),
@@ -1301,44 +1332,15 @@ impl StepRunner {
             buckets,
             policy: Arc::new(Mutex::new(policy)),
             content,
+            state,
         })
-    }
-
-    /// Checks that the step pages the arena lent the runner's recurrent state hold what a runner
-    /// under `config` steps through: the token pages of its largest strided step and the scratch
-    /// state pages of its largest paired forward (`step_counts`). A runner of a model that keeps
-    /// no recurrent state needs none.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Unsupported`] for a config that steps through more of either than the arena
-    /// lent: a shape that starts speculating, or speculates over more drafts, over an arena laid
-    /// out for fewer.
-    fn lent_steps(&self, config: &StepConfig) -> Result<()> {
-        let Some(state) = &self.state else {
-            return Ok(());
-        };
-        let needed = Self::step_counts(config, true);
-        // `[fields, tokens]` and `[fields, rows]`: the counts are the second extent.
-        let tokens = state.tokens.as_ref().map_or(0, |tokens| tokens.dims()[1]);
-        let rows = state
-            .scratch
-            .as_ref()
-            .map_or(0, |(_, rows, _)| rows.dims()[1]);
-        if needed.tokens as usize > tokens || needed.rows as usize > rows {
-            return Err(Error::Unsupported(format!(
-                "a shape whose steps keep the recurrent state after {} tokens and pair {} rows, \
-                 over an arena whose step pages hold {tokens} tokens and {rows} rows",
-                needed.tokens, needed.rows
-            )));
-        }
-        Ok(())
     }
 
     /// The device bytes `shape` allocates beside its graphs' region: its ban masks when they
     /// are not the serving shape's, its future tokens and their parents when its rows continue
-    /// from more next input tokens than the serving slots hold, and a content staging buffer
-    /// larger than the serving one.
+    /// from more next input tokens than the serving slots hold, a content staging buffer
+    /// larger than the serving one, and the constants of its recurrent state with the step pages
+    /// it holds of its own when it steps through more than the arena laid out.
     fn shape_bytes(&self, shape: &Form) -> Result<u64> {
         let vocabulary = self.model.vocabulary();
         let rows = shape.layout.logits() as u32;
@@ -1360,7 +1362,9 @@ impl StepRunner {
             _ => 0,
         };
 
-        Ok(bans + future + content)
+        let state = shape.state.as_ref().map_or(0, State::bytes);
+
+        Ok(bans + future + content + state)
     }
 
     /// Graphs beside the runner's for an instance of a paired forward: the last of `free`, the
@@ -1394,6 +1398,7 @@ impl StepRunner {
             buckets: self.buckets.clone(),
             policy: Arc::clone(&self.policy),
             content: self.content.clone(),
+            state: self.state.clone(),
         };
 
         // The side computes over the inputs the runner prepared for the pair.
@@ -1413,6 +1418,7 @@ impl StepRunner {
             buckets,
             policy,
             content,
+            state,
         } = shape;
 
         Self {
@@ -1424,7 +1430,8 @@ impl StepRunner {
             layout,
             slots,
             cache: self.cache.clone(),
-            state: self.state.clone(),
+            state,
+            arena: None,
             page_work: None,
             scratch: self.scratch.clone(),
             paired: Cell::new(false),
@@ -1460,6 +1467,7 @@ impl StepRunner {
         std::mem::swap(&mut self.buckets, &mut shape.buckets);
         std::mem::swap(&mut self.policy, &mut shape.policy);
         std::mem::swap(&mut self.content, &mut shape.content);
+        std::mem::swap(&mut self.state, &mut shape.state);
     }
 
     /// The head of input tensor `column`, as `shape`.
@@ -1779,6 +1787,7 @@ impl StepRunner {
             buckets: self.buckets.clone(),
             policy: Arc::new(Mutex::new(policy)),
             content: self.content.clone(),
+            state: self.state.clone(),
         };
 
         Ok(Box::new(self.instance(shape)))

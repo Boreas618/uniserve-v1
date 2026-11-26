@@ -784,6 +784,7 @@ impl Runner for StepRunner {
             buckets: self.buckets.clone(),
             policy: Arc::clone(&self.policy),
             content: self.content.clone(),
+            state: self.state.clone(),
         };
 
         Ok(Box::new(self.instance(shape)))
@@ -802,6 +803,7 @@ impl Runner for StepRunner {
                 buckets: self.buckets.clone(),
                 policy: Arc::clone(&self.policy),
                 content: self.content.clone(),
+                state: self.state.clone(),
             };
             out.push(Box::new(self.instance(shape)) as Box<dyn Forward>);
         }
@@ -898,6 +900,7 @@ impl Runner for StepRunner {
             buckets: prepared.buckets.clone(),
             policy: Arc::clone(&prepared.policy),
             content: prepared.content.clone(),
+            state: prepared.state.clone(),
         };
 
         Ok(Box::new(self.instance(shape)))
@@ -1082,8 +1085,12 @@ impl Runner for StepRunner {
             .prepared
             .as_ref()
             .is_some_and(|(prepared, _)| *prepared == number)
+            && let Some((_, shape)) = self.prepared.take()
         {
-            self.prepared = None;
+            // The prepared shape's graphs, and the step pages they address, are released once
+            // the device passed what they issued: a paired forward of the preparation's.
+            shape.graphs.wait()?;
+            drop(shape);
             return Ok(false);
         }
 
@@ -1431,6 +1438,7 @@ impl Runner for StepRunner {
             buckets: self.buckets.clone(),
             policy: Arc::clone(&self.policy),
             content: detachment.content.clone(),
+            state: self.state.clone(),
         };
         let mut instance = self.instance(shape);
         instance.paired.set(true);

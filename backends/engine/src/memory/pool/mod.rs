@@ -188,6 +188,46 @@ pub(crate) struct Placement {
     pub remote: Option<String>,
 }
 
+/// Step pages a shape of a runner holds of its own ([`KvCacheMemory::shape_pages`]): its token
+/// pages and scratch state pages in a spare segment of the arena, every offset a byte of the
+/// arena. Clones share the storage, which is freed when the last of them drops: every forward
+/// of the shape, and so every graph captured over the pages, holds one.
+#[derive(Clone, Debug)]
+pub(crate) struct ShapePages {
+    pages: StepPages,
+    /// The arena's view through the pages.
+    view: View,
+    layout: Arc<CacheLayout>,
+    spare: Arc<arena::Spare>,
+}
+
+impl ShapePages {
+    /// The arena's view through the pages: what the shape's forwards address every page by.
+    pub(crate) fn view(&self) -> View {
+        self.view
+    }
+
+    /// The bytes of storage the pages take.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.spare.bytes()
+    }
+
+    /// The token pages of a strided step of `tokens` tokens, `[fields, tokens]` byte offsets of
+    /// the arena (`StepPages::token_pages`); `None` when the shape holds fewer.
+    pub(crate) fn token_pages(&self, tokens: u32) -> Option<Vec<i64>> {
+        self.pages.token_pages(&self.layout, tokens)
+    }
+
+    /// The scratch state pages of a paired forward of `rows` rows, as
+    /// [`KvCacheMemory::scratch_state`] states the arena's; `None` when the shape holds fewer.
+    pub(crate) fn scratch_state(&self, rows: u32) -> Option<(View, Vec<i64>, Vec<i64>)> {
+        let relative = self.pages.state_pages(&self.layout, rows, false)?;
+        let absolute = self.pages.state_pages(&self.layout, rows, true)?;
+        let (offset, bytes) = self.pages.state_range();
+        Some((self.view.range(offset, bytes), relative, absolute))
+    }
+}
+
 /// One appended class's per-page state on the device.
 struct PerPage {
     class: u8,
@@ -300,8 +340,11 @@ impl KvCacheMemory {
         config.check()?;
         let step = config.step_pages();
 
+        // Only a model that keeps a recurrent state steps through token pages, which a
+        // generation's shape may need more of than the arena lays out (`Arena::spare`).
+        let spares = !config.layout.fields.is_empty();
         let arena = Arena::open(
-            (config.units, config.unit_bytes, step.bytes()),
+            (config.units, config.unit_bytes, step.bytes(), spares),
             config.segments.as_deref(),
             (device, peers, epoch),
             owner,
@@ -532,6 +575,49 @@ impl KvCacheMemory {
         let absolute = self.step.state_pages(layout, rows, true)?;
         let (offset, bytes) = self.step.state_range();
         Some((self.arena.view().range(offset, bytes), relative, absolute))
+    }
+
+    /// The step pages the arena laid out at its open: what a runner's shapes step through unless
+    /// they hold step pages of their own ([`Self::shape_pages`]).
+    pub(crate) fn step_counts(&self) -> StepCounts {
+        self.config.step
+    }
+
+    /// Step pages of `counts` for a shape of a runner that steps through more of them than the
+    /// arena laid out at its open (a generation that starts speculating, or speculates over more
+    /// drafts, of a model that keeps a recurrent state): the token pages and the scratch state
+    /// pages in a spare segment of the arena's addresses (`Arena::spare`), past every page the
+    /// arena holds and in the same range, which a shape's forwards address through
+    /// [`ShapePages::view`]. The scratch pages of appended contexts stay the arena's. The pages
+    /// are freed when the value drops. Unless `map`, nothing is mapped: the pages of a shape
+    /// measured over meta tensors, laid out where they would lie.
+    ///
+    /// # Errors
+    ///
+    /// The arena's refusal of a spare segment: none reserved or every one held, or storage the
+    /// device does not hold.
+    pub(crate) fn shape_pages(&self, counts: StepCounts, map: bool) -> Result<ShapePages> {
+        let counts = Self::shape_counts(counts);
+        let bytes = StepPages::new(&self.config.layout, counts, 0).bytes();
+        let spare = self.arena.spare(bytes, map)?;
+        let pages = StepPages::new(&self.config.layout, counts, spare.offset());
+        let view = self.arena.view_through(spare.offset() + spare.bytes());
+
+        Ok(ShapePages {
+            pages,
+            view,
+            layout: Arc::clone(&self.config.layout),
+            spare: Arc::new(spare),
+        })
+    }
+
+    /// The step pages of `counts` a shape holds of its own: its token pages and scratch state
+    /// pages, without scratch pages of appended contexts, which stay the arena's.
+    fn shape_counts(counts: StepCounts) -> StepCounts {
+        StepCounts {
+            scratch: 0,
+            ..counts
+        }
     }
 
     /// The scratch pages a paired forward's rows take of each appended class.
@@ -1236,4 +1322,108 @@ fn per_page(
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use tensor::DType;
+
+    use super::{KvCacheMemory, StepCounts, meta_arena};
+    use crate::memory::context::{ContextLayout, StateField};
+
+    /// The arena of a model that keeps a recurrent state of two layers of one field each, laid
+    /// out for strided steps of `tokens` tokens and paired forwards of `rows` rows.
+    fn arena((tokens, rows): (u32, u32)) -> KvCacheMemory {
+        let field = StateField {
+            name: "conv".to_owned(),
+            dtype: DType::BF16,
+            dims: vec![2, 128],
+        };
+        let state = ContextLayout::overwritten("state", 0, vec![vec![field]; 2]);
+        let step = StepCounts {
+            tokens,
+            scratch: 0,
+            rows,
+        };
+        meta_arena(&[state], (64, DType::BF16), (4, 2), step).unwrap()
+    }
+
+    /// Step pages a shape holds of its own lie past every byte of the arena, inside the view its
+    /// forwards address them through, one page per field and token or row, none overlapping
+    /// another; the arena's own step pages keep the counts it was laid out for.
+    #[test]
+    fn a_shape_s_own_step_pages_lie_past_the_arena_in_the_view_it_addresses() {
+        let cache = arena((4, 2));
+        let (tokens, rows) = (16, 8);
+        let pages = cache
+            .shape_pages(
+                StepCounts {
+                    tokens,
+                    scratch: 0,
+                    rows,
+                },
+                false,
+            )
+            .unwrap();
+
+        let fields: Vec<u64> = cache
+            .layout()
+            .fields
+            .iter()
+            .map(|page| page.bytes)
+            .collect();
+        assert_eq!(fields.len(), 2);
+        let arena_end = cache.view().bytes();
+        let view = pages.view();
+        assert!(view.bytes() > arena_end);
+        assert!(pages.bytes() > 0);
+
+        // Every page as `(first byte, bytes)` of the arena: the token pages field by field, then
+        // the scratch state pages.
+        let token_pages = pages.token_pages(tokens).unwrap();
+        assert_eq!(token_pages.len(), fields.len() * tokens as usize);
+        let (scratch_view, relative, absolute) = pages.scratch_state(rows).unwrap();
+        assert_eq!(absolute.len(), fields.len() * rows as usize);
+        let mut held: Vec<(u64, u64)> = Vec::new();
+        for (field, bytes) in fields.iter().enumerate() {
+            let at = field * tokens as usize;
+            for offset in &token_pages[at..at + tokens as usize] {
+                held.push((*offset as u64, *bytes));
+            }
+            let at = field * rows as usize;
+            for (from_view, from_arena) in relative[at..at + rows as usize]
+                .iter()
+                .zip(&absolute[at..at + rows as usize])
+            {
+                // A scratch state page's offset in its view is its offset in the arena less the
+                // view's first byte.
+                assert_eq!(
+                    scratch_view.offset() + *from_view as u64,
+                    *from_arena as u64
+                );
+                held.push((*from_arena as u64, *bytes));
+            }
+        }
+        held.sort_unstable();
+        for (first, bytes) in &held {
+            assert!(
+                *first >= arena_end,
+                "a page at {first} within the arena's bytes"
+            );
+            assert!(
+                first + bytes <= view.bytes(),
+                "a page at {first} past the view"
+            );
+        }
+        for pair in held.windows(2) {
+            assert!(pair[0].0 + pair[0].1 <= pair[1].0, "{pair:?} overlap");
+        }
+
+        // The shape's pages hold its counts and no more; the arena's hold what it laid out.
+        assert!(pages.token_pages(tokens + 1).is_none());
+        assert!(pages.scratch_state(rows + 1).is_none());
+        assert!(cache.token_pages(4).is_some());
+        assert!(cache.token_pages(tokens).is_none());
+        assert_eq!(cache.step_counts().tokens, 4);
+    }
 }
