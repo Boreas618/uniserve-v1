@@ -956,9 +956,15 @@ fn load_rank(
             .media_records(&processors, &modules)
             .context("lowering the deployment's largest requests for the rank's profile run")?;
         let partitionings = model_runner.partitionings(&block_axes);
-        let (mut keys, measured) =
-            MediaRunner::profile(meta.as_ref(), &functions, &partitionings, &records)
-                .context("profiling the rank's media calls")?;
+        let (mut keys, measured) = profile_media(
+            &model_runner,
+            (meta.as_ref(), &experts),
+            &functions,
+            &partitionings,
+            &records,
+            profilers,
+        )
+        .context("profiling the rank's media calls")?;
         keys.extend(meta.open_keys().iter().cloned());
         let peaks = model_runner.media_peaks(measured);
         let profiles = Profiles::default();
@@ -1306,6 +1312,84 @@ fn load_rank(
 /// # Errors
 ///
 /// What a load, an owner or a runner refuses, or a thread that cannot start or that panicked.
+/// The kernels and peaks of a rank's media calls over `records` ([`MediaRunner::profile`]),
+/// computed on `profilers` meta instances of the model at once: `meta` and as many more loaded
+/// from the checkpoint's headers as the records keep busy (at most [`MEDIA_PROFILERS`]). The
+/// records are dealt over the instances with each plan's whole computation fixed beforehand
+/// ([`MediaRunner::whole_plans`]), so the instances compute what one would; the kernels are
+/// their union and each peak the most any reached.
+///
+/// # Errors
+///
+/// A model instance that does not load, a call the model refuses, or a thread that panicked.
+fn profile_media(
+    model_runner: &ModelRunner,
+    (meta, experts): (&crate::package::PackageModel, &ExpertOrder),
+    functions: &[String],
+    partitionings: &BTreeMap<String, crate::process::ranks::Partitioning>,
+    records: &[Arc<evoserve::request::Media>],
+    profilers: usize,
+) -> Result<(crate::modules::kernels::Keys, crate::runner::media::Measured)> {
+    let planned = MediaRunner::whole_plans(records);
+    let count = profilers.clamp(1, MEDIA_PROFILERS).min(planned.len().max(1));
+    // The whole plans first, the costliest, dealt in turn, then the rest.
+    let mut ordered: Vec<&(Arc<evoserve::request::Media>, bool)> = planned.iter().collect();
+    ordered.sort_by_key(|(_, whole)| !*whole);
+    let share = |index: usize| -> Vec<(Arc<evoserve::request::Media>, bool)> {
+        ordered
+            .iter()
+            .skip(index)
+            .step_by(count)
+            .map(|record| (*record).clone())
+            .collect()
+    };
+
+    let found = std::thread::scope(|scope| -> Result<Vec<_>> {
+        let mut threads = Vec::with_capacity(count.saturating_sub(1));
+        for index in 1..count {
+            let share = share(index);
+            let thread = std::thread::Builder::new()
+                .name(format!("rank-media-profile-{index}"))
+                .spawn_scoped(scope, move || -> Result<_> {
+                    let instance = model_runner
+                        .load_text(&nn::MetaWeights::new(), experts)
+                        .context("loading an instance of the epoch's model from its checkpoint's headers")?;
+                    Ok(MediaRunner::profile(
+                        instance.as_ref(),
+                        functions,
+                        partitionings,
+                        &share,
+                    )?)
+                })
+                .context("starting a thread of the rank's media profile")?;
+            threads.push(thread);
+        }
+        let mut found = vec![MediaRunner::profile(meta, functions, partitionings, &share(0))?];
+        for thread in threads {
+            found.push(
+                thread
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("a thread of the rank's media profile panicked"))??,
+            );
+        }
+        Ok(found)
+    })?;
+
+    let mut keys = crate::modules::kernels::Keys::new();
+    let mut measured = crate::runner::media::Measured::default();
+    for (found, each) in found {
+        keys.extend(found);
+        measured.peak = measured.peak.max(each.peak);
+        measured.buffers = measured.buffers.max(each.buffers);
+        measured.inputs = measured.inputs.max(each.inputs);
+    }
+    Ok((keys, measured))
+}
+
+/// The most meta instances of the model one rank's media profile runs on at once: each holds a
+/// model instance and the calls' meta tensors.
+const MEDIA_PROFILERS: usize = 8;
+
 fn profile_instances(
     model_runner: &ModelRunner,
     count: usize,
