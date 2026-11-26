@@ -1395,12 +1395,16 @@ impl Model for MinimaxH3 {
                 // timeline: the clip's first frame is `unit` clips' bodies in.
                 let timeline = batch.workspace("rgb")?;
                 let first = unit * FRAMES.clip_frames as usize;
+                let mut written = 0;
                 for (run, place) in runs {
                     let frames = run.shape()[1];
                     let mut frames_out = timeline.narrow(0, first + place as usize, frames)?;
                     decoder.rgb(&run, &mut frames_out)?;
+                    written = written.max(place as usize + frames);
                 }
-                Ok(Outputs::default())
+                // The frames this clip placed are final: the next clip's splice starts after
+                // them (its fade reads this clip's own decode, not the timeline).
+                Ok(Outputs::default().finishing("rgb", first as u32, written as u32))
             }
             "decode_video" => {
                 let (media, call) = self.call(batch)?;

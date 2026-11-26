@@ -795,6 +795,7 @@ fn forward(
         Option<(u32, u32)>,
         Option<u32>,
         Vec<(String, u32)>,
+        Vec<(String, u32, u32)>,
     );
     let result: Result<Output, Error> = registry.call(
         "Model",
@@ -815,7 +816,7 @@ fn forward(
     );
     registry.objects_mut().end_call();
 
-    let (tokens, _, _, _, named) = result?;
+    let (tokens, _, _, _, named, _) = result?;
     assert!(tokens.is_some(), "the forward chose tokens");
     assert_eq!(named.len(), 1);
     assert_eq!(named[0].0, "doubled");
@@ -1035,6 +1036,7 @@ fn a_handle_lent_to_another_module_instance_names_nothing_for_this_one() {
         Option<(u32, u32)>,
         Option<u32>,
         Vec<(String, u32)>,
+        Vec<(String, u32, u32)>,
     );
     let refused: Result<Output, Error> = registry.call(
         "Model",
