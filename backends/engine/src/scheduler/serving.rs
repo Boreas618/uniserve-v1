@@ -112,6 +112,9 @@ pub(super) struct Loading {
     load: Load,
     owner: OwnerId,
     blocks: Vec<(u8, u32, Key, Option<bool>)>,
+    /// The blocks, by index into `blocks`, whose load the pool found no room for: each is asked
+    /// again once room returns ([`Scheduler::load_room`]).
+    short: Vec<usize>,
 }
 
 /// A request's move to another group (`Migrate`) under way: the pool lends its old owner, the
@@ -2250,7 +2253,70 @@ impl Scheduler {
             load,
             owner,
             blocks,
+            short: Vec::new(),
         });
+    }
+
+    /// The pool found no room for the pages of `owner`'s block at `(class, at)` that a `Load`
+    /// fills. The block waits, unanswered, while the request's group is relieved as for a
+    /// prompt's reservation through the load's last block ([`Scheduler::relieve`]: cached
+    /// blocks no request holds are reclaimed first): a load is the prompt's own positions,
+    /// whose pages the request takes either way, and loading every block the host holds keeps
+    /// what the request finds cached independent of the device's occupancy.
+    fn load_short(&mut self, owner: OwnerId, class: u8, at: u32) {
+        let Some(loading) = self
+            .loading
+            .iter_mut()
+            .find(|loading| loading.owner == owner)
+        else {
+            return;
+        };
+        let Some(index) = loading
+            .blocks
+            .iter()
+            .position(|block| block.0 == class && block.1 == at && block.3.is_none())
+        else {
+            return;
+        };
+        if !loading.short.contains(&index) {
+            loading.short.push(index);
+        }
+        let id = RequestId(loading.load.request());
+        let last = loading
+            .blocks
+            .iter()
+            .map(|block| block.1)
+            .max()
+            .unwrap_or(at);
+        let top = (last as usize + 1).saturating_mul(self.block_size.max(1));
+        let group = self
+            .cache
+            .get(&id)
+            .and_then(|entry| entry.owner)
+            .and_then(|(_, group)| self.group_index(group));
+        if let Some(group) = group {
+            self.relieve(id, group, top);
+        }
+    }
+
+    /// Room returned to the pool (an eviction, a release, a detach or an arena's resize): the
+    /// blocks whose loads found none are asked again.
+    fn load_room(&mut self) {
+        let mut loads = Vec::new();
+        for loading in &mut self.loading {
+            for index in std::mem::take(&mut loading.short) {
+                let (class, at, key, _) = loading.blocks[index];
+                loads.push(runtime::Request::Load {
+                    owner: loading.owner,
+                    class,
+                    at,
+                    keys: vec![key],
+                });
+            }
+        }
+        for load in loads {
+            self.pair.submit(load);
+        }
     }
 
     /// The pool's answer to a block's `Load` of `owner`, at `(class, at)`: loaded (`ok`) or not.
@@ -2311,6 +2377,9 @@ impl Scheduler {
             self.unhold(home);
             return;
         };
+        // A load under way into the owner ends with it: the machine forgot the request.
+        self.loading
+            .retain(|loading| RequestId(loading.load.request()) != id);
         // An owner a lend took is the lend's: the pool releases it once its importer returns
         // it or its lease passes.
         match entry.owner {
@@ -2448,8 +2517,27 @@ impl Scheduler {
                 Some(runtime::Request::Load {
                     owner, class, at, ..
                 }),
+                Completion::Shortage { .. },
+            ) => self.load_short(*owner, *class, *at),
+            (
+                Some(runtime::Request::Load {
+                    owner, class, at, ..
+                }),
                 Completion::Refused { .. } | Completion::Done,
             ) => self.loaded(*owner, *class, *at, false),
+            (Some(runtime::Request::Evict { .. }), Completion::Evicted { keys })
+                if !keys.is_empty() =>
+            {
+                self.load_room();
+            }
+            (
+                Some(
+                    runtime::Request::Release { .. }
+                    | runtime::Request::Detach { .. }
+                    | runtime::Request::Resize { .. },
+                ),
+                Completion::Done | Completion::Resized { .. },
+            ) => self.load_room(),
             (Some(runtime::Request::Finish { copy, .. }), completion)
                 if self.load_copies.contains_key(&copy.0) =>
             {
