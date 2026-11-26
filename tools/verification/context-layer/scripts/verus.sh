@@ -26,6 +26,7 @@ LOG="$LOGS/verus-contexts.log"
     --verify-module contexts::ops_forward \
     --verify-module contexts::ops_commit \
     --verify-module contexts::ops_fault_move \
+    --verify-module contexts::ops_tier \
     "$ROOT/core/src/lib.rs" \
     "$@" 2>&1 | tee "$LOG"
 

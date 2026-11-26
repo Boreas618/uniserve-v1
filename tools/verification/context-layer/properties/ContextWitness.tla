@@ -31,6 +31,7 @@ NoStored == "stored" \notin seen              \* the pool copies a shared block 
 NoDemoted == "demoted" \notin seen            \* a shared block nobody holds is evicted to the tier
 NoLoaded == "loaded" \notin seen              \* a block of the tier is loaded into a group
 NoTierHit == "tierHit" \notin seen            \* a request maps a block loaded from the tier
+NoTierLearned == "tierLearned" \notin seen    \* the pool states its tier holds a block another scheduler stored
 NoImported == "imported" \notin seen          \* a decode host imports positions a prefill host computed
 NoImportCommit == "importCommit" \notin seen  \* an imported step commits, publishing what it filled
 NoImportLost == "importLost" \notin seen      \* an imported step is lost to a fault

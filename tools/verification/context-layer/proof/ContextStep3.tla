@@ -1672,8 +1672,8 @@ THEOREM StepFault ==
     BY <1>8, <1>9, <1>10, RInvIndInvPrime
 
 -----------------------------------------------------------------------------
-(* The host tier: Store, Load and Demote change the catalogue and the tier *)
-(* alone; Load and Store read the tier's TierKeyed (C16).                  *)
+(* The host tier: Store, Load, Demote and TierLearned change the catalogue *)
+(* and the tier alone; Load and Store read the tier's TierKeyed (C16).     *)
 
 (* A block the tier holds under a key holds what the key names.            *)
 LEMMA TierValKeyed ==
@@ -1846,6 +1846,25 @@ THEOREM StepDemote ==
       BY <1>1, <2>1 DEF TierKeyed
   <1> QED
     BY <1>2, <1>3, <1>5, <1>6, RInvIndInvPrime
+
+(* TierLearned: the pool states its tier holds a block under a key some   *)
+(* request published; the tier gains the content the key names.           *)
+THEOREM StepTierLearned ==
+  ASSUME IndInv, TierKeyed, NEW key, TierLearned(key)
+  PROVE  IndInv' /\ TierKeyed'
+  <1>1. /\ key \in pubs
+        /\ tier' = tier \cup {<<key, KeyContent(key)>>}
+        /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, shared, ver,
+                       faults, moves, preempts, forgets, ever, pubs>>
+    BY DEF TierLearned
+  <1>2. IndInv'
+    BY <1>1, CatalogKept
+  <1>3. key[3] \in {"prefix", "snapshot", "tail"} => key[4] \in ever
+    BY <1>1 DEF IndInv, CatalogInv
+  <1>4. TierKeyed'
+    BY <1>1, <1>3 DEF TierKeyed
+  <1> QED
+    BY <1>2, <1>4
 
 (* Under the design no hazard's admission runs.                            *)
 LEMMA NoAdmitHit ==

@@ -3879,6 +3879,10 @@ impl ContextsDriver {
                     ("named", Json::Bool(self.ids.contains_key(block))),
                 ]),
             ),
+            CtxInput::TierLearned { key } => (
+                "TierLearned",
+                Json::obj(vec![("key", self.key_of(&key.digest).json())]),
+            ),
         }
     }
 
@@ -4231,10 +4235,12 @@ fn export_contexts_traces() {
     write_jsonl("context-layer", "pos_hybrid_snapshots_fault", &hybrid.lines);
 
     // Positive: the host tier. The first request publishes its first block and the snapshot
-    // after it, which the pool names; a store of a block the tier holds already is refused; once
-    // the request ends both are demoted to the tier and leave the group. The second request,
-    // whose prompt shares the block, maps both once they are loaded back; a second load of a
-    // digest the group knows is refused.
+    // after it, which the pool names; a store of a block the tier holds already is refused. The
+    // pool states that its tier holds the snapshot (another scheduler stored it), which it may
+    // state only once. Once the request ends both blocks are demoted and leave the group, the
+    // tier keeping the block's copy and holding the snapshot already. The second request, whose
+    // prompt shares the block, maps both once they are loaded back; a second load of a digest
+    // the group knows is refused.
     let mut tier = ContextsDriver::new(
         "pos_tier_demote_load",
         2,
@@ -4261,6 +4267,12 @@ fn export_contexts_traces() {
     });
     tier.accept(CtxInput::Store { group: 0, block: 0 });
     tier.refuse(CtxInput::Store { group: 0, block: 0 });
+    tier.accept(CtxInput::TierLearned {
+        key: tier.block_key(&snapshot),
+    });
+    tier.refuse(CtxInput::TierLearned {
+        key: tier.block_key(&snapshot),
+    });
     tier.refuse(CtxInput::Demote { block: 0 });
     tier.accept(CtxInput::Discard { request: 0 });
     tier.accept(CtxInput::Demote { block: 0 });

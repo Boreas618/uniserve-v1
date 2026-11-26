@@ -339,6 +339,12 @@ pub enum Input {
     /// Evict unheld shared block `block` (the buffer pool's identity of it) to the host tier: it
     /// leaves its group, and the tier keeps its copy.
     Demote { block: usize },
+    /// The buffer pool states that its host tier holds a block under `key` (`Contexts.tla`
+    /// `TierLearned`): a copy another scheduler stored, with no identity in any group. The tier
+    /// holds it from now on, as it holds a block this layer stored, until a `Load` states it in
+    /// a group. Refused when the tier holds the digest, when the key is of another declaration
+    /// (a version outside `1..=ver`, an undeclared context), or when it names a tail.
+    TierLearned { key: BlockKey },
 }
 
 /// Every action [`Contexts`] asks of the buffer pool and the runner. The serving machine turns
@@ -435,6 +441,8 @@ pub enum Output {
     Loaded { group: usize, block: usize, digest: Key },
     /// Unheld shared block `block` of `group` under `digest` left the group; the tier holds it.
     Demoted { group: usize, block: usize, digest: Key },
+    /// The host tier holds the block the pool stated under `digest` (`Input::TierLearned`).
+    TierLearned { digest: Key },
     /// Input could not run in the current state (no state changed).
     Rejected { reason: &'static str },
 }
@@ -882,6 +890,7 @@ impl Clone for Input {
                 digest: *digest,
             },
             Self::Demote { block } => Self::Demote { block: *block },
+            Self::TierLearned { key } => Self::TierLearned { key: key.clone() },
         }
     }
 }
@@ -1090,6 +1099,7 @@ impl Clone for Output {
                 block: *block,
                 digest: *digest,
             },
+            Self::TierLearned { digest } => Self::TierLearned { digest: *digest },
             Self::Rejected { reason } => Self::Rejected { reason },
         }
     }

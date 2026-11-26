@@ -334,18 +334,23 @@ class Normalizer:
 
         A step names the request, group and key its action takes. TLC names the disjuncts of `Next` that quantify over the shared blocks
         (`Reclaim(s[1], s[2])`, `Store(s[1], s[2])`, `Demote(s[1], s[2])`),
-        over the published keys (`Learned(g, key)`) and over the tier
-        (`Load(g, t[1])`) by `Next` alone: the step that drops one shared
-        block is `Demote` of it when the tier gains its key, else `Reclaim`;
-        the one that adds one is `Load` of it when the tier holds its key,
-        else `Learned`; the one that only adds a key to the tier is `Store`.
+        over the published keys (`Learned(g, key)`, `TierLearned(key)`) and
+        over the tier (`Load(g, t[1])`) by `Next` alone: the step that drops
+        one shared block is `Demote` of it when the tier gains its key, else
+        `Reclaim`; the one that adds one is `Load` of it when the tier holds
+        its key, else `Learned`; the one that only adds a key to the tier is
+        `TierLearned` when no group knows the key or the step first reaches
+        `tierLearned`, else `Store` (the two leave the same state: the tier
+        gains the key with the content it names).
         """
         out: list[dict[str, Any]] = []
         prev: dict[str, Any] | None = None
+        prev_seen: list[Any] = []
         for step in trace:
             act = step["action"]
             args = step["args"]
             st = self.state(step["state"])
+            seen = step["state"]["seen"]["$set"]
             norm: dict[str, Any] = {"act": act, "s": st}
             if act == "Next":
                 assert prev is not None
@@ -366,10 +371,20 @@ class Normalizer:
                     after == before and len(tier_after) == len(tier_before) + 1
                 ):
                     (key,) = tier_after - tier_before
-                    norm["act"] = "Store"
-                    entry = min(
+                    known = sorted(
                         e for e in before if json.dumps(json.loads(e)[1]) == key
                     )
+                    learned = (
+                        "tierLearned" in seen and "tierLearned" not in prev_seen
+                    )
+                    if learned or not known:
+                        norm["act"] = "TierLearned"
+                        norm["key"] = json.loads(key)
+                        out.append(norm)
+                        prev, prev_seen = st, seen
+                        continue
+                    norm["act"] = "Store"
+                    entry = known[0]
                 else:
                     raise ValueError(f"unidentified Next step: {step}")
                 norm["g"], norm["key"] = json.loads(entry)
@@ -381,7 +396,7 @@ class Normalizer:
             elif args:
                 norm["r"] = self.meta["requests"].index(args[0])
             out.append(norm)
-            prev = st
+            prev, prev_seen = st, seen
         return out
 
 
@@ -1355,6 +1370,12 @@ impl Driver {
                 self.next_id += 1;
                 self.expect(Input::Load { group: g, block, digest: d }, vec![Output::Loaded { group: g, block, digest: d }], ctx);
                 self.ids.insert((g, d), block);
+            }
+            "TierLearned" => {
+                let key = parse_key(v.get("key"));
+                let d = self.digest(&key);
+                let bk = self.block_key(&key);
+                self.expect(Input::TierLearned { key: bk }, vec![Output::TierLearned { digest: d }], ctx);
             }
             "Reclaim" | "Store" | "Demote" => {
                 let g = v.get("g").as_usize();

@@ -1104,9 +1104,10 @@ fn tenants() -> Run {
 }
 
 /// A hybrid request publishes its first block and the snapshot there and ends; the pool names
-/// both and demotes them to the host tier. A request of the same first block is admitted before
-/// any load, and another once only the appended block was loaded back: neither reaches depth 2
-/// in the group for every context, so both start at 0.
+/// both, demotes the block to the host tier and reclaims the snapshot, which its tier holds as
+/// another scheduler stored it (`TierLearned`). A request of the same first block is admitted
+/// before any load, and another once only the appended block was loaded back: neither reaches
+/// depth 2 in the group for every context, so both start at 0.
 fn tier() -> Run {
     let mut run = Run::new("tier", vec![kv(), gdn()], 1);
     let r0 = run.add(0, &[A, B, A]);
@@ -1119,8 +1120,13 @@ fn tier() -> Run {
         run.take(Input::Learned { group: 0, block: 7 + i, key: key.clone() });
     }
     run.take(Input::Discard { request: r0 });
-    for i in 0..keys.len() {
-        run.take(Input::Demote { block: 7 + i });
+    for (i, key) in keys.iter().enumerate() {
+        if key.form == KeyForm::Prefix {
+            run.take(Input::Demote { block: 7 + i });
+        } else {
+            run.take(Input::Reclaim { block: 7 + i });
+            run.take(Input::TierLearned { key: key.clone() });
+        }
     }
     run.admit(r1);
     if let Some(key) = keys.iter().find(|k| k.form == KeyForm::Prefix) {
