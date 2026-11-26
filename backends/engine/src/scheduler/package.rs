@@ -24,6 +24,12 @@
 //! as a trap or exhausted fuel is ([`Fault`]): the step forms nothing, and the scheduler serves the
 //! schedule a trial kept, or a fresh instance of the serving one ([`Schedule::recover`]).
 //!
+//! A decision's fuel scales with the work the base asks of it: one schedule's fuel
+//! (`scheduler_config.schedule_fuel`) for every [`CANDIDATES`] candidates it is lent, and one at
+//! least. `preempt` is lent every published block of the cache, which grows with the load, and
+//! `pick` every request of the step, so a fixed budget per call would fault a schedule under a
+//! load it serves; a budget per candidate keeps every call bounded.
+//!
 //! The schedule lives in a [`Binding`]: a kernel generation that changes the deployment's module
 //! or the built-in packages' module switches it at a step boundary and keeps the one it replaced
 //! until the commit.
@@ -63,6 +69,14 @@ use super::entry::Entry;
 /// The interface a schedule is registered under, and the key the scheduler calls.
 const INTERFACE: &str = "Schedule";
 const KEY: &str = "schedule";
+
+// NAME-PENDING: `CANDIDATES`; the batch size of a fetch (`FETCH FORWARD n`).
+/// The candidates a decision is lent per schedule's fuel (`scheduler_config.schedule_fuel`). At
+/// the 10,000,000 instructions of the default, a call's share is about 39,000 a candidate. The
+/// built-in `arrival`, through the built-in packages' module, spends about 650 a block lent to
+/// `preempt` (13,500,000 for 96 running requests and 20,000 published blocks) and about 7,900 a
+/// request lent to `pick` (1,550,000 for 96 running and 100 waiting).
+const CANDIDATES: u64 = 256;
 
 /// The memory a schedule's instance may grow to: a step's queue of a few thousand requests and
 /// the package's own soft state.
@@ -603,16 +617,27 @@ impl Schedule {
     /// [`Self::decide`] as the decision `decision`, its host time and the fuel the serving
     /// registry's calls consumed for it added to the boundary's account. Observation only: the
     /// answer is the decision's.
+    ///
+    /// The decision is lent `candidates` candidates, and runs within one fuel for every
+    /// [`CANDIDATES`] of them, one at least.
     fn accounted<R>(
         &mut self,
         decision: Decision,
+        candidates: usize,
         decide: impl FnOnce(&mut Stub<'_, dyn evoserve::schedule::Schedule, Fault>) -> R,
     ) -> Result<R, Fault> {
         let started = Instant::now();
+        let budgets = (candidates as u64).div_ceil(CANDIDATES).max(1);
+        let registry = &mut self.binding.serving_mut().registry;
         // What the registry ran outside a decision (a switch's `restore`) is not this one's fuel.
-        self.binding.serving_mut().registry.take_fuel();
+        registry.take_fuel();
+        registry.set_fuel(self.fuel.saturating_mul(budgets));
+
         let answer = self.decide(decide);
-        let fuel = self.binding.serving_mut().registry.take_fuel();
+
+        let registry = &mut self.binding.serving_mut().registry;
+        registry.set_fuel(self.fuel);
+        let fuel = registry.take_fuel();
         self.boundary.add(decision, fuel, started);
         answer
     }
@@ -620,7 +645,8 @@ impl Schedule {
     /// `reject` of the serving schedule, lent `requests`, its fields responded from the inputs
     /// last served: the positions of the requests it ends among those lent.
     pub(super) fn reject(&mut self, requests: Vec<View>) -> Result<Vec<usize>, Fault> {
-        self.accounted(Decision::Reject, |schedule| {
+        let candidates = requests.len();
+        self.accounted(Decision::Reject, candidates, |schedule| {
             Brand::new(|brand| {
                 let rejected = schedule.reject(brand.lend(requests));
                 rejected
@@ -640,7 +666,8 @@ impl Schedule {
         groups: Vec<Group>,
         budget: Budget,
     ) -> Result<Answered, Fault> {
-        self.accounted(Decision::Pick, |schedule| {
+        let candidates = requests.len() + groups.len();
+        self.accounted(Decision::Pick, candidates, |schedule| {
             Brand::new(|brand| {
                 let batches = schedule.pick(brand.lend(requests), brand.lend(groups), budget);
                 batches
@@ -673,7 +700,8 @@ impl Schedule {
         blocks: Vec<Block>,
         shortage: Shortage,
     ) -> Result<Vec<Result<usize, usize>>, Fault> {
-        self.accounted(Decision::Preempt, |schedule| {
+        let candidates = requests.len() + blocks.len();
+        self.accounted(Decision::Preempt, candidates, |schedule| {
             Brand::new(|brand| {
                 let victims = schedule.preempt(brand.lend(requests), brand.lend(blocks), shortage);
                 victims
@@ -1032,5 +1060,79 @@ impl Scheduler {
             return self.emit(super::Output::ScheduleRolledBack(fault.to_string()));
         }
         self.fail(super::Error::Schedule(fault));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use evoserve::request::RequestId as ViewId;
+    use evoserve::schedule::BlockId;
+    use evoserve::time::Instant as At;
+
+    use super::*;
+
+    /// The built-in schedule within a schedule's default fuel, serving `running` requests that
+    /// each decode on group 0.
+    fn built_in(running: u64) -> Schedule {
+        let builtins = registry::tree_builtins().expect("the built-in packages build");
+        let mut schedule = Schedule::new(
+            builtins.clone(),
+            None,
+            proto::config::DEFAULT_SCHEDULE_FUEL.get(),
+        )
+        .expect("the built-in schedule instantiates");
+
+        let mut inputs = Inputs::default();
+        for id in 1..=running {
+            let fields = Fields {
+                arrived_at: id,
+                generated: 100,
+                pending: 1,
+                computed: 4900,
+                ..Fields::default()
+            };
+            inputs.fields.insert(id, fields);
+        }
+        schedule.serve(inputs);
+
+        schedule
+    }
+
+    /// A shortage under the load of 96 streams of prompts of about 4,800 tokens: the schedule is
+    /// lent the group's 96 running requests and every block the cache published, 20,000 of them,
+    /// half held by a request. The built-in schedule spends about 650 instructions a block, more
+    /// than one schedule's fuel; the call is given fuel for its candidates and answers: the
+    /// unheld blocks, the least recently read first, then the requests, the latest arrival first.
+    #[test]
+    fn a_shortage_over_a_full_cache_is_answered_within_the_fuel_its_candidates_bring() {
+        const RUNNING: u64 = 96;
+        const BLOCKS: u64 = 20_000;
+
+        let mut schedule = built_in(RUNNING);
+        let requests: Vec<View> = (1..=RUNNING)
+            .map(|id| View::new(ViewId(id), Some(0)))
+            .collect();
+        // Block `i` was last read at `BLOCKS - i`: the later a block, the less recently read.
+        let blocks: Vec<Block> = (0..BLOCKS)
+            .map(|id| {
+                Block::new(
+                    BlockId(id),
+                    u32::from(id % 2 == 0),
+                    At::from_nanos(BLOCKS - id),
+                    64,
+                )
+            })
+            .collect();
+
+        let victims = schedule
+            .preempt(requests, blocks, Shortage::new(0, 128))
+            .expect("the built-in schedule answers");
+
+        let unheld = (0..BLOCKS)
+            .rev()
+            .filter(|id| id % 2 == 1)
+            .map(|id| Err(id as usize));
+        let latest = (0..RUNNING as usize).rev().map(Ok);
+        assert_eq!(victims, unheld.chain(latest).collect::<Vec<_>>());
     }
 }
