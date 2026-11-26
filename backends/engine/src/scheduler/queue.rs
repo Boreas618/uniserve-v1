@@ -13,6 +13,15 @@
 //!   group launched ([`Executor::stamp`]); it is written once the stamped copy returns
 //!   ([`Pair::stamped`]). Every later request of the same owner waits behind it, so the pool
 //!   takes one owner's requests in the order the machine stated them.
+//! - **Growth before release**: a `Release` or `Lend` of an owner one of whose `Grow`s is
+//!   unanswered waits, with every later request of the owner, until that `Grow`'s completion was
+//!   read ([`Pair::post`]). The pool takes a `Grow` across its allocator's questions and may take
+//!   a later request meanwhile, and the executor applies a stamped request to its tables when it
+//!   stamps it: without the wait, a release of a block the `Grow` places would reach the pool and
+//!   the device tables before the placement does. A `Detach` waits for no `Grow`, and takes the
+//!   requests waiting before it along: it takes every entry of its owner back, and a completion
+//!   of a detached owner is never mapped (**Forgotten owners**), so the slot it frees reaches the
+//!   pool ahead of the `Attach`es submitted after it.
 //! - **Room**: a request is written only while the completion queue has room for the response of
 //!   every request outstanding and its own ([`Pair::post`]); its number is drawn as it is
 //!   written, so numbers rise in the order the pool takes them (BP §7, R1).
@@ -86,10 +95,16 @@ pub(super) struct Pair {
     /// The moves the pool asked for and the executor was not passed yet, in the pool's order
     /// (the allocator's `migrate` order), each with the group of its page's arena.
     moves: VecDeque<(GroupId, u64, Completion)>,
-    /// `Evict`s waiting for the requests that were being stamped when they were submitted: an
-    /// eviction reaches the pool after every release submitted before it, so a block a request
-    /// just gave up is evicted rather than refused as still held.
-    behind_stamps: Vec<(Vec<u64>, runtime::Request)>,
+    /// `Evict`s and `Resize`s waiting for the requests that were being stamped when they were
+    /// submitted, and for the owners whose releases then waited for their growth
+    /// ([`Pair::behind_grows`]): an eviction reaches the pool after every release submitted
+    /// before it, so a block a request just gave up is evicted rather than refused as still held.
+    behind_stamps: Vec<(Vec<u64>, Vec<OwnerId>, runtime::Request)>,
+    /// Per owner, its group and its requests from the first that gives up blocks (`Release`,
+    /// `Lend`) submitted while a `Grow` of the owner was unanswered, in order: they wait until no
+    /// `Grow` of the owner submitted before them is held or outstanding ([`Pair::post`]), or
+    /// until the owner's `Detach`.
+    behind_grows: HashMap<OwnerId, (GroupId, Vec<runtime::Request>)>,
     /// The owner whose pages each clone's copy fills, by the number of its `Clone`: the copy's
     /// `Finish` names that number, and its answer enters the filled pages under the owner's slot.
     filling: HashMap<u64, OwnerId>,
@@ -120,6 +135,7 @@ impl Pair {
             classes,
             moves: VecDeque::new(),
             behind_stamps: Vec::new(),
+            behind_grows: HashMap::new(),
             filling: HashMap::new(),
         }
     }
@@ -139,9 +155,9 @@ impl Pair {
         !self.moves.is_empty()
     }
 
-    /// Whether requests wait for room in the submission queue.
+    /// Whether requests wait for room in the submission queue, or behind other requests.
     pub(super) fn holds(&self) -> bool {
-        !self.held.is_empty() || !self.behind_stamps.is_empty()
+        !self.held.is_empty() || !self.behind_stamps.is_empty() || !self.behind_grows.is_empty()
     }
 
     /// The group `owner` is attached to, while it is.
@@ -191,38 +207,120 @@ impl Pair {
         if matches!(
             request,
             runtime::Request::Evict { .. } | runtime::Request::Resize { .. }
-        ) && !self.stamping.is_empty()
+        ) && (!self.stamping.is_empty() || !self.behind_grows.is_empty())
         {
             let waits = self.stamping.keys().copied().collect();
-            self.behind_stamps.push((waits, request));
+            let growing = self.behind_grows.keys().copied().collect();
+            self.behind_stamps.push((waits, growing, request));
             return;
         }
         self.enqueue(request, owner.zip(group));
     }
 
     /// Queues `request` of `owned` (its owner and the owner's group, if it names one) behind the
-    /// owner's request being stamped, for its own stamp, or to be written.
+    /// owner's requests waiting for its growth, behind its request being stamped, behind its
+    /// unanswered `Grow`s when it gives up blocks, for its own stamp, or to be written.
     fn enqueue(&mut self, request: runtime::Request, owned: Option<(OwnerId, GroupId)>) {
+        if let Some((owner, _)) = owned
+            && matches!(request, runtime::Request::Detach { .. })
+            && let Some((group, waiting)) = self.behind_grows.remove(&owner)
+        {
+            // The owner's requests that waited for its growth go ahead of its `Detach`, in order.
+            for earlier in waiting {
+                self.enqueue_after_growth(earlier, owner, group);
+            }
+            self.growth_ended(owner);
+        }
         if let Some((owner, group)) = owned {
             // One owner's requests reach the pool in the order they were submitted.
-            if let Some(key) = self.latest_stamping(owner)
-                && let Some(waiting) = self.stamping.get_mut(&key)
-            {
-                waiting.following.push(request);
+            if let Some((_, waiting)) = self.behind_grows.get_mut(&owner) {
+                waiting.push(request);
                 return;
             }
-            if matches!(
-                request,
-                runtime::Request::Release { .. }
-                    | runtime::Request::Commit { .. }
-                    | runtime::Request::Lend { .. }
-                    | runtime::Request::Detach { .. }
-            ) {
-                self.hand(owner, group, request);
+            if gives_up(&request) && self.grows_unanswered(owner) {
+                self.behind_grows.insert(owner, (group, vec![request]));
                 return;
             }
+            self.enqueue_after_growth(request, owner, group);
+            return;
         }
         self.held.push(request);
+    }
+
+    /// Queues `request` of `owner` on `group`, which waits for none of the owner's growth: behind
+    /// the owner's request being stamped, for its own stamp, or to be written.
+    fn enqueue_after_growth(&mut self, request: runtime::Request, owner: OwnerId, group: GroupId) {
+        if let Some(key) = self.latest_stamping(owner)
+            && let Some(waiting) = self.stamping.get_mut(&key)
+        {
+            waiting.following.push(request);
+            return;
+        }
+        if matches!(
+            request,
+            runtime::Request::Release { .. }
+                | runtime::Request::Commit { .. }
+                | runtime::Request::Lend { .. }
+                | runtime::Request::Detach { .. }
+        ) {
+            self.hand(owner, group, request);
+            return;
+        }
+        self.held.push(request);
+    }
+
+    /// Whether a `Grow` naming `owner` is held or outstanding: written and its completion not
+    /// read.
+    fn grows_unanswered(&self, owner: OwnerId) -> bool {
+        let grows = |request: &runtime::Request| {
+            matches!(request, runtime::Request::Grow { items, .. }
+                if items.iter().any(|(of, _)| *of == owner))
+        };
+        self.held.iter().any(grows)
+            || self
+                .outstanding
+                .values()
+                .any(|(_, request, _)| grows(request))
+    }
+
+    /// Queues again, in order, the requests of each owner that waited for its growth once no
+    /// `Grow` of the owner is held or outstanding: a stamped one goes to its stamp (passed to the
+    /// executor at the next [`Pair::flush`]), and the rest waits behind it as it would have.
+    fn release_behind_grows(&mut self) {
+        let ready: Vec<OwnerId> = self
+            .behind_grows
+            .keys()
+            .copied()
+            .filter(|owner| !self.grows_unanswered(*owner))
+            .collect();
+        for owner in ready {
+            let Some((group, requests)) = self.behind_grows.remove(&owner) else {
+                continue;
+            };
+            for request in requests {
+                self.enqueue(request, Some((owner, group)));
+            }
+            if !self.behind_grows.contains_key(&owner) {
+                self.growth_ended(owner);
+            }
+        }
+    }
+
+    /// An eviction that waited for `owner`'s requests behind its growth, which went on, now waits
+    /// for their stamps.
+    fn growth_ended(&mut self, owner: OwnerId) {
+        let stamping: Vec<u64> = self
+            .stamping
+            .iter()
+            .filter(|(_, waiting)| waiting.owner == owner)
+            .map(|(key, _)| *key)
+            .collect();
+        for (waits, growing, _) in &mut self.behind_stamps {
+            if growing.contains(&owner) {
+                growing.retain(|of| *of != owner);
+                waits.extend(stamping.iter().copied());
+            }
+        }
     }
 
     /// The key of the latest request of `owner` being stamped.
@@ -303,14 +401,21 @@ impl Pair {
     ///
     /// [`Error::Storage`] when a record exceeds a ring or the queue pair is corrupt.
     pub(super) fn post(&mut self) -> Result<(), Error> {
+        // Requests that waited for their owner's growth go on once its `Grow`s were answered.
+        // This runs here rather than as a completion is read, so that a release reaches the
+        // executor's tables only after the completion it waited for was mapped there.
+        self.release_behind_grows();
+
         // An eviction whose releases ahead of it were all stamped is held behind them.
         let stamping = &self.stamping;
         let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.behind_stamps)
             .into_iter()
-            .partition(|(waits, _)| waits.iter().all(|key| !stamping.contains_key(key)));
+            .partition(|(waits, growing, _)| {
+                growing.is_empty() && waits.iter().all(|key| !stamping.contains_key(key))
+            });
         self.behind_stamps = waiting;
         self.held
-            .extend(ready.into_iter().map(|(_, request)| request));
+            .extend(ready.into_iter().map(|(.., request)| request));
 
         let ring = self.queue.max_record() + LENGTH_WORD;
         let mut owed: usize = self
@@ -675,4 +780,14 @@ fn same_ignoring_stamps(one: &runtime::Request, other: &runtime::Request) -> boo
         after.clear();
     }
     one == other
+}
+
+/// Whether `request` gives up blocks its owner holds, which a `Grow` of the owner submitted
+/// before it may place: it must reach the pool and the executor's tables after that `Grow`'s
+/// completion.
+fn gives_up(request: &runtime::Request) -> bool {
+    matches!(
+        request,
+        runtime::Request::Release { .. } | runtime::Request::Lend { .. }
+    )
 }
