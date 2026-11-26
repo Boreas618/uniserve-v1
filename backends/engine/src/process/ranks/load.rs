@@ -533,7 +533,7 @@ pub(crate) fn load_ranks(
     // A shadow rank profiles its few probe buckets alone.
     let profilers = match (model_runners.first(), backing) {
         (_, Backing::Shadow { .. }) | (None, _) => 1,
-        (Some(first), _) if symmetric_tp => first.host_threads()?.get().min(24).max(1),
+        (Some(first), _) if symmetric_tp => first.host_threads()?.get().clamp(1, 24),
         (Some(first), _) => (first.host_threads()?.get() / count.max(1)).max(1),
     };
 

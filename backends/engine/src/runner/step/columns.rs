@@ -644,10 +644,6 @@ pub(crate) fn without_writes(columns: &Columns, refused: &[Refusal]) -> Result<C
 /// row there), a row whose slot the runner holds no state for, a negative staged token id,
 /// length or offset, or columns the sampler's encoders refuse; [`Error::Invariant`] for a
 /// bucket larger than the layout or a mapping of more tokens than the bucket's.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the runner's shape, the batch, its bucket, the cache slots it writes and the block"
-)]
 pub(crate) fn fill(
     layout: &Layout,
     slots: u32,

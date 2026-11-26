@@ -234,7 +234,10 @@ mod tests {
         let ds_granularity = 4 << 20;
         let ds_plane = 2048;
         let ds_index = 19 * 8192;
-        assert_eq!(segment_units(ds_plane, ds_index, ds_granularity), Some(2048));
+        assert_eq!(
+            segment_units(ds_plane, ds_index, ds_granularity),
+            Some(2048)
+        );
         assert_eq!(
             segment_layout(16_384, ds_plane, ds_index, ds_granularity),
             Some((8, 2048))
@@ -255,10 +258,7 @@ mod tests {
         assert_eq!(segment_units(0, 4096, 4 << 20), None);
         assert_eq!(segment_units(2048, 4096, 0), None);
         assert_eq!(segment_units(1, 1, 1), Some(1));
-        assert_eq!(
-            segment_units(2, 3, (u64::from(u32::MAX) + 1) * 6),
-            None
-        );
+        assert_eq!(segment_units(2, 3, (u64::from(u32::MAX) + 1) * 6), None);
     }
 
     /// An epoch's own segments are equal and numbered from zero, and created where missing.
