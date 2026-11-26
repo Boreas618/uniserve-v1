@@ -4,7 +4,7 @@ use super::*;
 
 const GROUP: GroupId = GroupId(0);
 
-/// The group's arena, its host region of pages, its product buffer and another rank's.
+/// The group's arena, its host region of pages and its product buffer.
 const ARENA: u8 = 0;
 const HOST: u8 = 4;
 const PRODUCTS: u8 = 2;
@@ -15,7 +15,6 @@ const FOREIGN: u8 = 9;
 /// three layer fields; class 2: media products, one page of units.
 const KV: u8 = 0;
 const STATE: u8 = 1;
-const PRODUCT: u8 = 2;
 
 fn tables() -> BlockTables {
     BlockTables::new(
@@ -397,34 +396,6 @@ fn a_clone_is_an_entry_only_once_its_copy_is_responded() {
     tables.map(3, RequestId(9), Some(&clone), &copy).unwrap();
     tables.apply(&finish(9, false)).unwrap();
     assert!(tables.queued_copies().next().is_none());
-}
-
-/// A block of a class of units states its run of units at the region's part bytes.
-#[test]
-fn a_page_of_a_region_of_units_is_a_run() {
-    let mut tables = tables();
-    attach(&mut tables, 1, 3);
-    let pin = Request::Pin {
-        owner: OwnerId(1),
-        class: PRODUCT,
-        at: 0,
-        keys: keys(1),
-    };
-    let pinned = Completion::Pinned {
-        blocks: vec![vec![page(PRODUCTS, 512, 1024)]],
-        host: 0,
-    };
-    tables.map(3, RequestId(2), Some(&pin), &pinned).unwrap();
-
-    assert_eq!(
-        tables.own(3, PRODUCT, 0),
-        Some(vec![page(PRODUCTS, 512, 1024)])
-    );
-    assert_eq!(
-        tables.run_of(&page(PRODUCTS, 512, 1024)),
-        Some((PRODUCTS, 2, 4))
-    );
-    assert_eq!(tables.run_of(&page(PRODUCTS, 100, 256)), None);
 }
 
 /// A copy to the host states one host unit per key, which holds the block's pages back to back:

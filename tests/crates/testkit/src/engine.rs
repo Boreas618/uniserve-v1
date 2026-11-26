@@ -151,14 +151,7 @@ fn start(launch: &EngineArgs, fixture: Fixture) -> Result<Engine> {
     let capacity = crate::capacity(launch, &cache);
     let slots = (capacity.slots, SLOT_BYTES);
     // A fake keeps no host tier (`crate::pools`), so no host memory bounds one.
-    let open = ::engine::text_layout(
-        launch,
-        (&cache, units, crate::ARENA_UNIT),
-        1,
-        slots,
-        None,
-        0,
-    )?;
+    let open = ::engine::text_layout(launch, (&cache, units, crate::ARENA_UNIT), 1, slots, 0)?;
 
     // Each scheduler's fake is made before the scheduler and its inbox, since the buffer pool
     // opens the session over the fakes and the schedulers over its response: it sends to a channel

@@ -13,9 +13,8 @@ use proto::config::EngineArgs;
 
 use super::memory::{Peaks, fewest_units, replaces};
 use super::model::{Collective, Member, ModelRunner, graph_buckets_with_modules, members};
-use super::text::{Keys, encoder_class, keys, profile};
+use super::text::{Keys, keys, profile};
 use crate::batch::Batch;
-use crate::memory::buffers::{BufferMemory, UNIT_BYTES};
 use crate::memory::client::StorageClient;
 use crate::memory::graph_pool::GraphPool;
 use crate::memory::pool::{CacheLayout, KvCacheMemory};
@@ -1003,20 +1002,11 @@ fn load_rank(
             &unserved,
         )?;
 
-        // A rank that encodes content profiles its step runner lent a content buffer and records
-        // its content-encoding kernel keys on the meta device.
-        let class = encoder_class(&layout)?;
+        // A rank that encodes content profiles its step runner lent its content staging and
+        // records its content-encoding kernel keys on the meta device.
         let has_content = model_runner.encodes_images(meta.as_ref())?;
         if has_content {
-            let slots = (0, model_runner.slots());
-            let memory = Arc::new(BufferMemory::meta(
-                model_runner.rank(),
-                (1, 1),
-                slots,
-                0,
-                &[],
-            )?);
-            profiled.set_content(Arc::clone(&memory), class)?;
+            profiled.set_content()?;
         }
         // The instances beside the profiled runner, each over a meta model and owners of its own; a
         // member of an expert union profiles alone, its exchange recorded by its one member.
@@ -1028,7 +1018,7 @@ fn load_rank(
                 (&layout, &experts),
                 (&unserved, inputs),
                 group.as_ref(),
-                has_content.then_some(class),
+                has_content,
             )?,
         };
         let profiles = profile(&profiled, beside)?;
@@ -1194,15 +1184,13 @@ fn load_rank(
 
     // Steps 11-15: the division of the GPU's quota into the pools, the expert transport of a union
     // member as its package states it, the request slots and the cache's units; on a rank that
-    // encodes images, also its vision runner's region, its region of encoder outputs and its
-    // causal runner's feature buffer.
+    // encodes images, also its runner's content staging, which a prefill encodes its images into.
     // A media rank's request slots each hold their buffers in its region (zero for a rank of
     // token steps), which the division counts per slot rather than in the graph pool.
     let model_runner = model_runner.with_request_buffers(peaks.buffers);
     let (graph, scratch) = model_runner.pools(device, &[peaks])?;
     let mut regions = vec![("graph pool", graph), ("scratch pool", scratch)];
     if has_content {
-        regions.push(("buffer pool", encoder_bytes(model.as_ref(), images)?));
         let staging = StepRunner::content_bytes(&meta_config, model.as_ref())?;
         regions.push(("content staging", staging));
     }
@@ -1310,9 +1298,8 @@ fn load_rank(
 /// profiles with ([`super::text::profile`]), each over a meta model of its own, loaded from the
 /// checkpoint's headers as the rank's is, with `experts` in their order, its own meta owners of
 /// a cache over `layout`, and graphs that hold no device serving `unserved` with `inputs` bytes
-/// of input tensors; on a rank that encodes images (`features` states their class), each lent a
-/// feature buffer of a media memory of its own. The instances load at once, each on a thread of
-/// its own.
+/// of input tensors; on a rank that encodes images (`content`), each lent content staging of its
+/// own. The instances load at once, each on a thread of its own.
 ///
 /// # Errors
 ///
@@ -1402,7 +1389,7 @@ fn profile_instances(
     (layout, experts): (&Arc<CacheLayout>, &ExpertOrder),
     (unserved, inputs): (&Arc<Generation>, u64),
     group: Option<&Arc<ops::Group>>,
-    features: Option<u8>,
+    content: bool,
 ) -> Result<Vec<StepRunner>> {
     let instance = || -> Result<StepRunner> {
         let model = model_runner
@@ -1419,10 +1406,8 @@ fn profile_instances(
             None,
             unserved,
         )?;
-        if let Some(class) = features {
-            let slots = (0, model_runner.slots());
-            let memory = BufferMemory::meta(model_runner.rank(), (1, 1), slots, 0, &[])?;
-            runner.set_content(Arc::new(memory), class)?;
+        if content {
+            runner.set_content()?;
         }
         Ok(runner)
     };
@@ -1476,18 +1461,6 @@ fn meta_owners(
         step,
     ))?;
     Ok((config, Arc::new(Mutex::new(cache))))
-}
-
-/// The device bytes of the region of encoder outputs of a rank that encodes `model`'s content of
-/// at most `rows` rows (`ContentState::region_units`), which its media memory takes from the
-/// resident pool.
-///
-/// # Errors
-///
-/// A model without a content context, no rows, or a region of more units than a session numbers.
-pub(super) fn encoder_bytes(model: &crate::package::PackageModel, rows: u32) -> Result<u64> {
-    let units = ContentState::region_units(model, rows)?;
-    Ok(BufferMemory::device_bytes(units, 0, 0, UNIT_BYTES))
 }
 
 /// The hook through which union member `place` asks every other member to join its step: a

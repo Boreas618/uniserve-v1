@@ -328,12 +328,11 @@ fn a_token_request_without_a_kv_cache_to_run_on_is_rejected_at_arrival() {
     assert_eq!(message, "generation request requires worker KV resources");
 }
 
-/// A request that carries input images is rejected as invalid at its arrival, even by a
-/// deployment whose groups encode images: the serving machine has no rows of encoder outputs, so
-/// the scheduler serves text generation alone; a text request beside it runs.
+/// A request that carries input images is rejected as invalid at its arrival by a deployment
+/// whose groups encode no image; a text request beside it runs.
 #[test]
-fn a_request_with_input_images_is_rejected_at_arrival() {
-    let mut harness = Deployment::tokens().images().build();
+fn a_request_with_input_images_no_group_encodes_is_rejected_at_arrival() {
+    let mut harness = Deployment::tokens().build();
     let chat = harness.submit(chat_image(1, 12, 6, 4));
     let text = harness.submit(token(2, 12, 4));
     let events = harness.events(chat);
@@ -341,7 +340,7 @@ fn a_request_with_input_images_is_rejected_at_arrival() {
         panic!("{events:?}");
     };
     assert_eq!(*kind, RejectionKind::Invalid);
-    assert!(message.contains("input images"), "{message}");
+    assert!(message.contains("encodes images"), "{message}");
 
     harness.settle(100);
     assert!(harness.batches_of(chat).is_empty());

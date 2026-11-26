@@ -22,7 +22,7 @@
 //! A block of a class the model's contexts declare is one page of every shape of the class
 //! (`crate::memory::pool::layout`): an appended context's page of each layer, an overwritten
 //! context's page of each layer field, in the order the placement states them. A block of any
-//! other class (an encoder output, a media product, a stored trajectory) is one page of units
+//! other class (a media product, a stored trajectory) is one page of units
 //! of a region: its offset is its first unit times the region's part bytes, the bytes of one
 //! rank's part of a unit, so the table states it as a run of units ([`Run`], [`BlockTables::runs`]).
 //! A page lies in an arena by the number the response to `Open` gave its region; the table keeps,
@@ -69,7 +69,7 @@ use storage::runtime::{Completion, GroupId, Location, OwnerId, Page, Request, Re
 
 use crate::error::{Error, Result};
 
-/// A block's place in a region of units, as the media memory addresses it: the region, the first
+/// A block's place in a region of units, as a runner's copies address it: the region, the first
 /// unit and the units it spans.
 pub type Run = (u8, u32, u32);
 
@@ -328,35 +328,6 @@ impl BlockTables {
             .filter(|page| region(page).is_some_and(|region| self.regions.contains_key(&region)))
             .collect();
         (!own.is_empty()).then_some(own)
-    }
-
-    /// The run of units of `page`, a page of a region of units the process maps; `None` for a
-    /// page of memory the process does not map, or one that is no whole units of its region.
-    pub(crate) fn run_of(&self, page: &Page) -> Option<Run> {
-        let region = region(page)?;
-        let part = self
-            .regions
-            .get(&region)
-            .copied()
-            .filter(|part| *part > 0)?;
-        if !page.offset.is_multiple_of(part) || !page.bytes.is_multiple_of(part) {
-            return None;
-        }
-
-        let first = u32::try_from(page.offset / part).ok()?;
-        let count = u32::try_from(page.bytes / part).ok()?;
-        Some((region, first, count))
-    }
-
-    /// Every run of the block that `slot` holds at `position` of `class` in the memory the
-    /// process maps, the rank's own and its other ranks' product buffers, in the order the
-    /// completion stated them, for a class whose blocks are units of a region; empty where the
-    /// slot holds no entry.
-    pub(crate) fn runs(&self, slot: u32, class: u8, position: u32) -> Vec<Run> {
-        self.pages(slot, class, position)
-            .iter()
-            .filter_map(|page| self.run_of(page))
-            .collect()
     }
 
     /// Whether a batch may write the block that `slot` holds at `position` of `class`: the

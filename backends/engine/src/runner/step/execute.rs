@@ -7,19 +7,10 @@ impl StepRunner {
     /// [`Runner::execute`] but waiting for the copies the batch took.
     fn serve(&mut self, batch: &Batch, tables: &BlockTables) -> Result<BatchOutput> {
         if !batch.media.is_empty() {
-            let content = self.content.as_ref().ok_or_else(|| {
-                Error::Invalid(format!(
-                    "batch {} carries media rows, and this runner has no content context",
-                    batch.id.0
-                ))
-            })?;
-            return content.serve_encode(
-                &self.model,
-                &self.graphs,
-                self.stream.as_ref(),
-                batch,
-                tables,
-            );
+            return Err(Error::Invalid(format!(
+                "batch {} carries media rows, which a token step serves none of",
+                batch.id.0
+            )));
         }
         let started = Instant::now();
 
@@ -102,6 +93,13 @@ impl StepRunner {
                 &inert
             }
         };
+        // A prefill's image blocks are encoded into the content staging first: the encode's eager
+        // run lends the launching context a staging buffer of its own, which the inputs written
+        // below must not share.
+        if !batch.shape.mode.progress {
+            self.place_content(laid)?;
+        }
+
         // When no expert union needs a second staging pass over `self.inputs`, write columns
         // directly into the pinned `InputBuffer` slot, saving host memcpy on wide steps.
         let direct = self.union.is_none();
@@ -110,7 +108,6 @@ impl StepRunner {
         } else {
             self.fill_inputs(laid, &base, None)?
         };
-        let images = self.content_copies(batch, tables)?;
 
         // The slot state's writes, ahead of the replay that reads them, from a staging turn no
         // copy in flight reads (`Slots::begin`): a step launched while earlier ones replay does
@@ -120,9 +117,6 @@ impl StepRunner {
             .start(&batch.columns, &batch.new_slots, base.is_decode())?;
         if !masks.is_empty() {
             self.slots.ban(&masks)?;
-        }
-        if !batch.shape.mode.progress {
-            self.place_content(batch, &images)?;
         }
 
         // A refused call's slot is restored from no checkpoint: its rows read no live block.
@@ -725,9 +719,6 @@ impl Forward for StepRunner {
 
 impl Runner for StepRunner {
     fn serves(&self, shape: &BatchShape) -> bool {
-        if shape.is_media() && self.content.is_some() {
-            return true;
-        }
         lock(&self.policy).serves(shape)
     }
 
@@ -772,7 +763,7 @@ impl Runner for StepRunner {
     }
 
     /// The runner's forward over `graphs`: the model, the slot state, the cache and the state
-    /// buffers, the scratch page set, the feature buffer and the union's regions are the
+    /// buffers, the scratch page set, the content staging and the union's regions are the
     /// runner's own, which idle inputs address only at their padding rows and pages.
     fn capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
         let shape = Form {
@@ -1127,12 +1118,10 @@ impl Runner for StepRunner {
         if let Some((_, reason)) = refused.first() {
             return Err(Error::Invalid(format!("batch {}: {reason}", batch.id.0)));
         }
-        let images = self.content_copies(batch, tables)?;
-
-        self.fill(batch, &bucket, None)?;
         if !batch.shape.mode.progress {
-            self.place_content(batch, &images)?;
+            self.place_content(batch)?;
         }
+        self.fill(batch, &bucket, None)?;
         Ok(bucket)
     }
 
@@ -1188,7 +1177,7 @@ impl Runner for StepRunner {
         let bucket = self.choose(batch)?;
         if !batch.columns.vision.is_empty() {
             return Err(Error::Unsupported(
-                "a paired forward of a prefill with image rows, whose feature buffer holds the \
+                "a paired forward of a prefill with image rows, whose content staging holds the \
                  images of the batch served last"
                     .into(),
             ));
@@ -1228,10 +1217,10 @@ impl Runner for StepRunner {
 
         let rows = &batch.columns.rows;
         let spans = columns::scratch_spans(rows, scratch.page_size, scratch.ahead)?;
+        // No row an earlier batch's content marked stays marked: the batch holds no image block.
+        self.place_content(batch)?;
         self.fill_inputs(batch, &bucket, Some(&spans))?;
         self.write_inputs(&bucket)?;
-        // No row an earlier batch's content marked stays marked.
-        self.place_content(batch, &[])?;
 
         // The rows' cached history reaches their scratch pages ahead of the forward.
         let first: Vec<u32> = spans.iter().map(|span| span.start).collect();
@@ -1327,7 +1316,7 @@ impl Runner for StepRunner {
         let bucket = self.choose(batch)?;
         if !batch.columns.vision.is_empty() {
             return Err(Error::Unsupported(
-                "a paired forward of a prefill with image rows, whose feature buffer holds the \
+                "a paired forward of a prefill with image rows, whose content staging holds the \
                  images of the batch served last"
                     .into(),
             ));
@@ -1528,9 +1517,7 @@ impl Runner for StepRunner {
         }
 
         let served = self.serve(batch, tables);
-        let needs_local_wait = self.pending_copy_waits.is_some()
-            || self.content.as_ref().is_some_and(ContentState::has_pending);
-        let ended = if needs_local_wait {
+        let ended = if self.pending_copy_waits.is_some() {
             self.wait_copies()
         } else {
             Ok(())
@@ -1575,30 +1562,19 @@ impl Runner for StepRunner {
         }
     }
 
-    /// The cache's memory, asked through the page-work hook ([`PageWork::Holds`]), and for a
-    /// runner lent a feature buffer the rank's media memory, where the encoder outputs lie.
+    /// The cache's memory, asked through the page-work hook ([`PageWork::Holds`]).
     fn maps(&mut self, region: u8) -> bool {
-        let media = self
-            .content
-            .as_ref()
-            .is_some_and(|content| content.holds(region));
-
         let cached = Cell::new(false);
         if let Some(hook) = self.page_work.as_mut()
             && let Err(error) = hook(PageWork::Holds(region, &cached))
         {
             tracing::warn!(region, %error, "the page-work hook does not state the cache's regions");
         }
-        media || cached.get()
+        cached.get()
     }
 
     fn copy(&mut self, copies: &[BlockCopy]) -> Result<()> {
         self.pending_copy_waits = None;
-        let copies = match self.content.as_mut() {
-            Some(content) => content.copy(copies, self.stream.as_ref())?,
-            None => copies.to_vec(),
-        };
-        let copies = copies.as_slice();
         let mut waits = Vec::new();
 
         match self.page_work.as_mut() {
@@ -1613,9 +1589,7 @@ impl Runner for StepRunner {
                 }
             }
         }
-        if !self.content.as_ref().is_some_and(ContentState::has_pending) {
-            self.pending_copy_waits = Some(waits);
-        }
+        self.pending_copy_waits = Some(waits);
         Ok(())
     }
 
@@ -1625,17 +1599,10 @@ impl Runner for StepRunner {
 
     fn wait_copies(&mut self) -> Result<()> {
         self.pending_copy_waits = None;
-        let ended = match self.page_work.as_mut() {
+        match self.page_work.as_mut() {
             Some(hook) => hook(PageWork::Ended),
             None => Ok(()),
-        };
-        let settled = match self.content.as_mut() {
-            Some(content) => content.settle(self.stream.as_ref()),
-            None => Ok(()),
-        };
-
-        ended?;
-        settled
+        }
     }
 }
 

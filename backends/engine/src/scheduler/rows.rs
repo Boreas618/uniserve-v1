@@ -11,6 +11,11 @@
 //!
 //! What a row reads of the request is immutable (its sampling parameters, its prompt) or the
 //! machine's record (the tokens `Requests` committed, for the bans and the penalties' history).
+//!
+//! A row of a request with images rotates each position from its logical place
+//! (`images::rotary`), and a prompt chunk names the image blocks the machine says it encodes
+//! (`LaunchRow::encodes`) as the batch's vision rows, each with its image: the runner encodes
+//! them before the forward, which reads their rows in place of the block's tokens.
 
 use std::collections::BTreeMap;
 
@@ -24,7 +29,7 @@ use crate::batch::{
     Batch, BatchId, Capacity, Extent, NewSlot, Row, Shape, StateCopy, StepMode, ValidationResult,
 };
 
-use super::Scheduler;
+use super::{Scheduler, images};
 
 /// The sampler's parameter columns of one row.
 const PARAMETERS: usize = PARAMETER_COLUMNS as usize;
@@ -112,6 +117,14 @@ impl Scheduler {
             }),
         };
         let end = start.checked_add(row.bound)?;
+        // A position's rotary position: its own, or its logical place among the request's images.
+        let rotary_of = |position: usize| {
+            if entry.images.is_empty() {
+                i32::try_from(position).ok()
+            } else {
+                i32::try_from(images::rotary(&entry.images, position)).ok()
+            }
+        };
         let (ids, rotary): (Vec<i32>, Vec<i32>) = match row.staged {
             // A prompt chunk stages its tokens at their positions.
             Some((from, to)) => {
@@ -120,16 +133,12 @@ impl Scheduler {
                     .iter()
                     .map(|token| i32::try_from(*token).ok())
                     .collect::<Option<Vec<_>>>()?;
-                let rotary = (from..to)
-                    .map(|position| i32::try_from(position).ok())
-                    .collect::<Option<Vec<_>>>()?;
+                let rotary = (from..to).map(rotary_of).collect::<Option<Vec<_>>>()?;
                 (ids, rotary)
             }
             // A row continued from the device states where it is expected to start.
             None => {
-                let rotary = (start..end)
-                    .map(|position| i32::try_from(position).ok())
-                    .collect::<Option<Vec<_>>>()?;
+                let rotary = (start..end).map(rotary_of).collect::<Option<Vec<_>>>()?;
                 (vec![0; row.bound], rotary)
             }
         };
@@ -139,10 +148,32 @@ impl Scheduler {
         // token after it, which the model scores there; the prompt's last position names none.
         // Positions scored before (a chunk computed again after a preemption) are not scored
         // twice.
+        // A request with images scores the text of its record: a position whose next is an
+        // image's row or the first token after a block scores nothing.
+        let text_end = if entry.images.is_empty() {
+            input.prompt_token_ids.len()
+        } else {
+            entry.prompt.len() - input.generated_token_ids.len()
+        };
+        let in_block = |position: usize| {
+            entry
+                .images
+                .iter()
+                .any(|block| block.offset <= position && position < block.end())
+        };
         let targets: Vec<i32> = match row.staged {
             Some((from, to)) if input.sampling.prompt_logprobs_requested() => (from..to)
                 .map(|position| {
-                    let next = input.prompt_token_ids.get(position + 1);
+                    let next = if entry.images.is_empty() {
+                        input.prompt_token_ids.get(position + 1)
+                    } else if position + 1 < text_end
+                        && !in_block(position)
+                        && !in_block(position + 1)
+                    {
+                        written.get(position + 1)
+                    } else {
+                        None
+                    };
                     match next {
                         Some(&token) if position >= entry.scored => {
                             i32::try_from(token).unwrap_or(-1)
@@ -227,7 +258,12 @@ impl Scheduler {
         let columns = &batch.columns;
         let index = u32::try_from(columns.rows.calls.len()).ok()?;
         let first = u32::try_from(columns.input_ids.len()).ok()?;
-        let cache_positions = rotary.clone();
+        // The cache positions are the row's own record positions; an image's rows share a rotary
+        // position but take a cache position each.
+        let (first_position, end_position) = row.staged.unwrap_or((start, end));
+        let cache_positions = (first_position..end_position)
+            .map(|position| i32::try_from(position).ok())
+            .collect::<Option<Vec<_>>>()?;
         let seq_len = i32::try_from(end).ok()?;
         let query_end = i32::try_from(first.checked_add(tokens)?).ok()?;
         let logits_row = if row.samples {
@@ -236,6 +272,22 @@ impl Scheduler {
             -1
         };
         let slot_column = i32::try_from(slot).ok()?;
+
+        // The image blocks the machine says the row encodes, whole in its staged positions.
+        let encoded: Vec<images::ImageBlock> = entry
+            .images
+            .iter()
+            .filter(|block| row.encodes.iter().any(|input| input.offset == block.offset))
+            .cloned()
+            .collect();
+        if encoded.len() != row.encodes.len() {
+            return None;
+        }
+        let vision = match row.staged {
+            Some(staged) => images::vision_rows(&encoded, staged, first)?,
+            None if encoded.is_empty() => Vec::new(),
+            None => return None,
+        };
         let page_size = page_size(capacity);
         let max_kv_len = capacity.max_model_len;
         let calls = columns.rows.calls.len();
@@ -277,6 +329,7 @@ impl Scheduler {
         if let Some(position) = restore {
             columns.state_copies.push(StateCopy { slot, position });
         }
+        columns.vision.extend(vision);
         batch.requests.push(id);
         batch.new_slots.extend(new_slot);
         Some(())

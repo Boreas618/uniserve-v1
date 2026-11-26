@@ -804,8 +804,8 @@ impl KvCacheMemory {
     /// (`BlockTables::changes`), on `stream` for an arena on a device and with `None` for one
     /// that holds none: the per-page state of each page placed since is reset (written flags
     /// cleared, scales set to one; a page is written before it is read), and the table rows that
-    /// changed are written. A change of a class the arena does not hold (an encoder output, a
-    /// media product) is no table's and is skipped.
+    /// changed are written. A change of a class the arena does not hold (a media product, a
+    /// stored trajectory) is no table's and is skipped.
     ///
     /// # Errors
     ///

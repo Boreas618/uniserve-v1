@@ -46,10 +46,10 @@
 //! commit copies the state after the last token that stands into the row's live pages
 //! (`copy_pages`).
 //!
-//! A runner lent a feature buffer ([`StepRunner::set_features`]) serves prefills with image
-//! rows: before the replay the encoder output each image block names is copied from the block
-//! the rank's tables hold into the buffer, and the forward of every prefill bucket takes the
-//! marked rows' embeddings from it and lends the batch its rotary coordinates (`features`).
+//! A runner given a content staging ([`StepRunner::set_content`]) serves prefills with image
+//! rows: before the replay each image block the batch carries is encoded into the staging at the
+//! block's token rows ([`content`]), and the forward of every prefill bucket takes the marked
+//! rows' embeddings from it and lends the batch its rotary coordinates.
 //!
 //! ## A step
 //!
@@ -78,7 +78,7 @@
 //!
 //! ## Steps in flight
 //!
-//! A batch that overlaps (`StepRunner::overlaps`: no expert union, no feature buffer) is served
+//! A batch that overlaps (`StepRunner::overlaps`: no expert union, no content staging) is served
 //! in two turns of the worker. [`Runner::start`] issues steps 1 to 8 and returns; the runner's
 //! lander thread waits for the event behind the step's read, reads the step's outputs into the
 //! batch's output and wakes the worker, which meanwhile issues its next job, the next step
@@ -157,7 +157,7 @@
 //!
 //! What a kernel generation's options fix of the runner is its shape: the buckets and the
 //! candidates a scored row reports (`GraphOptions`), with what follows from them (the config,
-//! the input layout, the samplers, the ban masks, the feature buffer) and the graphs captured
+//! the input layout, the samplers, the ban masks, the content staging) and the graphs captured
 //! for them. A
 //! generation of other options prepares the shape beside the serving one ([`Runner::reshape`]):
 //! its graphs are made over the runner's region or one of their own ([`Graphs::over`]) and
@@ -222,11 +222,9 @@ use self::readback::{Pending, Readback};
 use self::slots::Slots;
 use crate::error::Waker;
 use crate::error::{Error, Result};
-use crate::memory::buffers::BufferMemory;
 use crate::memory::context;
 use crate::memory::pool::{Blocks, View};
 use crate::memory::tables::{BlockCopy, BlockTables, Change};
-use crate::runner::DeviceCopy;
 use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::graphs::Graphs;
 use crate::runner::model::{Sampling, Scores};
@@ -1083,22 +1081,16 @@ impl StepRunner {
         Ok(snapshot + workspace + content + state_copy)
     }
 
-    /// Lends the runner a content buffer state, [`StepRunner::content_bytes`] of device memory it
-    /// allocates on its stream's device, through which it serves content encoding and prefills
-    /// with content rows in `memory` at class `class`.
+    /// Gives the runner its content staging, [`StepRunner::content_bytes`] of device memory it
+    /// allocates on its stream's device, through which a prefill encodes its image blocks before
+    /// its forward and the forward reads their rows ([`ContentState`]).
     ///
     /// # Errors
     ///
     /// [`Error::Invalid`] for a model without a content-keyed context; the driver's refusal of the
     /// allocation.
-    pub(crate) fn set_content(&mut self, memory: Arc<BufferMemory>, class: u8) -> Result<()> {
-        let content = ContentState::new(
-            &self.model,
-            self.layout.tokens(),
-            self.stream.as_ref(),
-            memory,
-            class,
-        )?;
+    pub(crate) fn set_content(&mut self) -> Result<()> {
+        let content = ContentState::new(&self.model, self.layout.tokens(), self.stream.as_ref())?;
 
         let function = content.function().to_owned();
         if !self.config.functions.iter().any(|f| f == &function) {
@@ -1108,20 +1100,12 @@ impl StepRunner {
         Ok(())
     }
 
-    /// The copies that place `batch`'s content rows through `tables` (`content`); none for a
-    /// runner lent no content buffer.
-    fn content_copies(&self, batch: &Batch, tables: &BlockTables) -> Result<Vec<DeviceCopy>> {
-        match &self.content {
-            Some(content) => content.copies(batch, tables),
-            None => Ok(Vec::new()),
-        }
-    }
-
-    /// Issues `copies`, those of [`StepRunner::content_copies`], and marks `batch`'s content
-    /// rows, on the runner's stream ahead of the replay.
-    fn place_content(&mut self, batch: &Batch, copies: &[DeviceCopy]) -> Result<()> {
+    /// Encodes `batch`'s image blocks into the content staging and marks their rows, on the
+    /// runner's stream ahead of the batch's inputs and replay, after clearing the marks an earlier
+    /// batch set ([`ContentState::encode`]); nothing for a runner of no content staging.
+    fn place_content(&mut self, batch: &Batch) -> Result<()> {
         match self.content.as_mut() {
-            Some(content) => content.issue(batch, copies, self.stream.as_ref()),
+            Some(content) => content.encode(&self.model, &self.graphs, self.stream.as_ref(), batch),
             None => Ok(()),
         }
     }
@@ -1226,7 +1210,7 @@ impl StepRunner {
     /// The shape of `options` (module documentation, "Shapes") computing with `model`, over the
     /// graphs `graphs` makes for the bytes of its input tensors: its config with the phases its
     /// buckets serve, its buckets (their capacity classes for a member of an expert union), its
-    /// input layout, its ban masks, its samplers and the feature buffer, each of the serving
+    /// input layout, its ban masks, its samplers and the content staging, each of the serving
     /// shape's that the options leave as they are shared. On the `device`, what differs is
     /// allocated on the runner's stream; otherwise it is made of meta tensors, for a measurement.
     ///
@@ -1553,7 +1537,7 @@ impl StepRunner {
 
         refuse_drawn_rows(shape, &columns.parameters, &columns.rows.logits_rows)?;
 
-        // Image rows are placed by the prefill of a runner lent a feature buffer, and work the
+        // Image rows are placed by the prefill of a runner given a content staging, and work the
         // runner states no bucket for is refused by its name, never served as text.
         let prefill = !shape.is_decode();
         if !columns.vision.is_empty() && (self.content.is_none() || !prefill) {

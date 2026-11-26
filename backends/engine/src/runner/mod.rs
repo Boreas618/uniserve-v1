@@ -39,12 +39,10 @@
 //!
 //! A runner states the memory it holds by region, the number the buffer pool's response to `Open`
 //! gave it ([`Runner::maps`]): the regions of the memory its owners lent it, such as the KV
-//! cache's units and host pages, or the rank's media memory. A copy is run by a runner that maps
+//! cache's units and host pages. A copy is run by a runner that maps
 //! the regions of both runs of each of its pairs, whichever phase the batch it starts with is:
 //! the batch's runner when it does, so the copy shares the batch's stream, and otherwise the
-//! first runner of the rank that does, in the worker's order. A KV copy that starts with a
-//! vision encode is run by the causal runner, and a trajectory's save that starts with an encode
-//! by the denoiser, the one media runner that maps the trajectory rows. A copy without runs lies
+//! first runner of the rank that does, in the worker's order. A copy without runs lies
 //! in other ranks' memory and asks nothing of this rank. A copy with runs that no runner maps is
 //! a defect of the rank's wiring: no runner is passed it, and the worker reports it failed
 //! (`Finish { ok: false }`) and logs the regions no runner maps.
@@ -59,8 +57,8 @@
 //! control plane in the buffer pool's design):
 //!
 //! - Every address a forward reads or writes in a request's memory comes from the tables: a
-//!   token's cache position, a recurrent-state checkpoint's position, an encoder output's or a
-//!   media product's position, each turned into units by [`BlockTables::units`] under the row's
+//!   token's cache position, a recurrent-state checkpoint's position or a media product's
+//!   position, each turned into units by [`BlockTables::units`] under the row's
 //!   slot. A position without an entry is refused before anything is launched.
 //! - A batch writes only entries [`BlockTables::writable`] states writable; a row that would write
 //!   a read-only entry, or a position without an entry, is refused before anything is launched.
@@ -862,13 +860,4 @@ pub(crate) unsafe fn issue(copies: &[DeviceCopy], stream: Option<&Stream>) -> Re
         unsafe { platform::memcpy_async(to, from, bytes, stream) }?;
     }
     Ok(())
-}
-
-/// Waits for everything issued on `stream`, a media runner's: its forwards, the copies of their
-/// outputs and the copies that started with its batch. With no stream nothing was issued.
-pub(crate) fn settle(stream: Option<&Stream>) -> Result<()> {
-    match stream {
-        Some(stream) => Ok(stream.synchronize()?),
-        None => Ok(()),
-    }
 }

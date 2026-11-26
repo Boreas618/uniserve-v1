@@ -300,7 +300,6 @@ pub(crate) fn host_batch(id: u64, group: GroupId, function: &'static str, dealt:
         rounds: 0,
         unit: 0,
         rank: None,
-        image: None,
         results: vec![0, 1],
         reads: 1,
         record: None,

@@ -4,8 +4,7 @@
 //! A rank divides what its GPU's quota leaves it once its weights are mapped, from figures that
 //! are stated or measured by then (`crate::memory::division`): the process's own bytes, the
 //! graph regions and shadow regions the runners' profile runs state, the expert transport of a
-//! union member, on a rank that encodes images its region of encoder outputs and its causal
-//! runner's feature buffer, and the storages its request slots and its arena's tables and step
+//! union member, on a rank that encodes images its runner's content staging, and the storages its request slots and its arena's tables and step
 //! pages take, within its own share of the GPU (its worker group's `mem_fraction_static`). The
 //! request slots are the deployment's running requests, or as many as the share holds beside the
 //! rest and the arena's fewest units when fewer fit (`division::request_slots`).
@@ -300,8 +299,7 @@ impl ModelRunner {
     ///
     /// `regions` are the `(name, bytes)` of the rank's regions that do not grow with the request
     /// slots, made at its start: its graph and scratch pools ([`Self::pools`]) and, on a rank that
-    /// encodes images, its region of encoder outputs (which the resident pool holds) and its
-    /// causal runner's feature buffer, and the expert transport of a union member
+    /// encodes images, its runner's content staging, and the expert transport of a union member
     /// ([`ModelRunner::transport_bytes`]).
     ///
     /// The request slots are the deployment's running requests, or as many as what the GPU's

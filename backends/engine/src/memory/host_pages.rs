@@ -4,9 +4,8 @@
 //! rank index, which holds the rank's part of every unit at the same index, unit `u` at byte
 //! `u × bytes` (`storage::protocol::Request::HostPart`). Ranks of one index share the part, in
 //! every epoch that names the region. The KV cache maps its part of each context class's host
-//! region, one block a unit (the block's pages on the rank, back to back), and the media memory
-//! its parts of the encoder and latent regions;
-//! each maps it here, writable and registered for device copies, and addresses its units
+//! region, one block a unit (the block's pages on the rank, back to back), here, writable and
+//! registered for device copies, and addresses its units
 //! through it. The buffer pool decides which units hold what; the rank copies.
 //!
 //! A process maps each part it copies with once, whatever number of its ranks copy with it
@@ -38,16 +37,6 @@ pub(crate) fn numa_node(device: DeviceId) -> Option<u32> {
         .attribute(DeviceAttribute::HostNumaId)
         .ok()
         .and_then(|node| u32::try_from(node).ok())
-}
-
-/// The pages a pool of request state holds when the requests in flight hold `running` pages:
-/// theirs and as many again for preempted requests waiting to resume.
-///
-/// A request that resumes is admitted before every request that starts, so the requests still
-/// to resume hold at most what the latest preemption stored, and an epoch on trial stores its
-/// own while the epoch it succeeds keeps its pages for a rollback.
-pub(crate) fn resuming_pages(running: u64) -> u64 {
-    2 * running
 }
 
 /// The rank's part of one host region, mapped into the rank and registered with its device.
@@ -127,16 +116,6 @@ impl HostPart {
         }
         Ok(self.storage.address() + offset)
     }
-
-    /// The mapped storage of the part, registered for device copies.
-    pub(crate) fn storage(&self) -> &Arc<Storage> {
-        &self.storage
-    }
-
-    /// How many units the part holds.
-    pub(crate) fn units(&self) -> u32 {
-        self.units
-    }
 }
 
 /// One part's place in [`HostParts`]: its mapping once one succeeded, behind a lock of its own.
@@ -194,32 +173,5 @@ impl HostParts {
         )?);
         *slot = Some(Arc::clone(&held));
         Ok(held)
-    }
-}
-
-/// The host encoder region: the size of its units, how many units a group's outputs take, and the
-/// digest of its layout.
-pub(crate) mod encoders {
-    /// The unit encoding, as the layout digest describes it beside the unit's bytes: units encoded
-    /// otherwise are described otherwise, and so are another layout.
-    const PAGE_ENCODING: &str = "an output's bytes, its rows in order, over consecutive units";
-
-    /// The bytes of one unit of a rank's part, which the region's statement (`Region::unit_bytes`),
-    /// its layout digest and every rank's mapping read.
-    pub(crate) const PAGE_BYTES: u64 = 256 << 10;
-
-    /// The units the region holds for one worker group of `request_slots` slots whose largest
-    /// outputs per request take `largest` bytes.
-    pub(crate) fn pool_pages(largest: &[u64], request_slots: usize) -> u64 {
-        let request: u64 = largest.iter().map(|bytes| bytes.div_ceil(PAGE_BYTES)).sum();
-        super::resuming_pages(request_slots as u64 * request)
-    }
-
-    /// The digest of the byte layout of the region's units: the unit encoding and the unit's bytes.
-    pub(crate) fn layout() -> [u8; 32] {
-        let mut digest = ::storage::key::Digest::new(b"evoserve-encoder-page-layout");
-        digest.text(PAGE_ENCODING);
-        digest.number(PAGE_BYTES);
-        digest.finish()
     }
 }

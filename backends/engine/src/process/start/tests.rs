@@ -20,11 +20,9 @@ use std::time::Instant;
 
 use crate::batch::{Capacity, Shape, StepMode};
 use crate::executor::peers::Liveness;
-use crate::memory::buffers::UNIT_BYTES;
-use crate::memory::encoders;
 use proto::config::EngineArgs;
 use proto::request::GenerationLimits;
-use storage::runtime::{GroupId, Medium, Open};
+use storage::runtime::{GroupId, Open};
 
 use super::{Engine, FIRST_GENERATION, lowered, start};
 use crate::memory::client::{StorageClient, StorageLaunch};
@@ -473,8 +471,9 @@ fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefill
     let liveness = Liveness::new(Arc::new(|| {}));
     let engine = start(&launch, &storage, built_in_schedule(), liveness, no_room()).unwrap();
 
-    // The rank's one worker serves the prefills and the image encodings: its causal runner and
-    // its vision runner. A row of an encoder output is a row of features and its coordinates.
+    // The rank's one worker serves the prefills and the image encodings, which a prefill
+    // computes into its runner's content staging before its forward. A row of an encoder output
+    // is a row of features and its coordinates.
     let feature_bytes: u32 = 2048 * 2 + 3 * 4;
     assert_eq!(engine.workers.len(), 1);
     for function in ["prefill", "decode", "encode_image"] {
@@ -485,17 +484,6 @@ fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefill
     assert_eq!(capacity.feature_bytes, feature_bytes);
     assert_ne!(capacity.encoder_identity, "");
 
-    // An admitted image's block is written whole by one prefill, so it holds at most the 32
-    // rows of the widest prefill bucket: the vision runner captures the grids of 32 rows and of
-    // each doubling below, of `2 × 2` patches a row, and none of the tower's larger grids.
-    let encodes: Vec<u32> = capacity
-        .buckets
-        .iter()
-        .filter(|shape| shape.function == "encode_image")
-        .map(|shape| shape.tokens)
-        .collect();
-    assert_eq!(encodes, [128, 64, 32, 16, 8, 4]);
-
     // The limits the engine reports: an image's grid within the widest prefill bucket, which
     // writes it whole, and its features at that many rows.
     assert_eq!(engine.limits.max_vit_grid_tokens, 32);
@@ -505,34 +493,22 @@ fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefill
     );
     assert_ne!(engine.limits.encoder_cache_entries, 0);
 
-    // The session: after the cache groups, the class of encoder outputs, sized per request, its
-    // host copies in the host region of encoder outputs; the group's region of them holds eight
-    // outputs of the largest admitted image, 32 rows, in 256-byte units.
+    // The session holds no encoder output: after the cache groups, the class of stored
+    // trajectories follows, and no region holds images' features.
     {
         let head = service::lock(engine.head.as_ref().unwrap());
         let (open, _) = head.session().unwrap();
-        let class = capacity.cache_groups.len();
-        // A text deployment holds no product: the class of stored trajectories follows.
-        assert_eq!(usize::from(open.trajectory), class + 1);
-        let outputs = &open.classes[class];
-        assert_eq!(outputs.units, 0);
-        let (host, _) = outputs.host.unwrap();
-        let host = &open.regions[usize::from(host)];
-        assert!(host.name.starts_with("host encoders"), "{}", host.name);
-        assert_eq!(
-            (host.tier, host.part_bytes),
-            (Medium::Host, encoders::PAGE_BYTES)
+        assert_eq!(usize::from(open.trajectory), capacity.cache_groups.len());
+        assert!(
+            open.regions
+                .iter()
+                .all(|region| !region.name.contains("encoders")),
+            "{:?}",
+            open.regions
+                .iter()
+                .map(|region| &region.name)
+                .collect::<Vec<_>>()
         );
-
-        let regions = &open.groups[0].regions[class];
-        assert_eq!(regions.len(), 1);
-        let region = &open.regions[usize::from(regions[0])];
-        assert_eq!(
-            (region.tier, region.part_bytes),
-            (Medium::Device, UNIT_BYTES)
-        );
-        let largest = 32 * u64::from(feature_bytes);
-        assert_eq!(u64::from(region.units), 8 * largest.div_ceil(UNIT_BYTES));
     }
 
     let mut outputs = Vec::new();
@@ -666,7 +642,6 @@ fn capacity(functions: &[&str], tokens: u32, feature_bytes: u32) -> Capacity {
     for &f in functions {
         if f == "encode_image" {
             encoders.insert(proto::request::ImageEncoder::Vision, f.to_owned());
-            buckets.push(Shape::encode_image(4, 0));
         } else if f == "encode_latent" {
             encoders.insert(proto::request::ImageEncoder::Latent, f.to_owned());
             buckets.push(Shape::host_tokens(f.to_owned(), 4, 0));

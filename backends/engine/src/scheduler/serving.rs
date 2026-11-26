@@ -38,7 +38,8 @@
 //! group than its own (that work is formed in no step: the request moves first), `Lend` for a
 //! request submitted to transfer once its first token is committed, and an arrival's `import` for
 //! one submitted with a lend. It gives none of the host tier's inputs (`Store`, `Demote`,
-//! `Prefetch`), and multimodal rows are refused at validation.
+//! `Prefetch`). A request's input images are inputs of its arrival, whose blocks each step that
+//! reaches them encodes before its forward ([`super::images`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU32;
@@ -206,10 +207,11 @@ impl Scheduler {
             }
         };
         let mut entry = Entry::new(*request, self.epoch, Instant::now(), window.get(), warm_up);
+        let laid = self.lay_out_images(&mut entry);
         let refusal = if let Some(drain) = &self.draining {
             // A drain admits nothing: the request continues elsewhere, having computed nothing.
             Some(super::types::migratable(drain.cause))
-        } else if let Err(message) = self.validate(&entry) {
+        } else if let Err(message) = laid.and_then(|()| self.validate(&entry)) {
             Some(Event::Rejected {
                 kind: RejectionKind::Invalid,
                 message,
@@ -264,8 +266,8 @@ impl Scheduler {
 
     /// Checks a token request against the deployment before it is queued (SD §3.2); the message
     /// rejects it as invalid. It is refused when no group holds a KV cache, when it fails its own
-    /// validation (`GenerationRequest::validate`), when it carries images (the machine has no
-    /// rows of encoder outputs yet), when the groups do not serve a feature it needs, when its
+    /// validation (`GenerationRequest::validate`), when its images are ones no group encodes or
+    /// no step holds whole, when the groups do not serve a feature it needs, when its
     /// prompt is empty or no shorter than the longest sequence, and when it needs more than the
     /// deployment's generation limits allow.
     fn validate(&self, entry: &Entry) -> Result<(), String> {
@@ -280,14 +282,8 @@ impl Scheduler {
         if let Err(error) = request.validate() {
             return Err(format!("invalid generation request: {error:?}"));
         }
-        if !request.multimodal_inputs.images.is_empty() {
-            return Err(
-                "this engine's scheduler serves text generation: a request with input images \
-                 needs the serving machine's encoder-output rows"
-                    .to_owned(),
-            );
-        }
-        if let Err(feature) = self.limits.covers(request.required_features()) {
+        self.validate_images(entry)?;
+        if let Err(feature) = self.limits.covers(self.required_features(entry)) {
             return Err(format!(
                 "generation request requires worker feature `{feature}`, but the worker does \
                  not support it"
@@ -307,7 +303,7 @@ impl Scheduler {
 
     /// The waiting requests the schedule rejects end now; then the waiting requests reach the
     /// machine in their order while a group has a slot: each on the token group that holds the
-    /// fewest requests below its slots.
+    /// fewest requests below its slots, and that encodes images for a request with images.
     pub(super) fn admit(&mut self) {
         if self.waiting.is_empty() || self.paused || self.draining.is_some() {
             return;
@@ -323,7 +319,9 @@ impl Scheduler {
             }
             let home = (0..self.groups.len())
                 .filter(|&index| {
-                    self.homes_request(index, id) && self.groups[index].held < self.slots(index)
+                    self.homes_request(index, id)
+                        && self.groups[index].held < self.slots(index)
+                        && self.hosts_images(index, id)
                 })
                 .min_by_key(|&index| self.groups[index].held);
             let Some(home) = home else {
@@ -343,6 +341,7 @@ impl Scheduler {
             entry.mapping = true;
             super::spans::admission_begins(entry);
             self.pair.submit(runtime::Request::Attach { owner, group });
+            let inputs = self.image_inputs(id, home);
             let Some(entry) = self.cache.get(&id) else {
                 continue;
             };
@@ -363,7 +362,7 @@ impl Scheduler {
                 },
                 home: u32::try_from(home).unwrap_or(u32::MAX),
                 params: Vec::new(),
-                inputs: Vec::new(),
+                inputs,
                 salt: salt(input),
                 // A request whose policy reads no cache, or one that scores its prompt (every
                 // prompt position must be computed to score it), maps no cached prefix.
@@ -471,6 +470,9 @@ impl Scheduler {
         let inputs = self.inputs();
         self.schedule.serve(inputs);
         let budget = self.step_budget();
+        // A pick of a request with images holds its blocks whole (`images::hold_whole`).
+        let reaches = self.reaches(&requests);
+        let tokens = budget.tokens;
         let homes: HashMap<u64, u32> = requests
             .iter()
             .map(|&id| {
@@ -544,6 +546,8 @@ impl Scheduler {
                             (group, stays)
                         })
                         .collect();
+                    let ids: Vec<u64> = requests.iter().map(|(_, id)| *id).collect();
+                    let answered = super::images::hold_whole(answered, &ids, &reaches, tokens);
                     answer(requests, groups, answered)
                 }
                 Err(error) => {
@@ -986,7 +990,9 @@ impl Scheduler {
                 Some((step()?.to_owned(), if verifies { 1 + drafts } else { 1 }))
             }
         };
-        named.map(|(function, positions)| (self.function_number(&function), positions))
+        named
+            .map(|named| self.fit_images(id, view, named))
+            .map(|(function, positions)| (self.function_number(&function), positions))
     }
 
     /// The number of `function` in the function table, interned the first time it is named.
