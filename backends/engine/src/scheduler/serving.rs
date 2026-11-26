@@ -2359,12 +2359,22 @@ impl Scheduler {
     /// its key by, its context and its key's form (a snapshot of an overwritten class, a tail
     /// where it holds fewer positions than a block, else by content or by prefix as its context
     /// is declared). A refusal lists nothing; the request is admitted either way.
+    ///
+    /// The listing of a scheduler that serves again after a drain ([`Scheduler::lists_first`])
+    /// also corrects what the machine knows: each block of the group the machine knows and the
+    /// pool no longer lists as held (another session evicted it meanwhile) is forgotten before
+    /// the request is admitted, keeping its host copy when the tier holds one (`Demote`;
+    /// `Reclaim` otherwise), without an eviction, as a map's miss forgets what it found gone.
+    /// A block still committing is not yet listed and is kept.
     fn listed(&mut self, completion: Completion) {
         let Some(list) = self.listing.pop_front() else {
             return;
         };
+        let relist = std::mem::take(&mut self.relist);
         let mut blocks = Vec::new();
         let mut tiered = Vec::new();
+        let mut held_keys = std::collections::HashSet::new();
+        let listing = matches!(completion, Completion::Listing { .. });
         if let Completion::Listing { keys } = completion {
             let bit = 1u64.checked_shl(list.group()).unwrap_or(0);
             let decls = self.serving.contexts().decls().to_vec();
@@ -2390,6 +2400,7 @@ impl Scheduler {
                 if held & bit == 0 {
                     continue;
                 }
+                held_keys.insert(key);
                 let Some(context) = self.contexts.iter().position(|of| *of == class) else {
                     continue;
                 };
@@ -2406,7 +2417,10 @@ impl Scheduler {
                 blocks.push((self.blocks.identity(key), digest, context, form));
             }
         }
-        let first = !self.listed_once;
+        if relist && listing {
+            self.forget_unlisted(list.group() as usize, &held_keys);
+        }
+        let first = !self.listed_once || relist;
         self.listed_once = true;
         self.take(list.listed(blocks, tiered));
         self.perform();
@@ -2417,10 +2431,51 @@ impl Scheduler {
         }
     }
 
+    /// The machine forgets each block of group `group` it knows by an identity whose key the
+    /// pool's listing does not hold there (`held`) and that no commit of this scheduler still
+    /// waits for: its host copy is kept when the tier holds one (`Demote`), else it is reclaimed
+    /// (`Reclaim`), without an eviction of a key the pool no longer holds.
+    fn forget_unlisted(&mut self, group: usize, held: &std::collections::HashSet<Key>) {
+        let tier: std::collections::HashSet<evoserve_core::key::Key> = self
+            .serving
+            .contexts()
+            .tier_blocks()
+            .into_iter()
+            .map(|(digest, _)| digest)
+            .collect();
+        let gone: Vec<(usize, evoserve_core::key::Key)> = self
+            .serving
+            .contexts()
+            .shared_blocks(group)
+            .into_iter()
+            .filter_map(|(digest, shared)| shared.id.map(|id| (id, digest)))
+            .filter(|(_, digest)| {
+                let key = Key(digest.0);
+                !held.contains(&key) && !self.committing(&key)
+            })
+            .collect();
+        if !gone.is_empty() {
+            tracing::info!(
+                group,
+                forgotten = gone.len(),
+                "blocks the machine knows are no longer in the pool after a drain: the machine                  forgets them"
+            );
+        }
+        for (block, digest) in gone {
+            self.vanished.insert(block);
+            if tier.contains(&digest) {
+                self.take(Input::Demote { block });
+            } else {
+                self.take(Input::Reclaim { block });
+            }
+        }
+    }
+
     /// Whether an arrival asks the pool for its catalogue before any other does: with a host
-    /// tier, which outlives the engines, until the scheduler first learned the catalogue.
+    /// tier, which outlives the engines, until the scheduler first learned the catalogue; and
+    /// after a drain, until the scheduler learned the catalogue again.
     fn lists_first(&self) -> bool {
-        !self.hosted.is_empty() && !self.listed_once
+        self.relist || (!self.hosted.is_empty() && !self.listed_once)
     }
 
     /// `Load`: the host tier's blocks a waiting request's start reaches are copied into its

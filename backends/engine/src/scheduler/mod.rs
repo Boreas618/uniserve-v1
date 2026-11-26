@@ -255,6 +255,11 @@ pub struct Scheduler {
     /// Whether the scheduler learned the pool's catalogue once (a `List` answered): until then
     /// every arrival may find blocks an engine before this one left in the pool.
     listed_once: bool,
+    /// Whether the scheduler drained since it last learned the pool's catalogue: while another
+    /// epoch served, a session sharing the pool may have evicted blocks the machine still knows,
+    /// so the first arrival after the scheduler serves again lists the catalogue, and the
+    /// machine forgets what the pool no longer holds ([`Scheduler::listed`]).
+    relist: bool,
     /// A `Demote`'s reply and the keys it waits for: sent, with the blocks demoted, once every
     /// store it issued ended.
     demoting: Option<(Sender<u32>, HashSet<storage::Key>, u32)>,
@@ -566,6 +571,7 @@ impl Scheduler {
             loading: Vec::new(),
             load_copies: HashMap::new(),
             listed_once: false,
+            relist: false,
             demoting: None,
             windows,
             preempted: VecDeque::new(),
@@ -782,6 +788,7 @@ impl Scheduler {
             }
             Message::Resume => self.resume(),
             Message::Drain(cause, deadline, shrink, reply) => {
+                self.relist = true;
                 self.draining = Some(Drain {
                     reply,
                     cause,
