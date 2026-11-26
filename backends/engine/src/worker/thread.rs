@@ -1258,6 +1258,13 @@ impl Thread {
         let kernels = self.serving()?;
         let number = kernels.number();
 
+        // What a runner captures itself is captured first, on this thread, before any request.
+        for runner in &mut self.runners {
+            runner
+                .warm()
+                .inspect_err(|error| self.readiness.fail(number, error.to_string()))?;
+        }
+
         let mut buckets = Vec::new();
         for (index, runner) in self.runners.iter().enumerate() {
             let captured = runner.graphs().buckets();

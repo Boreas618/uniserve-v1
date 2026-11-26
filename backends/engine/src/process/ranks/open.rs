@@ -25,7 +25,7 @@ use crate::memory::pool::{CacheRegions, KvCacheMemory, Placement};
 use crate::memory::tables::BlockTables;
 use crate::process::binding::{self, Served};
 use crate::runner::graphs::{Graphs, LaunchBarrier};
-use crate::runner::media::MediaRunner;
+use crate::runner::media::{Captures, MediaRunner};
 use crate::runner::step::StepRunner;
 use crate::runner::{Runner, RunnerId};
 use crate::worker::{Sequences, Worker};
@@ -327,10 +327,12 @@ fn open_rank(
     // A media rank's runner computes in its media region, the graph pool's region of its one
     // runner, on the rank's stream.
     if media {
-        // The region's start holds every slot's request buffers, which outlive a call; the
-        // calls compute in the rest, whose allocator each call starts empty.
+        // The region's start holds the captured state and every slot's request buffers, which
+        // outlive a call; the calls compute in the rest, whose allocator each call starts empty.
         let region = pool.region(RunnerId(0))?;
-        let held = u64::from(slots).saturating_mul(rank.peaks.buffers);
+        let held = u64::from(slots)
+            .saturating_mul(rank.peaks.buffers)
+            .saturating_add(rank.peaks.state);
         let held = usize::try_from(held)
             .ok()
             .filter(|held| *held <= region.bytes())
@@ -461,21 +463,29 @@ fn media_runner(
     if rank.union.is_some() {
         bail!("a model of no token step routes no expert, so its ranks join no expert union");
     }
-    let functions = model_runner.media_functions()?;
+    let (functions, computes) = model_runner.media_functions()?;
+    let (processors, modules) = model_runner.processors();
+    // The runner captures over the same records its profile run computed over, so the state it
+    // allocates is the one the profile sized the region for.
+    let records = model_runner
+        .media_records(&processors, &modules)
+        .context("lowering the deployment's requests the rank captures its calls for")?;
+    let captures = Captures::of(rank.model.as_ref(), &computes, &records)
+        .context("stating the media calls the rank captures")?;
     Ok(MediaRunner::new(
         Arc::clone(&rank.model),
-        functions,
+        (functions, computes, captures),
         (graphs, buffers, rank.peaks.inputs),
         stream,
         Arc::clone(cache),
         model_runner.partitionings(&rank.block_axes),
-        model_runner.processors(),
+        (processors, modules),
         (
             rank.group.clone(),
             model_runner.member.position as usize,
             model_runner.media_ranks()?,
         ),
-    ))
+    )?)
 }
 
 /// The media memory of rank index `rank` that encodes images, in its group `group` of the

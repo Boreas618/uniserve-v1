@@ -1050,6 +1050,7 @@ fn load_rank(
             shadow: graphs.shadow_peak(StepRunner::cache_writes(&meta_config, &layout)),
             inputs: graphs.input_peak(),
             buffers: 0,
+            state: 0,
         };
         drop(profiled);
 
@@ -1382,6 +1383,7 @@ fn profile_media(
         measured.peak = measured.peak.max(each.peak);
         measured.buffers = measured.buffers.max(each.buffers);
         measured.inputs = measured.inputs.max(each.inputs);
+        measured.state = measured.state.max(each.state);
     }
     Ok((keys, measured))
 }

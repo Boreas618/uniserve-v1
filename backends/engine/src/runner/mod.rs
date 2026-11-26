@@ -266,6 +266,19 @@ pub trait Runner: Forward {
     /// What allocating the instance's own tensors fails with.
     fn capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>>;
 
+    /// Captures what the runner captures itself, on the worker's thread at its warm-up, before
+    /// the capture thread is handed the buckets the runner states ([`Forward::buckets`]): every
+    /// rank of a group calls it at the same point of its start, so an eager forward it runs
+    /// meets its group's collectives. The default captures nothing.
+    ///
+    /// # Errors
+    ///
+    /// What fails the warm-up; a runner that computes a bucket it could not capture eagerly
+    /// returns none.
+    fn warm(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// Additional independent capture instances for concurrent warm-up CUDA graph capture on the
     /// same device, each owning its own Wasm model instance and capture stream over the runner's
     /// shared weights and graph pool region. Returns empty by default for runners that capture

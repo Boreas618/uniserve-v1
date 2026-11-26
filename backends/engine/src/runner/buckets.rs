@@ -188,6 +188,18 @@ impl fmt::Display for Bucket {
                 write!(formatter, "{}/{} expert rows", self.shape(), self.capacity)?;
             }
             Extent::None => self.shape().fmt(formatter)?,
+            Extent::Media {
+                frames,
+                width,
+                height,
+                text_rows,
+                condition_rows,
+            } => write!(
+                formatter,
+                "{} of {frames} frames at {width}x{height}, {text_rows} text rows and \
+                 {condition_rows} condition rows",
+                self.function
+            )?,
         }
         if self.microbatches > 1 {
             write!(formatter, " in {} microbatches", self.microbatches)?;

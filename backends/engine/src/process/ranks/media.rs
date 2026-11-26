@@ -207,10 +207,10 @@ impl ModelRunner {
     }
 
     /// What the division sizes the media runner of a rank by, whose profile run measured
-    /// `measured` ([`crate::runner::media::MediaRunner::profile`]): its region, every slot's
-    /// buffers at its start and one call's activations after them (the profile measures a call
-    /// from an empty region, as a serving call starts); the host values one call copies; and one
-    /// slot's buffers.
+    /// `measured` ([`crate::runner::media::MediaRunner::profile`]): its region, the captured
+    /// state and every slot's buffers at its start and one call's activations after them (the
+    /// profile measures a call from an empty region, as a serving call starts); the host values
+    /// one call copies; one slot's buffers; and the captured state.
     pub(crate) fn media_peaks(
         &self,
         measured: crate::runner::media::Measured,
@@ -219,10 +219,12 @@ impl ModelRunner {
         super::memory::Peaks {
             graph: measured
                 .peak
-                .saturating_add(slots.saturating_mul(measured.buffers)),
+                .saturating_add(slots.saturating_mul(measured.buffers))
+                .saturating_add(measured.state),
             shadow: 0,
             inputs: measured.inputs,
             buffers: measured.buffers,
+            state: measured.state,
         }
     }
 }

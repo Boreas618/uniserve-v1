@@ -1338,6 +1338,54 @@ impl Graphs {
         Ok(())
     }
 
+    /// Prepares a step of `bucket` as [`Graphs::prepare_inputs_sized`] does, with no bytes of
+    /// input tensors, for a forward whose launches its bucket does not fix alone (a media call,
+    /// whose bucket stands for the request shapes that map to it): the forward runs under the
+    /// meta context with the kernels of the graph it prepares for, recording its launches, and the
+    /// step is prepared only when its launches, their fingerprints and its input copies are the
+    /// ones that graph's capture recorded. Returns whether it was: `false`, with nothing prepared,
+    /// when the bucket holds no graph or the forward launches otherwise, which the caller then
+    /// computes eagerly.
+    ///
+    /// # Errors
+    ///
+    /// What the forward refuses.
+    pub(crate) fn prepare_matching(&self, runner: &dyn Forward, bucket: &Bucket) -> Result<bool> {
+        let chosen = {
+            let state = self.state.borrow();
+            state
+                .chosen(bucket, state.stamp)
+                .map(|(generation, graph)| {
+                    (
+                        generation,
+                        (
+                            graph.table.clone(),
+                            graph.prints.clone(),
+                            graph.copies.clone(),
+                        ),
+                        Arc::clone(&graph.kernels),
+                    )
+                })
+        };
+        let Some((generation, captured, kernels)) = chosen else {
+            return Ok(false);
+        };
+
+        // A slot no replay takes is taken again by the next step: its copies are none.
+        let slot = self.fill_slot_sized(0, |_| Ok(()))?;
+        self.preparing.set_kernels(kernels);
+        self.lend_values(&self.preparing, slot)?;
+        let (table, prints, copies, _) =
+            self.meta_forward(&self.preparing, runner, bucket, true)?;
+        if (table, prints, copies) != captured {
+            return Ok(false);
+        }
+
+        self.state.borrow_mut().prepared =
+            Some(Prepared::Inputs(bucket.clone(), slot, Some(generation), 0));
+        Ok(true)
+    }
+
     /// States the changed functions in `bucket` uncompared for `reason`: a shadow batch whose
     /// paired forward computes none of its calls (`Runner::snapshot_shadow`). [`Graphs::uncompared`]
     /// names it until the generation ends.
