@@ -249,8 +249,9 @@ pub struct Config {
     #[reload(epoch)]
     pub load_format: Option<String>,
     /// Options of the model's multimodal processor; the processor refuses
-    /// one it does not take.
-    #[reload(daemon)]
+    /// one it does not take. The engines' processor sizes requests by them, and an engine
+    /// profiles the largest requests they admit at its start.
+    #[reload(epoch)]
     pub mm_processor_kwargs: serde_json::Map<String, Value>,
     /// The deployment's root package as the engines build it, set by the base when it reads
     /// the package ([`crate::package::Package`]) and never stated: its directory and the digest
@@ -645,6 +646,7 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
         worker: config.worker_config.clone(),
         speculative: config.speculative_config.clone(),
         video: config.video_config.clone(),
+        processor_options: config.mm_processor_kwargs.clone(),
         profiling: config.profiling_config.clone(),
         kv_events: config.kv_events_config.clone(),
         package: config.package.clone(),

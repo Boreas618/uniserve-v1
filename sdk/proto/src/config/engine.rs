@@ -463,6 +463,12 @@ pub struct EngineConfig {
     pub speculative: SpeculativeConfig,
     #[reload(epoch)]
     pub video: VideoConfig,
+    /// The options the deployment states for its model's processor (`mm_processor_kwargs`).
+    /// They bind the processor to the deployment, which sizes the requests it admits and the
+    /// largest ones an engine profiles at its start by them, so a change builds a new epoch.
+    #[serde(default)]
+    #[reload(epoch)]
+    pub processor_options: serde_json::Map<String, serde_json::Value>,
     #[reload(fields)]
     pub profiling: ProfilingConfig,
     /// The KV events the schedulers publish, a step value ([`Tuning::kv_events`]).
@@ -549,6 +555,7 @@ impl EngineConfig {
             worker,
             speculative,
             video,
+            processor_options,
             profiling,
             kv_events: _,
             // The deployment's root crate and the built-in packages: a generation captures its
@@ -629,6 +636,7 @@ impl EngineConfig {
             host_threads: *host_threads,
             host_queue_depth: *host_queue_depth,
             video,
+            processor_options,
         }
     }
 
@@ -709,6 +717,7 @@ pub struct BuildPart<'a> {
     pub host_threads: Option<NonZeroUsize>,
     pub host_queue_depth: NonZeroUsize,
     pub video: &'a VideoConfig,
+    pub processor_options: &'a serde_json::Map<String, serde_json::Value>,
 }
 
 /// Encodes `value` as compact canonical JSON with every object's keys sorted lexicographically,
@@ -1187,6 +1196,7 @@ mod tests {
             worker: WorkerConfig::default(),
             speculative: SpeculativeConfig::default(),
             video: VideoConfig::default(),
+            processor_options: serde_json::Map::new(),
             profiling: ProfilingConfig::default(),
             kv_events: KvEventsConfig::default(),
             package: None,

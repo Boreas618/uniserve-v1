@@ -120,8 +120,8 @@ fn invalid(param: Option<&str>, message: impl Into<String>) -> Failure {
 
 /// What the deployment serves media requests in, from its options: the sizes it prepared, its
 /// longest output, its prompt capacities (the stated ladder completed with `max_model_len`, the
-/// largest), the condition rows one request may take, and the blocks its worker groups place,
-/// whose networks decide the requests it serves.
+/// largest), the condition rows one request may take, the blocks its worker groups place,
+/// whose networks decide the requests it serves, and the options it states for the processor.
 ///
 /// # Errors
 ///
@@ -154,6 +154,7 @@ pub(crate) fn served(
         text_capacities,
         max_condition_rows: video.max_condition_rows,
         blocks: blocks.into_iter().cloned().collect(),
+        options: config.processor_options.clone(),
     })
 }
 

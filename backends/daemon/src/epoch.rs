@@ -460,18 +460,11 @@ mod tests {
         }
 
         // The frontend's own options: a `Host` change.
-        let host_frontend: Vec<Case> = vec![
-            ("chat_config", |config: &mut Config| {
-                config.chat_config.template = Some(proto::config::ChatTemplateSource::Inline(
-                    "{{messages}}".to_owned(),
-                ))
-            }),
-            ("mm_processor_kwargs", |config: &mut Config| {
-                config
-                    .mm_processor_kwargs
-                    .insert("min_pixels".to_owned(), serde_json::Value::from(1024));
-            }),
-        ];
+        let host_frontend: Vec<Case> = vec![("chat_config", |config: &mut Config| {
+            config.chat_config.template = Some(proto::config::ChatTemplateSource::Inline(
+                "{{messages}}".to_owned(),
+            ))
+        })];
         // The daemon's own options: a `Host` change.
         let host_daemon: Vec<Case> =
             vec![("logging_config.log_requests", |config: &mut Config| {
@@ -495,6 +488,13 @@ mod tests {
             // The device arena is mapped when an epoch opens.
             ("kv_cache_config.arena_bytes", |config: &mut Config| {
                 config.kv_cache_config.arena_bytes = std::num::NonZeroU64::new(8 << 30)
+            }),
+            // The processor's options size the requests an engine profiles at its start.
+            ("mm_processor_kwargs", |config: &mut Config| {
+                config.mm_processor_kwargs.insert(
+                    "enlarge_references".to_owned(),
+                    serde_json::Value::from(true),
+                );
             }),
         ];
         // The package backends and the package parameters: a `Generation` change.

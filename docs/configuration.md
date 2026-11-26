@@ -332,8 +332,7 @@ Each option's destination follows what its value is used for: a value that build
 | Destination | Options |
 | --- | --- |
 | Operations the daemon applies in place (`step`, [admin API](admin.md#operations)) | `served_model_name`, `paused`, `asleep`, `flush`, `adapters` |
-| Build config | `model`, `model_dir`, `max_model_len`, `lora`, `lora_dir`, `dtype`, `max_running_requests`, `mem_fraction_static`, `tensor_parallel_size`, `data_parallel_size`, `worker_groups`, `hosts`, `engine_host` |
-| Host layer | `mm_processor_kwargs` |
+| Build config | `model`, `model_dir`, `max_model_len`, `lora`, `lora_dir`, `dtype`, `max_running_requests`, `mem_fraction_static`, `tensor_parallel_size`, `data_parallel_size`, `worker_groups`, `hosts`, `engine_host`, `mm_processor_kwargs` |
 | Step value | `max_num_batched_tokens`, the step's token budget every scheduler hands the deployment's schedule |
 
 | Option | Default | Meaning |
