@@ -417,7 +417,7 @@ THEOREM StepSpan ==
   <1>6. /\ \A f \in Frames : f # t.dst => content'[f] = content[f]
         /\ content'[t.dst] = [content[t.dst] EXCEPT ![j] = Gather(t.src, H)]
         /\ DOMAIN content' = Frames /\ \A f \in Frames : DOMAIN content'[f] = Ranks
-        /\ \A f \in Frames : content'[f] = [j \in Ranks |-> content'[f][j]]
+        /\ \A f \in Frames : content'[f] = [j0 \in Ranks |-> content'[f][j0]]
     BY <1>1, <1>2
   <1>7. TypeInv'
     BY <1>1, <1>6
