@@ -633,14 +633,20 @@ impl MediaRunner {
         let mut output = performed();
         output.committed = 1;
         if row.call + 1 == row.calls {
-            output.media_output = self.mux(row)?;
+            output.media_output = self.mux(function, row)?;
         }
         Ok(output)
     }
 
-    /// The container of `row`'s request, whose last call ran: its `rgb` and `pcm` buffers read
-    /// and muxed by the model's processor; `None` on a rank that holds no `rgb` buffer of it.
-    fn mux(&self, row: &MediaRow) -> Result<Option<MediaOutput>> {
+    /// The container of `row`'s request, whose last call, of `function`, ran: its `rgb` and
+    /// `pcm` buffers read and muxed by the model's processor; `None` on a rank that holds no
+    /// `rgb` buffer of it, and on every rank of a split block but its first, which hold the same
+    /// video.
+    fn mux(&self, function: &str, row: &MediaRow) -> Result<Option<MediaOutput>> {
+        let first = self.ranks.get(function).and_then(|ranks| ranks.first());
+        if first.is_some_and(|first| *first != self.position) {
+            return Ok(None);
+        }
         let Some(held) = self.held.get(&row.slot) else {
             return Ok(None);
         };

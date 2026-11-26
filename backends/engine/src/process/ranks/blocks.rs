@@ -398,10 +398,12 @@ fn mesh_at(config: &BlockConfig, place: usize) -> Result<DeviceMesh> {
 fn admits(block: &Block, degrees: [usize; 4], config: &BlockConfig) -> Result<()> {
     match &block.partition {
         Partition::Mesh(axes) => {
-            if config.distribution.is_some() {
+            // A model-parallel block may instead run its calls whole on its first rank, dealt as
+            // units (a decoder whose clips one rank decodes), at no degree.
+            if config.distribution.is_some() && degrees.iter().any(|degree| *degree > 1) {
                 bail!(
-                    "it states a distribution of units, and the block is one model-parallel \
-                     group along {axes:?}"
+                    "it states a distribution of units and parallel degrees {degrees:?}, and a \
+                     block dealt as units runs each call whole on one rank"
                 );
             }
             if let SequenceParallel::Ulysses {
