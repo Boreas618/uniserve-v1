@@ -91,6 +91,8 @@ mod handoff;
 mod hosts;
 mod imports;
 mod polling;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -175,6 +177,9 @@ pub(super) enum Dispatch {
         local: Option<Vec<Span>>,
         remote: RemoteTransfers,
     },
+    /// The parts of a retired host region, each as its storage and the pool number the connector
+    /// maps it under: the main loop releases them ([`Sessions::fit_host_tiers`]).
+    Release(Vec<(StorageId, u64)>),
 }
 
 /// The server's sessions and what it keeps for the buffer pools.
@@ -197,6 +202,18 @@ pub(crate) struct Sessions {
     /// The parts of the host regions, by deployment, region and part (the
     /// index in their groups of the ranks that share it).
     parts: BTreeMap<(String, String, u32), Part>,
+    /// The host regions each engine's session names, by engine, while it is open or waits for
+    /// its engine's processes: a host region one of them names is in use.
+    host_names: BTreeMap<Engine, Vec<String>>,
+    /// The host regions no session names, by deployment and name, in the order they came to be
+    /// unnamed, oldest first: each keeps its parts and its cached copies, which a later session
+    /// of the same layout finds, until the host tiers outgrow their share of the host's memory
+    /// and it retires ([`Self::fit_host_tiers`]). A region a session names again leaves it.
+    unnamed: Vec<(String, String)>,
+    /// The host regions asked to retire whose blocks were still held, by deployment and name:
+    /// their parts are released once the pool reports them retired
+    /// ([`Notice::HostRegionRetired`]), and stay if a session names them again first.
+    retiring: BTreeSet<(String, String)>,
     /// The pool number the connector maps the next part under. It passes
     /// every part's: a successor numbers its parts above those it takes
     /// over, and its connector, which starts afresh, maps them anew.
@@ -337,6 +354,15 @@ pub(crate) struct SessionsHandoff {
     /// The deployments' peer secrets.
     #[serde(default)]
     secrets: Vec<(String, storage::protocol::PeerSecret)>,
+    /// The host regions each open session names.
+    #[serde(default)]
+    host_names: Vec<(Engine, Vec<String>)>,
+    /// The host regions no session names, oldest first.
+    #[serde(default)]
+    unnamed: Vec<(String, String)>,
+    /// The host regions retiring while blocks of theirs are held.
+    #[serde(default)]
+    retiring: Vec<(String, String)>,
 }
 
 impl Sessions {
@@ -610,6 +636,9 @@ impl Sessions {
             hosts: BTreeMap::new(),
             part_bytes: BTreeMap::new(),
             parts: BTreeMap::new(),
+            host_names: BTreeMap::new(),
+            unnamed: Vec::new(),
+            retiring: BTreeSet::new(),
             next_pool: 1,
             places: BTreeMap::new(),
             remote: BTreeMap::new(),
@@ -687,6 +716,9 @@ impl Sessions {
                 .map(|(deployment, (queue, request))| (deployment, queue, request.0))
                 .collect(),
             secrets: self.secrets.all(),
+            host_names: std::mem::take(&mut self.host_names).into_iter().collect(),
+            unnamed: std::mem::take(&mut self.unnamed),
+            retiring: std::mem::take(&mut self.retiring).into_iter().collect(),
         };
         Ok((handoff, descriptors))
     }
@@ -729,6 +761,15 @@ impl Sessions {
             .map(|(deployment, queue, request)| ((deployment, (queue, RequestId(request))), None))
             .collect();
         sessions.secrets = Secrets::of(handoff.secrets);
+        sessions.host_names = handoff.host_names.into_iter().collect();
+        sessions.unnamed = handoff.unnamed;
+        sessions.retiring = handoff.retiring.into_iter().collect();
+        // The pool's thread goes on waiting for the regions that were retiring.
+        for (deployment, region) in sessions.retiring.clone() {
+            sessions
+                .thread
+                .send(move |pools| pools.watch_retiring(&deployment, &region));
+        }
         Ok(sessions)
     }
 
@@ -800,6 +841,18 @@ impl Sessions {
                 region.part_bytes,
             );
         }
+        // The host regions the session names are in use: none of them retires, and one that was
+        // retiring keeps its parts, the pool having reopened it.
+        let names: Vec<String> = open
+            .regions
+            .iter()
+            .filter(|region| region.tier == Medium::Host)
+            .map(|region| region.name.clone())
+            .collect();
+        let named = |(of, region): &(String, String)| of == deployment && names.contains(region);
+        self.unnamed.retain(|held| !named(held));
+        self.retiring.retain(|held| !named(held));
+        self.host_names.insert(engine.clone(), names);
         self.open.insert(engine, (id, pool));
         Ok(Handling::Descriptors(Response::Opened(opened), descriptors))
     }
@@ -907,6 +960,19 @@ impl Sessions {
         };
         self.versions.remove(&pool);
         self.remote.remove(engine);
+        // The host regions the session named that no other session names become unnamed, after
+        // those unnamed before them.
+        for region in self.host_names.remove(engine).unwrap_or_default() {
+            let deployment = &engine.0;
+            let named = self
+                .host_names
+                .iter()
+                .any(|((of, ..), names)| of == deployment && names.contains(&region));
+            let held = (deployment.clone(), region);
+            if !named && !self.unnamed.contains(&held) && !self.retiring.contains(&held) {
+                self.unnamed.push(held);
+            }
+        }
         let rolled = self.epoch_ends(engine);
         let (named, epoch, _) = engine.clone();
         let closed = self.thread.call(move |pools| {
@@ -1006,6 +1072,139 @@ impl Sessions {
             .or_default()
             .insert((part, endpoint.to_owned()));
         Ok(Handling::Response(Response::Placed, Vec::new()))
+    }
+
+    /// The bytes the parts of the host region `region` of `deployment` take on this host: each
+    /// part's bytes of a unit over the region's numbering.
+    fn region_bytes(&self, deployment: &str, region: &str) -> u64 {
+        let limit = self
+            .hosts
+            .get(&(deployment.to_owned(), region.to_owned()))
+            .map_or(0, |(limit, ..)| u64::from(*limit));
+        self.parts
+            .iter()
+            .filter(|((of, name, _), _)| of == deployment && name == region)
+            .map(|(_, part)| limit.saturating_mul(part.bytes))
+            .sum()
+    }
+
+    /// The storages of every part of a host region this host holds.
+    pub(super) fn part_storages(&self) -> Vec<StorageId> {
+        self.parts.values().map(|part| part.storage).collect()
+    }
+
+    /// Keeps the host tiers within their share of the host's memory before `adding` more bytes
+    /// of parts: half of `room`, the host memory available to them (what the host has available
+    /// and what their parts already take). The host tiers are the parts of every host region of
+    /// every deployment, named by a session or not. While they and `adding` outgrow that share,
+    /// the host region that has been unnamed longest retires ([`polling::Pools::retire_region`]):
+    /// its cached copies leave the pool, and its parts are released once nothing holds a block
+    /// of it, at once when nothing does. Returns the parts of the regions retired at once, for
+    /// the main loop to release; a region still held is released on its
+    /// [`Notice::HostRegionRetired`].
+    ///
+    /// Within the share, a region no session names keeps its parts and its copies, so a session
+    /// of the same layout that opens later, as after a restart, finds them.
+    pub(super) fn fit_host_tiers(&mut self, adding: u64, room: u64) -> Vec<(StorageId, u64)> {
+        let leaving: u64 = self
+            .retiring
+            .iter()
+            .map(|(deployment, region)| self.region_bytes(deployment, region))
+            .sum();
+        let held: u64 = self
+            .parts
+            .keys()
+            .map(|(deployment, region, _)| (deployment.clone(), region.clone()))
+            .collect::<BTreeSet<_>>()
+            .iter()
+            .map(|(deployment, region)| self.region_bytes(deployment, region))
+            .sum();
+        let share = room / 2;
+        let mut kept = held.saturating_sub(leaving).saturating_add(adding);
+
+        let mut released = Vec::new();
+        while kept > share && !self.unnamed.is_empty() {
+            let (deployment, region) = self.unnamed.remove(0);
+            let bytes = self.region_bytes(&deployment, &region);
+            let (named, name) = (deployment.clone(), region.clone());
+            let retired = match self
+                .thread
+                .call(move |pools| pools.retire_region(&named, &name))
+            {
+                Ok(retired) => retired,
+                Err(error) => {
+                    tracing::error!(%error, "the buffer pools' thread retired no host region");
+                    self.unnamed.insert(0, (deployment, region));
+                    break;
+                }
+            };
+            tracing::info!(
+                deployment,
+                region,
+                bytes,
+                held = kept,
+                share,
+                retired,
+                "the host tiers outgrow their share of the host's memory; an unnamed host region \
+                 retires"
+            );
+            if retired {
+                released.extend(self.release_region(&deployment, &region));
+            } else {
+                self.retiring.insert((deployment, region));
+            }
+            kept = kept.saturating_sub(bytes);
+        }
+        released
+    }
+
+    /// Forgets the retired host region `region` of `deployment` and returns its parts on this
+    /// host, each as its storage and the pool number the connector maps it under, for the main
+    /// loop to release: a session that names the region again creates its parts anew.
+    fn release_region(&mut self, deployment: &str, region: &str) -> Vec<(StorageId, u64)> {
+        let key = (deployment.to_owned(), region.to_owned());
+        self.hosts.remove(&key);
+        self.part_bytes.remove(&key);
+        self.unnamed.retain(|held| *held != key);
+        self.retiring.remove(&key);
+        self.places
+            .retain(|(of, name, ..), _| !(of == deployment && name == region));
+        let released: Vec<(StorageId, u64)> = self
+            .parts
+            .iter()
+            .filter(|((of, name, _), _)| of == deployment && name == region)
+            .map(|(_, part)| (part.storage, part.pool))
+            .collect();
+        self.parts
+            .retain(|(of, name, _), _| !(of == deployment && name == region));
+        tracing::info!(
+            deployment,
+            region,
+            parts = released.len(),
+            "a retired host region's parts are released"
+        );
+        released
+    }
+
+    /// The pool reported the retiring host region `region` of `deployment` retired: its parts
+    /// are released, unless a session named it again meanwhile.
+    fn host_region_retired(&mut self, deployment: &str, region: &str) -> Option<Dispatch> {
+        let key = (deployment.to_owned(), region.to_owned());
+        if !self.retiring.contains(&key) {
+            return None;
+        }
+        // The main loop takes the notice after the thread sent it: a session that opened
+        // meanwhile reopened the region, and its parts stay.
+        let (named, name) = key.clone();
+        let retired = self
+            .thread
+            .call(move |pools| pools.still_retired(&named, &name))
+            .unwrap_or(false);
+        if !retired {
+            self.retiring.remove(&key);
+            return None;
+        }
+        Some(Dispatch::Release(self.release_region(deployment, region)))
     }
 
     /// Validates a `Request::HostPart` against known host regions and parts. Returns
@@ -1192,6 +1391,9 @@ impl Sessions {
             Notice::Returned { number, returned } => {
                 self.returned(number, returned);
                 None
+            }
+            Notice::HostRegionRetired { deployment, region } => {
+                self.host_region_retired(&deployment, &region)
             }
         }
     }

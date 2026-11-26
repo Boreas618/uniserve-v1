@@ -26,9 +26,9 @@ use std::sync::{Arc, Mutex};
 use rustix::event::{PollFd, PollFlags, poll};
 
 use ::storage::protocol::{
-    Child, Claim, ClientMessage, ErrorKind, Event, Hello, Key, Location, Priority, Refusal,
-    Request, Response, Role, Scope, ServerMessage, StorageRecord, TaskStatus, Usage, VERSIONS,
-    Welcome,
+    Allocation, Child, Claim, ClientMessage, ErrorKind, Event, Hello, Key, Location, Priority,
+    Refusal, Request, Response, Role, Scope, ServerMessage, StorageRecord, TaskStatus, Usage,
+    VERSIONS, Welcome,
 };
 use evoserve_core::device_storage::{ProcIdentity, Refusal as LedgerRefusal};
 use service::{Connection, Endpoint, Endpoints, State};
@@ -1497,6 +1497,8 @@ impl Server {
             Err(limit) => limit,
         };
         let total = u64::from(limit) * bytes;
+        // The host tiers make room for the part within their share of the host's memory.
+        self.fit_host_tiers(total);
         self.admit_host(total)?;
         let (descriptor, _) =
             memory::shared_memory("evoserve-host-region", total, numa_node, false)
@@ -1529,6 +1531,56 @@ impl Server {
             Response::HostPart { units: limit },
             vec![Attachment::Storage(storage)],
         ))
+    }
+
+    /// Keeps the host tiers within their share of the host's memory before `adding` more bytes
+    /// of parts ([`sessions::Sessions::fit_host_tiers`]), and releases the parts of the host
+    /// regions that retired at once.
+    fn fit_host_tiers(&mut self, adding: u64) {
+        let available = match platform::host::available_memory() {
+            Ok(available) => available,
+            Err(error) => {
+                tracing::error!(%error, "the host's available memory cannot be read; no host region retires");
+                return;
+            }
+        };
+        // What the parts already take was taken from what the host has available.
+        let resident: u64 = self
+            .sessions
+            .part_storages()
+            .iter()
+            .filter_map(|storage| self.storages.get(storage))
+            .map(|storage| {
+                rustix::fs::fstat(&storage.descriptor)
+                    .map_or(0, |stat| (stat.st_blocks as u64).saturating_mul(512))
+            })
+            .sum();
+        let released = self
+            .sessions
+            .fit_host_tiers(adding, available.saturating_add(resident));
+        self.release_host_parts(released);
+    }
+
+    /// Releases the parts of a retired host region, each `(storage, pool)`: the server closes its
+    /// storage, the Transfer Server unmaps it once no task copies it, and the connector unmaps its
+    /// pool of pages once it runs no task on it. The memory returns to the host once the
+    /// engines that mapped a part have let go of it too.
+    fn release_host_parts(&mut self, parts: Vec<(StorageId, u64)>) {
+        for (storage, pool) in parts {
+            self.storages.remove(&storage);
+            self.allocation_released(Allocation::Storage { storage });
+            if let Some((connector, event)) = self.kv_storage.release(pool) {
+                self.events.push((connector, event, Vec::new()));
+            }
+        }
+    }
+
+    /// The session of `engine` closes in its buffer pool ([`sessions::Sessions::close_engine`]);
+    /// the host regions it alone named become unnamed, and retire if the host tiers outgrow
+    /// their share of the host's memory.
+    fn close_engine(&mut self, engine: &sessions::Engine) {
+        self.sessions.close_engine(engine);
+        self.fit_host_tiers(0);
     }
 
     /// Gives the connector every part of a host region it does not map yet.
@@ -1592,6 +1644,7 @@ impl Server {
                 Some(sessions::Dispatch::CancelTransfer(number)) => {
                     self.cancel_pool_transfer(number);
                 }
+                Some(sessions::Dispatch::Release(parts)) => self.release_host_parts(parts),
                 Some(sessions::Dispatch::Pages {
                     number,
                     upload,
@@ -1760,6 +1813,10 @@ impl Server {
         let Some(entry) = self.kv_storage.finish(task) else {
             return;
         };
+        // A released part's pool is unmapped once its last task ended.
+        if let Some((connector, event)) = self.kv_storage.release_due(entry.pool) {
+            self.events.push((connector, event, Vec::new()));
+        }
         self.complete(task, entry, results);
     }
 

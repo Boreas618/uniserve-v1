@@ -574,7 +574,7 @@ impl Server {
             generation,
         );
         if !close.follow() {
-            self.sessions.close_engine(&engine);
+            self.close_engine(&engine);
             self.report(close.closed());
             return;
         }
@@ -586,7 +586,7 @@ impl Server {
         }
         if processes.is_empty() {
             // Nothing of the engine's is left to leave a GPU.
-            self.sessions.close_engine(&engine);
+            self.close_engine(&engine);
             self.report(close.closed());
             return;
         }
@@ -626,7 +626,7 @@ impl Server {
                         generation,
                         "an engine's processes are out; its session closes"
                     );
-                    self.sessions.close_engine(&engine);
+                    self.close_engine(&engine);
                     self.report(close.closed());
                 }
             }

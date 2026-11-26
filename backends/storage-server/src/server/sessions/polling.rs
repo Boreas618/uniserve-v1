@@ -161,6 +161,12 @@ pub(super) enum Notice {
         number: u64,
         returned: bool,
     },
+    /// The host region `region` of `deployment`'s pool, asked to retire while blocks of it were
+    /// held, is retired: nothing holds a unit of it any more ([`Pools::retire_region`]).
+    HostRegionRetired {
+        deployment: String,
+        region: String,
+    },
 }
 
 /// A host part as a task names it: the host, as the session's layout names
@@ -382,6 +388,10 @@ struct Deployment {
     refused: u64,
     /// What the pool's inputs cost the thread since the account last reported.
     ledger: Ledger,
+    /// The host regions asked to retire whose blocks were still held, by name: each is reported
+    /// once the pool states it retired, or forgotten once a session names it again
+    /// ([`Pools::retire_region`]).
+    retiring: BTreeSet<String>,
 }
 
 /// How often a pool's thread reports what its pool's inputs cost, while it takes any.
@@ -619,6 +629,7 @@ impl Deployment {
             outstanding: Outstanding::default(),
             refused: 0,
             ledger: Ledger::new(),
+            retiring: BTreeSet::new(),
         }
     }
 
@@ -1170,6 +1181,7 @@ impl Pools {
         for notice in notices {
             self.notify(notice);
         }
+        self.report_retired();
         // A trace writes out as its buffers fill, and the rest once the thread has nothing to do,
         // so a turn that responds steps writes no more than a full buffer.
         if !busy {
@@ -1400,6 +1412,10 @@ impl Pools {
             registers.push(Registers { completed });
         }
         hosted.queues.extend(queues);
+        // A region the session names is no longer retiring: the pool reopened it.
+        for region in &open.regions {
+            hosted.retiring.remove(&region.name);
+        }
         let segments = regions
             .iter()
             .map(|(number, _)| hosted.pool.segments_of(*number))
@@ -1462,6 +1478,87 @@ impl Pools {
             "a session with the buffer pool closed"
         );
         true
+    }
+
+    /// Retires the host region `region` of `deployment`'s pool, which no session names
+    /// ([`BufferPool::retire_region`]): returns whether it is retired now, so that its memory may
+    /// be released. One whose blocks are still held is reported by
+    /// [`Notice::HostRegionRetired`] once nothing holds them, unless a session names it before.
+    /// A region the pool does not name holds nothing: it is retired.
+    pub(super) fn retire_region(&mut self, deployment: &str, region: &str) -> bool {
+        let Some(hosted) = self.deployments.get_mut(deployment) else {
+            return true;
+        };
+        let Some(number) = hosted.pool.region_number(region) else {
+            return true;
+        };
+        let retired = hosted.pool.retire_region(number);
+        hosted
+            .watch
+            .acted(deployment, || Input::RetireRegion(region.to_owned()));
+        // Evictions in a device arena would ask its allocator; a host region's give back units.
+        hosted.deliver(deployment);
+        if retired {
+            hosted.retiring.remove(region);
+        } else {
+            hosted.retiring.insert(region.to_owned());
+        }
+        tracing::info!(
+            deployment,
+            region,
+            retired,
+            "a host region no session names retires"
+        );
+        retired
+    }
+
+    /// Reports, as [`Notice::HostRegionRetired`], each retiring host region that is retired: its
+    /// pool states it retired, or numbers no region of its name, which only a retired region's
+    /// number taken by another region leaves.
+    fn report_retired(&mut self) {
+        let mut retired = Vec::new();
+        for (deployment, hosted) in &mut self.deployments {
+            let pool = &hosted.pool;
+            let done: Vec<String> = hosted
+                .retiring
+                .iter()
+                .filter(|region| {
+                    pool.region_number(region)
+                        .is_none_or(|number| pool.retired(number))
+                })
+                .cloned()
+                .collect();
+            for region in done {
+                hosted.retiring.remove(&region);
+                retired.push(Notice::HostRegionRetired {
+                    deployment: deployment.clone(),
+                    region,
+                });
+            }
+        }
+        for notice in retired {
+            self.notify(notice);
+        }
+    }
+
+    /// Whether the host region `region` of `deployment`'s pool is retired: as
+    /// [`Self::report_retired`] finds it, and false once a session named it again.
+    pub(super) fn still_retired(&self, deployment: &str, region: &str) -> bool {
+        let Some(hosted) = self.deployments.get(deployment) else {
+            return true;
+        };
+        hosted
+            .pool
+            .region_number(region)
+            .is_none_or(|number| hosted.pool.retired(number))
+    }
+
+    /// Goes on waiting for the host region `region` of `deployment`'s pool to retire, as a
+    /// predecessor of this process asked ([`Self::retire_region`]).
+    pub(super) fn watch_retiring(&mut self, deployment: &str, region: &str) {
+        if let Some(hosted) = self.deployments.get_mut(deployment) {
+            hosted.retiring.insert(region.to_owned());
+        }
     }
 
     /// The update of an epoch on trial is committed
