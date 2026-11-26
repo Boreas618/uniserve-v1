@@ -2024,6 +2024,13 @@ impl BufferPool {
     /// R2: runs return to a region only here, and only with the last
     /// reference to the block; otherwise the block lives on with its other
     /// holders.
+    ///
+    /// A closed region drains: no session names it, so no hit may find a copy in it and no block
+    /// takes its units again. A cached block of a closed region whose other holders let go of it
+    /// leaves the cache with them, and the units a block of a closed region returns leave the
+    /// region, their bytes back in its memory space's quota. So a closed region's units count
+    /// exactly the units its live blocks hold, and once none does it is retired
+    /// ([`Self::retired`]).
     pub(crate) fn reclaim(&mut self, id: BlockId)
         requires
             old(self).inv(),
@@ -2043,7 +2050,10 @@ impl BufferPool {
         };
         if refs > 1 {
             self.set_block_refs(id, refs - 1);
-            return;
+            // The holder left was the cache: in a closed region it lets go too.
+            if refs != 2 || !self.uncache_closed(id) {
+                return;
+            }
         }
         // Last reference: its runs go back to their regions, its pages to their ledger.
         let ghost pre_blocks = self.blocks@;
@@ -2150,7 +2160,112 @@ impl BufferPool {
             }
             i = i + 1;
         }
+        // The units returned to a closed region leave it, their bytes back in its quota.
+        let mut j: usize = 0;
+        while j < runs.len()
+            invariant
+                self.inv(),
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                self.groups == old(self).groups,
+                0 <= j <= runs@.len(),
+            decreases runs@.len() - j,
+        {
+            let region = runs[j].region;
+            if (region as usize) < self.regions.len() && self.regions[region as usize].is_closed() {
+                self.close_region_and_return_quota(region);
+            }
+            j = j + 1;
+        }
         self.release_pages(paged);
+    }
+
+    /// Takes block `id` out of the cache when it is a copy of a closed region whose only holder
+    /// left is the cache (its count of references is 1 and a cache entry names it): the copy
+    /// leaves its entry, the entry goes with its last copy, and the block names no key. Returns
+    /// whether it did; the caller then drops the block's last reference. Nothing else changes.
+    fn uncache_closed(&mut self, id: BlockId) -> (res: bool)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            final(self).blocks@.len() == old(self).blocks@.len(),
+    {
+        if self.block_refs(id) != 1 {
+            return false;
+        }
+        let key = match self.block_cached(id) {
+            Some(key) => key,
+            None => return false,
+        };
+        let region = self.block_region(id) as usize;
+        if region >= self.regions.len() || !self.regions[region].is_closed() {
+            return false;
+        }
+        let cidx = match self.cache_find(&key) {
+            Some(i) => i,
+            None => return false,
+        };
+        let mut dev_at: Option<usize> = None;
+        let mut i: usize = 0;
+        let dev_len = self.cache.val_at(cidx).device.len();
+        while i < dev_len
+            invariant_except_break
+                dev_at.is_none(),
+            invariant
+                self.inv(),
+                cidx < self.cache.keys_spec().len(),
+                dev_len == self.cache.vals_spec()[cidx as int].device@.len(),
+                0 <= i <= dev_len,
+            ensures
+                match dev_at {
+                    Some(at) => at < self.cache.vals_spec()[cidx as int].device@.len(),
+                    None => true,
+                },
+            decreases dev_len - i,
+        {
+            if self.cache.val_at(cidx).device[i].0 == id {
+                dev_at = Some(i);
+                break;
+            }
+            i = i + 1;
+        }
+        let host_at = match self.cache.val_at(cidx).host {
+            Some((hid, _, _)) => dev_at.is_none() && hid == id,
+            None => false,
+        };
+        if dev_at.is_none() && !host_at {
+            return false;
+        }
+        // Mutate the cache entry via `swap_val` to avoid double-borrowing `self.cache`.
+        let mut entry = Entry {
+            class: 0,
+            device: Vec::new(),
+            host: None,
+            tokens: 0,
+            remote: false,
+        };
+        self.cache.swap_val(cidx, &mut entry);
+        match dev_at {
+            Some(at) => {
+                let _ = entry.device.remove(at);
+            }
+            None => {
+                entry.host = None;
+            }
+        }
+        let empty = entry.device.len() == 0 && entry.host.is_none() && !entry.remote;
+        self.cache.swap_val(cidx, &mut entry);
+        if empty {
+            let _ = self.cache.remove_at(cidx);
+        }
+        self.set_block_cached(id, None);
+        true
     }
 
     /// A paged block of class `class`, valid in `valid`, whose pages `paged` names: held by the

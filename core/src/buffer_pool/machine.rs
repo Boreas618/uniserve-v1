@@ -114,6 +114,8 @@ pub enum Input {
     /// An allocator's answer to a question the pool asked, or the end of a move, made by consuming
     /// the token ([`Allocate::answer`], [`Migrate::answer`], [`Move::finished`]).
     Answer(Answer),
+    /// Retire host region `region`, which no open session names ([`BufferPool::retire_region`]).
+    RetireRegion(u8),
 }
 
 /// Every output [`BufferPool`] produces through [`Machine::next`].
@@ -143,7 +145,8 @@ pub enum Output {
     /// with [`Revoke::revoked`] ([`Input::BorrowerGone`]).
     Revoke(Revoke),
     /// Boolean result of [`Input::Tick`], [`Input::ReleaseHolds`], [`Input::GiveBack`],
-    /// [`Input::ReleaseBorrows`], or [`Input::Revoked`].
+    /// [`Input::ReleaseBorrows`], [`Input::Revoked`], or [`Input::RetireRegion`] (whether the region is
+    /// retired).
     Changed(bool),
     /// The question `allocate` to the allocator of [`Allocate::owner`], which the backend holds
     /// until its answer ([`Completion::Ask`] on the queue pair).
@@ -224,7 +227,7 @@ pub open spec fn spec_revokes(pre: Seq<Output>, post: Seq<Output>) -> bool {
 ///   completions (its queue pairs are gone); the same holds for the tasks to start and to stop,
 ///   the span events, and the allocators' questions, moves, freed places and refusals. A control
 ///   input (`Admit`, `Tick`, `Hold`, `ReleaseHolds`, `GrantSegment`,
-///   `WithdrawSegment`, `Borrow`, `GiveBack`, `ReleaseBorrows`, `Revoked`) queues exactly one
+///   `WithdrawSegment`, `Borrow`, `GiveBack`, `ReleaseBorrows`, `Revoked`, `RetireRegion`) queues exactly one
 ///   control response, of its own kind, after those already queued; `BorrowerGone` queues one
 ///   revocation for each borrow of the closed connection, and nothing else; every other input
 ///   queues none.
@@ -250,7 +253,8 @@ pub open spec fn spec_take(pre: PoolView, post: PoolView, input: Input) -> bool 
         | Input::ReleaseHolds(_)
         | Input::GiveBack { .. }
         | Input::ReleaseBorrows { .. }
-        | Input::Revoked(_) => spec_responds(pre, post, |o: Output| o is Changed),
+        | Input::Revoked(_)
+        | Input::RetireRegion(_) => spec_responds(pre, post, |o: Output| o is Changed),
         Input::BorrowerGone { .. } => spec_revokes(pre.responses, post.responses),
         Input::Hold { .. } => spec_responds(pre, post, |o: Output| o is Held),
         Input::GrantSegment { .. } | Input::WithdrawSegment { .. } => spec_responds(
@@ -453,6 +457,10 @@ impl Machine for BufferPool {
                 self.respond(Output::Changed(released));
             }
             Input::Answer(answer) => self.answered(answer),
+            Input::RetireRegion(region) => {
+                let retired = self.retire_region(region);
+                self.respond(Output::Changed(retired));
+            }
         }
         proof {
             // The design model's capacity conservation, from the representation invariant.
