@@ -379,7 +379,7 @@ THEOREM InitInv == Init => IndInv
 <1> USE Assumptions DEF Init, Design, Sizes, NONE
 <1>1. TypeInv
   <2>1. DOMAIN content = Frames /\ \A f \in Frames : DOMAIN content[f] = Ranks
-        /\ \A f \in Frames : content[f] = [j \in Ranks |-> content[f][j]]
+        /\ \A f0 \in Frames : content[f0] = [j \in Ranks |-> content[f0][j]]
     BY DEF PageOf
   <2>2. fkey \in [Frames -> Keys \cup {NoKey}] /\ owner \in [Frames -> Requests \cup {NONE}]
         /\ pins \in [Frames -> SUBSET Requests] /\ lease \in [Frames -> SUBSET Requests]

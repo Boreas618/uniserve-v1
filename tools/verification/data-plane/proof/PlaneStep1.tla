@@ -283,7 +283,7 @@ THEOREM StepCompute ==
     BY <1>3
   <1>18. TypeInv'
     <2>1. DOMAIN content' = Frames /\ \A f \in Frames : DOMAIN content'[f] = Ranks
-          /\ \A f \in Frames : content'[f] = [j \in Ranks |-> content'[f][j]]
+          /\ \A f0 \in Frames : content'[f0] = [j \in Ranks |-> content'[f0][j]]
       BY <1>3 DEF PageOf
     <2>2. fkey' \in [Frames -> Keys \cup {NoKey}]
       <3>1. \A f \in new : item(f) \in Full[q] => Key(s, Prefix[q][item(f)]) \in Keys
