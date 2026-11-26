@@ -10,17 +10,17 @@ use layers::ops::{
     Activation1d, Activation1dArgs, AdaptiveAvgPool, AdaptiveAvgPoolArgs, AddNoise, AddNoiseArgs,
     ApplyRotaryEmb, ApplyRotaryEmbArgs, Blend, BlendArgs, CausalPad, CausalPadArgs, DenseAttention,
     DenseAttentionArgs, DenseAttentionVarlen, DenseAttentionVarlenArgs, EulerStep, EulerStepArgs,
-    FrameNormPad, FrameNormPadArgs, GridPositions, GridPositionsArgs, LayerNorm, LayerNormArgs,
-    Linear, LinearArgs, ModulatedRmsNorm, ModulatedRmsNormArgs, ModulatedRmsNormResidual,
-    ModulatedRmsNormResidualArgs, PhiloxNormalLike, PhiloxNormalLikeArgs, QkRmsRope, QkRmsRopeArgs,
-    RmsNormAs, RmsNormAsArgs, RopeFrequencies, RopeFrequenciesArgs, RotaryFactors,
-    RotaryFactorsArgs, ScaleNoise, ScaleNoiseArgs, ScaledResidualLayerNorm,
-    ScaledResidualLayerNormArgs, ScaledResidualRmsNorm, ScaledResidualRmsNormArgs, Sinusoidal,
-    SinusoidalArgs, Snake, SnakeArgs, SparseAttention, SparseAttentionArgs, StitchTiles,
-    StitchTilesArgs, ValueFirstSwiglu, ValueFirstSwigluArgs, VsaAddGatedTiles,
-    VsaAddGatedTilesArgs, VsaComposeGatedRows, VsaComposeGatedRowsArgs, VsaCompressPooled,
-    VsaCompressPooledArgs, VsaPrepareTiles, VsaPrepareTilesArgs, VsaScores, VsaScoresArgs,
-    VsaSelectTiles, VsaSelectTilesArgs, VsaZeroPadding, VsaZeroPaddingArgs, padding,
+    FrameNormPad, FrameNormPadArgs, GatedResidual, GatedResidualArgs, GridPositions,
+    GridPositionsArgs, LayerNorm, LayerNormArgs, Linear, LinearArgs, ModulatedRmsNorm,
+    ModulatedRmsNormArgs, ModulatedRmsNormResidual, ModulatedRmsNormResidualArgs, PhiloxNormalLike,
+    PhiloxNormalLikeArgs, QkRmsRope, QkRmsRopeArgs, RmsNormAs, RmsNormAsArgs, RopeFrequencies,
+    RopeFrequenciesArgs, RotaryFactors, RotaryFactorsArgs, ScaleNoise, ScaleNoiseArgs,
+    ScaledResidualLayerNorm, ScaledResidualLayerNormArgs, ScaledResidualRmsNorm,
+    ScaledResidualRmsNormArgs, Sinusoidal, SinusoidalArgs, Snake, SnakeArgs, SparseAttention,
+    SparseAttentionArgs, StitchTiles, StitchTilesArgs, ValueFirstSwiglu, ValueFirstSwigluArgs,
+    VsaAddGatedTiles, VsaAddGatedTilesArgs, VsaComposeGatedRows, VsaComposeGatedRowsArgs,
+    VsaCompressPooled, VsaCompressPooledArgs, VsaPrepareTiles, VsaPrepareTilesArgs, VsaScores,
+    VsaScoresArgs, VsaSelectTiles, VsaSelectTilesArgs, VsaZeroPadding, VsaZeroPaddingArgs, padding,
 };
 
 use crate::triton::{
@@ -47,6 +47,15 @@ const LAYER_NORM_SOURCE: Source = Source::Triton {
     )],
     module: "layer_norm",
     kernel: "_layer_norm_kernel",
+};
+
+const GATED_RESIDUAL_SOURCE: Source = Source::Triton {
+    files: &[evoserve::kernel_file!(
+        "gated_residual.py",
+        "element/modulation/gated_residual.py"
+    )],
+    module: "gated_residual",
+    kernel: "_gated_residual_kernel",
 };
 
 const MODULATED_RMS_NORM_SOURCE: Source = Source::Triton {
@@ -711,6 +720,71 @@ impl Kernel<ModulatedRmsNorm> for BuiltinModulatedRmsNorm {
                     Arg::from(0),
                     Arg::from(shift_stride),
                     Arg::from(scale_stride),
+                ],
+            )?;
+        }
+        *a.out = out;
+        Ok(())
+    }
+}
+
+struct BuiltinGatedResidual;
+impl Kernel<GatedResidual> for BuiltinGatedResidual {
+    fn launch(&self, a: GatedResidualArgs<'_>) -> Result<()> {
+        // The columns one program writes of a row.
+        const BLOCK: usize = 2048;
+        let shape = a.residual.shape();
+        let num_rows = rows(&shape);
+        let columns = cols(&shape);
+        let dtype = a.residual.dtype();
+        if a.update.shape() != shape || a.update.dtype() != dtype || a.rows.len() != num_rows {
+            return Err(Error::new(format!(
+                "gated_residual reads a residual and an update of one shape and type and one \
+                 modulation row per row, got {shape:?} {dtype:?}, {:?} {:?} and {} rows",
+                a.update.shape(),
+                a.update.dtype(),
+                a.rows.len()
+            )));
+        }
+        // The kernel addresses the activation rows `columns` apart, and each row's gate in place.
+        let packed = |tensor: &Tensor| {
+            tensor.strides().last().is_none_or(|stride| *stride == 1)
+                && (num_rows <= 1 || row_stride(tensor) == columns)
+        };
+        let gate_columns = a.gate.strides().last().is_none_or(|stride| *stride == 1);
+        if !packed(a.residual) || !packed(a.update) || !gate_columns || a.gate.width() < columns {
+            return Err(Error::new(
+                "gated_residual reads contiguous rows of the residual and the update, and gate \
+                 rows of contiguous columns",
+            ));
+        }
+        let mut out = Tensor::temporary(&shape, dtype);
+        if num_rows > 0 && columns > 0 {
+            let gate_stride = row_stride(a.gate);
+            // No fused multiply-add: the product rounds to the rows' type before the sum.
+            let constants: [Constant; 10] = [
+                ("residual_ptr", ptr(dtype)),
+                ("update_ptr", ptr(dtype)),
+                ("gate_ptr", ptr(a.gate.dtype())),
+                ("row_indices_ptr", ptr(a.rows.dtype())),
+                ("out_ptr", ptr(dtype)),
+                ("gate_row_stride", extent(gate_stride)),
+                ("WIDTH", Value::from(columns)),
+                ("BLOCK", Value::from(BLOCK)),
+                ("num_warps", Value::Integer(8)),
+                ("enable_fp_fusion", Value::Bool(false)),
+            ];
+            let program = compute::module(GATED_RESIDUAL_SOURCE, &constants)?;
+            compute::launch(
+                &program,
+                Grid::new([num_rows, columns.div_ceil(BLOCK), 1]),
+                &mut [
+                    Arg::Read(a.residual),
+                    Arg::Read(a.update),
+                    Arg::Read(a.gate),
+                    Arg::Read(a.rows),
+                    Arg::Write(&mut out),
+                    Arg::from(gate_stride),
                 ],
             )?;
         }
@@ -2610,6 +2684,7 @@ pub(crate) fn register() {
     register::kernel::<Linear>("", BuiltinLinear);
     register::kernel::<ModulatedRmsNorm>("", BuiltinModulatedRmsNorm);
     register::kernel::<ModulatedRmsNormResidual>("", BuiltinModulatedRmsNormResidual);
+    register::kernel::<GatedResidual>("", BuiltinGatedResidual);
     register::kernel::<DenseAttentionVarlen>("", BuiltinDenseAttentionVarlen);
     register::kernel::<DenseAttention>("", BuiltinDenseAttention);
     register::kernel::<RopeFrequencies>("", BuiltinRopeFrequencies);
