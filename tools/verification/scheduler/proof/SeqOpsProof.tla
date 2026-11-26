@@ -72,7 +72,7 @@ THEOREM FoldStep ==
         <4> SUFFICES ASSUME NEW i \in Nat, Q(i), i + 1 <= m PROVE f[i + 1] = r[i + 1] BY DEF Q
         <4>1. i \in 0..m /\ i + 1 \in 0..m /\ (i + 1) - 1 = i /\ i + 1 # 0 /\ i <= m OBVIOUS
         <4>2. f[i] = r[i] BY ONLY <4>1, Q(i) DEF Q
-        <4>3. f[i + 1] = F(f[i], i + 1) BY ONLY <4>1, f = [i \in 0..m |-> IF i = 0 THEN init ELSE F(f[i - 1], i)]
+        <4>3. f[i + 1] = F(f[i], i + 1) BY ONLY <4>1, f = [ii \in 0..m |-> IF ii = 0 THEN init ELSE F(f[ii - 1], ii)]
         <4>4. r[i + 1] = F(r[i], i + 1) BY ONLY <2>1, <4>1
         <4> QED BY ONLY <4>2, <4>3, <4>4
       <3>3. HIDE DEF Q

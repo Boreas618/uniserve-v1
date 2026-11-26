@@ -205,25 +205,25 @@ LEMMA DropAllProp ==
          /\ (DistinctSeq(q) => DistinctSeq(DropAll(q, set)))
   <1> DEFINE T(y) == y \notin set
   <1>1. /\ FilterSeq(q, T) \in Seq(S)
-        /\ Elems(FilterSeq(q, T)) = {x \in Elems(q) : T(x)}
+        /\ Elems(FilterSeq(q, T)) = {xx \in Elems(q) : T(xx)}
         /\ (DistinctSeq(q) => DistinctSeq(FilterSeq(q, T)))
     <2>1. HIDE DEF T
     <2> QED BY ONLY q \in Seq(S), FilterSeqProp, Isa
-  <1>2. {x \in Elems(q) : T(x)} = Elems(q) \ set BY DEF T
+  <1>2. {xx \in Elems(q) : T(xx)} = Elems(q) \ set BY DEF T
   <1> QED BY <1>1, <1>2 DEF DropAll, T
 
 LEMMA DropProp ==
-  ASSUME NEW S, NEW q \in Seq(S), NEW x
-  PROVE  /\ Drop(q, x) \in Seq(S)
-         /\ Elems(Drop(q, x)) = Elems(q) \ {x}
-         /\ (DistinctSeq(q) => DistinctSeq(Drop(q, x)))
-  <1> DEFINE T(y) == y # x
+  ASSUME NEW S, NEW q \in Seq(S), NEW xx
+  PROVE  /\ Drop(q, xx) \in Seq(S)
+         /\ Elems(Drop(q, xx)) = Elems(q) \ {xx}
+         /\ (DistinctSeq(q) => DistinctSeq(Drop(q, xx)))
+  <1> DEFINE T(y) == y # xx
   <1>1. /\ FilterSeq(q, T) \in Seq(S)
         /\ Elems(FilterSeq(q, T)) = {z \in Elems(q) : T(z)}
         /\ (DistinctSeq(q) => DistinctSeq(FilterSeq(q, T)))
     <2>1. HIDE DEF T
     <2> QED BY ONLY q \in Seq(S), FilterSeqProp, Isa
-  <1>2. {z \in Elems(q) : T(z)} = Elems(q) \ {x} BY DEF T
+  <1>2. {z \in Elems(q) : T(z)} = Elems(q) \ {xx} BY DEF T
   <1> QED BY <1>1, <1>2 DEF Drop, T
 
 LEMMA JoinOrderProp ==
@@ -908,266 +908,266 @@ LEMMA ForgetDetachPres ==
 (* Shared helper: `Preempt(ss, xx, r)` preserves `SchedMidInvAt`.          *)
 
 LEMMA StoreInvCong ==
-  ASSUME NEW s1, NEW s2, NEW p, NEW sq, NEW cq, NEW h1, NEW h2,
-         StoreInvAt(s1, p, sq, cq, h1),
+  ASSUME NEW s1, NEW s2, NEW pp, NEW sqq, NEW cqq, NEW h1, NEW h2,
+         StoreInvAt(s1, pp, sqq, cqq, h1),
          s2.stores = s1.stores, s2.refused = s1.refused,
          s2.held = s1.held, h2.storeAt = h1.storeAt
-  PROVE  StoreInvAt(s2, p, sq, cq, h2)
-  BY ONLY StoreInvAt(s1, p, sq, cq, h1), s2.stores = s1.stores,
+  PROVE  StoreInvAt(s2, pp, sqq, cqq, h2)
+  BY ONLY StoreInvAt(s1, pp, sqq, cqq, h1), s2.stores = s1.stores,
           s2.refused = s1.refused, s2.held = s1.held, h2.storeAt = h1.storeAt DEF StoreInvAt
 
 LEMMA ReqIdleCong ==
-  ASSUME NEW s1, NEW s2, NEW p, NEW x1, NEW x2, NEW pipe, NEW cq, NEW r,
-         ReqIdleInv(s1, p, x1, pipe, cq, r),
+  ASSUME NEW s1, NEW s2, NEW pp, NEW x1, NEW x2, NEW pipe, NEW cqq, NEW r,
+         ReqIdleInv(s1, pp, x1, pipe, cqq, r),
          s2.comp[r] = s1.comp[r], s2.asked[r] = s1.asked[r], s2.exp[r] = s1.exp[r],
          s2.hit[r] = s1.hit[r], s2.shr[r] = s1.shr[r], s2.know[r] = s1.know[r],
          s2.infl[r] = s1.infl[r], s2.pend[r] = s1.pend[r], s2.det[r] = s1.det[r],
          x2.stamping = x1.stamping
-  PROVE  ReqIdleInv(s2, p, x2, pipe, cq, r)
-  <1>1. DetachLoc(p, x1, pipe, cq, r) => DetachLoc(p, x2, pipe, cq, r)
+  PROVE  ReqIdleInv(s2, pp, x2, pipe, cqq, r)
+  <1>1. DetachLoc(pp, x1, pipe, cqq, r) => DetachLoc(pp, x2, pipe, cqq, r)
     BY ONLY x2.stamping = x1.stamping DEF DetachLoc
-  <1> QED BY ONLY ReqIdleInv(s1, p, x1, pipe, cq, r), <1>1,
+  <1> QED BY ONLY ReqIdleInv(s1, pp, x1, pipe, cqq, r), <1>1,
                   s2.comp[r] = s1.comp[r], s2.asked[r] = s1.asked[r], s2.exp[r] = s1.exp[r],
                   s2.hit[r] = s1.hit[r], s2.shr[r] = s1.shr[r], s2.know[r] = s1.know[r],
                   s2.infl[r] = s1.infl[r], s2.pend[r] = s1.pend[r], s2.det[r] = s1.det[r],
                   x2.stamping = x1.stamping DEF ReqIdleInv
 
 LEMMA ReqAdmCong ==
-  ASSUME NEW s1, NEW s2, NEW p, NEW x1, NEW x2, NEW pipe, NEW cq, NEW r,
-         ReqAdmInv(s1, p, x1, pipe, cq, r),
+  ASSUME NEW s1, NEW s2, NEW pp, NEW x1, NEW x2, NEW pipe, NEW cqq, NEW r,
+         ReqAdmInv(s1, pp, x1, pipe, cqq, r),
          s2.det[r] = s1.det[r], s2.comp[r] = s1.comp[r], s2.shr[r] = s1.shr[r],
          s2.infl[r] = s1.infl[r], s2.exp[r] = s1.exp[r], s2.hit[r] = s1.hit[r],
          s2.asked[r] = s1.asked[r], s2.know[r] = s1.know[r], s2.pend[r] = s1.pend[r],
          x2.stamping = x1.stamping
-           \/ ~\E q \in Elems(x2.stamping) \cup Elems(pipe) \cup p.defer :
+           \/ ~\E q \in Elems(x2.stamping) \cup Elems(pipe) \cup pp.defer :
                  q.t \in {"detach", "commit"} /\ q.r = r
-  PROVE  ReqAdmInv(s2, p, x2, pipe, cq, r)
+  PROVE  ReqAdmInv(s2, pp, x2, pipe, cqq, r)
   <1>1. /\ ~s2.det[r] /\ s2.comp[r] = 0 /\ s2.shr[r] = 0 /\ ~s2.infl[r]
         /\ s2.exp[r] <= Prompt[r] - 1 /\ s2.hit[r] <= s2.exp[r]
         /\ s2.asked[r] >= s2.exp[r] + 1 /\ s2.asked[r] <= Total[r]
-        /\ s2.pend[r] = CountAllocPinReq(pipe, r) + CountAllocPinAns(cq, r)
-        /\ ~\E q \in Elems(x2.stamping) \cup Elems(pipe) \cup p.defer :
+        /\ s2.pend[r] = CountAllocPinReq(pipe, r) + CountAllocPinAns(cqq, r)
+        /\ ~\E q \in Elems(x2.stamping) \cup Elems(pipe) \cup pp.defer :
               q.t \in {"detach", "commit"} /\ q.r = r
-        /\ ~\E c \in Elems(cq) : c.q.t \in {"detach", "commit"} /\ c.q.r = r
+        /\ ~\E c \in Elems(cqq) : c.q.t \in {"detach", "commit"} /\ c.q.r = r
         /\ (\A i \in 1..Len(pipe) : pipe[i].t = "pin" /\ pipe[i].r = r => pipe[i].n = s2.exp[r])
-        /\ (\A i \in 1..Len(cq) : cq[i].t = "pinned" /\ cq[i].q.r = r =>
-              cq[i].q.n = s2.exp[r] /\ cq[i].m <= cq[i].q.n)
-        /\ ~\E i, j \in 1..Len(cq) : i # j /\ cq[i].t = "pinned" /\ cq[j].t = "pinned"
-                                       /\ cq[i].q.r = r /\ cq[j].q.r = r
+        /\ (\A i \in 1..Len(cqq) : cqq[i].t = "pinned" /\ cqq[i].q.r = r =>
+              cqq[i].q.n = s2.exp[r] /\ cqq[i].m <= cqq[i].q.n)
+        /\ ~\E i, j \in 1..Len(cqq) : i # j /\ cqq[i].t = "pinned" /\ cqq[j].t = "pinned"
+                                       /\ cqq[i].q.r = r /\ cqq[j].q.r = r
         /\ ~(\E q \in Elems(pipe) : q.t = "pin" /\ q.r = r)
-           \/ ~(\E c \in Elems(cq) : c.t = "pinned" /\ c.q.r = r)
+           \/ ~(\E c \in Elems(cqq) : c.t = "pinned" /\ c.q.r = r)
         /\ ((\E i \in 1..Len(pipe) : pipe[i].t = "pin" /\ pipe[i].r = r) =>
-              /\ ~\E c \in Elems(cq) : c.t \in {"allocated", "full"} /\ c.q.r = r
+              /\ ~\E c \in Elems(cqq) : c.t \in {"allocated", "full"} /\ c.q.r = r
               /\ \A i, j \in 1..Len(pipe) :
                     pipe[i].t = "pin" /\ pipe[i].r = r /\ pipe[j].t = "alloc" /\ pipe[j].r = r => i < j)
-        /\ (\A i, j \in 1..Len(cq) :
-              cq[i].t = "pinned" /\ cq[i].q.r = r /\ cq[j].t \in {"allocated", "full"} /\ cq[j].q.r = r => i < j)
+        /\ (\A i, j \in 1..Len(cqq) :
+              cqq[i].t = "pinned" /\ cqq[i].q.r = r /\ cqq[j].t \in {"allocated", "full"} /\ cqq[j].q.r = r => i < j)
     <2>0. /\ ~s1.det[r] /\ s1.comp[r] = 0 /\ s1.shr[r] = 0 /\ ~s1.infl[r]
           /\ s1.exp[r] <= Prompt[r] - 1 /\ s1.hit[r] <= s1.exp[r]
           /\ s1.asked[r] >= s1.exp[r] + 1 /\ s1.asked[r] <= Total[r]
-          /\ s1.pend[r] = CountAllocPinReq(pipe, r) + CountAllocPinAns(cq, r)
-          /\ ~\E q \in Elems(x1.stamping) \cup Elems(pipe) \cup p.defer :
+          /\ s1.pend[r] = CountAllocPinReq(pipe, r) + CountAllocPinAns(cqq, r)
+          /\ ~\E q \in Elems(x1.stamping) \cup Elems(pipe) \cup pp.defer :
                 q.t \in {"detach", "commit"} /\ q.r = r
-          /\ ~\E c \in Elems(cq) : c.q.t \in {"detach", "commit"} /\ c.q.r = r
+          /\ ~\E c \in Elems(cqq) : c.q.t \in {"detach", "commit"} /\ c.q.r = r
           /\ (\A i \in 1..Len(pipe) : pipe[i].t = "pin" /\ pipe[i].r = r => pipe[i].n = s1.exp[r])
-          /\ (\A i \in 1..Len(cq) : cq[i].t = "pinned" /\ cq[i].q.r = r =>
-                cq[i].q.n = s1.exp[r] /\ cq[i].m <= cq[i].q.n)
-          /\ ~\E i, j \in 1..Len(cq) : i # j /\ cq[i].t = "pinned" /\ cq[j].t = "pinned"
-                                         /\ cq[i].q.r = r /\ cq[j].q.r = r
+          /\ (\A i \in 1..Len(cqq) : cqq[i].t = "pinned" /\ cqq[i].q.r = r =>
+                cqq[i].q.n = s1.exp[r] /\ cqq[i].m <= cqq[i].q.n)
+          /\ ~\E i, j \in 1..Len(cqq) : i # j /\ cqq[i].t = "pinned" /\ cqq[j].t = "pinned"
+                                         /\ cqq[i].q.r = r /\ cqq[j].q.r = r
           /\ ~(\E q \in Elems(pipe) : q.t = "pin" /\ q.r = r)
-             \/ ~(\E c \in Elems(cq) : c.t = "pinned" /\ c.q.r = r)
+             \/ ~(\E c \in Elems(cqq) : c.t = "pinned" /\ c.q.r = r)
           /\ ((\E i \in 1..Len(pipe) : pipe[i].t = "pin" /\ pipe[i].r = r) =>
-                /\ ~\E c \in Elems(cq) : c.t \in {"allocated", "full"} /\ c.q.r = r
+                /\ ~\E c \in Elems(cqq) : c.t \in {"allocated", "full"} /\ c.q.r = r
                 /\ \A i, j \in 1..Len(pipe) :
                       pipe[i].t = "pin" /\ pipe[i].r = r /\ pipe[j].t = "alloc" /\ pipe[j].r = r => i < j)
-          /\ (\A i, j \in 1..Len(cq) :
-                cq[i].t = "pinned" /\ cq[i].q.r = r /\ cq[j].t \in {"allocated", "full"} /\ cq[j].q.r = r => i < j)
-      BY ONLY ReqAdmInv(s1, p, x1, pipe, cq, r), Zenon DEF ReqAdmInv
+          /\ (\A i, j \in 1..Len(cqq) :
+                cqq[i].t = "pinned" /\ cqq[i].q.r = r /\ cqq[j].t \in {"allocated", "full"} /\ cqq[j].q.r = r => i < j)
+      BY ONLY ReqAdmInv(s1, pp, x1, pipe, cqq, r), Zenon DEF ReqAdmInv
     <2> QED BY ONLY <2>0, s2.det[r] = s1.det[r], s2.comp[r] = s1.comp[r], s2.shr[r] = s1.shr[r],
                     s2.infl[r] = s1.infl[r], s2.exp[r] = s1.exp[r], s2.hit[r] = s1.hit[r],
                     s2.asked[r] = s1.asked[r], s2.pend[r] = s1.pend[r],
                     x2.stamping = x1.stamping
-                      \/ ~\E q \in Elems(x2.stamping) \cup Elems(pipe) \cup p.defer :
+                      \/ ~\E q \in Elems(x2.stamping) \cup Elems(pipe) \cup pp.defer :
                             q.t \in {"detach", "commit"} /\ q.r = r
   <1>2. /\ s2.know[r] \subseteq 0..(s2.asked[r] - 1)
         /\ AllocPipePos(pipe, r) \subseteq 0..(s2.asked[r] - 1)
         /\ PinPipePos(pipe, r) \subseteq 0..(s2.asked[r] - 1)
-        /\ AllocAnsPos(cq, r) \subseteq 0..(s2.asked[r] - 1)
-        /\ PinAnsFullPos(cq, r) \subseteq 0..(s2.asked[r] - 1)
-        /\ FullAnsPos(cq, r) \subseteq 0..(s2.asked[r] - 1)
+        /\ AllocAnsPos(cqq, r) \subseteq 0..(s2.asked[r] - 1)
+        /\ PinAnsFullPos(cqq, r) \subseteq 0..(s2.asked[r] - 1)
+        /\ FullAnsPos(cqq, r) \subseteq 0..(s2.asked[r] - 1)
         /\ s2.know[r] \cap (AllocPipePos(pipe, r) \cup PinPipePos(pipe, r)
-                            \cup AllocAnsPos(cq, r) \cup PinAnsFullPos(cq, r)) = {}
-        /\ AllocAnsPos(cq, r) \cap (AllocPipePos(pipe, r) \cup PinPipePos(pipe, r)
-                                    \cup PinAnsFullPos(cq, r)) = {}
-        /\ PinAnsFullPos(cq, r) \cap (AllocPipePos(pipe, r) \cup PinPipePos(pipe, r)) = {}
-        /\ (\A i, j \in 1..Len(cq) :
-              i # j /\ cq[i].t = "allocated" /\ cq[j].t = "allocated"
-              /\ cq[i].q.r = r /\ cq[j].q.r = r =>
-                 Positions(cq[i].q.at, cq[i].q.n) \cap Positions(cq[j].q.at, cq[j].q.n) = {})
+                            \cup AllocAnsPos(cqq, r) \cup PinAnsFullPos(cqq, r)) = {}
+        /\ AllocAnsPos(cqq, r) \cap (AllocPipePos(pipe, r) \cup PinPipePos(pipe, r)
+                                    \cup PinAnsFullPos(cqq, r)) = {}
+        /\ PinAnsFullPos(cqq, r) \cap (AllocPipePos(pipe, r) \cup PinPipePos(pipe, r)) = {}
+        /\ (\A i, j \in 1..Len(cqq) :
+              i # j /\ cqq[i].t = "allocated" /\ cqq[j].t = "allocated"
+              /\ cqq[i].q.r = r /\ cqq[j].q.r = r =>
+                 Positions(cqq[i].q.at, cqq[i].q.n) \cap Positions(cqq[j].q.at, cqq[j].q.n) = {})
         /\ (\A i \in 0..(s2.hit[r] - 1) : i \in s2.know[r])
         /\ (((\E q \in Elems(pipe) : q.t = "pin" /\ q.r = r)
-             \/ (\E c \in Elems(cq) : c.t = "pinned" /\ c.q.r = r)) => s2.hit[r] = 0)
-        /\ ((~\E c \in Elems(cq) : c.t = "full" /\ c.q.r = r) =>
+             \/ (\E c \in Elems(cqq) : c.t = "pinned" /\ c.q.r = r)) => s2.hit[r] = 0)
+        /\ ((~\E c \in Elems(cqq) : c.t = "full" /\ c.q.r = r) =>
               \A i \in s2.exp[r]..(s2.asked[r] - 1) :
-                 i \in s2.know[r] \cup AllocPipePos(pipe, r) \cup AllocAnsPos(cq, r))
+                 i \in s2.know[r] \cup AllocPipePos(pipe, r) \cup AllocAnsPos(cqq, r))
         /\ (\A i \in s2.hit[r]..(s2.exp[r] - 1) : i \notin s2.know[r])
-        /\ (s2.hit[r]..(s2.exp[r] - 1)) \cap (AllocPipePos(pipe, r) \cup AllocAnsPos(cq, r)) = {}
+        /\ (s2.hit[r]..(s2.exp[r] - 1)) \cap (AllocPipePos(pipe, r) \cup AllocAnsPos(cqq, r)) = {}
         /\ (\A i \in Pos :
               CASE i \in s2.know[r] ->
-                     IF i < s2.hit[r] THEN p.pos[r][i] = KeyAt(r, i) ELSE p.pos[r][i] = Priv
-                [] i \in AllocAnsPos(cq, r) -> p.pos[r][i] = Priv
-                [] i \in PinAnsPos(cq, r) -> i < Prompt[r] /\ p.pos[r][i] = KeyAt(r, i)
-                [] OTHER -> p.pos[r][i] = None)
+                     IF i < s2.hit[r] THEN pp.pos[r][i] = KeyAt(r, i) ELSE pp.pos[r][i] = Priv
+                [] i \in AllocAnsPos(cqq, r) -> pp.pos[r][i] = Priv
+                [] i \in PinAnsPos(cqq, r) -> i < Prompt[r] /\ pp.pos[r][i] = KeyAt(r, i)
+                [] OTHER -> pp.pos[r][i] = None)
     <2>0. /\ s1.know[r] \subseteq 0..(s1.asked[r] - 1)
           /\ AllocPipePos(pipe, r) \subseteq 0..(s1.asked[r] - 1)
           /\ PinPipePos(pipe, r) \subseteq 0..(s1.asked[r] - 1)
-          /\ AllocAnsPos(cq, r) \subseteq 0..(s1.asked[r] - 1)
-          /\ PinAnsFullPos(cq, r) \subseteq 0..(s1.asked[r] - 1)
-          /\ FullAnsPos(cq, r) \subseteq 0..(s1.asked[r] - 1)
+          /\ AllocAnsPos(cqq, r) \subseteq 0..(s1.asked[r] - 1)
+          /\ PinAnsFullPos(cqq, r) \subseteq 0..(s1.asked[r] - 1)
+          /\ FullAnsPos(cqq, r) \subseteq 0..(s1.asked[r] - 1)
           /\ s1.know[r] \cap (AllocPipePos(pipe, r) \cup PinPipePos(pipe, r)
-                              \cup AllocAnsPos(cq, r) \cup PinAnsFullPos(cq, r)) = {}
-          /\ AllocAnsPos(cq, r) \cap (AllocPipePos(pipe, r) \cup PinPipePos(pipe, r)
-                                      \cup PinAnsFullPos(cq, r)) = {}
-          /\ PinAnsFullPos(cq, r) \cap (AllocPipePos(pipe, r) \cup PinPipePos(pipe, r)) = {}
-          /\ (\A i, j \in 1..Len(cq) :
-                i # j /\ cq[i].t = "allocated" /\ cq[j].t = "allocated"
-                /\ cq[i].q.r = r /\ cq[j].q.r = r =>
-                   Positions(cq[i].q.at, cq[i].q.n) \cap Positions(cq[j].q.at, cq[j].q.n) = {})
+                              \cup AllocAnsPos(cqq, r) \cup PinAnsFullPos(cqq, r)) = {}
+          /\ AllocAnsPos(cqq, r) \cap (AllocPipePos(pipe, r) \cup PinPipePos(pipe, r)
+                                      \cup PinAnsFullPos(cqq, r)) = {}
+          /\ PinAnsFullPos(cqq, r) \cap (AllocPipePos(pipe, r) \cup PinPipePos(pipe, r)) = {}
+          /\ (\A i, j \in 1..Len(cqq) :
+                i # j /\ cqq[i].t = "allocated" /\ cqq[j].t = "allocated"
+                /\ cqq[i].q.r = r /\ cqq[j].q.r = r =>
+                   Positions(cqq[i].q.at, cqq[i].q.n) \cap Positions(cqq[j].q.at, cqq[j].q.n) = {})
           /\ (\A i \in 0..(s1.hit[r] - 1) : i \in s1.know[r])
           /\ (((\E q \in Elems(pipe) : q.t = "pin" /\ q.r = r)
-               \/ (\E c \in Elems(cq) : c.t = "pinned" /\ c.q.r = r)) => s1.hit[r] = 0)
-          /\ ((~\E c \in Elems(cq) : c.t = "full" /\ c.q.r = r) =>
+               \/ (\E c \in Elems(cqq) : c.t = "pinned" /\ c.q.r = r)) => s1.hit[r] = 0)
+          /\ ((~\E c \in Elems(cqq) : c.t = "full" /\ c.q.r = r) =>
                 \A i \in s1.exp[r]..(s1.asked[r] - 1) :
-                   i \in s1.know[r] \cup AllocPipePos(pipe, r) \cup AllocAnsPos(cq, r))
+                   i \in s1.know[r] \cup AllocPipePos(pipe, r) \cup AllocAnsPos(cqq, r))
           /\ (\A i \in s1.hit[r]..(s1.exp[r] - 1) : i \notin s1.know[r])
-          /\ (s1.hit[r]..(s1.exp[r] - 1)) \cap (AllocPipePos(pipe, r) \cup AllocAnsPos(cq, r)) = {}
+          /\ (s1.hit[r]..(s1.exp[r] - 1)) \cap (AllocPipePos(pipe, r) \cup AllocAnsPos(cqq, r)) = {}
           /\ (\A i \in Pos :
                 CASE i \in s1.know[r] ->
-                       IF i < s1.hit[r] THEN p.pos[r][i] = KeyAt(r, i) ELSE p.pos[r][i] = Priv
-                  [] i \in AllocAnsPos(cq, r) -> p.pos[r][i] = Priv
-                  [] i \in PinAnsPos(cq, r) -> i < Prompt[r] /\ p.pos[r][i] = KeyAt(r, i)
-                  [] OTHER -> p.pos[r][i] = None)
-      BY ONLY ReqAdmInv(s1, p, x1, pipe, cq, r), Zenon DEF ReqAdmInv
+                       IF i < s1.hit[r] THEN pp.pos[r][i] = KeyAt(r, i) ELSE pp.pos[r][i] = Priv
+                  [] i \in AllocAnsPos(cqq, r) -> pp.pos[r][i] = Priv
+                  [] i \in PinAnsPos(cqq, r) -> i < Prompt[r] /\ pp.pos[r][i] = KeyAt(r, i)
+                  [] OTHER -> pp.pos[r][i] = None)
+      BY ONLY ReqAdmInv(s1, pp, x1, pipe, cqq, r), Zenon DEF ReqAdmInv
     <2> QED BY ONLY <2>0, s2.exp[r] = s1.exp[r], s2.hit[r] = s1.hit[r],
                     s2.asked[r] = s1.asked[r], s2.know[r] = s1.know[r]
   <1> QED BY ONLY <1>1, <1>2, Zenon DEF ReqAdmInv
 
 LEMMA ReqRunCong ==
-  ASSUME NEW s1, NEW s2, NEW p, NEW x1, NEW x2, NEW pipe, NEW cq, NEW r,
-         ReqRunInv(s1, p, x1, pipe, cq, r),
+  ASSUME NEW s1, NEW s2, NEW pp, NEW x1, NEW x2, NEW pipe, NEW cqq, NEW r,
+         ReqRunInv(s1, pp, x1, pipe, cqq, r),
          s2.det[r] = s1.det[r], s2.shr[r] = s1.shr[r], s2.comp[r] = s1.comp[r],
          s2.asked[r] = s1.asked[r], s2.know[r] = s1.know[r],
          End(s2, r) = End(s1, r),
          x2.stamping = x1.stamping
-  PROVE  ReqRunInv(s2, p, x2, pipe, cq, r)
-  BY ONLY ReqRunInv(s1, p, x1, pipe, cq, r),
+  PROVE  ReqRunInv(s2, pp, x2, pipe, cqq, r)
+  BY ONLY ReqRunInv(s1, pp, x1, pipe, cqq, r),
           s2.det[r] = s1.det[r], s2.shr[r] = s1.shr[r], s2.comp[r] = s1.comp[r],
           s2.asked[r] = s1.asked[r], s2.know[r] = s1.know[r],
           End(s2, r) = End(s1, r), x2.stamping = x1.stamping DEF ReqRunInv
 
 LEMMA StaleMidCong ==
-  ASSUME NEW s1, NEW s2, NEW p, NEW sq, NEW cq, NEW h1, NEW h2,
-         StaleMidAt(s1, p, sq, cq, h1),
+  ASSUME NEW s1, NEW s2, NEW pp, NEW sqq, NEW cqq, NEW h1, NEW h2,
+         StaleMidAt(s1, pp, sqq, cqq, h1),
          s2.vLive = s1.vLive, s2.vInst = s1.vInst, s2.vOrd = s1.vOrd,
          s2.vC = s1.vC, s2.vPin = s1.vPin, s2.st = s1.st, s2.exp = s1.exp,
          s2.know = s1.know, s1.stale => s2.stale, s2.held = s1.held,
          h2.env = h1.env, h2.fullAt = h1.fullAt
-  PROVE  StaleMidAt(s2, p, sq, cq, h2)
+  PROVE  StaleMidAt(s2, pp, sqq, cqq, h2)
   <1>0. \A r : FreshAt(s2, h2, r) <=> FreshAt(s1, h1, r)
     BY ONLY s2.st = s1.st, s2.exp = s1.exp, s2.know = s1.know, h2.env = h1.env, h2.fullAt = h1.fullAt DEF FreshAt
-  <1>1. /\ LastDoneVictims(s2.vLive, cq) = p.inst
-        /\ LastVictims(p.inst, sq \o s2.held) = s2.vInst
-        /\ (\A q \in Elems(sq \o s2.held) : q.t = "victims" => DistinctSeq(q.keys))
+  <1>1. /\ LastDoneVictims(s2.vLive, cqq) = pp.inst
+        /\ LastVictims(pp.inst, sqq \o s2.held) = s2.vInst
+        /\ (\A q \in Elems(sqq \o s2.held) : q.t = "victims" => DistinctSeq(q.keys))
         /\ (\A i \in 2..Len(s2.held) : s2.held[i].t # "victims")
-        /\ (\A c \in Elems(cq) : c.t = "done" /\ c.q.t = "victims" => DistinctSeq(c.q.keys))
+        /\ (\A c \in Elems(cqq) : c.t = "done" /\ c.q.t = "victims" => DistinctSeq(c.q.keys))
         /\ Elems(s2.vOrd) \subseteq s2.vC
-        /\ (\A k \in Keys : k \notin p.cached => p.pins[k] = {})
-        /\ (\A k \in Elems(s2.vOrd) : \A r \in s2.vPin[k] : r \in p.pins[k])
-        /\ (\A q \in Elems(sq \o s2.held) :
+        /\ (\A k \in Keys : k \notin pp.cached => pp.pins[k] = {})
+        /\ (\A k \in Elems(s2.vOrd) : \A r \in s2.vPin[k] : r \in pp.pins[k])
+        /\ (\A q \in Elems(sqq \o s2.held) :
               q.t = "pin" => \A j \in 0..(q.n - 1) :
                  q.r \in s2.vPin[KeyAt(q.r, j)] /\ KeyAt(q.r, j) \notin Elems(s2.vOrd))
-        /\ (\A c \in Elems(cq) :
+        /\ (\A c \in Elems(cqq) :
               c.t = "pinned" => \A j \in 0..(c.q.n - 1) :
                  c.q.r \in s2.vPin[KeyAt(c.q.r, j)] /\ KeyAt(c.q.r, j) \notin Elems(s2.vOrd))
-    <2>0. /\ LastDoneVictims(s1.vLive, cq) = p.inst
-          /\ LastVictims(p.inst, sq \o s1.held) = s1.vInst
-          /\ (\A q \in Elems(sq \o s1.held) : q.t = "victims" => DistinctSeq(q.keys))
+    <2>0. /\ LastDoneVictims(s1.vLive, cqq) = pp.inst
+          /\ LastVictims(pp.inst, sqq \o s1.held) = s1.vInst
+          /\ (\A q \in Elems(sqq \o s1.held) : q.t = "victims" => DistinctSeq(q.keys))
           /\ (\A i \in 2..Len(s1.held) : s1.held[i].t # "victims")
-          /\ (\A c \in Elems(cq) : c.t = "done" /\ c.q.t = "victims" => DistinctSeq(c.q.keys))
+          /\ (\A c \in Elems(cqq) : c.t = "done" /\ c.q.t = "victims" => DistinctSeq(c.q.keys))
           /\ Elems(s1.vOrd) \subseteq s1.vC
-          /\ (\A k \in Keys : k \notin p.cached => p.pins[k] = {})
-          /\ (\A k \in Elems(s1.vOrd) : \A r \in s1.vPin[k] : r \in p.pins[k])
-          /\ (\A q \in Elems(sq \o s1.held) :
+          /\ (\A k \in Keys : k \notin pp.cached => pp.pins[k] = {})
+          /\ (\A k \in Elems(s1.vOrd) : \A r \in s1.vPin[k] : r \in pp.pins[k])
+          /\ (\A q \in Elems(sqq \o s1.held) :
                 q.t = "pin" => \A j \in 0..(q.n - 1) :
                    q.r \in s1.vPin[KeyAt(q.r, j)] /\ KeyAt(q.r, j) \notin Elems(s1.vOrd))
-          /\ (\A c \in Elems(cq) :
+          /\ (\A c \in Elems(cqq) :
                 c.t = "pinned" => \A j \in 0..(c.q.n - 1) :
                    c.q.r \in s1.vPin[KeyAt(c.q.r, j)] /\ KeyAt(c.q.r, j) \notin Elems(s1.vOrd))
-      BY ONLY StaleMidAt(s1, p, sq, cq, h1), Zenon DEF StaleMidAt
+      BY ONLY StaleMidAt(s1, pp, sqq, cqq, h1), Zenon DEF StaleMidAt
     <2> QED BY ONLY <2>0, s2.vLive = s1.vLive, s2.vInst = s1.vInst, s2.vOrd = s1.vOrd,
                     s2.vC = s1.vC, s2.vPin = s1.vPin, s2.held = s1.held
   <1>2. /\ (\A r \in Req : s2.st[r] \in {"wait", "done"} => \A k \in Keys : r \notin s2.vPin[k])
-        /\ (\A r \in Req, i \in Pos : p.pos[r][i] \in Keys => r \in p.pins[p.pos[r][i]])
-        /\ (\A c \in Elems(cq) : c.t = "committed" /\ s2.st[c.q.r] \in {"run", "drop"} => c.q.r \in p.pins[c.q.k])
+        /\ (\A r \in Req, i \in Pos : pp.pos[r][i] \in Keys => r \in pp.pins[pp.pos[r][i]])
+        /\ (\A c \in Elems(cqq) : c.t = "committed" /\ s2.st[c.q.r] \in {"run", "drop"} => c.q.r \in pp.pins[c.q.k])
         /\ (\A r \in Req : h2.fullAt[r] <= h2.env + 1)
         /\ ((\E r \in Req : h2.fullAt[r] > 0) => s2.stale)
         /\ (\A r \in Req : s2.st[r] = "adm" /\ s2.exp[r] \in s2.know[r] => h2.fullAt[r] = 0)
-        /\ (\A c \in Elems(cq) : c.t = "full" => ~FreshAt(s2, h2, c.q.r))
+        /\ (\A c \in Elems(cqq) : c.t = "full" => ~FreshAt(s2, h2, c.q.r))
     <2>0. /\ (\A r \in Req : s1.st[r] \in {"wait", "done"} => \A k \in Keys : r \notin s1.vPin[k])
-          /\ (\A r \in Req, i \in Pos : p.pos[r][i] \in Keys => r \in p.pins[p.pos[r][i]])
-          /\ (\A c \in Elems(cq) : c.t = "committed" /\ s1.st[c.q.r] \in {"run", "drop"} => c.q.r \in p.pins[c.q.k])
+          /\ (\A r \in Req, i \in Pos : pp.pos[r][i] \in Keys => r \in pp.pins[pp.pos[r][i]])
+          /\ (\A c \in Elems(cqq) : c.t = "committed" /\ s1.st[c.q.r] \in {"run", "drop"} => c.q.r \in pp.pins[c.q.k])
           /\ (\A r \in Req : h1.fullAt[r] <= h1.env + 1)
           /\ ((\E r \in Req : h1.fullAt[r] > 0) => s1.stale)
           /\ (\A r \in Req : s1.st[r] = "adm" /\ s1.exp[r] \in s1.know[r] => h1.fullAt[r] = 0)
-          /\ (\A c \in Elems(cq) : c.t = "full" => ~FreshAt(s1, h1, c.q.r))
-      BY ONLY StaleMidAt(s1, p, sq, cq, h1), Zenon DEF StaleMidAt
+          /\ (\A c \in Elems(cqq) : c.t = "full" => ~FreshAt(s1, h1, c.q.r))
+      BY ONLY StaleMidAt(s1, pp, sqq, cqq, h1), Zenon DEF StaleMidAt
     <2> QED BY ONLY <2>0, <1>0, s2.vPin = s1.vPin, s2.st = s1.st, s2.exp = s1.exp,
                     s2.know = s1.know, s1.stale => s2.stale, h2.env = h1.env, h2.fullAt = h1.fullAt
-  <1>3. \A idx \in 1..Len(sq \o s2.held) :
-          (sq \o s2.held)[idx].t = "alloc" /\ FreshAt(s2, h2, (sq \o s2.held)[idx].r) =>
-             LET H == LastVictims(p.inst, SubSeq(sq \o s2.held, 1, idx - 1)) IN
-             /\ SumSeq(SubSeq(sq \o s2.held, 1, idx), AllocN)
-                <= p.free + Cardinality(Elems(H) \cap Evictable(p))
+  <1>3. \A idx \in 1..Len(sqq \o s2.held) :
+          (sqq \o s2.held)[idx].t = "alloc" /\ FreshAt(s2, h2, (sqq \o s2.held)[idx].r) =>
+             LET H == LastVictims(pp.inst, SubSeq(sqq \o s2.held, 1, idx - 1)) IN
+             /\ SumSeq(SubSeq(sqq \o s2.held, 1, idx), AllocN)
+                <= pp.free + Cardinality(Elems(H) \cap Evictable(pp))
              /\ \A j \in 1..(idx - 1) :
-                   (sq \o s2.held)[j].t = "pin" =>
-                      \A m \in 0..((sq \o s2.held)[j].n - 1) : KeyAt((sq \o s2.held)[j].r, m) \notin Elems(H)
-             /\ (idx > Len(sq) =>
-                    /\ \A k \in Elems(H) \cap Evictable(p) :
+                   (sqq \o s2.held)[j].t = "pin" =>
+                      \A m \in 0..((sqq \o s2.held)[j].n - 1) : KeyAt((sqq \o s2.held)[j].r, m) \notin Elems(H)
+             /\ (idx > Len(sqq) =>
+                    /\ \A k \in Elems(H) \cap Evictable(pp) :
                           /\ s2.vPin[k] = {}
                           /\ (k \in Elems(s2.vOrd)
-                              \/ \E j2 \in 1..Len(cq) :
-                                    /\ cq[j2].t = "committed"
-                                    /\ cq[j2].q.k = k
-                                    /\ s2.st[cq[j2].q.r] \in {"wait", "done"})
-                    /\ \A j \in 1..Len(cq), k \in p.cached :
-                          AnsDropsKey(cq[j], k) =>
-                             \E j2 \in (j + 1)..Len(cq) :
-                                /\ cq[j2].t = "committed"
-                                /\ cq[j2].q.k = k
-                                /\ (k \in Evictable(p) => s2.st[cq[j2].q.r] \in {"wait", "done"}))
-    <2>0. \A idx \in 1..Len(sq \o s1.held) :
-            (sq \o s1.held)[idx].t = "alloc" /\ FreshAt(s1, h1, (sq \o s1.held)[idx].r) =>
-               LET H == LastVictims(p.inst, SubSeq(sq \o s1.held, 1, idx - 1)) IN
-               /\ SumSeq(SubSeq(sq \o s1.held, 1, idx), AllocN)
-                  <= p.free + Cardinality(Elems(H) \cap Evictable(p))
+                              \/ \E j2 \in 1..Len(cqq) :
+                                    /\ cqq[j2].t = "committed"
+                                    /\ cqq[j2].q.k = k
+                                    /\ s2.st[cqq[j2].q.r] \in {"wait", "done"})
+                    /\ \A j \in 1..Len(cqq), k \in pp.cached :
+                          AnsDropsKey(cqq[j], k) =>
+                             \E j2 \in (j + 1)..Len(cqq) :
+                                /\ cqq[j2].t = "committed"
+                                /\ cqq[j2].q.k = k
+                                /\ (k \in Evictable(pp) => s2.st[cqq[j2].q.r] \in {"wait", "done"}))
+    <2>0. \A idx \in 1..Len(sqq \o s1.held) :
+            (sqq \o s1.held)[idx].t = "alloc" /\ FreshAt(s1, h1, (sqq \o s1.held)[idx].r) =>
+               LET H == LastVictims(pp.inst, SubSeq(sqq \o s1.held, 1, idx - 1)) IN
+               /\ SumSeq(SubSeq(sqq \o s1.held, 1, idx), AllocN)
+                  <= pp.free + Cardinality(Elems(H) \cap Evictable(pp))
                /\ \A j \in 1..(idx - 1) :
-                     (sq \o s1.held)[j].t = "pin" =>
-                        \A m \in 0..((sq \o s1.held)[j].n - 1) : KeyAt((sq \o s1.held)[j].r, m) \notin Elems(H)
-               /\ (idx > Len(sq) =>
-                      /\ \A k \in Elems(H) \cap Evictable(p) :
+                     (sqq \o s1.held)[j].t = "pin" =>
+                        \A m \in 0..((sqq \o s1.held)[j].n - 1) : KeyAt((sqq \o s1.held)[j].r, m) \notin Elems(H)
+               /\ (idx > Len(sqq) =>
+                      /\ \A k \in Elems(H) \cap Evictable(pp) :
                             /\ s1.vPin[k] = {}
                             /\ (k \in Elems(s1.vOrd)
-                                \/ \E j2 \in 1..Len(cq) :
-                                      /\ cq[j2].t = "committed"
-                                      /\ cq[j2].q.k = k
-                                      /\ s1.st[cq[j2].q.r] \in {"wait", "done"})
-                      /\ \A j \in 1..Len(cq), k \in p.cached :
-                            AnsDropsKey(cq[j], k) =>
-                               \E j2 \in (j + 1)..Len(cq) :
-                                  /\ cq[j2].t = "committed"
-                                  /\ cq[j2].q.k = k
-                                  /\ (k \in Evictable(p) => s1.st[cq[j2].q.r] \in {"wait", "done"}))
-      BY ONLY StaleMidAt(s1, p, sq, cq, h1), Zenon DEF StaleMidAt
+                                \/ \E j2 \in 1..Len(cqq) :
+                                      /\ cqq[j2].t = "committed"
+                                      /\ cqq[j2].q.k = k
+                                      /\ s1.st[cqq[j2].q.r] \in {"wait", "done"})
+                      /\ \A j \in 1..Len(cqq), k \in pp.cached :
+                            AnsDropsKey(cqq[j], k) =>
+                               \E j2 \in (j + 1)..Len(cqq) :
+                                  /\ cqq[j2].t = "committed"
+                                  /\ cqq[j2].q.k = k
+                                  /\ (k \in Evictable(pp) => s1.st[cqq[j2].q.r] \in {"wait", "done"}))
+      BY ONLY StaleMidAt(s1, pp, sqq, cqq, h1), Zenon DEF StaleMidAt
     <2> QED BY ONLY <2>0, <1>0, s2.vOrd = s1.vOrd, s2.vPin = s1.vPin, s2.st = s1.st, s2.held = s1.held
   <1> QED BY ONLY <1>1, <1>2, <1>3, Zenon DEF StaleMidAt
 
@@ -2613,15 +2613,15 @@ LEMMA ApplyRowPres ==
   <1> QED BY <1>1, <1>2, <1>a
 
 LEMMA ApplyRowExecIndep ==
-  ASSUME NEW s, NEW x1, NEW x2, NEW r, NEW rem1,
-         SchedPosShape(s), SchedRunShape(s),
+  ASSUME NEW ss, NEW x1, NEW x2, NEW r, NEW rem1,
+         SchedPosShape(ss), SchedRunShape(ss),
          ExecShape(x1), ExecShape(x2),
          DOMAIN x2 = DOMAIN x1,
          \A k \in DOMAIN x1 \ {"batch", "finished"} : x2[k] = x1[k],
          x2.table = x1.table, x2.stamping = x1.stamping,
          x2.launched = x1.launched, x2.done = x1.done
-  PROVE  LET a1 == ApplyRow(s, x1, r)
-             a2 == ApplyRow(s, x2, r)
+  PROVE  LET a1 == ApplyRow(ss, x1, r)
+             a2 == ApplyRow(ss, x2, r)
          IN  /\ a1[1] = a2[1]
              /\ [a1[2] EXCEPT !.batch = rem1, !.finished = (rem1 # {})]
                 = [a2[2] EXCEPT !.batch = rem1, !.finished = (rem1 # {})]
@@ -2698,21 +2698,21 @@ LEMMA ApplyRowExecIndep ==
         BY ONLY <2>2, <3>1 DEF z1, z2, ExecShape
       <3> QED BY ONLY <3>1, <3>2
     <2> QED BY ONLY <2>1, <2>2, <2>3
-  <1> DEFINE b == s.comp[r] - 1
-             s1 == [s EXCEPT !.infl[r] = FALSE]
+  <1> DEFINE b == ss.comp[r] - 1
+             s1 == [ss EXCEPT !.infl[r] = FALSE]
              c1 == IF b < Prompt[r] THEN Hand([s1 EXCEPT !.shr[r] = b + 1], x1, Commit(r, b, KeyAt(r, b))) ELSE <<s1, x1>>
              c2 == IF b < Prompt[r] THEN Hand([s1 EXCEPT !.shr[r] = b + 1], x2, Commit(r, b, KeyAt(r, b))) ELSE <<s1, x2>>
-  <1>s. s1.st = s.st BY ONLY SchedPosShape(s), SchedRunShape(s) DEF s1, SchedPosShape, SchedRunShape
-  <1>3. CASE s.st[r] = "drop"
-    <2>1. ApplyRow(s, x1, r) = HandDetach([Forget(s1, r) EXCEPT !.st[r] = "wait"], x1, r)
-          /\ ApplyRow(s, x2, r) = HandDetach([Forget(s1, r) EXCEPT !.st[r] = "wait"], x2, r)
-      BY ONLY <1>3, <1>s DEF ApplyRow, s1
+  <1>ss. s1.st = ss.st BY ONLY SchedPosShape(ss), SchedRunShape(ss) DEF s1, SchedPosShape, SchedRunShape
+  <1>3. CASE ss.st[r] = "drop"
+    <2>1. ApplyRow(ss, x1, r) = HandDetach([Forget(s1, r) EXCEPT !.st[r] = "wait"], x1, r)
+          /\ ApplyRow(ss, x2, r) = HandDetach([Forget(s1, r) EXCEPT !.st[r] = "wait"], x2, r)
+      BY ONLY <1>3, <1>ss DEF ApplyRow, s1
     <2>2. HIDE DEF b, s1, c1, c2
     <2> QED BY ONLY <1>2, <2>1, ExecShape(x1), ExecShape(x2), DOMAIN x2 = DOMAIN x1,
                     \A k \in DOMAIN x1 \ {"batch", "finished"} : x2[k] = x1[k],
                     x2.table = x1.table, x2.stamping = x1.stamping,
                     x2.launched = x1.launched, x2.done = x1.done
-  <1>4. CASE s.st[r] # "drop"
+  <1>4. CASE ss.st[r] # "drop"
     <2>1. /\ c1[1] = c2[1]
           /\ DOMAIN c2[2] = DOMAIN c1[2]
           /\ (\A k \in DOMAIN c1[2] \ {"batch", "finished"} : c2[2][k] = c1[2][k])
@@ -2725,14 +2725,14 @@ LEMMA ApplyRowExecIndep ==
               \A k \in DOMAIN x1 \ {"batch", "finished"} : x2[k] = x1[k],
               x2.table = x1.table, x2.stamping = x1.stamping,
               x2.launched = x1.launched, x2.done = x1.done DEF c1, c2
-    <2>2. ApplyRow(s, x1, r) = (IF c1[1].comp[r] = Total[r] THEN HandDetach([Forget(c1[1], r) EXCEPT !.st[r] = "done"], c1[2], r) ELSE c1)
-          /\ ApplyRow(s, x2, r) = (IF c2[1].comp[r] = Total[r] THEN HandDetach([Forget(c2[1], r) EXCEPT !.st[r] = "done"], c2[2], r) ELSE c2)
-      BY ONLY <1>4, <1>s DEF ApplyRow, b, s1, c1, c2
+    <2>2. ApplyRow(ss, x1, r) = (IF c1[1].comp[r] = Total[r] THEN HandDetach([Forget(c1[1], r) EXCEPT !.st[r] = "done"], c1[2], r) ELSE c1)
+          /\ ApplyRow(ss, x2, r) = (IF c2[1].comp[r] = Total[r] THEN HandDetach([Forget(c2[1], r) EXCEPT !.st[r] = "done"], c2[2], r) ELSE c2)
+      BY ONLY <1>4, <1>ss DEF ApplyRow, b, s1, c1, c2
     <2>3. HIDE DEF b, s1, c1, c2
     <2>4. CASE c1[1].comp[r] = Total[r]
       BY ONLY <1>2, <2>1, <2>2, <2>4
     <2>5. CASE c1[1].comp[r] # Total[r]
-      <3>1. ApplyRow(s, x1, r) = c1 /\ ApplyRow(s, x2, r) = c2 BY ONLY <2>1, <2>2, <2>5
+      <3>1. ApplyRow(ss, x1, r) = c1 /\ ApplyRow(ss, x2, r) = c2 BY ONLY <2>1, <2>2, <2>5
       <3> DEFINE z1 == [c1[2] EXCEPT !.batch = rem1, !.finished = (rem1 # {})]
                  z2 == [c2[2] EXCEPT !.batch = rem1, !.finished = (rem1 # {})]
       <3>2. DOMAIN z1 = DOMAIN c1[2] /\ DOMAIN z2 = DOMAIN c2[2]
@@ -2824,7 +2824,7 @@ THEOREM ApplyOutputsPres ==
           <5>1. SchedPosShape(res[1]) /\ SchedRunShape(res[1]) /\ ExecShape(res[2]) /\ ExecShape(xx0)
             BY ONLY <3>1 DEF SchedMidInvAt, SchedTypeInvAt, SchedPosType, SchedRunType, ExecType, ExecShape
           <5>2. DOMAIN xx0 = DOMAIN res[2]
-                /\ (\A k \in DOMAIN res[2] \ {"batch", "finished"} : xx0[k] = res[2][k])
+                /\ (\A kk \in DOMAIN res[2] \ {"batch", "finished"} : xx0[kk] = res[2][kk])
                 /\ xx0.table = res[2].table /\ xx0.stamping = res[2].stamping
                 /\ xx0.launched = res[2].launched /\ xx0.done = res[2].done /\ ExecShape(xx0)
             BY ONLY <5>1 DEF ExecShape
@@ -2863,24 +2863,24 @@ THEOREM ApplyOutputsPres ==
 (* Stage 2 helpers: tail-preservation lemmas for `ApplyAnswer`.            *)
 
 LEMMA StoreInvTailNoOp ==
-  ASSUME NEW s1, NEW s2, NEW p, NEW sq, NEW cq, NEW h1, NEW h2,
-         StoreInvAt(s1, p, sq, cq, h1),
-         cq \in Seq(AllAns), cq # <<>>, Head(cq).t # "stored",
+  ASSUME NEW s1, NEW s2, NEW pp, NEW sqq, NEW cqq, NEW h1, NEW h2,
+         StoreInvAt(s1, pp, sqq, cqq, h1),
+         cqq \in Seq(AllAns), cqq # <<>>, Head(cqq).t # "stored",
          s1.stores \in Nat,
          s2.stores = s1.stores, s2.refused = s1.refused,
          s2.held = s1.held, h2.storeAt = h1.storeAt
-  PROVE  StoreInvAt(s2, p, sq, Tail(cq), h2)
-  <1> DEFINE c == Head(cq)
-             cq2 == Tail(cq)
-             pipe == sq \o s1.held
-  <1>1. cq2 \in Seq(AllAns) /\ Len(cq) \in Nat /\ Len(cq) >= 1 /\ Len(cq2) = Len(cq) - 1
-        /\ c = cq[1] /\ (\A i \in 1..Len(cq2) : cq2[i] = cq[i + 1])
-    BY ONLY cq \in Seq(AllAns), cq # <<>>, HeadTailProperties, LenProperties
+  PROVE  StoreInvAt(s2, pp, sqq, Tail(cqq), h2)
+  <1> DEFINE c == Head(cqq)
+             cq2 == Tail(cqq)
+             pipe == sqq \o s1.held
+  <1>1. cq2 \in Seq(AllAns) /\ Len(cqq) \in Nat /\ Len(cqq) >= 1 /\ Len(cq2) = Len(cqq) - 1
+        /\ c = cqq[1] /\ (\A i \in 1..Len(cq2) : cq2[i] = cqq[i + 1])
+    BY ONLY cqq \in Seq(AllAns), cqq # <<>>, HeadTailProperties, LenProperties
   <1>2. OkStore(c) = 0 /\ (\A a \in AllAns : OkStore(a) \in Nat)
-    BY ONLY Head(cq).t # "stored" DEF OkStore
-  <1>3. SumSeq(cq, OkStore) = SumSeq(cq2, OkStore)
-    <2>1. SumSeq(cq, OkStore) = OkStore(c) + SumSeq(cq2, OkStore)
-      <3>0. cq \in Seq(AllAns) /\ cq # <<>> BY ONLY cq \in Seq(AllAns), cq # <<>>
+    BY ONLY Head(cqq).t # "stored" DEF OkStore
+  <1>3. SumSeq(cqq, OkStore) = SumSeq(cq2, OkStore)
+    <2>1. SumSeq(cqq, OkStore) = OkStore(c) + SumSeq(cq2, OkStore)
+      <3>0. cqq \in Seq(AllAns) /\ cqq # <<>> BY ONLY cqq \in Seq(AllAns), cqq # <<>>
       <3>1. HIDE DEF OkStore
       <3> QED BY ONLY <3>0, <1>2, SumSeqTail, Isa
     <2>2. SumSeq(cq2, OkStore) \in Nat
@@ -2888,17 +2888,17 @@ LEMMA StoreInvTailNoOp ==
       <3>1. HIDE DEF OkStore, cq2
       <3> QED BY ONLY <3>0, <1>2, SumSeqNat, Isa
     <2> QED BY ONLY <1>2, <2>1, <2>2
-  <1>4. \A i \in 1..Len(cq2) : SumSeq(SubSeq(cq, 1, i), OkStore) = SumSeq(SubSeq(cq2, 1, i - 1), OkStore)
+  <1>4. \A i \in 1..Len(cq2) : SumSeq(SubSeq(cqq, 1, i), OkStore) = SumSeq(SubSeq(cq2, 1, i - 1), OkStore)
     <2> SUFFICES ASSUME NEW i \in 1..Len(cq2)
-                 PROVE  SumSeq(SubSeq(cq, 1, i), OkStore) = SumSeq(SubSeq(cq2, 1, i - 1), OkStore)
+                 PROVE  SumSeq(SubSeq(cqq, 1, i), OkStore) = SumSeq(SubSeq(cq2, 1, i - 1), OkStore)
       OBVIOUS
-    <2>1. SubSeq(cq, 1, i) \in Seq(AllAns) /\ SubSeq(cq, 1, i) # <<>>
-          /\ Head(SubSeq(cq, 1, i)) = c /\ Tail(SubSeq(cq, 1, i)) = SubSeq(cq2, 1, i - 1)
+    <2>1. SubSeq(cqq, 1, i) \in Seq(AllAns) /\ SubSeq(cqq, 1, i) # <<>>
+          /\ Head(SubSeq(cqq, 1, i)) = c /\ Tail(SubSeq(cqq, 1, i)) = SubSeq(cq2, 1, i - 1)
           /\ SubSeq(cq2, 1, i - 1) \in Seq(AllAns)
-      <3>1. 1 \in Int /\ i \in Int /\ 1 >= 1 /\ i <= Len(cq) /\ 1 <= i /\ i - 1 + 1 = i /\ \A j \in 1..i : 1 + j - 1 = j
+      <3>1. 1 \in Int /\ i \in Int /\ 1 >= 1 /\ i <= Len(cqq) /\ 1 <= i /\ i - 1 + 1 = i /\ \A j \in 1..i : 1 + j - 1 = j
         BY ONLY <1>1, i \in 1..Len(cq2)
-      <3>2. SubSeq(cq, 1, i) \in Seq(AllAns) /\ Len(SubSeq(cq, 1, i)) = i /\ \A j \in 1..i : SubSeq(cq, 1, i)[j] = cq[j]
-        BY ONLY cq \in Seq(AllAns), <3>1, SubSeqProp
+      <3>2. SubSeq(cqq, 1, i) \in Seq(AllAns) /\ Len(SubSeq(cqq, 1, i)) = i /\ \A j \in 1..i : SubSeq(cqq, 1, i)[j] = cqq[j]
+        BY ONLY cqq \in Seq(AllAns), <3>1, SubSeqProp
       <3>3. SubSeq(cq2, 1, i - 1) \in Seq(AllAns) /\ Len(SubSeq(cq2, 1, i - 1)) = i - 1
             /\ \A j \in 1..(i - 1) : SubSeq(cq2, 1, i - 1)[j] = cq2[j]
         <4>1. CASE i = 1 BY ONLY <1>1, <4>1, SubSeqEmpty, EmptySeq
@@ -2908,12 +2908,12 @@ LEMMA StoreInvTailNoOp ==
             BY ONLY <1>1, i \in 1..Len(cq2), <4>2
           <5> QED BY ONLY <1>1, <5>1, SubSeqProp
         <4> QED BY ONLY <1>1, i \in 1..Len(cq2), <4>1, <4>2
-      <3>4. SubSeq(cq, 1, i) # <<>> BY ONLY <1>1, i \in 1..Len(cq2), <3>2, EmptySeq
-      <3>5. Head(SubSeq(cq, 1, i)) = c /\ Tail(SubSeq(cq, 1, i)) = SubSeq(cq2, 1, i - 1)
+      <3>4. SubSeq(cqq, 1, i) # <<>> BY ONLY <1>1, i \in 1..Len(cq2), <3>2, EmptySeq
+      <3>5. Head(SubSeq(cqq, 1, i)) = c /\ Tail(SubSeq(cqq, 1, i)) = SubSeq(cq2, 1, i - 1)
         BY ONLY <1>1, i \in 1..Len(cq2), <3>2, <3>3, <3>4, HeadTailProperties, SeqEqual
       <3> QED BY ONLY <3>2, <3>3, <3>4, <3>5
-    <2>2. SumSeq(SubSeq(cq, 1, i), OkStore) = OkStore(c) + SumSeq(SubSeq(cq2, 1, i - 1), OkStore)
-      <3>0. SubSeq(cq, 1, i) \in Seq(AllAns) /\ SubSeq(cq, 1, i) # <<>> BY ONLY <2>1
+    <2>2. SumSeq(SubSeq(cqq, 1, i), OkStore) = OkStore(c) + SumSeq(SubSeq(cq2, 1, i - 1), OkStore)
+      <3>0. SubSeq(cqq, 1, i) \in Seq(AllAns) /\ SubSeq(cqq, 1, i) # <<>> BY ONLY <2>1
       <3>1. HIDE DEF OkStore
       <3> QED BY ONLY <3>0, <1>2, <2>1, SumSeqTail, Isa
     <2>3. SumSeq(SubSeq(cq2, 1, i - 1), OkStore) \in Nat
@@ -2921,129 +2921,129 @@ LEMMA StoreInvTailNoOp ==
       <3>1. HIDE DEF OkStore
       <3> QED BY ONLY <3>0, <1>2, SumSeqNat, Isa
     <2> QED BY ONLY <1>2, <2>2, <2>3
-  <1> QED BY ONLY StoreInvAt(s1, p, sq, cq, h1), <1>1, <1>3, <1>4,
+  <1> QED BY ONLY StoreInvAt(s1, pp, sqq, cqq, h1), <1>1, <1>3, <1>4,
                   s2.stores = s1.stores, s2.refused = s1.refused,
                   s2.held = s1.held, h2.storeAt = h1.storeAt DEF StoreInvAt
 
 LEMMA AnsPosTailSame ==
-  ASSUME NEW cq \in Seq(AllAns), cq # <<>>, NEW r \in Req,
-         ~(Head(cq).t \in {"allocated", "full", "pinned"} /\ Head(cq).q.r = r)
-  PROVE  /\ AllocAnsPos(Tail(cq), r) = AllocAnsPos(cq, r)
-         /\ PinAnsPos(Tail(cq), r) = PinAnsPos(cq, r)
-         /\ PinAnsFullPos(Tail(cq), r) = PinAnsFullPos(cq, r)
-         /\ FullAnsPos(Tail(cq), r) = FullAnsPos(cq, r)
-         /\ CountAllocPinAns(Tail(cq), r) = CountAllocPinAns(cq, r)
-  <1> DEFINE c == Head(cq)
-             cq2 == Tail(cq)
-  <1>0. cq2 \in Seq(AllAns) /\ Len(cq) \in Nat /\ Len(cq) >= 1 /\ Len(cq2) = Len(cq) - 1
-        /\ c = cq[1] /\ (\A i \in 1..Len(cq2) : cq2[i] = cq[i + 1])
-        /\ Elems(cq) = {c} \cup Elems(cq2)
-    <2>1. cq2 \in Seq(AllAns) /\ Len(cq) \in Nat /\ Len(cq) >= 1 /\ Len(cq2) = Len(cq) - 1
-          /\ c = cq[1] /\ (\A i \in 1..Len(cq2) : cq2[i] = cq[i + 1])
-      BY ONLY cq \in Seq(AllAns), cq # <<>>, HeadTailProperties, LenProperties
-    <2>2. \A x : x \in Elems(cq) <=> x \in ({c} \cup Elems(cq2))
-      <3> SUFFICES ASSUME NEW x PROVE x \in Elems(cq) <=> x \in ({c} \cup Elems(cq2)) OBVIOUS
-      <3>1. x \in Elems(cq) => x \in ({c} \cup Elems(cq2))
-        <4> SUFFICES ASSUME x \in Elems(cq) PROVE x = c \/ x \in Elems(cq2) OBVIOUS
-        <4>1. PICK i \in 1..Len(cq) : cq[i] = x BY ONLY x \in Elems(cq) DEF Elems
+  ASSUME NEW cqq \in Seq(AllAns), cqq # <<>>, NEW r \in Req,
+         ~(Head(cqq).t \in {"allocated", "full", "pinned"} /\ Head(cqq).q.r = r)
+  PROVE  /\ AllocAnsPos(Tail(cqq), r) = AllocAnsPos(cqq, r)
+         /\ PinAnsPos(Tail(cqq), r) = PinAnsPos(cqq, r)
+         /\ PinAnsFullPos(Tail(cqq), r) = PinAnsFullPos(cqq, r)
+         /\ FullAnsPos(Tail(cqq), r) = FullAnsPos(cqq, r)
+         /\ CountAllocPinAns(Tail(cqq), r) = CountAllocPinAns(cqq, r)
+  <1> DEFINE c == Head(cqq)
+             cq2 == Tail(cqq)
+  <1>0. cq2 \in Seq(AllAns) /\ Len(cqq) \in Nat /\ Len(cqq) >= 1 /\ Len(cq2) = Len(cqq) - 1
+        /\ c = cqq[1] /\ (\A i \in 1..Len(cq2) : cq2[i] = cqq[i + 1])
+        /\ Elems(cqq) = {c} \cup Elems(cq2)
+    <2>1. cq2 \in Seq(AllAns) /\ Len(cqq) \in Nat /\ Len(cqq) >= 1 /\ Len(cq2) = Len(cqq) - 1
+          /\ c = cqq[1] /\ (\A i \in 1..Len(cq2) : cq2[i] = cqq[i + 1])
+      BY ONLY cqq \in Seq(AllAns), cqq # <<>>, HeadTailProperties, LenProperties
+    <2>2. \A xx : xx \in Elems(cqq) <=> xx \in ({c} \cup Elems(cq2))
+      <3> SUFFICES ASSUME NEW xx PROVE xx \in Elems(cqq) <=> xx \in ({c} \cup Elems(cq2)) OBVIOUS
+      <3>1. xx \in Elems(cqq) => xx \in ({c} \cup Elems(cq2))
+        <4> SUFFICES ASSUME xx \in Elems(cqq) PROVE xx = c \/ xx \in Elems(cq2) OBVIOUS
+        <4>1. PICK i \in 1..Len(cqq) : cqq[i] = xx BY ONLY xx \in Elems(cqq) DEF Elems
         <4>2. CASE i = 1 BY ONLY <2>1, <4>1, <4>2
         <4>3. CASE i > 1
-          <5>1. i - 1 \in 1..Len(cq2) /\ cq2[i - 1] = x BY ONLY <2>1, <4>1, <4>3
+          <5>1. i - 1 \in 1..Len(cq2) /\ cq2[i - 1] = xx BY ONLY <2>1, <4>1, <4>3
           <5> QED BY ONLY <5>1 DEF Elems
         <4> QED BY ONLY <2>1, <4>1, <4>2, <4>3
-      <3>2. x \in ({c} \cup Elems(cq2)) => x \in Elems(cq)
+      <3>2. xx \in ({c} \cup Elems(cq2)) => xx \in Elems(cqq)
         BY ONLY <2>1 DEF Elems
       <3> QED BY ONLY <3>1, <3>2
-    <2>3. Elems(cq) = {c} \cup Elems(cq2) BY ONLY <2>2, Zenon
+    <2>3. Elems(cqq) = {c} \cup Elems(cq2) BY ONLY <2>2, Zenon
     <2> QED BY ONLY <2>1, <2>3
-  <1>1. AllocAnsPos(cq2, r) = AllocAnsPos(cq, r)
-    <2>1. \A x : x \in AllocAnsPos(cq2, r) <=> x \in AllocAnsPos(cq, r)
-      <3> SUFFICES ASSUME NEW x PROVE x \in AllocAnsPos(cq2, r) <=> x \in AllocAnsPos(cq, r) OBVIOUS
-      <3>1. x \in AllocAnsPos(cq2, r) => x \in AllocAnsPos(cq, r)
-        <4> SUFFICES ASSUME x \in AllocAnsPos(cq2, r) PROVE x \in AllocAnsPos(cq, r) OBVIOUS
-        <4>1. PICK i \in 1..Len(cq2) : cq2[i].t = "allocated" /\ cq2[i].q.r = r /\ x \in Positions(cq2[i].q.at, cq2[i].q.n)
-          BY ONLY x \in AllocAnsPos(cq2, r) DEF AllocAnsPos
-        <4>2. i + 1 \in 1..Len(cq) /\ cq[i + 1] = cq2[i] BY ONLY <1>0, <4>1
+  <1>1. AllocAnsPos(cq2, r) = AllocAnsPos(cqq, r)
+    <2>1. \A xx : xx \in AllocAnsPos(cq2, r) <=> xx \in AllocAnsPos(cqq, r)
+      <3> SUFFICES ASSUME NEW xx PROVE xx \in AllocAnsPos(cq2, r) <=> xx \in AllocAnsPos(cqq, r) OBVIOUS
+      <3>1. xx \in AllocAnsPos(cq2, r) => xx \in AllocAnsPos(cqq, r)
+        <4> SUFFICES ASSUME xx \in AllocAnsPos(cq2, r) PROVE xx \in AllocAnsPos(cqq, r) OBVIOUS
+        <4>1. PICK i \in 1..Len(cq2) : cq2[i].t = "allocated" /\ cq2[i].q.r = r /\ xx \in Positions(cq2[i].q.at, cq2[i].q.n)
+          BY ONLY xx \in AllocAnsPos(cq2, r) DEF AllocAnsPos
+        <4>2. i + 1 \in 1..Len(cqq) /\ cqq[i + 1] = cq2[i] BY ONLY <1>0, <4>1
         <4> QED BY ONLY <4>1, <4>2 DEF AllocAnsPos
-      <3>2. x \in AllocAnsPos(cq, r) => x \in AllocAnsPos(cq2, r)
-        <4> SUFFICES ASSUME x \in AllocAnsPos(cq, r) PROVE x \in AllocAnsPos(cq2, r) OBVIOUS
-        <4>1. PICK i \in 1..Len(cq) : cq[i].t = "allocated" /\ cq[i].q.r = r /\ x \in Positions(cq[i].q.at, cq[i].q.n)
-          BY ONLY x \in AllocAnsPos(cq, r) DEF AllocAnsPos
+      <3>2. xx \in AllocAnsPos(cqq, r) => xx \in AllocAnsPos(cq2, r)
+        <4> SUFFICES ASSUME xx \in AllocAnsPos(cqq, r) PROVE xx \in AllocAnsPos(cq2, r) OBVIOUS
+        <4>1. PICK i \in 1..Len(cqq) : cqq[i].t = "allocated" /\ cqq[i].q.r = r /\ xx \in Positions(cqq[i].q.at, cqq[i].q.n)
+          BY ONLY xx \in AllocAnsPos(cqq, r) DEF AllocAnsPos
         <4>2. i # 1 BY ONLY <1>0, <4>1, ~(c.t \in {"allocated", "full", "pinned"} /\ c.q.r = r)
-        <4>3. i - 1 \in 1..Len(cq2) /\ cq2[i - 1] = cq[i] BY ONLY <1>0, <4>1, <4>2
+        <4>3. i - 1 \in 1..Len(cq2) /\ cq2[i - 1] = cqq[i] BY ONLY <1>0, <4>1, <4>2
         <4> QED BY ONLY <4>1, <4>3 DEF AllocAnsPos
       <3> QED BY ONLY <3>1, <3>2
     <2> QED BY ONLY <2>1, Zenon
-  <1>2. PinAnsPos(cq2, r) = PinAnsPos(cq, r)
-    <2>1. \A x : x \in PinAnsPos(cq2, r) <=> x \in PinAnsPos(cq, r)
-      <3> SUFFICES ASSUME NEW x PROVE x \in PinAnsPos(cq2, r) <=> x \in PinAnsPos(cq, r) OBVIOUS
-      <3>1. x \in PinAnsPos(cq2, r) => x \in PinAnsPos(cq, r)
-        <4> SUFFICES ASSUME x \in PinAnsPos(cq2, r) PROVE x \in PinAnsPos(cq, r) OBVIOUS
-        <4>1. PICK i \in 1..Len(cq2) : cq2[i].t = "pinned" /\ cq2[i].q.r = r /\ x \in Positions(0, cq2[i].m)
-          BY ONLY x \in PinAnsPos(cq2, r) DEF PinAnsPos
-        <4>2. i + 1 \in 1..Len(cq) /\ cq[i + 1] = cq2[i] BY ONLY <1>0, <4>1
+  <1>2. PinAnsPos(cq2, r) = PinAnsPos(cqq, r)
+    <2>1. \A xx : xx \in PinAnsPos(cq2, r) <=> xx \in PinAnsPos(cqq, r)
+      <3> SUFFICES ASSUME NEW xx PROVE xx \in PinAnsPos(cq2, r) <=> xx \in PinAnsPos(cqq, r) OBVIOUS
+      <3>1. xx \in PinAnsPos(cq2, r) => xx \in PinAnsPos(cqq, r)
+        <4> SUFFICES ASSUME xx \in PinAnsPos(cq2, r) PROVE xx \in PinAnsPos(cqq, r) OBVIOUS
+        <4>1. PICK i \in 1..Len(cq2) : cq2[i].t = "pinned" /\ cq2[i].q.r = r /\ xx \in Positions(0, cq2[i].m)
+          BY ONLY xx \in PinAnsPos(cq2, r) DEF PinAnsPos
+        <4>2. i + 1 \in 1..Len(cqq) /\ cqq[i + 1] = cq2[i] BY ONLY <1>0, <4>1
         <4> QED BY ONLY <4>1, <4>2 DEF PinAnsPos
-      <3>2. x \in PinAnsPos(cq, r) => x \in PinAnsPos(cq2, r)
-        <4> SUFFICES ASSUME x \in PinAnsPos(cq, r) PROVE x \in PinAnsPos(cq2, r) OBVIOUS
-        <4>1. PICK i \in 1..Len(cq) : cq[i].t = "pinned" /\ cq[i].q.r = r /\ x \in Positions(0, cq[i].m)
-          BY ONLY x \in PinAnsPos(cq, r) DEF PinAnsPos
+      <3>2. xx \in PinAnsPos(cqq, r) => xx \in PinAnsPos(cq2, r)
+        <4> SUFFICES ASSUME xx \in PinAnsPos(cqq, r) PROVE xx \in PinAnsPos(cq2, r) OBVIOUS
+        <4>1. PICK i \in 1..Len(cqq) : cqq[i].t = "pinned" /\ cqq[i].q.r = r /\ xx \in Positions(0, cqq[i].m)
+          BY ONLY xx \in PinAnsPos(cqq, r) DEF PinAnsPos
         <4>2. i # 1 BY ONLY <1>0, <4>1, ~(c.t \in {"allocated", "full", "pinned"} /\ c.q.r = r)
-        <4>3. i - 1 \in 1..Len(cq2) /\ cq2[i - 1] = cq[i] BY ONLY <1>0, <4>1, <4>2
+        <4>3. i - 1 \in 1..Len(cq2) /\ cq2[i - 1] = cqq[i] BY ONLY <1>0, <4>1, <4>2
         <4> QED BY ONLY <4>1, <4>3 DEF PinAnsPos
       <3> QED BY ONLY <3>1, <3>2
     <2> QED BY ONLY <2>1, Zenon
-  <1>3. PinAnsFullPos(cq2, r) = PinAnsFullPos(cq, r)
-    <2>1. \A x : x \in PinAnsFullPos(cq2, r) <=> x \in PinAnsFullPos(cq, r)
-      <3> SUFFICES ASSUME NEW x PROVE x \in PinAnsFullPos(cq2, r) <=> x \in PinAnsFullPos(cq, r) OBVIOUS
-      <3>1. x \in PinAnsFullPos(cq2, r) => x \in PinAnsFullPos(cq, r)
-        <4> SUFFICES ASSUME x \in PinAnsFullPos(cq2, r) PROVE x \in PinAnsFullPos(cq, r) OBVIOUS
-        <4>1. PICK i \in 1..Len(cq2) : cq2[i].t = "pinned" /\ cq2[i].q.r = r /\ x \in Positions(0, cq2[i].q.n)
-          BY ONLY x \in PinAnsFullPos(cq2, r) DEF PinAnsFullPos
-        <4>2. i + 1 \in 1..Len(cq) /\ cq[i + 1] = cq2[i] BY ONLY <1>0, <4>1
+  <1>3. PinAnsFullPos(cq2, r) = PinAnsFullPos(cqq, r)
+    <2>1. \A xx : xx \in PinAnsFullPos(cq2, r) <=> xx \in PinAnsFullPos(cqq, r)
+      <3> SUFFICES ASSUME NEW xx PROVE xx \in PinAnsFullPos(cq2, r) <=> xx \in PinAnsFullPos(cqq, r) OBVIOUS
+      <3>1. xx \in PinAnsFullPos(cq2, r) => xx \in PinAnsFullPos(cqq, r)
+        <4> SUFFICES ASSUME xx \in PinAnsFullPos(cq2, r) PROVE xx \in PinAnsFullPos(cqq, r) OBVIOUS
+        <4>1. PICK i \in 1..Len(cq2) : cq2[i].t = "pinned" /\ cq2[i].q.r = r /\ xx \in Positions(0, cq2[i].q.n)
+          BY ONLY xx \in PinAnsFullPos(cq2, r) DEF PinAnsFullPos
+        <4>2. i + 1 \in 1..Len(cqq) /\ cqq[i + 1] = cq2[i] BY ONLY <1>0, <4>1
         <4> QED BY ONLY <4>1, <4>2 DEF PinAnsFullPos
-      <3>2. x \in PinAnsFullPos(cq, r) => x \in PinAnsFullPos(cq2, r)
-        <4> SUFFICES ASSUME x \in PinAnsFullPos(cq, r) PROVE x \in PinAnsFullPos(cq2, r) OBVIOUS
-        <4>1. PICK i \in 1..Len(cq) : cq[i].t = "pinned" /\ cq[i].q.r = r /\ x \in Positions(0, cq[i].q.n)
-          BY ONLY x \in PinAnsFullPos(cq, r) DEF PinAnsFullPos
+      <3>2. xx \in PinAnsFullPos(cqq, r) => xx \in PinAnsFullPos(cq2, r)
+        <4> SUFFICES ASSUME xx \in PinAnsFullPos(cqq, r) PROVE xx \in PinAnsFullPos(cq2, r) OBVIOUS
+        <4>1. PICK i \in 1..Len(cqq) : cqq[i].t = "pinned" /\ cqq[i].q.r = r /\ xx \in Positions(0, cqq[i].q.n)
+          BY ONLY xx \in PinAnsFullPos(cqq, r) DEF PinAnsFullPos
         <4>2. i # 1 BY ONLY <1>0, <4>1, ~(c.t \in {"allocated", "full", "pinned"} /\ c.q.r = r)
-        <4>3. i - 1 \in 1..Len(cq2) /\ cq2[i - 1] = cq[i] BY ONLY <1>0, <4>1, <4>2
+        <4>3. i - 1 \in 1..Len(cq2) /\ cq2[i - 1] = cqq[i] BY ONLY <1>0, <4>1, <4>2
         <4> QED BY ONLY <4>1, <4>3 DEF PinAnsFullPos
       <3> QED BY ONLY <3>1, <3>2
     <2> QED BY ONLY <2>1, Zenon
-  <1>4. FullAnsPos(cq2, r) = FullAnsPos(cq, r)
-    <2>1. \A x : x \in FullAnsPos(cq2, r) <=> x \in FullAnsPos(cq, r)
-      <3> SUFFICES ASSUME NEW x PROVE x \in FullAnsPos(cq2, r) <=> x \in FullAnsPos(cq, r) OBVIOUS
-      <3>1. x \in FullAnsPos(cq2, r) => x \in FullAnsPos(cq, r)
-        <4> SUFFICES ASSUME x \in FullAnsPos(cq2, r) PROVE x \in FullAnsPos(cq, r) OBVIOUS
-        <4>1. PICK i \in 1..Len(cq2) : cq2[i].t = "full" /\ cq2[i].q.r = r /\ x \in Positions(cq2[i].q.at, cq2[i].q.n)
-          BY ONLY x \in FullAnsPos(cq2, r) DEF FullAnsPos
-        <4>2. i + 1 \in 1..Len(cq) /\ cq[i + 1] = cq2[i] BY ONLY <1>0, <4>1
+  <1>4. FullAnsPos(cq2, r) = FullAnsPos(cqq, r)
+    <2>1. \A xx : xx \in FullAnsPos(cq2, r) <=> xx \in FullAnsPos(cqq, r)
+      <3> SUFFICES ASSUME NEW xx PROVE xx \in FullAnsPos(cq2, r) <=> xx \in FullAnsPos(cqq, r) OBVIOUS
+      <3>1. xx \in FullAnsPos(cq2, r) => xx \in FullAnsPos(cqq, r)
+        <4> SUFFICES ASSUME xx \in FullAnsPos(cq2, r) PROVE xx \in FullAnsPos(cqq, r) OBVIOUS
+        <4>1. PICK i \in 1..Len(cq2) : cq2[i].t = "full" /\ cq2[i].q.r = r /\ xx \in Positions(cq2[i].q.at, cq2[i].q.n)
+          BY ONLY xx \in FullAnsPos(cq2, r) DEF FullAnsPos
+        <4>2. i + 1 \in 1..Len(cqq) /\ cqq[i + 1] = cq2[i] BY ONLY <1>0, <4>1
         <4> QED BY ONLY <4>1, <4>2 DEF FullAnsPos
-      <3>2. x \in FullAnsPos(cq, r) => x \in FullAnsPos(cq2, r)
-        <4> SUFFICES ASSUME x \in FullAnsPos(cq, r) PROVE x \in FullAnsPos(cq2, r) OBVIOUS
-        <4>1. PICK i \in 1..Len(cq) : cq[i].t = "full" /\ cq[i].q.r = r /\ x \in Positions(cq[i].q.at, cq[i].q.n)
-          BY ONLY x \in FullAnsPos(cq, r) DEF FullAnsPos
+      <3>2. xx \in FullAnsPos(cqq, r) => xx \in FullAnsPos(cq2, r)
+        <4> SUFFICES ASSUME xx \in FullAnsPos(cqq, r) PROVE xx \in FullAnsPos(cq2, r) OBVIOUS
+        <4>1. PICK i \in 1..Len(cqq) : cqq[i].t = "full" /\ cqq[i].q.r = r /\ xx \in Positions(cqq[i].q.at, cqq[i].q.n)
+          BY ONLY xx \in FullAnsPos(cqq, r) DEF FullAnsPos
         <4>2. i # 1 BY ONLY <1>0, <4>1, ~(c.t \in {"allocated", "full", "pinned"} /\ c.q.r = r)
-        <4>3. i - 1 \in 1..Len(cq2) /\ cq2[i - 1] = cq[i] BY ONLY <1>0, <4>1, <4>2
+        <4>3. i - 1 \in 1..Len(cq2) /\ cq2[i - 1] = cqq[i] BY ONLY <1>0, <4>1, <4>2
         <4> QED BY ONLY <4>1, <4>3 DEF FullAnsPos
       <3> QED BY ONLY <3>1, <3>2
     <2> QED BY ONLY <2>1, Zenon
-  <1>5. CountAllocPinAns(cq2, r) = CountAllocPinAns(cq, r)
+  <1>5. CountAllocPinAns(cq2, r) = CountAllocPinAns(cqq, r)
     <2> DEFINE F(a) == IF a.t \in {"allocated", "full", "pinned"} /\ a.q.r = r THEN 1 ELSE 0
     <2>1. \A a \in AllAns : F(a) \in Nat BY DEF F
     <2>2. F(c) = 0 BY ONLY ~(c.t \in {"allocated", "full", "pinned"} /\ c.q.r = r) DEF F
-    <2>3. SumSeq(cq, F) = F(c) + SumSeq(cq2, F)
-      <3>0. cq \in Seq(AllAns) /\ cq # <<>> BY ONLY cq \in Seq(AllAns), cq # <<>>
+    <2>3. SumSeq(cqq, F) = F(c) + SumSeq(cq2, F)
+      <3>0. cqq \in Seq(AllAns) /\ cqq # <<>> BY ONLY cqq \in Seq(AllAns), cqq # <<>>
       <3>1. HIDE DEF F
       <3> QED BY ONLY <3>0, <2>1, SumSeqTail, Isa
     <2>4. SumSeq(cq2, F) \in Nat
       <3>0. cq2 \in Seq(AllAns) BY ONLY <1>0
       <3>1. HIDE DEF F, cq2
       <3> QED BY ONLY <3>0, <2>1, SumSeqNat, Isa
-    <2>5. SumSeq(cq2, F) = SumSeq(cq, F)
+    <2>5. SumSeq(cq2, F) = SumSeq(cqq, F)
       <3>1. HIDE DEF F
       <3> QED BY ONLY <2>2, <2>3, <2>4
-    <2>6. SumSeq(cq2, F) = CountAllocPinAns(cq2, r) /\ SumSeq(cq, F) = CountAllocPinAns(cq, r)
+    <2>6. SumSeq(cq2, F) = CountAllocPinAns(cq2, r) /\ SumSeq(cqq, F) = CountAllocPinAns(cqq, r)
       BY ONLY Isa DEF CountAllocPinAns, F
     <2> QED BY ONLY <2>5, <2>6, Zenon
   <1> QED BY ONLY <1>1, <1>2, <1>3, <1>4, <1>5
@@ -3064,14 +3064,14 @@ LEMMA CountAllocPinReqNat ==
   <1> QED BY ONLY <1>2, <1>3, Zenon
 
 LEMMA CountAllocPinAnsNat ==
-  ASSUME NEW cq \in Seq(AllAns), NEW r
-  PROVE  CountAllocPinAns(cq, r) \in Nat
+  ASSUME NEW cqq \in Seq(AllAns), NEW r
+  PROVE  CountAllocPinAns(cqq, r) \in Nat
   <1> DEFINE F(a) == IF a.t \in {"allocated", "full", "pinned"} /\ a.q.r = r THEN 1 ELSE 0
   <1>1. \A a \in AllAns : F(a) \in Nat BY DEF F
-  <1>2. SumSeq(cq, F) \in Nat
+  <1>2. SumSeq(cqq, F) \in Nat
     <2>1. HIDE DEF F
-    <2> QED BY ONLY cq \in Seq(AllAns), <1>1, SumSeqNat, Isa
-  <1>3. SumSeq(cq, F) = CountAllocPinAns(cq, r) BY ONLY Isa DEF CountAllocPinAns, F
+    <2> QED BY ONLY cqq \in Seq(AllAns), <1>1, SumSeqNat, Isa
+  <1>3. SumSeq(cqq, F) = CountAllocPinAns(cqq, r) BY ONLY Isa DEF CountAllocPinAns, F
   <1> QED BY ONLY <1>2, <1>3, Zenon
 
 LEMMA CountAllocPinReqElemsZero ==
@@ -3118,47 +3118,47 @@ LEMMA CountAllocPinReqElemsZero ==
   <1> QED BY ONLY CountAllocPinReq(pipe, r) = 0, <1>7, <1>8
 
 LEMMA CountAllocPinAnsZero ==
-  ASSUME NEW cq \in Seq(AllAns), NEW r, CountAllocPinAns(cq, r) = 0
-  PROVE  ~\E a \in Elems(cq) : a.t \in {"allocated", "full", "pinned"} /\ a.q.r = r
-  <1> SUFFICES ASSUME NEW a \in Elems(cq), a.t \in {"allocated", "full", "pinned"}, a.q.r = r PROVE FALSE OBVIOUS
-  <1>1. PICK j \in 1..Len(cq) : cq[j] = a BY ONLY a \in Elems(cq) DEF Elems
+  ASSUME NEW cqq \in Seq(AllAns), NEW r, CountAllocPinAns(cqq, r) = 0
+  PROVE  ~\E a \in Elems(cqq) : a.t \in {"allocated", "full", "pinned"} /\ a.q.r = r
+  <1> SUFFICES ASSUME NEW a \in Elems(cqq), a.t \in {"allocated", "full", "pinned"}, a.q.r = r PROVE FALSE OBVIOUS
+  <1>1. PICK j \in 1..Len(cqq) : cqq[j] = a BY ONLY a \in Elems(cqq) DEF Elems
   <1> DEFINE F(y) == IF y.t \in {"allocated", "full", "pinned"} /\ y.q.r = r THEN 1 ELSE 0
   <1>2. \A y \in AllAns : F(y) \in Nat BY DEF F
-  <1>3. SumSeq(cq, F) = SumSeq(SubSeq(cq, 1, j - 1), F) + SumSeq(SubSeq(cq, j, Len(cq)), F)
+  <1>3. SumSeq(cqq, F) = SumSeq(SubSeq(cqq, 1, j - 1), F) + SumSeq(SubSeq(cqq, j, Len(cqq)), F)
     <2> DEFINE k == j - 1
-    <2>0. k \in 0..Len(cq) /\ k + 1 = j BY ONLY cq \in Seq(AllAns), <1>1, LenProperties DEF k
-    <2>1. SumSeq(cq, F) = SumSeq(SubSeq(cq, 1, k), F) + SumSeq(SubSeq(cq, k + 1, Len(cq)), F)
+    <2>0. k \in 0..Len(cqq) /\ k + 1 = j BY ONLY cqq \in Seq(AllAns), <1>1, LenProperties DEF k
+    <2>1. SumSeq(cqq, F) = SumSeq(SubSeq(cqq, 1, k), F) + SumSeq(SubSeq(cqq, k + 1, Len(cqq)), F)
       <3>1. HIDE DEF F, k
-      <3> QED BY ONLY cq \in Seq(AllAns), <2>0, <1>2, SumSeqSubSeqSplit, Isa
+      <3> QED BY ONLY cqq \in Seq(AllAns), <2>0, <1>2, SumSeqSubSeqSplit, Isa
     <2>2. HIDE DEF F
     <2> QED BY ONLY <2>0, <2>1 DEF k
-  <1>4. SubSeq(cq, j, Len(cq)) \in Seq(AllAns) /\ SubSeq(cq, j, Len(cq)) # <<>>
-        /\ Head(SubSeq(cq, j, Len(cq))) = a
-    <2>1. j \in Int /\ Len(cq) \in Int /\ j >= 1 /\ j <= Len(cq) BY ONLY cq \in Seq(AllAns), <1>1, LenProperties
-    <2>2. SubSeq(cq, j, Len(cq)) \in Seq(AllAns) /\ Len(SubSeq(cq, j, Len(cq))) = Len(cq) - j + 1
-          /\ SubSeq(cq, j, Len(cq))[1] = a
-      BY ONLY cq \in Seq(AllAns), <1>1, <2>1, SubSeqProp
+  <1>4. SubSeq(cqq, j, Len(cqq)) \in Seq(AllAns) /\ SubSeq(cqq, j, Len(cqq)) # <<>>
+        /\ Head(SubSeq(cqq, j, Len(cqq))) = a
+    <2>1. j \in Int /\ Len(cqq) \in Int /\ j >= 1 /\ j <= Len(cqq) BY ONLY cqq \in Seq(AllAns), <1>1, LenProperties
+    <2>2. SubSeq(cqq, j, Len(cqq)) \in Seq(AllAns) /\ Len(SubSeq(cqq, j, Len(cqq))) = Len(cqq) - j + 1
+          /\ SubSeq(cqq, j, Len(cqq))[1] = a
+      BY ONLY cqq \in Seq(AllAns), <1>1, <2>1, SubSeqProp
     <2> QED BY ONLY <2>1, <2>2, EmptySeq, HeadTailProperties
-  <1>5. SumSeq(SubSeq(cq, j, Len(cq)), F) \in Nat /\ SumSeq(SubSeq(cq, j, Len(cq)), F) >= 1
-    <2>1. SumSeq(SubSeq(cq, j, Len(cq)), F) = F(a) + SumSeq(Tail(SubSeq(cq, j, Len(cq))), F)
-      <3>0. SubSeq(cq, j, Len(cq)) \in Seq(AllAns) /\ SubSeq(cq, j, Len(cq)) # <<>> BY ONLY <1>4
+  <1>5. SumSeq(SubSeq(cqq, j, Len(cqq)), F) \in Nat /\ SumSeq(SubSeq(cqq, j, Len(cqq)), F) >= 1
+    <2>1. SumSeq(SubSeq(cqq, j, Len(cqq)), F) = F(a) + SumSeq(Tail(SubSeq(cqq, j, Len(cqq))), F)
+      <3>0. SubSeq(cqq, j, Len(cqq)) \in Seq(AllAns) /\ SubSeq(cqq, j, Len(cqq)) # <<>> BY ONLY <1>4
       <3>1. HIDE DEF F
       <3> QED BY ONLY <3>0, <1>2, <1>4, SumSeqTail, Isa
-    <2>2. SumSeq(Tail(SubSeq(cq, j, Len(cq))), F) \in Nat
-      <3>0. Tail(SubSeq(cq, j, Len(cq))) \in Seq(AllAns) BY ONLY <1>4, HeadTailProperties
+    <2>2. SumSeq(Tail(SubSeq(cqq, j, Len(cqq))), F) \in Nat
+      <3>0. Tail(SubSeq(cqq, j, Len(cqq))) \in Seq(AllAns) BY ONLY <1>4, HeadTailProperties
       <3>1. HIDE DEF F
       <3> QED BY ONLY <3>0, <1>2, SumSeqNat, Isa
     <2>3. F(a) = 1 BY ONLY a.t \in {"allocated", "full", "pinned"}, a.q.r = r DEF F
     <2>4. HIDE DEF F
     <2> QED BY ONLY <2>1, <2>2, <2>3
-  <1>6. SumSeq(SubSeq(cq, 1, j - 1), F) \in Nat
-    <2>0. SubSeq(cq, 1, j - 1) \in Seq(AllAns) BY ONLY cq \in Seq(AllAns), <1>1, SubSeqProp, LenProperties
+  <1>6. SumSeq(SubSeq(cqq, 1, j - 1), F) \in Nat
+    <2>0. SubSeq(cqq, 1, j - 1) \in Seq(AllAns) BY ONLY cqq \in Seq(AllAns), <1>1, SubSeqProp, LenProperties
     <2>1. HIDE DEF F
     <2> QED BY ONLY <2>0, <1>2, SumSeqNat, Isa
-  <1>7. SumSeq(cq, F) = CountAllocPinAns(cq, r) BY ONLY Isa DEF CountAllocPinAns, F
+  <1>7. SumSeq(cqq, F) = CountAllocPinAns(cqq, r) BY ONLY Isa DEF CountAllocPinAns, F
   <1>h. HIDE DEF F
-  <1>8. SumSeq(cq, F) >= 1 BY ONLY <1>3, <1>5, <1>6
-  <1> QED BY ONLY CountAllocPinAns(cq, r) = 0, <1>7, <1>8
+  <1>8. SumSeq(cqq, F) >= 1 BY ONLY <1>3, <1>5, <1>6
+  <1> QED BY ONLY CountAllocPinAns(cqq, r) = 0, <1>7, <1>8
 
 LEMMA PinPipeKeys ==
   ASSUME NEW ss, NEW pp, NEW xx, NEW sqq, NEW cqq, NEW hh,
@@ -3224,129 +3224,129 @@ LEMMA PinnedAnsKeys ==
   <1> QED BY ONLY <1>3, <1>6, KeyAtProp
 
 LEMMA ReqIdleTailSame ==
-  ASSUME NEW s1, NEW s2, NEW p, NEW x1, NEW x2, NEW pipe, NEW cq, NEW r \in Req,
-         ReqIdleInv(s1, p, x1, pipe, cq, r),
-         cq \in Seq(AllAns), cq # <<>>, ~HasReq(Head(cq).q, r),
+  ASSUME NEW s1, NEW s2, NEW pp, NEW x1, NEW x2, NEW pipe, NEW cqq, NEW r \in Req,
+         ReqIdleInv(s1, pp, x1, pipe, cqq, r),
+         cqq \in Seq(AllAns), cqq # <<>>, ~HasReq(Head(cqq).q, r),
          s2.comp[r] = s1.comp[r], s2.asked[r] = s1.asked[r], s2.exp[r] = s1.exp[r],
          s2.hit[r] = s1.hit[r], s2.shr[r] = s1.shr[r], s2.know[r] = s1.know[r],
          s2.infl[r] = s1.infl[r], s2.pend[r] = s1.pend[r], s2.det[r] = s1.det[r],
          x2.stamping = x1.stamping
-  PROVE  ReqIdleInv(s2, p, x2, pipe, Tail(cq), r)
-  <1> DEFINE c == Head(cq)
-             cq2 == Tail(cq)
-  <1>0. cq2 \in Seq(AllAns) /\ Len(cq) \in Nat /\ Len(cq) >= 1 /\ Len(cq2) = Len(cq) - 1
-        /\ c = cq[1] /\ (\A i \in 1..Len(cq2) : cq2[i] = cq[i + 1]) /\ Elems(cq2) \subseteq Elems(cq)
-    BY ONLY cq \in Seq(AllAns), cq # <<>>, HeadTailProperties, LenProperties DEF Elems
-  <1>1. DetachLoc(p, x1, pipe, cq, r) => DetachLoc(p, x2, pipe, cq2, r)
-    <2> SUFFICES ASSUME DetachLoc(p, x1, pipe, cq, r) PROVE DetachLoc(p, x2, pipe, cq2, r) OBVIOUS
+  PROVE  ReqIdleInv(s2, pp, x2, pipe, Tail(cqq), r)
+  <1> DEFINE c == Head(cqq)
+             cq2 == Tail(cqq)
+  <1>0. cq2 \in Seq(AllAns) /\ Len(cqq) \in Nat /\ Len(cqq) >= 1 /\ Len(cq2) = Len(cqq) - 1
+        /\ c = cqq[1] /\ (\A i \in 1..Len(cq2) : cq2[i] = cqq[i + 1]) /\ Elems(cq2) \subseteq Elems(cqq)
+    BY ONLY cqq \in Seq(AllAns), cqq # <<>>, HeadTailProperties, LenProperties DEF Elems
+  <1>1. DetachLoc(pp, x1, pipe, cqq, r) => DetachLoc(pp, x2, pipe, cq2, r)
+    <2> SUFFICES ASSUME DetachLoc(pp, x1, pipe, cqq, r) PROVE DetachLoc(pp, x2, pipe, cq2, r) OBVIOUS
     <2>1. ~(c.q.t = "detach" /\ c.q.r = r) BY ONLY ~HasReq(c.q, r) DEF HasReq
-    <2>2. CASE \E d \in 1..Len(cq) :
-                 /\ cq[d].t = "done" /\ cq[d].q.t = "detach" /\ cq[d].q.r = r
-                 /\ ~\E q \in Elems(x1.stamping) \cup Elems(pipe) \cup p.defer : HasReq(q, r)
-                 /\ ~\E j \in 1..Len(cq) : j # d /\ cq[j].q.t = "detach" /\ cq[j].q.r = r
-                 /\ ~\E j \in (d + 1)..Len(cq) : HasReq(cq[j].q, r)
-                 /\ \A i \in Pos : p.pos[r][i] = None
-      <3>1. PICK d \in 1..Len(cq) :
-              /\ cq[d].t = "done" /\ cq[d].q.t = "detach" /\ cq[d].q.r = r
-              /\ ~\E q \in Elems(x1.stamping) \cup Elems(pipe) \cup p.defer : HasReq(q, r)
-              /\ ~\E j \in 1..Len(cq) : j # d /\ cq[j].q.t = "detach" /\ cq[j].q.r = r
-              /\ ~\E j \in (d + 1)..Len(cq) : HasReq(cq[j].q, r)
-              /\ \A i \in Pos : p.pos[r][i] = None
+    <2>2. CASE \E d \in 1..Len(cqq) :
+                 /\ cqq[d].t = "done" /\ cqq[d].q.t = "detach" /\ cqq[d].q.r = r
+                 /\ ~\E q \in Elems(x1.stamping) \cup Elems(pipe) \cup pp.defer : HasReq(q, r)
+                 /\ ~\E j \in 1..Len(cqq) : j # d /\ cqq[j].q.t = "detach" /\ cqq[j].q.r = r
+                 /\ ~\E j \in (d + 1)..Len(cqq) : HasReq(cqq[j].q, r)
+                 /\ \A i \in Pos : pp.pos[r][i] = None
+      <3>1. PICK d \in 1..Len(cqq) :
+              /\ cqq[d].t = "done" /\ cqq[d].q.t = "detach" /\ cqq[d].q.r = r
+              /\ ~\E q \in Elems(x1.stamping) \cup Elems(pipe) \cup pp.defer : HasReq(q, r)
+              /\ ~\E j \in 1..Len(cqq) : j # d /\ cqq[j].q.t = "detach" /\ cqq[j].q.r = r
+              /\ ~\E j \in (d + 1)..Len(cqq) : HasReq(cqq[j].q, r)
+              /\ \A i \in Pos : pp.pos[r][i] = None
         BY ONLY <2>2
-      <3>2. d >= 2 /\ d - 1 \in 1..Len(cq2) /\ cq2[d - 1] = cq[d]
+      <3>2. d >= 2 /\ d - 1 \in 1..Len(cq2) /\ cq2[d - 1] = cqq[d]
         BY ONLY <1>0, <2>1, <3>1
       <3>3. /\ cq2[d - 1].t = "done" /\ cq2[d - 1].q.t = "detach" /\ cq2[d - 1].q.r = r
-            /\ ~\E q \in Elems(x2.stamping) \cup Elems(pipe) \cup p.defer : HasReq(q, r)
+            /\ ~\E q \in Elems(x2.stamping) \cup Elems(pipe) \cup pp.defer : HasReq(q, r)
             /\ ~\E j \in 1..Len(cq2) : j # (d - 1) /\ cq2[j].q.t = "detach" /\ cq2[j].q.r = r
             /\ ~\E j \in ((d - 1) + 1)..Len(cq2) : HasReq(cq2[j].q, r)
-            /\ \A i \in Pos : p.pos[r][i] = None
+            /\ \A i \in Pos : pp.pos[r][i] = None
         BY ONLY <1>0, <3>1, <3>2, x2.stamping = x1.stamping
       <3> QED BY ONLY <3>2, <3>3 DEF DetachLoc
-    <2>3. CASE ~(\E d \in 1..Len(cq) :
-                 /\ cq[d].t = "done" /\ cq[d].q.t = "detach" /\ cq[d].q.r = r
-                 /\ ~\E q \in Elems(x1.stamping) \cup Elems(pipe) \cup p.defer : HasReq(q, r)
-                 /\ ~\E j \in 1..Len(cq) : j # d /\ cq[j].q.t = "detach" /\ cq[j].q.r = r
-                 /\ ~\E j \in (d + 1)..Len(cq) : HasReq(cq[j].q, r)
-                 /\ \A i \in Pos : p.pos[r][i] = None)
-      BY ONLY DetachLoc(p, x1, pipe, cq, r), <1>0, <2>3, x2.stamping = x1.stamping DEF DetachLoc
+    <2>3. CASE ~(\E d \in 1..Len(cqq) :
+                 /\ cqq[d].t = "done" /\ cqq[d].q.t = "detach" /\ cqq[d].q.r = r
+                 /\ ~\E q \in Elems(x1.stamping) \cup Elems(pipe) \cup pp.defer : HasReq(q, r)
+                 /\ ~\E j \in 1..Len(cqq) : j # d /\ cqq[j].q.t = "detach" /\ cqq[j].q.r = r
+                 /\ ~\E j \in (d + 1)..Len(cqq) : HasReq(cqq[j].q, r)
+                 /\ \A i \in Pos : pp.pos[r][i] = None)
+      BY ONLY DetachLoc(pp, x1, pipe, cqq, r), <1>0, <2>3, x2.stamping = x1.stamping DEF DetachLoc
     <2> QED BY ONLY <2>2, <2>3
-  <1> QED BY ONLY ReqIdleInv(s1, p, x1, pipe, cq, r), <1>0, <1>1,
+  <1> QED BY ONLY ReqIdleInv(s1, pp, x1, pipe, cqq, r), <1>0, <1>1,
                   s2.comp[r] = s1.comp[r], s2.asked[r] = s1.asked[r], s2.exp[r] = s1.exp[r],
                   s2.hit[r] = s1.hit[r], s2.shr[r] = s1.shr[r], s2.know[r] = s1.know[r],
                   s2.infl[r] = s1.infl[r], s2.pend[r] = s1.pend[r], s2.det[r] = s1.det[r],
                   x2.stamping = x1.stamping DEF ReqIdleInv
 
 LEMMA DetachLocTail ==
-  ASSUME NEW p, NEW x, NEW pipe, NEW cq, NEW r \in Req,
-         DetachLoc(p, x, pipe, cq, r),
-         cq \in Seq(AllAns), cq # <<>>,
-         ~(Head(cq).q.t = "detach" /\ Head(cq).q.r = r)
-  PROVE  DetachLoc(p, x, pipe, Tail(cq), r)
-  <1> DEFINE c == Head(cq)
-             cq2 == Tail(cq)
-  <1>0. cq2 \in Seq(AllAns) /\ Len(cq) \in Nat /\ Len(cq) >= 1 /\ Len(cq2) = Len(cq) - 1
-        /\ c = cq[1] /\ (\A i \in 1..Len(cq2) : cq2[i] = cq[i + 1]) /\ Elems(cq2) \subseteq Elems(cq)
-    BY ONLY cq \in Seq(AllAns), cq # <<>>, HeadTailProperties, LenProperties DEF Elems
-  <1>1. CASE \E d \in 1..Len(cq) :
-               /\ cq[d].t = "done" /\ cq[d].q.t = "detach" /\ cq[d].q.r = r
-               /\ ~\E q \in Elems(x.stamping) \cup Elems(pipe) \cup p.defer : HasReq(q, r)
-               /\ ~\E j \in 1..Len(cq) : j # d /\ cq[j].q.t = "detach" /\ cq[j].q.r = r
-               /\ ~\E j \in (d + 1)..Len(cq) : HasReq(cq[j].q, r)
-               /\ \A i \in Pos : p.pos[r][i] = None
-    <2>1. PICK d \in 1..Len(cq) :
-            /\ cq[d].t = "done" /\ cq[d].q.t = "detach" /\ cq[d].q.r = r
-            /\ ~\E q \in Elems(x.stamping) \cup Elems(pipe) \cup p.defer : HasReq(q, r)
-            /\ ~\E j \in 1..Len(cq) : j # d /\ cq[j].q.t = "detach" /\ cq[j].q.r = r
-            /\ ~\E j \in (d + 1)..Len(cq) : HasReq(cq[j].q, r)
-            /\ \A i \in Pos : p.pos[r][i] = None
+  ASSUME NEW pp, NEW xx, NEW pipe, NEW cqq, NEW r \in Req,
+         DetachLoc(pp, xx, pipe, cqq, r),
+         cqq \in Seq(AllAns), cqq # <<>>,
+         ~(Head(cqq).q.t = "detach" /\ Head(cqq).q.r = r)
+  PROVE  DetachLoc(pp, xx, pipe, Tail(cqq), r)
+  <1> DEFINE c == Head(cqq)
+             cq2 == Tail(cqq)
+  <1>0. cq2 \in Seq(AllAns) /\ Len(cqq) \in Nat /\ Len(cqq) >= 1 /\ Len(cq2) = Len(cqq) - 1
+        /\ c = cqq[1] /\ (\A i \in 1..Len(cq2) : cq2[i] = cqq[i + 1]) /\ Elems(cq2) \subseteq Elems(cqq)
+    BY ONLY cqq \in Seq(AllAns), cqq # <<>>, HeadTailProperties, LenProperties DEF Elems
+  <1>1. CASE \E d \in 1..Len(cqq) :
+               /\ cqq[d].t = "done" /\ cqq[d].q.t = "detach" /\ cqq[d].q.r = r
+               /\ ~\E q \in Elems(xx.stamping) \cup Elems(pipe) \cup pp.defer : HasReq(q, r)
+               /\ ~\E j \in 1..Len(cqq) : j # d /\ cqq[j].q.t = "detach" /\ cqq[j].q.r = r
+               /\ ~\E j \in (d + 1)..Len(cqq) : HasReq(cqq[j].q, r)
+               /\ \A i \in Pos : pp.pos[r][i] = None
+    <2>1. PICK d \in 1..Len(cqq) :
+            /\ cqq[d].t = "done" /\ cqq[d].q.t = "detach" /\ cqq[d].q.r = r
+            /\ ~\E q \in Elems(xx.stamping) \cup Elems(pipe) \cup pp.defer : HasReq(q, r)
+            /\ ~\E j \in 1..Len(cqq) : j # d /\ cqq[j].q.t = "detach" /\ cqq[j].q.r = r
+            /\ ~\E j \in (d + 1)..Len(cqq) : HasReq(cqq[j].q, r)
+            /\ \A i \in Pos : pp.pos[r][i] = None
       BY ONLY <1>1
-    <2>2. d >= 2 /\ d - 1 \in 1..Len(cq2) /\ cq2[d - 1] = cq[d]
+    <2>2. d >= 2 /\ d - 1 \in 1..Len(cq2) /\ cq2[d - 1] = cqq[d]
       BY ONLY <1>0, <2>1, ~(c.q.t = "detach" /\ c.q.r = r)
     <2>3. /\ cq2[d - 1].t = "done" /\ cq2[d - 1].q.t = "detach" /\ cq2[d - 1].q.r = r
-          /\ ~\E q \in Elems(x.stamping) \cup Elems(pipe) \cup p.defer : HasReq(q, r)
+          /\ ~\E q \in Elems(xx.stamping) \cup Elems(pipe) \cup pp.defer : HasReq(q, r)
           /\ ~\E j \in 1..Len(cq2) : j # (d - 1) /\ cq2[j].q.t = "detach" /\ cq2[j].q.r = r
           /\ ~\E j \in ((d - 1) + 1)..Len(cq2) : HasReq(cq2[j].q, r)
-          /\ \A i \in Pos : p.pos[r][i] = None
+          /\ \A i \in Pos : pp.pos[r][i] = None
       BY ONLY <1>0, <2>1, <2>2
     <2> QED BY ONLY <2>2, <2>3 DEF DetachLoc
-  <1>2. CASE ~(\E d \in 1..Len(cq) :
-               /\ cq[d].t = "done" /\ cq[d].q.t = "detach" /\ cq[d].q.r = r
-               /\ ~\E q \in Elems(x.stamping) \cup Elems(pipe) \cup p.defer : HasReq(q, r)
-               /\ ~\E j \in 1..Len(cq) : j # d /\ cq[j].q.t = "detach" /\ cq[j].q.r = r
-               /\ ~\E j \in (d + 1)..Len(cq) : HasReq(cq[j].q, r)
-               /\ \A i \in Pos : p.pos[r][i] = None)
-    BY ONLY DetachLoc(p, x, pipe, cq, r), <1>0, <1>2 DEF DetachLoc
+  <1>2. CASE ~(\E d \in 1..Len(cqq) :
+               /\ cqq[d].t = "done" /\ cqq[d].q.t = "detach" /\ cqq[d].q.r = r
+               /\ ~\E q \in Elems(xx.stamping) \cup Elems(pipe) \cup pp.defer : HasReq(q, r)
+               /\ ~\E j \in 1..Len(cqq) : j # d /\ cqq[j].q.t = "detach" /\ cqq[j].q.r = r
+               /\ ~\E j \in (d + 1)..Len(cqq) : HasReq(cqq[j].q, r)
+               /\ \A i \in Pos : pp.pos[r][i] = None)
+    BY ONLY DetachLoc(pp, xx, pipe, cqq, r), <1>0, <1>2 DEF DetachLoc
   <1> QED BY ONLY <1>1, <1>2
 
 LEMMA ReqAdmTailSame ==
-  ASSUME NEW s1, NEW s2, NEW p, NEW x1, NEW x2, NEW pipe, NEW cq, NEW r \in Req,
-         ReqAdmInv(s1, p, x1, pipe, cq, r),
-         cq \in Seq(AllAns), cq # <<>>,
-         ~(Head(cq).t \in {"allocated", "full", "pinned"} /\ Head(cq).q.r = r),
+  ASSUME NEW s1, NEW s2, NEW pp, NEW x1, NEW x2, NEW pipe, NEW cqq, NEW r \in Req,
+         ReqAdmInv(s1, pp, x1, pipe, cqq, r),
+         cqq \in Seq(AllAns), cqq # <<>>,
+         ~(Head(cqq).t \in {"allocated", "full", "pinned"} /\ Head(cqq).q.r = r),
          s2.det[r] = s1.det[r], s2.comp[r] = s1.comp[r], s2.shr[r] = s1.shr[r],
          s2.infl[r] = s1.infl[r], s2.exp[r] = s1.exp[r], s2.hit[r] = s1.hit[r],
          s2.asked[r] = s1.asked[r], s2.know[r] = s1.know[r], s2.pend[r] = s1.pend[r],
          x2.stamping = x1.stamping
-           \/ ~\E q \in Elems(x2.stamping) \cup Elems(pipe) \cup p.defer :
+           \/ ~\E q \in Elems(x2.stamping) \cup Elems(pipe) \cup pp.defer :
                  q.t \in {"detach", "commit"} /\ q.r = r
-  PROVE  ReqAdmInv(s2, p, x2, pipe, Tail(cq), r)
-  <1> DEFINE c == Head(cq)
-             cq2 == Tail(cq)
-  <1>0. cq2 \in Seq(AllAns) /\ Len(cq) \in Nat /\ Len(cq) >= 1 /\ Len(cq2) = Len(cq) - 1
-        /\ c = cq[1] /\ (\A i \in 1..Len(cq2) : cq2[i] = cq[i + 1]) /\ Elems(cq2) \subseteq Elems(cq)
-    BY ONLY cq \in Seq(AllAns), cq # <<>>, HeadTailProperties, LenProperties DEF Elems
-  <1>p. /\ AllocAnsPos(cq2, r) = AllocAnsPos(cq, r)
-        /\ PinAnsPos(cq2, r) = PinAnsPos(cq, r)
-        /\ PinAnsFullPos(cq2, r) = PinAnsFullPos(cq, r)
-        /\ FullAnsPos(cq2, r) = FullAnsPos(cq, r)
-        /\ CountAllocPinAns(cq2, r) = CountAllocPinAns(cq, r)
-    BY ONLY cq \in Seq(AllAns), cq # <<>>, r \in Req,
-            ~(Head(cq).t \in {"allocated", "full", "pinned"} /\ Head(cq).q.r = r), AnsPosTailSame
+  PROVE  ReqAdmInv(s2, pp, x2, pipe, Tail(cqq), r)
+  <1> DEFINE c == Head(cqq)
+             cq2 == Tail(cqq)
+  <1>0. cq2 \in Seq(AllAns) /\ Len(cqq) \in Nat /\ Len(cqq) >= 1 /\ Len(cq2) = Len(cqq) - 1
+        /\ c = cqq[1] /\ (\A i \in 1..Len(cq2) : cq2[i] = cqq[i + 1]) /\ Elems(cq2) \subseteq Elems(cqq)
+    BY ONLY cqq \in Seq(AllAns), cqq # <<>>, HeadTailProperties, LenProperties DEF Elems
+  <1>pp. /\ AllocAnsPos(cq2, r) = AllocAnsPos(cqq, r)
+        /\ PinAnsPos(cq2, r) = PinAnsPos(cqq, r)
+        /\ PinAnsFullPos(cq2, r) = PinAnsFullPos(cqq, r)
+        /\ FullAnsPos(cq2, r) = FullAnsPos(cqq, r)
+        /\ CountAllocPinAns(cq2, r) = CountAllocPinAns(cqq, r)
+    BY ONLY cqq \in Seq(AllAns), cqq # <<>>, r \in Req,
+            ~(Head(cqq).t \in {"allocated", "full", "pinned"} /\ Head(cqq).q.r = r), AnsPosTailSame
   <1>1. /\ ~s2.det[r] /\ s2.comp[r] = 0 /\ s2.shr[r] = 0 /\ ~s2.infl[r]
         /\ s2.exp[r] <= Prompt[r] - 1 /\ s2.hit[r] <= s2.exp[r]
         /\ s2.asked[r] >= s2.exp[r] + 1 /\ s2.asked[r] <= Total[r]
         /\ s2.pend[r] = CountAllocPinReq(pipe, r) + CountAllocPinAns(cq2, r)
-        /\ ~\E q \in Elems(x2.stamping) \cup Elems(pipe) \cup p.defer :
+        /\ ~\E q \in Elems(x2.stamping) \cup Elems(pipe) \cup pp.defer :
               q.t \in {"detach", "commit"} /\ q.r = r
         /\ ~\E a \in Elems(cq2) : a.q.t \in {"detach", "commit"} /\ a.q.r = r
         /\ (\A i \in 1..Len(pipe) : pipe[i].t = "pin" /\ pipe[i].r = r => pipe[i].n = s2.exp[r])
@@ -3365,24 +3365,24 @@ LEMMA ReqAdmTailSame ==
     <2>0. /\ ~s1.det[r] /\ s1.comp[r] = 0 /\ s1.shr[r] = 0 /\ ~s1.infl[r]
           /\ s1.exp[r] <= Prompt[r] - 1 /\ s1.hit[r] <= s1.exp[r]
           /\ s1.asked[r] >= s1.exp[r] + 1 /\ s1.asked[r] <= Total[r]
-          /\ s1.pend[r] = CountAllocPinReq(pipe, r) + CountAllocPinAns(cq, r)
-          /\ ~\E q \in Elems(x1.stamping) \cup Elems(pipe) \cup p.defer :
+          /\ s1.pend[r] = CountAllocPinReq(pipe, r) + CountAllocPinAns(cqq, r)
+          /\ ~\E q \in Elems(x1.stamping) \cup Elems(pipe) \cup pp.defer :
                 q.t \in {"detach", "commit"} /\ q.r = r
-          /\ ~\E a \in Elems(cq) : a.q.t \in {"detach", "commit"} /\ a.q.r = r
+          /\ ~\E a \in Elems(cqq) : a.q.t \in {"detach", "commit"} /\ a.q.r = r
           /\ (\A i \in 1..Len(pipe) : pipe[i].t = "pin" /\ pipe[i].r = r => pipe[i].n = s1.exp[r])
-          /\ (\A i \in 1..Len(cq) : cq[i].t = "pinned" /\ cq[i].q.r = r =>
-                cq[i].q.n = s1.exp[r] /\ cq[i].m <= cq[i].q.n)
-          /\ ~\E i, j \in 1..Len(cq) : i # j /\ cq[i].t = "pinned" /\ cq[j].t = "pinned"
-                                         /\ cq[i].q.r = r /\ cq[j].q.r = r
+          /\ (\A i \in 1..Len(cqq) : cqq[i].t = "pinned" /\ cqq[i].q.r = r =>
+                cqq[i].q.n = s1.exp[r] /\ cqq[i].m <= cqq[i].q.n)
+          /\ ~\E i, j \in 1..Len(cqq) : i # j /\ cqq[i].t = "pinned" /\ cqq[j].t = "pinned"
+                                         /\ cqq[i].q.r = r /\ cqq[j].q.r = r
           /\ ~(\E q \in Elems(pipe) : q.t = "pin" /\ q.r = r)
-             \/ ~(\E a \in Elems(cq) : a.t = "pinned" /\ a.q.r = r)
+             \/ ~(\E a \in Elems(cqq) : a.t = "pinned" /\ a.q.r = r)
           /\ ((\E i \in 1..Len(pipe) : pipe[i].t = "pin" /\ pipe[i].r = r) =>
-                /\ ~\E a \in Elems(cq) : a.t \in {"allocated", "full"} /\ a.q.r = r
+                /\ ~\E a \in Elems(cqq) : a.t \in {"allocated", "full"} /\ a.q.r = r
                 /\ \A i, j \in 1..Len(pipe) :
                       pipe[i].t = "pin" /\ pipe[i].r = r /\ pipe[j].t = "alloc" /\ pipe[j].r = r => i < j)
-          /\ (\A i, j \in 1..Len(cq) :
-                cq[i].t = "pinned" /\ cq[i].q.r = r /\ cq[j].t \in {"allocated", "full"} /\ cq[j].q.r = r => i < j)
-      BY ONLY ReqAdmInv(s1, p, x1, pipe, cq, r), Zenon DEF ReqAdmInv
+          /\ (\A i, j \in 1..Len(cqq) :
+                cqq[i].t = "pinned" /\ cqq[i].q.r = r /\ cqq[j].t \in {"allocated", "full"} /\ cqq[j].q.r = r => i < j)
+      BY ONLY ReqAdmInv(s1, pp, x1, pipe, cqq, r), Zenon DEF ReqAdmInv
     <2>1. /\ (\A i \in 1..Len(cq2) : cq2[i].t = "pinned" /\ cq2[i].q.r = r =>
                 cq2[i].q.n = s2.exp[r] /\ cq2[i].m <= cq2[i].q.n)
           /\ (~\E i, j \in 1..Len(cq2) : i # j /\ cq2[i].t = "pinned" /\ cq2[j].t = "pinned"
@@ -3399,11 +3399,11 @@ LEMMA ReqAdmTailSame ==
               cq2[i].t = "pinned" /\ cq2[i].q.r = r /\ cq2[j].t \in {"allocated", "full"} /\ cq2[j].q.r = r => i < j
         BY ONLY <2>0, <1>0
       <3> QED BY ONLY <3>1, <3>2, <3>3
-    <2> QED BY ONLY <2>0, <2>1, <1>0, <1>p, s2.det[r] = s1.det[r], s2.comp[r] = s1.comp[r],
+    <2> QED BY ONLY <2>0, <2>1, <1>0, <1>pp, s2.det[r] = s1.det[r], s2.comp[r] = s1.comp[r],
                     s2.shr[r] = s1.shr[r], s2.infl[r] = s1.infl[r], s2.exp[r] = s1.exp[r],
                     s2.hit[r] = s1.hit[r], s2.asked[r] = s1.asked[r], s2.pend[r] = s1.pend[r],
                     x2.stamping = x1.stamping
-                      \/ ~\E q \in Elems(x2.stamping) \cup Elems(pipe) \cup p.defer :
+                      \/ ~\E q \in Elems(x2.stamping) \cup Elems(pipe) \cup pp.defer :
                             q.t \in {"detach", "commit"} /\ q.r = r
   <1>2. /\ s2.know[r] \subseteq 0..(s2.asked[r] - 1)
         /\ AllocPipePos(pipe, r) \subseteq 0..(s2.asked[r] - 1)
@@ -3430,248 +3430,248 @@ LEMMA ReqAdmTailSame ==
         /\ (s2.hit[r]..(s2.exp[r] - 1)) \cap (AllocPipePos(pipe, r) \cup AllocAnsPos(cq2, r)) = {}
         /\ (\A i \in Pos :
               CASE i \in s2.know[r] ->
-                     IF i < s2.hit[r] THEN p.pos[r][i] = KeyAt(r, i) ELSE p.pos[r][i] = Priv
-                [] i \in AllocAnsPos(cq2, r) -> p.pos[r][i] = Priv
-                [] i \in PinAnsPos(cq2, r) -> i < Prompt[r] /\ p.pos[r][i] = KeyAt(r, i)
-                [] OTHER -> p.pos[r][i] = None)
+                     IF i < s2.hit[r] THEN pp.pos[r][i] = KeyAt(r, i) ELSE pp.pos[r][i] = Priv
+                [] i \in AllocAnsPos(cq2, r) -> pp.pos[r][i] = Priv
+                [] i \in PinAnsPos(cq2, r) -> i < Prompt[r] /\ pp.pos[r][i] = KeyAt(r, i)
+                [] OTHER -> pp.pos[r][i] = None)
     <2>0. /\ s1.know[r] \subseteq 0..(s1.asked[r] - 1)
           /\ AllocPipePos(pipe, r) \subseteq 0..(s1.asked[r] - 1)
           /\ PinPipePos(pipe, r) \subseteq 0..(s1.asked[r] - 1)
-          /\ AllocAnsPos(cq, r) \subseteq 0..(s1.asked[r] - 1)
-          /\ PinAnsFullPos(cq, r) \subseteq 0..(s1.asked[r] - 1)
-          /\ FullAnsPos(cq, r) \subseteq 0..(s1.asked[r] - 1)
+          /\ AllocAnsPos(cqq, r) \subseteq 0..(s1.asked[r] - 1)
+          /\ PinAnsFullPos(cqq, r) \subseteq 0..(s1.asked[r] - 1)
+          /\ FullAnsPos(cqq, r) \subseteq 0..(s1.asked[r] - 1)
           /\ s1.know[r] \cap (AllocPipePos(pipe, r) \cup PinPipePos(pipe, r)
-                              \cup AllocAnsPos(cq, r) \cup PinAnsFullPos(cq, r)) = {}
-          /\ AllocAnsPos(cq, r) \cap (AllocPipePos(pipe, r) \cup PinPipePos(pipe, r)
-                                      \cup PinAnsFullPos(cq, r)) = {}
-          /\ PinAnsFullPos(cq, r) \cap (AllocPipePos(pipe, r) \cup PinPipePos(pipe, r)) = {}
-          /\ (\A i, j \in 1..Len(cq) :
-                i # j /\ cq[i].t = "allocated" /\ cq[j].t = "allocated"
-                /\ cq[i].q.r = r /\ cq[j].q.r = r =>
-                   Positions(cq[i].q.at, cq[i].q.n) \cap Positions(cq[j].q.at, cq[j].q.n) = {})
+                              \cup AllocAnsPos(cqq, r) \cup PinAnsFullPos(cqq, r)) = {}
+          /\ AllocAnsPos(cqq, r) \cap (AllocPipePos(pipe, r) \cup PinPipePos(pipe, r)
+                                      \cup PinAnsFullPos(cqq, r)) = {}
+          /\ PinAnsFullPos(cqq, r) \cap (AllocPipePos(pipe, r) \cup PinPipePos(pipe, r)) = {}
+          /\ (\A i, j \in 1..Len(cqq) :
+                i # j /\ cqq[i].t = "allocated" /\ cqq[j].t = "allocated"
+                /\ cqq[i].q.r = r /\ cqq[j].q.r = r =>
+                   Positions(cqq[i].q.at, cqq[i].q.n) \cap Positions(cqq[j].q.at, cqq[j].q.n) = {})
           /\ (\A i \in 0..(s1.hit[r] - 1) : i \in s1.know[r])
           /\ (((\E q \in Elems(pipe) : q.t = "pin" /\ q.r = r)
-               \/ (\E a \in Elems(cq) : a.t = "pinned" /\ a.q.r = r)) => s1.hit[r] = 0)
-          /\ ((~\E a \in Elems(cq) : a.t = "full" /\ a.q.r = r) =>
+               \/ (\E a \in Elems(cqq) : a.t = "pinned" /\ a.q.r = r)) => s1.hit[r] = 0)
+          /\ ((~\E a \in Elems(cqq) : a.t = "full" /\ a.q.r = r) =>
                 \A i \in s1.exp[r]..(s1.asked[r] - 1) :
-                   i \in s1.know[r] \cup AllocPipePos(pipe, r) \cup AllocAnsPos(cq, r))
+                   i \in s1.know[r] \cup AllocPipePos(pipe, r) \cup AllocAnsPos(cqq, r))
           /\ (\A i \in s1.hit[r]..(s1.exp[r] - 1) : i \notin s1.know[r])
-          /\ (s1.hit[r]..(s1.exp[r] - 1)) \cap (AllocPipePos(pipe, r) \cup AllocAnsPos(cq, r)) = {}
+          /\ (s1.hit[r]..(s1.exp[r] - 1)) \cap (AllocPipePos(pipe, r) \cup AllocAnsPos(cqq, r)) = {}
           /\ (\A i \in Pos :
                 CASE i \in s1.know[r] ->
-                       IF i < s1.hit[r] THEN p.pos[r][i] = KeyAt(r, i) ELSE p.pos[r][i] = Priv
-                  [] i \in AllocAnsPos(cq, r) -> p.pos[r][i] = Priv
-                  [] i \in PinAnsPos(cq, r) -> i < Prompt[r] /\ p.pos[r][i] = KeyAt(r, i)
-                  [] OTHER -> p.pos[r][i] = None)
-      BY ONLY ReqAdmInv(s1, p, x1, pipe, cq, r), Zenon DEF ReqAdmInv
-    <2>1. (~\E a \in Elems(cq2) : a.t = "full" /\ a.q.r = r) => (~\E a \in Elems(cq) : a.t = "full" /\ a.q.r = r)
+                       IF i < s1.hit[r] THEN pp.pos[r][i] = KeyAt(r, i) ELSE pp.pos[r][i] = Priv
+                  [] i \in AllocAnsPos(cqq, r) -> pp.pos[r][i] = Priv
+                  [] i \in PinAnsPos(cqq, r) -> i < Prompt[r] /\ pp.pos[r][i] = KeyAt(r, i)
+                  [] OTHER -> pp.pos[r][i] = None)
+      BY ONLY ReqAdmInv(s1, pp, x1, pipe, cqq, r), Zenon DEF ReqAdmInv
+    <2>1. (~\E a \in Elems(cq2) : a.t = "full" /\ a.q.r = r) => (~\E a \in Elems(cqq) : a.t = "full" /\ a.q.r = r)
       <3> SUFFICES ASSUME ~\E a \in Elems(cq2) : a.t = "full" /\ a.q.r = r,
-                          NEW a \in Elems(cq), a.t = "full", a.q.r = r
+                          NEW a \in Elems(cqq), a.t = "full", a.q.r = r
                    PROVE  FALSE OBVIOUS
-      <3>1. PICK i \in 1..Len(cq) : cq[i] = a BY ONLY a \in Elems(cq) DEF Elems
+      <3>1. PICK i \in 1..Len(cqq) : cqq[i] = a BY ONLY a \in Elems(cqq) DEF Elems
       <3>2. i # 1 BY ONLY <1>0, <3>1, a.t = "full", a.q.r = r, ~(c.t \in {"allocated", "full", "pinned"} /\ c.q.r = r)
       <3>3. i - 1 \in 1..Len(cq2) /\ cq2[i - 1] = a BY ONLY <1>0, <3>1, <3>2
       <3> QED BY ONLY <3>3, a.t = "full", a.q.r = r, ~\E a0 \in Elems(cq2) : a0.t = "full" /\ a0.q.r = r DEF Elems
-    <2> QED BY ONLY <2>0, <2>1, <1>0, <1>p, s2.exp[r] = s1.exp[r], s2.hit[r] = s1.hit[r],
+    <2> QED BY ONLY <2>0, <2>1, <1>0, <1>pp, s2.exp[r] = s1.exp[r], s2.hit[r] = s1.hit[r],
                     s2.asked[r] = s1.asked[r], s2.know[r] = s1.know[r]
   <1> QED BY ONLY <1>1, <1>2, Zenon DEF ReqAdmInv
 
 LEMMA ReqRunTailSame ==
-  ASSUME NEW s1, NEW s2, NEW p, NEW x1, NEW x2, NEW pipe, NEW cq, NEW r \in Req,
-         ReqRunInv(s1, p, x1, pipe, cq, r),
-         cq \in Seq(AllAns), cq # <<>>,
-         ~(Head(cq).t \in {"allocated", "full", "pinned"} /\ Head(cq).q.r = r),
+  ASSUME NEW s1, NEW s2, NEW pp, NEW x1, NEW x2, NEW pipe, NEW cqq, NEW r \in Req,
+         ReqRunInv(s1, pp, x1, pipe, cqq, r),
+         cqq \in Seq(AllAns), cqq # <<>>,
+         ~(Head(cqq).t \in {"allocated", "full", "pinned"} /\ Head(cqq).q.r = r),
          s2.det[r] = s1.det[r], s2.shr[r] = s1.shr[r], s2.comp[r] = s1.comp[r],
          s2.asked[r] = s1.asked[r], s2.know[r] = s1.know[r],
          End(s2, r) = End(s1, r),
          x2.stamping = x1.stamping
-  PROVE  ReqRunInv(s2, p, x2, pipe, Tail(cq), r)
-  <1>0. Tail(cq) \in Seq(AllAns) /\ Elems(Tail(cq)) \subseteq Elems(cq)
-    BY ONLY cq \in Seq(AllAns), cq # <<>>, HeadTailProperties, LenProperties DEF Elems
-  <1>p. AllocAnsPos(Tail(cq), r) = AllocAnsPos(cq, r)
-        /\ CountAllocPinAns(Tail(cq), r) = CountAllocPinAns(cq, r)
-    BY ONLY cq \in Seq(AllAns), cq # <<>>, r \in Req,
-            ~(Head(cq).t \in {"allocated", "full", "pinned"} /\ Head(cq).q.r = r), AnsPosTailSame
-  <1> QED BY ONLY ReqRunInv(s1, p, x1, pipe, cq, r), <1>0, <1>p,
+  PROVE  ReqRunInv(s2, pp, x2, pipe, Tail(cqq), r)
+  <1>0. Tail(cqq) \in Seq(AllAns) /\ Elems(Tail(cqq)) \subseteq Elems(cqq)
+    BY ONLY cqq \in Seq(AllAns), cqq # <<>>, HeadTailProperties, LenProperties DEF Elems
+  <1>pp. AllocAnsPos(Tail(cqq), r) = AllocAnsPos(cqq, r)
+        /\ CountAllocPinAns(Tail(cqq), r) = CountAllocPinAns(cqq, r)
+    BY ONLY cqq \in Seq(AllAns), cqq # <<>>, r \in Req,
+            ~(Head(cqq).t \in {"allocated", "full", "pinned"} /\ Head(cqq).q.r = r), AnsPosTailSame
+  <1> QED BY ONLY ReqRunInv(s1, pp, x1, pipe, cqq, r), <1>0, <1>pp,
                   s2.det[r] = s1.det[r], s2.shr[r] = s1.shr[r], s2.comp[r] = s1.comp[r],
                   s2.asked[r] = s1.asked[r], s2.know[r] = s1.know[r],
                   End(s2, r) = End(s1, r), x2.stamping = x1.stamping DEF ReqRunInv
 
 LEMMA StaleMidTailSimple ==
-  ASSUME NEW s1, NEW s2, NEW p, NEW sq, NEW cq, NEW h1, NEW h2,
-         StaleMidAt(s1, p, sq, cq, h1),
-         cq \in Seq(AllAns), cq # <<>>, Head(cq).t # "committed",
-         s2.vLive = (IF Head(cq).t = "done" /\ Head(cq).q.t = "victims" THEN Head(cq).q.keys ELSE s1.vLive),
+  ASSUME NEW s1, NEW s2, NEW pp, NEW sqq, NEW cqq, NEW h1, NEW h2,
+         StaleMidAt(s1, pp, sqq, cqq, h1),
+         cqq \in Seq(AllAns), cqq # <<>>, Head(cqq).t # "committed",
+         s2.vLive = (IF Head(cqq).t = "done" /\ Head(cqq).q.t = "victims" THEN Head(cqq).q.keys ELSE s1.vLive),
          s2.vInst = s1.vInst, s2.vPin = s1.vPin, s2.st = s1.st, s2.exp = s1.exp,
          s2.know = s1.know, s1.stale => s2.stale, s2.held = s1.held,
          h2.env = h1.env, h2.fullAt = h1.fullAt,
          Elems(s2.vOrd) \subseteq s2.vC,
          \A k \in Elems(s2.vOrd) \ Elems(s1.vOrd) : s2.vPin[k] = {},
-         \A k \in Elems(s1.vOrd) \ Elems(s2.vOrd) : k \in p.cached => AnsDropsKey(Head(cq), k)
-  PROVE  StaleMidAt(s2, p, sq, Tail(cq), h2)
-  <1> DEFINE c == Head(cq)
-             cq2 == Tail(cq)
-             pipe == sq \o s1.held
-  <1>0. cq2 \in Seq(AllAns) /\ Len(cq) \in Nat /\ Len(cq) >= 1 /\ Len(cq2) = Len(cq) - 1
-        /\ c = cq[1] /\ (\A i \in 1..Len(cq2) : cq2[i] = cq[i + 1]) /\ Elems(cq2) \subseteq Elems(cq)
-        /\ LastDoneVictims(s1.vLive, cq) = LastDoneVictims(s2.vLive, cq2)
+         \A k \in Elems(s1.vOrd) \ Elems(s2.vOrd) : k \in pp.cached => AnsDropsKey(Head(cqq), k)
+  PROVE  StaleMidAt(s2, pp, sqq, Tail(cqq), h2)
+  <1> DEFINE c == Head(cqq)
+             cq2 == Tail(cqq)
+             pipe == sqq \o s1.held
+  <1>0. cq2 \in Seq(AllAns) /\ Len(cqq) \in Nat /\ Len(cqq) >= 1 /\ Len(cq2) = Len(cqq) - 1
+        /\ c = cqq[1] /\ (\A i \in 1..Len(cq2) : cq2[i] = cqq[i + 1]) /\ Elems(cq2) \subseteq Elems(cqq)
+        /\ LastDoneVictims(s1.vLive, cqq) = LastDoneVictims(s2.vLive, cq2)
         /\ (\A r : FreshAt(s2, h2, r) <=> FreshAt(s1, h1, r))
-    <2>1. cq2 \in Seq(AllAns) /\ Len(cq) \in Nat /\ Len(cq) >= 1 /\ Len(cq2) = Len(cq) - 1
-          /\ c = cq[1] /\ (\A i \in 1..Len(cq2) : cq2[i] = cq[i + 1]) /\ Elems(cq2) \subseteq Elems(cq)
-      BY ONLY cq \in Seq(AllAns), cq # <<>>, HeadTailProperties, LenProperties DEF Elems
-    <2>2. LastDoneVictims(s1.vLive, cq) = LastDoneVictims(s2.vLive, cq2)
-      BY ONLY cq \in Seq(AllAns), cq # <<>>,
+    <2>1. cq2 \in Seq(AllAns) /\ Len(cqq) \in Nat /\ Len(cqq) >= 1 /\ Len(cq2) = Len(cqq) - 1
+          /\ c = cqq[1] /\ (\A i \in 1..Len(cq2) : cq2[i] = cqq[i + 1]) /\ Elems(cq2) \subseteq Elems(cqq)
+      BY ONLY cqq \in Seq(AllAns), cqq # <<>>, HeadTailProperties, LenProperties DEF Elems
+    <2>2. LastDoneVictims(s1.vLive, cqq) = LastDoneVictims(s2.vLive, cq2)
+      BY ONLY cqq \in Seq(AllAns), cqq # <<>>,
               s2.vLive = (IF c.t = "done" /\ c.q.t = "victims" THEN c.q.keys ELSE s1.vLive),
               LastDoneVictimsTail
     <2>3. \A r : FreshAt(s2, h2, r) <=> FreshAt(s1, h1, r)
       BY ONLY s2.st = s1.st, s2.exp = s1.exp, s2.know = s1.know, h2.env = h1.env, h2.fullAt = h1.fullAt DEF FreshAt
     <2> QED BY ONLY <2>1, <2>2, <2>3
-  <1>1. /\ LastDoneVictims(s2.vLive, cq2) = p.inst
-        /\ LastVictims(p.inst, sq \o s2.held) = s2.vInst
-        /\ (\A q \in Elems(sq \o s2.held) : q.t = "victims" => DistinctSeq(q.keys))
+  <1>1. /\ LastDoneVictims(s2.vLive, cq2) = pp.inst
+        /\ LastVictims(pp.inst, sqq \o s2.held) = s2.vInst
+        /\ (\A q \in Elems(sqq \o s2.held) : q.t = "victims" => DistinctSeq(q.keys))
         /\ (\A i \in 2..Len(s2.held) : s2.held[i].t # "victims")
         /\ (\A a \in Elems(cq2) : a.t = "done" /\ a.q.t = "victims" => DistinctSeq(a.q.keys))
         /\ Elems(s2.vOrd) \subseteq s2.vC
-        /\ (\A k \in Keys : k \notin p.cached => p.pins[k] = {})
-        /\ (\A k \in Elems(s2.vOrd) : \A r \in s2.vPin[k] : r \in p.pins[k])
-        /\ (\A q \in Elems(sq \o s2.held) :
+        /\ (\A k \in Keys : k \notin pp.cached => pp.pins[k] = {})
+        /\ (\A k \in Elems(s2.vOrd) : \A r \in s2.vPin[k] : r \in pp.pins[k])
+        /\ (\A q \in Elems(sqq \o s2.held) :
               q.t = "pin" => \A j \in 0..(q.n - 1) :
                  q.r \in s2.vPin[KeyAt(q.r, j)] /\ KeyAt(q.r, j) \notin Elems(s2.vOrd))
         /\ (\A a \in Elems(cq2) :
               a.t = "pinned" => \A j \in 0..(a.q.n - 1) :
                  a.q.r \in s2.vPin[KeyAt(a.q.r, j)] /\ KeyAt(a.q.r, j) \notin Elems(s2.vOrd))
-    <2>0. /\ LastDoneVictims(s1.vLive, cq) = p.inst
-          /\ LastVictims(p.inst, pipe) = s1.vInst
+    <2>0. /\ LastDoneVictims(s1.vLive, cqq) = pp.inst
+          /\ LastVictims(pp.inst, pipe) = s1.vInst
           /\ (\A q \in Elems(pipe) : q.t = "victims" => DistinctSeq(q.keys))
           /\ (\A i \in 2..Len(s1.held) : s1.held[i].t # "victims")
-          /\ (\A a \in Elems(cq) : a.t = "done" /\ a.q.t = "victims" => DistinctSeq(a.q.keys))
-          /\ (\A k \in Keys : k \notin p.cached => p.pins[k] = {})
-          /\ (\A k \in Elems(s1.vOrd) : \A r \in s1.vPin[k] : r \in p.pins[k])
+          /\ (\A a \in Elems(cqq) : a.t = "done" /\ a.q.t = "victims" => DistinctSeq(a.q.keys))
+          /\ (\A k \in Keys : k \notin pp.cached => pp.pins[k] = {})
+          /\ (\A k \in Elems(s1.vOrd) : \A r \in s1.vPin[k] : r \in pp.pins[k])
           /\ (\A q \in Elems(pipe) :
                 q.t = "pin" => \A j \in 0..(q.n - 1) :
                    q.r \in s1.vPin[KeyAt(q.r, j)] /\ KeyAt(q.r, j) \notin Elems(s1.vOrd))
-          /\ (\A a \in Elems(cq) :
+          /\ (\A a \in Elems(cqq) :
                 a.t = "pinned" => \A j \in 0..(a.q.n - 1) :
                    a.q.r \in s1.vPin[KeyAt(a.q.r, j)] /\ KeyAt(a.q.r, j) \notin Elems(s1.vOrd))
-      BY ONLY StaleMidAt(s1, p, sq, cq, h1), Zenon DEF StaleMidAt
+      BY ONLY StaleMidAt(s1, pp, sqq, cqq, h1), Zenon DEF StaleMidAt
     <2> QED BY ONLY <2>0, <1>0, s2.vInst = s1.vInst, s2.vPin = s1.vPin, s2.held = s1.held,
                     Elems(s2.vOrd) \subseteq s2.vC,
                     \A k \in Elems(s2.vOrd) \ Elems(s1.vOrd) : s2.vPin[k] = {}
   <1>2. /\ (\A r \in Req : s2.st[r] \in {"wait", "done"} => \A k \in Keys : r \notin s2.vPin[k])
-        /\ (\A r \in Req, i \in Pos : p.pos[r][i] \in Keys => r \in p.pins[p.pos[r][i]])
-        /\ (\A a \in Elems(cq2) : a.t = "committed" /\ s2.st[a.q.r] \in {"run", "drop"} => a.q.r \in p.pins[a.q.k])
+        /\ (\A r \in Req, i \in Pos : pp.pos[r][i] \in Keys => r \in pp.pins[pp.pos[r][i]])
+        /\ (\A a \in Elems(cq2) : a.t = "committed" /\ s2.st[a.q.r] \in {"run", "drop"} => a.q.r \in pp.pins[a.q.k])
         /\ (\A r \in Req : h2.fullAt[r] <= h2.env + 1)
         /\ ((\E r \in Req : h2.fullAt[r] > 0) => s2.stale)
         /\ (\A r \in Req : s2.st[r] = "adm" /\ s2.exp[r] \in s2.know[r] => h2.fullAt[r] = 0)
         /\ (\A a \in Elems(cq2) : a.t = "full" => ~FreshAt(s2, h2, a.q.r))
     <2>0. /\ (\A r \in Req : s1.st[r] \in {"wait", "done"} => \A k \in Keys : r \notin s1.vPin[k])
-          /\ (\A r \in Req, i \in Pos : p.pos[r][i] \in Keys => r \in p.pins[p.pos[r][i]])
-          /\ (\A a \in Elems(cq) : a.t = "committed" /\ s1.st[a.q.r] \in {"run", "drop"} => a.q.r \in p.pins[a.q.k])
+          /\ (\A r \in Req, i \in Pos : pp.pos[r][i] \in Keys => r \in pp.pins[pp.pos[r][i]])
+          /\ (\A a \in Elems(cqq) : a.t = "committed" /\ s1.st[a.q.r] \in {"run", "drop"} => a.q.r \in pp.pins[a.q.k])
           /\ (\A r \in Req : h1.fullAt[r] <= h1.env + 1)
           /\ ((\E r \in Req : h1.fullAt[r] > 0) => s1.stale)
           /\ (\A r \in Req : s1.st[r] = "adm" /\ s1.exp[r] \in s1.know[r] => h1.fullAt[r] = 0)
-          /\ (\A a \in Elems(cq) : a.t = "full" => ~FreshAt(s1, h1, a.q.r))
-      BY ONLY StaleMidAt(s1, p, sq, cq, h1), Zenon DEF StaleMidAt
+          /\ (\A a \in Elems(cqq) : a.t = "full" => ~FreshAt(s1, h1, a.q.r))
+      BY ONLY StaleMidAt(s1, pp, sqq, cqq, h1), Zenon DEF StaleMidAt
     <2> QED BY ONLY <2>0, <1>0, s2.vPin = s1.vPin, s2.st = s1.st, s2.exp = s1.exp,
                     s2.know = s1.know, s1.stale => s2.stale, h2.env = h1.env, h2.fullAt = h1.fullAt
-  <1>3. \A idx \in 1..Len(sq \o s2.held) :
-          (sq \o s2.held)[idx].t = "alloc" /\ FreshAt(s2, h2, (sq \o s2.held)[idx].r) =>
-             LET H == LastVictims(p.inst, SubSeq(sq \o s2.held, 1, idx - 1)) IN
-             /\ SumSeq(SubSeq(sq \o s2.held, 1, idx), AllocN)
-                <= p.free + Cardinality(Elems(H) \cap Evictable(p))
+  <1>3. \A idx \in 1..Len(sqq \o s2.held) :
+          (sqq \o s2.held)[idx].t = "alloc" /\ FreshAt(s2, h2, (sqq \o s2.held)[idx].r) =>
+             LET H == LastVictims(pp.inst, SubSeq(sqq \o s2.held, 1, idx - 1)) IN
+             /\ SumSeq(SubSeq(sqq \o s2.held, 1, idx), AllocN)
+                <= pp.free + Cardinality(Elems(H) \cap Evictable(pp))
              /\ \A j \in 1..(idx - 1) :
-                   (sq \o s2.held)[j].t = "pin" =>
-                      \A m \in 0..((sq \o s2.held)[j].n - 1) : KeyAt((sq \o s2.held)[j].r, m) \notin Elems(H)
-             /\ (idx > Len(sq) =>
-                    /\ \A k \in Elems(H) \cap Evictable(p) :
+                   (sqq \o s2.held)[j].t = "pin" =>
+                      \A m \in 0..((sqq \o s2.held)[j].n - 1) : KeyAt((sqq \o s2.held)[j].r, m) \notin Elems(H)
+             /\ (idx > Len(sqq) =>
+                    /\ \A k \in Elems(H) \cap Evictable(pp) :
                           /\ s2.vPin[k] = {}
                           /\ (k \in Elems(s2.vOrd)
                               \/ \E j2 \in 1..Len(cq2) :
                                     /\ cq2[j2].t = "committed"
                                     /\ cq2[j2].q.k = k
                                     /\ s2.st[cq2[j2].q.r] \in {"wait", "done"})
-                    /\ \A j \in 1..Len(cq2), k \in p.cached :
+                    /\ \A j \in 1..Len(cq2), k \in pp.cached :
                           AnsDropsKey(cq2[j], k) =>
                              \E j2 \in (j + 1)..Len(cq2) :
                                 /\ cq2[j2].t = "committed"
                                 /\ cq2[j2].q.k = k
-                                /\ (k \in Evictable(p) => s2.st[cq2[j2].q.r] \in {"wait", "done"}))
+                                /\ (k \in Evictable(pp) => s2.st[cq2[j2].q.r] \in {"wait", "done"}))
     <2>0. \A idx \in 1..Len(pipe) :
             pipe[idx].t = "alloc" /\ FreshAt(s1, h1, pipe[idx].r) =>
-               LET H == LastVictims(p.inst, SubSeq(pipe, 1, idx - 1)) IN
+               LET H == LastVictims(pp.inst, SubSeq(pipe, 1, idx - 1)) IN
                /\ SumSeq(SubSeq(pipe, 1, idx), AllocN)
-                  <= p.free + Cardinality(Elems(H) \cap Evictable(p))
+                  <= pp.free + Cardinality(Elems(H) \cap Evictable(pp))
                /\ \A j \in 1..(idx - 1) :
                      pipe[j].t = "pin" =>
                         \A m \in 0..(pipe[j].n - 1) : KeyAt(pipe[j].r, m) \notin Elems(H)
-               /\ (idx > Len(sq) =>
-                      /\ \A k \in Elems(H) \cap Evictable(p) :
+               /\ (idx > Len(sqq) =>
+                      /\ \A k \in Elems(H) \cap Evictable(pp) :
                             /\ s1.vPin[k] = {}
                             /\ (k \in Elems(s1.vOrd)
-                                \/ \E j2 \in 1..Len(cq) :
-                                      /\ cq[j2].t = "committed"
-                                      /\ cq[j2].q.k = k
-                                      /\ s1.st[cq[j2].q.r] \in {"wait", "done"})
-                      /\ \A j \in 1..Len(cq), k \in p.cached :
-                            AnsDropsKey(cq[j], k) =>
-                               \E j2 \in (j + 1)..Len(cq) :
-                                  /\ cq[j2].t = "committed"
-                                  /\ cq[j2].q.k = k
-                                  /\ (k \in Evictable(p) => s1.st[cq[j2].q.r] \in {"wait", "done"}))
-      BY ONLY StaleMidAt(s1, p, sq, cq, h1), Zenon DEF StaleMidAt
-    <2> SUFFICES ASSUME NEW idx \in 1..Len(sq \o s2.held),
-                        (sq \o s2.held)[idx].t = "alloc",
-                        FreshAt(s2, h2, (sq \o s2.held)[idx].r)
-                 PROVE  LET H == LastVictims(p.inst, SubSeq(sq \o s2.held, 1, idx - 1)) IN
-                        /\ SumSeq(SubSeq(sq \o s2.held, 1, idx), AllocN)
-                           <= p.free + Cardinality(Elems(H) \cap Evictable(p))
+                                \/ \E j2 \in 1..Len(cqq) :
+                                      /\ cqq[j2].t = "committed"
+                                      /\ cqq[j2].q.k = k
+                                      /\ s1.st[cqq[j2].q.r] \in {"wait", "done"})
+                      /\ \A j \in 1..Len(cqq), k \in pp.cached :
+                            AnsDropsKey(cqq[j], k) =>
+                               \E j2 \in (j + 1)..Len(cqq) :
+                                  /\ cqq[j2].t = "committed"
+                                  /\ cqq[j2].q.k = k
+                                  /\ (k \in Evictable(pp) => s1.st[cqq[j2].q.r] \in {"wait", "done"}))
+      BY ONLY StaleMidAt(s1, pp, sqq, cqq, h1), Zenon DEF StaleMidAt
+    <2> SUFFICES ASSUME NEW idx \in 1..Len(sqq \o s2.held),
+                        (sqq \o s2.held)[idx].t = "alloc",
+                        FreshAt(s2, h2, (sqq \o s2.held)[idx].r)
+                 PROVE  LET H == LastVictims(pp.inst, SubSeq(sqq \o s2.held, 1, idx - 1)) IN
+                        /\ SumSeq(SubSeq(sqq \o s2.held, 1, idx), AllocN)
+                           <= pp.free + Cardinality(Elems(H) \cap Evictable(pp))
                         /\ \A j \in 1..(idx - 1) :
-                              (sq \o s2.held)[j].t = "pin" =>
-                                 \A m \in 0..((sq \o s2.held)[j].n - 1) : KeyAt((sq \o s2.held)[j].r, m) \notin Elems(H)
-                        /\ (idx > Len(sq) =>
-                               /\ \A k \in Elems(H) \cap Evictable(p) :
+                              (sqq \o s2.held)[j].t = "pin" =>
+                                 \A m \in 0..((sqq \o s2.held)[j].n - 1) : KeyAt((sqq \o s2.held)[j].r, m) \notin Elems(H)
+                        /\ (idx > Len(sqq) =>
+                               /\ \A k \in Elems(H) \cap Evictable(pp) :
                                      /\ s2.vPin[k] = {}
                                      /\ (k \in Elems(s2.vOrd)
                                          \/ \E j2 \in 1..Len(cq2) :
                                                /\ cq2[j2].t = "committed"
                                                /\ cq2[j2].q.k = k
                                                /\ s2.st[cq2[j2].q.r] \in {"wait", "done"})
-                               /\ \A j \in 1..Len(cq2), k \in p.cached :
+                               /\ \A j \in 1..Len(cq2), k \in pp.cached :
                                      AnsDropsKey(cq2[j], k) =>
                                         \E j2 \in (j + 1)..Len(cq2) :
                                            /\ cq2[j2].t = "committed"
                                            /\ cq2[j2].q.k = k
-                                           /\ (k \in Evictable(p) => s2.st[cq2[j2].q.r] \in {"wait", "done"}))
+                                           /\ (k \in Evictable(pp) => s2.st[cq2[j2].q.r] \in {"wait", "done"}))
       OBVIOUS
-    <2> DEFINE H == LastVictims(p.inst, SubSeq(pipe, 1, idx - 1))
-    <2>1. /\ SumSeq(SubSeq(pipe, 1, idx), AllocN) <= p.free + Cardinality(Elems(H) \cap Evictable(p))
+    <2> DEFINE H == LastVictims(pp.inst, SubSeq(pipe, 1, idx - 1))
+    <2>1. /\ SumSeq(SubSeq(pipe, 1, idx), AllocN) <= pp.free + Cardinality(Elems(H) \cap Evictable(pp))
           /\ (\A j \in 1..(idx - 1) : pipe[j].t = "pin" => \A m \in 0..(pipe[j].n - 1) : KeyAt(pipe[j].r, m) \notin Elems(H))
-          /\ (idx > Len(sq) =>
-                 /\ \A k \in Elems(H) \cap Evictable(p) :
+          /\ (idx > Len(sqq) =>
+                 /\ \A k \in Elems(H) \cap Evictable(pp) :
                        /\ s1.vPin[k] = {}
                        /\ (k \in Elems(s1.vOrd)
-                           \/ \E j2 \in 1..Len(cq) :
-                                 /\ cq[j2].t = "committed"
-                                 /\ cq[j2].q.k = k
-                                 /\ s1.st[cq[j2].q.r] \in {"wait", "done"})
-                 /\ \A j \in 1..Len(cq), k \in p.cached :
-                       AnsDropsKey(cq[j], k) =>
-                          \E j2 \in (j + 1)..Len(cq) :
-                             /\ cq[j2].t = "committed"
-                             /\ cq[j2].q.k = k
-                             /\ (k \in Evictable(p) => s1.st[cq[j2].q.r] \in {"wait", "done"}))
-      BY ONLY <2>0, <1>0, s2.held = s1.held, idx \in 1..Len(sq \o s2.held),
-              (sq \o s2.held)[idx].t = "alloc", FreshAt(s2, h2, (sq \o s2.held)[idx].r)
+                           \/ \E j2 \in 1..Len(cqq) :
+                                 /\ cqq[j2].t = "committed"
+                                 /\ cqq[j2].q.k = k
+                                 /\ s1.st[cqq[j2].q.r] \in {"wait", "done"})
+                 /\ \A j \in 1..Len(cqq), k \in pp.cached :
+                       AnsDropsKey(cqq[j], k) =>
+                          \E j2 \in (j + 1)..Len(cqq) :
+                             /\ cqq[j2].t = "committed"
+                             /\ cqq[j2].q.k = k
+                             /\ (k \in Evictable(pp) => s1.st[cqq[j2].q.r] \in {"wait", "done"}))
+      BY ONLY <2>0, <1>0, s2.held = s1.held, idx \in 1..Len(sqq \o s2.held),
+              (sqq \o s2.held)[idx].t = "alloc", FreshAt(s2, h2, (sqq \o s2.held)[idx].r)
     <2>hH. HIDE DEF H
-    <2>2a. idx > Len(sq) =>
-             \A k \in Elems(H) \cap Evictable(p) :
+    <2>2a. idx > Len(sqq) =>
+             \A k \in Elems(H) \cap Evictable(pp) :
                 /\ s2.vPin[k] = {}
                 /\ (k \in Elems(s2.vOrd)
                     \/ \E j2 \in 1..Len(cq2) :
                           /\ cq2[j2].t = "committed"
                           /\ cq2[j2].q.k = k
                           /\ s2.st[cq2[j2].q.r] \in {"wait", "done"})
-      <3> SUFFICES ASSUME idx > Len(sq), NEW k \in Elems(H) \cap Evictable(p)
+      <3> SUFFICES ASSUME idx > Len(sqq), NEW k \in Elems(H) \cap Evictable(pp)
                    PROVE  s2.vPin[k] = {}
                           /\ (k \in Elems(s2.vOrd)
                               \/ \E j2 \in 1..Len(cq2) :
@@ -3680,69 +3680,69 @@ LEMMA StaleMidTailSimple ==
                                     /\ s2.st[cq2[j2].q.r] \in {"wait", "done"}) OBVIOUS
       <3>1. /\ s1.vPin[k] = {}
             /\ (k \in Elems(s1.vOrd)
-                \/ \E j2 \in 1..Len(cq) :
-                      /\ cq[j2].t = "committed"
-                      /\ cq[j2].q.k = k
-                      /\ s1.st[cq[j2].q.r] \in {"wait", "done"})
-            /\ (\A j \in 1..Len(cq), k0 \in p.cached :
-                   AnsDropsKey(cq[j], k0) =>
-                      \E j2 \in (j + 1)..Len(cq) :
-                         /\ cq[j2].t = "committed"
-                         /\ cq[j2].q.k = k0
-                         /\ (k0 \in Evictable(p) => s1.st[cq[j2].q.r] \in {"wait", "done"}))
-        BY ONLY <2>1, idx > Len(sq), k \in Elems(H) \cap Evictable(p)
+                \/ \E j2 \in 1..Len(cqq) :
+                      /\ cqq[j2].t = "committed"
+                      /\ cqq[j2].q.k = k
+                      /\ s1.st[cqq[j2].q.r] \in {"wait", "done"})
+            /\ (\A j \in 1..Len(cqq), k0 \in pp.cached :
+                   AnsDropsKey(cqq[j], k0) =>
+                      \E j2 \in (j + 1)..Len(cqq) :
+                         /\ cqq[j2].t = "committed"
+                         /\ cqq[j2].q.k = k0
+                         /\ (k0 \in Evictable(pp) => s1.st[cqq[j2].q.r] \in {"wait", "done"}))
+        BY ONLY <2>1, idx > Len(sqq), k \in Elems(H) \cap Evictable(pp)
       <3>2. CASE k \in Elems(s2.vOrd) BY ONLY <3>1, <3>2, s2.vPin = s1.vPin
       <3>3. CASE k \notin Elems(s2.vOrd) /\ k \in Elems(s1.vOrd)
-        <4>1. k \in p.cached /\ k \in Evictable(p) BY ONLY k \in Elems(H) \cap Evictable(p) DEF Evictable
-        <4>2. AnsDropsKey(cq[1], k)
-          BY ONLY <1>0, <3>3, <4>1, \A k0 \in Elems(s1.vOrd) \ Elems(s2.vOrd) : k0 \in p.cached => AnsDropsKey(Head(cq), k0)
-        <4>3. PICK j2 \in 2..Len(cq) :
-                cq[j2].t = "committed" /\ cq[j2].q.k = k /\ s1.st[cq[j2].q.r] \in {"wait", "done"}
+        <4>1. k \in pp.cached /\ k \in Evictable(pp) BY ONLY k \in Elems(H) \cap Evictable(pp) DEF Evictable
+        <4>2. AnsDropsKey(cqq[1], k)
+          BY ONLY <1>0, <3>3, <4>1, \A k0 \in Elems(s1.vOrd) \ Elems(s2.vOrd) : k0 \in pp.cached => AnsDropsKey(Head(cqq), k0)
+        <4>3. PICK j2 \in 2..Len(cqq) :
+                cqq[j2].t = "committed" /\ cqq[j2].q.k = k /\ s1.st[cqq[j2].q.r] \in {"wait", "done"}
           \* <3>1's answers that drop a key, at the head (j = 1) and at `k`.
-          <5>1. 1 \in 1..Len(cq) /\ (1 + 1)..Len(cq) = 2..Len(cq) BY ONLY <1>0
-          <5>2. \E j2 \in (1 + 1)..Len(cq) :
-                   /\ cq[j2].t = "committed"
-                   /\ cq[j2].q.k = k
-                   /\ (k \in Evictable(p) => s1.st[cq[j2].q.r] \in {"wait", "done"})
+          <5>1. 1 \in 1..Len(cqq) /\ (1 + 1)..Len(cqq) = 2..Len(cqq) BY ONLY <1>0
+          <5>2. \E j2 \in (1 + 1)..Len(cqq) :
+                   /\ cqq[j2].t = "committed"
+                   /\ cqq[j2].q.k = k
+                   /\ (k \in Evictable(pp) => s1.st[cqq[j2].q.r] \in {"wait", "done"})
             BY ONLY <3>1, <4>1, <4>2, <5>1
           <5> QED BY ONLY <4>1, <5>1, <5>2
-        <4>4. j2 - 1 \in 1..Len(cq2) /\ cq2[j2 - 1] = cq[j2] BY ONLY <1>0, <4>3
+        <4>4. j2 - 1 \in 1..Len(cq2) /\ cq2[j2 - 1] = cqq[j2] BY ONLY <1>0, <4>3
         <4> QED BY ONLY <3>1, <4>3, <4>4, s2.vPin = s1.vPin, s2.st = s1.st
       <3>4. CASE k \notin Elems(s1.vOrd)
-        <4>1. PICK j2 \in 1..Len(cq) :
-                cq[j2].t = "committed" /\ cq[j2].q.k = k /\ s1.st[cq[j2].q.r] \in {"wait", "done"}
+        <4>1. PICK j2 \in 1..Len(cqq) :
+                cqq[j2].t = "committed" /\ cqq[j2].q.k = k /\ s1.st[cqq[j2].q.r] \in {"wait", "done"}
           BY ONLY <3>1, <3>4
-        <4>2. j2 >= 2 /\ j2 - 1 \in 1..Len(cq2) /\ cq2[j2 - 1] = cq[j2]
-          BY ONLY <1>0, <4>1, Head(cq).t # "committed"
+        <4>2. j2 >= 2 /\ j2 - 1 \in 1..Len(cq2) /\ cq2[j2 - 1] = cqq[j2]
+          BY ONLY <1>0, <4>1, Head(cqq).t # "committed"
         <4> QED BY ONLY <3>1, <4>1, <4>2, s2.vPin = s1.vPin, s2.st = s1.st
       <3> QED BY ONLY <3>2, <3>3, <3>4
-    <2>2b. idx > Len(sq) =>
-             \A j \in 1..Len(cq2), k \in p.cached :
+    <2>2b. idx > Len(sqq) =>
+             \A j \in 1..Len(cq2), k \in pp.cached :
                 AnsDropsKey(cq2[j], k) =>
                    \E j2 \in (j + 1)..Len(cq2) :
                       /\ cq2[j2].t = "committed"
                       /\ cq2[j2].q.k = k
-                      /\ (k \in Evictable(p) => s2.st[cq2[j2].q.r] \in {"wait", "done"})
-      <3> SUFFICES ASSUME idx > Len(sq), NEW j \in 1..Len(cq2), NEW k \in p.cached,
+                      /\ (k \in Evictable(pp) => s2.st[cq2[j2].q.r] \in {"wait", "done"})
+      <3> SUFFICES ASSUME idx > Len(sqq), NEW j \in 1..Len(cq2), NEW k \in pp.cached,
                           AnsDropsKey(cq2[j], k)
                    PROVE  \E j2 \in (j + 1)..Len(cq2) :
                              /\ cq2[j2].t = "committed"
                              /\ cq2[j2].q.k = k
-                             /\ (k \in Evictable(p) => s2.st[cq2[j2].q.r] \in {"wait", "done"}) OBVIOUS
-      <3>1. j + 1 \in 1..Len(cq) /\ cq[j + 1] = cq2[j] BY ONLY <1>0, j \in 1..Len(cq2)
-      <3>2. PICK j2 \in (j + 2)..Len(cq) :
-              /\ cq[j2].t = "committed" /\ cq[j2].q.k = k
-              /\ (k \in Evictable(p) => s1.st[cq[j2].q.r] \in {"wait", "done"})
-        BY ONLY <2>1, <3>1, idx > Len(sq), k \in p.cached, AnsDropsKey(cq2[j], k)
-      <3>3. j2 - 1 \in (j + 1)..Len(cq2) /\ cq2[j2 - 1] = cq[j2] BY ONLY <1>0, <3>2
+                             /\ (k \in Evictable(pp) => s2.st[cq2[j2].q.r] \in {"wait", "done"}) OBVIOUS
+      <3>1. j + 1 \in 1..Len(cqq) /\ cqq[j + 1] = cq2[j] BY ONLY <1>0, j \in 1..Len(cq2)
+      <3>2. PICK j2 \in (j + 2)..Len(cqq) :
+              /\ cqq[j2].t = "committed" /\ cqq[j2].q.k = k
+              /\ (k \in Evictable(pp) => s1.st[cqq[j2].q.r] \in {"wait", "done"})
+        BY ONLY <2>1, <3>1, idx > Len(sqq), k \in pp.cached, AnsDropsKey(cq2[j], k)
+      <3>3. j2 - 1 \in (j + 1)..Len(cq2) /\ cq2[j2 - 1] = cqq[j2] BY ONLY <1>0, <3>2
       <3> QED BY ONLY <3>2, <3>3, s2.st = s1.st
-    <2>2c. /\ SumSeq(SubSeq(sq \o s2.held, 1, idx), AllocN) <= p.free + Cardinality(Elems(H) \cap Evictable(p))
-           /\ (\A j \in 1..(idx - 1) : (sq \o s2.held)[j].t = "pin" => \A m \in 0..((sq \o s2.held)[j].n - 1) : KeyAt((sq \o s2.held)[j].r, m) \notin Elems(H))
-      <3>0. /\ SumSeq(SubSeq(pipe, 1, idx), AllocN) <= p.free + Cardinality(Elems(H) \cap Evictable(p))
+    <2>2c. /\ SumSeq(SubSeq(sqq \o s2.held, 1, idx), AllocN) <= pp.free + Cardinality(Elems(H) \cap Evictable(pp))
+           /\ (\A j \in 1..(idx - 1) : (sqq \o s2.held)[j].t = "pin" => \A m \in 0..((sqq \o s2.held)[j].n - 1) : KeyAt((sqq \o s2.held)[j].r, m) \notin Elems(H))
+      <3>0. /\ SumSeq(SubSeq(pipe, 1, idx), AllocN) <= pp.free + Cardinality(Elems(H) \cap Evictable(pp))
             /\ (\A j \in 1..(idx - 1) : pipe[j].t = "pin" => \A m \in 0..(pipe[j].n - 1) : KeyAt(pipe[j].r, m) \notin Elems(H))
         BY ONLY <2>1, Zenon
       <3> QED BY ONLY <3>0, s2.held = s1.held
-    <2>2d. H = LastVictims(p.inst, SubSeq(sq \o s2.held, 1, idx - 1))
+    <2>2d. H = LastVictims(pp.inst, SubSeq(sqq \o s2.held, 1, idx - 1))
       BY ONLY s2.held = s1.held DEF H
     <2> QED BY ONLY <2>2a, <2>2b, <2>2c, <2>2d, Zenon
   <1> QED BY ONLY <1>1, <1>2, <1>3, Zenon DEF StaleMidAt
@@ -4266,79 +4266,79 @@ LEMMA ApplyAnswerPres ==
             BY ONLY <5>1, Zenon DEF ReqAdmInv
           <5>2. AllocAnsPos(cqq2, r0) \cup Positions(q.at, q.n) = AllocAnsPos(cqq, r0)
                 /\ AllocAnsPos(cqq2, r0) \cap Positions(q.at, q.n) = {}
-            <6>1. \A x : x \in (AllocAnsPos(cqq2, r0) \cup Positions(q.at, q.n)) <=> x \in AllocAnsPos(cqq, r0)
-              <7> SUFFICES ASSUME NEW x PROVE x \in (AllocAnsPos(cqq2, r0) \cup Positions(q.at, q.n)) <=> x \in AllocAnsPos(cqq, r0) OBVIOUS
-              <7>1. x \in (AllocAnsPos(cqq2, r0) \cup Positions(q.at, q.n)) => x \in AllocAnsPos(cqq, r0)
-                <8>1. CASE x \in Positions(q.at, q.n) BY ONLY <1>a, <1>1, <8>1 DEF AllocAnsPos
-                <8>2. CASE x \in AllocAnsPos(cqq2, r0)
-                  <9>1. PICK i \in 1..Len(cqq2) : cqq2[i].t = "allocated" /\ cqq2[i].q.r = r0 /\ x \in Positions(cqq2[i].q.at, cqq2[i].q.n)
+            <6>1. \A x1 : x1 \in (AllocAnsPos(cqq2, r0) \cup Positions(q.at, q.n)) <=> x1 \in AllocAnsPos(cqq, r0)
+              <7> SUFFICES ASSUME NEW x1 PROVE x1 \in (AllocAnsPos(cqq2, r0) \cup Positions(q.at, q.n)) <=> x1 \in AllocAnsPos(cqq, r0) OBVIOUS
+              <7>1. x1 \in (AllocAnsPos(cqq2, r0) \cup Positions(q.at, q.n)) => x1 \in AllocAnsPos(cqq, r0)
+                <8>1. CASE x1 \in Positions(q.at, q.n) BY ONLY <1>a, <1>1, <8>1 DEF AllocAnsPos
+                <8>2. CASE x1 \in AllocAnsPos(cqq2, r0)
+                  <9>1. PICK i \in 1..Len(cqq2) : cqq2[i].t = "allocated" /\ cqq2[i].q.r = r0 /\ x1 \in Positions(cqq2[i].q.at, cqq2[i].q.n)
                     BY ONLY <8>2 DEF AllocAnsPos
                   <9>2. i + 1 \in 1..Len(cqq) /\ cqq[i + 1] = cqq2[i] BY ONLY <1>a, <9>1
                   <9> QED BY ONLY <9>1, <9>2 DEF AllocAnsPos
                 <8> QED BY ONLY <8>1, <8>2
-              <7>2. x \in AllocAnsPos(cqq, r0) => x \in (AllocAnsPos(cqq2, r0) \cup Positions(q.at, q.n))
-                <8> SUFFICES ASSUME x \in AllocAnsPos(cqq, r0) PROVE x \in (AllocAnsPos(cqq2, r0) \cup Positions(q.at, q.n)) OBVIOUS
-                <8>1. PICK i \in 1..Len(cqq) : cqq[i].t = "allocated" /\ cqq[i].q.r = r0 /\ x \in Positions(cqq[i].q.at, cqq[i].q.n)
-                  BY ONLY x \in AllocAnsPos(cqq, r0) DEF AllocAnsPos
+              <7>2. x1 \in AllocAnsPos(cqq, r0) => x1 \in (AllocAnsPos(cqq2, r0) \cup Positions(q.at, q.n))
+                <8> SUFFICES ASSUME x1 \in AllocAnsPos(cqq, r0) PROVE x1 \in (AllocAnsPos(cqq2, r0) \cup Positions(q.at, q.n)) OBVIOUS
+                <8>1. PICK i \in 1..Len(cqq) : cqq[i].t = "allocated" /\ cqq[i].q.r = r0 /\ x1 \in Positions(cqq[i].q.at, cqq[i].q.n)
+                  BY ONLY x1 \in AllocAnsPos(cqq, r0) DEF AllocAnsPos
                 <8>2. CASE i = 1 BY ONLY <1>a, <8>1, <8>2
                 <8>3. CASE i > 1
                   <9>1. i - 1 \in 1..Len(cqq2) /\ cqq2[i - 1] = cqq[i] BY ONLY <1>a, <8>1, <8>3
                   <9> QED BY ONLY <8>1, <9>1 DEF AllocAnsPos
                 <8> QED BY ONLY <1>a, <8>1, <8>2, <8>3
               <7> QED BY ONLY <7>1, <7>2
-            <6>2. \A x : ~(x \in AllocAnsPos(cqq2, r0) /\ x \in Positions(q.at, q.n))
-              <7> SUFFICES ASSUME NEW x, x \in AllocAnsPos(cqq2, r0), x \in Positions(q.at, q.n) PROVE FALSE OBVIOUS
-              <7>1. PICK i \in 1..Len(cqq2) : cqq2[i].t = "allocated" /\ cqq2[i].q.r = r0 /\ x \in Positions(cqq2[i].q.at, cqq2[i].q.n)
-                BY ONLY x \in AllocAnsPos(cqq2, r0) DEF AllocAnsPos
+            <6>2. \A x1 : ~(x1 \in AllocAnsPos(cqq2, r0) /\ x1 \in Positions(q.at, q.n))
+              <7> SUFFICES ASSUME NEW x1, x1 \in AllocAnsPos(cqq2, r0), x1 \in Positions(q.at, q.n) PROVE FALSE OBVIOUS
+              <7>1. PICK i \in 1..Len(cqq2) : cqq2[i].t = "allocated" /\ cqq2[i].q.r = r0 /\ x1 \in Positions(cqq2[i].q.at, cqq2[i].q.n)
+                BY ONLY x1 \in AllocAnsPos(cqq2, r0) DEF AllocAnsPos
               <7>2. i + 1 \in 2..Len(cqq) /\ cqq[i + 1] = cqq2[i] /\ 1 \in 1..Len(cqq) /\ cqq[1] = c BY ONLY <1>a, <7>1
               <7>3. Positions(cqq[1].q.at, cqq[1].q.n) \cap Positions(cqq[i + 1].q.at, cqq[i + 1].q.n) = {}
                 BY ONLY <1>1, <5>1b, <7>1, <7>2
-              <7> QED BY ONLY <7>1, <7>2, <7>3, x \in Positions(q.at, q.n)
+              <7> QED BY ONLY <7>1, <7>2, <7>3, x1 \in Positions(q.at, q.n)
             <6> QED BY ONLY <6>1, <6>2, Zenon
           <5>3. PinAnsPos(cqq2, r0) = PinAnsPos(cqq, r0) /\ PinAnsFullPos(cqq2, r0) = PinAnsFullPos(cqq, r0)
                 /\ FullAnsPos(cqq2, r0) = FullAnsPos(cqq, r0)
-            <6>1. \A x : x \in PinAnsPos(cqq2, r0) <=> x \in PinAnsPos(cqq, r0)
-              <7> SUFFICES ASSUME NEW x PROVE x \in PinAnsPos(cqq2, r0) <=> x \in PinAnsPos(cqq, r0) OBVIOUS
-              <7>1. x \in PinAnsPos(cqq2, r0) => x \in PinAnsPos(cqq, r0)
-                <8> SUFFICES ASSUME x \in PinAnsPos(cqq2, r0) PROVE x \in PinAnsPos(cqq, r0) OBVIOUS
-                <8>1. PICK i \in 1..Len(cqq2) : cqq2[i].t = "pinned" /\ cqq2[i].q.r = r0 /\ x \in Positions(0, cqq2[i].m)
-                  BY ONLY x \in PinAnsPos(cqq2, r0) DEF PinAnsPos
+            <6>1. \A x1 : x1 \in PinAnsPos(cqq2, r0) <=> x1 \in PinAnsPos(cqq, r0)
+              <7> SUFFICES ASSUME NEW x1 PROVE x1 \in PinAnsPos(cqq2, r0) <=> x1 \in PinAnsPos(cqq, r0) OBVIOUS
+              <7>1. x1 \in PinAnsPos(cqq2, r0) => x1 \in PinAnsPos(cqq, r0)
+                <8> SUFFICES ASSUME x1 \in PinAnsPos(cqq2, r0) PROVE x1 \in PinAnsPos(cqq, r0) OBVIOUS
+                <8>1. PICK i \in 1..Len(cqq2) : cqq2[i].t = "pinned" /\ cqq2[i].q.r = r0 /\ x1 \in Positions(0, cqq2[i].m)
+                  BY ONLY x1 \in PinAnsPos(cqq2, r0) DEF PinAnsPos
                 <8>2. i + 1 \in 1..Len(cqq) /\ cqq[i + 1] = cqq2[i] BY ONLY <1>a, <8>1
                 <8> QED BY ONLY <8>1, <8>2 DEF PinAnsPos
-              <7>2. x \in PinAnsPos(cqq, r0) => x \in PinAnsPos(cqq2, r0)
-                <8> SUFFICES ASSUME x \in PinAnsPos(cqq, r0) PROVE x \in PinAnsPos(cqq2, r0) OBVIOUS
-                <8>1. PICK i \in 1..Len(cqq) : cqq[i].t = "pinned" /\ cqq[i].q.r = r0 /\ x \in Positions(0, cqq[i].m)
-                  BY ONLY x \in PinAnsPos(cqq, r0) DEF PinAnsPos
+              <7>2. x1 \in PinAnsPos(cqq, r0) => x1 \in PinAnsPos(cqq2, r0)
+                <8> SUFFICES ASSUME x1 \in PinAnsPos(cqq, r0) PROVE x1 \in PinAnsPos(cqq2, r0) OBVIOUS
+                <8>1. PICK i \in 1..Len(cqq) : cqq[i].t = "pinned" /\ cqq[i].q.r = r0 /\ x1 \in Positions(0, cqq[i].m)
+                  BY ONLY x1 \in PinAnsPos(cqq, r0) DEF PinAnsPos
                 <8>2. i # 1 /\ i - 1 \in 1..Len(cqq2) /\ cqq2[i - 1] = cqq[i] BY ONLY <1>a, <1>1, <8>1
                 <8> QED BY ONLY <8>1, <8>2 DEF PinAnsPos
               <7> QED BY ONLY <7>1, <7>2
-            <6>2. \A x : x \in PinAnsFullPos(cqq2, r0) <=> x \in PinAnsFullPos(cqq, r0)
-              <7> SUFFICES ASSUME NEW x PROVE x \in PinAnsFullPos(cqq2, r0) <=> x \in PinAnsFullPos(cqq, r0) OBVIOUS
-              <7>1. x \in PinAnsFullPos(cqq2, r0) => x \in PinAnsFullPos(cqq, r0)
-                <8> SUFFICES ASSUME x \in PinAnsFullPos(cqq2, r0) PROVE x \in PinAnsFullPos(cqq, r0) OBVIOUS
-                <8>1. PICK i \in 1..Len(cqq2) : cqq2[i].t = "pinned" /\ cqq2[i].q.r = r0 /\ x \in Positions(0, cqq2[i].q.n)
-                  BY ONLY x \in PinAnsFullPos(cqq2, r0) DEF PinAnsFullPos
+            <6>2. \A x1 : x1 \in PinAnsFullPos(cqq2, r0) <=> x1 \in PinAnsFullPos(cqq, r0)
+              <7> SUFFICES ASSUME NEW x1 PROVE x1 \in PinAnsFullPos(cqq2, r0) <=> x1 \in PinAnsFullPos(cqq, r0) OBVIOUS
+              <7>1. x1 \in PinAnsFullPos(cqq2, r0) => x1 \in PinAnsFullPos(cqq, r0)
+                <8> SUFFICES ASSUME x1 \in PinAnsFullPos(cqq2, r0) PROVE x1 \in PinAnsFullPos(cqq, r0) OBVIOUS
+                <8>1. PICK i \in 1..Len(cqq2) : cqq2[i].t = "pinned" /\ cqq2[i].q.r = r0 /\ x1 \in Positions(0, cqq2[i].q.n)
+                  BY ONLY x1 \in PinAnsFullPos(cqq2, r0) DEF PinAnsFullPos
                 <8>2. i + 1 \in 1..Len(cqq) /\ cqq[i + 1] = cqq2[i] BY ONLY <1>a, <8>1
                 <8> QED BY ONLY <8>1, <8>2 DEF PinAnsFullPos
-              <7>2. x \in PinAnsFullPos(cqq, r0) => x \in PinAnsFullPos(cqq2, r0)
-                <8> SUFFICES ASSUME x \in PinAnsFullPos(cqq, r0) PROVE x \in PinAnsFullPos(cqq2, r0) OBVIOUS
-                <8>1. PICK i \in 1..Len(cqq) : cqq[i].t = "pinned" /\ cqq[i].q.r = r0 /\ x \in Positions(0, cqq[i].q.n)
-                  BY ONLY x \in PinAnsFullPos(cqq, r0) DEF PinAnsFullPos
+              <7>2. x1 \in PinAnsFullPos(cqq, r0) => x1 \in PinAnsFullPos(cqq2, r0)
+                <8> SUFFICES ASSUME x1 \in PinAnsFullPos(cqq, r0) PROVE x1 \in PinAnsFullPos(cqq2, r0) OBVIOUS
+                <8>1. PICK i \in 1..Len(cqq) : cqq[i].t = "pinned" /\ cqq[i].q.r = r0 /\ x1 \in Positions(0, cqq[i].q.n)
+                  BY ONLY x1 \in PinAnsFullPos(cqq, r0) DEF PinAnsFullPos
                 <8>2. i # 1 /\ i - 1 \in 1..Len(cqq2) /\ cqq2[i - 1] = cqq[i] BY ONLY <1>a, <1>1, <8>1
                 <8> QED BY ONLY <8>1, <8>2 DEF PinAnsFullPos
               <7> QED BY ONLY <7>1, <7>2
-            <6>3. \A x : x \in FullAnsPos(cqq2, r0) <=> x \in FullAnsPos(cqq, r0)
-              <7> SUFFICES ASSUME NEW x PROVE x \in FullAnsPos(cqq2, r0) <=> x \in FullAnsPos(cqq, r0) OBVIOUS
-              <7>1. x \in FullAnsPos(cqq2, r0) => x \in FullAnsPos(cqq, r0)
-                <8> SUFFICES ASSUME x \in FullAnsPos(cqq2, r0) PROVE x \in FullAnsPos(cqq, r0) OBVIOUS
-                <8>1. PICK i \in 1..Len(cqq2) : cqq2[i].t = "full" /\ cqq2[i].q.r = r0 /\ x \in Positions(cqq2[i].q.at, cqq2[i].q.n)
-                  BY ONLY x \in FullAnsPos(cqq2, r0) DEF FullAnsPos
+            <6>3. \A x1 : x1 \in FullAnsPos(cqq2, r0) <=> x1 \in FullAnsPos(cqq, r0)
+              <7> SUFFICES ASSUME NEW x1 PROVE x1 \in FullAnsPos(cqq2, r0) <=> x1 \in FullAnsPos(cqq, r0) OBVIOUS
+              <7>1. x1 \in FullAnsPos(cqq2, r0) => x1 \in FullAnsPos(cqq, r0)
+                <8> SUFFICES ASSUME x1 \in FullAnsPos(cqq2, r0) PROVE x1 \in FullAnsPos(cqq, r0) OBVIOUS
+                <8>1. PICK i \in 1..Len(cqq2) : cqq2[i].t = "full" /\ cqq2[i].q.r = r0 /\ x1 \in Positions(cqq2[i].q.at, cqq2[i].q.n)
+                  BY ONLY x1 \in FullAnsPos(cqq2, r0) DEF FullAnsPos
                 <8>2. i + 1 \in 1..Len(cqq) /\ cqq[i + 1] = cqq2[i] BY ONLY <1>a, <8>1
                 <8> QED BY ONLY <8>1, <8>2 DEF FullAnsPos
-              <7>2. x \in FullAnsPos(cqq, r0) => x \in FullAnsPos(cqq2, r0)
-                <8> SUFFICES ASSUME x \in FullAnsPos(cqq, r0) PROVE x \in FullAnsPos(cqq2, r0) OBVIOUS
-                <8>1. PICK i \in 1..Len(cqq) : cqq[i].t = "full" /\ cqq[i].q.r = r0 /\ x \in Positions(cqq[i].q.at, cqq[i].q.n)
-                  BY ONLY x \in FullAnsPos(cqq, r0) DEF FullAnsPos
+              <7>2. x1 \in FullAnsPos(cqq, r0) => x1 \in FullAnsPos(cqq2, r0)
+                <8> SUFFICES ASSUME x1 \in FullAnsPos(cqq, r0) PROVE x1 \in FullAnsPos(cqq2, r0) OBVIOUS
+                <8>1. PICK i \in 1..Len(cqq) : cqq[i].t = "full" /\ cqq[i].q.r = r0 /\ x1 \in Positions(cqq[i].q.at, cqq[i].q.n)
+                  BY ONLY x1 \in FullAnsPos(cqq, r0) DEF FullAnsPos
                 <8>2. i # 1 /\ i - 1 \in 1..Len(cqq2) /\ cqq2[i - 1] = cqq[i] BY ONLY <1>a, <1>1, <8>1
                 <8> QED BY ONLY <8>1, <8>2 DEF FullAnsPos
               <7> QED BY ONLY <7>1, <7>2
@@ -4526,15 +4526,15 @@ LEMMA ApplyAnswerPres ==
             <6>1. ss.know[r0] = 0..(End(ss, r0) - 1) /\ End(ss, r0) \in 0..MaxT
               BY ONLY <1>0, <2>1, <5>1, EndProp DEF ReqRunInv, SchedTypeInvAt, SchedPosType
             <6>2. s2.know[r0] = 0..(ss.asked[r0] - 1)
-              <7>1. \A x : x \in s2.know[r0] <=> x \in 0..(ss.asked[r0] - 1)
+              <7>1. \A x1 : x1 \in s2.know[r0] <=> x1 \in 0..(ss.asked[r0] - 1)
                 BY ONLY <6>0, <4>pt, <5>2, <6>1 DEF Positions
               <7> QED BY ONLY <7>1, Zenon
             <6> QED BY ONLY <2>1, <6>0, <6>2, EndPrefix
           <5>4. AllocAnsPos(cqq2, r0) = {}
-            <6>1. \A x : x \in AllocAnsPos(cqq2, r0) <=> FALSE
-              <7> SUFFICES ASSUME NEW x, x \in AllocAnsPos(cqq2, r0) PROVE FALSE OBVIOUS
+            <6>1. \A x1 : x1 \in AllocAnsPos(cqq2, r0) <=> FALSE
+              <7> SUFFICES ASSUME NEW x1, x1 \in AllocAnsPos(cqq2, r0) PROVE FALSE OBVIOUS
               <7>1. PICK i \in 1..Len(cqq2) : cqq2[i].t = "allocated" /\ cqq2[i].q.r = r0
-                BY ONLY x \in AllocAnsPos(cqq2, r0) DEF AllocAnsPos
+                BY ONLY x1 \in AllocAnsPos(cqq2, r0) DEF AllocAnsPos
               <7>2. cqq2[i] \in Elems(cqq2) BY ONLY <7>1 DEF Elems
               <7> QED BY ONLY <5>2, <7>1, <7>2
             <6> QED BY ONLY <6>1, Zenon
@@ -5134,16 +5134,16 @@ LEMMA ApplyAnswerPres ==
               /\ ~\E qq \in Elems(sqq \o sf0.held) : qq.t = "pin" /\ qq.r = r0
               /\ ~\E a \in Elems(cqq) : a.t = "pinned" /\ a.q.r = r0
           BY ONLY <2>1, <3>1, <3>sf0a, <3>sf0e DEF pipe
-        <4>2. LET res == HandDetach([Forget(sf0, r0) EXCEPT !.st[r0] = "wait"], xx, r0)
-              IN  /\ SchedMidInvAt(res[1], pp, res[2], sqq, cqq, hf)
-                  /\ res[1].avail = sf0.avail /\ res[1].seen = sf0.seen /\ res[1].stale = sf0.stale
-                  /\ res[1].wA = sf0.wA /\ res[1].wE = sf0.wE /\ res[1].wH = sf0.wH
-                  /\ res[1].stores = sf0.stores /\ res[1].refused = sf0.refused
-                  /\ res[1].sched = sf0.sched /\ res[1].held = sf0.held /\ res[1].out = sf0.out
-                  /\ res[1].vLive = sf0.vLive /\ res[1].vInst = sf0.vInst
-                  /\ Elems(sf0.vOrd) \subseteq Elems(res[1].vOrd)
-                  /\ res[2].batch = xx.batch /\ res[2].finished = xx.finished
-                  /\ res[2].done = xx.done /\ res[2].launched = xx.launched
+        <4>2. LET detached == HandDetach([Forget(sf0, r0) EXCEPT !.st[r0] = "wait"], xx, r0)
+              IN  /\ SchedMidInvAt(detached[1], pp, detached[2], sqq, cqq, hf)
+                  /\ detached[1].avail = sf0.avail /\ detached[1].seen = sf0.seen /\ detached[1].stale = sf0.stale
+                  /\ detached[1].wA = sf0.wA /\ detached[1].wE = sf0.wE /\ detached[1].wH = sf0.wH
+                  /\ detached[1].stores = sf0.stores /\ detached[1].refused = sf0.refused
+                  /\ detached[1].sched = sf0.sched /\ detached[1].held = sf0.held /\ detached[1].out = sf0.out
+                  /\ detached[1].vLive = sf0.vLive /\ detached[1].vInst = sf0.vInst
+                  /\ Elems(sf0.vOrd) \subseteq Elems(detached[1].vOrd)
+                  /\ detached[2].batch = xx.batch /\ detached[2].finished = xx.finished
+                  /\ detached[2].done = xx.done /\ detached[2].launched = xx.launched
           BY ONLY <3>mid0, <4>1, ForgetDetachPres
         <4> QED BY ONLY <4>2, <3>sf0e, Zenon DEF fd0
       <3>eq. /\ fd[2] = fd0[2]
@@ -5443,16 +5443,16 @@ LEMMA ApplyAnswerPres ==
                  /\ (\A r \in Req : r # r0 => s1.asked[r] = ss.asked[r] /\ ~HasReq(q, r))
             BY ONLY <1>0, <2>1, <3>s1a, <4>1 DEF SchedTypeInvAt, SchedPosType, HasReq, AllocReqs
           <5>3. AllocAnsPos(cqq2, r0) = {} /\ AllocAnsPos(cqq, r0) = {}
-            <6>1. \A x : x \in AllocAnsPos(cqq2, r0) <=> FALSE
-              <7> SUFFICES ASSUME NEW x, x \in AllocAnsPos(cqq2, r0) PROVE FALSE OBVIOUS
+            <6>1. \A x1 : x1 \in AllocAnsPos(cqq2, r0) <=> FALSE
+              <7> SUFFICES ASSUME NEW x1, x1 \in AllocAnsPos(cqq2, r0) PROVE FALSE OBVIOUS
               <7>1. PICK i \in 1..Len(cqq2) : cqq2[i].t = "allocated" /\ cqq2[i].q.r = r0
-                BY ONLY x \in AllocAnsPos(cqq2, r0) DEF AllocAnsPos
+                BY ONLY x1 \in AllocAnsPos(cqq2, r0) DEF AllocAnsPos
               <7>2. cqq2[i] \in Elems(cqq2) BY ONLY <7>1 DEF Elems
               <7> QED BY ONLY <3>2, <7>1, <7>2
-            <6>2. \A x : x \in AllocAnsPos(cqq, r0) <=> FALSE
-              <7> SUFFICES ASSUME NEW x, x \in AllocAnsPos(cqq, r0) PROVE FALSE OBVIOUS
+            <6>2. \A x1 : x1 \in AllocAnsPos(cqq, r0) <=> FALSE
+              <7> SUFFICES ASSUME NEW x1, x1 \in AllocAnsPos(cqq, r0) PROVE FALSE OBVIOUS
               <7>1. PICK i \in 1..Len(cqq) : cqq[i].t = "allocated" /\ cqq[i].q.r = r0
-                BY ONLY x \in AllocAnsPos(cqq, r0) DEF AllocAnsPos
+                BY ONLY x1 \in AllocAnsPos(cqq, r0) DEF AllocAnsPos
               <7>2. i # 1 /\ i - 1 \in 1..Len(cqq2) /\ cqq2[i - 1] = cqq[i] /\ cqq2[i - 1] \in Elems(cqq2)
                 BY ONLY <1>a, <1>2, <7>1 DEF Elems
               <7> QED BY ONLY <3>2, <7>1, <7>2
@@ -6009,58 +6009,58 @@ LEMMA ApplyAnswerPres ==
                 /\ AllocAnsPos(cqq2, r0) = AllocAnsPos(cqq, r0) /\ FullAnsPos(cqq2, r0) = FullAnsPos(cqq, r0)
             <6>1. ~\E i \in 1..Len(cqq2) : cqq2[i].t = "pinned" /\ cqq2[i].q.r = r0
               BY ONLY <1>a, <1>3, <5>1a
-            <6>2. (\A x : x \in PinAnsPos(cqq2, r0) <=> FALSE)
-                  /\ (\A x : x \in PinAnsFullPos(cqq2, r0) <=> FALSE)
+            <6>2. (\A x1 : x1 \in PinAnsPos(cqq2, r0) <=> FALSE)
+                  /\ (\A x1 : x1 \in PinAnsFullPos(cqq2, r0) <=> FALSE)
               BY ONLY <6>1 DEF PinAnsPos, PinAnsFullPos
-            <6>3. \A x : x \in PinAnsPos(cqq, r0) <=> x \in Positions(0, c.m)
-              <7> SUFFICES ASSUME NEW x PROVE x \in PinAnsPos(cqq, r0) <=> x \in Positions(0, c.m) OBVIOUS
-              <7>1. x \in PinAnsPos(cqq, r0) => x \in Positions(0, c.m)
-                <8> SUFFICES ASSUME x \in PinAnsPos(cqq, r0) PROVE x \in Positions(0, c.m) OBVIOUS
-                <8>1. PICK i \in 1..Len(cqq) : cqq[i].t = "pinned" /\ cqq[i].q.r = r0 /\ x \in Positions(0, cqq[i].m)
-                  BY ONLY x \in PinAnsPos(cqq, r0) DEF PinAnsPos
+            <6>3. \A x1 : x1 \in PinAnsPos(cqq, r0) <=> x1 \in Positions(0, c.m)
+              <7> SUFFICES ASSUME NEW x1 PROVE x1 \in PinAnsPos(cqq, r0) <=> x1 \in Positions(0, c.m) OBVIOUS
+              <7>1. x1 \in PinAnsPos(cqq, r0) => x1 \in Positions(0, c.m)
+                <8> SUFFICES ASSUME x1 \in PinAnsPos(cqq, r0) PROVE x1 \in Positions(0, c.m) OBVIOUS
+                <8>1. PICK i \in 1..Len(cqq) : cqq[i].t = "pinned" /\ cqq[i].q.r = r0 /\ x1 \in Positions(0, cqq[i].m)
+                  BY ONLY x1 \in PinAnsPos(cqq, r0) DEF PinAnsPos
                 <8>2. i = 1 BY ONLY <1>a, <6>1, <8>1
                 <8> QED BY ONLY <1>a, <8>1, <8>2
-              <7>2. x \in Positions(0, c.m) => x \in PinAnsPos(cqq, r0)
+              <7>2. x1 \in Positions(0, c.m) => x1 \in PinAnsPos(cqq, r0)
                 BY ONLY <1>a, <1>3 DEF PinAnsPos
               <7> QED BY ONLY <7>1, <7>2
-            <6>4. \A x : x \in PinAnsFullPos(cqq, r0) <=> x \in Positions(0, q.n)
-              <7> SUFFICES ASSUME NEW x PROVE x \in PinAnsFullPos(cqq, r0) <=> x \in Positions(0, q.n) OBVIOUS
-              <7>1. x \in PinAnsFullPos(cqq, r0) => x \in Positions(0, q.n)
-                <8> SUFFICES ASSUME x \in PinAnsFullPos(cqq, r0) PROVE x \in Positions(0, q.n) OBVIOUS
-                <8>1. PICK i \in 1..Len(cqq) : cqq[i].t = "pinned" /\ cqq[i].q.r = r0 /\ x \in Positions(0, cqq[i].q.n)
-                  BY ONLY x \in PinAnsFullPos(cqq, r0) DEF PinAnsFullPos
+            <6>4. \A x1 : x1 \in PinAnsFullPos(cqq, r0) <=> x1 \in Positions(0, q.n)
+              <7> SUFFICES ASSUME NEW x1 PROVE x1 \in PinAnsFullPos(cqq, r0) <=> x1 \in Positions(0, q.n) OBVIOUS
+              <7>1. x1 \in PinAnsFullPos(cqq, r0) => x1 \in Positions(0, q.n)
+                <8> SUFFICES ASSUME x1 \in PinAnsFullPos(cqq, r0) PROVE x1 \in Positions(0, q.n) OBVIOUS
+                <8>1. PICK i \in 1..Len(cqq) : cqq[i].t = "pinned" /\ cqq[i].q.r = r0 /\ x1 \in Positions(0, cqq[i].q.n)
+                  BY ONLY x1 \in PinAnsFullPos(cqq, r0) DEF PinAnsFullPos
                 <8>2. i = 1 BY ONLY <1>a, <6>1, <8>1
                 <8> QED BY ONLY <1>a, <8>1, <8>2
-              <7>2. x \in Positions(0, q.n) => x \in PinAnsFullPos(cqq, r0)
+              <7>2. x1 \in Positions(0, q.n) => x1 \in PinAnsFullPos(cqq, r0)
                 BY ONLY <1>a, <1>3 DEF PinAnsFullPos
               <7> QED BY ONLY <7>1, <7>2
-            <6>5. \A x : x \in AllocAnsPos(cqq2, r0) <=> x \in AllocAnsPos(cqq, r0)
-              <7> SUFFICES ASSUME NEW x PROVE x \in AllocAnsPos(cqq2, r0) <=> x \in AllocAnsPos(cqq, r0) OBVIOUS
-              <7>1. x \in AllocAnsPos(cqq2, r0) => x \in AllocAnsPos(cqq, r0)
-                <8> SUFFICES ASSUME x \in AllocAnsPos(cqq2, r0) PROVE x \in AllocAnsPos(cqq, r0) OBVIOUS
-                <8>1. PICK i \in 1..Len(cqq2) : cqq2[i].t = "allocated" /\ cqq2[i].q.r = r0 /\ x \in Positions(cqq2[i].q.at, cqq2[i].q.n)
-                  BY ONLY x \in AllocAnsPos(cqq2, r0) DEF AllocAnsPos
+            <6>5. \A x1 : x1 \in AllocAnsPos(cqq2, r0) <=> x1 \in AllocAnsPos(cqq, r0)
+              <7> SUFFICES ASSUME NEW x1 PROVE x1 \in AllocAnsPos(cqq2, r0) <=> x1 \in AllocAnsPos(cqq, r0) OBVIOUS
+              <7>1. x1 \in AllocAnsPos(cqq2, r0) => x1 \in AllocAnsPos(cqq, r0)
+                <8> SUFFICES ASSUME x1 \in AllocAnsPos(cqq2, r0) PROVE x1 \in AllocAnsPos(cqq, r0) OBVIOUS
+                <8>1. PICK i \in 1..Len(cqq2) : cqq2[i].t = "allocated" /\ cqq2[i].q.r = r0 /\ x1 \in Positions(cqq2[i].q.at, cqq2[i].q.n)
+                  BY ONLY x1 \in AllocAnsPos(cqq2, r0) DEF AllocAnsPos
                 <8>2. i + 1 \in 1..Len(cqq) /\ cqq[i + 1] = cqq2[i] BY ONLY <1>a, <8>1
                 <8> QED BY ONLY <8>1, <8>2 DEF AllocAnsPos
-              <7>2. x \in AllocAnsPos(cqq, r0) => x \in AllocAnsPos(cqq2, r0)
-                <8> SUFFICES ASSUME x \in AllocAnsPos(cqq, r0) PROVE x \in AllocAnsPos(cqq2, r0) OBVIOUS
-                <8>1. PICK i \in 1..Len(cqq) : cqq[i].t = "allocated" /\ cqq[i].q.r = r0 /\ x \in Positions(cqq[i].q.at, cqq[i].q.n)
-                  BY ONLY x \in AllocAnsPos(cqq, r0) DEF AllocAnsPos
+              <7>2. x1 \in AllocAnsPos(cqq, r0) => x1 \in AllocAnsPos(cqq2, r0)
+                <8> SUFFICES ASSUME x1 \in AllocAnsPos(cqq, r0) PROVE x1 \in AllocAnsPos(cqq2, r0) OBVIOUS
+                <8>1. PICK i \in 1..Len(cqq) : cqq[i].t = "allocated" /\ cqq[i].q.r = r0 /\ x1 \in Positions(cqq[i].q.at, cqq[i].q.n)
+                  BY ONLY x1 \in AllocAnsPos(cqq, r0) DEF AllocAnsPos
                 <8>2. i # 1 /\ i - 1 \in 1..Len(cqq2) /\ cqq2[i - 1] = cqq[i] BY ONLY <1>a, <1>3, <8>1
                 <8> QED BY ONLY <8>1, <8>2 DEF AllocAnsPos
               <7> QED BY ONLY <7>1, <7>2
-            <6>6. \A x : x \in FullAnsPos(cqq2, r0) <=> x \in FullAnsPos(cqq, r0)
-              <7> SUFFICES ASSUME NEW x PROVE x \in FullAnsPos(cqq2, r0) <=> x \in FullAnsPos(cqq, r0) OBVIOUS
-              <7>1. x \in FullAnsPos(cqq2, r0) => x \in FullAnsPos(cqq, r0)
-                <8> SUFFICES ASSUME x \in FullAnsPos(cqq2, r0) PROVE x \in FullAnsPos(cqq, r0) OBVIOUS
-                <8>1. PICK i \in 1..Len(cqq2) : cqq2[i].t = "full" /\ cqq2[i].q.r = r0 /\ x \in Positions(cqq2[i].q.at, cqq2[i].q.n)
-                  BY ONLY x \in FullAnsPos(cqq2, r0) DEF FullAnsPos
+            <6>6. \A x1 : x1 \in FullAnsPos(cqq2, r0) <=> x1 \in FullAnsPos(cqq, r0)
+              <7> SUFFICES ASSUME NEW x1 PROVE x1 \in FullAnsPos(cqq2, r0) <=> x1 \in FullAnsPos(cqq, r0) OBVIOUS
+              <7>1. x1 \in FullAnsPos(cqq2, r0) => x1 \in FullAnsPos(cqq, r0)
+                <8> SUFFICES ASSUME x1 \in FullAnsPos(cqq2, r0) PROVE x1 \in FullAnsPos(cqq, r0) OBVIOUS
+                <8>1. PICK i \in 1..Len(cqq2) : cqq2[i].t = "full" /\ cqq2[i].q.r = r0 /\ x1 \in Positions(cqq2[i].q.at, cqq2[i].q.n)
+                  BY ONLY x1 \in FullAnsPos(cqq2, r0) DEF FullAnsPos
                 <8>2. i + 1 \in 1..Len(cqq) /\ cqq[i + 1] = cqq2[i] BY ONLY <1>a, <8>1
                 <8> QED BY ONLY <8>1, <8>2 DEF FullAnsPos
-              <7>2. x \in FullAnsPos(cqq, r0) => x \in FullAnsPos(cqq2, r0)
-                <8> SUFFICES ASSUME x \in FullAnsPos(cqq, r0) PROVE x \in FullAnsPos(cqq2, r0) OBVIOUS
-                <8>1. PICK i \in 1..Len(cqq) : cqq[i].t = "full" /\ cqq[i].q.r = r0 /\ x \in Positions(cqq[i].q.at, cqq[i].q.n)
-                  BY ONLY x \in FullAnsPos(cqq, r0) DEF FullAnsPos
+              <7>2. x1 \in FullAnsPos(cqq, r0) => x1 \in FullAnsPos(cqq2, r0)
+                <8> SUFFICES ASSUME x1 \in FullAnsPos(cqq, r0) PROVE x1 \in FullAnsPos(cqq2, r0) OBVIOUS
+                <8>1. PICK i \in 1..Len(cqq) : cqq[i].t = "full" /\ cqq[i].q.r = r0 /\ x1 \in Positions(cqq[i].q.at, cqq[i].q.n)
+                  BY ONLY x1 \in FullAnsPos(cqq, r0) DEF FullAnsPos
                 <8>2. i # 1 /\ i - 1 \in 1..Len(cqq2) /\ cqq2[i - 1] = cqq[i] BY ONLY <1>a, <1>3, <8>1
                 <8> QED BY ONLY <8>1, <8>2 DEF FullAnsPos
               <7> QED BY ONLY <7>1, <7>2
@@ -6728,33 +6728,33 @@ LEMMA ApplyAnswerPres ==
         <4>2. End(s2, r) = End(ss, r) /\ ~HasReq(stQ, r)
           BY ONLY <2>s1a, <2>1, EndCong, r \in Req DEF HasReq
         <4>3. AllocPipePos(pipe2, r) = AllocPipePos(pipe, r) /\ PinPipePos(pipe2, r) = PinPipePos(pipe, r)
-          <5>1. \A x : x \in AllocPipePos(pipe2, r) <=> x \in AllocPipePos(pipe, r)
-            <6> SUFFICES ASSUME NEW x PROVE x \in AllocPipePos(pipe2, r) <=> x \in AllocPipePos(pipe, r) OBVIOUS
-            <6>1. x \in AllocPipePos(pipe2, r) => x \in AllocPipePos(pipe, r)
-              <7> SUFFICES ASSUME x \in AllocPipePos(pipe2, r) PROVE x \in AllocPipePos(pipe, r) OBVIOUS
-              <7>1. PICK i \in 1..Len(pipe2) : pipe2[i].t = "alloc" /\ pipe2[i].r = r /\ x \in Positions(pipe2[i].at, pipe2[i].n)
-                BY ONLY x \in AllocPipePos(pipe2, r) DEF AllocPipePos
+          <5>1. \A x1 : x1 \in AllocPipePos(pipe2, r) <=> x1 \in AllocPipePos(pipe, r)
+            <6> SUFFICES ASSUME NEW x1 PROVE x1 \in AllocPipePos(pipe2, r) <=> x1 \in AllocPipePos(pipe, r) OBVIOUS
+            <6>1. x1 \in AllocPipePos(pipe2, r) => x1 \in AllocPipePos(pipe, r)
+              <7> SUFFICES ASSUME x1 \in AllocPipePos(pipe2, r) PROVE x1 \in AllocPipePos(pipe, r) OBVIOUS
+              <7>1. PICK i \in 1..Len(pipe2) : pipe2[i].t = "alloc" /\ pipe2[i].r = r /\ x1 \in Positions(pipe2[i].at, pipe2[i].n)
+                BY ONLY x1 \in AllocPipePos(pipe2, r) DEF AllocPipePos
               <7>2. i \in 1..Len(pipe) /\ pipe[i] = pipe2[i] BY ONLY <3>0, <7>1
               <7> QED BY ONLY <7>1, <7>2 DEF AllocPipePos
-            <6>2. x \in AllocPipePos(pipe, r) => x \in AllocPipePos(pipe2, r)
-              <7> SUFFICES ASSUME x \in AllocPipePos(pipe, r) PROVE x \in AllocPipePos(pipe2, r) OBVIOUS
-              <7>1. PICK i \in 1..Len(pipe) : pipe[i].t = "alloc" /\ pipe[i].r = r /\ x \in Positions(pipe[i].at, pipe[i].n)
-                BY ONLY x \in AllocPipePos(pipe, r) DEF AllocPipePos
+            <6>2. x1 \in AllocPipePos(pipe, r) => x1 \in AllocPipePos(pipe2, r)
+              <7> SUFFICES ASSUME x1 \in AllocPipePos(pipe, r) PROVE x1 \in AllocPipePos(pipe2, r) OBVIOUS
+              <7>1. PICK i \in 1..Len(pipe) : pipe[i].t = "alloc" /\ pipe[i].r = r /\ x1 \in Positions(pipe[i].at, pipe[i].n)
+                BY ONLY x1 \in AllocPipePos(pipe, r) DEF AllocPipePos
               <7>2. i \in 1..Len(pipe2) /\ pipe2[i] = pipe[i] BY ONLY <2>4, <7>1
               <7> QED BY ONLY <7>1, <7>2 DEF AllocPipePos
             <6> QED BY ONLY <6>1, <6>2
-          <5>2. \A x : x \in PinPipePos(pipe2, r) <=> x \in PinPipePos(pipe, r)
-            <6> SUFFICES ASSUME NEW x PROVE x \in PinPipePos(pipe2, r) <=> x \in PinPipePos(pipe, r) OBVIOUS
-            <6>1. x \in PinPipePos(pipe2, r) => x \in PinPipePos(pipe, r)
-              <7> SUFFICES ASSUME x \in PinPipePos(pipe2, r) PROVE x \in PinPipePos(pipe, r) OBVIOUS
-              <7>1. PICK i \in 1..Len(pipe2) : pipe2[i].t = "pin" /\ pipe2[i].r = r /\ x \in Positions(0, pipe2[i].n)
-                BY ONLY x \in PinPipePos(pipe2, r) DEF PinPipePos
+          <5>2. \A x1 : x1 \in PinPipePos(pipe2, r) <=> x1 \in PinPipePos(pipe, r)
+            <6> SUFFICES ASSUME NEW x1 PROVE x1 \in PinPipePos(pipe2, r) <=> x1 \in PinPipePos(pipe, r) OBVIOUS
+            <6>1. x1 \in PinPipePos(pipe2, r) => x1 \in PinPipePos(pipe, r)
+              <7> SUFFICES ASSUME x1 \in PinPipePos(pipe2, r) PROVE x1 \in PinPipePos(pipe, r) OBVIOUS
+              <7>1. PICK i \in 1..Len(pipe2) : pipe2[i].t = "pin" /\ pipe2[i].r = r /\ x1 \in Positions(0, pipe2[i].n)
+                BY ONLY x1 \in PinPipePos(pipe2, r) DEF PinPipePos
               <7>2. i \in 1..Len(pipe) /\ pipe[i] = pipe2[i] BY ONLY <3>0, <7>1
               <7> QED BY ONLY <7>1, <7>2 DEF PinPipePos
-            <6>2. x \in PinPipePos(pipe, r) => x \in PinPipePos(pipe2, r)
-              <7> SUFFICES ASSUME x \in PinPipePos(pipe, r) PROVE x \in PinPipePos(pipe2, r) OBVIOUS
-              <7>1. PICK i \in 1..Len(pipe) : pipe[i].t = "pin" /\ pipe[i].r = r /\ x \in Positions(0, pipe[i].n)
-                BY ONLY x \in PinPipePos(pipe, r) DEF PinPipePos
+            <6>2. x1 \in PinPipePos(pipe, r) => x1 \in PinPipePos(pipe2, r)
+              <7> SUFFICES ASSUME x1 \in PinPipePos(pipe, r) PROVE x1 \in PinPipePos(pipe2, r) OBVIOUS
+              <7>1. PICK i \in 1..Len(pipe) : pipe[i].t = "pin" /\ pipe[i].r = r /\ x1 \in Positions(0, pipe[i].n)
+                BY ONLY x1 \in PinPipePos(pipe, r) DEF PinPipePos
               <7>2. i \in 1..Len(pipe2) /\ pipe2[i] = pipe[i] BY ONLY <2>4, <7>1
               <7> QED BY ONLY <7>1, <7>2 DEF PinPipePos
             <6> QED BY ONLY <6>1, <6>2
@@ -7029,19 +7029,19 @@ LEMMA ApplyAnswerPres ==
                           pipe[j].t = "pin" =>
                              \A m \in 0..(pipe[j].n - 1) : KeyAt(pipe[j].r, m) \notin Elems(H)
                     /\ (i > Len(sqq) =>
-                           /\ \A k0 \in Elems(H) \cap Evictable(pp) :
-                                 /\ ss.vPin[k0] = {}
-                                 /\ (k0 \in Elems(ss.vOrd)
+                           /\ \A k00 \in Elems(H) \cap Evictable(pp) :
+                                 /\ ss.vPin[k00] = {}
+                                 /\ (k00 \in Elems(ss.vOrd)
                                      \/ \E j2 \in 1..Len(cqq) :
                                            /\ cqq[j2].t = "committed"
-                                           /\ cqq[j2].q.k = k0
+                                           /\ cqq[j2].q.k = k00
                                            /\ ss.st[cqq[j2].q.r] \in {"wait", "done"})
-                           /\ \A j \in 1..Len(cqq), k0 \in pp.cached :
-                                 AnsDropsKey(cqq[j], k0) =>
+                           /\ \A j \in 1..Len(cqq), k00 \in pp.cached :
+                                 AnsDropsKey(cqq[j], k00) =>
                                     \E j2 \in (j + 1)..Len(cqq) :
                                        /\ cqq[j2].t = "committed"
-                                       /\ cqq[j2].q.k = k0
-                                       /\ (k0 \in Evictable(pp) => ss.st[cqq[j2].q.r] \in {"wait", "done"}))
+                                       /\ cqq[j2].q.k = k00
+                                       /\ (k00 \in Evictable(pp) => ss.st[cqq[j2].q.r] \in {"wait", "done"}))
           BY ONLY <1>0, Zenon DEF StaleMidAt
         <4>1. idx \in 1..Len(pipe) /\ pipe[idx] = pipe2[idx] /\ SubSeq(pipe2, 1, idx - 1) = SubSeq(pipe, 1, idx - 1)
           <5>1. CASE ~addsStore BY ONLY <2>4, <5>1, idx \in 1..Len(pipe2)

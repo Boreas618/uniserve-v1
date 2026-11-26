@@ -1387,7 +1387,7 @@ LEMMA ExecWordRises == ExecIndInv /\ [Next]_vars => [WordRises]_vars
 THEOREM ExecRising == Spec => Rising
   <1>1. [][ExecIndInv /\ [Next]_vars => [WordRises]_vars]_vars
     BY ExecWordRises, PTL
-  <1>2. Spec => [](ExecIndInv /\ [Next]_vars)
+  <1>2. Spec => []ExecIndInv /\ [][Next]_vars
     BY ExecInvariant, PTL DEF Spec
   <1>3. Spec => [][WordRises]_vars
     BY <1>1, <1>2, PTL
