@@ -2467,7 +2467,14 @@ impl Scheduler {
             ids.push(self.blocks.identity(*key));
             filled.push((*class, *at));
         }
-        let tokens = (filled.len() * self.block_size) as u64;
+        // The prompt's tokens the loads cover, each once: a block of every appended context
+        // covers the same positions, so the context that loaded the most blocks counts them.
+        let mut per_class: HashMap<u8, usize> = HashMap::new();
+        for (class, _) in &filled {
+            *per_class.entry(*class).or_default() += 1;
+        }
+        let deepest = per_class.values().copied().max().unwrap_or(0);
+        let tokens = (deepest * self.block_size) as u64;
         self.stats.prefix_cache_stats.host_hits = self
             .stats
             .prefix_cache_stats
