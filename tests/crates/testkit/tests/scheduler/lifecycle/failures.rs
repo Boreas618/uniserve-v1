@@ -39,6 +39,33 @@ fn decoding_and_waiting() -> (Harness, RequestId, RequestId) {
     (harness, running, waiting)
 }
 
+/// A batch the executor answers with other calls than the batch's rows breaks the executor's
+/// contract, which the architecture's errors state fatal: the scheduler stops, its request in
+/// flight leaves as `Migratable { Loss }` to be served again, the failure names the batch, and
+/// nothing more is formed.
+#[test]
+fn an_output_naming_other_calls_than_its_batch_fails_the_scheduler() {
+    let (mut harness, running, _) = decoding_and_waiting();
+    let held = harness.batches().pop().unwrap();
+
+    // The executor answers the held batch with no call at all.
+    let output = engine::batch::BatchOutput {
+        calls: Vec::new(),
+        ..engine::batch::BatchOutput::default()
+    };
+    harness.apply(engine::scheduler::Message::Output(held.clone(), Ok(output)));
+
+    assert!(lost(&harness, running), "{:?}", harness.events(running));
+    let failure = harness.failure().unwrap();
+    assert!(
+        failure.contains(&format!("batch {} was answered with 0 calls", held.id.0)),
+        "{failure}"
+    );
+    let formed = harness.batches().len();
+    harness.run(5);
+    assert_eq!(harness.batches().len(), formed);
+}
+
 /// A batch the device failed after it launched (its workers respond to it with an error) fails
 /// the request it carried: an `Error` naming the batch and what the device said, then
 /// `Finished { Error }`. The scheduler serves on: the request waiting behind it runs to its end
