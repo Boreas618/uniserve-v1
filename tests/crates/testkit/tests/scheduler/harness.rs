@@ -1201,11 +1201,18 @@ impl Harness {
     /// Sends `Message::Drain` for `MigrationCause::Drain`, as the engine drains its serving epoch
     /// to one of the same layout, with `deadline`, and returns the receiver of its reply.
     pub(crate) fn drain(&mut self, deadline: Instant) -> Receiver<()> {
+        self.drain_to(deadline, false)
+    }
+
+    /// Sends `Message::Drain` for `MigrationCause::Drain` with `deadline`, as the engine drains
+    /// its serving epoch to one of another layout when `shrink` (it gives its device memory
+    /// back as its requests end), and returns the receiver of its reply.
+    pub(crate) fn drain_to(&mut self, deadline: Instant, shrink: bool) -> Receiver<()> {
         let (reply, replied) = crossbeam_channel::bounded(1);
         self.apply(Message::Drain(
             MigrationCause::Drain,
             Some(deadline),
-            false,
+            shrink,
             reply,
         ));
         replied
