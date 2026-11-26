@@ -137,6 +137,11 @@ struct State {
     holding: bool,
     fail_copies: bool,
     held: VecDeque<(u64, Batch)>,
+    /// Whether stamped `Detach`es are kept rather than returned at once, as workers that stamp
+    /// them on their own threads return them some time later.
+    holding_detaches: bool,
+    /// The stamped `Detach`es kept while `holding_detaches`, in the order they were stamped.
+    held_detaches: Vec<Request>,
 
     submitted: Vec<Batch>,
     mapped: Vec<(GroupId, u32, runtime::RequestId, Request, Completion)>,
@@ -172,6 +177,8 @@ impl FakeExecutor {
             holding: false,
             fail_copies: false,
             held: VecDeque::new(),
+            holding_detaches: false,
+            held_detaches: Vec::new(),
             submitted: Vec::new(),
             mapped: Vec::new(),
             stamps: Vec::new(),
@@ -252,6 +259,23 @@ impl FakeExecutor {
     /// Holds every later batch until [`Self::release`] responds to it: a batch still on the device.
     pub fn hold(&self) {
         self.lock().holding = true;
+    }
+
+    /// Keeps the `Detach`es the workers stamp from now on until [`Self::return_detaches`], as
+    /// workers return a stamped request from their own threads some time after it was handed.
+    pub fn hold_detaches(&self) {
+        self.lock().holding_detaches = true;
+    }
+
+    /// Returns every kept `Detach`, in the order they were stamped, and every later one at once
+    /// again.
+    pub fn return_detaches(&self) {
+        let mut state = self.lock();
+        state.holding_detaches = false;
+        let stamped = std::mem::take(&mut state.held_detaches);
+        if !stamped.is_empty() {
+            state.send(Message::Submit(stamped));
+        }
     }
 
     /// Responds to every held batch and every later batch at once again.
@@ -909,6 +933,13 @@ impl Executor for FakeExecutor {
             state.stamps.push((group, request.clone()));
             state.unchecked.push((group, unstamped(&request)));
             stamped.push(request);
+        }
+        if state.holding_detaches {
+            let (detaches, others): (Vec<Request>, Vec<Request>) = stamped
+                .into_iter()
+                .partition(|request| matches!(request, Request::Detach { .. }));
+            state.held_detaches.extend(detaches);
+            stamped = others;
         }
         if !stamped.is_empty() {
             state.send(Message::Submit(stamped));
