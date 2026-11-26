@@ -953,6 +953,18 @@ impl Updater {
         Some(steered)
     }
 
+    /// The engines of the epochs `closed` this daemon started or adopted, the ended ones among
+    /// them, and the closed epochs an engine of which is known: what a retention of the closed
+    /// epochs names ([`Self::retain`]). The supervision's latest starts and exits are taken
+    /// first.
+    pub(crate) fn closed_engines(
+        &self,
+        closed: &std::collections::BTreeSet<u64>,
+    ) -> crate::supervision::processes::ClosedEngines {
+        self.advance();
+        self.lock().processes.closed_engines(closed)
+    }
+
     /// Keeps the weights of `epochs`, which no replica serves, on `hosts` and releases the rest of
     /// their storage there once every engine of theirs, `engines` by group and launch, is proven
     /// ended: the machine stops each that is not among `ended`, which their nodes reaped
