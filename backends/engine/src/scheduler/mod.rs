@@ -238,7 +238,7 @@ pub struct Scheduler {
     behind_stores: Vec<storage::Key>,
     /// The admission maps' pins the pool has not answered, by owner, class and first
     /// position: the request forms no step until they are answered, so that a pin the pool
-    /// answers short finds it idle ([`Scheduler::map_missed`]).
+    /// answers short finds it idle ([`Scheduler::map_settled`]).
     mapping_pins: HashSet<(OwnerId, u8, u32)>,
     /// The positions, by owner, of `(class, first, end)` that an admission map's pin named and
     /// the pool did not pin: a release of the owner leaves them out.

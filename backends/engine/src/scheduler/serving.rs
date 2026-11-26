@@ -1642,7 +1642,7 @@ impl Scheduler {
         if let Some(entry) = self.cache.get_mut(&request) {
             entry.unanswered += 1;
             // An admission's map holds the request until its answer, so that a map the pool
-            // answers short finds it with no step formed ([`Scheduler::map_missed`]).
+            // answers short finds it with no step formed ([`Scheduler::map_settled`]).
             if !replaces {
                 entry.pins += 1;
                 self.mapping_pins.insert((owner, class, at));
@@ -1668,17 +1668,13 @@ impl Scheduler {
     /// An admission's map of `owner` at `(class, at)` named `keys` and the pool pinned the first
     /// `pinned` of them: it holds no device copy of the rest, which another session sharing the
     /// regions evicted after this scheduler learned them (the pool pins up to the first key no
-    /// device copy serves). The request, which forms no step before its map is answered, is
-    /// preempted, giving back what it holds (the pinned blocks, not the positions the pool
-    /// never pinned); the machine forgets each vanished block, keeping its host copy when the
-    /// tier holds one (`Demote`; `Reclaim` otherwise), without an eviction; and the request is
-    /// resumed as preempted requests are, mapping what the device and the host tier still hold
-    /// and computing the rest.
+    /// device copy serves). The run is kept with the request's other short runs until every
+    /// run of its map is answered ([`Scheduler::map_settled`]).
     ///
-    /// Returns `false`, changing nothing, when the miss cannot stand for the map: a request
-    /// that missed before, one with a step formed, or vanished keys the machine does not know.
-    /// The caller then ends the request as for any other short pin.
-    fn map_missed(
+    /// Returns `false`, keeping nothing, when the miss cannot stand for the run: a request that
+    /// missed before, or vanished keys the machine does not know. The caller then ends the
+    /// request as for any other short pin.
+    fn map_short(
         &mut self,
         owner: OwnerId,
         class: u8,
@@ -1689,37 +1685,89 @@ impl Scheduler {
         let Some(id) = self.request_of(owner) else {
             return false;
         };
-        if self.cache.get(&id).is_none_or(|entry| entry.missed)
-            || !self.serving.preemptible().contains(&id.0)
-        {
-            return false;
-        }
-        let vanished: Vec<(usize, Key)> = keys
+        let vanished: Vec<usize> = keys
             .iter()
             .skip(pinned)
-            .filter_map(|key| self.blocks.ids.get(key).map(|block| (*block, *key)))
+            .filter_map(|key| self.blocks.ids.get(key).copied())
             .collect();
+        let Some(entry) = self.cache.get_mut(&id).filter(|entry| !entry.missed) else {
+            return false;
+        };
         if vanished.is_empty() {
             return false;
         }
-
         let named = u32::try_from(keys.len()).unwrap_or(u32::MAX);
         let held = u32::try_from(pinned).unwrap_or(u32::MAX);
+        entry.missing.push((
+            class,
+            at.saturating_add(held),
+            at.saturating_add(named),
+            vanished,
+        ));
+        true
+    }
+
+    /// Every run of `owner`'s admission map answered, the request goes on. With every block
+    /// mapped, it forms its steps once nothing else holds it. With runs short of blocks another
+    /// session evicted ([`Scheduler::map_short`]), the map is a miss: the request, which formed
+    /// no step meanwhile, is preempted, giving back what it holds (the pinned blocks, not the
+    /// positions the pool never pinned); the machine forgets each vanished block, keeping its
+    /// host copy when the tier holds one (`Demote`; `Reclaim` otherwise), without an eviction;
+    /// and the request is resumed as preempted requests are, mapping what the device and the
+    /// host tier still hold and computing the rest. A request that cannot be preempted ends as
+    /// for any other short pin.
+    fn map_settled(&mut self, owner: OwnerId) {
+        if self.mapping_pins.iter().any(|(of, ..)| *of == owner) {
+            return;
+        }
+        let Some(id) = self.request_of(owner) else {
+            return;
+        };
+        // A run of the map that waits for its blocks' commits is pinned, and answered, later.
+        if self
+            .pinning
+            .iter()
+            .any(|run| run.request == id && !run.replaces)
+        {
+            return;
+        }
+        let missing = match self.cache.get_mut(&id) {
+            Some(entry) => std::mem::take(&mut entry.missing),
+            None => return,
+        };
+        if missing.is_empty() {
+            if self.cache.get(&id).is_some_and(|entry| entry.pins == 0) {
+                self.release_held(id);
+            }
+            return;
+        }
+        if !self.serving.preemptible().contains(&id.0) {
+            self.refuse(
+                id,
+                "the buffer pool holds fewer of the cached blocks the request's prefix maps \
+                 than it named"
+                    .to_owned(),
+            );
+            self.perform();
+            return;
+        }
+
+        let vanished: usize = missing.iter().map(|(.., blocks)| blocks.len()).sum();
         tracing::info!(
             request = id.0,
-            named,
-            held,
+            vanished,
             "an admission's map found blocks the pool no longer holds: the request is \
              admitted again without them"
         );
         if let Some(entry) = self.cache.get_mut(&id) {
             entry.missed = true;
         }
-        self.unpinned.entry(owner).or_default().push((
-            class,
-            at.saturating_add(held),
-            at.saturating_add(named),
-        ));
+        let spans = self.unpinned.entry(owner).or_default();
+        spans.extend(
+            missing
+                .iter()
+                .map(|(class, first, end, _)| (*class, *first, *end)),
+        );
         self.preempt(id);
 
         let tier: std::collections::HashSet<evoserve_core::key::Key> = self
@@ -1729,7 +1777,10 @@ impl Scheduler {
             .into_iter()
             .map(|(digest, _)| digest)
             .collect();
-        for (block, key) in vanished {
+        for block in missing.into_iter().flat_map(|(.., blocks)| blocks) {
+            let Some(key) = self.blocks.keys.get(&block).map(|(key, _)| *key) else {
+                continue;
+            };
             self.vanished.insert(block);
             if tier.contains(&evoserve_core::key::Key(key.0)) {
                 self.take(Input::Demote { block });
@@ -1738,7 +1789,6 @@ impl Scheduler {
             }
         }
         self.perform();
-        true
     }
 
     /// Whether a `Commit` of `owner` waits for the pool's answer.
@@ -2903,10 +2953,13 @@ impl Scheduler {
                 Completion::Pinned { blocks, .. },
             ) if blocks.len() < keys.len() => {
                 // An admission's map short of blocks another session evicted is a miss: the
-                // request is admitted again without them. Any other short pin ends it.
+                // request is admitted again without them once every run of the map is
+                // answered. Any other short pin ends it.
                 let mapping = self.map_answered(*owner, *class, *at);
-                let missed = mapping && self.map_missed(*owner, *class, *at, keys, blocks.len());
-                if !missed && let Some(id) = self.request_of(*owner) {
+                let short = mapping && self.map_short(*owner, *class, *at, keys, blocks.len());
+                if short {
+                    self.map_settled(*owner);
+                } else if let Some(id) = self.request_of(*owner) {
                     self.refuse(
                         id,
                         format!(
@@ -2925,12 +2978,9 @@ impl Scheduler {
                 },
                 Completion::Pinned { .. },
             ) => {
-                // The map is whole: the request forms its steps once nothing else holds it.
-                if self.map_answered(*owner, *class, *at)
-                    && let Some(id) = self.request_of(*owner)
-                    && self.cache.get(&id).is_some_and(|entry| entry.pins == 0)
-                {
-                    self.release_held(id);
+                // The run is whole: the request goes on once its map's every run is answered.
+                if self.map_answered(*owner, *class, *at) {
+                    self.map_settled(*owner);
                 }
             }
             (
