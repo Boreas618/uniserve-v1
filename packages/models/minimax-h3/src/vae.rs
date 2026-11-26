@@ -20,6 +20,8 @@ use layers::ops::{
     ScaledResidualLayerNormArgs, ScaledResidualRmsNorm, ScaledResidualRmsNormArgs, StitchTiles,
     StitchTilesArgs, ValueFirstSwiglu, ValueFirstSwigluArgs, made,
 };
+use evoserve::compute::collective;
+use evoserve::mesh::{Axis, Split};
 use layers::prelude::*;
 use layers::quantization::Quantization;
 use serde::Deserialize;
@@ -379,14 +381,20 @@ pub(crate) struct VideoDecoder {
     proj_out: Linear,
     rotary: Rotary,
     config: VideoVaeConfig,
+    /// This rank's share of each clip's tiles: the decoder block's all-gather split. A clip's
+    /// tiles decode independently, so each rank of the block decodes its share and the rasters
+    /// are gathered to every rank, which stitches them.
+    tiles: Split,
 }
 
 impl VideoDecoder {
-    /// The decoder at `weights` (the VAE's directory).
+    /// The decoder at `weights` (the VAE's directory), decoding the share `tiles` of each
+    /// clip's tiles.
     pub(crate) fn new(
         config: VideoVaeConfig,
         weights: &Weights<'_>,
         quantization: &Quantization,
+        tiles: Split,
     ) -> Result<Self> {
         let decoder = weights.at("decoder");
         let channels = config.latent_channels as usize;
@@ -454,6 +462,7 @@ impl VideoDecoder {
             )?,
             rotary: Rotary::repeated(config.rope_theta, config.rotated as usize, 3)?,
             config,
+            tiles,
         })
     }
 
@@ -539,11 +548,28 @@ impl VideoDecoder {
 
         let rows = tile_ranges(height * spatial, spatial, 1);
         let columns = tile_ranges(width * spatial, spatial, 1);
-        let tiles = rows.len() * columns.len();
+        let all_tiles = rows.len() * columns.len();
         let tile = [frames, rows[0].len() / spatial, columns[0].len() / spatial];
         let voxels = tile.iter().product::<usize>();
         let suffix = config.registers as usize + 1;
         let sequence = voxels + suffix;
+
+        // This rank's share of the clip's tiles: `tiles` of them from tile `first`, every rank
+        // decoding as many (a share past the clip's last tile decodes zero latents, which the
+        // gather below drops) so the gathered rasters are equal parts.
+        let parts = self.tiles.parts.max(1) as usize;
+        let tiles = all_tiles.div_ceil(parts);
+        let first = (self.tiles.index as usize * tiles).min(all_tiles);
+        let held = tiles.min(all_tiles - first);
+        let own = latents.narrow(0, first * voxels, held * voxels)?;
+        let latents = match held < tiles {
+            false => own,
+            true => {
+                let missing = latents.zeros_on(&[(tiles - held) * voxels, latents.shape()[1]], latents.dtype())?;
+                concat(&[&own, &missing], 0)?
+            }
+        };
+        let latents = &latents;
 
         // The latents restore in FP32 and round once into the FP16 projections; the
         // post-quantization product rounds before its bias joins it.
@@ -673,6 +699,19 @@ impl VideoDecoder {
                 tile_height * spatial,
                 tile_width * spatial,
             ])?;
+
+        // Every rank's share, in tile order, on every rank of the split.
+        let rasters = match parts {
+            1 => rasters,
+            _ => {
+                let part = rasters.contiguous()?;
+                let mut shape = part.shape();
+                shape[0] *= parts;
+                let mut gathered = Tensor::temporary(&shape, part.dtype());
+                collective::all_gather(Axis::Gather, &part, &mut gathered)?;
+                gathered.narrow(0, 0, all_tiles)?
+            }
+        };
 
         // The tiles fade over their seams in FP16 and are set in place.
         let (rows, columns) = (ranges_text(&rows), ranges_text(&columns));

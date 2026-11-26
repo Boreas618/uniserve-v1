@@ -979,11 +979,13 @@ impl Model for MinimaxH3 {
             });
         }
         blocks.extend([
+            // A clip's tiles decode independently: the block splits them along its all-gather
+            // axis, or deals whole clips to its first rank (`distribution = "temporal_units"`).
             Block {
                 name: VIDEO_DECODER.to_owned(),
                 components: components(&[VAE]),
                 functions: names(&VIDEO_DECODER_FUNCTIONS),
-                partition: Partition::Units,
+                partition: Partition::Mesh(vec![Axis::Gather]),
             },
             Block {
                 name: AUDIO_DECODER.to_owned(),
@@ -1061,8 +1063,13 @@ impl Model for MinimaxH3 {
         // whose condition functions project what they encode.
         let vae = checkpoint.weights(DType::F32).at(VAE);
         let video_decoder = placed(VIDEO_DECODER)
-            .map(|_| {
-                VideoDecoder::new(VideoVaeConfig::read(checkpoint)?, &vae, precision_for(VAE))
+            .map(|placed| {
+                VideoDecoder::new(
+                    VideoVaeConfig::read(checkpoint)?,
+                    &vae,
+                    precision_for(VAE),
+                    placed.gather,
+                )
             })
             .transpose()?;
         let video_encoder = denoises

@@ -94,3 +94,53 @@ def test_a_prompt_encoded_on_another_rank_generates_the_same_video(
         response = api.post("/v1/videos/sync", json=request)
         response.raise_for_status()
         media.assert_same_media(moved, response.content, tolerance=0)
+
+
+@pytest.mark.gpus(2)
+def test_a_clip_decoded_tile_by_tile_over_two_ranks_matches_one_rank(
+    deployments: Deployments, repository: Path
+) -> None:
+    """The video decoder split over two ranks by tiles, against one rank.
+
+    A clip's tiles decode independently: each rank of the split decodes its
+    share and the rasters are gathered to both, which stitch the same clip.
+    The video matches the one the first rank decodes alone, up to the
+    rounding of the decoder's products over fewer tiles a call.
+    """
+    request = media.t2va_request(
+        "FastH3", "A kite rises over a windy beach.", FRAMES, 11, size=SIZE
+    )
+    blocks = {
+        "text_encoder": {"tensor_parallel_size": 2},
+        "transformer": {
+            "sequence_parallel": {"kind": "ulysses", "ulysses_degree": 2}
+        },
+        "audio_decoder": {"distribution": "temporal_units"},
+    }
+    videos = []
+    for name, decoder in (
+        (
+            "tiles",
+            {"sequence_parallel": {"kind": "allgather", "allgather_degree": 2}},
+        ),
+        ("units", {"distribution": "temporal_units"}),
+    ):
+        with (
+            deployments.serve(
+                _options({**blocks, "video_decoder": decoder}, "cuda:0-1"),
+                name=name,
+                **packages.minimax_h3(repository),
+            ) as server,
+            media.api(server) as api,
+        ):
+            response = api.post("/v1/videos/sync", json=request)
+            media.assert_generated(
+                response,
+                size=SIZE,
+                frames=FRAMES,
+                media_format=media.MINIMAX_H3,
+            )
+            videos.append(response.content)
+    media.assert_same_media(
+        videos[0], videos[1], tolerance=media.BF16_COMPOSITION
+    )
