@@ -89,6 +89,9 @@ pub(crate) struct Deployment {
     drafts: u32,
     /// The KV units of each group's arena.
     kv_units: u32,
+    /// The pages of one block of each appended cache group, a KV unit each (a model lays out a
+    /// page per layer).
+    pages: usize,
     /// The units of the host latent pool.
     latent_units: u32,
     /// The units of the host KV tier, a block a unit; 0 for a deployment without one.
@@ -138,6 +141,7 @@ impl Deployment {
             cache: vec![(ContextPolicy::append(), BLOCK)],
             drafts: 0,
             kv_units: 256,
+            pages: 1,
             latent_units: 1 << 12,
             host_units: 0,
             slots: 8,
@@ -252,6 +256,12 @@ impl Deployment {
 
     pub(crate) fn kv_units(mut self, units: u32) -> Self {
         self.kv_units = units;
+        self
+    }
+
+    /// Blocks of `pages` pages, a KV unit each, as a model of that many layers lays them out.
+    pub(crate) fn pages(mut self, pages: usize) -> Self {
+        self.pages = pages;
         self
     }
 
@@ -506,7 +516,7 @@ impl Deployment {
                         positions: *positions,
                     }
                 }),
-                pages: vec![(KV_UNIT, KV_UNIT)],
+                pages: vec![(KV_UNIT, KV_UNIT); self.pages],
             })
             .collect();
         let sized = |host| Class {

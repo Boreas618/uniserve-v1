@@ -1139,8 +1139,10 @@ impl Scheduler {
             if part == 0 {
                 continue;
             }
-            // The classes of the scheduler's groups whose pages lie in the arena.
-            let mut classes: u64 = 0;
+            // The bytes one more block of every class of the scheduler's groups whose pages lie
+            // in the arena takes there: each of its pages (an appended context's block holds a
+            // page per layer).
+            let mut block_bytes: u64 = 0;
             for group in &self.groups {
                 for &class in &self.contexts {
                     if group
@@ -1148,15 +1150,17 @@ impl Scheduler {
                         .iter()
                         .any(|region| self.arena(*region) == arena)
                     {
-                        classes += 1;
+                        let pages = self
+                            .layout_classes
+                            .get(usize::from(class))
+                            .map_or(0, |shape| shape.pages.iter().map(|(bytes, _)| *bytes).sum());
+                        block_bytes = block_bytes.saturating_add(pages);
                     }
                 }
             }
             let (held, bytes) = self.allocator.usage(arena);
-            let (reach, page) = self.allocator.reach(arena);
-            let future = (remaining as u64)
-                .saturating_mul(classes)
-                .saturating_mul(page);
+            let (reach, _) = self.allocator.reach(arena);
+            let future = (remaining as u64).saturating_mul(block_bytes);
             let keep = reach.max(held.saturating_add(future));
             let target = keep.div_ceil(part).saturating_mul(part);
             if target < bytes {
