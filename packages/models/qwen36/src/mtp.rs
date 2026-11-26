@@ -304,7 +304,7 @@ impl Mtp {
         let chain_pos_shape: Vec<usize> = if pos_axes == 1 {
             vec![chain_steps.max(1) * rows]
         } else {
-            vec![chain_steps.max(1), pos_axes, rows]
+            vec![pos_axes, chain_steps.max(1) * rows]
         };
         let mut chain_pos = Tensor::temporary(&chain_pos_shape, DType::I32);
         let mut chain_lens = Tensor::temporary(&[chain_steps.max(1), rows], DType::U32);
@@ -383,27 +383,16 @@ impl Mtp {
         draft_cols.push(target.greedy_tokens_rows(&current_hidden)?);
 
         // 3. Chained draft steps `1..self.drafts`, one token per row (`span = 1`).
-        //    When `pos_axes == 1`, evaluate RoPE once across all chained steps to avoid
-        //    per-step `rotary` launches.
+        //    Evaluate RoPE (both 1D and 3D M-RoPE) once across all chained steps in a single
+        //    `rotary` launch.
         if chain_steps > 0 {
-            let batched_rope = if pos_axes == 1 {
-                Some(target.rope(&chain_pos)?)
-            } else {
-                None
-            };
+            let (all_cos, all_sin) = target.rope(&chain_pos)?;
 
             for s in 0..chain_steps {
                 let step_lens = chain_lens.narrow(0, s, 1)?.reshape(&[rows])?;
                 let step_slots = chain_slots.narrow(0, s, 1)?.reshape(&[rows])?;
-                let (step_cos, step_sin) = if let Some((all_cos, all_sin)) = &batched_rope {
-                    (
-                        all_cos.narrow(0, s * rows, rows)?,
-                        all_sin.narrow(0, s * rows, rows)?,
-                    )
-                } else {
-                    let step_pos = chain_pos.narrow(0, s, 1)?.reshape(&[pos_axes, rows])?;
-                    target.rope(&step_pos)?
-                };
+                let step_cos = all_cos.narrow(0, s * rows, rows)?;
+                let step_sin = all_sin.narrow(0, s * rows, rows)?;
 
                 let next_hidden = self.step_layer(
                     target,
@@ -424,7 +413,7 @@ impl Mtp {
                 draft_cols.push(target.greedy_tokens_rows(&next_hidden)?);
                 current_hidden = next_hidden;
             }
-            drop(batched_rope);
+            drop((all_cos, all_sin));
         }
         drop((current_hidden, chain_pos, chain_lens, chain_slots, chain_offsets));
 
