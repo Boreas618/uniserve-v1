@@ -434,6 +434,11 @@ impl Deployment {
             window: None,
             steps: 0,
             epoch,
+            arenas: (0..self.groups.len())
+                .map(|index| (format!("kv-{index}"), self.kv_units))
+                .collect(),
+            ring_bytes: self.ring_bytes,
+            parked: None,
         };
         // The buffer pool asks the queue pair's allocator at its first turn, the scheduler answers
         // at its first step, and the pool takes the answer at its second turn: every case starts
@@ -957,6 +962,14 @@ pub(crate) struct Harness {
     pub(crate) steps: u64,
     /// The engine epoch whose session the scheduler serves.
     epoch: u64,
+    /// Each group's KV arena by name, with the units the epoch states of it: what its
+    /// promotion resizes.
+    arenas: Vec<(String, u32)>,
+    /// The ring bytes of the session's queue pairs, which a parked epoch's stand-in pool takes.
+    ring_bytes: usize,
+    /// The epoch this one runs beside ([`Harness::beside`]), parked with its session open; it
+    /// holds a stand-in pool while this one serves.
+    parked: Option<Box<Harness>>,
 }
 
 impl Harness {
@@ -973,13 +986,55 @@ impl Harness {
     /// When this epoch has no session, or an arena's resize is not replied to.
     pub(crate) fn succeed(self, deployment: Deployment) -> Harness {
         let ended = self.epoch;
-        let (groups, units) = (deployment.groups.len(), deployment.kv_units);
         let mut successor = deployment.open(self.pool, ended + 1);
         assert!(successor.pool.close(ended), "epoch {ended} had no session");
-        for index in 0..groups {
-            successor.resize(&format!("kv-{index}"), units);
-        }
+        successor.promote();
         successor
+    }
+
+    /// The engine epoch that runs beside this one with `deployment`, as an update's target
+    /// does: a session of the next epoch opened at the same buffer pool, sharing the regions of
+    /// the same names, promoted as [`Harness::succeed`] promotes it. This epoch is parked with
+    /// its session open, its scheduler stepping no more until [`Harness::roll_back`].
+    ///
+    /// # Panics
+    ///
+    /// When an arena's resize is not replied to.
+    pub(crate) fn beside(mut self, deployment: Deployment) -> Harness {
+        let stand_in = InProcessPool::new(self.ring_bytes);
+        let pool = std::mem::replace(&mut self.pool, stand_in);
+        let mut target = deployment.open(pool, self.epoch + 1);
+        target.promote();
+        target.parked = Some(Box::new(self));
+        target
+    }
+
+    /// The rollback of the epoch [`Harness::beside`] opened: its session closes, and the
+    /// epoch it ran beside serves again, promoted once more (its arenas resized to its own
+    /// units), with whatever it knew of the shared regions when it was parked.
+    ///
+    /// # Panics
+    ///
+    /// When this epoch runs beside none, or an arena's resize is not replied to.
+    pub(crate) fn roll_back(mut self) -> Harness {
+        let mut serving = *self.parked.take().expect("this epoch runs beside none");
+        let stand_in = InProcessPool::new(self.ring_bytes);
+        serving.pool = std::mem::replace(&mut self.pool, stand_in);
+        assert!(
+            serving.pool.close(self.epoch),
+            "epoch {} had no session",
+            self.epoch
+        );
+        serving.promote();
+        serving
+    }
+
+    /// The promotion's resize of each group's KV arena to the units the epoch states, which
+    /// leases the arena's ledger to this epoch's queue pair.
+    fn promote(&mut self) {
+        for (name, units) in self.arenas.clone() {
+            self.resize(&name, units);
+        }
     }
 
     /// One pass of the engine's loop over the scheduler: the buffer pool's turn, every message of
