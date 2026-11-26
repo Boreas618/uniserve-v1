@@ -25,8 +25,8 @@ const WINDOW: ContextPolicy = ContextPolicy::windowed(8);
 /// The model of a full-attention cache group (class 0) and a sliding window (class 1).
 const HYBRID: [(ContextPolicy, u32); 2] = [(ContextPolicy::append(), BLOCK), (WINDOW, BLOCK)];
 
-/// A prompt whose blocks outnumber the arena's units ends with the pool's refusal of its pages
-/// when every block must be held at once (full attention), and is computed in chunks when a
+/// A prompt whose blocks outnumber the arena's units is rejected before it is scheduled when every
+/// block must be held at once (full attention), and is computed in chunks when a
 /// sliding window bounds the blocks that must coexist, giving up the blocks behind its window as
 /// it goes (SD §4.4 "The blocks a call needs").
 #[test]
@@ -36,7 +36,7 @@ fn a_prompt_longer_than_the_region_is_computed_in_chunks_when_a_window_bounds_it
     let refused = full.submit(token(1, 40, 2));
     full.settle(50);
     assert!(
-        full.finished_with(refused, FinishReason::Error),
+        full.rejected_for_capacity(refused),
         "{:?}",
         full.events(refused)
     );
@@ -131,7 +131,7 @@ fn a_sliding_window_gives_up_its_blocks_behind_the_window_and_never_one_a_later_
 /// A model with a recurrent state holds, beside its appended blocks, the state's live page and,
 /// for a request that writes the cache, the checkpoint after each whole block its positions
 /// cross, which its commits snapshot. A prompt whose pages with those checkpoints outnumber the
-/// arena's units is refused its pages before it computes anything, while a request of the same
+/// arena's units is rejected before it is scheduled, while a request of the same
 /// prompt that writes nothing takes no checkpoint and runs (SD §3.4 "Recurrent-state
 /// checkpoints", §4.3 "Writing").
 #[test]
@@ -145,7 +145,7 @@ fn a_recurrent_state_s_checkpoints_count_toward_the_pages_a_prompt_needs() {
     let refused = harness.submit(token(1, 5 * BLOCK, 2));
     harness.settle(50);
     assert!(
-        harness.finished_with(refused, FinishReason::Error),
+        harness.rejected_for_capacity(refused),
         "{:?}",
         harness.events(refused)
     );

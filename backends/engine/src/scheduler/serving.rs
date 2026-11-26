@@ -86,6 +86,10 @@ enum StoreEnd {
     Failed,
 }
 
+/// The rejection of a waiting request whose prompt no group that serves it can hold, even through
+/// the growth its arenas have outstanding (`docs/architecture.md`, "Recompute preemption").
+const EXCEEDS_CAPACITY: &str = "request exceeds total KV capacity";
+
 /// A group's launched step: the machine's token, the outcome of each row as its part's output
 /// returns, and the parts still running.
 pub(super) struct Launched {
@@ -315,7 +319,10 @@ impl Scheduler {
 
     /// The waiting requests the schedule rejects end now; then the waiting requests reach the
     /// machine in their order while a group has a slot: each on the token group that holds the
-    /// fewest requests below its slots, and that encodes images for a request with images.
+    /// fewest requests below its slots among those whose arenas reach its prompt's pages, and
+    /// that encodes images for a request with images. A request whose prompt no group serving it
+    /// reaches, even through the growth outstanding, is rejected as invalid (`EXCEEDS_CAPACITY`)
+    /// before any event of its scheduling.
     pub(super) fn admit(&mut self) {
         if self.waiting.is_empty() || self.paused || self.draining.is_some() {
             return;
@@ -329,11 +336,45 @@ impl Scheduler {
             if self.lists_first() && !self.listing.is_empty() {
                 break;
             }
-            let home = (0..self.groups.len())
+            let Some((prompt, writes, warm_up)) = self
+                .cache
+                .get(&id)
+                .map(|entry| (entry.prompt.len(), entry.input.cache.write, entry.warm_up))
+            else {
+                self.waiting.pop_front();
+                continue;
+            };
+            // The groups that serve the request and whose arenas hold its prompt's pages, now or
+            // through the growth they have outstanding ([`Scheduler::reach`]): a prompt within
+            // that growth waits for the room on such a group.
+            let serving: Vec<usize> = (0..self.groups.len())
+                .filter(|&index| self.homes_request(index, id))
+                .collect();
+            let holding: Vec<usize> = serving
+                .iter()
+                .copied()
+                .filter(|&index| self.shortfall(index, prompt, writes).is_none())
+                .collect();
+            // A prompt no serving group can ever hold is rejected before the machine admits it,
+            // so it is never scheduled and holds no owner; the requests behind it go on.
+            if !serving.is_empty() && holding.is_empty() {
+                self.waiting.pop_front();
+                self.cache.remove(&id);
+                if warm_up {
+                    self.arrive_behind_warm_up(id);
+                } else {
+                    let rejection = Event::Rejected {
+                        kind: RejectionKind::Invalid,
+                        message: EXCEEDS_CAPACITY.to_owned(),
+                    };
+                    self.send_unheld(id, rejection);
+                }
+                continue;
+            }
+            let home = holding
+                .into_iter()
                 .filter(|&index| {
-                    self.homes_request(index, id)
-                        && self.groups[index].held < self.slots(index)
-                        && self.hosts_images(index, id)
+                    self.groups[index].held < self.slots(index) && self.hosts_images(index, id)
                 })
                 .min_by_key(|&index| self.groups[index].held);
             let Some(home) = home else {
@@ -396,23 +437,7 @@ impl Scheduler {
             };
             self.groups[home].held += 1;
             self.homes.insert(id, home);
-            let prompt = arrival.prompt.len();
-            let writes = !arrival.no_write;
             self.take(Input::Arrived(arrival));
-            // A prompt whose pages the group's arenas cannot hold at once, even through the growth
-            // they have outstanding, ends with an error before it computes anything, as the pool
-            // refuses pages past an arena's size; one within that growth waits for the room.
-            if let Some((arena, need, size)) = self.shortfall(home, prompt, writes) {
-                self.refuse(
-                    id,
-                    format!(
-                        "the arenas of worker group {home} cannot hold the pages of a \
-                         {prompt}-token context ({need} bytes of arena {arena}, which reaches \
-                         {size}): {:?}",
-                        runtime::Cause::Size
-                    ),
-                );
-            }
             self.perform();
         }
     }
@@ -2621,15 +2646,19 @@ impl Scheduler {
             }
             _ => self.unhold(home),
         }
-        // A request of the daemon that took the warm-up request's id arrives now.
         if entry.warm_up {
-            let (behind, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.behind_warm_up)
-                .into_iter()
-                .partition(|(input, ..)| input.request_id() == id);
-            self.behind_warm_up = others;
-            for (input, window, conditions) in behind {
-                self.arrive(input, window, false, conditions);
-            }
+            self.arrive_behind_warm_up(id);
+        }
+    }
+
+    /// The warm-up request `id` left: a request of the daemon that took its id arrives now.
+    fn arrive_behind_warm_up(&mut self, id: RequestId) {
+        let (behind, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.behind_warm_up)
+            .into_iter()
+            .partition(|(input, ..)| input.request_id() == id);
+        self.behind_warm_up = others;
+        for (input, window, conditions) in behind {
+            self.arrive(input, window, false, conditions);
         }
     }
 }

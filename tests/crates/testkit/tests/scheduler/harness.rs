@@ -42,7 +42,7 @@ use proto::config::{
 use proto::report::SchedulerStats;
 use proto::request::{
     Event, FinishReason, GenerationFeatures, GenerationLimits, GenerationRequest, ImageEncoder,
-    ImageEncoderInput, ImageInput, MigrationCause, RequestId,
+    ImageEncoderInput, ImageInput, MigrationCause, RejectionKind, RequestId,
 };
 use service::lock;
 use storage::Key;
@@ -1467,6 +1467,16 @@ impl Harness {
     /// Whether request `id`'s life ended with `Finished` for `reason`.
     pub(crate) fn finished_with(&self, id: RequestId, reason: FinishReason) -> bool {
         matches!(self.terminal(id), Some(Event::Finished { reason: of, .. }) if of == reason)
+    }
+
+    /// Whether request `id` was rejected as invalid for a prompt no cache can hold, before any
+    /// other event of its: it was never scheduled.
+    pub(crate) fn rejected_for_capacity(&self, id: RequestId) -> bool {
+        matches!(
+            &self.events(id)[..],
+            [Event::Rejected { kind: RejectionKind::Invalid, message }]
+                if message == "request exceeds total KV capacity"
+        )
     }
 
     /// The blocks the buffer pool holds for requests: slot rows and private blocks, in every

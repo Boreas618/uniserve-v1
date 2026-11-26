@@ -347,31 +347,22 @@ fn a_request_with_input_images_no_group_encodes_is_rejected_at_arrival() {
     assert_eq!(harness.tokens(text).len(), 4);
 }
 
-/// A request whose prompt needs more blocks than the whole cache holds ends with an error once
-/// the buffer pool refuses its pages for their size, and is never computed; the request behind
-/// it runs (BP: a `Grow` whose item needs more bytes than its arena holds is refused with
-/// `Cause::Size`).
+/// A request whose prompt needs more blocks than the whole cache holds is rejected as invalid
+/// before it is queued, and is never scheduled or computed; the request behind it runs (the
+/// architecture's recompute preemption: a request that can never fit).
 #[test]
-fn a_request_longer_than_the_whole_cache_ends_with_an_error_and_the_queue_runs() {
+fn a_request_longer_than_the_whole_cache_is_rejected_and_the_queue_runs() {
     let mut harness = Deployment::tokens().kv_units(4).build();
     let long = harness.submit(token(1, 40, 4));
     let short = harness.submit(token(2, 6, 4));
     harness.settle(100);
 
     let events = harness.events(long);
-    let [
-        Event::Scheduled { .. },
-        Event::Error { message },
-        Event::Finished {
-            reason: FinishReason::Error,
-            completion_tokens: 0,
-            ..
-        },
-    ] = &events[..]
-    else {
+    let [Event::Rejected { kind, message }] = &events[..] else {
         panic!("{events:?}");
     };
-    assert!(message.contains("Size"), "{message}");
+    assert_eq!(*kind, RejectionKind::Invalid);
+    assert_eq!(message, "request exceeds total KV capacity");
     assert!(harness.batches_of(long).is_empty());
     let (tokens, _) = lifecycle(&harness, short);
     assert_eq!(tokens.len(), 4);

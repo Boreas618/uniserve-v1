@@ -120,8 +120,8 @@ fn a_flush_evicts_the_published_blocks_no_request_holds() {
 
 /// `Resize` asks the buffer pool for the arena's quota of `units` of its part bytes and is
 /// responded to at its `Resized`, with the units the arena takes; those units bound the pages
-/// placed from then on: with no growth outstanding, a prompt the smaller arena cannot hold ends
-/// with an error, computing nothing, and the same prompt runs once the arena grew back
+/// placed from then on: with no growth outstanding, a prompt the smaller arena cannot hold is
+/// rejected, computing nothing, and the same prompt runs once the arena grew back
 /// (SD §2.4 `Resize`).
 #[test]
 fn a_resize_is_replied_at_resized_and_bounds_the_pages_placed() {
@@ -149,7 +149,7 @@ fn a_resize_is_replied_at_resized_and_bounds_the_pages_placed() {
     let refused = harness.submit(token(1, 40, 2));
     harness.settle(50);
     assert!(
-        harness.finished_with(refused, FinishReason::Error),
+        harness.rejected_for_capacity(refused),
         "{:?}",
         harness.events(refused)
     );
@@ -163,8 +163,8 @@ fn a_resize_is_replied_at_resized_and_bounds_the_pages_placed() {
 
 /// While its arena has growth outstanding (`Message::Growing`), as a target's arena after an
 /// epoch switch does, a prompt the arena does not hold yet and holds at the growth's units waits,
-/// computing nothing, and runs to its end once the arena grew; a prompt past those units ends
-/// with an error at once.
+/// computing nothing, and runs to its end once the arena grew; a prompt past those units is
+/// rejected at once.
 #[test]
 fn a_prompt_within_the_growth_outstanding_waits_for_it_and_runs() {
     let mut harness = Deployment::tokens().build();
@@ -186,7 +186,7 @@ fn a_prompt_within_the_growth_outstanding_waits_for_it_and_runs() {
     let refused = harness.submit(token(2, 257 * BLOCK, 2));
     harness.run_until(50, |harness| harness.terminal(refused).is_some());
     assert!(
-        harness.finished_with(refused, FinishReason::Error),
+        harness.rejected_for_capacity(refused),
         "{:?}",
         harness.events(refused)
     );
