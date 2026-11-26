@@ -91,9 +91,14 @@ pub(super) struct Entry {
     /// The tokens `Requests` committed to its record on this engine, in order: with `prompt`,
     /// its record, which a published block's event states.
     pub(super) generated: Vec<u32>,
-    /// The runs of shared blocks its maps named that wait for their keys' commits: it forms no
-    /// step until they are pinned.
+    /// The runs of shared blocks its maps named that wait for their keys' commits, its
+    /// admission map's pins the pool has not answered, and its clones not copied: it forms no
+    /// step until none is left.
     pub(super) pins: u32,
+    /// Whether an admission map of the request found blocks the pool no longer holds and the
+    /// request was admitted again without them ([`Scheduler::map_missed`]): a second such map
+    /// ends it.
+    pub(super) missed: bool,
     /// The `(class, position)` of the blocks the host tier's loads put in the owner's pages
     /// before its admission: its admission's map pins none of them again.
     pub(super) loaded: Vec<(u8, u32)>,
@@ -161,6 +166,7 @@ impl Entry {
             moving: false,
             generated: Vec::new(),
             pins: 0,
+            missed: false,
             loaded: Vec::new(),
             unanswered: 0,
             checkpoints: std::collections::BTreeSet::new(),

@@ -471,3 +471,43 @@ fn a_successor_finds_on_the_host_the_blocks_it_found_cached_once_they_leave_the_
     let (hit, host) = hits(&mut successor);
     assert_eq!((hit - found.0, host - found.1), (12, 12));
 }
+
+/// A map of blocks another session evicted since this scheduler learned them is a miss, not an
+/// error (SD §4.4 "Pins, loads, clones and prefetches"): an epoch that computed and stored a
+/// prompt is rolled back to after the epoch beside it, sharing its regions, evicted the prompt's
+/// device copies; its next request of the prompt, which it maps from what it knew, is admitted
+/// again without them, loads the prompt from the host and runs to its end.
+#[test]
+fn a_map_of_blocks_another_session_evicted_loads_them_from_the_host_instead() {
+    let mut serving = Deployment::tokens().host(64).build();
+    let computed = serving.submit(token(1, 13, 3));
+    serving.settle(100);
+    let keys = keys_of(&commits(&serving, serving.owner(computed, A).unwrap()), 0);
+    let held = on_the_host(&serving);
+    assert!(keys.iter().all(|key| held.contains(key)), "{held:?}");
+
+    // The target finds the prompt on the device, then evicts it there.
+    let mut target = serving.beside(Deployment::tokens().host(64));
+    let reader = target.submit(sharing(2, 1, 13, 2));
+    target.run_until(200, |harness| harness.terminal(reader).is_some());
+    // Once the reader ended and gave its blocks back, the flush evicts them; its evictions
+    // reach the pool with the steps after it.
+    target.settle(50);
+    let (reply, flushed) = crossbeam_channel::bounded(1);
+    target.apply(Message::Flush(reply));
+    target.run_until(10, |_| flushed.try_recv().is_ok());
+    target.run(10);
+
+    let mut serving = target.roll_back();
+    let before = hits(&mut serving);
+    let again = serving.submit(sharing(3, 1, 13, 2));
+    serving.run_until(200, |harness| harness.terminal(again).is_some());
+    assert!(
+        serving.finished_with(again, FinishReason::MaxTokens),
+        "{:?}",
+        serving.terminal(again)
+    );
+    assert_eq!(first_written(&serving, again), Some(12));
+    let (hit, host) = hits(&mut serving);
+    assert_eq!((hit - before.0, host - before.1), (12, 12));
+}

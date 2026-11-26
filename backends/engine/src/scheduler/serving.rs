@@ -1641,7 +1641,104 @@ impl Scheduler {
         });
         if let Some(entry) = self.cache.get_mut(&request) {
             entry.unanswered += 1;
+            // An admission's map holds the request until its answer, so that a map the pool
+            // answers short finds it with no step formed ([`Scheduler::map_missed`]).
+            if !replaces {
+                entry.pins += 1;
+                self.mapping_pins.insert((owner, class, at));
+            }
         }
+    }
+
+    /// The pool answered the pin of `owner`'s run at `(class, at)`. Returns whether it was an
+    /// admission's map, which then holds the request no more.
+    fn map_answered(&mut self, owner: OwnerId, class: u8, at: u32) -> bool {
+        if !self.mapping_pins.remove(&(owner, class, at)) {
+            return false;
+        }
+        if let Some(entry) = self
+            .request_of(owner)
+            .and_then(|id| self.cache.get_mut(&id))
+        {
+            entry.pins = entry.pins.saturating_sub(1);
+        }
+        true
+    }
+
+    /// An admission's map of `owner` at `(class, at)` named `keys` and the pool pinned the first
+    /// `pinned` of them: it holds no device copy of the rest, which another session sharing the
+    /// regions evicted after this scheduler learned them (the pool pins up to the first key no
+    /// device copy serves). The request, which forms no step before its map is answered, is
+    /// preempted, giving back what it holds (the pinned blocks, not the positions the pool
+    /// never pinned); the machine forgets each vanished block, keeping its host copy when the
+    /// tier holds one (`Demote`; `Reclaim` otherwise), without an eviction; and the request is
+    /// resumed as preempted requests are, mapping what the device and the host tier still hold
+    /// and computing the rest.
+    ///
+    /// Returns `false`, changing nothing, when the miss cannot stand for the map: a request
+    /// that missed before, one with a step formed, or vanished keys the machine does not know.
+    /// The caller then ends the request as for any other short pin.
+    fn map_missed(
+        &mut self,
+        owner: OwnerId,
+        class: u8,
+        at: u32,
+        keys: &[Key],
+        pinned: usize,
+    ) -> bool {
+        let Some(id) = self.request_of(owner) else {
+            return false;
+        };
+        if self.cache.get(&id).is_none_or(|entry| entry.missed)
+            || !self.serving.preemptible().contains(&id.0)
+        {
+            return false;
+        }
+        let vanished: Vec<(usize, Key)> = keys
+            .iter()
+            .skip(pinned)
+            .filter_map(|key| self.blocks.ids.get(key).map(|block| (*block, *key)))
+            .collect();
+        if vanished.is_empty() {
+            return false;
+        }
+
+        let named = u32::try_from(keys.len()).unwrap_or(u32::MAX);
+        let held = u32::try_from(pinned).unwrap_or(u32::MAX);
+        tracing::info!(
+            request = id.0,
+            named,
+            held,
+            "an admission's map found blocks the pool no longer holds: the request is \
+             admitted again without them"
+        );
+        if let Some(entry) = self.cache.get_mut(&id) {
+            entry.missed = true;
+        }
+        self.unpinned.entry(owner).or_default().push((
+            class,
+            at.saturating_add(held),
+            at.saturating_add(named),
+        ));
+        self.preempt(id);
+
+        let tier: std::collections::HashSet<evoserve_core::key::Key> = self
+            .serving
+            .contexts()
+            .tier_blocks()
+            .into_iter()
+            .map(|(digest, _)| digest)
+            .collect();
+        for (block, key) in vanished {
+            self.vanished.insert(block);
+            if tier.contains(&evoserve_core::key::Key(key.0)) {
+                self.take(Input::Demote { block });
+            } else {
+                self.take(Input::Reclaim { block });
+            }
+        }
+        self.perform();
+        true
     }
 
     /// Whether a `Commit` of `owner` waits for the pool's answer.
@@ -1858,6 +1955,14 @@ impl Scheduler {
                 _ => runs.push((class, at, 1)),
             }
         }
+        // The positions a short admission map named and the pool never pinned are not the
+        // owner's: each run leaves them out.
+        if let Some(unpinned) = self.unpinned.remove(&owner) {
+            runs = runs
+                .into_iter()
+                .flat_map(|run| without(run, &unpinned))
+                .collect();
+        }
         let releases = runs
             .into_iter()
             .map(|(class, at, count)| runtime::Request::Release {
@@ -1886,6 +1991,7 @@ impl Scheduler {
 
     /// `Reclaim`: a granted block is evicted under its key.
     fn reclaimed(&mut self, reclaim: &Reclaim) {
+        let vanished = self.vanished.remove(&reclaim.block());
         if !reclaim.granted() {
             return;
         }
@@ -1897,6 +2003,10 @@ impl Scheduler {
                     tiers: 0,
                 });
                 self.block_event(BlockEvent::Settled { key: key.0 });
+            }
+            // A block whose device copy the pool no longer holds has nothing to evict.
+            if vanished {
+                return;
             }
             // A store under way copies the block from its device pages, which the pool keeps
             // until the copy ends: the eviction waits for it.
@@ -2776,10 +2886,20 @@ impl Scheduler {
             }
             // A pin that holds fewer blocks than it named leaves the request's prefix without
             // the values the machine maps there: the request cannot run on it.
-            (runtime::Request::Pin { owner, keys, .. }, Completion::Pinned { blocks, .. })
-                if blocks.len() < keys.len() =>
-            {
-                if let Some(id) = self.request_of(*owner) {
+            (
+                runtime::Request::Pin {
+                    owner,
+                    class,
+                    at,
+                    keys,
+                },
+                Completion::Pinned { blocks, .. },
+            ) if blocks.len() < keys.len() => {
+                // An admission's map short of blocks another session evicted is a miss: the
+                // request is admitted again without them. Any other short pin ends it.
+                let mapping = self.map_answered(*owner, *class, *at);
+                let missed = mapping && self.map_missed(*owner, *class, *at, keys, blocks.len());
+                if !missed && let Some(id) = self.request_of(*owner) {
                     self.refuse(
                         id,
                         format!(
@@ -2792,7 +2912,27 @@ impl Scheduler {
                     self.perform();
                 }
             }
-            (runtime::Request::Pin { owner, .. }, Completion::Refused { cause }) => {
+            (
+                runtime::Request::Pin {
+                    owner, class, at, ..
+                },
+                Completion::Pinned { .. },
+            ) => {
+                // The map is whole: the request forms its steps once nothing else holds it.
+                if self.map_answered(*owner, *class, *at)
+                    && let Some(id) = self.request_of(*owner)
+                    && self.cache.get(&id).is_some_and(|entry| entry.pins == 0)
+                {
+                    self.release_held(id);
+                }
+            }
+            (
+                runtime::Request::Pin {
+                    owner, class, at, ..
+                },
+                Completion::Refused { cause },
+            ) => {
+                self.map_answered(*owner, *class, *at);
                 if let Some(id) = self.request_of(*owner) {
                     self.refuse(
                         id,
@@ -4004,4 +4144,22 @@ fn requested_candidates(entries: &mut Vec<proto::request::TokenLogprob>, count: 
         }
     }
     entries.truncate(kept);
+}
+
+/// The parts of the release run `(class, at, count)` outside every span `(class, first, end)`
+/// of `spans` of its class, as runs of the same form.
+fn without(run: (u8, u32, u32), spans: &[(u8, u32, u32)]) -> Vec<(u8, u32, u32)> {
+    let (class, at, count) = run;
+    let mut parts = vec![(at, at.saturating_add(count))];
+    for &(_, first, end) in spans.iter().filter(|(of, ..)| *of == class) {
+        parts = parts
+            .into_iter()
+            .flat_map(|(start, stop)| [(start, stop.min(first)), (start.max(end), stop)])
+            .filter(|(start, stop)| start < stop)
+            .collect();
+    }
+    parts
+        .into_iter()
+        .map(|(start, stop)| (class, start, stop - start))
+        .collect()
 }

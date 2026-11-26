@@ -236,6 +236,16 @@ pub struct Scheduler {
     /// The keys of granted reclaims whose block a host-tier store still copies: the pool keeps
     /// a block a copy reads, so each is evicted once its store ended ([`Scheduler::stored`]).
     behind_stores: Vec<storage::Key>,
+    /// The admission maps' pins the pool has not answered, by owner, class and first
+    /// position: the request forms no step until they are answered, so that a pin the pool
+    /// answers short finds it idle ([`Scheduler::map_missed`]).
+    mapping_pins: HashSet<(OwnerId, u8, u32)>,
+    /// The positions, by owner, of `(class, first, end)` that an admission map's pin named and
+    /// the pool did not pin: a release of the owner leaves them out.
+    unpinned: HashMap<OwnerId, Vec<(u8, u32, u32)>>,
+    /// The machine's identities of blocks whose device copies the pool no longer holds (another
+    /// session evicted them): their reclaim forgets them without an `Evict`.
+    vanished: HashSet<usize>,
     /// The machine's `Load`s whose blocks the pool has not all answered.
     loading: Vec<serving::Loading>,
     /// The owner and position each host-tier load's copy fills, by the number of its `Load`:
@@ -549,6 +559,9 @@ impl Scheduler {
             storing: Vec::new(),
             store_copies: HashMap::new(),
             behind_stores: Vec::new(),
+            mapping_pins: HashSet::new(),
+            unpinned: HashMap::new(),
+            vanished: HashSet::new(),
             loading: Vec::new(),
             load_copies: HashMap::new(),
             listed_once: false,
