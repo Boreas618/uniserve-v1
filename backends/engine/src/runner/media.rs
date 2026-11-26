@@ -35,6 +35,13 @@
 //! (`Graphs::prepare_inputs`), so they land where the graph reads them. A captured call is lent
 //! its contexts alone: no other buffer of the request's and no prompt ids.
 //!
+//! A replayed call is started (`Runner::start`) rather than computed to its end: the runner
+//! issues its copies and its graph on its stream and a lander thread of its own waits for the
+//! device and wakes the worker, which meanwhile prepares the request's next call, whose host
+//! values its forward computes while the device runs this one; the worker then ends the call
+//! (`Runner::execute`). Every call of the runner issues on its one stream, so a later call reads
+//! what an earlier one wrote, and a slot's buffers released meanwhile are reused only behind it.
+//!
 //! A captured forward issues its collectives inside its graph, so the started exchanges of a
 //! sequence-parallel network run beside the computation they overlap, and a replay launches a
 //! call's kernels with one launch. A bucket whose capture failed, and one whose graph an earlier
@@ -52,7 +59,7 @@ use std::sync::{Arc, Mutex};
 use evoserve::model::Decoding;
 use evoserve::processor::{Decoded, Muxing};
 use evoserve::request::Media;
-use platform::{CopyBatch, SourceOrder, Stream};
+use platform::{CopyBatch, Event, EventFlags, SourceOrder, Stream};
 use proto::MappedMedia;
 use proto::request::ArtifactMedia as _;
 use proto::request::RequestId;
@@ -318,6 +325,69 @@ pub(crate) struct MediaRunner {
     /// finished (`Outputs::finishing`): a replayed call's, which its forward on the meta
     /// device states as the eager call would.
     finishing: RefCell<Vec<(String, u32, u32)>>,
+    /// The thread that waits for each started call's end on the device, made by the first start.
+    lander: Option<Lander>,
+    /// Each started batch's call, until the worker ends it: its row, what its landing found and
+    /// the rows of the request's buffers it finishes (`Outputs::finishing`).
+    started: HashMap<crate::batch::BatchId, Started>,
+}
+
+/// A started call: its row, what its landing found and the rows of the request's buffers it
+/// finishes.
+type Started = (MediaRow, Arc<Landed>, Vec<(String, u32, u32)>);
+
+/// What a started call's landing found: `None` until the device completed the call, then the
+/// wait's outcome.
+type Landed = Mutex<Option<std::result::Result<(), String>>>;
+
+/// A started call to land: the event behind its last copy, where its outcome goes, and what wakes
+/// the worker once it is there.
+struct Landing {
+    event: Event,
+    landed: Arc<Landed>,
+    resume: crate::error::Waker,
+}
+
+/// The runner's lander: a thread that waits for each started call's event, in the order the calls
+/// were started, records the outcome and wakes the worker ([`Runner::start`]). It ends once the
+/// runner is dropped and every call passed to it was landed.
+struct Lander {
+    calls: Option<crossbeam_channel::Sender<Landing>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Lander {
+    /// Starts the thread.
+    fn spawn() -> Result<Self> {
+        let (calls, landings) = crossbeam_channel::unbounded::<Landing>();
+        let thread = std::thread::Builder::new()
+            .name("media-lander".to_owned())
+            .spawn(move || {
+                for landing in landings {
+                    let outcome = landing
+                        .event
+                        .synchronize()
+                        .map_err(|error| error.to_string());
+                    *lock(&landing.landed) = Some(outcome);
+                    (landing.resume)();
+                }
+            })
+            .map_err(|error| Error::transport_source("starting a media runner's lander", error))?;
+        Ok(Self {
+            calls: Some(calls),
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Lander {
+    fn drop(&mut self) {
+        // Closing the channel ends the thread once it landed every call passed to it.
+        self.calls.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// A video unit encoding on a thread of its own: its first frame, its frames, and the thread
@@ -401,6 +471,8 @@ impl MediaRunner {
             current: RefCell::new(None),
             used: FirstUses::new(),
             finishing: RefCell::new(Vec::new()),
+            lander: None,
+            started: HashMap::new(),
         })
     }
 
@@ -827,8 +899,9 @@ impl MediaRunner {
         ))?;
         let captured = self.captures.captures(function);
         let bucket = media_bucket(function, &media);
-        let replayed = captured && self.replayed(&bucket, (&pages, held), (&media, row.call))?;
+        let replayed = captured && self.replays(&bucket, (&media, row.call))?;
         let finished = if replayed {
+            self.replay(&bucket, (&pages, held), &media)?;
             self.finishing.take()
         } else {
             let call = lent(&self.contexts, &pages, held, &media, (function, row.call));
@@ -864,11 +937,7 @@ impl MediaRunner {
     /// What every call of `row`'s request on the rank begins with: keeps the containers its row
     /// carries, binds `function`'s partition, and returns the request's record and the slot's
     /// live pages, the request's buffers held; `None` for a call another rank computes.
-    fn begin(
-        &mut self,
-        function: &str,
-        row: &MediaRow,
-    ) -> Result<Option<Begun>> {
+    fn begin(&mut self, function: &str, row: &MediaRow) -> Result<Option<Begun>> {
         // The containers ride the request's first call: the rank keeps them for whichever of
         // the request's calls it computes first.
         if !row.media.is_empty() {
@@ -909,6 +978,70 @@ impl MediaRunner {
             output.media_output = self.mux(function, row)?;
         }
         Ok(output)
+    }
+
+    /// Starts `row`'s call of `function` from its bucket's graph ([`MediaRunner::replays`]) and
+    /// hands its end to the lander, which wakes the worker through `resume`; `false`, having
+    /// issued nothing, for a call the rank computes otherwise.
+    fn start_call(
+        &mut self,
+        (batch, function): (crate::batch::BatchId, &str),
+        row: &MediaRow,
+        resume: crate::error::Waker,
+    ) -> Result<bool> {
+        let computes = self.computes.iter().any(|computed| computed == function);
+        if !computes || !self.captures.captures(function) || self.stream.is_none() {
+            return Ok(false);
+        }
+        // Whether the call replays is settled before it begins, so a call computed otherwise
+        // begins once, in `MediaRunner::call` (its moves of buffers are collectives every rank
+        // of the group meets once).
+        let Some(media) = row.record.clone() else {
+            return Ok(false);
+        };
+        let bucket = media_bucket(function, &media);
+        self.partition(function)?;
+        if !self.replays(&bucket, (&media, row.call))? {
+            return Ok(false);
+        }
+        if self.lander.is_none() {
+            self.lander = Some(Lander::spawn()?);
+        }
+
+        let (media, pages) = self.begin(function, row)?.ok_or(Error::Invariant(
+            "a call the rank computes begins on it".into(),
+        ))?;
+        let held = self.held.get(&row.slot).ok_or(Error::Invariant(
+            "the slot's buffers were just allocated".into(),
+        ))?;
+        self.replay(&bucket, (&pages, held), &media)?;
+        let finished = self.finishing.take();
+
+        let stream = self
+            .stream
+            .as_ref()
+            .ok_or(Error::State("a runner that holds no device starts no call"))?;
+        let event = Event::new(EventFlags::default());
+        let recorded = event.record(stream);
+        let landed = Arc::new(Landed::default());
+        let landing = Landing {
+            event,
+            landed: Arc::clone(&landed),
+            resume,
+        };
+        let sent = self
+            .lander
+            .as_ref()
+            .and_then(|lander| lander.calls.as_ref())
+            .is_some_and(|calls| calls.send(landing).is_ok());
+        if recorded.is_err() || !sent {
+            // A call that is not landed leaves nothing running: it is waited for here.
+            self.synchronize()?;
+            recorded?;
+            return Err(Error::State("the media runner's lander has stopped"));
+        }
+        self.started.insert(batch, (row.clone(), landed, finished));
+        Ok(true)
     }
 
     /// Captures every bucket the runner captures (module documentation, "Captured calls"), in
@@ -984,21 +1117,15 @@ impl MediaRunner {
         Ok(kernels.number())
     }
 
-    /// Computes a call of `bucket` at `index` of `media` from the bucket's graph, `held` the
-    /// request's buffers and `pages` the slot's live pages: the slot's contexts copied into the
-    /// captured state, the graph replayed over them and the state copied back. Returns whether it
-    /// did: not for a bucket with no graph of the serving generation, nor for a call whose
-    /// launches are not the graph's, which the caller computes eagerly.
+    /// Whether the call at `index` of `media` replays `bucket`'s graph, which it then prepares
+    /// for [`MediaRunner::replay`]: not for a bucket with no graph of the serving generation,
+    /// nor for a call whose launches are not the graph's, which the caller computes eagerly.
+    /// It issues nothing on the device; the function's partition is bound before it.
     ///
     /// # Errors
     ///
-    /// What the forward of the call's host values or the replay refuses.
-    fn replayed(
-        &self,
-        bucket: &Bucket,
-        (pages, held): (&[Option<Tensor>], &Held),
-        (media, index): (&Arc<Media>, u32),
-    ) -> Result<bool> {
+    /// What the forward of the call's host values refuses.
+    fn replays(&self, bucket: &Bucket, (media, index): (&Arc<Media>, u32)) -> Result<bool> {
         let serving = self.graphs.generation();
         if self.refused.contains(bucket) || self.captured.get(bucket) != Some(&serving) {
             return Ok(false);
@@ -1011,7 +1138,18 @@ impl MediaRunner {
             tracing::debug!(%bucket, "a media call launches otherwise than its bucket's graph");
             return Ok(false);
         }
+        Ok(true)
+    }
 
+    /// Replays `bucket`'s graph, which [`MediaRunner::replays`] prepared for the call of `media`:
+    /// the slot's contexts among `pages` and `held` are copied into the captured state before
+    /// the launch and back after it, all on the runner's stream.
+    fn replay(
+        &self,
+        bucket: &Bucket,
+        (pages, held): (&[Option<Tensor>], &Held),
+        media: &Media,
+    ) -> Result<()> {
         // Into the captured state before the launch, and back to the slot's contexts after it.
         let inward = self.state_copies(pages, held, media)?;
         let outward: Vec<super::DeviceCopy> = inward
@@ -1025,7 +1163,7 @@ impl MediaRunner {
         self.graphs.replay(bucket)?;
         // SAFETY: as above.
         unsafe { super::issue(&outward, self.stream.as_ref()) }?;
-        Ok(true)
+        Ok(())
     }
 
     /// The runs between the slot's contexts a captured call of `media` reads and writes and the
@@ -1674,7 +1812,57 @@ impl Runner for MediaRunner {
         )))
     }
 
+    /// Starts a batch whose one call replays its bucket's graph ([`MediaRunner::start_call`]).
+    fn start(
+        &mut self,
+        batch: &Arc<Batch>,
+        _tables: &BlockTables,
+        _copy_waits: &mut Vec<Arc<super::CopyWait>>,
+        resume: crate::error::Waker,
+    ) -> Result<bool> {
+        let [row] = batch.media.as_slice() else {
+            return Ok(false);
+        };
+        if !batch.shape.is_media() {
+            return Ok(false);
+        }
+        self.start_call((batch.id, &batch.function), row, resume)
+            .inspect_err(|error| {
+                tracing::warn!(
+                    request = row.request.0,
+                    function = %batch.function,
+                    %error,
+                    "a media call failed to start on this rank"
+                );
+            })
+    }
+
     fn execute(&mut self, batch: &Batch, _tables: &BlockTables) -> Result<BatchOutput> {
+        // A started call's device work ended: its landing states how.
+        if let Some((row, landed, finished)) = self.started.remove(&batch.id) {
+            let outcome = lock(&landed)
+                .take()
+                .unwrap_or_else(|| Err("the call was ended before its landing".to_owned()));
+            // The frames the call finished are on the device now, and their units start encoding.
+            let call = match outcome {
+                Ok(()) => self
+                    .encode_finished(&batch.function, &row, &finished)
+                    .and_then(|()| self.ended(&batch.function, &row)),
+                Err(error) => Err(Error::Invariant(format!(
+                    "the device failed the call: {error}"
+                ))),
+            };
+            let call = call.or_else(|error| {
+                Ok::<_, Error>(super::refused(format!(
+                    "the call of `{}` of request {} failed: {error}",
+                    batch.function, row.request.0
+                )))
+            })?;
+            return Ok(BatchOutput {
+                calls: vec![call],
+                ..BatchOutput::default()
+            });
+        }
         if !batch.shape.is_media() {
             return Err(Error::Invalid(format!(
                 "batch {} is a token step, which a media runner serves none of",
