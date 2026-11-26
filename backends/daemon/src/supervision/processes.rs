@@ -635,6 +635,9 @@ impl Processes {
     fn started(&mut self, started: Start) {
         if let Some(launch) = self.launches.get_mut(&started.generation) {
             launch.pid.get_or_insert(started.pid);
+            if launch.epoch.is_none() {
+                launch.epoch = started.epoch;
+            }
             return;
         }
         self.launches.insert(
@@ -643,7 +646,9 @@ impl Processes {
                 host: started.host,
                 group: started.group,
                 rank: u64::from(started.rank),
-                epoch: None,
+                // The epoch the engine claims, which its launch states: a retention of the epoch
+                // names the engine by it once it ended.
+                epoch: started.epoch,
                 pid: Some(started.pid),
                 interface: None,
             },

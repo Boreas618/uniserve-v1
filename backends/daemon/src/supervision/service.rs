@@ -801,9 +801,9 @@ pub(crate) struct LeaderService {
     /// The updater's requests a node has not replied to yet, by request id.
     pending: HashMap<u64, Sender<Reply>>,
     /// The spawns connections asked of a member, by asker and request id, awaiting the member's
-    /// reply, which names the process the updater is told of ([`LeaderService::follow_spawn`]).
-    /// The launch they carry is left out.
-    spawning: HashMap<(Asker, u64), process::Spawn>,
+    /// reply, which names the process the updater is told of ([`LeaderService::follow_spawn`]),
+    /// each with the epoch its launch states. The launch they carry is left out.
+    spawning: HashMap<(Asker, u64), (process::Spawn, Option<u64>)>,
     /// The launches of the nodes this leader lost, whose end no stop can prove until their
     /// node's lease expired.
     in_doubt: Vec<InDoubt>,
@@ -1148,7 +1148,7 @@ impl LeaderService {
         }
         for (node_rank, asker, reply) in replies {
             let key = (asker, reply.id);
-            if let Some(spawn) = self.spawning.remove(&key) {
+            if let Some((spawn, epoch)) = self.spawning.remove(&key) {
                 if matches!(reply.kind, Some(reply::Kind::Spawned(_)))
                     && let Some(member) = self
                         .members
@@ -1157,7 +1157,7 @@ impl LeaderService {
                 {
                     member.started.push(InDoubt::of(&spawn));
                 }
-                self.started(&spawn, &reply);
+                self.started(&spawn, epoch, &reply);
             }
             let Some(stop) = self.stops.get_mut(&key) else {
                 self.deliver(asker, reply);
@@ -1212,7 +1212,7 @@ impl LeaderService {
                         .forwarded
                         .iter()
                         .filter_map(|key| self.spawning.get(key))
-                        .map(InDoubt::of),
+                        .map(|(spawn, _)| InDoubt::of(spawn)),
                 )
                 .map(|launch| InDoubt { expires, ..launch })
                 .collect();
@@ -1342,15 +1342,19 @@ impl LeaderService {
         let Some(request::Kind::Spawn(spawn)) = &request.kind else {
             return;
         };
+        // The epoch the launch states, read before the launch is left out.
+        let epoch = serde_json::from_slice::<proto::config::EngineArgs>(&spawn.launch)
+            .ok()
+            .map(|launch| launch.epoch);
         let spawn = process::Spawn {
             launch: Vec::new(),
             inherit: Vec::new(),
             ..spawn.clone()
         };
         match reply {
-            Some(reply) => self.started(&spawn, reply),
+            Some(reply) => self.started(&spawn, epoch, reply),
             None => {
-                self.spawning.insert((asker, request.id), spawn);
+                self.spawning.insert((asker, request.id), (spawn, epoch));
             }
         }
     }
@@ -1379,8 +1383,9 @@ impl LeaderService {
         (unknown, leased.into_iter().cloned().collect())
     }
 
-    /// Tells the updater of the process `spawn` started, when `reply` states one.
-    fn started(&self, spawn: &process::Spawn, reply: &Reply) {
+    /// Tells the updater of the process `spawn` started, when `reply` states one, with `epoch`,
+    /// the epoch its launch states.
+    fn started(&self, spawn: &process::Spawn, epoch: Option<u64>, reply: &Reply) {
         let Some(reply::Kind::Spawned(Spawned { pid })) = &reply.kind else {
             return;
         };
@@ -1390,6 +1395,7 @@ impl LeaderService {
             rank: spawn.rank,
             generation: spawn.generation,
             pid: *pid,
+            epoch,
         });
         let _ = self.updater.wake.send(());
     }

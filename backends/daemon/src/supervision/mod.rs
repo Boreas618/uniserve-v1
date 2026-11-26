@@ -54,6 +54,10 @@ pub(crate) struct Start {
     pub(crate) generation: u64,
     /// Its process id on its node.
     pub(crate) pid: u32,
+    /// The epoch its launch states: the epoch the engine claims and serves, which its row of the
+    /// process table states from its start on, so a retention of the epoch names it once it
+    /// ended. `None` for a launch that states none the service could read.
+    pub(crate) epoch: Option<u64>,
 }
 
 /// The leader's request socket, which its engine processes connect back
@@ -1083,6 +1087,80 @@ mod tests {
                 return reply;
             }
         }
+    }
+
+    /// A process the service starts for its connection, as the daemon's engine control starts a
+    /// deployment's first launch and the relaunch of a lost engine, is told to the updater with
+    /// the epoch its launch states, so the engine's row of the process table names its epoch
+    /// from its start on.
+    #[test]
+    fn an_engine_control_start_reaches_the_updater_with_its_launchs_epoch() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("process.sock");
+        let daemon = Daemon::start(
+            DaemonOptions {
+                deployment: "model".to_owned(),
+                runtime: ::service::RuntimeDirectory::within(directory.path()).unwrap(),
+                gpus: directory.path().join(gpus::NODE),
+                nnodes: 1,
+                node_rank: 0,
+                host: "localhost".to_owned(),
+                dist_init_addr: None,
+                socket,
+                join_timeout: JOIN_TIMEOUT,
+                node_lease: lease::DEFAULT_NODE_LEASE,
+                storage: storage::Settings::default(),
+                // A process that ends at once: the start is what the case reads.
+                image: PathBuf::from("/bin/true"),
+            },
+            None,
+        )
+        .unwrap();
+        let link = daemon.process_link().expect("the leader's updater link");
+        let address = daemon.address().unwrap().to_owned();
+        let mut client = Connection::connect(&address.parse().unwrap()).unwrap();
+        client
+            .deliver(&Hello {
+                oldest: proto::ENGINE_INTERFACE.oldest(),
+                newest: proto::ENGINE_INTERFACE.newest(),
+                build: proto::BUILD.to_owned(),
+                peer: Some(hello::Peer::Engine(Engine {
+                    deployment: "model".to_owned(),
+                    engine: 0,
+                    interface: 0,
+                })),
+            })
+            .unwrap();
+        let welcome: Welcome = client.recv_next().unwrap();
+        assert_eq!(welcome.refusal, None);
+
+        let mut launch = proto::config::EngineArgs::new(
+            crate::config::engine_config(&crate::config::Config::default()).unwrap(),
+        );
+        launch.engine = 5;
+        launch.epoch = 3;
+        let spawned = ask(
+            &mut client,
+            1,
+            request::Kind::Spawn(proto::process::Spawn {
+                host: "localhost".to_owned(),
+                group: "engine".to_owned(),
+                rank: 0,
+                generation: 5,
+                inherit: Vec::new(),
+                launch: serde_json::to_vec(&launch).unwrap(),
+            }),
+        );
+        assert!(
+            matches!(spawned.kind, Some(reply::Kind::Spawned(_))),
+            "{spawned:?}"
+        );
+
+        let start = link
+            .started
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the updater is told of the start");
+        assert_eq!((start.generation, start.epoch), (5, Some(3)));
     }
 
     /// A leader's service passed on goes on with what it served: the next image responds to a

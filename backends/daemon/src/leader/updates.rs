@@ -734,33 +734,11 @@ impl Leader {
             // The updater keeps the weights of the epochs no replica serves only once every
             // engine of theirs is proven ended, the daemon's process table naming them; an epoch
             // whose engines it names none of is left as it is, since nothing proves they ended.
-            let rows = self.epochs.processes();
-            let of_dead: Vec<&proto::admin::ManagedProcess> = rows
-                .iter()
-                .filter(|row| {
-                    row.generation != 0
-                        && row.epoch.is_some_and(|epoch| dead_epochs.contains(&epoch))
-                })
-                .collect();
-            let epochs: Vec<u64> = dead_epochs
-                .iter()
-                .copied()
-                .filter(|epoch| of_dead.iter().any(|row| row.epoch == Some(*epoch)))
-                .collect();
-            let engines = of_dead
-                .iter()
-                .map(|row| (row.group.clone(), row.generation))
-                .collect();
-            let ended = of_dead
-                .iter()
-                .filter(|row| {
-                    matches!(
-                        row.state,
-                        proto::admin::ProcessState::Stopped | proto::admin::ProcessState::Failed(_)
-                    )
-                })
-                .map(|row| row.generation)
-                .collect();
+            let ClosedEngines {
+                engines,
+                ended,
+                epochs,
+            } = closed_engines(&self.epochs.processes(), &dead_epochs);
             if !epochs.is_empty() {
                 let retained = self
                     .updates
@@ -1445,6 +1423,53 @@ impl Leader {
         }))
         .await?;
         Ok(())
+    }
+}
+
+/// The engines of closed epochs a retention names ([`closed_engines`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ClosedEngines {
+    /// Every engine of a closed epoch, by group and launch generation.
+    pub(crate) engines: Vec<(String, u64)>,
+    /// The launch generations among them whose end the process table states (stopped or
+    /// failed: the node reaped them).
+    pub(crate) ended: Vec<u64>,
+    /// The closed epochs the process table names an engine of: the epochs a retention keeps
+    /// once every engine of theirs is proven ended.
+    pub(crate) epochs: Vec<u64>,
+}
+
+/// The engines of the epochs `closed` that the process table `rows` names, by the epoch each
+/// row states. An epoch whose engines the table names none of is not among them, since nothing
+/// proves they ended.
+pub(crate) fn closed_engines(
+    rows: &[proto::admin::ManagedProcess],
+    closed: &std::collections::BTreeSet<u64>,
+) -> ClosedEngines {
+    let of_closed: Vec<&proto::admin::ManagedProcess> = rows
+        .iter()
+        .filter(|row| row.generation != 0 && row.epoch.is_some_and(|epoch| closed.contains(&epoch)))
+        .collect();
+    ClosedEngines {
+        engines: of_closed
+            .iter()
+            .map(|row| (row.group.clone(), row.generation))
+            .collect(),
+        ended: of_closed
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row.state,
+                    proto::admin::ProcessState::Stopped | proto::admin::ProcessState::Failed(_)
+                )
+            })
+            .map(|row| row.generation)
+            .collect(),
+        epochs: closed
+            .iter()
+            .copied()
+            .filter(|epoch| of_closed.iter().any(|row| row.epoch == Some(*epoch)))
+            .collect(),
     }
 }
 

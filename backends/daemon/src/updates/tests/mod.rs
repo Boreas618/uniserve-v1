@@ -1375,6 +1375,69 @@ fn a_recovery_records_and_publishes_its_epoch_from_the_updaters_outputs() {
     assert_eq!(status["unserved"][0], "replica 1: no device is free");
 }
 
+/// An engine the daemon's engine control started for epoch 1 (a deployment's first launch, a
+/// relaunch) and that was killed is named by its epoch in the process table from its start to
+/// its end: a recovery's retention finds it among the closed epoch's engines, proven ended, and
+/// keeps the epoch's weights, which the recovery's starts may then take their room from. The
+/// relaunch that did not start counts as the epoch's engine too.
+#[test]
+fn a_killed_engine_of_a_closed_epoch_is_retained_by_its_epoch() {
+    const KILLED: u64 = 7;
+    const FAILED_START: u64 = 8;
+
+    let mut deployment = Deployment::new(Refusals::default());
+    deployment
+        .engines
+        .start_controlled_at(HOST, KILLED, BUILD, Some(SERVING));
+    deployment.run();
+    deployment.engines.exit(HOST, KILLED, "signal: 9 (SIGKILL)");
+    deployment
+        .engines
+        .start_controlled_at(HOST, FAILED_START, BUILD, Some(SERVING));
+    deployment.engines.fail(
+        HOST,
+        FAILED_START,
+        "exit status: 1",
+        "preloading CUDA primary context: out of memory",
+    );
+    deployment.run();
+
+    let rows = deployment.epochs.processes();
+    for launch in [KILLED, FAILED_START] {
+        let row = rows
+            .iter()
+            .find(|row| row.generation == launch)
+            .expect("the engine has a row");
+        assert_eq!(row.epoch, Some(SERVING), "{row:?}");
+    }
+    let closed = crate::leader::updates::closed_engines(&rows, &[SERVING].into());
+    assert_eq!(closed.epochs, [SERVING]);
+    assert_eq!(
+        closed.engines,
+        [
+            ("engine".to_owned(), KILLED),
+            ("engine".to_owned(), FAILED_START)
+        ]
+    );
+    assert_eq!(closed.ended, [KILLED, FAILED_START]);
+
+    let retained = deployment.updater.retain(
+        closed.engines,
+        closed.ended,
+        closed.epochs,
+        vec![HOST.to_owned()],
+    );
+    deployment.run();
+    let retentions = deployment.engines.retentions();
+    assert_eq!(retentions.len(), 1);
+    assert_eq!(retentions[0].epochs, [SERVING]);
+    assert_eq!(
+        retained.blocking_recv().expect("the retention ended"),
+        Ok(()),
+        "the weights of the killed engine's epoch are kept"
+    );
+}
+
 /// An engine a recovery starts, which no serving epoch stands beside, asks for room as its load
 /// finds the quota held: the ask reaches the leader, which makes the room from the closed epochs'
 /// storage, and the engine is answered as the leader made it, the recovery going on.
