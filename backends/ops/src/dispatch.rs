@@ -612,11 +612,12 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
     };
 
     let context = context::current("a call")?;
-    let (generation, recording, profiler) = {
+    let (generation, recording, compared, profiler) = {
         let state = context.state();
         (
             state.kernels.clone(),
             state.launches.is_some(),
+            state.uncompared == 0,
             state.profiler.clone(),
         )
     };
@@ -635,7 +636,7 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
 
     // What a compared call's shadow outputs take, the tensors it writes each from an alignment
     // boundary, is counted only when the table will hold it.
-    let shadow = recording.then(|| {
+    let shadow = (recording && compared).then(|| {
         let mut arguments = arguments.clone();
         let written = arguments.written();
         for operand in &written {

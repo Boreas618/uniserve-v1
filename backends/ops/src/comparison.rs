@@ -749,19 +749,25 @@ pub fn current() -> Option<(Arc<Mutex<Comparison>>, Stream)> {
 /// per-call shadow region. Every model operator inside the forward still runs under full
 /// shadow comparison.
 pub fn without_comparison<T>(f: impl FnOnce() -> T) -> T {
-    let saved = context::installed().and_then(|ctx| {
-        let prev = ctx.state().comparison.take();
-        prev.map(|comparison| (ctx, comparison))
+    let context = context::installed();
+    let saved = context.as_ref().and_then(|ctx| {
+        let mut state = ctx.state();
+        state.uncompared += 1;
+        state.comparison.take()
     });
-    struct Restore(Option<(Arc<context::Context>, Arc<dyn std::any::Any + Send + Sync>)>);
+    struct Restore(Option<Arc<context::Context>>, Option<Arc<dyn std::any::Any + Send + Sync>>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            if let Some((ctx, comparison)) = self.0.take() {
-                ctx.state().comparison = Some(comparison);
+            if let Some(ctx) = self.0.take() {
+                let mut state = ctx.state();
+                state.uncompared = state.uncompared.saturating_sub(1);
+                if let Some(comparison) = self.1.take() {
+                    state.comparison = Some(comparison);
+                }
             }
         }
     }
-    let _restore = Restore(saved);
+    let _restore = Restore(context, saved);
     f()
 }
 

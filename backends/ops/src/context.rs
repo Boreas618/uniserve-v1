@@ -782,6 +782,10 @@ pub(crate) struct State {
     /// The comparison of an update's two sides a paired forward computes under
     /// ([`crate::comparison`]).
     pub(crate) comparison: Option<Arc<dyn Any + Send + Sync>>,
+    /// How deep the calls in progress lie inside work no comparison reads
+    /// ([`crate::comparison::without_comparison`]): a call there carves no shadow output, so a
+    /// recorded launch table states none for it.
+    pub(crate) uncompared: u32,
     /// The communicator collectives are issued through: the group of the axis the forward
     /// addresses ([`crate::collective::along`]), the first axis outside any.
     pub(crate) group: Option<Arc<Group>>,
@@ -1558,6 +1562,7 @@ impl State {
             kernels,
             reached: Vec::new(),
             comparison: None,
+            uncompared: 0,
             group: None,
             split: None,
             multicast: None,

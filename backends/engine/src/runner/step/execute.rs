@@ -679,9 +679,9 @@ impl Forward for StepRunner {
     /// The paired forward [`Runner::prepare_shadow_inputs`] prepares of `bucket`: every bucket's
     /// over the scratch page set, which a runner lent none, or a member of an expert union, never
     /// pairs.
-    fn paired_forwards(&self, bucket: &Bucket) -> Result<()> {
+    fn paired_forwards(&self, bucket: &Bucket) -> Result<bool> {
         if self.union.is_some() || bucket.is_expert_join() || self.scratch.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
 
         // Every bucket pairs over the scratch page set: the forward reads the flag the shadow
@@ -689,7 +689,7 @@ impl Forward for StepRunner {
         self.paired.set(true);
         let computed = self.forward(bucket);
         self.paired.set(false);
-        computed.map(drop)
+        computed.map(|_| true)
     }
 
     fn idle_inputs(&self, bucket: &Bucket, columns: &mut [u8]) -> Result<()> {
