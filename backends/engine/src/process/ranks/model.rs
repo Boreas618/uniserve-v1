@@ -247,6 +247,12 @@ impl ModelRunner {
         &self.group
     }
 
+    /// How many graphs the rank captures: one per bucket, each holding its template and
+    /// executable in host memory.
+    pub(super) fn bucket_count(&self) -> u64 {
+        self.buckets.iter().len() as u64
+    }
+
     /// The rows one rank's exchange carries at most: the largest batch its buckets hold.
     fn exchange_capacity(&self) -> u64 {
         self.buckets
