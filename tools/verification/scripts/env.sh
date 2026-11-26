@@ -147,8 +147,62 @@ verus_check() {
     verus_verified "$log"
 }
 
+# Parses each MODULE of the model folder DIR with SANY, the TLA+ tools' standard front end, and
+# prints `MODULE: parsed`, or `MODULE: errors` followed by SANY's messages; fails when a module
+# does not parse. MODULEs default to every module of DIR/model, DIR/properties, DIR/proof and
+# DIR/configs. A module's EXTENDS and INSTANCEs resolve, after its own folder, in DIR/configs,
+# DIR/model, DIR/properties, DIR/proof, TLAPS's standard modules and Apalache's (which its jar
+# holds), so a module parses exactly as TLC and TLAPS read it. Besides SANY's errors, a symbol
+# that two extended or instantiated modules declare differently (warnings 4800 and 4801) fails
+# the module: which of the two a reference or a proof's citation then means is ambiguous.
+# tlapm accepts modules SANY rejects, so a module is proved only once it parses here.
+#   tla_parse DIR [MODULE...]
+tla_parse() {
+    local dir=$1 tools java classpath library module file out status=0
+    local modules=()
+    shift
+    tools=$(resolve_tla_tools) || return 1
+    java=$(resolve_java) || return 1
+    classpath=$tools/tla2tools.jar
+    # Apalache's modules come after the standard ones of tla2tools.jar, which therefore keep theirs.
+    [[ -f $tools/apalache/lib/apalache.jar ]] && classpath+=:$tools/apalache/lib/apalache.jar
+    library="$dir/configs:$dir/model:$dir/properties:$dir/proof:$tools/tlaps/lib/tlapm/stdlib"
+
+    if (($#)); then
+        modules=("$@")
+    else
+        for file in "$dir"/{model,properties,proof,configs}/*.tla; do
+            [[ -f $file ]] && modules+=("$(basename "$file" .tla)")
+        done
+    fi
+
+    for module in "${modules[@]}"; do
+        file=
+        for folder in configs model properties proof; do
+            [[ -f $dir/$folder/$module.tla ]] && file=$dir/$folder/$module.tla
+        done
+        if [[ -z $file ]]; then
+            echo "$module: errors"
+            echo "no $module.tla in $dir/{model,properties,proof,configs}"
+            status=1
+            continue
+        fi
+        # SANY prints a line per module it reads; its messages follow those lines.
+        if out=$(cd "$(dirname "$file")" && "$java" -DTLA-Library="$library" -cp "$classpath" \
+            tla2sany.SANY -error-codes -messagesAsErrors 4800,4801 "$module.tla" 2>&1); then
+            echo "$module: parsed"
+        else
+            echo "$module: errors"
+            grep -vE '^(Parsing file|Semantic processing|Linting of module|\*\*\*\*\*\* SANY2)|^$' <<<"$out"
+            status=1
+        fi
+    done
+    return $status
+}
+
 # Proves each MODULE of the model folder DIR with TLAPS and prints each one's verdict line; fails
-# when a module fails. A module runs in DIR/proof, which keeps the fingerprints of proved
+# when a module fails. A module is first parsed by SANY (`tla_parse`); one that does not parse
+# fails without being proved. A module runs in DIR/proof, which keeps the fingerprints of proved
 # obligations (`.tlacache`), with DIR/model and DIR/properties on its include path, and writes its
 # log to DIR/proof/MODULE.log. Each obligation's z3 runs through `z3-capped.sh` beside this file,
 # so TLAPS_THREADS times Z3_MEMORY_MB bounds the memory a module takes, and the solvers a module
@@ -157,7 +211,7 @@ verus_check() {
 # tlapm as given.
 #   tlaps_prove DIR [OPTION...] -- MODULE...
 tlaps_prove() {
-    local dir=$1 options=() tools java module rc status=0
+    local dir=$1 options=() tools java module parsed rc status=0
     shift
     while (($#)) && [[ $1 != -- ]]; do
         options+=("$1")
@@ -168,6 +222,11 @@ tlaps_prove() {
     java=$(resolve_java) || return 1
 
     for module in "$@"; do
+        if ! parsed=$(tla_parse "$dir" "$module"); then
+            printf '%s\n' "$parsed"
+            status=1
+            continue
+        fi
         # A solver stopped at its memory cap leaves no core file.
         (
             ulimit -c 0
