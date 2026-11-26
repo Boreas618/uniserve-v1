@@ -52,7 +52,7 @@ use evoserve_core::decision::Pick;
 use evoserve_core::requests::Stop;
 use evoserve_core::serving::{
     Answer, Arrival, End, Event as Emitted, Forget, Grow, Input, Launch, LaunchRow, Map, Output,
-    Publish, Reclaim, Release, RowOutcome,
+    Publish, Reclaim, Release, RowOutcome, Store,
 };
 use proto::request::{Event, FinishReason, PositionLogprobs, RejectionKind, RequestId, StopReason};
 use storage::Key;
@@ -147,6 +147,11 @@ impl Blocks {
     /// The identities of every block published and not reclaimed.
     pub(super) fn published(&self) -> Vec<usize> {
         self.keys.keys().copied().collect()
+    }
+
+    /// The identity and key of every block published and not reclaimed.
+    pub(super) fn published_keys(&self) -> Vec<(usize, Key)> {
+        self.keys.iter().map(|(&id, (key, _))| (id, *key)).collect()
     }
 
     /// Forgets the block `id`, returning its key.
@@ -722,7 +727,7 @@ impl Scheduler {
                 }
                 Output::Lend(lend) => self.lend(lend),
                 Output::Import(import) => self.import(import),
-                Output::Store(_) => self.unasked("store a block in the host tier", 0),
+                Output::Store(store) => self.store(store),
                 Output::Prefetch(_) => self.unasked("prefetch host-tier blocks", 0),
                 Output::Fault(fault) => self.schedule_failed(illegal(&fault)),
             }
@@ -1424,8 +1429,22 @@ impl Scheduler {
                 .iter()
                 .map_while(|block| block.4.flatten())
                 .collect();
+            // The blocks published, with their identities, which the host tier's write policy
+            // offers once the machine knows them; a tail is never stored.
+            let request = RequestId(waiting.publish.request());
+            let offered: Vec<(usize, usize, Key, usize)> = match waiting.publish.tokens() {
+                Some(_) => Vec::new(),
+                None => waiting
+                    .publish
+                    .blocks()
+                    .iter()
+                    .zip(&ids)
+                    .map(|((context, index, key), id)| (*context, *index, Key(key.digest.0), *id))
+                    .collect(),
+            };
             self.take(waiting.publish.learned(ids));
             self.perform();
+            self.offer(request, offered);
         }
         // The terminals that waited for these commits leave once the machine knows the blocks'
         // identities: a shrinking drain answered then reclaims every block it published.
@@ -2202,6 +2221,7 @@ impl Scheduler {
         request: Option<&runtime::Request>,
         completion: &Completion,
     ) {
+        self.store_copied(number, request, completion);
         let (owner, failed) = match (request, completion) {
             (Some(runtime::Request::Clone { owner, .. }), Completion::Copy { group, .. }) => {
                 self.cloning.insert(number.0, *owner);
@@ -2240,6 +2260,142 @@ impl Scheduler {
             None if !held => self.release_held(id),
             None => {}
         }
+    }
+
+    /// Follows the host tier's stores: the pool answers a `Store` with `Stored` when the host
+    /// holds every key already, or with the copy its workers carry out with the next batch of the
+    /// group (a batch of no rows when the group forms none: a stopping engine's last blocks are
+    /// copied all the same), whose `Finish` is answered `Stored` once the host holds them. Every
+    /// key the host then holds answers the machine's `Store` of it; a refusal, or a copy that
+    /// failed, answers none, and the key may be offered again.
+    fn store_copied(
+        &mut self,
+        number: runtime::RequestId,
+        request: Option<&runtime::Request>,
+        completion: &Completion,
+    ) {
+        match (request, completion) {
+            (Some(runtime::Request::Store { keys, .. }), Completion::Copy { group, .. }) => {
+                self.store_copies.insert(number.0, keys.clone());
+                self.carry(*group);
+            }
+            (Some(runtime::Request::Store { .. }), Completion::Stored { keys }) => {
+                self.stored(keys, true);
+            }
+            (Some(runtime::Request::Store { keys, .. }), Completion::Refused { .. }) => {
+                self.stored(keys, false);
+            }
+            (Some(runtime::Request::Finish { copy, .. }), completion) => {
+                // The answer to a store's `Finish` names no key: the copy's are those of its
+                // `Store`.
+                if let Some(keys) = self.store_copies.remove(&copy.0) {
+                    let ok = matches!(completion, Completion::Stored { .. });
+                    self.stored(&keys, ok);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The host tier holds the copies of `keys` (`ok`), or their stores ended without one: the
+    /// machine's `Store` of each is answered (or dropped, its key offered again later), and a
+    /// `Demote` whose stores all ended is replied to with the blocks it demoted.
+    fn stored(&mut self, keys: &[Key], ok: bool) {
+        for key in keys {
+            let Some(position) = self
+                .storing
+                .iter()
+                .position(|store| store.digest().0 == key.0)
+            else {
+                continue;
+            };
+            let store = self.storing.remove(position);
+            if ok {
+                self.take(store.stored());
+            } else {
+                self.offered.remove(key);
+            }
+            if let Some((_, pending, demoted)) = self.demoting.as_mut()
+                && pending.remove(key)
+                && ok
+            {
+                *demoted += 1;
+            }
+        }
+        self.perform();
+        self.reply_to_demote();
+        self.respond_to_drain();
+    }
+
+    /// Replies to the `Demote` under way once every store it issued ended.
+    pub(super) fn reply_to_demote(&mut self) {
+        if self
+            .demoting
+            .as_ref()
+            .is_some_and(|(_, pending, _)| pending.is_empty())
+            && let Some((reply, _, demoted)) = self.demoting.take()
+        {
+            let _ = reply.send(demoted);
+        }
+    }
+
+    /// The host tier's write policy (SD §4.4 "The write policy"): every block a commit
+    /// published of a class with a host tier is offered to the machine to store there, once; a
+    /// sliding window's block only when the window still reads it at an aligned boundary of
+    /// the request's prompt (the deepest a reissue of the prompt can reuse, and the prompt's
+    /// last), so that a later prompt that reuses that boundary finds its window on the host.
+    fn offer(&mut self, request: RequestId, blocks: Vec<(usize, usize, Key, usize)>) {
+        if self.hosted.is_empty() {
+            return;
+        }
+        let block = self.block_size.max(1);
+        let prompt = self.cache.get(&request).map(|entry| entry.prompt.len());
+        let boundaries: Vec<usize> = prompt
+            .map(|len| vec![len.saturating_sub(1) / block * block, len / block * block])
+            .unwrap_or_default();
+        for (context, index, key, id) in blocks {
+            let Some(&class) = self.contexts.get(context) else {
+                continue;
+            };
+            if !self.hosted.contains(&class) || self.offered.contains(&key) {
+                continue;
+            }
+            let window = self.windows.get(context).copied().unwrap_or(0);
+            let end = (index + 1) * block;
+            let kept = window == 0
+                || boundaries
+                    .iter()
+                    .any(|&boundary| end <= boundary && end + window > boundary);
+            if !kept {
+                continue;
+            }
+            self.offered.insert(key);
+            self.take(Input::Store { block: id });
+        }
+        self.perform();
+    }
+
+    /// `Store`: the host tier is asked for a copy of the block under its digest, from the
+    /// group's device copy.
+    fn store(&mut self, store: Store) {
+        let key = Key(store.digest().0);
+        // The machine names a group by its index among the scheduler's groups.
+        let Some(group) = usize::try_from(store.group())
+            .ok()
+            .and_then(|index| self.groups.get(index))
+            .map(|group| group.id())
+        else {
+            return;
+        };
+        self.pair.submit(runtime::Request::Store {
+            group,
+            keys: vec![key],
+            tier: runtime::Medium::Host,
+        });
+        if let Some((_, pending, _)) = self.demoting.as_mut() {
+            pending.insert(key);
+        }
+        self.storing.push(store);
     }
 
     /// Applies a completion the queue pair read, after the executor took what it maps.

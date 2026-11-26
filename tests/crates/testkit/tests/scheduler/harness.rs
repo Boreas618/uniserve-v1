@@ -91,6 +91,8 @@ pub(crate) struct Deployment {
     kv_units: u32,
     /// The units of the host latent pool.
     latent_units: u32,
+    /// The units of the host KV tier, a block a unit; 0 for a deployment without one.
+    host_units: u32,
     /// The request slots of each group.
     slots: u32,
     /// The rows of the largest captured bucket, and the tokens of the widest prefill bucket.
@@ -137,6 +139,7 @@ impl Deployment {
             drafts: 0,
             kv_units: 256,
             latent_units: 1 << 12,
+            host_units: 0,
             slots: 8,
             rows: 8,
             tokens: 64,
@@ -249,6 +252,13 @@ impl Deployment {
 
     pub(crate) fn kv_units(mut self, units: u32) -> Self {
         self.kv_units = units;
+        self
+    }
+
+    /// A host KV tier of `units` blocks (`host`), which every appended cache group's blocks may
+    /// be copied to.
+    pub(crate) fn host(mut self, units: u32) -> Self {
+        self.host_units = units;
         self
     }
 
@@ -462,6 +472,18 @@ impl Deployment {
             0,
             self.latent_units,
         ));
+        // The host KV tier: a block of an appended cache group takes one of its units.
+        let host = (self.host_units > 0).then(|| {
+            let host = index(regions.len());
+            regions.push(region(
+                "host".into(),
+                Medium::Host,
+                KV_UNIT,
+                0,
+                self.host_units,
+            ));
+            host
+        });
 
         // Each cache group is a context class whose block is one page of a KV unit, placed in its
         // group's arena by the queue pair's allocator: a KV region of `kv_units` units holds
@@ -472,7 +494,7 @@ impl Deployment {
             .iter()
             .map(|(policy, positions)| Class {
                 units: 0,
-                host: None,
+                host: host.filter(|_| !policy.is_overwrite()).map(|host| (host, 1)),
                 tensors: [0; 32],
                 encoding: [0; 32],
                 context: Some(if policy.is_overwrite() {

@@ -224,6 +224,18 @@ pub struct Scheduler {
     contexts: Vec<u8>,
     /// The classes of the overwritten contexts.
     overwritten: Vec<u8>,
+    /// The context classes the session gives a host tier: their blocks are stored to it.
+    hosted: Vec<u8>,
+    /// The keys the write policy offered to the host tier, each once ([`Scheduler::offer`]).
+    offered: HashSet<storage::Key>,
+    /// The machine's `Store`s the pool has not answered, each by the key it copies.
+    storing: Vec<evoserve_core::serving::Store>,
+    /// The keys of each host-tier store's copy the workers carry out, by the number of its
+    /// `Store`: the copy's `Finish` names that number.
+    store_copies: HashMap<u64, Vec<storage::Key>>,
+    /// A `Demote`'s reply and the keys it waits for: sent, with the blocks demoted, once every
+    /// store it issued ended.
+    demoting: Option<(Sender<u32>, HashSet<storage::Key>, u32)>,
     /// The sliding window of each context, in positions (0 for a context that keeps every
     /// position), by the context's index in the machine's declarations.
     windows: Vec<usize>,
@@ -474,6 +486,12 @@ impl Scheduler {
             .enumerate()
             .map(|(index, region)| (number(index as u8), region.part_bytes))
             .collect();
+        // The context classes whose blocks the session gives a host tier to copy to.
+        let hosted: Vec<u8> = (0u8..)
+            .zip(&layout.classes)
+            .filter(|(_, class)| class.context.is_some() && class.host.is_some())
+            .map(|(number, _)| number)
+            .collect();
 
         let limits = GenerationLimits {
             features: group::served_features(&workers),
@@ -515,6 +533,11 @@ impl Scheduler {
             passed_over: HashMap::new(),
             contexts,
             overwritten,
+            hosted,
+            offered: HashSet::new(),
+            storing: Vec::new(),
+            store_copies: HashMap::new(),
+            demoting: None,
             windows,
             preempted: VecDeque::new(),
             shortages: std::collections::HashSet::new(),
@@ -800,10 +823,9 @@ impl Scheduler {
                     }
                 }
             }
-            // The host tier is not served: a region without one demotes nothing.
-            Message::Demote(_, _, reply) => {
-                let _ = reply.send(0);
-            }
+            // Before a region gives memory back, every cached block the write policy has not
+            // stored yet goes to the host tier; the reply waits for those stores.
+            Message::Demote(_, _, reply) => self.demote(reply),
             Message::Shutdown => self.shutdown(),
         }
         self.pair.flush(self.executor.as_ref());
@@ -1035,7 +1057,13 @@ impl Scheduler {
             return;
         };
         // Every terminal is sent before the reply: a migration that waits for its commits too.
-        if !self.serving.drained() || !self.waiting.is_empty() || !self.migrations.is_empty() {
+        // The host tier's stores still copying are given their time: the next epoch loads what
+        // they store.
+        if !self.serving.drained()
+            || !self.waiting.is_empty()
+            || !self.migrations.is_empty()
+            || !self.storing.is_empty()
+        {
             return;
         }
         if drain.shrink {
@@ -1198,6 +1226,32 @@ impl Scheduler {
             }
         }
         self.resume_preempted();
+    }
+
+    /// `Demote`: every published block the host tier does not hold yet (one the write policy
+    /// has not offered) is stored there, and the reply, the blocks stored, waits until those
+    /// stores ended. A deployment without a host tier demotes nothing.
+    fn demote(&mut self, reply: Sender<u32>) {
+        if self.hosted.is_empty() {
+            let _ = reply.send(0);
+            return;
+        }
+        if let Some((earlier, _, demoted)) = self.demoting.take() {
+            let _ = earlier.send(demoted);
+        }
+        self.demoting = Some((reply, HashSet::new(), 0));
+        let unoffered: Vec<(usize, storage::Key)> = self
+            .blocks
+            .published_keys()
+            .into_iter()
+            .filter(|(_, key)| !self.offered.contains(key))
+            .collect();
+        for (block, key) in unoffered {
+            self.offered.insert(key);
+            self.take(Input::Store { block });
+        }
+        self.perform();
+        self.reply_to_demote();
     }
 
     /// `Flush`: every block the scheduler published that no request holds is reclaimed (the
