@@ -193,7 +193,11 @@ pub trait RequestStoreObject: Send {
 #[interface(name = "AllocatorHost")]
 pub trait AllocatorHostObject: Send {
     fn arenas(&self) -> Vec<crate::allocator::Arena>;
-    fn held(&self, arena: u32) -> Vec<crate::allocator::Page>;
+    /// The pages the base holds in arena `arena` that start at byte `from` or later, by offset:
+    /// the first [`crate::allocator::FETCH_MAX_PAGES`] of them, none once none is left. Each
+    /// batch is input the calling instance processes, so a host that serves it from a call re-arms
+    /// the call's budget for the pages it delivers there the first time (`registry::rearm_budget`).
+    fn held(&self, arena: u32, from: u64) -> Vec<crate::allocator::Page>;
 }
 
 /// Time-series lookup and metric recording for schedules, controllers, and probes.

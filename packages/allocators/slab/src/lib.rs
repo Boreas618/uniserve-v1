@@ -16,13 +16,17 @@
 //!
 //! The first time it names an arena, the allocator reads the pages the base already holds there
 //! ([`allocator::held`]): a page that lies where a run of its size would hold it joins that run,
-//! and any other page keeps every slab it overlaps out of use until it leaves.
+//! and any other page keeps every slab it overlaps out of use until it leaves. It records each
+//! page as the base delivers it, so learning an arena another epoch filled costs each batch of
+//! pages the base delivers its own share of the call's budget, never the whole arena's at once.
 //!
 //! # Work per call
 //!
 //! The choices are those of a scan of every slab for every page, made from indexes instead, so a
 //! call's work grows with the pages it names and not with the arena's slabs, within the fuel a
-//! schedule's call is given for the largest admissions of a full arena:
+//! schedule's call is given for the largest admissions of a full arena (the call that first names
+//! an arena also records the pages the base holds there, within the budget each batch of them
+//! re-arms):
 //!
 //! - for each size, a tree of maxima over the slabs whose root is the fullest run with a vacant
 //!   slot, ties to the highest first slab (the run the scan keeps last), and the vacant slots of
@@ -421,8 +425,9 @@ struct Mirror {
 }
 
 impl Mirror {
-    /// An arena of `bytes` bytes in which the base holds `held`.
-    fn new(arena: u32, bytes: u64, mut held: Vec<Page>) -> Self {
+    /// An arena of `bytes` bytes in which the base holds `held`, which come by offset
+    /// ([`allocator::held`]) and are recorded as they come.
+    fn new(arena: u32, bytes: u64, held: impl IntoIterator<Item = Page>) -> Self {
         let count = (bytes / SLAB) as usize;
         let mut free = vec![0; count.div_ceil(64)];
         for (word, bits) in free.iter_mut().enumerate() {
@@ -437,7 +442,6 @@ impl Mirror {
             classes: Vec::new(),
             pinned: BTreeMap::new(),
         };
-        held.sort_unstable();
         for page in held {
             mirror.adopt(page);
         }

@@ -17,11 +17,25 @@
 //! replaces what the host learned. A fault of the deployment's allocator (a trap, exhausted fuel,
 //! an answer the interface does not allow) makes the built-in one answer from then on, and the
 //! pool is told a new instance answers (`Request::Instance`).
+//!
+//! An instance learns the pages an arena holds once, the first time it names the arena. The pool
+//! also states them when the queue pair takes the lease of an arena two epochs share (a
+//! promotion, the previous epoch's at a rollback): another queue pair's allocator placed and freed
+//! pages there meanwhile, which an instance that answered before never learned, so a statement
+//! that changes what the host knew after the instance answered makes a new instance of the same
+//! module answer, which learns them.
+//!
+//! A shared arena may be full of the other epoch's pages when an instance first names it, so
+//! `allocator::held` delivers them a batch at a time (`evoserve::allocator::FETCH_MAX_PAGES`),
+//! and the batch that first delivers pages to a call re-arms the call's budget
+//! (`registry::rearm_budget`): the fuel bounds an instance's work per batch of pages it learns,
+//! as it bounds a call's work per question, whatever the arena holds. A batch a call reads again
+//! re-arms nothing, so every call still ends within a budget per page the arena holds.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use evoserve::allocator::{Arena, Demand, Location, Medium, Move, Page};
+use evoserve::allocator::{Arena, Demand, FETCH_MAX_PAGES, Location, Medium, Move, Page};
 use evoserve::objects::{AllocatorHostObject, ClockObject, RequestStoreObject};
 use evoserve::request::{Request as View, RequestId as ViewId};
 use proto::request::RequestId;
@@ -45,6 +59,10 @@ struct Places {
     arenas: Vec<Arena>,
     /// Every place held, by arena and offset, with its bytes.
     held: BTreeMap<(u32, u64), u64>,
+    /// The call being served's reach in each arena's held places: the byte after the first byte
+    /// of the last page a batch delivered it. A batch from there on delivers pages the call has
+    /// not read, and re-arms its budget; one from before it delivers none it has not read.
+    fetched: BTreeMap<u32, u64>,
 }
 
 /// The base objects an allocator reads, served from [`Places`].
@@ -56,16 +74,30 @@ impl AllocatorHostObject for Host {
         lock(&self.0).arenas.clone()
     }
 
-    fn held(&self, arena: u32) -> Vec<Page> {
-        lock(&self.0)
+    fn held(&self, arena: u32, from: u64) -> Vec<Page> {
+        let mut places = lock(&self.0);
+        let pages: Vec<Page> = places
             .held
-            .range((arena, 0)..=(arena, u64::MAX))
+            .range((arena, from)..=(arena, u64::MAX))
+            .take(FETCH_MAX_PAGES)
             .map(|(&(arena, offset), &bytes)| Page {
                 arena,
                 offset,
                 bytes,
             })
-            .collect()
+            .collect();
+
+        // Pages the call reads for the first time are input it processes: its budget bounds its
+        // work per batch of them, as many batches as the arena holds and no more.
+        if let Some(last) = pages.last() {
+            let reach = places.fetched.entry(arena).or_default();
+            if from >= *reach {
+                *reach = last.offset.saturating_add(1);
+                registry::rearm_budget();
+            }
+        }
+
+        pages
     }
 }
 
@@ -84,6 +116,9 @@ pub(super) struct Allocator {
     tiers: Vec<String>,
     /// Whether the deployment's allocator faulted and the built-in one answers.
     pub(super) fell_back: bool,
+    /// Whether the serving instance was called since it was made: it may have learned the pages
+    /// of the arenas it named, which a later statement of the pool's may change.
+    called: bool,
 }
 
 impl Allocator {
@@ -105,6 +140,7 @@ impl Allocator {
         let host = Host(Arc::new(Mutex::new(Places {
             arenas,
             held: BTreeMap::new(),
+            fetched: BTreeMap::new(),
         })));
         let registry = instance((&builtins, module.as_ref()), &host, &records, fuel)?;
         Ok(Self {
@@ -117,6 +153,7 @@ impl Allocator {
             contexts,
             tiers: Vec::new(),
             fell_back: false,
+            called: false,
         })
     }
 
@@ -147,12 +184,15 @@ impl Allocator {
     /// The answer to the pool's question `question` over `demands` (`Completion::Ask`), each
     /// demand's owner resolved to its request by `requests`: `migrate`'s moves when `migrate`,
     /// `allocate`'s offsets otherwise. `held`, stated to a new instance, replaces every place the
-    /// host knows. A fault of the deployment's allocator is answered by the built-in one, and
-    /// returns `Instance` after the answer, which tells the pool a new instance answers.
+    /// host knows; when it changes them after the serving instance was called, a new instance of
+    /// the same module answers, which learns them. A fault of the deployment's allocator is
+    /// answered by the built-in one, and returns `Instance` after the answer, which tells the
+    /// pool a new instance answers.
     ///
     /// # Errors
     ///
-    /// The built-in allocator's own fault, which nothing answers in its place.
+    /// The built-in allocator's own fault, which nothing answers in its place; a module that no
+    /// longer instantiates.
     pub(super) fn answer(
         &mut self,
         (question, migrate): (u64, bool),
@@ -161,11 +201,28 @@ impl Allocator {
         requests: impl Fn(OwnerId) -> Option<RequestId>,
     ) -> Result<Vec<runtime::Request>, Fault> {
         if let Some(held) = held {
-            let mut places = lock(&self.host.0);
-            places.held = held
+            let stated: BTreeMap<(u32, u64), u64> = held
                 .iter()
                 .map(|page| ((page.arena, page.offset), page.bytes))
                 .collect();
+            let changed = {
+                let mut places = lock(&self.host.0);
+                let changed = places.held != stated;
+                places.held = stated;
+                changed
+            };
+            // The places changed under an instance that may have learned them: the queue pair
+            // took the lease back from another queue pair whose allocator placed and freed there.
+            // A statement that changes nothing (the one that follows `Instance`) leaves it.
+            if changed && self.called {
+                self.registry = instance(
+                    (&self.builtins, self.module.as_ref()),
+                    &self.host,
+                    &self.records,
+                    self.fuel,
+                )?;
+                self.called = false;
+            }
         }
         let asked: Vec<Demand> = demands
             .iter()
@@ -336,6 +393,10 @@ impl Allocator {
     ) -> Result<R, Fault> {
         let input =
             evoserve::abi::encode(arguments).map_err(|error| Fault::Illegal(error.to_string()))?;
+
+        // Every call reads the held places from the start of its own reach.
+        lock(&self.host.0).fetched.clear();
+        self.called = true;
         let output = self
             .registry
             .lease(INTERFACE, KEY, method, &input)
@@ -349,6 +410,7 @@ impl Allocator {
         self.registry = instance((&self.builtins, None), &self.host, &self.records, self.fuel)?;
         self.module = None;
         self.fell_back = true;
+        self.called = false;
         Ok(())
     }
 }
@@ -427,5 +489,118 @@ fn wire_page(page: &Page) -> runtime::Page {
         arena: page.arena,
         offset: page.offset,
         bytes: page.bytes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    /// The host of the built-in allocator alone over one device arena of `bytes`, whose calls run
+    /// within a schedule's default fuel, as a scheduler's are.
+    fn built_in(bytes: u64) -> Allocator {
+        let builtins = registry::tree_builtins().expect("the built-in packages build");
+        let arena = Arena {
+            index: 0,
+            medium: Medium::Device,
+            bytes,
+        };
+
+        Allocator::new(
+            (builtins.clone(), None),
+            Records::default(),
+            proto::config::DEFAULT_SCHEDULE_FUEL.get(),
+            vec![arena],
+            Vec::new(),
+        )
+        .expect("the built-in allocator instantiates")
+    }
+
+    /// A required page of `bytes` of context class 0 in arena 0, at its own alignment.
+    fn demand(bytes: u64) -> runtime::Demand {
+        runtime::Demand {
+            owner: OwnerId(1),
+            context: 0,
+            position: 64,
+            arena: 0,
+            bytes,
+            align: bytes,
+            optional: false,
+            copy_of: None,
+        }
+    }
+
+    fn page(offset: u64, bytes: u64) -> runtime::Page {
+        runtime::Page {
+            arena: 0,
+            offset,
+            bytes,
+        }
+    }
+
+    /// The offsets `answers` give, which hold one answer and nothing else: no `Instance`, which
+    /// a fault of the serving allocator would add.
+    fn offsets(answers: Vec<runtime::Request>) -> Vec<Option<u64>> {
+        match answers.as_slice() {
+            [runtime::Request::Answer { offsets, moves, .. }] if moves.is_empty() => {
+                offsets.clone()
+            }
+            other => panic!("one answer of offsets, and no new instance: {other:?}"),
+        }
+    }
+
+    /// A promoted epoch's queue pair takes the lease of an arena the serving epoch filled: the
+    /// first question to its allocator states every page held there, which the instance learns
+    /// before it answers. Over a 3 GiB arena of 128 KiB pages (a Qwen3-30B-A3B rank's of 64-token
+    /// blocks) held but for its last slab, those 24,560 pages cost the built-in allocator about
+    /// three times a schedule's fuel to learn; each batch the host delivers bounds the call's
+    /// work by its own budget, so the instance answers within its fuel, and in the one free slab.
+    #[test]
+    fn a_new_instance_over_a_nearly_full_shared_arena_answers_its_first_question_within_its_fuel() {
+        const ARENA: u64 = 3 << 30;
+        const PAGE: u64 = 128 << 10;
+        const SLAB: u64 = 2 * MIB;
+
+        let mut allocator = built_in(ARENA);
+        let held: Vec<runtime::Page> = (0..(ARENA - SLAB) / PAGE)
+            .map(|index| page(index * PAGE, PAGE))
+            .collect();
+
+        let answers = allocator
+            .answer((1, false), &[demand(PAGE)], Some(held), |_| None)
+            .expect("the built-in allocator answers");
+
+        let placed = offsets(answers);
+        assert!(
+            matches!(placed[..], [Some(offset)] if offset >= ARENA - SLAB && offset + PAGE <= ARENA),
+            "the page lies in the free slab: {placed:?}"
+        );
+        assert!(!allocator.fell_back);
+    }
+
+    /// An instance that answered learns no page another queue pair's allocator placed or freed
+    /// while that queue pair held the lease; when the lease comes back, the pool states every page
+    /// held, and the instance that answers places nothing over them and uses the bytes freed.
+    #[test]
+    fn a_lease_taken_back_is_answered_over_the_places_held_now() {
+        const PAGE: u64 = 2 * MIB;
+
+        let mut allocator = built_in(4 * PAGE);
+        let first = allocator
+            .answer((1, false), &[demand(PAGE)], Some(Vec::new()), |_| None)
+            .expect("the built-in allocator answers");
+        assert_eq!(offsets(first), [Some(0)]);
+
+        // While another queue pair held the lease, the page at 0 was freed and its allocator
+        // placed pages in the first three slabs; the last is free.
+        let held = vec![page(0, PAGE), page(PAGE, PAGE), page(2 * PAGE, PAGE)];
+        let taken_back = allocator
+            .answer((2, false), &[demand(PAGE)], Some(held), |_| None)
+            .expect("the built-in allocator answers");
+
+        assert_eq!(offsets(taken_back), [Some(3 * PAGE)]);
+        assert!(!allocator.fell_back);
     }
 }

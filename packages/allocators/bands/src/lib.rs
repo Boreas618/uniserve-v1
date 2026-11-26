@@ -14,7 +14,9 @@
 //! The first time it names an arena, the allocator reads the pages the base already holds there
 //! ([`allocator::held`]) and takes the largest free range between them as the gap: the pages
 //! below it are the lower band, those above it the upper one, and the free ranges on either side
-//! their holes.
+//! their holes. It records each page and free range as the base delivers them, a batch at a time,
+//! and splits them at the gap once the last came, so learning an arena another epoch filled costs
+//! each batch its own share of the call's budget.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -68,55 +70,55 @@ struct Layout {
 }
 
 impl Layout {
-    /// An arena of `bytes` bytes in which the base holds `held`.
-    fn new(arena: u32, bytes: u64, mut held: Vec<Page>) -> Self {
-        held.retain(|page| page.bytes > 0 && page.end() <= bytes);
-        held.sort_unstable();
+    /// An arena of `bytes` bytes in which the base holds `held`, which come by offset
+    /// ([`allocator::held`]) and are recorded as they come.
+    fn new(arena: u32, bytes: u64, held: impl IntoIterator<Item = Page>) -> Self {
+        // Every page inside the arena and every free range between them, by offset, and the
+        // largest free range (the lowest of equal ones), which is the gap. Pages come by offset,
+        // so the free ranges are the spaces between consecutive pages, never side by side, and
+        // each is a hole as it stands.
+        let mut pages = BTreeMap::new();
+        let mut holes = BTreeMap::new();
+        let mut gap: Option<(u64, u64)> = None;
+        let mut free = |start: u64, end: u64, holes: &mut BTreeMap<u64, u64>| {
+            holes.insert(start, end - start);
+            if gap.is_none_or(|(low, high)| end - start > high - low) {
+                gap = Some((start, end));
+            }
+        };
 
-        // The free ranges between the held pages, and the largest of them (the lowest of equal
-        // ones), which is the gap.
-        let mut free = Vec::new();
         let mut end = 0;
-        for page in &held {
+        for page in held {
+            if page.bytes == 0 || page.end() > bytes {
+                continue;
+            }
             if page.offset > end {
-                free.push((end, page.offset));
+                free(end, page.offset, &mut holes);
             }
             end = end.max(page.end());
+            pages.insert(page.offset, page.bytes);
         }
         if bytes > end {
-            free.push((end, bytes));
+            free(end, bytes, &mut holes);
         }
-        let (low, high) = free
-            .iter()
-            .copied()
-            .rev()
-            .max_by_key(|(start, end)| end - start)
-            .unwrap_or((bytes, bytes));
 
-        let mut layout = Self {
+        // The gap is no band's hole; the pages and holes below it are the lower band's, those
+        // above it the upper band's. Splitting a map visits its nodes, not its entries.
+        let (low, high) = gap.unwrap_or((bytes, bytes));
+        holes.remove(&low);
+        let upper = Band {
+            pages: pages.split_off(&high),
+            holes: holes.split_off(&high),
+        };
+        let lower = Band { pages, holes };
+
+        Self {
             arena,
             low,
             high,
-            lower: Band::default(),
-            upper: Band::default(),
-        };
-        for page in held {
-            let band = if page.offset < low {
-                &mut layout.lower
-            } else {
-                &mut layout.upper
-            };
-            band.pages.insert(page.offset, page.bytes);
+            lower,
+            upper,
         }
-        for (start, end) in free {
-            if end <= low {
-                layout.lower.add_hole(start, end - start);
-            } else if start >= high {
-                layout.upper.add_hole(start, end - start);
-            }
-        }
-
-        layout
     }
 
     fn place(&mut self, context: usize, bytes: u64) -> Option<u64> {
