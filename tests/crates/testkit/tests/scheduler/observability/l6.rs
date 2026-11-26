@@ -2,8 +2,8 @@
 //! are delayed and reordered. Every request ends, with every token it may generate.
 //!
 //! Each case runs a mixed load of token requests of several lengths under one pace of the buffer
-//! pool, on two groups that prefill in chunks beside the decodes. Every step of every case also
-//! checks the scheduler's side of A1 to A4 (the harness's step).
+//! pool, on two groups that prefill in chunks beside the decodes, with or without speculation.
+//! Every step of every case also checks the scheduler's side of A1 to A4 (the harness's step).
 
 use std::collections::HashSet;
 
@@ -35,10 +35,20 @@ struct Run {
     ids: Vec<RequestId>,
 }
 
-/// Submits the load on two groups that prefill in chunks of 8 tokens in steps of 32 and steps
-/// under `pace` until every request ended and the buffer pool holds nothing of any of them.
-fn run(pace: Pace) -> Run {
-    let mut harness = Deployment::tokens().copies(2).batch(8, 32).chunk(8).build();
+/// The deployment the load runs on: two groups that prefill in chunks of 8 tokens in steps of
+/// 32, speculating `drafts` drafts per verification when it is above zero.
+fn deployment(drafts: u32) -> Deployment {
+    let deployment = Deployment::tokens().copies(2).batch(8, 32).chunk(8);
+    match drafts {
+        0 => deployment,
+        drafts => deployment.speculative(drafts),
+    }
+}
+
+/// Submits the load on `deployment` and steps under `pace` until every request ended and the
+/// buffer pool holds nothing of any of them.
+fn run(deployment: Deployment, pace: Pace) -> Run {
+    let mut harness = deployment.build();
     match pace {
         Pace::Delayed(steps) => harness.pool.delay(steps),
         Pace::Reordered(steps) => harness.reorder(Some(steps)),
@@ -104,10 +114,20 @@ fn ended(mut run: Run) {
 
 #[test]
 fn delayed_completions_end_every_request() {
-    ended(run(Pace::Delayed(6)));
+    ended(run(deployment(0), Pace::Delayed(6)));
 }
 
 #[test]
 fn reordered_completions_end_every_request() {
-    ended(run(Pace::Reordered(5)));
+    ended(run(deployment(0), Pace::Reordered(5)));
+}
+
+#[test]
+fn delayed_completions_under_speculation_end_every_request() {
+    ended(run(deployment(2), Pace::Delayed(6)));
+}
+
+#[test]
+fn reordered_completions_under_speculation_end_every_request() {
+    ended(run(deployment(2), Pace::Reordered(5)));
 }
