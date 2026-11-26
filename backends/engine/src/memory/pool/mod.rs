@@ -753,17 +753,25 @@ impl KvCacheMemory {
         }
 
         if let Some(stream) = stream {
-            for (class, index) in resets {
+            // One fill per run of consecutive page indices of a class: the pool places a block's
+            // pages side by side, so a prefill's thousands of placed pages are a few hundred
+            // runs, where a fill per page issued thousands of driver calls a step.
+            for (class, first, count) in index_runs(resets) {
                 let per_page = self.per_page(class)?;
-                // SAFETY: each word is a page index's entry of a storage this value owns, inside
-                // it since the page lies in the arena's view; written before the batch on the
-                // same stream reads it.
+                // SAFETY: each entry of the run is a page index's entry of a storage this value
+                // owns, inside it since every page lies in the arena's view; written before the
+                // batch on the same stream reads it.
                 unsafe {
                     if let Some(written) = &per_page.written {
-                        memset_d8(written.address() + index as u64, 0, 1, stream)?;
+                        memset_d8(written.address() + first as u64, 0, count, stream)?;
                     }
                     for scales in per_page.scales.iter().flatten() {
-                        memset_d32(scales.address() + 4 * index as u64, UNIT_SCALE, 1, stream)?;
+                        memset_d32(
+                            scales.address() + 4 * first as u64,
+                            UNIT_SCALE,
+                            count,
+                            stream,
+                        )?;
                     }
                 }
             }
@@ -1162,6 +1170,25 @@ pub fn meta_arena(
         workspace_bytes: 1 << 10,
         step,
     })
+}
+
+/// The runs of consecutive page indices among `resets`, `(class, index)` pairs in any order with
+/// repeats: each `(class, first, count)` names the indices `first..first + count` of the class,
+/// every index of `resets` lies in exactly one run, and the runs are ordered by class and index.
+fn index_runs(mut resets: Vec<(u8, usize)>) -> Vec<(u8, usize, usize)> {
+    resets.sort_unstable();
+    resets.dedup();
+
+    let mut runs: Vec<(u8, usize, usize)> = Vec::new();
+    for (class, index) in resets {
+        match runs.last_mut() {
+            Some((held, first, count)) if *held == class && *first + *count == index => {
+                *count += 1;
+            }
+            _ => runs.push((class, index, 1)),
+        }
+    }
+    runs
 }
 
 /// The per-page state of `layout`'s appended classes over a view of `bytes`, on `device`, reset
