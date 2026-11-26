@@ -513,10 +513,13 @@ pub(crate) fn load_ranks(
     // buckets, and kernel keys. Profile once on rank 0 with bounded parallelism instead of
     // duplicating 4x identical profile passes across all ranks. A member of a sequence split
     // computes the rows its place gives it and launches by them, so its launch tables are its
-    // own: a capture of it checks against its own profile pass (`Graphs::capture`).
+    // own: a capture of it checks against its own profile pass (`Graphs::capture`). A model
+    // placed by its blocks profiles the functions of the blocks a rank holds, so ranks that hold
+    // other blocks (a text encoder's rank beside a denoiser's) profile their own.
     let symmetric_tp = count > 1
         && model_runners.iter().all(|r| {
             r.union().is_none()
+                && r.placed_blocks().keys().eq(model_runners[0].placed_blocks().keys())
                 && r.pipeline_stages() == 1
                 && !r.sequence_parallel()
                 && r.group() == model_runners[0].group()

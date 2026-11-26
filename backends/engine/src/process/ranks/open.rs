@@ -466,6 +466,11 @@ fn media_runner(
         Arc::clone(cache),
         model_runner.partitionings(&rank.block_axes),
         model_runner.processors(),
+        (
+            rank.group.clone(),
+            model_runner.member.position as usize,
+            model_runner.media_ranks()?,
+        ),
     ))
 }
 

@@ -27,7 +27,7 @@
 //! them and has the model's processor mux them (`Processor::mux`), and the call's output carries
 //! the container ([`CallOutput::media_output`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use evoserve::model::Decoding;
@@ -84,6 +84,23 @@ struct Held {
     offsets: Tensor,
 }
 
+/// What a rank tracks of the request a slot serves for its buffers' flows between blocks
+/// (`evoserve::model::Workspace::writers`): the rank's buffers of the request as its model
+/// states them, the function whose call last wrote each, and those already sent to the ranks
+/// that read them since.
+struct Flow {
+    request: RequestId,
+    buffers: Vec<evoserve::model::Workspace>,
+    written: HashMap<String, String>,
+    delivered: HashSet<String>,
+}
+
+/// A buffer's move between two ranks of the group before a call that reads it.
+enum Move {
+    Send { buffer: String, to: usize },
+    Receive { buffer: String, from: usize },
+}
+
 /// The rank's runner of media calls (module documentation).
 pub(crate) struct MediaRunner {
     model: Arc<PackageModel>,
@@ -114,6 +131,14 @@ pub(crate) struct MediaRunner {
     /// The model's processor, which muxes a request's video and soundtrack.
     processors: Arc<Processors>,
     modules: Modules,
+    /// The communicator of the rank's worker group (`None` for a group of one rank), its
+    /// position there, and the positions of the ranks that compute each function: what moves a
+    /// buffer one block's ranks write to the ranks of another block that read it.
+    group: Option<Arc<ops::Group>>,
+    position: usize,
+    ranks: BTreeMap<String, Vec<usize>>,
+    /// The flows of the request each slot serves, by slot.
+    flows: HashMap<u32, Flow>,
 }
 
 impl MediaRunner {
@@ -123,7 +148,8 @@ impl MediaRunner {
     /// `graphs` on
     /// `stream` (`None` for graphs that hold no device) over the rank's arena `cache`, each
     /// function's collectives along its block's `partitionings`, and muxing through the
-    /// processors of `modules`.
+    /// processors of `modules`, moving buffers between blocks over `group`, in which the rank
+    /// is at `position` and each function computed by the ranks `ranks` name.
     #[expect(
         clippy::too_many_arguments,
         reason = "the runner is joined to its model, graphs, stream, arena, partitions and processor"
@@ -136,6 +162,7 @@ impl MediaRunner {
         cache: Arc<Mutex<KvCacheMemory>>,
         partitionings: BTreeMap<String, Partitioning>,
         (processors, modules): (Arc<Processors>, Modules),
+        (group, position, ranks): (Option<Arc<ops::Group>>, usize, BTreeMap<String, Vec<usize>>),
     ) -> Self {
         let contexts = model.contexts();
         Self {
@@ -153,6 +180,10 @@ impl MediaRunner {
             conditions: HashMap::new(),
             processors,
             modules,
+            group,
+            position,
+            ranks,
+            flows: HashMap::new(),
         }
     }
 
@@ -398,6 +429,154 @@ impl MediaRunner {
         Ok(())
     }
 
+    /// The flow of `row`'s request on its slot, begun with the rank's buffers of the request
+    /// as the model states them for `media` when the slot held another request.
+    fn flow(&mut self, row: &MediaRow, media: &Arc<Media>) -> Result<&mut Flow> {
+        if self
+            .flows
+            .get(&row.slot)
+            .is_none_or(|flow| flow.request != row.request)
+        {
+            let mut buffers = self.model.workspace(media)?;
+            // Every rank moves a request's buffers in one order: by name.
+            buffers.sort_by(|left, right| left.name.cmp(&right.name));
+            self.flows.insert(
+                row.slot,
+                Flow {
+                    request: row.request,
+                    buffers,
+                    written: HashMap::new(),
+                    delivered: HashSet::new(),
+                },
+            );
+        }
+        self.flows
+            .get_mut(&row.slot)
+            .ok_or(Error::Invariant("the slot's flow was just begun".into()))
+    }
+
+    /// Moves each buffer the call of `function` of `row`'s request reads to the ranks that
+    /// compute the call from the first rank of the call that last wrote it, when those ranks
+    /// did not compute that call too (`evoserve::model::Workspace::writers`): this rank sends
+    /// what it wrote, or receives into its buffer, allocating the request's buffers first. A
+    /// buffer moves once after each write. Nothing moves in a group of one rank.
+    ///
+    /// # Errors
+    ///
+    /// A model that states no buffers, a buffer the rank does not hold, or a transfer the
+    /// communicator refuses.
+    fn move_buffers(&mut self, function: &str, row: &MediaRow, media: &Arc<Media>) -> Result<()> {
+        if self.group.is_none() {
+            return Ok(());
+        }
+        let ranks = self.ranks.clone();
+        let position = self.position;
+        let reading = ranks.get(function).cloned().unwrap_or_default();
+        let flow = self.flow(row, media)?;
+
+        let mut moves = Vec::new();
+        for buffer in &flow.buffers {
+            if !buffer.readers.iter().any(|reader| reader == function)
+                || flow.delivered.contains(&buffer.name)
+            {
+                continue;
+            }
+            let Some(writer) = flow.written.get(&buffer.name) else {
+                continue;
+            };
+            let writing = ranks.get(writer).cloned().unwrap_or_default();
+            let receivers: Vec<usize> = reading
+                .iter()
+                .copied()
+                .filter(|rank| !writing.contains(rank))
+                .collect();
+            let (Some(&source), false) = (writing.first(), receivers.is_empty()) else {
+                continue;
+            };
+            if position == source {
+                moves.extend(receivers.iter().map(|&to| Move::Send {
+                    buffer: buffer.name.clone(),
+                    to,
+                }));
+            } else if receivers.contains(&position) {
+                moves.push(Move::Receive {
+                    buffer: buffer.name.clone(),
+                    from: source,
+                });
+            }
+        }
+        let mut moved: Vec<String> = Vec::new();
+        for buffer in &flow.buffers {
+            if buffer.readers.iter().any(|reader| reader == function)
+                && flow.written.contains_key(&buffer.name)
+            {
+                moved.push(buffer.name.clone());
+            }
+        }
+        flow.delivered.extend(moved);
+        if moves.is_empty() {
+            return Ok(());
+        }
+
+        self.held(row, media)?;
+        let (Some(group), Some(stream), Some(held)) =
+            (&self.group, &self.stream, self.held.get(&row.slot))
+        else {
+            return Ok(());
+        };
+        let tensor = |name: &str| {
+            held.workspace
+                .iter()
+                .find(|(held, _)| held == name)
+                .map(|(_, tensor)| tensor)
+                .ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "buffer `{name}` moves to or from a rank that does not hold it"
+                    ))
+                })
+        };
+        let communicator = group.communicator();
+        for planned in &moves {
+            let (name, peer, sends) = match planned {
+                Move::Send { buffer, to } => (buffer, *to, true),
+                Move::Receive { buffer, from } => (buffer, *from, false),
+            };
+            let buffer = tensor(name)?;
+            let size = bytes(buffer) as usize;
+            let range = platform::DeviceRange::new(
+                platform::DevicePtr::from_address(super::address(buffer)?),
+                size,
+            );
+            let peer = i32::try_from(peer)
+                .map_err(|_| Error::Invariant(format!("rank {peer} past what NCCL addresses")))?;
+            match sends {
+                true => communicator.send(stream, range, size, platform::DataType::Uint8, peer),
+                false => communicator.recv(stream, range, size, platform::DataType::Uint8, peer),
+            }
+            .map_err(|error| Error::Invalid(format!("moving buffer `{name}`: {error}")))?;
+        }
+        Ok(())
+    }
+
+    /// Notes the buffers of `row`'s request the call of `function` writes, which the next call
+    /// that reads them moves to its ranks ([`MediaRunner::move_buffers`]).
+    fn note_writes(&mut self, function: &str, row: &MediaRow) {
+        let Some(flow) = self
+            .flows
+            .get_mut(&row.slot)
+            .filter(|flow| flow.request == row.request)
+        else {
+            return;
+        };
+        for buffer in &flow.buffers {
+            if buffer.writers.iter().any(|writer| writer == function) {
+                flow.written
+                    .insert(buffer.name.clone(), function.to_owned());
+                flow.delivered.remove(&buffer.name);
+            }
+        }
+    }
+
     /// Computes `row`'s call of `function` and returns its output: the call performed, and for
     /// the request's last call on a rank that holds its video, the muxed container.
     fn call(&mut self, function: &str, row: &MediaRow) -> Result<crate::batch::CallOutput> {
@@ -407,6 +586,17 @@ impl MediaRunner {
             self.conditions
                 .insert(row.slot, (row.request, row.media.clone()));
         }
+        let media = row.record.clone().ok_or_else(|| {
+            Error::Invalid(format!(
+                "a call of `{function}` of request {} states no media record",
+                row.request.0
+            ))
+        })?;
+        // Every rank of the group takes every call in the group's order, so the ranks meet in
+        // the moves of the buffers the call reads before it, and each notes what it writes.
+        self.move_buffers(function, row, &media)?;
+        self.note_writes(function, row);
+
         // A call another rank computes is passed: its output joins that rank's
         // (`crate::worker::completion`).
         if !self.computes.iter().any(|computed| computed == function) {
@@ -414,12 +604,6 @@ impl MediaRunner {
             output.committed = 1;
             return Ok(output);
         }
-        let media = row.record.clone().ok_or_else(|| {
-            Error::Invalid(format!(
-                "a call of `{function}` of request {} states no media record",
-                row.request.0
-            ))
-        })?;
         self.partition(function)?;
         let pages = {
             let cache = lock(&self.cache);
@@ -795,6 +979,7 @@ impl Runner for MediaRunner {
             if change.position == 0 && change.pages.is_none() {
                 self.held.remove(&change.slot);
                 self.conditions.remove(&change.slot);
+                self.flows.remove(&change.slot);
             }
         }
         lock(&self.cache).apply(changes, self.stream.as_ref())

@@ -128,6 +128,14 @@ pub struct Workspace {
     /// What the base writes into the buffer before the request's first call on the rank; `None`
     /// for a buffer the base allocates zeroed.
     pub decoding: Option<Decoding>,
+    /// The functions whose calls write the buffer, and those whose calls read what they wrote:
+    /// when a reading call runs on ranks the last writing call did not, the base sends them the
+    /// buffer from the first rank of that call before the reading call runs. Empty for a buffer
+    /// its calls write and read on the same ranks.
+    #[serde(default)]
+    pub writers: Vec<String>,
+    #[serde(default)]
+    pub readers: Vec<String>,
 }
 
 impl Workspace {
@@ -138,7 +146,19 @@ impl Workspace {
             dtype,
             extents: extents.to_vec(),
             decoding: None,
+            writers: Vec::new(),
+            readers: Vec::new(),
         }
+    }
+
+    // NAME-PENDING: `Workspace::flows`, `writers`, `readers`.
+    /// The buffer written by the calls of `writers` and read by those of `readers`
+    /// ([`Workspace::writers`]).
+    #[must_use]
+    pub fn flows(mut self, writers: &[&str], readers: &[&str]) -> Self {
+        self.writers = writers.iter().map(|name| (*name).to_owned()).collect();
+        self.readers = readers.iter().map(|name| (*name).to_owned()).collect();
+        self
     }
 
     /// The buffer holding `decoding`, whose element type and extents the decoded media must have:

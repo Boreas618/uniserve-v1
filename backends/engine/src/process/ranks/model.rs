@@ -402,6 +402,12 @@ impl ModelRunner {
     /// block of it: such a member computes its share of a batch's rows, which its place decides
     /// (`layers::nn::ulysses::share`: a member past the batch's last row pads its share with
     /// zero rows), so its forward launches other kernels than another member's.
+    /// The blocks of its model's declaration this rank holds, by name, each at its place: empty
+    /// for a model that is one whole block.
+    pub(crate) fn placed_blocks(&self) -> &BTreeMap<String, evoserve::mesh::DeviceMesh> {
+        &self.member.blocks
+    }
+
     pub(crate) fn sequence_parallel(&self) -> bool {
         let splits =
             |mesh: &evoserve::mesh::DeviceMesh| mesh.sequence.parts > 1 || mesh.gather.parts > 1;

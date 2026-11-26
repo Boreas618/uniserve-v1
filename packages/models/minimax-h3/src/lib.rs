@@ -110,6 +110,9 @@ pub struct MinimaxH3 {
     audio_decoder: Option<AudioDecoder>,
     video_encoder: Option<VideoEncoder>,
     audio_encoder: Option<AudioEncoder>,
+    /// The audio VAE's configuration on a rank of either decoder: the samples of the soundtrack
+    /// the base muxes on the rank of a request's last clip.
+    track: Option<AudioVaeConfig>,
 }
 
 /// The denoising network: its stack, its prompt refiner and its timestep modulation.
@@ -1072,6 +1075,9 @@ impl Model for MinimaxH3 {
         let audio_encoder = denoises
             .map(|_| AudioEncoder::new(&AudioVaeConfig::read(checkpoint)?, &audio))
             .transpose()?;
+        let track = (video_decoder.is_some() || audio_decoder.is_some())
+            .then(|| AudioVaeConfig::read(checkpoint))
+            .transpose()?;
 
         Ok(Self {
             text_encoder,
@@ -1080,6 +1086,7 @@ impl Model for MinimaxH3 {
             audio_decoder,
             video_encoder,
             audio_encoder,
+            track,
             config,
             mesh,
         })
@@ -1135,7 +1142,7 @@ impl Model for MinimaxH3 {
     /// | `rasters` | `[2, 3, clip frames, rows, columns]` F16 | `decode_video` | `splice` |
     /// | `rgb` | `[frames, rows, columns, 3]` U8 | `splice` | the base's mux |
     /// | `waveform` | `[2, samples]` F32 | `decode_audio` | `decode_audio` |
-    /// | `pcm` | `[samples, 2]` I16 | `decode_audio` | the base's mux |
+    /// | `pcm` | `[samples, 2]` I16 | `decode_audio` | the base's mux, after `splice` |
     /// | `pixels.i` | `[frames, height, width, 3]` U8 | the base: condition `i`'s frames | `condition_media`, `encode` |
     /// | `samples.i` | `[2, samples]` F32 | the base: condition `i`'s soundtrack | `condition_audio` |
     /// | `draw.i` | `[channels, latent frames, height / 16, width / 16]` F32 | `condition_noise` | `condition_media` |
@@ -1144,7 +1151,8 @@ impl Model for MinimaxH3 {
     /// are the video and its soundtrack once the request's last call has run. A condition's
     /// buffers are on the ranks that read them: its frames on the denoiser's ranks of a visual
     /// condition and on the text encoder's of one the prompt presents, its soundtrack and draw
-    /// on the denoiser's.
+    /// on the denoiser's. `text` flows from the text encoder's ranks to the denoiser's, and
+    /// `pcm` from the audio decoder's to the video decoder's ([`Workspace::flows`]).
     fn workspace(&self, request: &Request) -> Vec<Workspace> {
         let Some(media) = request.media() else {
             return Vec::new();
@@ -1155,11 +1163,14 @@ impl Model for MinimaxH3 {
 
         let mut buffers = Vec::new();
         if self.text_encoder.is_some() || self.network.is_some() {
-            buffers.push(Workspace::new(
-                "text",
-                DType::Bf16,
-                &[capacity.text_rows as usize, transformer.text_dim as usize],
-            ));
+            buffers.push(
+                Workspace::new(
+                    "text",
+                    DType::Bf16,
+                    &[capacity.text_rows as usize, transformer.text_dim as usize],
+                )
+                .flows(&["encode"], &["condition"]),
+            );
         }
         if self.network.is_some() {
             // The prompt's and the conditions' rows, then the row of zeros the layout's generated
@@ -1198,10 +1209,20 @@ impl Model for MinimaxH3 {
         }
         if let Some(decoder) = &self.audio_decoder {
             let samples = decoder.samples(layout.audio.frames as usize);
-            buffers.extend([
-                Workspace::new("waveform", DType::F32, &[AUDIO_CHANNELS as usize, samples]),
-                Workspace::new("pcm", DType::I16, &[samples, AUDIO_CHANNELS as usize]),
-            ]);
+            buffers.push(Workspace::new(
+                "waveform",
+                DType::F32,
+                &[AUDIO_CHANNELS as usize, samples],
+            ));
+        }
+        // The soundtrack, on the rank that decodes it and on the rank of the last clip, which
+        // muxes it with the video.
+        if let Some(track) = &self.track {
+            let samples = track.samples(layout.audio.frames as usize);
+            buffers.push(
+                Workspace::new("pcm", DType::I16, &[samples, AUDIO_CHANNELS as usize])
+                    .flows(&["decode_audio"], &["splice"]),
+            );
         }
 
         for (index, (condition, packed)) in
