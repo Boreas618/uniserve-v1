@@ -1028,12 +1028,25 @@ impl Engines {
     }
 
     pub(crate) fn start_controlled(&mut self, host: &str, generation: u64, build: &str) {
+        self.start_controlled_at(host, generation, build, None);
+    }
+
+    /// Starts engine `generation` on `host` for the daemon's engine control, as the service does
+    /// for a launch that states `epoch`.
+    pub(crate) fn start_controlled_at(
+        &mut self,
+        host: &str,
+        generation: u64,
+        build: &str,
+        epoch: Option<u64>,
+    ) {
         let _ = self.controlled.send(crate::supervision::Start {
             host: host.to_owned(),
             group: "engine".to_owned(),
             rank: 0,
             generation,
             pid: testkit::process::pid(generation),
+            epoch,
         });
         let engine = testkit::process::Engine::serving(generation);
         let _ = self.greetings.send(crate::supervision::Greeting {
@@ -1148,6 +1161,7 @@ impl Engines {
             rank: 0,
             generation,
             pid: testkit::process::pid(generation),
+            epoch: None,
         });
     }
 
