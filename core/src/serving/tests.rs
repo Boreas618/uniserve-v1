@@ -452,6 +452,60 @@ fn a_withdrawn_answer_launches_nothing_and_releases_every_reservation() {
     assert_eq!(s.refused, refused + 2, "no answer is open");
 }
 
+/// An invalidation takes back every answer that has not launched: the open answer leaves whole
+/// (its reservation released), a request answered but not picked is asked again too, neither is a
+/// candidate of a decision until the model answers anew, and the step that then launches carries
+/// the function of the new answer.
+#[test]
+fn an_invalidated_answer_launches_only_with_the_models_new_answer() {
+    let mut s = serving(2);
+    let out = arrive(&mut s, 1, &[1, 2, 3, 4, 5], 8);
+    let _ = answer_next(&mut s, out, 5);
+    let out = arrive(&mut s, 2, &[11, 12, 13, 14, 15, 16], 8);
+    let _ = answer_next(&mut s, out, 6);
+    let out = decide_on(&mut s, 0, &[(1, 5)]);
+    assert!(contains(&out, |o| matches!(o, Output::Grow(_))));
+    assert!(s.deciding());
+
+    s.take(Input::Invalidate);
+    let out = settled(&mut s);
+    assert!(!contains(&out, |o| matches!(o, Output::Launch(_))));
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Release(r) if r.request() == 1)
+    ));
+    let mut asked: Vec<RequestId> = out
+        .iter()
+        .filter_map(|output| match output {
+            Output::Next(next) => Some(next.request()),
+            _ => None,
+        })
+        .collect();
+    asked.sort_unstable();
+    assert_eq!(asked, vec![1, 2]);
+    assert!(!s.deciding());
+    assert!(s.candidates().0.is_empty(), "no answer stands");
+
+    for output in out {
+        if let Output::Next(next) = output {
+            let positions = if next.request() == 1 { 5 } else { 6 };
+            s.take(next.answer(Some((1, positions))));
+            let _ = settled(&mut s);
+        }
+    }
+    let out = decide(&mut s, &[(1, 5), (2, 6)]);
+    let mut out = place(&mut s, out);
+    let launched = launches(&mut out)
+        .pop_front()
+        .expect("the new answer launches");
+    let functions: Vec<(RequestId, u32)> = launched
+        .rows()
+        .iter()
+        .map(|row| (row.request, row.function))
+        .collect();
+    assert_eq!(functions, vec![(1, 1), (2, 1)]);
+}
+
 /// A shared block a request holds is never reclaimed; once nothing holds it the pool may free it,
 /// and a later request with the same prompt does not map it.
 #[test]
