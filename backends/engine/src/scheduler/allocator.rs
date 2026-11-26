@@ -31,6 +31,14 @@
 //! (`registry::rearm_budget`): the fuel bounds an instance's work per batch of pages it learns,
 //! as it bounds a call's work per question, whatever the arena holds. A batch a call reads again
 //! re-arms nothing, so every call still ends within a budget per page the arena holds.
+//!
+//! The fuel a call is given scales with the work the host asks of it in the same way: one
+//! schedule's fuel for every [`CALL_ITEMS`] items the call names, and one at least. An item of
+//! `allocate` is a demand, of `deallocate` a page; `migrate` may move any page held, so its items
+//! are its unplaced demands and every page held in the queue pair's arenas. A step that admits
+//! prompts of many thousands of tokens names thousands of demands, and requests that end together
+//! give back thousands of pages, so a fixed budget per call would fault the allocator under a
+//! load it serves; the budget per item keeps every call bounded.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -49,6 +57,17 @@ use super::types::Fault;
 /// The interface the allocator is registered under, and the key the host calls.
 const INTERFACE: &str = "Allocator";
 const KEY: &str = "allocator";
+
+// NAME-PENDING: `CALL_ITEMS`; the batch size of a fetch (`FETCH FORWARD n`,
+// `evoserve::allocator::FETCH_MAX_PAGES`).
+/// The items (demands, or pages) a call is given one schedule's fuel for
+/// (`scheduler_config.schedule_fuel`). At the 10,000,000 instructions of the default, a call's
+/// share is about 19,500 an item, four times the most the built-in `slab` spends on one through
+/// the built-in packages' module over an 87.5 GB arena of Qwen3.6-35B-A3B's pages (about 5,000 a
+/// demand of an admission, 3,300 a demand of a decode step, 1,700 a page given back), and a
+/// migration over that arena takes about 10,000,000 with 109,000 pages held, under one budget
+/// per this many of them.
+const CALL_ITEMS: u64 = 512;
 
 /// The memory an allocator's instance may grow to: its indexes over every arena's pages.
 const MEMORY: usize = 256 << 20;
@@ -240,15 +259,22 @@ impl Allocator {
             .collect();
 
         let mut answers = Vec::new();
+        let method = if migrate { "migrate" } else { "allocate" };
+        let items = asked.len();
         let answer = match self.ask(&asked, migrate) {
             Ok(answer) => answer,
             Err(fault) if !self.fell_back => {
-                tracing::warn!(%fault, "the deployment's allocator faulted: the built-in one answers");
+                tracing::warn!(%fault, method, items, "the deployment's allocator faulted: the built-in one answers");
                 self.fall_back()?;
                 answers.push(runtime::Request::Instance);
-                self.ask(&asked, migrate)?
+                self.ask(&asked, migrate).inspect_err(|fault| {
+                    tracing::warn!(%fault, method, items, "the built-in allocator faulted");
+                })?
             }
-            Err(fault) => return Err(fault),
+            Err(fault) => {
+                tracing::warn!(%fault, method, items, "the built-in allocator faulted");
+                return Err(fault);
+            }
         };
 
         let (offsets, moves) = match answer {
@@ -290,14 +316,18 @@ impl Allocator {
                 places.held.remove(&(page.arena, page.offset));
             }
         }
-        match self.call::<_, ()>(evoserve::abi::allocator::DEALLOCATE, &(pages,)) {
+        let items = pages.len();
+        match self.call::<_, ()>(evoserve::abi::allocator::DEALLOCATE, &(pages,), items) {
             Ok(()) => Ok(Vec::new()),
             Err(fault) if !self.fell_back => {
-                tracing::warn!(%fault, "the deployment's allocator faulted: the built-in one answers");
+                tracing::warn!(%fault, method = "deallocate", items, "the deployment's allocator faulted: the built-in one answers");
                 self.fall_back()?;
                 Ok(vec![runtime::Request::Instance])
             }
-            Err(fault) => Err(fault),
+            Err(fault) => {
+                tracing::warn!(%fault, method = "deallocate", items, "the built-in allocator faulted");
+                Err(fault)
+            }
         }
     }
 
@@ -356,16 +386,24 @@ impl Allocator {
     /// deployment registered.
     fn ask(&mut self, demands: &[Demand], migrate: bool) -> Result<Asked, Fault> {
         if migrate {
-            let moves: Vec<Move> =
-                self.call(evoserve::abi::allocator::MIGRATE, &(demands.to_vec(),))?;
+            // A migration may move any page held, so every one of them is work it is asked.
+            let items = demands.len() + lock(&self.host.0).held.len();
+            let moves: Vec<Move> = self.call(
+                evoserve::abi::allocator::MIGRATE,
+                &(demands.to_vec(),),
+                items,
+            )?;
             let moves = moves
                 .into_iter()
                 .map(|moved| self.move_of(moved))
                 .collect::<Result<Vec<_>, Fault>>()?;
             return Ok(Asked::Moves(moves));
         }
-        let offsets: Vec<Option<u64>> =
-            self.call(evoserve::abi::allocator::ALLOCATE, &(demands.to_vec(),))?;
+        let offsets: Vec<Option<u64>> = self.call(
+            evoserve::abi::allocator::ALLOCATE,
+            &(demands.to_vec(),),
+            demands.len(),
+        )?;
         if offsets.len() != demands.len() {
             return Err(Fault::Illegal(format!(
                 "the allocator placed {} pages of {} demanded",
@@ -394,12 +432,14 @@ impl Allocator {
         Ok((wire_page(&moved.page), to))
     }
 
-    /// Method `method` of the serving instance on `arguments`, under a share of its mount
-    /// point; its failure, or a reply that does not decode, is the instance's fault.
+    /// Method `method` of the serving instance on `arguments`, which name `items` items of work,
+    /// under a share of its mount point and one fuel for every [`CALL_ITEMS`] of them; its
+    /// failure, or a reply that does not decode, is the instance's fault.
     fn call<A: serde::Serialize, R: serde::de::DeserializeOwned>(
         &mut self,
         method: u32,
         arguments: &A,
+        items: usize,
     ) -> Result<R, Fault> {
         let input =
             evoserve::abi::encode(arguments).map_err(|error| Fault::Illegal(error.to_string()))?;
@@ -407,10 +447,12 @@ impl Allocator {
         // Every call reads the held places from the start of its own reach.
         lock(&self.host.0).fetched.clear();
         self.called = true;
-        let output = self
-            .registry
-            .lease(INTERFACE, KEY, method, &input)
-            .map_err(Fault::Package)?;
+        let budgets = (items as u64).div_ceil(CALL_ITEMS).max(1);
+        self.registry.set_fuel(self.fuel.saturating_mul(budgets));
+        let output = self.registry.lease(INTERFACE, KEY, method, &input);
+        self.registry.set_fuel(self.fuel);
+
+        let output = output.map_err(Fault::Package)?;
         evoserve::abi::decode(&output).map_err(|error| Fault::Illegal(error.to_string()))
     }
 
@@ -611,6 +653,79 @@ mod tests {
             .expect("the built-in allocator answers");
 
         assert_eq!(offsets(taken_back), [Some(3 * PAGE)]);
+        assert!(!allocator.fell_back);
+    }
+
+    /// The pages of one request of Qwen3.6-35B-A3B on one GPU over `blocks` blocks of 64
+    /// positions, as demands of `owner`: per request, 30 gated delta layers' state matrices (32
+    /// value heads of 128 × 128 F32) and convolution windows (the last 3 inputs, BF16); per block,
+    /// 10 attention layers' keys and values (2 heads of 256, BF16). Each page is read at the
+    /// largest power of two dividing its bytes, at most 2 MiB.
+    fn qwen36_request(owner: u64, blocks: u64) -> Vec<runtime::Demand> {
+        const MATRIX: u64 = 32 * 128 * 128 * 4;
+        const WINDOW: u64 = 3 * (2 * 16 * 128 + 32 * 128) * 2;
+        const KV: u64 = 2 * 64 * 2 * 256 * 2;
+
+        let page = |bytes: u64| runtime::Demand {
+            owner: OwnerId(owner),
+            context: 0,
+            position: 64,
+            arena: 0,
+            bytes,
+            align: bytes.isolate_lowest_one().min(2 * MIB),
+            optional: false,
+            copy_of: None,
+        };
+        let states = (0..30)
+            .map(|_| page(MATRIX))
+            .chain((0..30).map(|_| page(WINDOW)));
+
+        states.chain((0..blocks * 10).map(|_| page(KV))).collect()
+    }
+
+    /// The load of 96 streams of prompts of about 4,800 tokens and 1,024 output tokens on one
+    /// GPU's 87.5 GB arena (41,732 slabs) of Qwen3.6-35B-A3B: a step admits four requests of 92
+    /// blocks (3,920 demands), and the requests that end together give back their pages (18 of
+    /// them, 17,640 pages). The built-in allocator spends about 3,300 to 5,000
+    /// instructions a demand and 1,700 a page given back, so either call runs past one
+    /// schedule's fuel; each is given fuel for the items it names, and the built-in allocator
+    /// answers both, placing every page, without a fault.
+    #[test]
+    fn a_load_of_long_prompts_is_placed_and_given_back_within_the_fuel_its_calls_name() {
+        const ARENA: u64 = 41_732 * 2 * MIB;
+
+        let mut allocator = built_in(ARENA);
+        let mut placed: Vec<runtime::Page> = Vec::new();
+        for (step, owners) in [0..4u64, 4..8, 8..12, 12..16, 16..20]
+            .into_iter()
+            .enumerate()
+        {
+            let demands: Vec<runtime::Demand> = owners
+                .map(|owner| qwen36_request(owner, 92))
+                .collect::<Vec<_>>()
+                .concat();
+            let held = (step == 0).then(Vec::new);
+            let answers = allocator
+                .answer((step as u64 + 1, false), &demands, held, |_| None)
+                .expect("the built-in allocator answers");
+
+            let offsets = offsets(answers);
+            assert!(offsets.iter().all(Option::is_some), "every page is placed");
+            placed.extend(demands.iter().zip(&offsets).map(|(demand, offset)| {
+                page(
+                    offset.expect("placed"),
+                    demand.bytes.div_ceil(demand.align) * demand.align,
+                )
+            }));
+        }
+
+        // 18 of the 20 requests end together.
+        let ended = 18 * (60 + 92 * 10);
+        let answers = allocator
+            .freed(&placed[..ended])
+            .expect("the built-in allocator is told");
+
+        assert!(answers.is_empty(), "no new instance answers: {answers:?}");
         assert!(!allocator.fell_back);
     }
 }
