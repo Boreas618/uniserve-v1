@@ -1259,7 +1259,7 @@ THEOREM AppendOnly == Spec => Q2_TokensAppendOnly
     BY Invariant
   <1>2. Spec => [][Next]_vars
     BY PTL DEF Spec
-  <1>3. [](IndInv /\ [Next]_vars) => [][AppendOnlyAction]_vars
+  <1>3. []IndInv /\ [][Next]_vars => [][AppendOnlyAction]_vars
     BY NextAppendOnly, PTL
   <1> QED
     BY <1>1, <1>2, <1>3, PTL DEF Q2_TokensAppendOnly
@@ -1306,7 +1306,7 @@ THEOREM EndsOnce == Spec => Q5_EndsOnce
     BY Invariant
   <1>2. Spec => [][Next]_vars
     BY PTL DEF Spec
-  <1>3. [](IndInv /\ [Next]_vars) => [][EndsOnceAction]_vars
+  <1>3. []IndInv /\ [][Next]_vars => [][EndsOnceAction]_vars
     BY NextEndsOnce, PTL
   <1> QED
     BY <1>1, <1>2, <1>3, PTL DEF Q5_EndsOnce
