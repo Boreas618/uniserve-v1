@@ -66,3 +66,55 @@ def _copy_strided_kernel(
 
     moved = tl.load(source + read_at, mask=live, other=0)
     tl.store(destination + write_at, moved, mask=live)
+
+
+@triton.jit
+def _copy_rows_kernel(
+    source,
+    destination,
+    inner,
+    chunks,
+    d1,
+    d2,
+    d3,
+    d4,
+    d5,
+    s0,
+    s1,
+    s2,
+    s3,
+    s4,
+    s5,
+    t0,
+    t1,
+    t2,
+    t3,
+    t4,
+    t5,
+    RANK: tl.constexpr,  # noqa: N803
+    BLOCK: tl.constexpr,  # noqa: N803
+    PDL: tl.constexpr,  # noqa: N803
+):
+    """Move one block of one row of the source to where the destination holds it.
+
+    The copy of a view whose innermost axis is contiguous on both sides: ``inner`` elements a
+    row, each row's first element addressed through the outer axes' strides. ``d1..d5``,
+    ``s0..s5`` and ``t0..t5`` are the outer axes' extents and the two sides' strides of them,
+    right-aligned over ``RANK`` axes as ``strided.offsets`` reads them, and ``chunks`` the
+    blocks of ``BLOCK`` elements a row takes.
+
+    Grid: ``rows * chunks`` programs, the blocks of each row one after another. A program takes
+    its row apart once, so the elements of a block move with no index arithmetic of their own,
+    which the element-wise copy above spends a division and a modulus per axis on.
+    """
+    dependent_launch.prologue(PDL)
+
+    program = tl.program_id(0).to(tl.int64)
+    row = program // chunks
+    columns = (program % chunks) * BLOCK + tl.arange(0, BLOCK)
+    live = columns < inner
+    read_at = strided.offsets(row, d1, d2, d3, d4, d5, s0, s1, s2, s3, s4, s5, RANK)
+    write_at = strided.offsets(row, d1, d2, d3, d4, d5, t0, t1, t2, t3, t4, t5, RANK)
+
+    moved = tl.load(source + read_at + columns, mask=live, other=0)
+    tl.store(destination + write_at + columns, moved, mask=live)

@@ -71,6 +71,21 @@ const COPY: Source = Source::Triton {
     kernel: "_copy_strided_kernel",
 };
 
+/// The copy of a view whose innermost axis is contiguous on both sides, a row at a time
+/// (`copy_strided.py`'s `_copy_rows_kernel`).
+const COPY_ROWS: Source = Source::Triton {
+    files: &[kernel_file!(
+        "copy_strided.py",
+        "sequence/copy_strided/copy_strided.py"
+    )],
+    module: "copy_strided",
+    kernel: "_copy_rows_kernel",
+};
+
+/// The fewest elements of a contiguous innermost axis a copy moves a row at a time
+/// ([`COPY_ROWS`]): below it a row is too short to fill a program.
+const ROW_COPY: usize = 256;
+
 const FILL: Source = Source::Triton {
     files: &[kernel_file!("fill.py", "element/fill/fill.py")],
     module: "fill",
@@ -479,6 +494,41 @@ impl Kernel<CopyStrided> for CopyTriton {
 
         let [source, destination] = merge([&source, &destination]);
         let elements = destination.numel();
+
+        // A view whose innermost axis is contiguous on both sides moves a row at a time: each
+        // program finds its row's first element once instead of taking every element's index
+        // apart, a 64-bit division and modulus per axis.
+        let inner = destination.dims.last().copied().unwrap_or(1);
+        let contiguous = |view: &View| view.strides.last() == Some(&1);
+        if destination.dims.len() > 1
+            && inner >= ROW_COPY
+            && contiguous(&source)
+            && contiguous(&destination)
+        {
+            let outer = |view: &View| view.select(|axis| axis + 1 < view.dims.len());
+            let (rows_source, rows_destination) = (outer(&source), outer(&destination));
+            let rows = rows_destination.numel();
+            let chunks = inner.div_ceil(BLOCK);
+            let mut constants = vec![("source", pointer(dtype)), ("destination", pointer(dtype))];
+            constants.extend(words(&[
+                "inner", "chunks", "d1", "d2", "d3", "d4", "d5", "s0", "s1", "s2", "s3", "s4",
+                "s5", "t0", "t1", "t2", "t3", "t4", "t5",
+            ]));
+            constants.extend(traversal(rows_destination.rank(NAME)?));
+            let module = compute::module(COPY_ROWS, &constants)?;
+
+            let mut arguments = vec![
+                Arg::Read(args.source),
+                Arg::Write(args.destination),
+                Arg::from(inner),
+                Arg::from(chunks),
+            ];
+            arguments.extend(rows_destination.extents());
+            arguments.extend(rows_source.strides());
+            arguments.extend(rows_destination.strides());
+            return compute::launch(&module, Grid::linear(rows * chunks), &mut arguments);
+        }
+
         let mut constants = vec![("source", pointer(dtype)), ("destination", pointer(dtype))];
         constants.extend(words(&[
             "elements", "d1", "d2", "d3", "d4", "d5", "s0", "s1", "s2", "s3", "s4", "s5", "t0",
