@@ -29,6 +29,7 @@ const RENDER: u32 = 1;
 const PARSE: u32 = 2;
 const MUX: u32 = 3;
 const PROCESS: u32 = 4;
+const CAPABILITIES: u32 = 5;
 
 /// The generations whose pools stay open: the serving one and those requests in flight still
 /// name, as an update leaves at most one generation on trial beside the kept one.
@@ -145,6 +146,16 @@ impl Processors {
     /// object.
     pub(crate) fn mux(&self, modules: &Modules, decoded: &Decoded) -> Result<Container, String> {
         self.pool(modules)?.call(MUX, decoded)
+    }
+
+    /// What the model generates for the deployment `served`, as the processor `modules` register
+    /// states it (`Processor::capabilities`): JSON; `None` for a model that generates no media,
+    /// or a checkpoint no processor is registered for.
+    pub(crate) fn capabilities(&self, modules: &Modules, served: &Served) -> Option<Vec<u8>> {
+        self.pool(modules)
+            .ok()?
+            .call::<_, Vec<u8>>(CAPABILITIES, served)
+            .ok()
     }
 
     /// Validates that any processor registered for this checkpoint's architecture opens cleanly

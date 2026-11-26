@@ -988,6 +988,16 @@ impl Processor for H3Processor {
         Ok(deployed.record(input, served))
     }
 
+    /// What the deployment `served` generates: the capabilities of the processor bound to it
+    /// ([`H3Processor::capabilities_value`]).
+    fn capabilities(&self, served: &Served) -> SdkResult<Vec<u8>> {
+        let deployed = self
+            .deployed(served)
+            .map_err(|error| SdkError::new(error.to_string()))?;
+        serde_json::to_vec(&deployed.capabilities_value())
+            .map_err(|error| SdkError::new(error.to_string()))
+    }
+
     /// The MP4 of a generated video: its frames, a count of the frame rule, encoded as one
     /// H.264 unit at [`FPS`], and its stereo soundtrack encoded as AAC at
     /// [`AUDIO_SAMPLE_RATE`], multiplexed into one file. Every MiniMax-H3 output has a

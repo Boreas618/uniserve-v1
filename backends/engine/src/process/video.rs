@@ -115,6 +115,31 @@ pub(crate) fn served(
     })
 }
 
+/// The capabilities the deployment's handlers are served (`evoserve::handler`'s
+/// capabilities): `daemon`'s, the daemon's statement (its video jobs' bounds), with the video
+/// model's under `video.model` as the model's processor states them for what the deployment
+/// serves (`Processor::capabilities`). `daemon` as it is for a model that generates no media, or
+/// when the daemon states nothing.
+pub(crate) fn capabilities(
+    daemon: Vec<u8>,
+    (processors, max_model_len): (&Processors, u32),
+    modules: &Modules,
+    video: &proto::config::VideoConfig,
+) -> Vec<u8> {
+    let Ok(Value::Object(mut stated)) = serde_json::from_slice::<Value>(&daemon) else {
+        return daemon;
+    };
+    let model = served(video, max_model_len)
+        .ok()
+        .and_then(|served| processors.capabilities(modules, &served))
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let Some(model) = model else {
+        return daemon;
+    };
+    stated.insert("video".to_owned(), serde_json::json!({ "model": model }));
+    serde_json::to_vec(&Value::Object(stated)).unwrap_or(daemon)
+}
+
 /// `WxH` in pixels, both positive.
 fn size_of(text: &str) -> Option<(u32, u32)> {
     let (width, height) = text.split_once(['x', 'X'])?;

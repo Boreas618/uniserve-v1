@@ -478,6 +478,11 @@ pub(crate) fn partitionings(
             .iter()
             .map(|axis| {
                 let split = mesh.split(*axis);
+                // An axis the block does not divide (one part) forms no group: the rank is no
+                // member of a partition along it, and the axis issues no collective.
+                if split.parts <= 1 {
+                    return ops::Member::new(None, 0, 0);
+                }
                 let group = formed
                     .iter()
                     .find(|(name, along, _)| *name == block.name && along == axis)
@@ -901,8 +906,8 @@ mod tests {
     }
 
     /// Each function of a block the rank is placed in is partitioned along the block's declared
-    /// axes in declaration order, at the rank's place on each; a function of a block of units
-    /// or of a block the rank is not placed in is not.
+    /// axes in declaration order, at the rank's place on each, an axis of one part as no
+    /// partition; a function of a block of units or of a block the rank is not placed in is not.
     #[test]
     fn a_function_is_partitioned_along_the_axes_of_its_block() {
         let denoiser = Block {
@@ -930,6 +935,7 @@ mod tests {
         };
         let placed = BTreeMap::from([
             ("transformer".to_owned(), mesh),
+            ("text_encoder".to_owned(), DeviceMesh::WHOLE),
             ("video_decoder".to_owned(), DeviceMesh::WHOLE),
         ]);
 
@@ -937,7 +943,14 @@ mod tests {
 
         assert_eq!(
             partitioned.keys().collect::<Vec<_>>(),
-            ["condition", "denoise"]
+            ["condition", "denoise", "encode"]
+        );
+        let encode = &partitioned["encode"];
+        assert!(
+            encode
+                .members
+                .iter()
+                .all(|member| (member.rank, member.ranks) == (0, 0))
         );
         let denoise = &partitioned["denoise"];
         assert_eq!(denoise.axes, [Axis::Sequence, Axis::Tensor]);

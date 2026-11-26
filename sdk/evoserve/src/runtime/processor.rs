@@ -106,6 +106,19 @@ pub trait Processor: Sized + 'static {
         let _ = (video, served);
         Err(Refusal::new("the model generates no media"))
     }
+
+    /// What the model generates for the deployment `served`, as JSON: its tasks, sizes,
+    /// lengths and schedule, which the base states to the deployment's handlers as the video
+    /// model's capabilities (`evoserve::handler`'s capabilities, `video.model`).
+    ///
+    /// # Errors
+    ///
+    /// A deployment the model does not serve; the default states none, for a model that
+    /// generates no media.
+    fn capabilities(&self, served: &Served) -> Result<Vec<u8>> {
+        let _ = served;
+        Err(Error::new("the model generates no media"))
+    }
 }
 
 // NAME-PENDING: `Video`, `Reference`, `ReferenceKind`, `Served`, `process`.
@@ -362,12 +375,17 @@ pub trait Processing {
         video: &Video,
         served: &Served,
     ) -> Result<std::result::Result<Media, Refusal>>;
+
+    /// `Processor::capabilities` of the opened processor.
+    fn capabilities(&self, processor: &dyn Any, served: &Served) -> Result<Vec<u8>>;
 }
 
 impl Interface for dyn Processing {
     const NAME: &'static str = "Processor";
-    const METHODS: &'static [&'static str] = &["open", "render", "parse", "mux", "process"];
+    const METHODS: &'static [&'static str] =
+        &["open", "render", "parse", "mux", "process", "capabilities"];
     const ACCESS: &'static [interface::Access] = &[
+        interface::Access::Read,
         interface::Access::Read,
         interface::Access::Read,
         interface::Access::Read,
@@ -411,6 +429,13 @@ impl Interface for dyn Processing {
                 let (processor, (video, served)): (u64, (Video, Served)) = abi::decode(input)?;
 
                 output(&processing.process(opened(processor), &video, &served)?)
+            }
+
+            // capabilities(processor, served) -> what the model generates, as JSON.
+            5 => {
+                let (processor, served): (u64, Served) = abi::decode(input)?;
+
+                output(&processing.capabilities(opened(processor), &served)?)
             }
 
             other => Err(unknown(Self::NAME, other)),
@@ -473,6 +498,10 @@ impl<P: Processor> Processing for Typed<P> {
         served: &Served,
     ) -> Result<std::result::Result<Media, Refusal>> {
         Ok(Self::processor(processor)?.process(video, served))
+    }
+
+    fn capabilities(&self, processor: &dyn Any, served: &Served) -> Result<Vec<u8>> {
+        Self::processor(processor)?.capabilities(served)
     }
 }
 
