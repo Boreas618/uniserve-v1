@@ -609,8 +609,9 @@ impl VideoDecoder {
             .reshape(&[tiles * sequence, hidden_width])?;
         drop((voxel_rows, register_rows, zero_rows, embedded));
 
-        // One tile's token positions (the voxels' cell centres, then zeros) and the row offsets
-        // of the tiles' sequences.
+        // One tile's token positions (the voxels' cell centres, each axis normalized to
+        // `[-1, 1)` over the tile and scaled to an angle by 2π, then zeros for the trailing
+        // tokens) and the row offsets of the tiles' sequences.
         let grid = made(|out| {
             call::<GridPositions>(GridPositionsArgs {
                 frames,

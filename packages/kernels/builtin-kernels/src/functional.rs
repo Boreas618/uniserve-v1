@@ -1750,28 +1750,43 @@ struct BuiltinGridPositions;
 impl Kernel<GridPositions> for BuiltinGridPositions {
     fn launch(&self, a: GridPositionsArgs<'_>) -> Result<()> {
         let cells = a.frames * a.height * a.width;
-        let mut values = Vec::with_capacity(3 * cells);
-        for f in 0..a.frames {
-            for _ in 0..a.height * a.width {
-                values.push(f as f32 * a.scale);
-            }
-        }
-        for _ in 0..a.frames {
-            for h in 0..a.height {
-                for _ in 0..a.width {
-                    values.push(h as f32);
-                }
-            }
-        }
-        for _ in 0..a.frames * a.height {
-            for w in 0..a.width {
-                values.push(w as f32);
-            }
-        }
+        let values = grid_positions([a.frames, a.height, a.width], a.scale);
         *a.out = Tensor::host(&values, &[3, cells])?;
         Ok(())
     }
 }
+
+/// The `[3, cells]` coordinates of the cells of a `[frames, height, width]` grid in row-major
+/// order: on each axis of `n` cells, cell `i`'s length-normalized centre `2 · (i + 0.5) / n − 1`
+/// in `[-1, 1)`, scaled by `scale` (`create_token_ids(..., "length_normalized")` and the angle
+/// scale of the MiniMax-H3 video VAE's rotary embedding). Each value is formed in FP32 in that
+/// order, as the reference forms it.
+fn grid_positions(extents: [usize; 3], scale: f32) -> Vec<f32> {
+    let [frames, height, width] = extents;
+    let centre = |index: usize, cells: usize| -> f32 {
+        ((index as f32 + 0.5) / cells as f32 * 2.0 - 1.0) * scale
+    };
+
+    let cells = frames * height * width;
+    let mut values = Vec::with_capacity(3 * cells);
+    // Row `axis` of the output holds that axis's coordinate of every cell, in raster order.
+    for axis in 0..3 {
+        for frame in 0..frames {
+            for row in 0..height {
+                for column in 0..width {
+                    let (index, cells) = match axis {
+                        0 => (frame, frames),
+                        1 => (row, height),
+                        _ => (column, width),
+                    };
+                    values.push(centre(index, cells));
+                }
+            }
+        }
+    }
+    values
+}
+
 
 struct BuiltinStitchTiles;
 impl Kernel<StitchTiles> for BuiltinStitchTiles {
@@ -2591,4 +2606,21 @@ pub(crate) fn register() {
     register::kernel::<PhiloxNormalLike>("", BuiltinPhiloxNormalLike);
     register::kernel::<LayerNorm>("", BuiltinLayerNorm);
     register::kernel::<ApplyRotaryEmb>("", BuiltinApplyRotaryEmb);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::grid_positions;
+
+    /// Each axis's coordinates are its cells' centres normalized to `[-1, 1)` and scaled, in the
+    /// grid's raster order: the time of every cell of a frame, then the row, then the column.
+    #[test]
+    fn grid_positions_are_length_normalized_cell_centres() {
+        let values = grid_positions([2, 1, 4], 2.0);
+        let (time, row, column) = (&values[0..8], &values[8..16], &values[16..24]);
+
+        assert_eq!(time, [-1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(row, [0.0; 8]);
+        assert_eq!(column, [-1.5, -0.5, 0.5, 1.5, -1.5, -0.5, 0.5, 1.5]);
+    }
 }
