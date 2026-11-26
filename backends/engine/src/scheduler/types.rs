@@ -223,8 +223,9 @@ pub enum Message {
     /// Bound the region (by number) to `units`, which the pages it holds may still reach past:
     /// from now on the bound is its quota, within which its pages are placed and its requests
     /// admitted, and `Resize { region, units }` is asked of the buffer pool as the places past
-    /// the bound are freed, one resize in flight at a time; once only pages no running request
-    /// placed lie past it, the cached blocks are evicted. The reply states how the bound ended
+    /// the bound are freed, one resize in flight at a time. The cached blocks no request holds are
+    /// evicted as the bound begins, and again once only pages no running request placed lie past
+    /// it. The reply states how the bound ended
     /// ([`Bounded`]): reached, held past the deadline, or ended first by a drain or a later
     /// `Resize` or `Bound` of the region.
     Bound(u8, u32, Instant, Sender<Bounded>),

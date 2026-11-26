@@ -8,9 +8,11 @@
 //! ([`super::allocator::Allocator::bound`]). The pages past the bound leave as the requests that
 //! hold them end; a `Resize` to the bound is asked of the pool once the places the allocator host
 //! knows end within it, again after each `Freed` the pool sends while it refuses, and never while
-//! another resize of the arena is unanswered. Once no running request holds a page past the
-//! bound, the cached blocks are evicted (`Flush`), once each time that happens, since a block
-//! cached past the bound otherwise stays there.
+//! another resize of the arena is unanswered. The cached blocks no request holds are evicted
+//! (`Flush`) as the bound begins: they may fill the room within the bound that the requests
+//! holding pages past it need to run to their ends. They are evicted again each time the last
+//! running request that held a page past the bound left, since the blocks it cached there
+//! otherwise stay.
 //!
 //! The bound lowers what the region places pages within, and what an admission finds free there,
 //! not what a request is judged by: no request is refused for size or ended at capacity for a
@@ -47,7 +49,7 @@ pub(super) struct Bound {
     /// again only after a `Freed`.
     freed: bool,
     /// Whether the cached blocks were evicted since a running request last held a page past the
-    /// bound.
+    /// bound (at the bound's beginning, or once the last such request left).
     evicted: bool,
 }
 
@@ -79,21 +81,26 @@ impl Scheduler {
             self.pair.submit(runtime::Request::Lease { arena });
         }
         self.allocator.bound(arena, Some(bytes));
+
+        // The cached blocks no request holds are evicted at once, wherever they lie: within the
+        // bound they may hold the only room the requests past it can grow into, and a request
+        // that cannot grow never lets its pages past the bound go.
+        self.flush();
         self.bounds.push(Bound {
             arena,
             bytes,
             deadline,
             reply,
             freed: true,
-            evicted: false,
+            evicted: true,
         });
         self.approach_bounds(false);
     }
 
     /// Moves every bound toward its region: a `Resize` to the bound once no place the host knows
     /// reaches past it (after a `Freed` since the last one, `freed`, and with no resize of the
-    /// arena unanswered), and the cached blocks evicted once no running request holds a place
-    /// past it. Called as a bound begins, as the pool frees places and as it answers a resize
+    /// arena unanswered), and the cached blocks evicted again once the last running request that
+    /// held a place past it left. Called as a bound begins, as the pool frees places and as it answers a resize
     /// short of a bound.
     pub(super) fn approach_bounds(&mut self, freed: bool) {
         if self.bounds.is_empty() {
