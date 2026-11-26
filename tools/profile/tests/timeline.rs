@@ -15,7 +15,7 @@ fn spans(rows: &Value) -> Vec<Span> {
     serde_json::from_value(rows.clone()).expect("span rows")
 }
 
-/// A request's path: the daemon's stages, the scheduler's membership record
+/// A request's path: its handler's stages, the scheduler's membership record
 /// of the request in batch 7, and batch 7's stages on two worker ranks (the
 /// rank 1 stage listed first, and its rank 0 stages one inside the
 /// other). Times are nanoseconds since the Unix epoch.
@@ -23,7 +23,7 @@ fn request_path() -> Value {
     json!([
         {"labels": {"process": "worker", "replica": "0", "rank": "1"},
          "fields": {"start": "1000004000", "end": "1000006000", "batch": "7", "stage": "copy_in"}},
-        {"labels": {"process": "daemon"},
+        {"labels": {"process": "handler", "replica": "0"},
          "fields": {"start": "1000000000", "end": "1000001000", "request": "r1", "stage": "tokenize"}},
         {"labels": {"process": "scheduler", "replica": "0"},
          "fields": {"start": "1000002000", "end": "1000002500", "request": "r1", "batch": "7"}},
@@ -31,7 +31,7 @@ fn request_path() -> Value {
          "fields": {"start": "1000003000", "end": "1000008000", "batch": "7", "stage": "launch"}},
         {"labels": {"process": "worker", "replica": "0", "rank": "0"},
          "fields": {"start": "1000004000", "end": "1000005000", "batch": "7", "stage": "copy_in"}},
-        {"labels": {"process": "daemon"},
+        {"labels": {"process": "handler", "replica": "0"},
          "fields": {"start": "1000009000", "end": "1000009500", "request": "r1", "stage": "detokenize"}}
     ])
 }
@@ -118,15 +118,15 @@ fn a_request_timeline_links_the_request_to_its_batch_on_every_rank() {
     assert_eq!(
         processes(&trace),
         BTreeMap::from([
-            ("daemon".to_owned(), 1),
+            ("handler (replica 0)".to_owned(), 1),
             ("scheduler (replica 0)".to_owned(), 2),
             ("worker (replica 0, rank 0)".to_owned(), 3),
             ("worker (replica 0, rank 1)".to_owned(), 4),
         ])
     );
 
-    let daemon = pid(&trace, "daemon");
-    let mut stages = slices(&trace, daemon);
+    let handler = pid(&trace, "handler (replica 0)");
+    let mut stages = slices(&trace, handler);
     stages.sort_by(|a, b| a.2.total_cmp(&b.2));
     assert_eq!(
         stages,

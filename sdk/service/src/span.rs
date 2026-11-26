@@ -67,6 +67,9 @@ pub enum Mark {
 pub enum Process {
     /// A node's daemon: the leader's request input and output.
     Daemon,
+    /// A main process's request handling: its protocol handlers and processors, which parse a
+    /// request, render and tokenize its prompts and format its response.
+    Handler,
     /// A main process's scheduler, and its control thread's hand-over of a request to it.
     Scheduler,
     /// A main process's worker of one device.
@@ -80,6 +83,7 @@ impl Process {
     pub fn name(self) -> &'static str {
         match self {
             Self::Daemon => "daemon",
+            Self::Handler => "handler",
             Self::Scheduler => "scheduler",
             Self::Worker => "worker",
             Self::Storage => "storage",
@@ -143,27 +147,29 @@ macro_rules! stages {
 }
 
 stages! {
-    /// The daemon read the request's head and body.
+    /// The daemon received the request: from the handler call of the bytes that complete it
+    /// until its handler answered what to do with it.
     Receive = 1, "receive", Daemon, Request;
-    /// The daemon parsed and validated the request's body.
-    Parse = 2, "parse", Daemon, Request;
-    /// The daemon rendered the chat template.
-    Template = 3, "template", Daemon, Request;
-    /// The daemon tokenized the prompt.
-    Tokenize = 4, "tokenize", Daemon, Request;
-    /// The daemon downloaded and decoded the request's media.
-    Fetch = 5, "fetch", Daemon, Request;
-    /// The daemon preprocessed the request's media for the model's encoders.
-    Preprocess = 6, "preprocess", Daemon, Request;
+    /// The handler framed, parsed and validated the request.
+    Parse = 2, "parse", Handler, Request;
+    /// The processor rendered the chat template.
+    Template = 3, "template", Handler, Request;
+    /// The handler tokenized one piece of the prompt.
+    Tokenize = 4, "tokenize", Handler, Request;
+    /// The processor read one of the request's media from its bytes: probed it for its format
+    /// and size, or decoded it.
+    Fetch = 5, "fetch", Handler, Request;
+    /// The handler placed the request's media for the model's encoders.
+    Preprocess = 6, "preprocess", Handler, Request;
     /// The daemon chose the replica and scheduler of the request.
     Route = 7, "route", Daemon, Request;
     /// The daemon passed the request to its engine, until the engine accepted it.
     Submit = 8, "submit", Daemon, Request;
-    /// The daemon detokenized one event's tokens.
-    Detokenize = 9, "detokenize", Daemon, Request;
-    /// The daemon assembled one piece of the response: a streamed chunk or the document.
-    Assemble = 10, "assemble", Daemon, Request;
-    /// The daemon sent one streamed chunk, or the response document, to the client.
+    /// The handler decoded and parsed one run of a choice's engine events into its outputs.
+    Detokenize = 9, "detokenize", Handler, Request;
+    /// The handler assembled one piece of the response: a streamed chunk or the document.
+    Assemble = 10, "assemble", Handler, Request;
+    /// The daemon wrote one formatted piece of the response to the client's connection.
     Send = 11, "send", Daemon, Request;
     /// The main process received the request, until its scheduler took it.
     Enqueue = 32, "enqueue", Scheduler, Request;
@@ -485,6 +491,37 @@ pub fn label(label: Label) {
     let _ = CLAIM.try_with(|claim| claim.ring().label(label));
 }
 
+thread_local! {
+    /// The trace id of the request the thread works for ([`attach`]), 0 for none.
+    static CURRENT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The request of trace id `trace` is the calling thread's until the returned guard is dropped:
+/// a stage recorded by code that is lent no request, such as a service a package calls while it
+/// handles one, names it through [`current`]. The guard restores the request attached before.
+pub fn attach(trace: u64) -> Attached {
+    Attached {
+        previous: CURRENT.with(|current| current.replace(trace)),
+    }
+}
+
+/// The trace id of the request attached to the calling thread ([`attach`]), 0 for none.
+pub fn current() -> u64 {
+    CURRENT.with(std::cell::Cell::get)
+}
+
+/// A request attached to its thread until the guard is dropped ([`attach`]).
+#[must_use = "the request is detached when the guard is dropped"]
+pub struct Attached {
+    previous: u64,
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        CURRENT.with(|current| current.set(self.previous));
+    }
+}
+
 /// A stage that ends when it is dropped.
 #[must_use = "the stage ends when the guard is dropped"]
 pub struct Guard {
@@ -496,6 +533,12 @@ pub struct Guard {
 pub fn enter(stage: Stage, id: u64) -> Guard {
     begin(stage, id);
     Guard { stage, id }
+}
+
+/// `stage` of the request of trace id `trace` begins now and ends when the guard is dropped;
+/// nothing is recorded of a request nothing traces (trace id 0).
+pub fn request(stage: Stage, trace: u64) -> Option<Guard> {
+    (trace != 0).then(|| enter(stage, trace))
 }
 
 impl Drop for Guard {

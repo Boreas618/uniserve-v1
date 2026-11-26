@@ -1276,6 +1276,9 @@ impl MainProcess {
         let probes = Arc::clone(&self.next_request);
         let agreed = self.agreed;
         let arrived_at = registry::clock::now();
+        // The trace id the daemon gave the request the bytes may complete: every stage of its
+        // handling here names it, and so does every request it lowers to (0: none is recorded).
+        let trace = req.trace;
 
         // An admin request, or a `/metrics` request whose rows a daemon of an interface before
         // `proto::METRICS` handed with it, runs on the admin worker.
@@ -1336,6 +1339,9 @@ impl MainProcess {
         };
         let job_reply_to = Arc::clone(&reply_to);
         let job: Job = Box::new(move || {
+            // The request is the pooled thread's while it handles it: a service its packages call
+            // meanwhile (the media a processor reads) records its stages under the request's id.
+            let _attached = service::span::attach(trace);
             let result = (|| -> Result<Option<wire::operated::Reports>> {
                 let context = handlers::HandlerContext {
                     models: req.models,
@@ -1359,6 +1365,7 @@ impl MainProcess {
                     max_request_head: usize::try_from(req.max_request_head).unwrap_or(0),
                 };
                 let mut pooled_host: Option<PooledHandler<'_>> = None;
+                let parsing = service::span::now();
                 let accepted = if is_observability && !is_query {
                     handlers.with_admin(&builtins, package.as_ref(), context, |host| {
                         host.accept_with(&req.input, &policy)
@@ -1383,6 +1390,15 @@ impl MainProcess {
                         }
                     }
                 };
+                // The handler framed and parsed a request: bytes that complete none parse nothing.
+                if trace != 0 && !matches!(accepted, handlers::AcceptedFrame::NeedMore) {
+                    service::span::interval(
+                        service::span::Stage::Parse,
+                        trace,
+                        parsing,
+                        service::span::now(),
+                    );
+                }
                 let handled = match accepted {
                     handlers::AcceptedFrame::NeedMore => wire::HandledBytes {
                         need_more: true,
@@ -1546,13 +1562,19 @@ impl MainProcess {
                                 .and_then(|served| {
                                     // A request that states no seed draws one: the arrival
                                     // instant, apart from any other request's by its count.
+                                    let parse =
+                                        service::span::request(service::span::Stage::Parse, trace);
                                     let parsed = video::parse(content_type, body, || {
                                         arrived_at.rotate_left(17)
                                             ^ probes.fetch_add(1, Ordering::Relaxed)
                                     })?;
+                                    drop(parse);
+                                    // The processor lowers the video's conditions: each medium
+                                    // it reads and each image it resizes is a stage of the
+                                    // request (`fetch`, `preprocess`; `crate::package::media`).
                                     video::lower(processors, &modules, parsed, &served, None)
                                 });
-                            let lowered = match lowered {
+                            let mut lowered = match lowered {
                                 Ok(lowered) => lowered,
                                 Err(failure) => {
                                     return Ok(Some(wire::operated::Reports::HandledBytes(
@@ -1560,6 +1582,7 @@ impl MainProcess {
                                     )));
                                 }
                             };
+                            lowered.request.trace = trace;
                             // The deployment's routing program places token requests by their
                             // prompts' cached prefixes; a media request names no slot, and the
                             // daemon gives it the replica with the fewest requests in flight.
@@ -1651,6 +1674,7 @@ impl MainProcess {
                                 &modules,
                                 generate,
                                 RequestId(0),
+                                trace,
                                 limits.as_ref(),
                                 fallback_max_logprobs,
                             ),

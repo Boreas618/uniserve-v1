@@ -10,12 +10,15 @@
 //! are read. The rows are the query's own: nothing is appended to the table, so an SSE stream
 //! of `events` carries none.
 //!
-//! A span's labels are where it ran: `process` (`daemon`, `scheduler`, `worker`, `storage`), the
-//! `replica` of an engine's, the `host` of a daemon's or a Storage Server's, a scheduler's
-//! `scheduler`, and a worker's `group` and `rank`. Its fields are `start` and `end` (nanoseconds since the Unix epoch on the host clock), the
-//! `request` (the trace id the daemon gave the request) or the `batch` (`<epoch>.<batch id>`,
-//! which names one batch in the deployment), its `stage`, and the `bytes` a stage moved.
+//! A span's labels are where it ran: `process` (`daemon`, `handler`, `scheduler`, `worker`,
+//! `storage`), the `replica` of an engine's, the `host` of a daemon's or a Storage Server's, a
+//! scheduler's `scheduler`, and a worker's `group` and `rank`. Its fields are `start` and `end`
+//! (nanoseconds since the Unix epoch on the host clock), the `request` (the trace id the daemon
+//! gave the request, [`next_trace`]) or the `batch` (`<epoch>.<batch id>`, which names one batch
+//! in the deployment), its `stage`, and the `bytes` a stage moved.
 
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use futures::future::BoxFuture;
@@ -103,6 +106,25 @@ pub(crate) fn since(now: SystemTime, window: Duration) -> u64 {
         .map_or(0, |since| {
             u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
         })
+}
+
+/// The trace id of the next request the daemon receives: the daemon's start second in the high
+/// 24 of the 48 bits a span names, and a count in the low 24, so the ids of one daemon's life
+/// are distinct and apart from those an earlier daemon gave. Never 0, which names a request
+/// nothing traces.
+pub(crate) fn next_trace() -> u64 {
+    static NEXT: LazyLock<AtomicU64> = LazyLock::new(|| {
+        let seconds = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        AtomicU64::new((seconds & 0xff_ffff) << 24)
+    });
+    loop {
+        let trace = NEXT.fetch_add(1, Ordering::Relaxed) % service::span::IDS;
+        if trace != 0 {
+            return trace;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -216,7 +238,7 @@ mod tests {
         let spans = [
             Span {
                 request: Some(9),
-                ..at(Process::Daemon, Label::None, stage("tokenize"), 100)
+                ..at(Process::Handler, Label::None, stage("tokenize"), 100)
             },
             Span {
                 request: Some(9),

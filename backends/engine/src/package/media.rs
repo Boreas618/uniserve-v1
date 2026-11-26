@@ -26,6 +26,7 @@ use media::resample::lanczos_resize;
 use serde_json::json;
 use evoserve::objects::MediaObject;
 use evoserve::{Error, Result};
+use service::span::{self, Stage};
 
 /// Default timeout for container probes executed through `evoserve-media`.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -55,11 +56,22 @@ fn result_bytes(what: &str, factors: &[u64]) -> Result<usize> {
 }
 
 /// Stateless host service implementing [`MediaObject`] over `backends/media`.
+///
+/// A call made while a handler handles a request (the request attached to its thread,
+/// `service::span::attach`) is a stage of that request: reading a medium (a probe or a decode)
+/// its `fetch`, resizing an image for an encoder its `preprocess`. A call no request is attached
+/// to records nothing.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct HostMedia;
 
+/// The stage `stage` of the request attached to the calling thread, until the guard drops.
+fn stage(stage: Stage) -> Option<span::Guard> {
+    span::request(stage, span::current())
+}
+
 impl MediaObject for HostMedia {
     fn decode_image(&self, bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+        let _fetch = stage(Stage::Fetch);
         // The probe checks the format and the size the header states against the readers' pixel
         // bound before the result is allocated.
         let facts = probe_image(bytes).map_err(|err| Error::new(err.to_string()))?;
@@ -75,6 +87,7 @@ impl MediaObject for HostMedia {
     }
 
     fn probe(&self, kind: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+        let _fetch = stage(Stage::Fetch);
         match kind {
             "image" => {
                 // An image the decoder would refuse (its format, its pixel bound) is refused when
@@ -146,6 +159,7 @@ impl MediaObject for HostMedia {
         (dst_w, dst_h): (u32, u32),
         (left, top, crop_w, crop_h): (u32, u32, u32, u32),
     ) -> Result<Vec<u8>> {
+        let _preprocess = stage(Stage::Preprocess);
         // Two `u32` sides and three channels cannot overflow 128 bits.
         let expected = u128::from(src_w) * u128::from(src_h) * 3;
         if expected != rgb.len() as u128 {
@@ -189,6 +203,7 @@ impl MediaObject for HostMedia {
         start_frame: u32,
         frames: u32,
     ) -> Result<Vec<u8>> {
+        let _fetch = stage(Stage::Fetch);
         let len = result_bytes(
             "a decoded video clip",
             &[u64::from(frames), u64::from(width), u64::from(height), 3],
@@ -217,6 +232,7 @@ impl MediaObject for HostMedia {
         source_samples: u64,
         samples: u64,
     ) -> Result<Vec<u8>> {
+        let _fetch = stage(Stage::Fetch);
         let size = std::mem::size_of::<f32>() as u64;
         let total = result_bytes("a decoded audio track", &[samples, 2, size])? / size as usize;
         let sample_count = |count: u64| {

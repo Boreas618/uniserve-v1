@@ -107,6 +107,9 @@ pub enum EngineOp {
         api_key: Option<String>,
         max_request_body: u64,
         max_request_head: u64,
+        /// The trace id the daemon gave the request the bytes may complete
+        /// (`wire::HandleBytes::trace`).
+        trace: u64,
         store: Option<Store>,
     },
     /// Formats one or more timestamped scheduler events for a compute request through the engine's
@@ -1149,6 +1152,7 @@ impl EngineClient {
                 api_key,
                 max_request_body,
                 max_request_head,
+                trace,
                 store,
             } => {
                 let handle = wire::HandleBytes {
@@ -1163,6 +1167,7 @@ impl EngineClient {
                     api_key,
                     max_request_body,
                     max_request_head,
+                    trace,
                 };
                 self.handle_bytes(handle, store).await
             }
@@ -3108,6 +3113,7 @@ mod tests {
             api_key: None,
             max_request_body: 0,
             max_request_head: 0,
+            trace: 0,
             store: None,
         };
         let bound = <wire::ToEngine as service::Message>::MAX_BYTES;
@@ -3259,6 +3265,7 @@ mod tests {
             api_key: None,
             max_request_body: 0,
             max_request_head: 0,
+            trace: 0,
             store: Some(store),
         });
         let left = tokio::time::timeout(std::time::Duration::from_millis(1), request).await;
@@ -3376,6 +3383,7 @@ mod tests {
                 api_key: None,
                 max_request_body: 0,
                 max_request_head: 0,
+                trace: 0,
                 store: Some(store),
             })
             .await
@@ -3451,6 +3459,7 @@ mod tests {
                 api_key: None,
                 max_request_body: 0,
                 max_request_head: 0,
+                trace: 0,
                 store: None,
             }),
         )

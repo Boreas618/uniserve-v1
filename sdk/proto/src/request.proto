@@ -742,6 +742,11 @@ message HandleBytes {
   optional string api_key = 10;
   uint64 max_request_body = 11;
   uint64 max_request_head = 12;
+  // The trace id the daemon gave the request these bytes may complete, which
+  // the spans of the engine's handling name and every request it lowers
+  // carries (`Request.trace`); 0 for bytes the daemon traces not, whose
+  // handling the engine records no span of.
+  uint64 trace = 13;
 }
 
 // Wire response produced by the engine's wasm protocol `Handler`.

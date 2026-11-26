@@ -86,7 +86,7 @@ pub mod process {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, GENERATIONS);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, HANDLER_SPANS);
 
 // NAME-PENDING: `FETCH`.
 /// The version of the engine interface in which the handler of an admin request reads the
@@ -218,6 +218,15 @@ pub const TARGET_LOST: u32 = 32;
 /// past the one it executes, as its reports state; an engine given none, by a daemon of an
 /// earlier version, numbers it one past every number it prepared or executes.
 pub const GENERATIONS: u32 = 33;
+
+// NAME-PENDING: `HANDLER_SPANS`.
+/// The version of the engine interface in which an engine's spans may be of the `handler`
+/// process (`service::span::Process::Handler`): the stages its protocol handlers and processors
+/// run for a request (`parse`, `fetch`, `template`, `tokenize`, `preprocess`, `detokenize`,
+/// `assemble`), named by the trace id the daemon hands with the request's bytes
+/// (`HandleBytes::trace`). An engine whose connection agreed on an earlier version leaves them
+/// out of every page of `ReadSpans`, whose reader could not decode them.
+pub const HANDLER_SPANS: u32 = 34;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the

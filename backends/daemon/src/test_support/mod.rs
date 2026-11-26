@@ -37,6 +37,20 @@ pub(crate) struct ScriptedEngine {
 /// elsewhere: `REPLY <address>\n` ([`scripted_client`]).
 pub(crate) const REPLY: &[u8] = b"REPLY ";
 
+/// The line a scripted engine's handler takes for a compute request answered on its own
+/// connection, as one document: `COMPUTE\n` ([`scripted_client`]).
+pub(crate) const COMPUTE: &[u8] = b"COMPUTE\n";
+
+/// The request a scripted engine's handler lowers a compute request to: as the engine's handler
+/// does, it carries the trace id the daemon handed with the request's bytes.
+fn lowered(trace: u64) -> proto::request::Request {
+    let mut request = video_jobs::request();
+    if let proto::request::Request::Generation(generation) = &mut request {
+        generation.trace = trace;
+    }
+    request
+}
+
 /// How often the controllers a scripted engine stands for are due ([`scripted_client`]).
 pub(crate) const SCRIPTED_PERIOD: std::time::Duration = std::time::Duration::from_millis(200);
 
@@ -307,7 +321,7 @@ pub(crate) fn scripted_client_with(
                                 consumed: end as u64 + 1,
                                 response: b"ACK\n".to_vec(),
                                 compute: Some(wire::ComputeTask {
-                                    request: video_jobs::request().encode_wire(),
+                                    request: lowered(handle.trace).encode_wire(),
                                     session: b"reply".to_vec(),
                                     streamed: true,
                                     reply_to: Some(wire::ReplyTo {
@@ -329,6 +343,48 @@ pub(crate) fn scripted_client_with(
                         let operated = wire::Operated {
                             id: handle.id,
                             reports: Some(wire::operated::Reports::HandledBytes(handled)),
+                            ..Default::default()
+                        };
+                        write(&mut engine, wire::from_engine::Kind::Operated(operated))
+                    }
+                    // A line `COMPUTE`: a compute request whose whole response the handler formats
+                    // on its connection once its request ended.
+                    Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                        kind: Some(wire::engine_command::Kind::HandleBytes(handle)),
+                    })) if handle.input.starts_with(COMPUTE) => {
+                        let handled = wire::HandledBytes {
+                            consumed: COMPUTE.len() as u64,
+                            compute: Some(wire::ComputeTask {
+                                request: lowered(handle.trace).encode_wire(),
+                                session: b"compute".to_vec(),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        };
+                        let operated = wire::Operated {
+                            id: handle.id,
+                            reports: Some(wire::operated::Reports::HandledBytes(handled)),
+                            ..Default::default()
+                        };
+                        write(&mut engine, wire::from_engine::Kind::Operated(operated))
+                    }
+                    // A read of the engine's spans, which it answers as an engine reads its
+                    // processes' rings: those of this process, which the test's daemon shares,
+                    // so the daemon's own stages are read through the engine.
+                    Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                        kind: Some(wire::engine_command::Kind::ReadSpans(read)),
+                    })) => {
+                        let spans = service::span::spans(&service::span::records());
+                        let (spans, next) =
+                            service::span::page(spans, read.since, proto::SPAN_PAGE_BYTES)
+                                .expect("the spans encode");
+                        let operated = wire::Operated {
+                            id: read.id,
+                            reports: Some(wire::operated::Reports::Spans(wire::Spans {
+                                spans,
+                                epoch,
+                                next,
+                            })),
                             ..Default::default()
                         };
                         write(&mut engine, wire::from_engine::Kind::Operated(operated))

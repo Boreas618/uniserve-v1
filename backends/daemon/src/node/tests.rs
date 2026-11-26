@@ -433,6 +433,123 @@ async fn a_response_delivered_elsewhere_goes_to_a_dialed_connection() {
         .unwrap();
 }
 
+/// A request through the client listener is traced under one trace id, which the daemon gives
+/// it as it receives it and hands its engine with its bytes: the daemon's stages of it
+/// (`receive`, `route`, `submit`, `send`), read through the observation store's `events` table
+/// as SQL reads them, name that id, and so does its `request` event, which joins the two.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_s_spans_and_event_name_its_trace_id() {
+    let (client, engine) = scripted_client(1, |_| {
+        vec![proto::request::Event::Finished {
+            reason: proto::request::FinishReason::Stop,
+            stop_reason: None,
+            prompt_tokens: 4,
+            completion_tokens: 1,
+        }]
+    });
+    let config = Config {
+        model: Some(SERVED_MODEL.to_owned()),
+        ..Config::default()
+    };
+    let leader = Arc::new(crate::test_support::leader_serving(
+        config,
+        crate::config::ModelKind::Chat,
+        vec![Arc::new(client)],
+    ));
+    let store = leader.recorder().store().clone();
+    let shutdown = CancellationToken::new();
+    let (address, node) = serve_node(leader, &shutdown).await;
+
+    let mut connection = TcpStream::connect(&address).await.unwrap();
+    connection
+        .write_all(crate::test_support::COMPUTE)
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_until(&mut connection, &mut Vec::new(), b"DONE\n"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(String::from_utf8_lossy(&response), "EVENT\nDONE\n");
+
+    // The engine was handed the trace id with the bytes, and its request carries it.
+    let trace = engine
+        .submitted
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .trace();
+    assert_ne!(trace, 0);
+
+    // The request's spans and its event, as a statement over `events` reads them.
+    let named = |rows: &[serde_json::Value], kind: &str| -> Vec<serde_json::Value> {
+        rows.iter()
+            .filter(|row| row["kind"] == kind)
+            .filter(|row| row["fields"]["request"].as_str() == Some(&trace.to_string()))
+            .cloned()
+            .collect()
+    };
+    let read = || async {
+        let filter = ["span".to_owned(), "request".to_owned()];
+        let mut cursor = store.cursor("events", &filter).await.unwrap();
+        let rows: serde_json::Value =
+            serde_json::from_slice(&cursor.fetch(usize::MAX, usize::MAX)).unwrap();
+        rows.as_array().unwrap().clone()
+    };
+    // The response's last write ends its `send` and the request's record follows its end: both
+    // are read once the response is.
+    let rows = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let rows = read().await;
+            if named(&rows, "request").len() == 1 && named(&rows, "span").len() >= 4 {
+                return rows;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let spans = named(&rows, "span");
+    let mut stages: Vec<&str> = spans
+        .iter()
+        .map(|row| row["fields"]["stage"].as_str().unwrap())
+        .collect();
+    stages.sort_unstable();
+    assert_eq!(stages, ["receive", "route", "send", "submit"]);
+    for span in &spans {
+        assert_eq!(span["labels"]["process"], "daemon", "{span}");
+        let time = |field: &str| {
+            span["fields"][field]
+                .as_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+        assert!(time("start") <= time("end"), "{span}");
+    }
+    // The stages follow the request's path: received, routed, submitted, then sent.
+    let start = |stage: &str| {
+        spans
+            .iter()
+            .find(|row| row["fields"]["stage"] == stage)
+            .and_then(|row| row["fields"]["start"].as_str())
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    assert!(start("receive") <= start("route"));
+    assert!(start("route") <= start("submit"));
+    assert!(start("submit") <= start("send"));
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(10), node)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 /// The peer of a response delivered elsewhere asks to end it by sending on the dialed
 /// connection (Dynamo's response plane sends `stop` or `kill` there): the response's request is
 /// cancelled in its engine and the dialed connection closes.
