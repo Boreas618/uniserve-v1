@@ -686,13 +686,19 @@ impl Pair {
             }
             // A clone's copy is queued for the next batch of its group's workers, and once its
             // `Finish` is answered `Cloned` the owner's pages it filled are entered writable.
-            (runtime::Request::Clone { owner, .. }, Completion::Copy { .. }) => {
+            (
+                runtime::Request::Clone { owner, .. } | runtime::Request::Load { owner, .. },
+                Completion::Copy { .. },
+            ) => {
                 self.filling.insert(id.0, *owner);
                 self.give(executor, *owner, id, request, completion);
             }
             (runtime::Request::Finish { copy, .. }, completion) => {
                 if let Some(owner) = self.filling.remove(&copy.0)
-                    && *completion == Completion::Cloned
+                    && matches!(
+                        completion,
+                        Completion::Cloned | Completion::Loaded | Completion::Duplicate
+                    )
                 {
                     self.give(executor, owner, id, request, completion);
                 }

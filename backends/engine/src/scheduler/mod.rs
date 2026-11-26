@@ -233,6 +233,14 @@ pub struct Scheduler {
     /// The keys of each host-tier store's copy the workers carry out, by the number of its
     /// `Store`: the copy's `Finish` names that number.
     store_copies: HashMap<u64, Vec<storage::Key>>,
+    /// The machine's `Load`s whose blocks the pool has not all answered.
+    loading: Vec<serving::Loading>,
+    /// The owner and position each host-tier load's copy fills, by the number of its `Load`:
+    /// the copy's `Finish` names that number.
+    load_copies: HashMap<u64, (OwnerId, u8, u32)>,
+    /// Whether the scheduler learned the pool's catalogue once (a `List` answered): until then
+    /// every arrival may find blocks an engine before this one left in the pool.
+    listed_once: bool,
     /// A `Demote`'s reply and the keys it waits for: sent, with the blocks demoted, once every
     /// store it issued ended.
     demoting: Option<(Sender<u32>, HashSet<storage::Key>, u32)>,
@@ -537,6 +545,9 @@ impl Scheduler {
             offered: HashSet::new(),
             storing: Vec::new(),
             store_copies: HashMap::new(),
+            loading: Vec::new(),
+            load_copies: HashMap::new(),
+            listed_once: false,
             demoting: None,
             windows,
             preempted: VecDeque::new(),
