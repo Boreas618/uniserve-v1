@@ -7,11 +7,12 @@ names its media in ``metadata.condition_media``: each file's path under the
 inputs directory, its source URL, its SHA-256 and, for a file cut from its
 source, the derivation. This fetches each source and writes each file whose
 bytes are the source's own (a file of no derivation), verified against its
-SHA-256; a derived file is reproduced with the derivation's FFmpeg command
-and kept only when its SHA-256 matches, since another FFmpeg build may write
-other bytes. It prints one line per file and exits non-zero when any file is
-missing or does not match. The end-to-end suites read the directory through
-``MINIMAX_H3_INPUTS`` (``evoserve_testing.assets``).
+SHA-256; a derived file is reproduced with its derivation (FFmpeg for the
+clips and stills, Pillow for the square crops) and kept only when its SHA-256
+matches, since another encoder build may write other bytes. It prints one
+line per file and exits non-zero when any file is missing or does not match.
+The end-to-end suites read the directory through ``MINIMAX_H3_INPUTS``
+(``evoserve_testing.assets``).
 """
 
 from __future__ import annotations
@@ -24,6 +25,8 @@ import sys
 import tempfile
 import urllib.request
 from pathlib import Path
+
+from PIL import Image
 
 WORKLOADS = (
     Path(__file__).resolve().parents[2]
@@ -67,8 +70,25 @@ def fetch(url: str, directory: Path, cache: dict[str, Path]) -> Path:
     return cache[url]
 
 
+def crop_square(image: Path, target: Path) -> None:
+    """`image`'s centred square of side min(width, height), written as PNG
+    with Pillow's encoder, whose bytes the manifest's square images carry.
+    """  # noqa: D205
+    with Image.open(image) as picture:
+        width, height = picture.size
+        side = min(width, height)
+        left, top = (width - side) // 2, (height - side) // 2
+        square = picture.crop((left, top, left + side, top + side))
+        square.save(target, format="PNG")
+
+
 def derive(source: Path, derivation: str, target: Path) -> None:
-    """`target` cut from `source` as the manifest's derivation states it."""
+    """`target` cut from `source` as the manifest's derivation states it.
+
+    A clip is FFmpeg's stream copy of the source's leading two seconds with
+    its index at the front (`+faststart`); a still is FFmpeg's decode of one
+    frame, PNG-encoded; a square is Pillow's centred crop of the image.
+    """
     if derivation.startswith("leading 2 s, stream copy"):
         command = [
             "ffmpeg",
@@ -81,10 +101,15 @@ def derive(source: Path, derivation: str, target: Path) -> None:
             "2",
             "-c",
             "copy",
+            "-movflags",
+            "+faststart",
             str(target),
         ]
+        subprocess.run(command, check=True)
+
     elif derivation.startswith("frame at"):
         seconds = derivation.split()[2]
+        frame = target.with_name(f"frame-{target.name}")
         command = [
             "ffmpeg",
             "-y",
@@ -96,25 +121,17 @@ def derive(source: Path, derivation: str, target: Path) -> None:
             str(source),
             "-frames:v",
             "1",
-            "-vf",
-            "crop='min(iw,ih)':'min(iw,ih)'",
-            str(target),
+            str(frame),
         ]
+        subprocess.run(command, check=True)
+        crop_square(frame, target)
+        frame.unlink()
+
     elif derivation == "centered 1:1 crop":
-        command = [
-            "ffmpeg",
-            "-y",
-            "-v",
-            "error",
-            "-i",
-            str(source),
-            "-vf",
-            "crop='min(iw,ih)':'min(iw,ih)'",
-            str(target),
-        ]
+        crop_square(source, target)
+
     else:
         raise ValueError(f"unknown derivation: {derivation}")
-    subprocess.run(command, check=True)
 
 
 def main() -> int:
