@@ -19,6 +19,8 @@ mod sampling;
 mod tensor;
 mod triton;
 
+pub use attention::{AttentionTactic, register_paged_attention};
+
 /// Registers every built-in kernel.
 pub fn register() {
     load::register();

@@ -28,6 +28,12 @@
 //! context kernels for a packed step, the generation kernels for a step of one stride. Every other cache (an E4M3
 //! page with one scale per block, a dense page of another type than the queries) runs this
 //! package's Triton programs, which widen each element to FP32 as they read it.
+//!
+//! A deployment chooses the tactic of `paged_attention` ([`AttentionTactic`]): the default
+//! selects as above, and [`register_paged_attention`] with [`AttentionTactic::Triton`] runs the
+//! Triton programs for every cache, one program family on every GPU and cache type.
+//! `staged_attention` keeps the selection above: its caller stages a verification's queries for
+//! the trtllm-gen kernels (`rope_kv_stage`).
 
 use evoserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
 use evoserve::context::{self, Pages};
@@ -856,20 +862,40 @@ fn trtllm_matches(
         && TRTLLM_PAGES.contains(&page)
 }
 
-/// Whether trtllm-gen's library holds a kernel for `extents`.
-fn trtllm_serves(capability: u32, types: (DType, DType, DType), extents: &Extents) -> bool {
-    trtllm_matches(capability, types, extents.head_dim, extents.page)
+/// The programs paged attention computes with: a deployment's tuning choice, which it states
+/// with [`register_paged_attention`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AttentionTactic {
+    /// trtllm-gen's FMHA kernels for a cache its library holds kernels for, this package's
+    /// Triton programs for every other (the module documentation, **Tactics**).
+    #[default]
+    Trtllm,
+    /// This package's Triton programs (`kernels/attention/paged_attention.py`) for every cache.
+    Triton,
+}
+
+/// Whether a call under `tactic` runs trtllm-gen's kernels for `extents`: the tactic takes them,
+/// and its library holds a kernel for them.
+fn trtllm_serves(
+    tactic: AttentionTactic,
+    capability: u32,
+    types: (DType, DType, DType),
+    extents: &Extents,
+) -> bool {
+    tactic == AttentionTactic::Trtllm
+        && trtllm_matches(capability, types, extents.head_dim, extents.page)
 }
 
 /// The paged attention of `query` over the layer's `keys` and `values` into `out`, with the
-/// tactic the cache and the extents select (the module documentation).
+/// programs `tactic`, the cache and the extents select (the module documentation); `pre_staged`
+/// when the caller staged a verification's queries for trtllm-gen's kernels.
 fn attend(
     operator: &str,
+    (tactic, pre_staged): (AttentionTactic, bool),
     (query, out): (&Tensor, &mut Tensor),
     (keys, values): (&mut Pages, &Pages),
     coords: Coords<'_>,
     scale: f32,
-    pre_staged: bool,
 ) -> Result<()> {
     let extents = extents(operator, query, out, (keys, values), coords)?;
     // The planes' element type decides whether they are read through scales, so a mismatch in
@@ -879,7 +905,7 @@ fn attend(
 
     let (capability, _) = compute::properties()?.capability;
     let types = (query.dtype(), keys.blocks.dtype(), out.dtype());
-    if trtllm_serves(capability, types, &extents) {
+    if trtllm_serves(tactic, capability, types, &extents) {
         return match extents.span {
             // A verification's rows hold up to `span` queries each: the generation kernels
             // read them from the end of each row's span, where staging places them. When the
@@ -1307,8 +1333,11 @@ impl Kernel<KvWrite> for BuiltinKvWrite {
 }
 
 /// Writes the step's keys and values into the layer's [`KEYS`] and [`VALUES`], then attends the
-/// step's queries over the positions each row holds ([`write`], [`attend`]).
-struct BuiltinPagedAttention;
+/// step's queries over the positions each row holds with the programs `tactic` selects
+/// ([`write`], [`attend`]).
+struct BuiltinPagedAttention {
+    tactic: AttentionTactic,
+}
 
 impl Kernel<PagedAttention> for BuiltinPagedAttention {
     fn launch(&self, a: PagedAttentionArgs<'_>) -> Result<()> {
@@ -1338,11 +1367,11 @@ impl Kernel<PagedAttention> for BuiltinPagedAttention {
         };
         attend(
             NAME,
+            (self.tactic, false),
             (a.query, a.out),
             (&mut keys, &values),
             coords,
             a.scale,
-            false,
         )
     }
 }
@@ -1386,13 +1415,15 @@ impl Kernel<StagedAttention> for BuiltinStagedAttention {
             },
             max_kv_len: a.max_kv_len,
         };
+        // The caller staged the queries for trtllm-gen's kernels, so the selection is the
+        // default's whatever tactic paged attention takes.
         attend(
             NAME,
+            (AttentionTactic::Trtllm, true),
             (a.query, a.out),
             (&mut keys, &values),
             coords,
             a.scale,
-            true,
         )
     }
 }
@@ -1971,12 +2002,19 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
 
 pub(crate) fn register() {
     register::kernel::<KvWrite>("", BuiltinKvWrite);
-    register::kernel::<PagedAttention>("", BuiltinPagedAttention);
+    register_paged_attention(AttentionTactic::default());
     register::kernel::<StagedAttention>("", BuiltinStagedAttention);
     register::kernel::<RopeKvStage>("", BuiltinRopeKvStage);
     register::kernel::<GatedScatter>("", BuiltinGatedScatter);
     register::kernel::<IndexScores>("", BuiltinIndexScores);
     register::kernel::<IndexedAttention>("", BuiltinIndexedAttention);
+}
+
+/// Registers the built-in `paged_attention` computing with the programs `tactic` selects, for
+/// every call of the operator. A deployment's `main` calls it to choose the tactic: its
+/// module's registration covers the built-in one.
+pub fn register_paged_attention(tactic: AttentionTactic) {
+    register::kernel::<PagedAttention>("", BuiltinPagedAttention { tactic });
 }
 
 #[cfg(test)]
@@ -2010,46 +2048,55 @@ mod tests {
         };
 
         assert!(trtllm_serves(
+            AttentionTactic::Trtllm,
             10,
             (DType::Bf16, DType::Bf16, DType::Bf16),
             &extents(256, 64)
         ));
         assert!(trtllm_serves(
+            AttentionTactic::Trtllm,
             10,
             (DType::F16, DType::F16, DType::F16),
             &extents(128, 16)
         ));
         assert!(!trtllm_serves(
+            AttentionTactic::Trtllm,
             10,
             (DType::Bf16, DType::Fp8, DType::Bf16),
             &extents(128, 16)
         ));
         assert!(!trtllm_serves(
+            AttentionTactic::Trtllm,
             10,
             (DType::Bf16, DType::F16, DType::Bf16),
             &extents(128, 16)
         ));
         assert!(!trtllm_serves(
+            AttentionTactic::Trtllm,
             10,
             (DType::Bf16, DType::Bf16, DType::Bf16),
             &extents(96, 16)
         ));
         assert!(trtllm_serves(
+            AttentionTactic::Trtllm,
             10,
             (DType::Bf16, DType::Bf16, DType::Bf16),
             &extents(128, 128)
         ));
         assert!(trtllm_serves(
+            AttentionTactic::Trtllm,
             10,
             (DType::Bf16, DType::Bf16, DType::Bf16),
             &extents(256, 512)
         ));
         assert!(!trtllm_serves(
+            AttentionTactic::Trtllm,
             10,
             (DType::Bf16, DType::Bf16, DType::Bf16),
             &extents(128, 96)
         ));
         assert!(!trtllm_serves(
+            AttentionTactic::Trtllm,
             10,
             (DType::Bf16, DType::Bf16, DType::Bf16),
             &extents(128, 2048)
@@ -2057,7 +2104,48 @@ mod tests {
         // Hopper and consumer Blackwell have no tensor memory to run its kernels in.
         for capability in [9, 12] {
             let types = (DType::Bf16, DType::Bf16, DType::Bf16);
-            assert!(!trtllm_serves(capability, types, &extents(128, 64)));
+            assert!(!trtllm_serves(
+                AttentionTactic::Trtllm,
+                capability,
+                types,
+                &extents(128, 64)
+            ));
+        }
+    }
+
+    /// A deployment that registers the Triton tactic attends with the Triton programs on every
+    /// cache, those trtllm-gen holds kernels for among them, and the default registration
+    /// keeps trtllm-gen's kernels where they serve.
+    #[test]
+    fn the_triton_tactic_attends_with_the_triton_programs_on_every_cache() {
+        let extents = Extents {
+            tokens: 4,
+            q_heads: 64,
+            kv_heads: 8,
+            head_dim: 128,
+            page: 16,
+            rows: 4,
+            max_pages: 8,
+            span: 1,
+        };
+        let types = (DType::Bf16, DType::Bf16, DType::Bf16);
+        let quantized = (DType::Bf16, DType::Fp8, DType::Bf16);
+
+        assert!(trtllm_serves(
+            AttentionTactic::default(),
+            10,
+            types,
+            &extents
+        ));
+        for capability in [9, 10, 12] {
+            for types in [types, quantized] {
+                assert!(!trtllm_serves(
+                    AttentionTactic::Triton,
+                    capability,
+                    types,
+                    &extents
+                ));
+            }
         }
     }
 }
