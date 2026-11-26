@@ -103,6 +103,10 @@ pub(super) struct Entry {
     /// checkpoint names leaves one the machine has no cell for. A later commit that crosses that
     /// end snapshots into it; a preemption releases it ([`super::Scheduler::release`]).
     pub(super) checkpoints: std::collections::BTreeSet<(u8, u32)>,
+    /// A media request's record and calls (`super::media`); `None` for a token request, whose
+    /// `input` is what the daemon submitted. A media request's `input` is the record the machine
+    /// keeps of it: a generation of nothing whose prompt is its calls.
+    pub(super) media: Option<Box<super::media::MediaWork>>,
 }
 
 impl Entry {
@@ -156,6 +160,7 @@ impl Entry {
             pins: 0,
             unanswered: 0,
             checkpoints: std::collections::BTreeSet::new(),
+            media: None,
         }
     }
 

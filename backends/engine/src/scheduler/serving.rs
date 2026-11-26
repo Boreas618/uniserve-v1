@@ -30,6 +30,10 @@
 //! slots ([`Scheduler::admit`]), so the context slot the machine gives it is a device slot the
 //! group has.
 //!
+//! A media request is served through the same machine, its calls its positions
+//! ([`super::media`]): its arrival, its home, the model's answer about it, its batches and what a
+//! landed call tells its client are the media path's; every other effect is a token request's.
+//!
 //! The driver gives the machine `MoveGroup` for a request the schedule's answer places on another
 //! group than its own (that work is formed in no step: the request moves first), `Lend` for a
 //! request submitted to transfer once its first token is committed, and an arrival's `import` for
@@ -65,11 +69,6 @@ use super::types::Error;
 
 /// The rejection of a waiting request the deployment's schedule named in its `reject`.
 const REJECTED: &str = "the deployment's schedule rejected the request while it waited";
-
-/// The rejection of a media request: the serving machine's driver has no media path yet (calls
-/// as positions, function-to-block placement, the per-call scratch, the diffusion stream).
-const MEDIA_UNSERVED: &str = "this engine's scheduler serves token requests: a media request \
-                              needs the serving driver's media path, which it has not";
 
 /// The rejection of a request that arrives while the waiting queue is at its bound (SD §7.2).
 const QUEUE_FULL: &str = "scheduler waiting queue is full";
@@ -180,18 +179,12 @@ impl Scheduler {
             self.behind_warm_up.push((input, window));
             return;
         }
-        // Every kind of request the daemon routes is matched here: a kind the driver serves no
-        // path for (a media request, until its driver lands) is refused with its reason.
+        // Every kind of request the daemon routes is matched here: a media request takes the
+        // media path ([`super::media`]).
         let request = match input {
             proto::request::Request::Generation(request) => request,
-            proto::request::Request::Media(_) => {
-                if !warm_up {
-                    let refusal = Event::Rejected {
-                        kind: RejectionKind::Invalid,
-                        message: MEDIA_UNSERVED.to_owned(),
-                    };
-                    self.send_unheld(id, refusal);
-                }
+            proto::request::Request::Media(request) => {
+                self.arrive_media(*request, window, warm_up);
                 return;
             }
         };
@@ -260,11 +253,11 @@ impl Scheduler {
     /// deployment's generation limits allow.
     fn validate(&self, entry: &Entry) -> Result<(), String> {
         let request = &entry.input;
-        if !self
-            .groups
-            .iter()
-            .any(|group| group.capacity.kv_cache.is_some())
-        {
+        // A group of a model of no token step (its calls are a media request's) ingests no
+        // prompt.
+        if !self.groups.iter().any(|group| {
+            group.capacity.kv_cache.is_some() && group.capacity.ingest_function().is_some()
+        }) {
             return Err("generation request requires worker KV resources".to_owned());
         }
         if let Err(error) = request.validate() {
@@ -307,8 +300,7 @@ impl Scheduler {
         while let Some(&id) = self.waiting.front() {
             let home = (0..self.groups.len())
                 .filter(|&index| {
-                    let group = &self.groups[index];
-                    group.capacity.ingest_function().is_some() && group.held < self.slots(index)
+                    self.homes_request(index, id) && self.groups[index].held < self.slots(index)
                 })
                 .min_by_key(|&index| self.groups[index].held);
             let Some(home) = home else {
@@ -835,6 +827,9 @@ impl Scheduler {
         if entry.moving || entry.pins > 0 || self.yielding.contains(&id) {
             return true;
         }
+        if let Some(holds) = self.media_holds(id, view) {
+            return holds;
+        }
         let issued = view.computed.saturating_add(view.in_flight);
         // A request that transfers forms no step past the chunk that ends its prompt: it lends
         // once the steps in flight end ([`Scheduler::hands_off`]).
@@ -886,6 +881,9 @@ impl Scheduler {
         id: RequestId,
         view: evoserve_core::serving::RequestView,
     ) -> Option<(u32, u32)> {
+        if let Some(answer) = self.media_forward(id, view) {
+            return answer;
+        }
         let issued = view.computed.saturating_add(view.in_flight);
         let drafts = u32::try_from(self.config.draft_tokens).unwrap_or(u32::MAX);
         let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
@@ -967,7 +965,7 @@ impl Scheduler {
     }
 
     /// The number of `function` in the function table, interned the first time it is named.
-    fn function_number(&mut self, function: &str) -> u32 {
+    pub(super) fn function_number(&mut self, function: &str) -> u32 {
         let index = match self.functions.iter().position(|known| known == function) {
             Some(index) => index,
             None => {
@@ -1119,7 +1117,7 @@ impl Scheduler {
                 }
                 let part: Vec<LaunchRow> = positions.iter().map(|&p| rows[p].clone()).collect();
                 let id = BatchId(self.next_batch);
-                match self.token_batch(id, group, &name, &part) {
+                match self.batch_of(id, group, &name, &part) {
                     Ok(batch) => break Some(batch),
                     Err(bad) => {
                         let position = positions.remove(bad.min(positions.len() - 1));
@@ -3157,6 +3155,7 @@ impl Scheduler {
                         continue;
                     };
                     if call.status == CallStatus::Ok {
+                        self.media_landed(&batch, row, *id, call);
                         self.count_speculation(&batch, row, call);
                         if let Some(entry) = self.cache.get_mut(id) {
                             if entry.input.sampling.generated_logprobs_requested() {
