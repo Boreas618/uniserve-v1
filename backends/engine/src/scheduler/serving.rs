@@ -74,6 +74,18 @@ const REJECTED: &str = "the deployment's schedule rejected the request while it 
 /// The rejection of a request that arrives while the waiting queue is at its bound (SD §7.2).
 const QUEUE_FULL: &str = "scheduler waiting queue is full";
 
+/// How the host-tier store of one key ended ([`Scheduler::stored`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StoreEnd {
+    /// The host holds the copy this store made.
+    Held,
+    /// The pool copied nothing: the host holds the block already, another store fills it, or
+    /// no device copy was left to store. The key is not offered again.
+    Skipped,
+    /// Refused, short of host room, or its copy failed: the key may be offered again.
+    Failed,
+}
+
 /// A group's launched step: the machine's token, the outcome of each row as its part's output
 /// returns, and the parts still running.
 pub(super) struct Launched {
@@ -2693,12 +2705,15 @@ impl Scheduler {
         }
     }
 
-    /// Follows the host tier's stores: the pool answers a `Store` with `Stored` when the host
-    /// holds every key already, or with the copy its workers carry out with the next batch of the
-    /// group (a batch of no rows when the group forms none: a stopping engine's last blocks are
-    /// copied all the same), whose `Finish` is answered `Stored` once the host holds them. Every
-    /// key the host then holds answers the machine's `Store` of it; a refusal, or a copy that
-    /// failed, answers none, and the key may be offered again.
+    /// Follows the host tier's stores: the pool answers a `Store` with the copy its workers carry
+    /// out with the next batch of the group (a batch of no rows when the group forms none: a
+    /// stopping engine's last blocks are copied all the same), whose `Finish` is answered `Stored`
+    /// once the host holds them; with `Stored` at once when it copies nothing (the host holds the
+    /// block already, another store fills it, or the pool holds no device copy to store); or with
+    /// a refusal, or `Shortage` when the host region has no room. Every answer ends the store of
+    /// each key it names: a key the host then holds answers the machine's `Store` of it, one the
+    /// pool copied nothing for answers none and is not offered again, and one refused, short of
+    /// room or whose copy failed answers none and may be offered again.
     fn store_copied(
         &mut self,
         number: runtime::RequestId,
@@ -2761,29 +2776,45 @@ impl Scheduler {
                 self.store_copies.insert(number.0, keys.clone());
                 self.carry(*group);
             }
-            (Some(runtime::Request::Store { .. }), Completion::Stored { keys }) => {
-                self.stored(keys, true);
+            // Answered at once, the store copied nothing but the keys it names.
+            (Some(runtime::Request::Store { keys, .. }), Completion::Stored { keys: held }) => {
+                self.stored(keys.iter().map(|key| {
+                    let end = if held.contains(key) {
+                        StoreEnd::Held
+                    } else {
+                        StoreEnd::Skipped
+                    };
+                    (*key, end)
+                }));
             }
-            (Some(runtime::Request::Store { keys, .. }), Completion::Refused { .. }) => {
-                self.stored(keys, false);
+            // A refusal, a host region short of room, or any other answer ends the store
+            // without a copy.
+            (Some(runtime::Request::Store { keys, .. }), _) => {
+                self.stored(keys.iter().map(|key| (*key, StoreEnd::Failed)));
             }
             (Some(runtime::Request::Finish { copy, .. }), completion) => {
                 // The answer to a store's `Finish` names no key: the copy's are those of its
                 // `Store`.
                 if let Some(keys) = self.store_copies.remove(&copy.0) {
-                    let ok = matches!(completion, Completion::Stored { .. });
-                    self.stored(&keys, ok);
+                    let end = if matches!(completion, Completion::Stored { .. }) {
+                        StoreEnd::Held
+                    } else {
+                        StoreEnd::Failed
+                    };
+                    self.stored(keys.into_iter().map(|key| (key, end)));
                 }
             }
             _ => {}
         }
     }
 
-    /// The host tier holds the copies of `keys` (`ok`), or their stores ended without one: the
-    /// machine's `Store` of each is answered (or dropped, its key offered again later), and a
-    /// `Demote` whose stores all ended is replied to with the blocks it demoted.
-    fn stored(&mut self, keys: &[Key], ok: bool) {
-        for key in keys {
+    /// The stores of `ended`'s keys ended as each states: the host holds a key's copy and the
+    /// machine's `Store` of it is answered, or the store ended without one and the `Store` is
+    /// dropped (its key offered again later only after a failure). A `Demote` whose stores all
+    /// ended is replied to with the blocks it demoted, and a drain no store holds back any more
+    /// is responded to.
+    fn stored(&mut self, ended: impl IntoIterator<Item = (Key, StoreEnd)>) {
+        for (key, end) in ended {
             let Some(position) = self
                 .storing
                 .iter()
@@ -2792,14 +2823,16 @@ impl Scheduler {
                 continue;
             };
             let store = self.storing.remove(position);
-            if ok {
-                self.take(store.stored());
-            } else {
-                self.offered.remove(key);
+            match end {
+                StoreEnd::Held => self.take(store.stored()),
+                StoreEnd::Skipped => {}
+                StoreEnd::Failed => {
+                    self.offered.remove(&key);
+                }
             }
             if let Some((_, pending, demoted)) = self.demoting.as_mut()
-                && pending.remove(key)
-                && ok
+                && pending.remove(&key)
+                && end == StoreEnd::Held
             {
                 *demoted += 1;
             }
