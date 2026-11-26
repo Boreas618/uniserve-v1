@@ -1122,6 +1122,9 @@ async fn run_compute_loop(
     } else {
         // Every choice's events, until every choice ended or one failed.
         let mut collected = buffered;
+        // A media request's artifact, whose bytes follow the handler's response (`Output::Media`):
+        // the event the engine formats states their type and length alone.
+        let mut artifact: Option<std::sync::Arc<dyn proto::request::ArtifactMedia>> = None;
         loop {
             let (choice, ev) =
                 match next_event(&mut choices, &mut pause_rx, head_deadline, &mut spoke).await {
@@ -1154,6 +1157,9 @@ async fn run_compute_loop(
                         ..
                     }
             );
+            if let Event::Artifact(produced) = &ev {
+                artifact = Some(std::sync::Arc::clone(&produced.media));
+            }
             collected.push(timed(choice, clock::now_unix_nanos(), ev));
             if failed {
                 // The response fails with its choice: the others end with it.
@@ -1168,7 +1174,10 @@ async fn run_compute_loop(
             session,
             events: collected,
         };
-        if let Some(formatted) = send_format(&leader, &recorder, &conns, conn_id, op, trace).await {
+        let body = artifact.as_ref().map(|media| media.bytes());
+        if let Some(formatted) =
+            send_format_with(&leader, &recorder, &conns, conn_id, op, body, trace).await
+        {
             recorder.requests().ended(formatted.failed);
             if formatted.live {
                 conns.response_ended(conn_id);

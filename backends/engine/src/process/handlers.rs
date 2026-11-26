@@ -520,6 +520,25 @@ pub(crate) struct Subscription {
     pub(crate) request: Request,
 }
 
+/// The session of a synchronous video request (`POST /v1/videos/sync`), which the daemon hands
+/// back with the request's events (`FormatEvents`): the handler that accepted it with the
+/// request, and the facts of what the request generates, which the handler's response states
+/// beside the video as its job's (`evoserve::handler::Job`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct VideoSession {
+    pub(crate) video: Subscription,
+    /// The served model's name.
+    pub(crate) model: String,
+    /// `num_frames` at `fps`, as a decimal string.
+    pub(crate) seconds: String,
+    pub(crate) num_frames: u32,
+    pub(crate) fps: u32,
+    /// The generated raster, `WxH`.
+    pub(crate) size: String,
+    /// The request's inference steps.
+    pub(crate) total_steps: u32,
+}
+
 /// The path of the request-target (RFC 9112, 3.2) of the HTTP/1.1 request at the front of
 /// `input`, its query left out; `None` before the request line arrived whole.
 pub(crate) fn request_target(input: &[u8]) -> Option<&str> {
