@@ -56,8 +56,13 @@ pub(crate) struct Peaks {
     /// forwards lie beside it in the scratch pool, in the extents of the device's pools
     /// ([`ModelRunner::pools`]).
     pub(crate) shadow: u64,
-    /// The bytes of host values one replay copies (`Graphs::input_peak`).
+    /// The bytes of host values one replay copies (`Graphs::input_peak`); for a media runner,
+    /// the host values one call copies to the device.
     pub(crate) inputs: u64,
+    /// The bytes one request slot's buffers take, at the start of a media runner's region
+    /// (`crate::runner::media`): every slot's lie before the region its calls compute in. Zero
+    /// for a runner of no media call.
+    pub(crate) buffers: u64,
 }
 
 impl ModelRunner {

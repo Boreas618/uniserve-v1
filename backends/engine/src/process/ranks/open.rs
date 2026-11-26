@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result, bail};
-use platform::Stream;
+use platform::{DevicePtr, DeviceRange, Stream};
 use proto::config::WorkerGroupConfig;
 use storage::QueuePair;
 use storage::runtime::{Group, GroupId, Open, Opened, Segments};
@@ -237,7 +237,7 @@ fn open_rank(
             let runner = media_runner(
                 model_runner,
                 rank,
-                Graphs::meta(Arc::clone(kernels), 0),
+                (Graphs::meta(Arc::clone(kernels), 0), None),
                 None,
                 &cache,
             )?;
@@ -323,15 +323,40 @@ fn open_rank(
     // A media rank's runner computes in its media region, the graph pool's region of its one
     // runner, on the rank's stream.
     if media {
+        // The region's start holds every slot's request buffers, which outlive a call; the
+        // calls compute in the rest, whose allocator each call starts empty.
+        let region = pool.region(RunnerId(0))?;
+        let held = u64::from(slots).saturating_mul(rank.peaks.buffers);
+        let held = usize::try_from(held)
+            .ok()
+            .filter(|held| *held <= region.bytes())
+            .context("the media region holds fewer bytes than its slots' buffers")?;
+        let start = region.ptr().address();
+        let buffers = ops::Context::new(
+            device.0 as usize,
+            stream.clone(),
+            Arc::clone(kernels),
+            DeviceRange::new(DevicePtr::from_address(start), held),
+        );
+        let calls = DeviceRange::new(
+            DevicePtr::from_address(start + held as u64),
+            region.bytes() - held,
+        );
         let graphs = Graphs::new(
             stream.clone(),
             Arc::clone(kernels),
-            pool.region(RunnerId(0))?,
+            calls,
             0,
-            0,
+            rank.peaks.inputs,
             2,
         )?;
-        let runner = media_runner(model_runner, rank, graphs, Some(stream.clone()), &cache)?;
+        let runner = media_runner(
+            model_runner,
+            rank,
+            (graphs, Some(buffers)),
+            Some(stream.clone()),
+            &cache,
+        )?;
         streams.push(("device", stream));
         tracing::info!(
             rank = model_runner.rank(),
@@ -414,8 +439,9 @@ fn open_rank(
 }
 
 /// The media runner of `rank`, a rank of a model of no token step, computing in `graphs` on
-/// `stream` over its arena `cache`: the functions of the blocks that place it, each partitioned
-/// along its block's groups, muxing through the model's processors.
+/// `stream` with its requests' buffers in `buffers`, over its arena `cache`: the functions of the
+/// blocks that place it, each partitioned along its block's groups, muxing through the model's
+/// processors.
 ///
 /// # Errors
 ///
@@ -424,7 +450,7 @@ fn open_rank(
 fn media_runner(
     model_runner: &ModelRunner,
     rank: &TextRank,
-    graphs: Graphs,
+    (graphs, buffers): (Graphs, Option<ops::Context>),
     stream: Option<Stream>,
     cache: &Arc<Mutex<KvCacheMemory>>,
 ) -> Result<MediaRunner> {
@@ -435,7 +461,7 @@ fn media_runner(
     Ok(MediaRunner::new(
         Arc::clone(&rank.model),
         functions,
-        graphs,
+        (graphs, buffers, rank.peaks.inputs),
         stream,
         Arc::clone(cache),
         model_runner.partitionings(&rank.block_axes),

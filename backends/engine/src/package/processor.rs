@@ -30,6 +30,7 @@ const PARSE: u32 = 2;
 const MUX: u32 = 3;
 const PROCESS: u32 = 4;
 const CAPABILITIES: u32 = 5;
+const DUMMY_REQUESTS: u32 = 6;
 
 /// The generations whose pools stay open: the serving one and those requests in flight still
 /// name, as an update leaves at most one generation on trial beside the kept one.
@@ -156,6 +157,21 @@ impl Processors {
             .ok()?
             .call::<_, Vec<u8>>(CAPABILITIES, served)
             .ok()
+    }
+
+    /// The records of the largest requests the deployment `served` admits, as the processor
+    /// `modules` register states them (`Processor::dummy_requests`): what a media model's profile
+    /// run computes over.
+    ///
+    /// # Errors
+    ///
+    /// A checkpoint no processor is registered for, or the processor's refusal.
+    pub(crate) fn dummy_requests(
+        &self,
+        modules: &Modules,
+        served: &Served,
+    ) -> Result<Vec<evoserve::request::Media>, String> {
+        self.pool(modules)?.call(DUMMY_REQUESTS, served)
     }
 
     /// Validates that any processor registered for this checkpoint's architecture opens cleanly

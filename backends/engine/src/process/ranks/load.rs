@@ -957,11 +957,7 @@ fn load_rank(
             MediaRunner::profile(meta.as_ref(), &functions, &partitionings, &records)
                 .context("profiling the rank's media calls")?;
         keys.extend(meta.open_keys().iter().cloned());
-        let peaks = Peaks {
-            graph: model_runner.media_region(measured),
-            shadow: 0,
-            inputs: 0,
-        };
+        let peaks = model_runner.media_peaks(measured);
         let profiles = Profiles::default();
         if let Some(guard) = lead_guard {
             guard.complete(SharedProfile {
@@ -1044,6 +1040,7 @@ fn load_rank(
             graph: graphs.peak(),
             shadow: graphs.shadow_peak(StepRunner::cache_writes(&meta_config, &layout)),
             inputs: graphs.input_peak(),
+            buffers: 0,
         };
         drop(profiled);
 

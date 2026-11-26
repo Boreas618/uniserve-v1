@@ -854,6 +854,161 @@ impl H3Processor {
         })
     }
 
+    /// The largest requests the deployment serves, lowered: at each size it serves, a request of
+    /// its longest length for each task it serves. A `t2va` request states its prompt alone; an
+    /// `fl2va` request both keyframes, images of the size; a `ref2va` request its references,
+    /// each of the largest facts the rules admit (a video of the longest length with its
+    /// soundtrack, an audio track of that length, an image whose short edge is the deployment's
+    /// image edge), added a video, an image and an audio reference in turn while the limits and
+    /// the condition capacity admit one more of the kind.
+    ///
+    /// Each request's media are facts alone: what the base's profile run computes the model's
+    /// functions over, reading no medium. `vocabulary` tokenizes the requests' prompt.
+    pub fn dummy_inputs(&self, vocabulary: &dyn Vocabulary) -> Vec<VideoInput> {
+        const PROMPT: &str = "A profile request of the deployment's largest extents.";
+
+        let seconds = self.max_seconds;
+        let frames = (seconds * f64::from(FPS)).ceil() as u64;
+        let track = AudioMetadata {
+            sample_rate: AUDIO_SAMPLE_RATE,
+            samples: (seconds * f64::from(AUDIO_SAMPLE_RATE)).ceil() as u64,
+        };
+        let limits = self.denoiser.references;
+        let mut inputs = Vec::new();
+        for served in &self.denoiser.resolutions {
+            let size = served.resolution;
+            let lowered = |references: &[(Reference, MediaMetadata)]| {
+                let spec = VideoSpec {
+                    prompt: PROMPT.to_owned(),
+                    negative_prompt: None,
+                    size: Some(size),
+                    length: Some(Length::Seconds(seconds)),
+                    fps: None,
+                    seed: 0,
+                    num_inference_steps: None,
+                    guidance_scale: None,
+                    references: references
+                        .iter()
+                        .map(|(reference_, _)| *reference_)
+                        .collect(),
+                    extra_params_json: Vec::new(),
+                };
+                let media: Vec<MediaMetadata> =
+                    references.iter().map(|(_, facts)| facts.clone()).collect();
+                self.check(&spec)
+                    .and_then(|()| self.process_with(&spec, &media, vocabulary))
+                    .ok()
+            };
+            let reference_of = |kind, frame_index, facts| {
+                (
+                    Reference {
+                        kind,
+                        frame_index,
+                        start_time_seconds: None,
+                    },
+                    facts,
+                )
+            };
+            let image = |short_edge: u32| {
+                let (long, short) = (size.width.max(size.height), size.width.min(size.height));
+                let long_edge = (u64::from(short_edge) * u64::from(long) / u64::from(short)) as u32;
+                let (width, height) = match size.width >= size.height {
+                    true => (long_edge, short_edge),
+                    false => (short_edge, long_edge),
+                };
+                MediaMetadata::Image(ImageMetadata { width, height })
+            };
+
+            if self.denoiser.tasks.contains(&VideoTask::TextToVideoAudio) {
+                inputs.extend(lowered(&[]));
+            }
+            if self
+                .denoiser
+                .tasks
+                .contains(&VideoTask::FirstLastToVideoAudio)
+            {
+                let keyframe = |frame_index| {
+                    reference_of(
+                        ReferenceKind::Image,
+                        Some(frame_index),
+                        image(size.width.min(size.height)),
+                    )
+                };
+                inputs.extend(lowered(&[keyframe(0), keyframe(-1)]));
+            }
+            if self
+                .denoiser
+                .tasks
+                .contains(&VideoTask::ReferenceToVideoAudio)
+            {
+                let video = MediaMetadata::Video(VideoMetadata {
+                    display_width: u64::from(size.width),
+                    display_height: u64::from(size.height),
+                    width: size.width,
+                    height: size.height,
+                    frame_rate: FrameRate {
+                        numerator: FPS,
+                        denominator: 1,
+                    },
+                    frames,
+                    soundtrack: Some(track),
+                });
+                let mut kinds = vec![
+                    (ReferenceKind::Video, video, limits.videos),
+                    (
+                        ReferenceKind::Image,
+                        image(limits.image_short_edge),
+                        limits.images,
+                    ),
+                    (
+                        ReferenceKind::Audio,
+                        MediaMetadata::Audio(track),
+                        limits.audios,
+                    ),
+                ];
+                let mut references = Vec::new();
+                let mut admitted = None;
+                // One more reference of each kind in turn; a kind the limits or the capacity
+                // refuse once is not tried again.
+                while !kinds.is_empty() && references.len() < limits.total as usize {
+                    kinds.retain(|(kind, facts, limit)| {
+                        let taken = references
+                            .iter()
+                            .filter(|(reference_, _): &&(Reference, MediaMetadata)| {
+                                reference_.kind == *kind
+                            })
+                            .count();
+                        if taken >= *limit as usize || references.len() >= limits.total as usize {
+                            return false;
+                        }
+                        references.push(reference_of(*kind, None, facts.clone()));
+                        match lowered(&references) {
+                            Some(input) => {
+                                admitted = Some(input);
+                                true
+                            }
+                            // An audio track alone is no `ref2va` request: it is tried again
+                            // once a visual reference is admitted.
+                            None if *kind == ReferenceKind::Audio && references.len() == 1 => {
+                                references.pop();
+                                true
+                            }
+                            None => {
+                                references.pop();
+                                false
+                            }
+                        }
+                    });
+                    if references.is_empty() {
+                        break;
+                    }
+                }
+                inputs.extend(admitted);
+            }
+        }
+        inputs
+    }
+
     /// Capabilities JSON value advertised for this deployment.
     pub fn capabilities_value(&self) -> Value {
         let limits = &self.denoiser.references;
@@ -986,6 +1141,19 @@ impl Processor for H3Processor {
             .process_with(&spec, &media, &BaseVocabulary)
             .map_err(refusal)?;
         Ok(deployed.record(input, served))
+    }
+
+    /// The largest requests of each task the deployment `served` serves, at each of its sizes,
+    /// lowered as [`Processor::process`] lowers a request ([`H3Processor::dummy_inputs`]).
+    fn dummy_requests(&self, served: &Served) -> SdkResult<Vec<Media>> {
+        let deployed = self
+            .deployed(served)
+            .map_err(|error| SdkError::new(error.to_string()))?;
+        Ok(deployed
+            .dummy_inputs(&BaseVocabulary)
+            .into_iter()
+            .map(|input| deployed.record(input, served))
+            .collect())
     }
 
     /// What the deployment `served` generates: the capabilities of the processor bound to it
@@ -1224,6 +1392,50 @@ mod tests {
     }
 
     /// A deployment's longest output must lie within the model's own bounds.
+    /// The profile's requests: one of each served task at each served size, each of the
+    /// longest length; the `ref2va` one holds references of every kind, its video's soundtrack
+    /// among its conditions.
+    #[test]
+    fn the_dummy_inputs_are_the_largest_request_of_each_task() {
+        let mut processor = processor(&VideoTask::ALL, 5.0).unwrap();
+        processor.denoiser.references = REFERENCE_LIMITS;
+        let served = Served {
+            sizes: vec![(1344, 768), (768, 1344)],
+            max_seconds: Some(5.0),
+            text_capacities: vec![4096],
+            max_condition_rows: Some(1 << 20),
+        };
+        let deployed = processor.deployed(&served).unwrap();
+        let inputs = deployed.dummy_inputs(&CharacterTokenizer);
+
+        assert_eq!(inputs.len(), 3 * served.sizes.len());
+        let longest = frame_count(5.0, 5.0).unwrap();
+        assert!(inputs.iter().all(|input| input.num_frames == longest));
+        let conditions: Vec<usize> = inputs[..3]
+            .iter()
+            .map(|input| input.conditions.len())
+            .collect();
+        assert_eq!(conditions[..2], [0, 2]);
+        let referenced = &inputs[2].conditions;
+        assert!(referenced.iter().any(|condition| matches!(
+            condition.media,
+            ConditionMedia::Video {
+                soundtrack: Some(_),
+                ..
+            }
+        )));
+        assert!(
+            referenced
+                .iter()
+                .any(|condition| matches!(condition.media, ConditionMedia::Audio(_)))
+        );
+        assert!(
+            referenced
+                .iter()
+                .any(|condition| matches!(condition.media, ConditionMedia::Image(_)))
+        );
+    }
+
     #[test]
     fn a_deployment_beyond_the_models_duration_is_refused() {
         assert!(processor(&[VideoTask::TextToVideoAudio], MAX_SECONDS + 1.0).is_err());

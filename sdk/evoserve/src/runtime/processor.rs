@@ -119,6 +119,22 @@ pub trait Processor: Sized + 'static {
         let _ = served;
         Err(Error::new("the model generates no media"))
     }
+
+    // NAME-PENDING: `dummy_requests` (vLLM's profiling inputs, `get_dummy_processor_inputs`).
+    /// The records of the largest requests the deployment `served` admits, one of each kind of
+    /// conditioning it serves at each of its sizes: what the base's profile run computes every
+    /// function of the model over, on the meta device, to measure the memory a request's calls
+    /// and buffers take and the kernels they launch. Each record is as [`Processor::process`]
+    /// lowers a request, its media's facts the largest the deployment admits; no medium is read.
+    ///
+    /// # Errors
+    ///
+    /// A deployment the model does not serve; the default states none, for a model that
+    /// generates no media.
+    fn dummy_requests(&self, served: &Served) -> Result<Vec<Media>> {
+        let _ = served;
+        Err(Error::new("the model generates no media"))
+    }
 }
 
 // NAME-PENDING: `Video`, `Reference`, `ReferenceKind`, `Served`, `process`.
@@ -378,13 +394,24 @@ pub trait Processing {
 
     /// `Processor::capabilities` of the opened processor.
     fn capabilities(&self, processor: &dyn Any, served: &Served) -> Result<Vec<u8>>;
+
+    /// `Processor::dummy_requests` of the opened processor.
+    fn dummy_requests(&self, processor: &dyn Any, served: &Served) -> Result<Vec<Media>>;
 }
 
 impl Interface for dyn Processing {
     const NAME: &'static str = "Processor";
-    const METHODS: &'static [&'static str] =
-        &["open", "render", "parse", "mux", "process", "capabilities"];
+    const METHODS: &'static [&'static str] = &[
+        "open",
+        "render",
+        "parse",
+        "mux",
+        "process",
+        "capabilities",
+        "dummy_requests",
+    ];
     const ACCESS: &'static [interface::Access] = &[
+        interface::Access::Read,
         interface::Access::Read,
         interface::Access::Read,
         interface::Access::Read,
@@ -436,6 +463,13 @@ impl Interface for dyn Processing {
                 let (processor, served): (u64, Served) = abi::decode(input)?;
 
                 output(&processing.capabilities(opened(processor), &served)?)
+            }
+
+            // dummy_requests(processor, served) -> the records of the largest requests.
+            6 => {
+                let (processor, served): (u64, Served) = abi::decode(input)?;
+
+                output(&processing.dummy_requests(opened(processor), &served)?)
             }
 
             other => Err(unknown(Self::NAME, other)),
@@ -502,6 +536,10 @@ impl<P: Processor> Processing for Typed<P> {
 
     fn capabilities(&self, processor: &dyn Any, served: &Served) -> Result<Vec<u8>> {
         Self::processor(processor)?.capabilities(served)
+    }
+
+    fn dummy_requests(&self, processor: &dyn Any, served: &Served) -> Result<Vec<Media>> {
+        Self::processor(processor)?.dummy_requests(served)
     }
 }
 

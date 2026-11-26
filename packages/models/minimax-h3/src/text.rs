@@ -292,22 +292,49 @@ impl TextEncoder {
             .forward(&attended.reshape(&[tokens, heads * head_dim])?)
     }
 
-    /// Encodes the prompt `ids` (`[tokens]` U32 on the device, one sequence whose rows
-    /// `offsets` states; `prompt` the same ids on the host) into the first rows of `out`,
-    /// `[rows, hidden]`. `images` holds the pixels of the images the prompt presents, their
-    /// `[patches, tubelet]` rows one image after another, each of the patch grid of `grids`.
+    /// Encodes the prompt `ids` (`[tokens]` U32 on the device; `prompt` the same ids on the
+    /// host) into the first rows of `out`, `[capacity, hidden]`, and leaves its other rows as
+    /// they are. `images` holds the pixels of the images the prompt presents, their `[patches,
+    /// tubelet]` rows one image after another, each of the patch grid of `grids`.
+    ///
+    /// The encoder computes at the capacity, every request of a capacity at the same extents (the
+    /// extents the deployment's kernels were prepared at): the prompt is followed by padding ids
+    /// in one causal sequence, so no prompt row reads a padding row, and the padding rows are not
+    /// written.
     pub(crate) fn encode(
         &self,
-        (prompt, ids, offsets): (&[u32], &Tensor, &Tensor),
+        (prompt, ids): (&[u32], &Tensor),
         (grids, images): (&[[usize; 3]], &Tensor),
         out: &mut Tensor,
     ) -> Result<()> {
-        let tokens = ids.len();
+        let (tokens, capacity) = (ids.len(), out.len());
         let width = out.width();
+        if tokens == 0 || tokens > capacity || prompt.len() != tokens {
+            return Err(Error::new(format!(
+                "a prompt of {tokens} ids ({} on the host) encoded into {capacity} rows",
+                prompt.len()
+            )));
+        }
+        let rows = u32::try_from(capacity)
+            .map_err(|_| Error::new(format!("a capacity of {capacity} rows")))?;
 
+        // The padding ids are zeros, one sequence of the capacity's rows.
+        let mut padded = ids.zeros_on(&[capacity], ids.dtype())?;
+        padded.slice_set(ids, 0, 0)?;
+        let offsets = ids.constant(&[0_u32, rows], &[2])?;
+
+        // Each axis of the prompt's coordinates (`[3, tokens]`), then the padding's, continuing
+        // past the furthest coordinate as text does.
         let coordinates = rope_index(prompt, grids, &self.vision)?;
-        let positions = Tensor::host(&coordinates, &[3, tokens])?.to_device(ids)?;
+        let next = coordinates.iter().max().map_or(0, |furthest| furthest + 1);
+        let padding = (capacity - tokens) as i32;
+        let coordinates: Vec<i32> = coordinates
+            .chunks_exact(tokens)
+            .flat_map(|axis| axis.iter().copied().chain(next..next + padding))
+            .collect();
+        let positions = Tensor::host(&coordinates, &[3, capacity])?.to_device(ids)?;
         let (cos, sin) = self.rotary.forward(&positions)?;
+        let (ids, offsets) = (&padded, &offsets);
 
         let mut hidden = self.embed_tokens.forward(ids)?;
 
@@ -373,6 +400,6 @@ impl TextEncoder {
 
         let residual = residual.ok_or_else(|| Error::new("a decoder stack of no layers"))?;
         let encoded = hidden.broadcast_add(&residual)?;
-        out.slice_set(&encoded, 0, 0)
+        out.slice_set(&encoded.narrow(0, 0, tokens)?, 0, 0)
     }
 }

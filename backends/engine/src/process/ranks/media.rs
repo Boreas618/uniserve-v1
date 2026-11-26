@@ -21,7 +21,6 @@
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
-use evoserve::processor::Video;
 use evoserve::request::Media;
 
 use super::model::ModelRunner;
@@ -36,10 +35,6 @@ use crate::runner::step::StepConfig;
 pub(crate) fn computes_tokens(model: &crate::package::PackageModel) -> bool {
     context::pages(&model.contexts()).is_some()
 }
-
-/// A prompt the profile run's requests state: the request's prompt rows are its capacity's
-/// whatever its tokens, so its words change nothing the calls compute over.
-const PROFILE_PROMPT: &str = "A profile run of the deployment's largest request.";
 
 impl ModelRunner {
     /// Every function the model's blocks compute, in the order the model declares them, and
@@ -148,13 +143,16 @@ impl ModelRunner {
         )
     }
 
-    /// The records of the requests of the largest extents the deployment admits, one at each
-    /// size it serves: its longest video, lowered by the model's processor, in its largest
-    /// prompt capacity. What the profile run computes the rank's calls over.
+    /// The records of the requests of the largest extents the deployment admits, in each prompt
+    /// capacity that holds them: the model's processor states the largest request of each kind
+    /// of conditioning at each size the deployment serves (`Processor::dummy_requests`). What the
+    /// profile run computes the rank's calls over: a call computes at its request's capacities,
+    /// so these records launch every kernel a call of the deployment launches and take the most
+    /// memory a request's calls and buffers take.
     ///
     /// # Errors
     ///
-    /// A deployment that states no size, or a request its processor refuses.
+    /// A deployment that states no size, or one the model's processor refuses.
     pub(crate) fn media_records(
         &self,
         processors: &Processors,
@@ -166,41 +164,42 @@ impl ModelRunner {
         if served.sizes.is_empty() {
             bail!("the deployment serves no video size (`video_config.sizes`)");
         }
-        let widest = served.text_capacities.iter().copied().max().unwrap_or(0);
+        let largest = processors
+            .dummy_requests(modules, &served)
+            .map_err(|error| anyhow::anyhow!("the model's processor: {error}"))?;
+        if largest.is_empty() {
+            bail!("the model's processor states no request the deployment admits");
+        }
 
-        served
-            .sizes
-            .iter()
-            .map(|&size| {
-                let video = Video {
-                    prompt: PROFILE_PROMPT.to_owned(),
-                    size: Some(size),
-                    seconds: served.max_seconds,
-                    ..Video::default()
-                };
-                let mut media = processors
-                    .process(modules, &video, &served)
-                    .map_err(|error| anyhow::anyhow!("the model's processor: {error}"))?
-                    .map_err(|refusal| {
-                        anyhow::anyhow!(
-                            "the model's processor refuses the deployment's largest {}x{} \
-                             request: {}",
-                            size.0,
-                            size.1,
-                            refusal.message
-                        )
-                    })?;
-                media.capacity.text_rows = media.capacity.text_rows.max(widest);
-                Ok(Arc::new(media))
-            })
-            .collect()
+        let mut records = Vec::new();
+        for media in largest {
+            for &capacity in &served.text_capacities {
+                if capacity >= media.capacity.text_rows {
+                    let mut record = media.clone();
+                    record.capacity.text_rows = capacity;
+                    records.push(Arc::new(record));
+                }
+            }
+        }
+        Ok(records)
     }
 
-    /// The bytes of the media region of a rank whose profile run measured `(peak, buffers)`
-    /// ([`crate::runner::media::MediaRunner::profile`]): one call's peak with one request's
-    /// buffers held, and every other slot's buffers beside it.
-    pub(crate) fn media_region(&self, (peak, buffers): (u64, u64)) -> u64 {
+    /// What the division sizes the media runner of a rank by, whose profile run measured
+    /// `measured` ([`crate::runner::media::MediaRunner::profile`]): its region, one call's peak
+    /// with one request's buffers held and every other slot's buffers beside it; the host values
+    /// one call copies; and one slot's buffers, which lie at the region's start.
+    pub(crate) fn media_peaks(
+        &self,
+        measured: crate::runner::media::Measured,
+    ) -> super::memory::Peaks {
         let others = u64::from(self.slots().saturating_sub(1));
-        peak.saturating_add(others.saturating_mul(buffers))
+        super::memory::Peaks {
+            graph: measured
+                .peak
+                .saturating_add(others.saturating_mul(measured.buffers)),
+            shadow: 0,
+            inputs: measured.inputs,
+            buffers: measured.buffers,
+        }
     }
 }

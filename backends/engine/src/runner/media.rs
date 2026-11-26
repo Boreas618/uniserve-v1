@@ -54,6 +54,17 @@ use crate::process::ranks::Partitioning;
 const RGB: &str = "rgb";
 const PCM: &str = "pcm";
 
+/// What a rank's profile run measured of its media calls ([`MediaRunner::profile`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Measured {
+    /// The furthest byte any call reached, one request's buffers held.
+    pub(crate) peak: u64,
+    /// The most bytes one request's buffers and prompt take, in whole allocation blocks.
+    pub(crate) buffers: u64,
+    /// The most bytes of host values one call copies to the device.
+    pub(crate) inputs: u64,
+}
+
 /// What the rank holds of a request it computes calls of: its buffers, and its prompt's ids.
 struct Held {
     request: RequestId,
@@ -74,6 +85,14 @@ pub(crate) struct MediaRunner {
     computes: Vec<String>,
     graphs: Graphs,
     stream: Option<Stream>,
+    /// The context the requests' buffers are allocated in: a launching context over the start
+    /// of the rank's media region, every slot's buffers (`None` for a runner that holds no
+    /// device). The calls compute in the region after it, through `graphs`, whose allocator
+    /// each call starts empty.
+    buffers: Option<ops::Context>,
+    /// The bytes of host values one call copies to the device ([`Measured::inputs`]), staged
+    /// through a page-locked buffer of the call's.
+    staging: usize,
     cache: Arc<Mutex<KvCacheMemory>>,
     contexts: Vec<ContextLayout>,
     partitionings: BTreeMap<String, Partitioning>,
@@ -86,7 +105,9 @@ pub(crate) struct MediaRunner {
 
 impl MediaRunner {
     /// The runner of `model`'s calls of `functions` (every function of the model's blocks), of
-    /// which it computes those of `computes` and passes the rest, computing in `graphs` on
+    /// which it computes those of `computes` and passes the rest, allocating its requests'
+    /// buffers in `buffers` and staging `staging` bytes of host values a call, computing in
+    /// `graphs` on
     /// `stream` (`None` for graphs that hold no device) over the rank's arena `cache`, each
     /// function's collectives along its block's `partitionings`, and muxing through the
     /// processors of `modules`.
@@ -97,7 +118,7 @@ impl MediaRunner {
     pub(crate) fn new(
         model: Arc<PackageModel>,
         (functions, computes): (Vec<String>, Vec<String>),
-        graphs: Graphs,
+        (graphs, buffers, staging): (Graphs, Option<ops::Context>, u64),
         stream: Option<Stream>,
         cache: Arc<Mutex<KvCacheMemory>>,
         partitionings: BTreeMap<String, Partitioning>,
@@ -110,6 +131,8 @@ impl MediaRunner {
             computes,
             graphs,
             stream,
+            buffers,
+            staging: usize::try_from(staging).unwrap_or(usize::MAX),
             cache,
             contexts,
             partitionings,
@@ -127,8 +150,9 @@ impl MediaRunner {
     /// A media region of `peak + (slots − 1) · buffers` holds every slot's buffers beside one
     /// call's activations.
     ///
-    /// `records` are requests of the largest extents the deployment admits, one of each size it
-    /// serves: the calls' launches and activations follow from a request's extents alone.
+    /// `records` are requests of the largest extents the deployment admits, each in every prompt
+    /// capacity that holds it, one after another: the calls' launches and activations follow
+    /// from a request's extents and each call's place in its plan.
     ///
     /// # Errors
     ///
@@ -138,7 +162,7 @@ impl MediaRunner {
         functions: &[String],
         partitionings: &BTreeMap<String, Partitioning>,
         records: &[Arc<Media>],
-    ) -> Result<(crate::modules::kernels::Keys, (u64, u64))> {
+    ) -> Result<(crate::modules::kernels::Keys, Measured)> {
         crate::modules::kernels::ensure_base();
         let context = ops::Context::meta(None);
         context.set_kernels(Arc::new(crate::modules::kernels::generation(0)));
@@ -166,15 +190,27 @@ impl MediaRunner {
                 Ok(())
             };
 
+            let mut planned: Option<Media> = None;
             for media in records {
                 let held = allocate(model, media, None)?;
-                buffers = buffers.max(held.workspace.iter().map(|(_, t)| bytes(t)).sum());
+                buffers = buffers.max(held.bytes());
                 let pages = meta_pages(&contexts)?;
-                // Each function once, at its first call of the request's plan: every call of a
-                // function computes over the same extents.
+                // Every call of the plan of a request the profile has not computed in another
+                // prompt capacity: a call's place in its plan may launch kernels another of its
+                // function does not (a clip joined onto the one before it). In another
+                // capacity, each function once: only the extents its prompt rows set change.
+                let plan = Media {
+                    capacity: evoserve::request::Capacity {
+                        text_rows: 0,
+                        ..media.capacity
+                    },
+                    ..Media::clone(media)
+                };
+                let whole = planned.as_ref() != Some(&plan);
+                planned = Some(plan);
                 let mut seen: Vec<String> = Vec::new();
                 for (index, function) in model_plan(model, media)?.into_iter().enumerate() {
-                    if functions.contains(&function) && !seen.contains(&function) {
+                    if functions.contains(&function) && (whole || !seen.contains(&function)) {
                         bind(&function)?;
                         let index = u32::try_from(index).unwrap_or(u32::MAX);
                         model.call_media(&lent(
@@ -194,7 +230,12 @@ impl MediaRunner {
             .into_iter()
             .map(|(operator, key, ..)| (operator, key))
             .collect();
-        Ok((keys, (context.peak(), buffers)))
+        let measured = Measured {
+            peak: context.peak(),
+            buffers,
+            inputs: context.input_peak(),
+        };
+        Ok((keys, measured))
     }
 
     /// Binds `function`'s partition: its block's groups along its axes, and the model host the
@@ -233,9 +274,16 @@ impl MediaRunner {
             .is_none_or(|held| held.request != row.request)
         {
             self.held.remove(&row.slot);
-            let held = {
-                let _guard = self.graphs.enter()?;
-                allocate(&self.model, media, self.stream.as_ref())?
+            let held = match &self.buffers {
+                Some(buffers) => {
+                    let _guard = buffers.enter();
+                    allocate(&self.model, media, self.stream.as_ref())?
+                }
+                None => {
+                    let meta = ops::Context::meta(None);
+                    let _guard = meta.enter();
+                    allocate(&self.model, media, None)?
+                }
             };
             let held = Held {
                 request: row.request,
@@ -274,10 +322,10 @@ impl MediaRunner {
             "the slot's buffers were just allocated".into(),
         ))?;
         let call = lent(&self.contexts, &pages, held, &media, (function, row.call));
-        {
-            let _guard = self.graphs.enter()?;
-            self.model.call_media(&call)?;
-        }
+        // Each call starts the region's allocator empty and stages its host values through a
+        // page-locked buffer of its own, released once the stream passed the call.
+        self.graphs
+            .run_eager(self.staging, || self.model.call_media(&call))?;
         drop(call);
         self.synchronize()?;
 
@@ -349,6 +397,22 @@ impl MediaRunner {
         unsafe { batch.submit(stream) }?;
         stream.synchronize()?;
         Ok(host)
+    }
+}
+
+/// The block every allocation of a context's allocator takes whole (`ops::Allocator`).
+const BLOCK: u64 = 256;
+
+impl Held {
+    /// The bytes the request's buffers and prompt take of the region they are allocated in:
+    /// each tensor in whole allocator blocks.
+    fn bytes(&self) -> u64 {
+        self.workspace
+            .iter()
+            .map(|(_, tensor)| tensor)
+            .chain([&self.ids, &self.offsets])
+            .map(|tensor| bytes(tensor).max(1).next_multiple_of(BLOCK))
+            .sum()
     }
 }
 
@@ -554,6 +618,15 @@ impl Runner for MediaRunner {
             .iter()
             .map(|row| {
                 self.call(&function, row).or_else(|error| {
+                    // Logged where it fails: the request's other ranks may wait on this one's
+                    // collectives until the stall bound ends the epoch, before the call's joined
+                    // output reports it.
+                    tracing::warn!(
+                        request = row.request.0,
+                        function = %function,
+                        %error,
+                        "a media call failed on this rank"
+                    );
                     Ok::<_, Error>(super::refused(format!(
                         "the call of `{function}` of request {} failed: {error}",
                         row.request.0
