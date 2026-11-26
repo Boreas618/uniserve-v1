@@ -1,40 +1,49 @@
-"""A kernel package replaced under load, compared function by function.
+"""A kernel package replaced under load, verified in a shadow sandbox.
 
-Qwen3-32B, a dense Qwen3, serves on one GPU as a deployment crate of the model
-package ``packages/qwen3``. While a closed loop of requests runs, the crate's
-`main` changes and the command runs again: every path the new module
-registers a kernel at is a changed function, and the update's paired forward
-computes a running batch with the new module, every call of a changed
-function by both sides over the same inputs. The new module's kernel writes
-shadow outputs in place of the tensors the call writes; the reference writes
-the tensors the forward goes on with, computed as the serving side computes
-the call: by the serving module's kernel at the call's key, in the serving
-model's instance over the same tensors, or by the base's kernel where the
-serving module registers none. Each call's largest difference relative to the
-reference's magnitude is logged with the side that computed the reference,
-and the case prints every pair.
+Qwen3-32B, a dense Qwen3, serves as a deployment crate of the model package
+``packages/qwen3``. While a closed loop of requests runs, the crate's `main`
+changes and the command runs again: a kernel generation. Before the engine
+loads any of it, its resident shadow sandbox, a process of its own that loads
+every rank of the engine over the serving weights, compiles the generation's
+modules, computes its fixed probe suite (prompts and decodes) with them, and
+judges the generation under the deployment's bounds (``worker_config.shadow``):
+its largest relative logit difference from the serving generation's within
+the strict bound passes it; one within the ceiling passes when the token
+distributions agree and every call of a changed function, computed by both
+sides over the same inputs of the step that differed most, lies within the
+operator bound. The reference of each call is the serving module's kernel at
+the call's key, or the base's where the serving module registers none, and
+the sandbox logs each pair with the side that computed it; a refusal names
+the step and the operator that differed most.
 
-- **A kernel package is compared with the base's kernel.** The deployment of
-  the model alone gains the kernel package ``packages/chunked-rms-norm``,
-  whose `add_rms_norm` (a Triton source in the package, compiled through the
+- **A kernel package within tolerance commits.** The deployment of the model
+  alone gains the kernel package ``packages/chunked-rms-norm``, whose
+  `add_rms_norm` (a Triton source in the package, compiled through the
   compile cache while the update prepares) traverses a row in chunks of 1024
-  elements: every pair's reference is the built-in kernel, the pairs lie
-  within the update's tolerance, the update commits and no request fails.
+  elements: the sandbox's difference lies within tolerance, the update
+  commits and no request fails.
 - **A kernel beyond tolerance is refused.** An `add_rms_norm` that launches
-  the package's kernel with its weight's form inverted is compared the same
-  way; the first pair differs far beyond tolerance, the update is abandoned
-  while it prepares and the deployment keeps serving its generation.
-- **A kernel is compared with the module's kernel it replaces.** A deployment
-  that serves the chunked kernel at 1024 elements changes its chunk to 256:
-  every pair's reference is the serving module's chunked kernel, the pairs lie
-  within tolerance, the update commits and no request fails.
+  the package's kernel with its weight's form inverted differs far beyond
+  tolerance: the update is abandoned while it prepares, the diagnosis
+  compares it with the base's kernel, and the deployment keeps serving its
+  generation with no failed request.
+- **A kernel that replaces the module's kernel commits.** A deployment that
+  serves the chunked kernel at 1024 elements changes its chunk to 256, and
+  one that serves it goes back to the model alone: each update commits.
 - **A kernel beyond tolerance of the module's kernel is refused.** The
-  inverted kernel replacing the serving chunked kernel is compared with it and
+  inverted kernel replacing the serving chunked kernel is refused, and the
+  diagnosis compares it with the serving module's kernel.
+- **A tensor-parallel group verifies its reduced adds.** Qwen3-32B served
+  over two or four GPUs adds each layer's partial sums to its residual
+  stream with `all_reduce_add_rms_norm`, the reduction fused into the norm.
+  The sandbox loads every rank of the group, its collectives over
+  communicators of its own; the kernel package's reduced add
+  (``register_reduced``: the communicator's all-reduce, then the chunked
+  norm) replacing those calls commits, and an inverted reduced add is
   refused.
-- **A kernel the new module no longer registers is compared too.** A
-  deployment serving the chunked kernel goes back to the model alone: every
-  call the base's kernel now computes is compared with the serving module's
-  chunked kernel, and the update commits.
+- **A generation on trial rolls back.** On one GPU and over two and four, the
+  command that adds the reduced adds is interrupted once the generation is on
+  trial: every bucket returns to its kept graph and no request fails.
 - **A restart finds the modules its revision records.** The revision records
   the key of every compiled module its engines loaded (``module_keys`` beside
   its ``revision.toml``), the update's modules among them; the deployment
@@ -44,7 +53,10 @@ and the case prints every pair.
 
 from __future__ import annotations
 
+import math
 import re
+import signal
+import subprocess
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -79,28 +91,51 @@ PROMPTS = [
 ]
 
 #: The tokens each request generates: long enough that the loop always holds
-#: running requests, whose steps an update's paired forward computes again.
+#: running requests while an update prepares, switches and stands its trial.
 MAX_TOKENS = 256
 
 #: How an update stands its trial: a quarter of a minute, after which it
 #: commits by itself.
 UPDATES = {"update_config": {"trial": "15s"}}
 
-#: The relative difference a changed function may show against the one it
-#: replaces, which the built-in trial controller judges by
-#: (`compare_tolerance`): its documented default, 1.6e-2, the tolerance
-#: `torch.testing.assert_close` holds BF16 results to.
+#: The relative logit difference within which the sandbox passes a
+#: generation outright (`worker_config.shadow.strict_tolerance`): its
+#: documented default, 1.6e-2, the tolerance `torch.testing.assert_close`
+#: holds BF16 results to.
 TOLERANCE = 1.6e-2
 
-#: The engine's line for one compared call of a changed function, as its log
-#: writes it: the side that computed the reference is the serving module's
-#: kernel (`module`) or the base's (`base`).
+#: The relative logit difference past which the sandbox refuses a generation
+#: whatever its distributions (`worker_config.shadow.logit_ceiling`): its
+#: documented default.
+CEILING = 0.25
+
+#: The sandbox's line for one call of a changed function its diagnosis
+#: compared, as the log writes it: the side that computed the reference is
+#: the serving module's kernel (`module`) or the base's (`base`).
 COMPARED = re.compile(
     r"a changed function was computed by both sides on the same inputs"
     r'.*function="?(?P<function>[^"\s]+)"?'
     r'.*reference="?(?P<reference>[^"\s]+)"?.*tensors=(?P<tensors>\d+)'
     r".*elements=(?P<elements>\d+).*difference=(?P<difference>\S+)"
 )
+
+#: The engine's line for a generation its shadow sandbox verified: its
+#: verdict, the largest relative difference of its probe-step logits from the
+#: serving generation's, and the distributions' metrics.
+VERIFIED = re.compile(
+    r"the shadow sandbox computed the generation's probe steps"
+    r".*?\bverdict=(?P<verdict>\w+)"
+    r".*?\bl_inf=(?P<difference>\S+)"
+    r".*?\bjs_max=(?P<js_max>\S+)"
+    r".*?\bl1_mean=(?P<l1_mean>\S+)"
+    r".*?\btop1_dlogp_p95=(?P<top1_dlogp_p95>\S+)"
+    r".*?\bnear_tie_pass=(?P<near_tie_pass>\S+)"
+    r"(?P<rest>.*)"
+)
+
+#: The engine's line for its shadow sandbox ready beside the serving engine,
+#: with the ranks the sandbox loaded.
+READY = re.compile(r"the shadow sandbox is ready.*ranks=(?P<ranks>\d+)")
 
 #: The engine's line for the modules one device's start or update loaded,
 #: as its log writes it: how many it found by the revision's record and how
@@ -110,12 +145,19 @@ FOUND = re.compile(
     r".*by_record=(?P<by_record>\d+).*compiled=(?P<compiled>\d+)"
 )
 
-#: The reason an update's refusal carries when a compared pair left
-#: tolerance: the trial controller abandons the preparation and states the
-#: largest relative difference it read.
+#: The reason an update's refusal carries when the sandbox refused the
+#: generation: the bounds it failed, the probe step whose logits differed most
+#: and by how much.
 BEYOND = re.compile(
-    r"controller `trial` abandoned preparation: "
-    r"comparison\.max_relative_diff=(?P<difference>\S+)"
+    r"the shadow sandbox refused generation \d+: (?P<failed>.*?); "
+    r"probe step (?P<step>.+?) differed most, by (?P<difference>\S+)"
+)
+
+#: The operator a refusal names: the one that differed most, or the one whose
+#: output was not finite, which refuses the per-operator comparison.
+OPERATOR = re.compile(
+    r"operator (?P<operator>\S+) differed most on step"
+    r"|`(?P<nonfinite>[^`]+)` produced a non-finite output"
 )
 
 #: The ANSI escapes of a log's colored fields.
@@ -150,7 +192,11 @@ struct InvertedWeight;
 
 impl Kernel<AddRmsNorm> for InvertedWeight {
     fn launch(&self, arguments: AddRmsNormArgs<'_>) -> Result<()> {
-        ChunkedAddRmsNorm { chunk: 1024 }.launch(AddRmsNormArgs {
+        let chunked = ChunkedAddRmsNorm {
+            chunk: 1024,
+            defect: chunked_rms_norm::Defect::None,
+        };
+        chunked.launch(AddRmsNormArgs {
             centred: !arguments.centred,
             ..arguments
         })
@@ -162,6 +208,110 @@ fn main() {
     evoserve::register::kernel::<AddRmsNorm>("", InvertedWeight);
 }
 """
+
+
+def reduced(chunk: int) -> str:
+    """The `main` of a deployment whose residual adds, reduced or not, the
+    kernel package computes (`register_reduced`), each row in chunks of
+    `chunk` elements.
+    """  # noqa: D205
+    return f"""fn main() {{
+    qwen3::register();
+    chunked_rms_norm::register_reduced({chunk});
+}}
+"""
+
+
+#: The reduced adds in chunks of 1024 elements.
+REDUCED = reduced(1024)
+
+
+def same_launches(chunk: int, degree: int) -> str:
+    """The `main` of a deployment whose forwards over `degree` GPUs launch
+    the adds in chunks of `chunk` elements as `chunked` (one GPU) or
+    `reduced` (a tensor-parallel group) does, beside a registration none of
+    them reaches: the reduced add on one GPU, the unreduced add in chunks of
+    another width over a group. Its kernels differ, so it is another
+    generation, and its launches do not.
+    """  # noqa: D205
+    if degree == 1:
+        return reduced(chunk)
+    return f"""fn main() {{
+    qwen3::register();
+    chunked_rms_norm::register_reduced({chunk});
+    chunked_rms_norm::register({2 * chunk});
+}}
+"""
+
+
+def defective(defect: str, chunk: int) -> str:
+    """The `main` of a deployment whose residual adds, reduced or not, the
+    kernel package computes with the numerical defect `defect` (a variant of
+    `chunked_rms_norm::Defect`) compiled in, each row in chunks of `chunk`
+    elements.
+    """  # noqa: D205
+    return f"""use chunked_rms_norm::Defect;
+
+fn main() {{
+    qwen3::register();
+    chunked_rms_norm::register_reduced_defective({chunk}, Defect::{defect});
+}}
+"""
+
+
+#: The `main` of a deployment whose `paged_attention` computes with the
+#: built-in kernel package's Triton programs for every cache, beside the
+#: chunked add: on a cache trtllm-gen serves, every attention call launches
+#: other modules than the serving one's, so the per-operator comparison
+#: computes each attention call's reference in the serving model's instance,
+#: over the step's appended context.
+TRITON_ATTENTION = """fn main() {
+    qwen3::register();
+    builtin_kernels::register_paged_attention(builtin_kernels::AttentionTactic::Triton);
+    chunked_rms_norm::register(1024);
+}
+"""
+
+#: The injected defects, each with the chunk it shows at: a stale read and a
+#: sign bit at any chunk, a tail past the row at a chunk that does not divide
+#: Qwen3-32B's 5120 hidden elements.
+DEFECTS = [("StaleRead", 1024), ("SignBit", 1024), ("TailPastRow", 2048)]
+
+#: The `main` of a deployment whose reduced add launches the kernel
+#: package's with the weight's form inverted, as `DEFECTIVE` does the
+#: unreduced one.
+DEFECTIVE_REDUCED = """use chunked_rms_norm::ChunkedAllReduceAddRmsNorm;
+use layers::ops::{AllReduceAddRmsNorm, AllReduceAddRmsNormArgs};
+use evoserve::Result;
+use evoserve::kernel::Kernel;
+
+struct InvertedWeight;
+
+impl Kernel<AllReduceAddRmsNorm> for InvertedWeight {
+    fn launch(&self, arguments: AllReduceAddRmsNormArgs<'_>) -> Result<()> {
+        let chunked = ChunkedAllReduceAddRmsNorm {
+            chunk: 1024,
+            defect: chunked_rms_norm::Defect::None,
+        };
+        chunked.launch(AllReduceAddRmsNormArgs {
+            centred: !arguments.centred,
+            ..arguments
+        })
+    }
+}
+
+fn main() {
+    qwen3::register();
+    evoserve::register::kernel::<AllReduceAddRmsNorm>("", InvertedWeight);
+}
+"""
+
+#: The tensor-parallel degrees of one host the reduced adds are verified in,
+#: each case leasing as many GPUs.
+DEGREES = [
+    pytest.param(degree, marks=pytest.mark.gpus(degree), id=f"tensor{degree}")
+    for degree in (2, 4)
+]
 
 
 def dependencies(repository: Path, *names: str) -> dict[str, Any]:
@@ -177,30 +327,45 @@ def dependencies(repository: Path, *names: str) -> dict[str, Any]:
     return stated
 
 
-def deployment() -> dict[str, Any]:
-    """The options of the dense Qwen3 deployment."""
+def deployment(degree: int = 1) -> dict[str, Any]:
+    """The options of the dense Qwen3 deployment, over `degree` GPUs of a
+    tensor-parallel group when `degree` is above one.
+    """  # noqa: D205
+    split = {"tensor_parallel_size": degree} if degree > 1 else {}
     return {
         "model": CHECKPOINTS["qwen3-dense"].model,
         "served_model_name": NAME,
         "max_model_len": 4096,
         "max_running_requests": 16,
+        **split,
         **UPDATES,
     }
+
+
+def write_kernels(server: Server, repository: Path, main: str) -> None:
+    """Write the deployment's next package: the kernel packages among its
+    dependencies and `main` as its registration, every option unchanged.
+    """  # noqa: D205
+    assert server.package is not None
+    packages.write(
+        server.package,
+        admin.current(server).config,
+        dependencies=dependencies(
+            repository,
+            "qwen3",
+            "chunked-rms-norm",
+            *(("builtin-kernels",) if "builtin_kernels::" in main else ()),
+        ),
+        main=main,
+    )
 
 
 def add_kernels(server: Server, repository: Path, main: str) -> admin.Result:
     """Run the deployment's command again with the kernel package among its
     dependencies and `main` as its registration, every option unchanged.
     """  # noqa: D205
-    assert server.package is not None
-    current = admin.current(server).config
-    packages.write(
-        server.package,
-        current,
-        dependencies=dependencies(repository, "qwen3", "chunked-rms-norm"),
-        main=main,
-    )
-    return admin.apply(server, current)
+    write_kernels(server, repository, main)
+    return admin.run(server)
 
 
 @contextmanager
@@ -209,15 +374,16 @@ def served(
     repository: Path,
     main: str = MODEL,
     log: str | None = None,
+    degree: int = 1,
 ) -> Iterator[Server]:
     """The deployment of the model package, and of the kernel package when
-    `main` registers one, serving with `main` as its registration; its log
-    is `log` when stated (a start of the deployment again keeps the first
-    start's log apart).
+    `main` registers one, serving with `main` as its registration over
+    `degree` GPUs; its log is `log` when stated (a start of the deployment
+    again keeps the first start's log apart).
     """  # noqa: D205
     names = ("qwen3",) if main == MODEL else ("qwen3", "chunked-rms-norm")
     with deployments.serve(
-        deployment(),
+        deployment(degree),
         dependencies=dependencies(repository, *names),
         main=main,
         log=log,
@@ -281,8 +447,17 @@ def logged(server: Server, line: re.Pattern[str]) -> list[dict[str, str]]:
 
 
 def compared(server: Server) -> list[dict[str, str]]:
-    """Every compared call the deployment's log holds, in log order."""
+    """Every call the sandbox's diagnoses compared, in log order."""
     return logged(server, COMPARED)
+
+
+def ready(server: Server, degree: int) -> None:
+    """Hold that the deployment's shadow sandbox became ready beside the
+    serving engine with every rank of its group loaded.
+    """  # noqa: D205
+    readiness = logged(server, READY)
+    assert readiness, "the shadow sandbox never became ready"
+    assert {int(line["ranks"]) for line in readiness} == {degree}, readiness
 
 
 def module_keys(server: Server) -> set[str]:
@@ -295,74 +470,160 @@ def module_keys(server: Server) -> set[str]:
 
 
 def committed(
-    deployments: Deployments, repository: Path, mains: tuple[str, str]
-) -> tuple[list[dict[str, str]], set[str]]:
-    """Serve the deployment registered by the first of `mains`, change its
-    registration to the second while requests run, and return every compared
-    pair once the update committed with no failed request and the loop kept
-    completing requests on the new kernel, with the module keys the revision
-    it converged to records.
+    deployments: Deployments,
+    repository: Path,
+    mains: tuple[str, ...],
+    degree: int = 1,
+) -> tuple[set[str], list[dict[str, str]]]:
+    """Serve the deployment registered by the first of `mains` over `degree`
+    GPUs and change its registration to each of the others in turn while
+    requests run, holding that the sandbox verified and passed every
+    generation, every update committed with no failed request and the loop
+    kept completing requests on the new kernel. Returns the module keys the
+    revision it converged to records, and the sandbox's verifications in
+    order.
     """  # noqa: D205
-    serving, next_main = mains
-    with served(deployments, repository, serving) as server:
+    serving, *changes = mains
+    with served(deployments, repository, serving, degree=degree) as server:
         traffic = Traffic(server.base_url)
         try:
             traffic.served(len(PROMPTS))
-            before = traffic.completed
             started = module_keys(server)
 
-            record = admin.revision(add_kernels(server, repository, next_main))
-
-            # Requests keep completing on the new kernel after the commit.
-            traffic.served(traffic.completed + len(PROMPTS))
+            records = []
+            for next_main in changes:
+                before = traffic.completed
+                records.append(
+                    admin.revision(add_kernels(server, repository, next_main))
+                )
+                # Requests keep completing on the new kernel after the commit.
+                traffic.served(before + 2 * len(PROMPTS))
         finally:
             traffic.stop()
-        pairs = compared(server)
+        ready(server, degree)
+        verified = logged(server, VERIFIED)
         recorded = module_keys(server)
 
     print(f"the revision records {len(recorded)} module keys")
+    for line in verified:
+        print(f"the sandbox's verification: {line}")
     assert started, "the started revision records no module"
-    assert started <= recorded, started - recorded
-
-    for pair in pairs:
-        print(
-            f"{pair['function']} against the {pair['reference']}'s kernel: "
-            f"{pair['tensors']} tensors, {pair['elements']} elements, relative "
-            f"difference {pair['difference']} (tolerance {TOLERANCE})"
-        )
     assert not traffic.failures, traffic.failures
-    assert record["effect"] == "generation", record
-    assert traffic.completed > before + len(PROMPTS)
+    for record in records:
+        assert record["effect"] == "generation", record
 
-    # A forward of Qwen3-32B's 64 layers adds the residual and normalizes 128
-    # times: after each layer's attention, before every layer's but the
-    # first, and once at the end. Every one of them was computed by both
-    # sides, each pair within tolerance.
-    functions = {pair["function"] for pair in pairs}
-    assert functions == {"add_rms_norm"}, functions
-    assert len(pairs) >= 128, len(pairs)
-    for pair in pairs:
-        assert int(pair["tensors"]) == 2, pair
-        assert int(pair["elements"]) > 0, pair
-        assert float(pair["difference"]) <= TOLERANCE, pair
-    return pairs, recorded
+    # Every generation was verified once and passed: within the strict
+    # bound, or within the ceiling with sound distributions.
+    assert len(verified) == len(changes), verified
+    for line in verified:
+        assert line["verdict"] in ("Strict", "Distribution"), line
+        assert float(line["difference"]) <= CEILING, line
+    return recorded, verified
 
 
 def refused(
-    deployments: Deployments, repository: Path, serving: str
+    deployments: Deployments,
+    repository: Path,
+    serving: str,
+    defective: str = DEFECTIVE,
+    degree: int = 1,
+    attempts: int = 1,
 ) -> list[dict[str, str]]:
-    """Serve the deployment registered by `serving`, change its registration
-    to the defective kernel while requests run, and return every compared
-    pair once the update was abandoned while it prepared and the serving
+    """Serve the deployment registered by `serving` over `degree` GPUs,
+    change its registration to the `defective` kernel while requests run
+    `attempts` times, and return every call the sandbox's per-operator
+    comparisons compared once every update was abandoned while it prepared,
+    each refusal naming the same probe step and operator, and the serving
     generation kept responding with no failed request.
     """  # noqa: D205
-    with served(deployments, repository, serving) as server:
+    updates = []
+    with served(deployments, repository, serving, degree=degree) as server:
+        traffic = Traffic(server.base_url)
+        try:
+            traffic.served(len(PROMPTS))
+            for _ in range(attempts):
+                after_event = admin.now(server)
+                response = add_kernels(server, repository, defective)
+                assert response.code != 0, response.output
+                updates.append(
+                    admin.wait_for_log(
+                        server,
+                        "update",
+                        after=after_event,
+                        phase=("committed", "abandoned", "rolled_back"),
+                    ).fields
+                )
+
+                # The serving generation keeps responding.
+                completed = traffic.completed
+                traffic.served(completed + len(PROMPTS))
+        finally:
+            traffic.stop()
+        ready(server, degree)
+        pairs = compared(server)
+
+    named = set()
+    for update in updates:
+        print("refused:", update["failure"]["reason"])
+        assert update["phase"] == "abandoned", update
+        beyond = BEYOND.search(update["failure"]["reason"])
+        assert beyond, update
+        # A logit that is not finite refuses whatever the difference.
+        difference = float(beyond["difference"])
+        assert math.isnan(difference) or difference > TOLERANCE, update
+        operator = OPERATOR.search(update["failure"]["reason"])
+        assert operator, update
+        name = operator["operator"] or operator["nonfinite"]
+        named.add((beyond["step"], name))
+    for pair in pairs:
+        print(
+            f"{pair['function']} against the {pair['reference']}'s kernel: "
+            f"relative difference {pair['difference']} "
+            f"(tolerance {TOLERANCE})"
+        )
+    # Every attempt is refused at the same step and operator.
+    assert len(named) == 1, named
+    assert pairs, "the defective kernel was refused with no comparison"
+    differences = [float(pair["difference"]) for pair in pairs]
+    assert any(math.isnan(d) or d > TOLERANCE for d in differences), pairs
+    assert not traffic.failures, traffic.failures
+    return pairs
+
+
+def rolled_back(
+    deployments: Deployments, repository: Path, degree: int
+) -> None:
+    """Serve the model alone over `degree` GPUs, run the command that adds the
+    reduced adds while requests run, interrupt it once the generation is on
+    trial, and hold that the update rolled back with no failed request and
+    the kept generation kept responding.
+    """  # noqa: D205
+    with served(deployments, repository, MODEL, degree=degree) as server:
+        assert server.package is not None and server.executable is not None
         traffic = Traffic(server.base_url)
         try:
             traffic.served(len(PROMPTS))
             after_event = admin.now(server)
 
-            response = add_kernels(server, repository, DEFECTIVE)
+            write_kernels(server, repository, REDUCED)
+            command = subprocess.Popen(
+                [str(server.executable), "serve", str(server.package)],
+                env=dict(server.environment),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            try:
+                admin.wait_for_log(
+                    server, "update", after=after_event, phase="trial"
+                )
+                command.send_signal(signal.SIGINT)
+                output, _ = command.communicate(timeout=600)
+            finally:
+                if command.poll() is None:
+                    command.kill()
+                    command.communicate()
             update = admin.wait_for_log(
                 server,
                 "update",
@@ -370,68 +631,53 @@ def refused(
                 phase=("committed", "abandoned", "rolled_back"),
             ).fields
 
-            # The serving generation keeps responding.
+            # The kept generation keeps responding.
             completed = traffic.completed
             traffic.served(completed + len(PROMPTS))
         finally:
             traffic.stop()
-        pairs = compared(server)
+        ready(server, degree)
+        verified = logged(server, VERIFIED)
 
-    print("refused:", update["failure"]["reason"])
-    for pair in pairs:
-        print(
-            f"{pair['function']} against the {pair['reference']}'s kernel: "
-            f"relative difference {pair['difference']} "
-            f"(tolerance {TOLERANCE})"
-        )
-    assert response.code != 0, response.output
-    assert update["phase"] == "abandoned", update
-    beyond = BEYOND.search(update["failure"]["reason"])
-    assert beyond, update
-    assert float(beyond["difference"]) > TOLERANCE, update
-    assert pairs, "the defective kernel was refused without a comparison"
-    assert float(pairs[-1]["difference"]) > TOLERANCE
+    print(output)
+    assert update["phase"] == "rolled_back", update
+    assert len(verified) == 1, verified
     assert not traffic.failures, traffic.failures
-    return pairs
 
 
-def test_a_kernel_package_is_compared_function_by_function_under_load(
+def test_a_kernel_package_is_verified_and_commits_under_load(
     deployments: Deployments, repository: Path
 ) -> None:
-    """Adding a kernel package while requests run compares each call of the
-    function it replaces with the built-in kernel on the same inputs, every
-    pair within tolerance, and the update commits with no failed request.
+    """Adding a kernel package while requests run is verified in the shadow
+    sandbox within tolerance, and the update commits with no failed request.
     """  # noqa: D205
-    pairs, _ = committed(deployments, repository, (MODEL, chunked(1024)))
-
-    assert {pair["reference"] for pair in pairs} == {"base"}
+    committed(deployments, repository, (MODEL, chunked(1024)))
 
 
 def test_a_kernel_beyond_tolerance_is_refused(
     deployments: Deployments, repository: Path
 ) -> None:
     """A kernel package whose function differs from the built-in one beyond
-    tolerance is refused while the update prepares, and the deployment keeps
-    serving its generation with no failed request.
+    tolerance is refused while the update prepares, its diagnosis compares
+    it with the base's kernel, and the deployment keeps serving its
+    generation with no failed request.
     """  # noqa: D205
     pairs = refused(deployments, repository, MODEL)
 
+    assert {pair["function"] for pair in pairs} == {"add_rms_norm"}, pairs
     assert {pair["reference"] for pair in pairs} == {"base"}
 
 
-def test_a_kernel_is_compared_with_the_module_kernel_it_replaces(
+def test_a_kernel_that_replaces_the_module_kernel_commits(
     deployments: Deployments, repository: Path
 ) -> None:
     """A deployment serving the chunked kernel that changes its chunk while
-    requests run compares each call with the serving module's kernel, in the
-    serving model's instance, on the same inputs: every pair within
-    tolerance, and the update commits with no failed request.
+    requests run is verified within tolerance and commits with no failed
+    request; started again, it finds every module its revision records.
     """  # noqa: D205
-    pairs, recorded = committed(
+    recorded, _ = committed(
         deployments, repository, (chunked(1024), chunked(256))
     )
-
-    assert {pair["reference"] for pair in pairs} == {"module"}
 
     # Started again, the deployment finds every module of its start by the
     # key its revision records, the update's chunked kernel among them, and
@@ -455,22 +701,157 @@ def test_a_kernel_beyond_tolerance_of_the_module_kernel_is_refused(
     deployments: Deployments, repository: Path
 ) -> None:
     """A kernel that differs beyond tolerance from the serving module's kernel
-    it replaces is refused while the update prepares, compared with that
-    kernel, and the deployment keeps serving with no failed request.
+    it replaces is refused while the update prepares, its diagnosis compares
+    it with that kernel, and the deployment keeps serving with no failed
+    request.
     """  # noqa: D205
     pairs = refused(deployments, repository, chunked(1024))
 
     assert {pair["reference"] for pair in pairs} == {"module"}
 
 
-def test_a_kernel_the_new_module_no_longer_registers_is_compared(
+def test_a_kernel_the_new_module_no_longer_registers_commits(
     deployments: Deployments, repository: Path
 ) -> None:
     """A deployment serving the chunked kernel that goes back to the model
-    alone while requests run computes each call with the base's kernel and
-    compares it with the serving module's kernel on the same inputs: every
-    pair within tolerance, and the update commits with no failed request.
+    alone while requests run is verified within tolerance, and the update
+    commits with no failed request.
     """  # noqa: D205
-    pairs, _ = committed(deployments, repository, (chunked(1024), MODEL))
+    committed(deployments, repository, (chunked(1024), MODEL))
 
-    assert {pair["reference"] for pair in pairs} == {"module"}
+
+@pytest.mark.parametrize("degree", DEGREES)
+def test_a_tensor_parallel_group_verifies_its_reduced_adds_under_load(
+    deployments: Deployments, repository: Path, degree: int
+) -> None:
+    """A tensor-parallel group that gains the kernel package's reduced add
+    while requests run is verified in a sandbox of every rank of the group,
+    within tolerance, and the update commits with no failed request.
+    """  # noqa: D205
+    committed(deployments, repository, (MODEL, REDUCED), degree)
+
+
+@pytest.mark.parametrize("degree", DEGREES)
+def test_a_tensor_parallel_group_refuses_a_reduced_add_beyond_tolerance(
+    deployments: Deployments, repository: Path, degree: int
+) -> None:
+    """A reduced add that differs from the built-in one beyond tolerance is
+    refused by a tensor-parallel group while the update prepares, its
+    diagnosis compares the reduced add with the base's on every rank, and
+    the group keeps serving its generation with no failed request.
+    """  # noqa: D205
+    pairs = refused(deployments, repository, MODEL, DEFECTIVE_REDUCED, degree)
+
+    functions = {pair["function"] for pair in pairs}
+    assert functions == {"all_reduce_add_rms_norm"}, functions
+    assert {pair["reference"] for pair in pairs} == {"base"}
+
+
+@pytest.mark.parametrize(
+    "degree",
+    [pytest.param(1, id="tensor1"), *DEGREES],
+)
+def test_a_kernel_generation_on_trial_rolls_back_under_load(
+    deployments: Deployments, repository: Path, degree: int
+) -> None:
+    """A kernel generation interrupted on trial rolls back to the kept
+    generation with no failed request, on one GPU and over a
+    tensor-parallel group.
+    """  # noqa: D205
+    rolled_back(deployments, repository, degree)
+
+
+@pytest.mark.parametrize(
+    "degree",
+    [pytest.param(1, id="tensor1"), *DEGREES],
+)
+def test_a_generation_of_the_same_launches_compares_exactly(
+    deployments: Deployments, repository: Path, degree: int
+) -> None:
+    """A generation whose probe steps launch the serving kernels alone, a
+    registration no step of the deployment reaches beside them, compares with
+    a relative logit difference of exactly zero and commits: on one GPU the
+    reduced add no forward launches, over a tensor-parallel group the
+    unreduced add no forward launches.
+    """  # noqa: D205
+    mains = (chunked(1024), REDUCED) if degree == 1 else (MODEL, chunked(1024))
+    _, verified = committed(deployments, repository, mains, degree)
+
+    assert verified[0]["verdict"] == "Strict", verified
+    assert float(verified[0]["difference"]) == 0.0, verified
+
+
+@pytest.mark.parametrize(
+    "degree",
+    [pytest.param(1, id="tensor1"), *DEGREES],
+)
+def test_lossless_reorderings_commit_one_after_another(
+    deployments: Deployments, repository: Path, degree: int
+) -> None:
+    """Residual adds whose accumulation order changes and nothing else (the
+    chunked add at 1024 and then 256 elements, reduced over a
+    tensor-parallel group, and back to the built-in kernel) each commit while
+    requests run, each verified against the baseline its predecessor's commit
+    left: a package that launches what the generation before it launched,
+    prepared right after that generation's commit, compares exactly.
+    """  # noqa: D205
+    add = chunked if degree == 1 else reduced
+    _, verified = committed(
+        deployments,
+        repository,
+        (MODEL, add(1024), add(256), same_launches(256, degree), MODEL),
+        degree,
+    )
+
+    assert verified[2]["verdict"] == "Strict", verified
+    assert float(verified[2]["difference"]) == 0.0, verified
+
+
+@pytest.mark.parametrize(
+    "degree",
+    [pytest.param(1, id="tensor1"), DEGREES[0]],
+)
+@pytest.mark.parametrize(("defect", "chunk"), DEFECTS)
+def test_an_injected_defect_is_refused_at_its_operator(
+    deployments: Deployments,
+    repository: Path,
+    defect: str,
+    chunk: int,
+    degree: int,
+) -> None:
+    """A residual add with a numerical defect compiled in (a stale read, a
+    sign bit, a tail past the row) is refused twice in a row while requests
+    run, each refusal naming the same probe step and the add as the operator
+    that differed most, and the deployment keeps serving its generation.
+    """  # noqa: D205
+    pairs = refused(
+        deployments,
+        repository,
+        MODEL,
+        defective(defect, chunk),
+        degree,
+        attempts=2,
+    )
+
+    expected = "add_rms_norm" if degree == 1 else "all_reduce_add_rms_norm"
+    assert {pair["function"] for pair in pairs} == {expected}, pairs
+
+
+def test_a_module_that_changes_the_attention_compares_it_with_the_serving_one(
+    deployments: Deployments, repository: Path
+) -> None:
+    """A module whose attention computes with the Triton programs (with the
+    chunked add) is compared call by call with the serving model, the
+    attention's reference reading the step's appended context in the serving
+    model's instance: the comparison runs over the add's and the attention's
+    calls, within the operator bound, and the update commits.
+    """  # noqa: D205
+    _, verified = committed(deployments, repository, (MODEL, TRITON_ATTENTION))
+
+    # The comparison ran over the 64 layers' two adds and their attention,
+    # and no call's reference was refused.
+    rest = verified[0]["rest"]
+    assert verified[0]["verdict"] == "Distribution", verified
+    assert "operator_refused" not in rest, rest
+    calls = re.search(r"\boperator_calls=(\d+)", rest)
+    assert calls and int(calls.group(1)) >= 64 * 3, rest
