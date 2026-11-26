@@ -40,7 +40,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::ops::Range;
 
-use evoserve::allocator::{self, Allocator, Demand, Location, Move, Page};
+use evoserve::allocator::{self, Allocator, Arena, Demand, Location, Move, Page};
 
 /// Bytes of a slab: the driver's allocation granularity on Hopper and Blackwell, so a slab is
 /// also the quantum the arena grows and shrinks by when the device's quota changes.
@@ -957,6 +957,10 @@ pub struct Slabs {
     /// The mirror of each arena named so far: a host has a few, which a search of this list
     /// finds sooner than a map would.
     mirrors: Vec<Mirror>,
+    /// The arenas of the host as the base stated them when the call being answered began: read
+    /// once a call, since a call names an arena for every page of its demands, and a crossing of
+    /// the module boundary for each would spend the call's fuel on reading one fact again.
+    arenas: Vec<Arena>,
 }
 
 impl Slabs {
@@ -965,16 +969,23 @@ impl Slabs {
         Self {
             interval: interval.max(1),
             mirrors: Vec::new(),
+            arenas: Vec::new(),
         }
     }
 
+    /// Reads the arenas' bytes now, at the start of a call.
+    fn read_arenas(&mut self) {
+        self.arenas = allocator::arenas();
+    }
+
     /// The mirror of `arena`, made from the arena's bytes and the pages the base holds there
-    /// the first time it is named, and sized to the arena's bytes now every time: an arena grows
-    /// as its device's quota gives it room (a target's after an epoch switch, a wake) and shrinks
-    /// to make room, and the slabs it gained are placed in from then on.
+    /// the first time it is named, and sized to the arena's bytes as the call began every time:
+    /// an arena grows as its device's quota gives it room (a target's after an epoch switch, a
+    /// wake) and shrinks to make room, and the slabs it gained are placed in from then on.
     fn mirror(&mut self, arena: u32) -> &mut Mirror {
-        let bytes = allocator::arenas()
-            .into_iter()
+        let bytes = self
+            .arenas
+            .iter()
             .find(|known| known.index == arena)
             .map_or(0, |known| known.bytes);
         let index = match self.mirrors.iter().position(|mirror| mirror.arena == arena) {
@@ -1006,6 +1017,7 @@ impl Slabs {
 
 impl Allocator for Slabs {
     fn allocate(&mut self, demands: &[Demand]) -> Vec<Option<u64>> {
+        self.read_arenas();
         demands
             .iter()
             .map(|demand| {
@@ -1024,12 +1036,15 @@ impl Allocator for Slabs {
     }
 
     fn deallocate(&mut self, pages: &[Page]) {
+        self.read_arenas();
         for page in pages {
             self.mirror(page.arena).release(page);
         }
     }
 
     fn migrate(&mut self, unplaced: &[Demand]) -> Vec<Move> {
+        self.read_arenas();
+
         // One new run for every `slots` pages of a size that found none, in each arena.
         let mut sizes: BTreeMap<(u32, u64), u64> = BTreeMap::new();
         for demand in unplaced.iter().filter(|demand| !demand.optional) {
