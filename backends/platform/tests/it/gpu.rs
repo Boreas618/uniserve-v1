@@ -11,9 +11,9 @@ use platform::{
     Capture, CaptureMode, CaptureStatus, Cluster, CopyBatch, Device, DeviceAllocation,
     DeviceAttribute, DeviceId, DevicePtr, DeviceRange, Error, Event, EventFlags, FunctionAttribute,
     HandleType, Interleave, L2Promotion, LaunchConfig, Library, Nvml, OobFill, PeerMapping,
-    PinnedBuffer, Pitched, PitchedBatch, PrimaryContext, Protection, SegmentedMapping,
-    ShareableHandle, SourceOrder, Stream, Swizzle, TensorMap, TensorMapSpec, WaitValue, fence,
-    memcpy_async, memset_2d_d8, memset_d8, memset_d32, reclaim, resume,
+    PhysicalAllocation, PinnedBuffer, Pitched, PitchedBatch, PrimaryContext, Protection,
+    SegmentedMapping, ShareableHandle, SourceOrder, Stream, Swizzle, TensorMap, TensorMapSpec,
+    WaitValue, fence, memcpy_async, memset_2d_d8, memset_d8, memset_d32, reclaim, resume,
 };
 
 pub(crate) const DEVICE: DeviceId = DeviceId(0);
@@ -618,6 +618,60 @@ fn nvml_attributes_device_storage_to_this_process() {
         Err(Error::ProcessNotFound { pid, .. }) => assert_eq!(pid, std::process::id()),
         Err(error) => panic!("{error}"),
     }
+}
+
+/// A segment created within its reserved length maps that many bytes from its start, which the
+/// device writes and reads while the segment before it keeps its own bytes; released, it is
+/// created again at another size. A size of no whole granularity, past the reserved length, or
+/// of a segment already mapped is refused.
+#[test]
+#[ignore = "requires a CUDA device"]
+fn a_segment_created_within_its_length_maps_that_many_bytes_and_again_at_another_size() {
+    let _driver = exclusive_driver();
+    let stream = Stream::new(DEVICE).unwrap();
+    let granularity = PhysicalAllocation::granularity(DEVICE).unwrap();
+    let mut segmented =
+        SegmentedMapping::reserve(DEVICE, &[granularity, 4 * granularity], &[]).unwrap();
+    let _first = segmented.create(0).unwrap();
+    let spare = segmented.address() + granularity as u64;
+
+    assert!(segmented.create_within(1, 5 * granularity).is_err());
+    assert!(segmented.create_within(1, granularity + 1).is_err());
+    assert!(segmented.create_within(1, 0).is_err());
+    assert!(!segmented.is_mapped(1));
+
+    // One granularity mapped: written there and read back, the segment before untouched.
+    segmented.create_within(1, granularity).unwrap();
+    assert!(segmented.is_mapped(1));
+    assert!(segmented.create_within(1, granularity).is_err());
+    let host = PinnedBuffer::new(DEVICE, 8).unwrap();
+    // SAFETY: both fills lie in mapped segments, and the copies read 8 mapped bytes into the
+    // pinned buffer, which outlives the stream's synchronization.
+    unsafe {
+        memset_d8(segmented.address(), 3, granularity, &stream).unwrap();
+        memset_d8(spare, 9, granularity, &stream).unwrap();
+        memcpy_async(host.address(), spare + granularity as u64 - 8, 8, &stream).unwrap();
+    }
+    stream.synchronize().unwrap();
+    assert_eq!(read(&host), [9; 8]);
+    // SAFETY: as above, the last bytes of the first segment.
+    unsafe { memcpy_async(host.address(), spare - 8, 8, &stream) }.unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(read(&host), [3; 8]);
+
+    // Released and created again at three granularities, whose last bytes the device reaches.
+    segmented.release(1).unwrap();
+    assert!(!segmented.is_mapped(1));
+    segmented.create_within(1, 3 * granularity).unwrap();
+    let last = spare + 3 * granularity as u64 - 8;
+    // SAFETY: the fill and the copy lie in the three granularities just mapped.
+    unsafe {
+        memset_d8(last, 5, 8, &stream).unwrap();
+        memcpy_async(host.address(), last, 8, &stream).unwrap();
+    }
+    stream.synchronize().unwrap();
+    assert_eq!(read(&host), [5; 8]);
+    segmented.release(1).unwrap();
 }
 
 /// Rows of a pitched fill may each lie in a mapped segment while the range

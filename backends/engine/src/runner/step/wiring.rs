@@ -23,7 +23,7 @@ use super::{PageWork, PageWorkHook, State, StepConfig, StepRunner};
 use crate::batch::Batch;
 use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
-use crate::memory::pool::KvCacheMemory;
+use crate::memory::pool::{KvCacheMemory, ShapePages};
 use crate::memory::tables::BlockTables;
 use crate::runner::CopyWait;
 use crate::runner::graphs::Graphs;
@@ -106,7 +106,7 @@ impl StepRunner {
         for (class, _) in layout.appended() {
             contexts.push(cache.blocks(class)?);
         }
-        let state = state(cache, &config, stream.as_ref())?;
+        let state = state(cache, &config, stream.as_ref(), None)?;
 
         let mut runner = Self::new(model, config, graphs, stream, contexts, state)?;
         if cache.scratch_capacity() > 0 && runner.config.scratch_pages > 0 {
@@ -129,7 +129,48 @@ impl StepRunner {
             Self::over(model, config, graphs, stream.clone(), &cache)?
         };
         runner.page_work = Some(page_work(Arc::clone(cache), stream));
+        runner.arena = Some(Arc::clone(cache));
         Ok(runner)
+    }
+
+    /// What a shape of the runner under `config` addresses a recurrent state through: the
+    /// arena's step pages when they hold what its steps step through (`StepRunner::step_counts`),
+    /// or step pages of its own past them (`KvCacheMemory::shape_pages`), mapped on the device
+    /// when `device` and laid out alone for a shape measured over meta tensors. `None` for a model
+    /// that keeps no recurrent state.
+    ///
+    /// A runner built over an arena it does not share ([`StepRunner::over`]) has no arena to take
+    /// pages from: its shapes step through what it was lent.
+    ///
+    /// # Errors
+    ///
+    /// The arena's refusal of step pages past its own (no spare segment free, or a device
+    /// without the room), the device's refusal of the constants; for a runner over an arena it
+    /// does not share, a shape that steps through more than it was lent.
+    pub(super) fn shape_state(&self, config: &StepConfig, device: bool) -> Result<Option<State>> {
+        let stream = if device { self.stream.as_ref() } else { None };
+        let Some(arena) = &self.arena else {
+            let needed = Self::step_counts(config, true);
+            return match &self.state {
+                Some(state) if !state.holds(needed) => Err(Error::Unsupported(format!(
+                    "a shape whose steps keep the recurrent state after {} tokens and pair {} \
+                     rows, over a runner lent fewer step pages and no arena to take more from",
+                    needed.tokens, needed.rows
+                ))),
+                state => Ok(state.clone()),
+            };
+        };
+
+        let cache = lock(arena);
+        let needed = Self::step_counts(config, true);
+        let laid = cache.step_counts();
+        let pages = match cache.state_table()?.is_some()
+            && (needed.tokens > laid.tokens || needed.rows > laid.rows)
+        {
+            true => Some(cache.shape_pages(needed, device)?),
+            false => None,
+        };
+        state(&cache, config, stream, pages)
     }
 
     /// Lends the runner the scratch pages `cache` keeps, for its paired forwards: each appended
@@ -153,15 +194,18 @@ impl StepRunner {
 
 /// What `cache` lends a runner of `config` of a model that keeps a recurrent state ([`State`]),
 /// its constants written on `stream` ([`constants`]); `None` for a model of no overwritten
-/// context.
+/// context. The token pages and scratch state pages are `pages`, step pages a shape holds of its
+/// own past the arena's, which the state then holds and addresses through their view, or the
+/// arena's for `None`.
 ///
 /// # Errors
 ///
-/// An arena of fewer token or scratch state pages than the config's buckets need.
+/// Step pages of fewer token or scratch state pages than the config's buckets need.
 fn state(
     cache: &KvCacheMemory,
     config: &StepConfig,
     stream: Option<&Stream>,
+    pages: Option<ShapePages>,
 ) -> Result<Option<State>> {
     let Some((table, aligns)) = cache.state_table()? else {
         return Ok(None);
@@ -173,20 +217,33 @@ fn state(
     let bytes: Vec<i64> = layout.fields.iter().map(|page| page.bytes as i64).collect();
     let tokens = match counts.tokens {
         0 => None,
-        count => Some(cache.token_pages(count).ok_or_else(|| {
-            Error::Invalid(format!(
-                "the arena keeps fewer token pages than a strided step of {count} tokens takes"
-            ))
-        })?),
+        count => {
+            let held = match &pages {
+                Some(pages) => pages.token_pages(count),
+                None => cache.token_pages(count),
+            };
+            Some(held.ok_or_else(|| {
+                Error::Invalid(format!(
+                    "the step pages keep fewer token pages than a strided step of {count} \
+                     tokens takes"
+                ))
+            })?)
+        }
     };
     let scratch = match counts.rows {
         0 => None,
-        rows => Some(cache.scratch_state(rows).ok_or_else(|| {
-            Error::Invalid(format!(
-                "the arena keeps fewer scratch state pages than a paired forward of {rows} rows \
-                 takes"
-            ))
-        })?),
+        rows => {
+            let held = match &pages {
+                Some(pages) => pages.scratch_state(rows),
+                None => cache.scratch_state(rows),
+            };
+            Some(held.ok_or_else(|| {
+                Error::Invalid(format!(
+                    "the step pages keep fewer scratch state pages than a paired forward of \
+                     {rows} rows takes"
+                ))
+            })?)
+        }
     };
 
     // The constants in one storage: the page bytes, then the token pages, then the scratch
@@ -217,14 +274,48 @@ fn state(
         None => None,
     };
     Ok(Some(State {
-        arena: cache.view(),
+        arena: pages
+            .as_ref()
+            .map_or_else(|| cache.view(), ShapePages::view),
         table,
         aligns,
         bytes,
         tokens,
         scratch,
         constants: storage,
+        pages,
     }))
+}
+
+impl State {
+    /// Whether the state's step pages hold what steps of `counts` step through: the token pages
+    /// of its largest strided step and the scratch state pages of its largest paired forward.
+    fn holds(&self, counts: crate::memory::pool::StepCounts) -> bool {
+        // `[fields, tokens]` and `[fields, rows]`: the counts are the second extent.
+        let tokens = self.tokens.as_ref().map_or(0, |tokens| tokens.dims()[1]);
+        let rows = self
+            .scratch
+            .as_ref()
+            .map_or(0, |(_, rows, _)| rows.dims()[1]);
+        counts.tokens as usize <= tokens && counts.rows as usize <= rows
+    }
+
+    /// The device bytes the state holds beside the arena's: its constants, and the step pages it
+    /// holds of its own.
+    pub(super) fn bytes(&self) -> u64 {
+        let constants: usize = [Some(&self.bytes), self.tokens.as_ref()]
+            .into_iter()
+            .flatten()
+            .chain(
+                self.scratch
+                    .iter()
+                    .flat_map(|(_, relative, absolute)| [relative, absolute]),
+            )
+            .map(|tensor| tensor.dims().iter().product::<usize>() * 8)
+            .sum();
+        let pages = self.pages.as_ref().map_or(0, ShapePages::bytes);
+        constants as u64 + pages
+    }
 }
 
 /// The hook that issues a batch's page work for a runner over `cache`

@@ -13,6 +13,10 @@ use super::{
     Backing, LoadedRank, Meeting, bind, capacities, layout, load_ranks, open_ranks, spawn,
 };
 use crate::memory::client::StorageClient;
+use crate::memory::pool::KvCacheMemory;
+use crate::runner::graphs::Graphs;
+use crate::runner::step::StepRunner;
+use std::sync::Arc;
 use testkit::LONG;
 use testkit::serving::{DEPLOYMENT, SLOTS, StorageServer, launch};
 
@@ -379,6 +383,86 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
         .collect();
     assert_eq!(past, own);
     next.close().unwrap();
+}
+
+/// The fixture's launch over the released Qwen3.6 checkpoint, whose headers its ranks load,
+/// proposing `drafts` draft tokens a verification: a model that keeps a recurrent state (its
+/// gated delta networks) and declares a drafter (`mtp_num_hidden_layers`).
+fn drafting(drafts: u32) -> EngineArgs {
+    let mut launch = launch();
+    launch.engine_config.model.model = testkit::assets::QWEN3_6_35B_A3B
+        .snapshot()
+        .to_string_lossy()
+        .into_owned();
+    launch.engine_config.speculative.num_draft_tokens = drafts;
+    launch
+}
+
+/// A rank's arena lays out the token pages of the strided steps of the drafts its epoch starts
+/// with, and none without. A kernel generation that starts speculating over an arena that laid
+/// out none (the draft cache laid out, as a model package that declares its drafter's context
+/// lays it out whatever the drafts) makes the shape of its drafts beside the serving one with
+/// token pages of its own: the shape's profile run steps through every verification bucket over
+/// them, and the shape counts at least the bytes an arena of its drafts lays out in the storage
+/// its room is made for. The serving arena is left as it was laid out.
+#[test]
+#[ignore = "reads the headers of a released Qwen3.6 checkpoint, which the repository does not hold"]
+fn a_shape_that_starts_speculating_steps_through_token_pages_of_its_own() {
+    use crate::runner::Runner as _;
+
+    let speculating = loaded(&drafting(3));
+    let serving = loaded(&drafting(0));
+    let rank = &speculating[0];
+    let text = rank.text().unwrap();
+
+    // The token pages the arena of three drafts laid out at its open, and the bytes one token
+    // takes of every layer field.
+    let laid = |cache: &std::sync::Mutex<KvCacheMemory>| {
+        let cache = service::lock(cache);
+        let per_token: u64 = cache.layout().fields.iter().map(|page| page.bytes).sum();
+        (cache.step_counts().tokens, per_token)
+    };
+    let (tokens, per_token) = laid(&text.cache);
+    assert!(tokens > 0 && per_token > 0);
+    // A verification step of three drafts continues each row from four tokens.
+    assert_eq!(tokens % 4, 0, "{tokens}");
+    assert_eq!(laid(&serving[0].text().unwrap().cache).0, 0);
+
+    // A serving runner without drafts over an arena of the same contexts that lays out no token
+    // pages, computing with the model of the drafts.
+    let config = serving[0].text().unwrap().config.clone();
+    let layout = Arc::clone(service::lock(&text.cache).layout());
+    let arena = KvCacheMemory::meta(rank.model_runner.cache_config(
+        layout,
+        (text.units, text.unit),
+        None,
+        StepRunner::step_counts(&config, true),
+    ))
+    .unwrap();
+    let arena = Arc::new(std::sync::Mutex::new(arena));
+    assert_eq!(laid(&arena).0, 0);
+    let inputs = StepRunner::input_bytes(&config, text.model.as_ref()).unwrap();
+    let graphs = Graphs::meta(Arc::clone(&rank.kernels), inputs);
+    let runner =
+        StepRunner::over_cache(Arc::clone(&text.model), config, graphs, None, &arena).unwrap();
+
+    // The shape of three drafts, measured beside it.
+    let config = drafting(3).engine_config;
+    let options = crate::process::shapes::runner_options(&config, &config.graph_options()).unwrap();
+    let measure = runner
+        .measure(&options, None, &rank.kernels)
+        .unwrap()
+        .unwrap();
+    let instance = &*measure.instance;
+    instance.graphs().profile_run(instance).unwrap();
+
+    assert!(
+        measure.storage >= u64::from(tokens) * per_token,
+        "the shape's storage of {} bytes holds no token pages of {tokens} tokens of {per_token} \
+         bytes",
+        measure.storage
+    );
+    assert_eq!(laid(&arena).0, 0);
 }
 
 mod host;

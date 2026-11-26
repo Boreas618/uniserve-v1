@@ -224,6 +224,14 @@ impl Storage {
         Ok(lock(self.segments()?).create(index)?)
     }
 
+    /// Creates `bytes` of storage of this process alone at the start of segment `index`, whose
+    /// reserved length holds them (`SegmentedMapping::create_within`): addresses a segmented
+    /// storage reserves past its retained parts, which its owner maps only while it needs them.
+    /// Released by [`Storage::release_segments`], as a retained segment is.
+    pub(crate) fn create_within(&self, index: usize, bytes: usize) -> Result<()> {
+        Ok(lock(self.segments()?).create_within(index, bytes)?)
+    }
+
     /// Maps each segment of `imports`, an `(index, descriptor)` of storage another process created
     /// and the Storage Server retains, under one entry of the device's context and with one access
     /// grant per run of segments that lie back to back (`SegmentedMapping::import_many`).

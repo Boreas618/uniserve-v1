@@ -14,6 +14,22 @@
 //! back ([`Arena::detach_release`]) and created again at their addresses ([`Arena::prepare_restore`]).
 //! The step pages are one more part, keyed by the rank's own epoch: no other epoch maps them. An
 //! arena that does not split is one exclusive storage of both.
+//!
+//! ## Spare segments
+//!
+//! A runner's step pages are laid out for the shape it opened with. A kernel generation may give
+//! the runner a shape that steps through more of them: one that starts speculating, or
+//! speculates over more drafts, keeps the recurrent state after more tokens of a step. Such a
+//! shape's step pages must lie in the same range of addresses as the pages its kernels address
+//! beside them. So a split arena of a model that keeps a recurrent state also reserves
+//! [`SPARES`] spare segments after its parts, each the size of its device's memory. They are
+//! addresses only: no storage backs them, and no quota counts them. While a shape needs step
+//! pages past the arena's, it holds a [`Spare`]: storage of this process alone mapped at the
+//! start of a free spare segment, of the bytes the shape's pages take. The storage is freed when
+//! the last holder drops it, once nothing addresses it. Nothing retains a spare at the Storage
+//! Server, and no other epoch maps one. An epoch that opens with the wider shape lays its step
+//! pages out for it at its open. There are two spare segments so that the serving shape's pages
+//! and those of the shape a generation prepares beside it can coexist.
 
 use std::sync::Arc;
 
@@ -31,6 +47,11 @@ use crate::memory::lend;
 /// The name the arena's storage is retained under at the Storage Server, within the rank's scope.
 pub(crate) const ARENA: &str = "arena";
 
+/// The spare segments a split arena of a model that keeps a recurrent state reserves (module
+/// documentation, "Spare segments"): one for the serving shape's step pages and one for the
+/// pages of the shape a generation prepares beside it.
+pub(crate) const SPARES: usize = 2;
+
 /// The segments of a split arena and which of them are mapped.
 struct Segments {
     /// The region's segments in unit order.
@@ -39,6 +60,9 @@ struct Segments {
     released_from: u32,
     /// The parts of the storage in address order: one per segment, then the step pages' part.
     parts: Vec<SegmentPart>,
+    /// The reserved length of each spare segment, which lie after the parts in address order
+    /// (module documentation, "Spare segments"); empty for an arena that reserves none.
+    spares: Vec<usize>,
 }
 
 impl Segments {
@@ -100,14 +124,16 @@ impl Arena {
     /// `device` from `owner`, addressed by `device` and each of `peers`, the region's memory in
     /// `parts` segments when the arena splits, and zeroes what was created for this rank on
     /// `stream`, which is synchronized before returning. An arena that exists keeps its bytes:
-    /// another epoch that names the region serves the pages it published from them.
+    /// another epoch that names the region serves the pages it published from them. A split
+    /// arena whose step pages may grow (`spares`, a model that keeps a recurrent state) reserves
+    /// its spare segments (module documentation, "Spare segments").
     ///
     /// # Errors
     ///
     /// Segments that do not hold `units` units, the segments given back not being the last ones,
     /// or a storage `owner` refuses.
     pub(crate) fn open(
-        (units, unit_bytes, step_bytes): (u32, u64, u64),
+        (units, unit_bytes, step_bytes, spares): (u32, u64, u64, bool),
         parts: Option<&[PlaneSegment]>,
         (device, peers, epoch): (DeviceId, &[DeviceId], u64),
         owner: &dyn ExclusiveStorage,
@@ -156,9 +182,20 @@ impl Arena {
                         "the arena's segments do not hold its units".into(),
                     ));
                 }
+                // Each spare segment can hold step pages of any size the device's memory holds.
+                let spare = match spares {
+                    true => {
+                        let granularity = platform::PhysicalAllocation::granularity(device)?;
+                        let total = usize::try_from(device.total_memory()?).map_err(|_| {
+                            Error::Invalid("the device holds more memory than is addressed".into())
+                        })?;
+                        total.next_multiple_of(granularity)
+                    }
+                    false => 0,
+                };
                 split(
                     (parts, unit_bytes, step_bytes, epoch),
-                    (device, &peers),
+                    (device, &peers, spare),
                     owner,
                 )?
             }
@@ -294,6 +331,102 @@ impl Arena {
         }
     }
 
+    /// The arena's view up to byte `end`, past [`Self::bytes`] when it reaches step pages in a
+    /// spare segment ([`Spare`]): what the forwards of a shape whose step pages lie there address
+    /// every page through.
+    pub(crate) fn view_through(&self, end: u64) -> View {
+        View {
+            bytes: end.max(self.bytes()),
+            ..self.view()
+        }
+    }
+
+    /// The bytes of storage [`Self::spare`] maps for `bytes` of step pages: whole multiples of
+    /// the device's allocation granularity, or `bytes` for an arena of no device.
+    ///
+    /// # Errors
+    ///
+    /// The driver's refusal to state the granularity.
+    pub(crate) fn spare_bytes(&self, bytes: u64) -> Result<u64> {
+        match &self.device {
+            Some(device) => {
+                let granularity = platform::PhysicalAllocation::granularity(device.device)?;
+                Ok(bytes.next_multiple_of(granularity as u64))
+            }
+            None => Ok(bytes),
+        }
+    }
+
+    /// Maps `bytes` of storage of this process at the start of a free spare segment (module
+    /// documentation, "Spare segments"), for the step pages of a shape past the arena's own,
+    /// and returns it: the storage is unmapped and freed when the value drops. Unless `map`, or
+    /// on an arena of no device, it maps nothing and states where such pages would lie past the
+    /// arena's view: what a shape measured over meta tensors addresses, which reads no byte.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] for an arena that reserved no spare segment or whose spare
+    /// segments are held, or for more bytes than a spare segment reserves; the driver's
+    /// refusal of the storage, such as a device out of memory.
+    pub(crate) fn spare(&self, bytes: u64, map: bool) -> Result<Spare> {
+        let bytes = self.spare_bytes(bytes)?;
+        let device = match &self.device {
+            Some(device) if map => device,
+            _ => {
+                return Ok(Spare {
+                    storage: None,
+                    index: 0,
+                    offset: self.bytes().next_multiple_of(super::layout::MAX_ALIGN),
+                    bytes,
+                });
+            }
+        };
+        let segments = device
+            .segments
+            .as_ref()
+            .filter(|segments| !segments.spares.is_empty())
+            .ok_or_else(|| {
+                Error::Unsupported(
+                    "the arena reserved no addresses for step pages past its own".into(),
+                )
+            })?;
+
+        // The spares lie after the parts, back to back.
+        let mut offset: u64 = segments.parts.iter().map(|part| part.length as u64).sum();
+        for (spare, &length) in segments.spares.iter().enumerate() {
+            let index = segments.parts.len() + spare;
+            if device.storage.segment_mapped(index)? {
+                offset += length as u64;
+                continue;
+            }
+            if bytes > length as u64 {
+                return Err(Error::Unsupported(format!(
+                    "step pages of {bytes} bytes past the arena's, more than the {length} its \
+                     spare segment reserves"
+                )));
+            }
+            let length = usize::try_from(bytes)
+                .map_err(|_| Error::Invalid("step pages larger than memory".into()))?;
+            device.storage.create_within(index, length)?;
+            tracing::info!(
+                device = device.device.0,
+                spare,
+                bytes,
+                "mapped step pages past the arena's in a spare segment"
+            );
+            return Ok(Spare {
+                storage: Some(Arc::clone(&device.storage)),
+                index,
+                offset,
+                bytes,
+            });
+        }
+        Err(Error::Unsupported(format!(
+            "the arena's {} spare segments hold the step pages of other shapes",
+            segments.spares.len()
+        )))
+    }
+
     /// Marks the segments from `first` on as given back and returns the unmap and Storage-Server
     /// release work, for the caller to run off the worker thread and outside the cache's lock.
     pub(crate) fn detach_release(&mut self, first: u32) -> Result<Option<SplitRelease>> {
@@ -424,6 +557,8 @@ impl SplitRelease {
             device: self.device,
             parts: &self.parts,
             access: &self.peers,
+            // Releasing or restoring retained parts reserves no addresses.
+            spares: &[],
         };
         owner.release_segments(&config, &self.storage, &self.indices)?;
 
@@ -466,6 +601,8 @@ impl SplitRestore {
             device: self.device,
             parts: &self.parts,
             access: &self.peers,
+            // Releasing or restoring retained parts reserves no addresses.
+            spares: &[],
         };
         owner.restore_segments(&config, &self.storage, &self.indices)?;
 
@@ -495,6 +632,60 @@ impl SplitRestore {
             "created the arena's segments again"
         );
         Ok(())
+    }
+}
+
+/// Step pages of a shape past the arena's own: storage of this process mapped at the start of
+/// a spare segment ([`Arena::spare`]), from byte `offset` of the arena. Dropping it unmaps and
+/// frees the storage, so its holders keep it until nothing addresses it: until every graph
+/// captured over it is released and the device passed its last replay.
+pub(crate) struct Spare {
+    /// The arena's storage, which the spare is a segment of; `None` for an arena of no device.
+    storage: Option<Arc<Storage>>,
+    /// The spare segment's index in the storage.
+    index: usize,
+    /// The byte of the arena the storage starts at.
+    offset: u64,
+    /// The bytes mapped there.
+    bytes: u64,
+}
+
+impl Spare {
+    /// The byte of the arena the spare's storage starts at.
+    pub(crate) fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// The bytes of storage mapped there.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl Drop for Spare {
+    fn drop(&mut self) {
+        let Some(storage) = &self.storage else {
+            return;
+        };
+        match storage.release_segments(&[self.index]) {
+            Ok(()) => tracing::info!(
+                bytes = self.bytes,
+                "released step pages past the arena's from a spare segment"
+            ),
+            // The addresses stay reserved, so the storage is freed with the arena's at the
+            // latest; the segment is not handed out while it is mapped.
+            Err(error) => tracing::error!(%error, "a spare segment's step pages were not released"),
+        }
+    }
+}
+
+impl std::fmt::Debug for Spare {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Spare")
+            .field("offset", &self.offset)
+            .field("bytes", &self.bytes)
+            .finish()
     }
 }
 
@@ -606,14 +797,15 @@ type Split = (
 );
 
 /// Takes the arena of `parts` segments of units of `unit_bytes` and `step_bytes` of step pages,
-/// keyed by `epoch`, the rank's own, on `device`, which `peers` address, from `owner`.
+/// keyed by `epoch`, the rank's own, on `device`, which `peers` address, from `owner`, with
+/// [`SPARES`] spare segments of `spare` bytes after them (none for zero).
 ///
 /// # Errors
 ///
 /// When `owner` refuses the storage, or the segments given back are not the last ones.
 fn split(
     (parts, unit_bytes, step_bytes, epoch): (&[PlaneSegment], u64, u64, u64),
-    (device, peers): (DeviceId, &[DeviceId]),
+    (device, peers, spare): (DeviceId, &[DeviceId], usize),
     owner: &dyn ExclusiveStorage,
 ) -> Result<Split> {
     let count = parts.len();
@@ -640,11 +832,16 @@ fn split(
         });
     }
 
+    let spares = match spare {
+        0 => Vec::new(),
+        length => vec![length; SPARES],
+    };
     let config = SegmentedConfig {
         name: ARENA,
         device,
         parts: &segment_parts,
         access: peers,
+        spares: &spares,
     };
     let (storage, made) = owner.segmented(&config)?;
 
@@ -703,6 +900,7 @@ fn split(
         segments: parts.iter().map(|part| part.segment).collect(),
         released_from,
         parts: segment_parts,
+        spares,
     };
     Ok((storage, Some(segments), runs, created))
 }

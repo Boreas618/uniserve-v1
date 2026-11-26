@@ -83,12 +83,20 @@ pub struct SegmentedConfig<'a> {
     pub parts: &'a [SegmentPart],
     /// Other local devices that address the storage.
     pub access: &'a [DeviceId],
+    /// The lengths of the spare segments reserved after the parts, in address order: addresses
+    /// no part holds, which the owner maps storage of its own process into while it needs it
+    /// (`Storage::create_within`). Nothing retains or keys them, and no other process maps them.
+    pub spares: &'a [usize],
 }
 
 impl SegmentedConfig<'_> {
-    /// Each part's length, in address order.
+    /// Each segment's length, in address order: the parts', then the spares'.
     pub(crate) fn lengths(&self) -> Vec<usize> {
-        self.parts.iter().map(|part| part.length).collect()
+        self.parts
+            .iter()
+            .map(|part| part.length)
+            .chain(self.spares.iter().copied())
+            .collect()
     }
 }
 

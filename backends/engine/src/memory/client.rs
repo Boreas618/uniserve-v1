@@ -1719,6 +1719,7 @@ mod tests {
             device: DeviceId(0),
             parts: &key_parts,
             access: &[],
+            spares: &[],
         };
         let mut state = lock(&relaunch.state);
         let (got, _descriptors) = relaunch
@@ -1838,6 +1839,7 @@ mod tests {
             device: DeviceId(0),
             parts: &key_parts,
             access: &[],
+            spares: &[],
         };
         let mut state = lock(&relaunch.state);
         let (got, _descriptors) = relaunch
