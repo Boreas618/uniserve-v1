@@ -1267,7 +1267,8 @@ LEMMA StepReserve ==
   <1>18b. FillI(r)'
     <2> SUFFICES ASSUME r \notin NoWrite,
                         NEW c \in Appended, NEW i \in Indices, tab'[r][c][i] = Own
-                 PROVE  i * B > n[r]
+                 PROVE  \/ i * B > n[r]
+                        \/ BlockKey(ver, c, Salt[r], rec[r], i) \in pubs
       BY <1>1 DEF FillI
     <2>1. CASE tab'[r][c][i] = tab[r][c][i]
       BY <1>RR, <2>1 DEF RunI, FillI

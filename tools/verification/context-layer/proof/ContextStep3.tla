@@ -31,11 +31,13 @@ LEMMA ReleasedRInv ==
 LEMMA RefOfCell == \A y \in Cell : IsRef(y) => y = Ref(KeyOf(y))
   BY DEF Cell, Ref, IsRef, KeyOf, None, Own
 
-(* RunI reads a request's own variables and the version alone.             *)
+(* RunI reads a request's own variables, the version and the published    *)
+(* keys alone.                                                             *)
 LEMMA RunIFrame ==
   ASSUME NEW x \in Requests, RunI(x),
          rec'[x] = rec[x], n'[x] = n[x], tab'[x] = tab[x], live'[x] = live[x],
-         pval'[x] = pval[x], lval'[x] = lval[x], steps'[x] = steps[x], ver' = ver
+         pval'[x] = pval[x], lval'[x] = lval[x], steps'[x] = steps[x], ver' = ver,
+         pubs \subseteq pubs'
   PROVE  RunI(x)'
   <1>1. Upper(x)' = Upper(x) /\ \A c \in Contexts : UpperC(x, c)' = UpperC(x, c)
     BY DEF Upper, UpperC
@@ -63,11 +65,13 @@ LEMMA RunIFrame ==
   <1> QED
     BY <1>5, <1>6, <1>7, <1>8, <1>9, <1>10 DEF RunI
 
-(* A step that changes no request's variables, nor the version, and whose  *)
-(* next catalogue knows every key a request holds, keeps every RInv.       *)
+(* A step that changes no request's variables, nor the version, drops no  *)
+(* published key, and whose next catalogue knows every key a request      *)
+(* holds, keeps every RInv.                                                *)
 LEMMA AllFrame ==
   ASSUME IndInv,
          UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver>>,
+         pubs \subseteq pubs',
          \A x \in Requests, c \in Contexts, k \in Indices :
              IsRef(tab[x][c][k]) => Known(shared', grp[x], KeyOf(tab[x][c][k]))
   PROVE  \A x \in Requests : RInv(x)'
@@ -982,11 +986,13 @@ LEMMA TrimStep ==
         BY <2>2, <3>1, <3>2, <3>4
     <2> QED
       BY <1>4, <2>1, <2>2, <2>3
-  (* Trimming only clears cells, at an unchanged committed position. *)
+  (* Trimming only clears cells, at an unchanged committed position and    *)
+  (* record.                                                               *)
   <1>23a. FillI(r)'
     <2> SUFFICES ASSUME r \notin NoWrite,
                         NEW c \in Appended, NEW k \in Indices, t[c][k] = Own
-                 PROVE  k * B > n[r]
+                 PROVE  \/ k * B > n[r]
+                        \/ BlockKey(ver, c, Salt[r], rec[r], k) \in pubs
       BY <1>8 DEF FillI
     <2>1. c \in Contexts
       BY DEF Appended
@@ -1252,7 +1258,7 @@ LEMMA FaultKept ==
          Ran(r) = {} \/ Overwritten = {},
          phase'[r] = "running", n'[r] = n[r], steps'[r] = <<>>, rec'[r] = rec[r],
          grp'[r] = grp[r], live'[r] = live[r], lval'[r] = lval[r], ver' = ver,
-         shared' = shared, FaultTabOK(r), FaultPvalOK(r)
+         pubs' = pubs, shared' = shared, FaultTabOK(r), FaultPvalOK(r)
   PROVE  RInv(r)'
   <1>0. TypeInv /\ ReqInv /\ StepInv
     BY DEF IndInv
@@ -1435,11 +1441,13 @@ LEMMA FaultKept ==
       BY <1>1, <2>2 DEF Appended
     <2> QED
       BY <1>T, <2>1, <2>2, <2>3
-  (* A lost step only clears cells, at an unchanged committed position. *)
+  (* A lost step only clears cells, at an unchanged committed position and *)
+  (* record.                                                                *)
   <1>17. FillI(r)'
     <2> SUFFICES ASSUME r \notin NoWrite,
                         NEW c \in Appended, NEW k \in Indices, tab'[r][c][k] = Own
-                 PROVE  k * B > n[r]
+                 PROVE  \/ k * B > n[r]
+                        \/ BlockKey(ver, c, Salt[r], rec[r], k) \in pubs
       BY DEF FillI
     <2>1. c \in Contexts /\ tab[r][c][k] = Own
       <3>1. c \in Contexts

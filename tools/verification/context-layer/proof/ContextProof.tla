@@ -1947,7 +1947,9 @@ THEOREM InvSafe == IndInv => Safety /\ TypeOK
 (* The invariant per request. IndInv is TypeInv, CatalogInv, and RInv of   *)
 (* every request; RInv(r) reads only r's variables, ver, and whether the   *)
 (* catalogue knows the keys r holds. A step that changes one request keeps *)
-(* every other request's RInv by RInvFrame.                                *)
+(* every other request's RInv by RInvFrame. A private block of r within   *)
+(* its committed positions names a key some commit published, so RInv(r)   *)
+(* reads the history pubs too, which only grows.                          *)
 
 (* Every shared block r holds is named under r's isolation key (C15).      *)
 SaltI(r) ==
@@ -2112,12 +2114,13 @@ LEMMA FoundKnown == \A g, key : Found(g, key) <=> Known(shared, g, key)
   BY DEF Found, Lookup, Known
 
 (* A request whose variables a step leaves alone, under the same version   *)
-(* and with the next catalogue knowing the keys it holds, keeps RInv.      *)
+(* and published keys that only grow, and with the next catalogue knowing  *)
+(* the keys it holds, keeps RInv.                                          *)
 LEMMA RInvFrame ==
   ASSUME NEW x \in Requests, RInv(x),
          phase'[x] = phase[x], rec'[x] = rec[x], n'[x] = n[x], grp'[x] = grp[x],
          tab'[x] = tab[x], live'[x] = live[x], pval'[x] = pval[x], lval'[x] = lval[x],
-         steps'[x] = steps[x], ver' = ver,
+         steps'[x] = steps[x], ver' = ver, pubs \subseteq pubs',
          \A c \in Contexts, k \in Indices :
              IsRef(tab[x][c][k]) => Known(shared', grp[x], KeyOf(tab[x][c][k]))
   PROVE  RInv(x)'
@@ -2169,15 +2172,15 @@ LEMMA RInvFrame ==
     BY <1>5, <1>6, <1>7 DEF RInv
 
 (* A step that changes the variables of request r alone, under the same    *)
-(* version and a catalogue that only grows, keeps every other request's    *)
-(* RInv.                                                                   *)
+(* version and a catalogue and published keys that only grow, keeps every  *)
+(* other request's RInv.                                                   *)
 LEMMA OthersFrame ==
   ASSUME IndInv, NEW r \in Requests,
          \A x \in Requests \ {r} :
              /\ phase'[x] = phase[x] /\ rec'[x] = rec[x] /\ n'[x] = n[x] /\ grp'[x] = grp[x]
              /\ tab'[x] = tab[x] /\ live'[x] = live[x] /\ pval'[x] = pval[x]
              /\ lval'[x] = lval[x] /\ steps'[x] = steps[x],
-         ver' = ver, shared \subseteq shared'
+         ver' = ver, shared \subseteq shared', pubs \subseteq pubs'
   PROVE  \A x \in Requests \ {r} : RInv(x)'
   <1> SUFFICES ASSUME NEW x \in Requests \ {r} PROVE RInv(x)'
     OBVIOUS
