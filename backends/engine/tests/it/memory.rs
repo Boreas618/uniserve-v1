@@ -631,6 +631,83 @@ fn two_epochs_of_one_region_address_the_same_pages() {
     let _ = flag;
 }
 
+/// The tables' write resets the written flag of exactly the pages the buffer pool placed, a run of
+/// side-by-side pages and a page apart alike, and leaves every other page's flag as it was.
+#[test]
+#[ignore = "requires a GPU"]
+fn a_tables_write_resets_the_flags_of_the_placed_pages_alone() {
+    use engine::memory::context::{AttentionPlanes, ContextLayout, StateField};
+
+    let device = DeviceId(0);
+    let stream = platform::Stream::new(device).unwrap();
+    let server = StorageServer::with_transfer_server(crate::helper());
+    let (_head, client) = rank(&server);
+
+    // An appended context of two layers of two heads of 256 BF16 elements in blocks of 64
+    // positions: a 128 KiB page a layer, aligned at its size.
+    let field = |name: &str| StateField {
+        name: name.to_owned(),
+        dtype: DType::BF16,
+        dims: vec![2, 256],
+    };
+    let planes = AttentionPlanes {
+        layers: 2,
+        kv_heads: 2,
+        head_dim: 256,
+        index_keys: None,
+    };
+    let keys =
+        ContextLayout::appended_planes("kv", (0, 0), planes, vec![field("keys"), field("values")]);
+    let layout = Arc::new(CacheLayout::new(&[keys], 64, DType::BF16).unwrap());
+    let granularity = platform::DeviceAllocation::granularity(device).unwrap() as u64;
+    let units = 8;
+    let config = KvCacheConfig {
+        layout: Arc::clone(&layout),
+        units,
+        unit_bytes: granularity,
+        slots: 2,
+        width: 4,
+        segments: segments::own(EPOCH, units, granularity, granularity),
+        workspace_bytes: 1 << 20,
+        step: Default::default(),
+    };
+    let mut cache = KvCacheMemory::open(config, (device, &[], EPOCH), &*client, &stream).unwrap();
+
+    // Every one of the first eight pages' flags is set, as pages a batch wrote.
+    const PAGES: usize = 8;
+    let blocks = cache.blocks(0).unwrap();
+    let (_, written, _) = blocks.field(0, "values").unwrap();
+    let flags = engine_address(&written);
+    write_device(flags, &[1; PAGES], &stream);
+
+    // A block's page for each of its two layers: pages 1 and 2 placed side by side for slot 1's
+    // first block, then pages 3 and 6 for its second, one beside the run and one apart.
+    let align = layout.appended().next().unwrap().1.align;
+    let page = |index: u64| storage::runtime::Page {
+        arena: 0,
+        offset: index * align,
+        bytes: align,
+    };
+    let placed = |position: u32, pages: &[u64]| Change {
+        slot: 1,
+        class: 0,
+        position,
+        pages: Some(pages.iter().map(|&index| page(index)).collect()),
+        reset: true,
+        writable: true,
+    };
+    cache
+        .apply(&[placed(0, &[1, 2]), placed(1, &[3, 6])], Some(&stream))
+        .unwrap();
+    stream.synchronize().unwrap();
+
+    assert_eq!(
+        read_device(flags, PAGES, &stream),
+        [1, 0, 0, 0, 1, 1, 0, 1],
+        "the placed pages' flags are reset and the others kept"
+    );
+}
+
 /// The device address of `tensor`'s first element.
 fn engine_address(tensor: &Tensor) -> u64 {
     ops::operand(tensor).unwrap().ptr.address()
