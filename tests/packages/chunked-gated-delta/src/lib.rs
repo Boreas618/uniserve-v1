@@ -8,17 +8,20 @@
 //! the package's parameter, which the deployment states in its `register` call; the context's
 //! checkpoints fall at chunk ends, so it divides the context's block of positions.
 
-use layers::ops::{GatedDeltaRule, GatedDeltaRuleArgs, MATRICES, TensorExt, axes};
 use evoserve::compute::{self, Arg, Constant, Grid, Source, Value};
 use evoserve::context;
 use evoserve::kernel::Kernel;
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, register};
+use layers::ops::{GatedDeltaRule, GatedDeltaRuleArgs, MATRICES, TensorExt, axes};
 
 /// The kernel's source: the Triton function `_chunked_gated_delta_kernel` of the module
 /// `chunked_gated_delta`.
 const SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!("chunked_gated_delta.py", "chunked_gated_delta.py")],
+    files: &[evoserve::kernel_file!(
+        "chunked_gated_delta.py",
+        "chunked_gated_delta.py"
+    )],
     module: "chunked_gated_delta",
     kernel: "_chunked_gated_delta_kernel",
 };

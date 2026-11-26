@@ -110,7 +110,13 @@ impl GatedAttention {
 
         Ok(Self {
             qkv_gate,
-            output: RowLinear::new(weights.at("o_proj"), quantization, full_query, hidden, tensor)?,
+            output: RowLinear::new(
+                weights.at("o_proj"),
+                quantization,
+                full_query,
+                hidden,
+                tensor,
+            )?,
             query_norm: RmsNorm::centred(weights.at("q_norm"), heads.head_dim, eps)?,
             key_norm: RmsNorm::centred(weights.at("k_norm"), heads.head_dim, eps)?,
             heads,

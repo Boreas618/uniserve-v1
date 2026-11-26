@@ -11,9 +11,9 @@ use vstd::string::StringSliceAdditionalSpecFns;
 #[cfg(verus_keep_ghost)]
 use vstd::utf8::encode_utf8;
 
-use crate::collections::{TableKey, mix64};
 #[cfg(verus_keep_ghost)]
 use crate::collections::spec_mix64;
+use crate::collections::{TableKey, mix64};
 use crate::key::Key;
 
 verus! {
@@ -5561,7 +5561,7 @@ impl Request {
                     None => None,
                     Some(bytes) => Some(
                         String::from_utf8(bytes)
-.map_err(|_| WireError("a text is not UTF-8".into()))?,
+                            .map_err(|_| WireError("a text is not UTF-8".into()))?,
                     ),
                 };
                 Self::Import {
@@ -5584,8 +5584,14 @@ impl Request {
 
 #[cfg(not(verus_keep_ghost))]
 #[allow(dead_code)]
-#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
-#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(rename = "Versions"))]
+#[cfg_attr(
+    all(not(verus_keep_ghost), feature = "serde"),
+    derive(serde::Deserialize)
+)]
+#[cfg_attr(
+    all(not(verus_keep_ghost), feature = "serde"),
+    serde(rename = "Versions")
+)]
 struct VersionsWire {
     oldest: u32,
     newest: u32,
@@ -5688,7 +5694,10 @@ mod tests {
             Request::Grow {
                 group: GroupId(1),
                 stamp: 9,
-                items: vec![(OwnerId(4), vec![(0, 8192), (1, 8192)]), (OwnerId(5), vec![(0, 64)])],
+                items: vec![
+                    (OwnerId(4), vec![(0, 8192), (1, 8192)]),
+                    (OwnerId(5), vec![(0, 64)]),
+                ],
             },
             Request::Answer {
                 question: 11,
@@ -5727,7 +5736,13 @@ mod tests {
             Completion::Ask {
                 question: 11,
                 migrate: false,
-                demands: vec![demand, Demand { copy_of: None, ..demand }],
+                demands: vec![
+                    demand,
+                    Demand {
+                        copy_of: None,
+                        ..demand
+                    },
+                ],
                 held: Some(vec![page]),
             },
             Completion::Ask {
@@ -5757,7 +5772,10 @@ mod tests {
         for completion in completions {
             let mut buf = Vec::new();
             completion.encode(RequestId(0), &mut buf);
-            assert_eq!(Completion::decode(&buf).unwrap(), (RequestId(0), completion));
+            assert_eq!(
+                Completion::decode(&buf).unwrap(),
+                (RequestId(0), completion)
+            );
         }
     }
 }

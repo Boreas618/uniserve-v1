@@ -6,11 +6,11 @@
 //! the shared [`evoserve_core::harness`].
 
 pub(crate) mod serde_image {
+    use evoserve_core::buffer_pool::image::PoolImage;
+    use evoserve_core::buffer_pool::{BufferPool, Output};
     use serde::de::Error as _;
     use serde::ser::Error as _;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use evoserve_core::buffer_pool::image::PoolImage;
-    use evoserve_core::buffer_pool::{BufferPool, Output};
 
     /// Borrowed wrapper serializing a [`BufferPool`] via its [`PoolImage`].
     pub(crate) struct PoolRef<'a>(pub(crate) &'a BufferPool);
@@ -54,14 +54,14 @@ pub(crate) mod serde_image {
             .map(|PoolOwned(pool, outstanding)| (pool, outstanding))
     }
 }
-pub(crate) mod outstanding;
-pub mod trace;
 #[cfg(feature = "verification")]
 pub mod enumeration;
+pub(crate) mod outstanding;
 #[cfg(feature = "verification")]
 pub mod plane;
 #[cfg(feature = "verification")]
 pub mod replay;
+pub mod trace;
 
 use std::time::Duration;
 
@@ -140,7 +140,14 @@ mod image_tests {
                     context: Some(Context::Appended { positions: 1 }),
                     pages: vec![(64, 64)],
                 },
-                Class { units: 0, host: Some((4, 0)), tensors: [2; 32], encoding: [0; 32], context: None, pages: Vec::new() },
+                Class {
+                    units: 0,
+                    host: Some((4, 0)),
+                    tensors: [2; 32],
+                    encoding: [0; 32],
+                    context: None,
+                    pages: Vec::new(),
+                },
             ],
             trajectory: 1,
             groups: vec![group(0, "g0", 1), group(1, "g1", 2)],
@@ -148,7 +155,10 @@ mod image_tests {
         };
         let mut pool = BufferPool::new((1_000, 1_000));
         Machine::take(&mut pool, Input::Admit { client: 1, open });
-        assert!(matches!(Machine::next(&mut pool), Some(Output::Admitted(Ok(_)))));
+        assert!(matches!(
+            Machine::next(&mut pool),
+            Some(Output::Admitted(Ok(_)))
+        ));
         pool
     }
 
@@ -170,18 +180,52 @@ mod image_tests {
     fn buffer_pool_image_roundtrips_crossing_import_and_an_open_question_via_rmp_serde() {
         let mut pool = roundtrip_pool();
         let q = (1, 0);
-        pool.take(q, RequestId(1), Request::Attach { owner: OwnerId(1), group: GroupId(0) });
-        pool.take(q, RequestId(2), Request::Grow { group: GroupId(0), stamp: 1, items: vec![(OwnerId(1), vec![(0, 1)])] });
+        pool.take(
+            q,
+            RequestId(1),
+            Request::Attach {
+                owner: OwnerId(1),
+                group: GroupId(0),
+            },
+        );
+        pool.take(
+            q,
+            RequestId(2),
+            Request::Grow {
+                group: GroupId(0),
+                stamp: 1,
+                items: vec![(OwnerId(1), vec![(0, 1)])],
+            },
+        );
         answer(&mut pool, vec![Some(0)]);
-        pool.take(q, RequestId(3), Request::Lend { owner: OwnerId(1), lease: 1_000, after: Vec::new() });
-        pool.take(q, RequestId(4), Request::Attach { owner: OwnerId(2), group: GroupId(1) });
+        pool.take(
+            q,
+            RequestId(3),
+            Request::Lend {
+                owner: OwnerId(1),
+                lease: 1_000,
+                after: Vec::new(),
+            },
+        );
+        pool.take(
+            q,
+            RequestId(4),
+            Request::Attach {
+                owner: OwnerId(2),
+                group: GroupId(1),
+            },
+        );
         pool.take(
             q,
             RequestId(5),
             Request::Import {
                 owner: OwnerId(2),
                 tables: vec![(0, 0, 1)],
-                lender: Lender { endpoint: None, session: 1, owner: OwnerId(1) },
+                lender: Lender {
+                    endpoint: None,
+                    session: 1,
+                    owner: OwnerId(1),
+                },
                 push: false,
                 transport: TransportCode(0),
                 trace: 0,
@@ -194,8 +238,23 @@ mod image_tests {
 
         // A third owner's page is asked and the question left open, its token taken by the
         // backend as the image is made.
-        pool.take(q, RequestId(6), Request::Attach { owner: OwnerId(3), group: GroupId(0) });
-        pool.take(q, RequestId(7), Request::Grow { group: GroupId(0), stamp: 1, items: vec![(OwnerId(3), vec![(0, 1)])] });
+        pool.take(
+            q,
+            RequestId(6),
+            Request::Attach {
+                owner: OwnerId(3),
+                group: GroupId(0),
+            },
+        );
+        pool.take(
+            q,
+            RequestId(7),
+            Request::Grow {
+                group: GroupId(0),
+                stamp: 1,
+                items: vec![(OwnerId(3), vec![(0, 1)])],
+            },
+        );
         let Some(Output::Allocate(open)) = pool.next_asked() else {
             panic!("the pool asked no allocate");
         };
@@ -207,14 +266,24 @@ mod image_tests {
         let [Output::Allocate(resumed)] = &outstanding[..] else {
             panic!("the resumed pool holds {outstanding:?}");
         };
-        assert_eq!((resumed.id(), resumed.demands()), (open.id(), open.demands()));
+        assert_eq!(
+            (resumed.id(), resumed.demands()),
+            (open.id(), open.demands())
+        );
         let Some(Output::Allocate(resumed)) = outstanding.into_iter().next() else {
             unreachable!();
         };
         Machine::take(&mut restored, resumed.answer(vec![Some(128)]));
         assert!(matches!(
             restored.next_completion(),
-            Some((_, RequestId(7), Completion::Place { owner: OwnerId(3), .. }))
+            Some((
+                _,
+                RequestId(7),
+                Completion::Place {
+                    owner: OwnerId(3),
+                    ..
+                }
+            ))
         ));
         restored.check().unwrap();
 
@@ -232,8 +301,23 @@ mod image_tests {
     fn an_image_waits_for_the_allocators_questions_to_be_taken() {
         let mut pool = roundtrip_pool();
         let q = (1, 0);
-        pool.take(q, RequestId(1), Request::Attach { owner: OwnerId(1), group: GroupId(0) });
-        pool.take(q, RequestId(2), Request::Grow { group: GroupId(0), stamp: 1, items: vec![(OwnerId(1), vec![(0, 1)])] });
+        pool.take(
+            q,
+            RequestId(1),
+            Request::Attach {
+                owner: OwnerId(1),
+                group: GroupId(0),
+            },
+        );
+        pool.take(
+            q,
+            RequestId(2),
+            Request::Grow {
+                group: GroupId(0),
+                stamp: 1,
+                items: vec![(OwnerId(1), vec![(0, 1)])],
+            },
+        );
         assert!(serde_image::to_vec(&pool).is_err());
         answer(&mut pool, vec![Some(0)]);
         assert!(serde_image::to_vec(&pool).is_ok());

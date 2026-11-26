@@ -118,7 +118,6 @@ impl HostPart {
         }
         Ok(self.storage.address() + offset)
     }
-
 }
 
 /// The host encoder region: the size of its units, how many units a group's outputs take, and the

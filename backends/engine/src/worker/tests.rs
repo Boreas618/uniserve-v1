@@ -341,7 +341,10 @@ impl Runner for LoggingRunner {
         let copies: Vec<(u64, Vec<(Run, Run)>)> = copies
             .iter()
             .map(|copy| {
-                let runs = copy.pages.iter().map(|(from, to)| (run_of(from), run_of(to)));
+                let runs = copy
+                    .pages
+                    .iter()
+                    .map(|(from, to)| (run_of(from), run_of(to)));
                 (copy.request.0, runs.collect())
             })
             .collect();
@@ -1243,7 +1246,13 @@ fn mapping(
 fn map(route: &Route, slot: u32, id: u64, request: Request, completion: Completion) {
     returned_by(
         &route
-            .map(GROUP, slot, runtime::RequestId(id), Some(request), completion)
+            .map(
+                GROUP,
+                slot,
+                runtime::RequestId(id),
+                Some(request),
+                completion,
+            )
             .unwrap(),
     );
 }

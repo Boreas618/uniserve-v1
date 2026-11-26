@@ -86,9 +86,9 @@ use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
 use evoserve_core::Machine;
 use evoserve_core::machine::{Backend, run};
+use serde::{Deserialize, Serialize};
 use service::{Wake, Waker};
 use storage::protocol::{BufferPoolListing, Key, Lent, Segment};
 use storage::runtime::{Cause, Completion, GroupId, Open, Opened, Registers, Request, RequestId};
@@ -162,7 +162,6 @@ pub(super) enum Notice {
         returned: bool,
     },
 }
-
 
 /// A host part as a task names it: the host, as the session's layout names
 /// it (`storage::runtime::Group::parts`), and the part index.
@@ -651,7 +650,11 @@ impl Deployment {
                 produced: &mut produced,
             };
             if let Some(output) = to.carry(output) {
-                tracing::error!(deployment, ?output, "the buffer pool asked its thread for no allocator");
+                tracing::error!(
+                    deployment,
+                    ?output,
+                    "the buffer pool asked its thread for no allocator"
+                );
             }
         }
         self.watch.completed(deployment, &produced);
@@ -739,7 +742,8 @@ impl Deployment {
             places
                 .into_iter()
                 .map(|place| {
-                    let region = u8::try_from(place.arena).map_or("", |region| pool.region_name(region));
+                    let region =
+                        u8::try_from(place.arena).map_or("", |region| pool.region_name(region));
                     (region.to_owned(), place.offset, place.bytes)
                 })
                 .collect()
@@ -1041,7 +1045,11 @@ impl Backend<BufferPool> for Turn<'_> {
             // The tick's response: whether it passed a task's deadline.
             Some(Output::Changed(late)) => self.late = Some(late),
             Some(output) => {
-                tracing::error!(deployment, ?output, "the buffer pool gave a turn an output it carries out nowhere");
+                tracing::error!(
+                    deployment,
+                    ?output,
+                    "the buffer pool gave a turn an output it carries out nowhere"
+                );
             }
         }
     }
@@ -1362,11 +1370,10 @@ impl Pools {
         let mut queues = Vec::with_capacity(open.schedulers.len());
         for (index, groups) in open.schedulers.iter().enumerate() {
             let completed: Vec<u32> = (0..groups.len() as u32).collect();
-            let made =
-                QueuePair::create(RING_BYTES, groups.len()).and_then(|pair| {
-                    let descriptors = pair.duplicate()?;
-                    Ok((pair, descriptors))
-                });
+            let made = QueuePair::create(RING_BYTES, groups.len()).and_then(|pair| {
+                let descriptors = pair.duplicate()?;
+                Ok((pair, descriptors))
+            });
             let (pair, pair_descriptors) = match made {
                 Ok(made) => made,
                 Err(error) => {

@@ -77,10 +77,7 @@ impl Generation {
     /// The generation numbered `number`, keying its packages' kernels by the process's build
     /// ([`set_build`]) and kernel sources ([`set_sources`]) and holding no module yet.
     pub fn new(number: u64) -> Self {
-        let build = BUILD
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let build = BUILD.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let sources = SOURCES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -220,7 +217,10 @@ impl Generation {
     /// # Errors
     ///
     /// [`Error::Compile`] when a remembered call names a file these sources do not hold.
-    pub fn replaced<'k>(&self, keys: impl IntoIterator<Item = &'k Key>) -> Result<BTreeMap<Key, Key>> {
+    pub fn replaced<'k>(
+        &self,
+        keys: impl IntoIterator<Item = &'k Key>,
+    ) -> Result<BTreeMap<Key, Key>> {
         let mut replaced = BTreeMap::new();
         for key in keys {
             let Some((source, constants)) = crate::dispatch::named(key) else {
@@ -862,7 +862,11 @@ pub(crate) type Site = (Arc<dyn Profiler>, platform::Stream, u32);
 
 /// One axis of a forward's partition: the group its collectives go through and this rank's place
 /// in it, `None` on an axis the forward is not partitioned along.
-pub(crate) type Axis = (Option<Arc<Group>>, Option<(u64, u64)>, Option<MulticastWindow>);
+pub(crate) type Axis = (
+    Option<Arc<Group>>,
+    Option<(u64, u64)>,
+    Option<MulticastWindow>,
+);
 
 /// This rank's place on one axis of a forward's partition, as [`Context::set_axes`] takes it:
 /// the group the axis's collectives go through (none under a context that issues none), the
@@ -881,7 +885,9 @@ pub struct Member {
 impl Member {
     /// Member `rank` of `ranks` of `group`, with the multicast memory its communicator lends.
     pub fn new(group: Option<Arc<Group>>, rank: u64, ranks: u64) -> Self {
-        let multicast = group.as_ref().and_then(|group| group.communicator().multicast());
+        let multicast = group
+            .as_ref()
+            .and_then(|group| group.communicator().multicast());
         Self {
             group,
             rank,

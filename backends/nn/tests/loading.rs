@@ -318,8 +318,14 @@ fn a_pipelines_stages_are_the_components_its_index_declares() {
         pipeline.components().collect::<Vec<_>>(),
         ["text_encoder", "transformer", "scheduler"]
     );
-    assert_eq!(read_bf16(pipeline.stage("transformer").unwrap(), "weight"), [1.0]);
-    assert_eq!(pipeline.component("scheduler"), Some(root.path().join("scheduler").as_path()));
+    assert_eq!(
+        read_bf16(pipeline.stage("transformer").unwrap(), "weight"),
+        [1.0]
+    );
+    assert_eq!(
+        pipeline.component("scheduler"),
+        Some(root.path().join("scheduler").as_path())
+    );
 
     // A declared directory its source does not hold is refused, not skipped.
     let empty = tempfile::tempdir().unwrap();
@@ -799,11 +805,7 @@ fn weight_layout_arrange_covers_all_rows_and_tiles_combinations() {
             Rows::Shuffled { gated } => {
                 let half = rows / 2;
                 let inter = if gated {
-                    if r < half {
-                        2 * r
-                    } else {
-                        2 * (r - half) + 1
-                    }
+                    if r < half { 2 * r } else { 2 * (r - half) + 1 }
                 } else {
                     r
                 };
@@ -852,7 +854,9 @@ fn weight_layout_arrange_covers_all_rows_and_tiles_combinations() {
                             for c in 0..cols {
                                 let dst_in_m = match tiles {
                                     Tiles::RowMajor => dr * cols + c,
-                                    Tiles::BlockMajorK => (c / 64) * (rows * 64) + dr * 64 + (c % 64),
+                                    Tiles::BlockMajorK => {
+                                        (c / 64) * (rows * 64) + dr * 64 + (c % 64)
+                                    }
                                     Tiles::Swizzled => {
                                         (dr / 128) * (128 * padded_cols)
                                             + (dr % 32) * 16
@@ -909,11 +913,20 @@ fn weight_layout_arrange_covers_all_rows_and_tiles_combinations() {
     // Invalid rank and divisibility are refused by `check_arrange`.
     assert!(check_arrange("w", &[64], Layout::new(Rows::Stored, Tiles::Swizzled)).is_err());
     assert!(
-        check_arrange("w", &[16, 64], Layout::new(Rows::Shuffled { gated: false }, Tiles::RowMajor))
-            .is_err()
+        check_arrange(
+            "w",
+            &[16, 64],
+            Layout::new(Rows::Shuffled { gated: false }, Tiles::RowMajor)
+        )
+        .is_err()
     );
     assert!(
-        check_arrange("w", &[32, 32], Layout::new(Rows::Stored, Tiles::BlockMajorK)).is_err()
+        check_arrange(
+            "w",
+            &[32, 32],
+            Layout::new(Rows::Stored, Tiles::BlockMajorK)
+        )
+        .is_err()
     );
 }
 

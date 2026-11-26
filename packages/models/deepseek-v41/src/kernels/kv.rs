@@ -146,7 +146,9 @@ impl<'a> Place<'a> {
         ]
     }
 
-    pub(super) fn from_arguments([tables, slots, positions, offsets]: [Arg<'a>; 4]) -> Result<Self> {
+    pub(super) fn from_arguments(
+        [tables, slots, positions, offsets]: [Arg<'a>; 4],
+    ) -> Result<Self> {
         Ok(Self {
             tables: tables.read()?,
             slots: slots.read()?,

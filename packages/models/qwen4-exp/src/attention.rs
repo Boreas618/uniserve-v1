@@ -30,7 +30,7 @@
 //! heads read: its share of them, or, when the split exceeds them, the one head its consecutive
 //! ranks share (`Split::over`). The indexer is replicated: every rank selects the same tokens.
 
-use layers::quantization::Quantization;
+use evoserve::context;
 use layers::nn::{Linear, Partial, Rotary, RowLinear, centred_rms_norm as norm};
 use layers::ops::{
     ActAndMul, ActAndMulArgs, ApplyRotaryEmb, ApplyRotaryEmbArgs, INDEX_KEYS, IndexPut,
@@ -38,7 +38,7 @@ use layers::ops::{
     KvWriteArgs, QkNormRope, QkNormRopeArgs, RING_KEYS, RING_POSITIONS, TopK, TopKArgs, activation,
 };
 use layers::prelude::*;
-use evoserve::context;
+use layers::quantization::Quantization;
 
 use crate::config::TextConfig;
 use crate::step::{Columns, int};
@@ -113,14 +113,33 @@ impl Attention {
 
         Ok(Self {
             // A head's query rows and its gate's are adjacent, so a rank's rows are its heads'.
-            q_proj: Linear::new(weights.at("q_proj"), quantization, hidden, 2 * full_q, column(tensor))?,
-            k_proj: Linear::new(weights.at("k_proj"), quantization, hidden, full_kv, column(kv))?,
-            v_proj: Linear::new(weights.at("v_proj"), quantization, hidden, full_kv, column(kv))?,
+            q_proj: Linear::new(
+                weights.at("q_proj"),
+                quantization,
+                hidden,
+                2 * full_q,
+                column(tensor),
+            )?,
+            k_proj: Linear::new(
+                weights.at("k_proj"),
+                quantization,
+                hidden,
+                full_kv,
+                column(kv),
+            )?,
+            v_proj: Linear::new(
+                weights.at("v_proj"),
+                quantization,
+                hidden,
+                full_kv,
+                column(kv),
+            )?,
             o_proj: RowLinear::new(weights.at("o_proj"), quantization, full_q, hidden, tensor)?,
             q_norm: gain(weights.at("q_norm"), config.head_dim)?,
             k_norm: gain(weights.at("k_norm"), config.head_dim)?,
             index_qk_proj: Linear::new(
-                index.at("index_qk_proj"), quantization,
+                index.at("index_qk_proj"),
+                quantization,
                 hidden,
                 index_qk_out,
                 Parallel::None,

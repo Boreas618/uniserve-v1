@@ -29,17 +29,17 @@
 //! page with one scale per block, a dense page of another type than the queries) runs this
 //! package's Triton programs, which widen each element to FP32 as they read it.
 
+use evoserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
+use evoserve::context::{self, Pages};
+use evoserve::kernel::Kernel;
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result, kernel_file, register};
 use layers::ops::{
     ActAndMulArgs, DEFAULT_SPAN, GatedScatter, GatedScatterArgs, INDEX_KEYS, IndexScores,
     IndexScoresArgs, IndexedAttention, IndexedAttentionArgs, KEYS, KvWrite, KvWriteArgs,
     PagedAttention, PagedAttentionArgs, QkNormRopeArgs, RopeKvStage, RopeKvStageArgs,
     StagedAttention, StagedAttentionArgs, VALUES, activation,
 };
-use evoserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
-use evoserve::context::{self, Pages};
-use evoserve::kernel::Kernel;
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result, kernel_file, register};
 
 use crate::triton::{
     F32_ARG, F32_PTR_UNALIGNED, I32_ARG, I32_PTR, I32_PTR_UNALIGNED, I64_ARG, abi_dtype_name,
@@ -688,12 +688,7 @@ fn stated<'t>(given: &'t Tensor, lent: &'t Tensor) -> &'t Tensor {
 
 /// The quantizing write of `source`, `[tokens, heads, head_dim]` of BF16 or F32, into one plane
 /// of E4M3 pages and their scales ([`write`]).
-fn write_scaled(
-    operator: &str,
-    source: &Tensor,
-    plane: &mut Pages,
-    slots: &Tensor,
-) -> Result<()> {
+fn write_scaled(operator: &str, source: &Tensor, plane: &mut Pages, slots: &Tensor) -> Result<()> {
     let dtype = source.dtype();
     if !matches!(dtype, DType::Bf16 | DType::F32) {
         return Err(Error::new(format!(
@@ -862,11 +857,7 @@ fn trtllm_matches(
 }
 
 /// Whether trtllm-gen's library holds a kernel for `extents`.
-fn trtllm_serves(
-    capability: u32,
-    types: (DType, DType, DType),
-    extents: &Extents,
-) -> bool {
+fn trtllm_serves(capability: u32, types: (DType, DType, DType), extents: &Extents) -> bool {
     trtllm_matches(capability, types, extents.head_dim, extents.page)
 }
 
@@ -901,7 +892,14 @@ fn attend(
                 let mut staged = Tensor::temporary(&shape, query.dtype());
                 stage(query, &mut staged, coords.queries, (span, width), true)?;
                 let mut attended = Tensor::temporary(&shape, query.dtype());
-                launch_trtllm(&staged, (keys, values), coords, extents, scale, &mut attended)?;
+                launch_trtllm(
+                    &staged,
+                    (keys, values),
+                    coords,
+                    extents,
+                    scale,
+                    &mut attended,
+                )?;
                 stage(&attended, out, coords.queries, (span, width), false)
             }
             _ => launch_trtllm(query, (keys, values), coords, extents, scale, out),
@@ -1413,7 +1411,12 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
         let (tokens, q_heads, head_dim) = heads_of(NAME, "query", a.query)?;
         let (k_tokens, kv_heads, k_dim) = heads_of(NAME, "key", a.key)?;
         let (v_tokens, v_heads, v_dim) = heads_of(NAME, "value", a.value)?;
-        if k_tokens != tokens || v_tokens != tokens || k_dim != head_dim || v_heads != kv_heads || v_dim != head_dim {
+        if k_tokens != tokens
+            || v_tokens != tokens
+            || k_dim != head_dim
+            || v_heads != kv_heads
+            || v_dim != head_dim
+        {
             return Err(Error::new(format!(
                 "{NAME}: mismatched shapes query={:?}, key={:?}, value={:?}",
                 a.query.shape(),
@@ -1497,8 +1500,7 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             let staged_q = match allocated.as_mut() {
                 Some(tmp) => tmp,
                 None => {
-                    if a.out.shape() != [tokens, q_heads, head_dim]
-                        || a.out.dtype() != DType::Bf16
+                    if a.out.shape() != [tokens, q_heads, head_dim] || a.out.dtype() != DType::Bf16
                     {
                         return Err(Error::new(format!(
                             "{NAME}: out is {:?} of {:?}, [{tokens}, {q_heads}, {head_dim}] bf16 expected",

@@ -1375,10 +1375,8 @@ impl MainProcess {
                             frame
                         }
                         Err(err) => {
-                            if matches!(
-                                err,
-                                registry::Error::Fault(_) | registry::Error::Ended(_)
-                            ) {
+                            if matches!(err, registry::Error::Fault(_) | registry::Error::Ended(_))
+                            {
                                 pooled.discard();
                             }
                             return Err(anyhow::anyhow!("{err}"));
@@ -1821,8 +1819,7 @@ impl MainProcess {
     fn format_events(&mut self, front: usize, req: wire::FormatEvents) {
         let handlers = Arc::clone(&self.handlers);
         let (builtins, package) = (self.options.builtins.clone(), self.options.package.clone());
-        let fallback_modules =
-            crate::package::processor::Modules::of(&builtins, package.as_ref());
+        let fallback_modules = crate::package::processor::Modules::of(&builtins, package.as_ref());
         let chat = self.chat_engine();
 
         self.work_pooled(Box::new(move || {
@@ -1908,14 +1905,13 @@ impl MainProcess {
                 // The routing program places a token request by its prompt; a media request is
                 // placed nowhere, and the daemon gives it the least loaded replica.
                 let routed = match &decoded {
-                    proto::request::Request::Generation(request) => service::lock(&router)
-                        .route(
-                            &engine_config,
-                            (&builtins, package.as_ref()),
-                            request,
-                            &slots,
-                            Some(req.waiter),
-                        ),
+                    proto::request::Request::Generation(request) => service::lock(&router).route(
+                        &engine_config,
+                        (&builtins, package.as_ref()),
+                        request,
+                        &slots,
+                        Some(req.waiter),
+                    ),
                     proto::request::Request::Media(_) => None,
                 };
                 let index = |slot: usize| u32::try_from(slot).ok();
@@ -1967,7 +1963,11 @@ impl MainProcess {
                     },
                 )))
             })();
-            Completed::Operated { front, id, result: Box::new(result) }
+            Completed::Operated {
+                front,
+                id,
+                result: Box::new(result),
+            }
         }));
     }
 
@@ -2760,7 +2760,11 @@ impl MainProcess {
         let workers = engine.workers.clone();
         // The scheduler node waits, before it states the generation prepared, until every rank
         // installed the buckets the switch moves first; a peer's ranks are waited for through it.
-        let route = engine.upstream.is_none().then(|| engine.groups.clone()).flatten();
+        let route = engine
+            .upstream
+            .is_none()
+            .then(|| engine.groups.clone())
+            .flatten();
         let binding = Arc::clone(&engine.binding);
         let peer_modules = engine.peer_modules.clone();
         let control = self.completed.0.clone();
@@ -3194,7 +3198,11 @@ impl MainProcess {
                     },
                 )))
             })();
-            Completed::Operated { front, id, result: Box::new(result) }
+            Completed::Operated {
+                front,
+                id,
+                result: Box::new(result),
+            }
         }));
     }
 
@@ -3272,7 +3280,11 @@ impl MainProcess {
                 };
                 Ok(Some(wire::operated::Reports::ControllerDecision(decision)))
             })();
-            Completed::Operated { front, id, result: Box::new(result) }
+            Completed::Operated {
+                front,
+                id,
+                result: Box::new(result),
+            }
         }));
     }
 

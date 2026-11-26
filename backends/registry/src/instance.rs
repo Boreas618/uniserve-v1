@@ -232,7 +232,10 @@ impl Module {
                         walk(root, &path, files)?;
                     }
                 } else if let Ok(relative) = path.strip_prefix(root) {
-                    files.push((relative.to_string_lossy().into_owned(), std::fs::read(&path)?));
+                    files.push((
+                        relative.to_string_lossy().into_owned(),
+                        std::fs::read(&path)?,
+                    ));
                 }
             }
             Ok(())
@@ -245,7 +248,11 @@ impl Module {
                 Error::Load(format!("reading {}: {error}", directory.display()))
             })?;
             files.sort();
-            read.extend(files.into_iter().map(|(file, bytes)| (package.clone(), file, bytes)));
+            read.extend(
+                files
+                    .into_iter()
+                    .map(|(file, bytes)| (package.clone(), file, bytes)),
+            );
         }
         Ok(read)
     }
@@ -728,7 +735,8 @@ impl Instance {
     pub fn new(module: &Module, objects: Objects, budget: Budget) -> Result<Self> {
         let linker = shared_linker()?;
         let mut store = new_store(objects, budget)?;
-        let exports = instantiate_and_run_main(&mut store, linker, module, Origin::Deployment, budget)?;
+        let exports =
+            instantiate_and_run_main(&mut store, linker, module, Origin::Deployment, budget)?;
         store.data_mut().table.seal();
 
         Ok(Self {
@@ -871,16 +879,19 @@ pub(crate) fn exchange(
     };
 
     let packed = if let Some(invoke_fast) = &exports.invoke_fast {
-        let packed =
-            invoke_fast.call(&mut ctx, (entry.dispatch, entry.entry, method, pointer, len))?;
+        let packed = invoke_fast.call(
+            &mut ctx,
+            (entry.dispatch, entry.entry, method, pointer, len),
+        )?;
         if packed == 0 {
             return Ok(vec![0]);
         }
         packed
     } else {
-        exports
-            .invoke
-            .call(&mut ctx, (entry.dispatch, entry.entry, method, pointer, len))?
+        exports.invoke.call(
+            &mut ctx,
+            (entry.dispatch, entry.entry, method, pointer, len),
+        )?
     };
 
     let (reply_ptr, reply_len) = abi::unpack(packed);
@@ -916,16 +927,19 @@ fn exchange_respond(
     };
 
     let packed = if let Some(invoke_fast) = &exports.invoke_fast {
-        let packed =
-            invoke_fast.call(&mut ctx, (entry.dispatch, entry.entry, method, pointer, len))?;
+        let packed = invoke_fast.call(
+            &mut ctx,
+            (entry.dispatch, entry.entry, method, pointer, len),
+        )?;
         if packed == 0 {
             return Ok(Ok(Vec::new()));
         }
         packed
     } else {
-        exports
-            .invoke
-            .call(&mut ctx, (entry.dispatch, entry.entry, method, pointer, len))?
+        exports.invoke.call(
+            &mut ctx,
+            (entry.dispatch, entry.entry, method, pointer, len),
+        )?
     };
 
     let (reply_ptr, reply_len) = abi::unpack(packed);
@@ -1263,7 +1277,9 @@ fn launch_same_instance(
                 .map_err(|error| wasmtime::Error::msg(error.to_string()))?;
             let len = input.len() as u32;
             let pointer = exports.alloc.call(&mut *caller, len)?;
-            exports.memory.write(&mut *caller, pointer as usize, input)?;
+            exports
+                .memory
+                .write(&mut *caller, pointer as usize, input)?;
             exports
                 .invoke
                 .call(&mut *caller, (entry.dispatch, entry.entry, 0, pointer, len))?

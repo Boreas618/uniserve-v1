@@ -163,9 +163,10 @@ pub struct ContentBatch {
 ///
 /// Offsets of no rows, or the device's refusal.
 pub fn spans(offsets: &Tensor) -> Result<Tensor> {
-    let rows = offsets.elem_count().checked_sub(1).ok_or_else(|| {
-        Error::shape("TokenBatch", "offsets of no rows hold no spans".to_owned())
-    })?;
+    let rows = offsets
+        .elem_count()
+        .checked_sub(1)
+        .ok_or_else(|| Error::shape("TokenBatch", "offsets of no rows hold no spans".to_owned()))?;
 
     Ok(offsets
         .narrow(0, 1, rows)?

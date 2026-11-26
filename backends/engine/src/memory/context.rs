@@ -8,8 +8,8 @@
 //! video diffusion trajectories), and content-keyed contexts all use the same [`ContextLayout`]
 //! representation.
 
-use tensor::DType;
 use evoserve_core::contexts::{ContextDecl, Kind};
+use tensor::DType;
 
 use crate::error::{Error, Result};
 

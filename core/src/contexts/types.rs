@@ -812,15 +812,20 @@ impl Eq for Request {}
 impl Clone for Input {
     fn clone(&self) -> Self {
         match self {
-            Self::AddRequest { home, prompt, inputs, salt, skip_reading_prefix_cache, no_write } => {
-                Self::AddRequest {
-                    home: *home,
-                    prompt: prompt.clone(),
-                    inputs: inputs.clone(),
-                    salt: salt.clone(),
-                    skip_reading_prefix_cache: *skip_reading_prefix_cache,
-                    no_write: *no_write,
-                }
+            Self::AddRequest {
+                home,
+                prompt,
+                inputs,
+                salt,
+                skip_reading_prefix_cache,
+                no_write,
+            } => Self::AddRequest {
+                home: *home,
+                prompt: prompt.clone(),
+                inputs: inputs.clone(),
+                salt: salt.clone(),
+                skip_reading_prefix_cache: *skip_reading_prefix_cache,
+                no_write: *no_write,
             },
             Self::Admit { request } => Self::Admit { request: *request },
             Self::Pick { request, bound } => Self::Pick {
@@ -863,8 +868,15 @@ impl Clone for Input {
                 group: *group,
             },
             Self::Forget { request } => Self::Forget { request: *request },
-            Self::Store { group, block } => Self::Store { group: *group, block: *block },
-            Self::Load { group, block, digest } => Self::Load {
+            Self::Store { group, block } => Self::Store {
+                group: *group,
+                block: *block,
+            },
+            Self::Load {
+                group,
+                block,
+                digest,
+            } => Self::Load {
                 group: *group,
                 block: *block,
                 digest: *digest,
@@ -999,7 +1011,11 @@ impl Clone for Output {
                 request: *request,
                 released: released.clone(),
             },
-            Self::TailKept { request, tokens, published } => Self::TailKept {
+            Self::TailKept {
+                request,
+                tokens,
+                published,
+            } => Self::TailKept {
                 request: *request,
                 tokens: *tokens,
                 published: published.clone(),
@@ -1047,17 +1063,29 @@ impl Clone for Output {
                 copied: copied.clone(),
             },
             Self::Forgotten { request } => Self::Forgotten { request: *request },
-            Self::Stored { group, block, digest } => Self::Stored {
+            Self::Stored {
+                group,
+                block,
+                digest,
+            } => Self::Stored {
                 group: *group,
                 block: *block,
                 digest: *digest,
             },
-            Self::Loaded { group, block, digest } => Self::Loaded {
+            Self::Loaded {
+                group,
+                block,
+                digest,
+            } => Self::Loaded {
                 group: *group,
                 block: *block,
                 digest: *digest,
             },
-            Self::Demoted { group, block, digest } => Self::Demoted {
+            Self::Demoted {
+                group,
+                block,
+                digest,
+            } => Self::Demoted {
                 group: *group,
                 block: *block,
                 digest: *digest,

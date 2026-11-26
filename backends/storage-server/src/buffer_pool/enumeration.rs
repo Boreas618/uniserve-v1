@@ -27,9 +27,9 @@ use storage::runtime::{
 };
 
 use super::replay::{Held, SessionNames, apply, copies_asked, stated_input};
-use evoserve_core::{Machine, harness};
 use super::trace::Input;
 use super::{BufferPool, Class, Memories};
+use evoserve_core::{Machine, harness};
 
 const KV: u8 = 0;
 /// The bytes of a KV unit: a page of the KV arena.
@@ -432,7 +432,10 @@ fn name_memories(pool: &mut BufferPool, shape: &Shape, memories: u8) {
     let parts: BTreeSet<u8> = shape.parts.iter().copied().flatten().copied().collect();
     for part in parts {
         assert_eq!(
-            pool.number_memory_for_verification(("host".to_owned(), Some(u32::from(part))), &mut reserved),
+            pool.number_memory_for_verification(
+                ("host".to_owned(), Some(u32::from(part))),
+                &mut reserved
+            ),
             part
         );
     }
@@ -1143,7 +1146,11 @@ impl Driver {
             }
             Step::Resize(region, units) => {
                 // The shapes' unit regions have units of 64 bytes, their slot regions rows of 8.
-                let part = if matches!(region, UNITS | TARGET_UNITS) { 64 } else { 8 };
+                let part = if matches!(region, UNITS | TARGET_UNITS) {
+                    64
+                } else {
+                    8
+                };
                 Request::Resize {
                     arena: u32::from(region),
                     bytes: u64::from(units) * part,
@@ -1244,7 +1251,9 @@ impl Driver {
                 let pre_names = self.driver.names.clone();
                 match self.driver.apply(step) {
                     Ok(input) => {
-                        let text = match pre_pool.and_then(|bytes| super::serde_image::from_slice(&bytes).ok()) {
+                        let text = match pre_pool
+                            .and_then(|bytes| super::serde_image::from_slice(&bytes).ok())
+                        {
                             Some((pool, _)) => stated_input(&pool, &pre_names, &input),
                             None => pre_text(&self.driver, &input),
                         };
@@ -1318,8 +1327,12 @@ impl Driver {
                     return Err(err.clone());
                 }
                 m.driver.pool.check().map_err(|inconsistency| {
-                    format!("{}: {inconsistency} at
-{}", shape.name, m.driver.state())
+                    format!(
+                        "{}: {inconsistency} at
+{}",
+                        shape.name,
+                        m.driver.state()
+                    )
                 })
             },
             |t| {
@@ -1358,15 +1371,27 @@ impl Driver {
                     .lines()
                     .filter(|line| !line.starts_with('#'))
                     .collect();
-                let _ = writeln!(text, "state {number}
+                let _ = writeln!(
+                    text,
+                    "state {number}
 {}
-", stated.join("
-"));
+",
+                    stated.join(
+                        "
+"
+                    )
+                );
                 let lines: Vec<&str> = state.lines().filter(|line| !line.is_empty()).collect();
-                let _ = writeln!(with_inputs, "state {number}
+                let _ = writeln!(
+                    with_inputs,
+                    "state {number}
 {}
-", lines.join("
-"));
+",
+                    lines.join(
+                        "
+"
+                    )
+                );
             }
             for (source, target) in &transitions {
                 let _ = writeln!(text, "step {source} {target}");

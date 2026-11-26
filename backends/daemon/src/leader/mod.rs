@@ -95,15 +95,14 @@ impl Leader {
             .serving_now()
             .into_iter()
             .flat_map(|replica| {
-                replica
-                    .scheduler_slots()
-                    .into_iter()
-                    .map(|(_, slot)| proto::request::wire::ReplicaSlot {
+                replica.scheduler_slots().into_iter().map(|(_, slot)| {
+                    proto::request::wire::ReplicaSlot {
                         replica: slot.replica,
                         scheduler: slot.scheduler,
                         running: u32::try_from(slot.running).unwrap_or(u32::MAX),
                         free: slot.free,
-                    })
+                    }
+                })
             })
             .collect()
     }
@@ -657,7 +656,9 @@ impl Leader {
         let target = replicas
             .get(replica)
             .or_else(|| replicas.first())
-            .ok_or_else(|| SubmitError::Unavailable("no replica available for takeover".to_owned()))?;
+            .ok_or_else(|| {
+                SubmitError::Unavailable("no replica available for takeover".to_owned())
+            })?;
         target.take_over(engine_request, consumed, record)
     }
 

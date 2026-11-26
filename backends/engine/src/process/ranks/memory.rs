@@ -249,7 +249,12 @@ impl ModelRunner {
 
         let state = StepRunner::slot_bytes(&config, model)?;
         let fixed = runner
-            .cache_config(Arc::clone(layout), (fewest_units(layout, unit), unit), None, step)
+            .cache_config(
+                Arc::clone(layout),
+                (fewest_units(layout, unit), unit),
+                None,
+                step,
+            )
             .fixed_bytes();
         Ok(state + fixed)
     }
@@ -512,7 +517,9 @@ impl ModelRunner {
         let whole = division::remainder(alone, &regions, 0, &[])?;
 
         // The arena holds the fewest units and every slot's state; a stated arena is its units.
-        let states = u64::from(slots).saturating_mul(state_bytes).div_ceil(unit.max(1));
+        let states = u64::from(slots)
+            .saturating_mul(state_bytes)
+            .div_ceil(unit.max(1));
         let units = division::cache_units(
             whole,
             cost,
@@ -934,8 +941,14 @@ mod tests {
         assert_eq!((unit, cost), (GRANULARITY, GRANULARITY + 32));
         let unsplit = 16 * (cost - unit);
 
-        assert_eq!(first_units(16, (unit, cost), GRANULARITY, unsplit + 4 * unit - 1), 3);
-        assert_eq!(first_units(16, (unit, cost), GRANULARITY, unsplit + 20 * unit), 16);
+        assert_eq!(
+            first_units(16, (unit, cost), GRANULARITY, unsplit + 4 * unit - 1),
+            3
+        );
+        assert_eq!(
+            first_units(16, (unit, cost), GRANULARITY, unsplit + 20 * unit),
+            16
+        );
         assert_eq!(first_units(16, (unit, cost), GRANULARITY, unsplit - 1), 0);
     }
 
@@ -975,8 +988,7 @@ mod tests {
         );
 
         // The quota's figure is rounded down to whole segments, never up: 191 units hold two.
-        let (_, stated) =
-            plane_segments(2, (1024, 191), PART, GRANULARITY, &[]).unwrap();
+        let (_, stated) = plane_segments(2, (1024, 191), PART, GRANULARITY, &[]).unwrap();
         assert_eq!(stated.len(), 2);
 
         // A region with no segment, which the quota holds none of, cannot open.
@@ -990,8 +1002,7 @@ mod tests {
         let table = [(first(0), 0, 64), (first(1), 64, 64)];
 
         // The two segments of the table are mapped; the third, which the quota holds, is created.
-        let (segments, stated) =
-            plane_segments(2, (1024, 192), PART, GRANULARITY, &table).unwrap();
+        let (segments, stated) = plane_segments(2, (1024, 192), PART, GRANULARITY, &table).unwrap();
         assert_eq!(segments.len(), 16);
         assert_eq!(segments[0].segment.epoch, 1);
         assert_eq!(
@@ -1011,8 +1022,7 @@ mod tests {
         let whole: Vec<_> = (0..16)
             .map(|ordinal| (first(ordinal), ordinal * 64, 64))
             .collect();
-        let (segments, stated) =
-            plane_segments(2, (1024, 0), PART, GRANULARITY, &whole).unwrap();
+        let (segments, stated) = plane_segments(2, (1024, 0), PART, GRANULARITY, &whole).unwrap();
         assert_eq!(segments.len(), 16);
         assert!(stated.is_empty());
     }

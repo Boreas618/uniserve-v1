@@ -865,13 +865,20 @@ fn load_rank(
         // the whole host group ([`communicator_over`]); a rank keeps the groups that hold it.
         let mut block_axes = Vec::new();
         for kind in model_runner.block_collectives()? {
-            let formed = group_over(&host, device, &kind.collective, client.is_some(), None, None)
-                .with_context(|| {
-                    format!(
-                        "forming the communicator of block `{}` along the {:?} axis",
-                        kind.block, kind.axis
-                    )
-                })?;
+            let formed = group_over(
+                &host,
+                device,
+                &kind.collective,
+                client.is_some(),
+                None,
+                None,
+            )
+            .with_context(|| {
+                format!(
+                    "forming the communicator of block `{}` along the {:?} axis",
+                    kind.block, kind.axis
+                )
+            })?;
             if let Some(formed) = formed {
                 block_axes.push((kind.block, kind.axis, formed));
             }

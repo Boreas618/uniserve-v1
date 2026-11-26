@@ -302,7 +302,8 @@ impl Pair {
             .into_iter()
             .partition(|(waits, _)| waits.iter().all(|key| !stamping.contains_key(key)));
         self.behind_stamps = waiting;
-        self.held.extend(ready.into_iter().map(|(_, request)| request));
+        self.held
+            .extend(ready.into_iter().map(|(_, request)| request));
 
         let ring = self.queue.max_record() + LENGTH_WORD;
         let mut owed: usize = self

@@ -8,16 +8,16 @@ use crate::key::Key;
 use crate::storage::{GROUPS, GroupId, Medium, Open, Segment, Segments};
 
 #[cfg(verus_keep_ghost)]
-use super::region::{lemma_full_outside_covers_span, runs_wf};
+use super::QueueId;
 use super::region::Region;
+#[cfg(verus_keep_ghost)]
+use super::region::{lemma_full_outside_covers_span, runs_wf};
 use super::util::{
-    checked_add_u32, clone_class, clone_segments, contains_u8,
-    div_ceil_u64, insert_range, medium_eq, memory_desc_eq, push_u64, remove_range, sat_add_u32,
-    sat_sub_u32, sat_sub_usize, segment_eq, sort_task_keys, str_eq, versions_agree,
+    checked_add_u32, clone_class, clone_segments, contains_u8, div_ceil_u64, insert_range,
+    medium_eq, memory_desc_eq, push_u64, remove_range, sat_add_u32, sat_sub_u32, sat_sub_usize,
+    segment_eq, sort_task_keys, str_eq, versions_agree,
 };
 use super::{BufferPool, Class, ClientId, Deferred, Group, Memories, Validity};
-#[cfg(verus_keep_ghost)]
-use super::QueueId;
 
 verus! {
 

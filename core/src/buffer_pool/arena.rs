@@ -9126,17 +9126,29 @@ impl Arenas {
                 .collect(),
             question: match &self.question {
                 Question::Idle => Question::Idle,
-                Question::Allocate { id, demands, second } => Question::Allocate {
+                Question::Allocate {
+                    id,
+                    demands,
+                    second,
+                } => Question::Allocate {
                     id: *id,
                     demands: demands.clone(),
                     second: *second,
                 },
-                Question::Migrate { id, unplaced, retry } => Question::Migrate {
+                Question::Migrate {
+                    id,
+                    unplaced,
+                    retry,
+                } => Question::Migrate {
                     id: *id,
                     unplaced: unplaced.clone(),
                     retry: retry.clone(),
                 },
-                Question::Waiting { retry, flights, retirements } => Question::Waiting {
+                Question::Waiting {
+                    retry,
+                    flights,
+                    retirements,
+                } => Question::Waiting {
                     retry: retry.clone(),
                     flights: flights.clone(),
                     retirements: retirements.clone(),
@@ -9161,12 +9173,14 @@ impl Arenas {
     pub fn outstanding(&self) -> Vec<Output> {
         let mut outstanding = Vec::new();
         match &self.question {
-            Question::Allocate { id, demands, .. } => outstanding.push(Output::Allocate(Allocate {
-                id: *id,
-                owner: self.lessee,
-                demands: demands.clone(),
-                held: None,
-            })),
+            Question::Allocate { id, demands, .. } => {
+                outstanding.push(Output::Allocate(Allocate {
+                    id: *id,
+                    owner: self.lessee,
+                    demands: demands.clone(),
+                    held: None,
+                }))
+            }
             Question::Migrate { id, unplaced, .. } => outstanding.push(Output::Migrate(Migrate {
                 id: *id,
                 owner: self.lessee,

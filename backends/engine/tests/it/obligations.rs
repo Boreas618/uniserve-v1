@@ -383,11 +383,7 @@ fn entries() -> Vec<Event> {
 
     vec![
         event("attach", attach(1, 1, 1), &[]),
-        event(
-            "grow",
-            grow(2, 1, 1, 0, &[10, 11]),
-            &[Passed("attach")],
-        ),
+        event("grow", grow(2, 1, 1, 0, &[10, 11]), &[Passed("attach")]),
         event("pin", pin(3, 1, 1, 2, 2, &[20]), &[Passed("grow")]),
         event("b1", Hand::Batch, &[]),
         event("b2", Hand::Batch, &[Passed("b1")]),

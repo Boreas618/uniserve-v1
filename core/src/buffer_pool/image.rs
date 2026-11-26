@@ -25,13 +25,13 @@ use crate::storage::{
 };
 
 #[cfg(verus_keep_ghost)]
+use super::arena::ledger_state;
+use super::arena::{Arenas, LedgerState};
+pub use super::arena::{ImageArena, ImageLedger};
+#[cfg(verus_keep_ghost)]
 use super::blocks_disjoint;
 use super::lends::Import;
 use super::machine::{Output, SpanEvent};
-pub use super::arena::{ImageArena, ImageLedger};
-use super::arena::{Arenas, LedgerState};
-#[cfg(verus_keep_ghost)]
-use super::arena::ledger_state;
 use super::pages::{Continuation, Paged, Placing};
 use super::region::{Region, Run, runs_overlap};
 use super::util::{Queue, clone_vec_vec_u8, push_u64};
@@ -3181,7 +3181,10 @@ fn to_image_medium(m: Medium) -> ImageMedium {
 }
 
 fn to_image_stamps(stamps: &[(GroupId, u64)]) -> Vec<(ImageGroupId, u64)> {
-    stamps.iter().map(|&(g, s)| (ImageGroupId(g.0), s)).collect()
+    stamps
+        .iter()
+        .map(|&(g, s)| (ImageGroupId(g.0), s))
+        .collect()
 }
 
 fn to_image_validity(v: Validity) -> ImageValidity {
@@ -3561,11 +3564,8 @@ impl BufferPool {
             })
             .collect();
 
-        let mut lends: Vec<(ClientId, u64, u64)> = self
-            .lends
-            .iter()
-            .map(|((c, o), d)| (*c, o.0, *d))
-            .collect();
+        let mut lends: Vec<(ClientId, u64, u64)> =
+            self.lends.iter().map(|((c, o), d)| (*c, o.0, *d)).collect();
         lends.sort_unstable_by_key(|&(c, o, _)| (c, o));
 
         Ok(PoolImage {

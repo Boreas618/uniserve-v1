@@ -175,11 +175,7 @@ type Model = Arc<crate::package::PackageModel>;
 /// meta store at the mesh the base derives from `split`, as a rank loads it: the model the
 /// root crate `tests/deployments/<root>` registers, built for wasm32, or for no root the base's
 /// built-in package.
-fn loaded(
-    release: Release,
-    root: Option<&str>,
-    split: &TextSplit,
-) -> nn::Result<Model> {
+fn loaded(release: Release, root: Option<&str>, split: &TextSplit) -> nn::Result<Model> {
     let checkpoint = release.checkpoint();
     let store = MetaWeights::new();
 
@@ -206,10 +202,7 @@ fn loaded(
         (
             &checkpoint,
             // An expert group of one-rank schedulers is an expert union.
-            super::mesh(
-                split,
-                split.experts.size() > 1 && !split.tensor_experts,
-            ),
+            super::mesh(split, split.experts.size() > 1 && !split.tensor_experts),
             (&std::collections::BTreeMap::new(), &[]),
             &nn::family::ExpertOrder::new(),
         ),
@@ -261,9 +254,7 @@ fn assert_rank_profiles(
     axes: &[Split],
     exchanged: Option<u32>,
 ) {
-    let routes = model
-        .experts()
-        .map(|shape| (model.dtype(), shape));
+    let routes = model.experts().map(|shape| (model.dtype(), shape));
 
     // A step lends no sampling record: the model's `sample` takes each row's largest logit.
     for (decode, rows, tokens) in [(true, 8_usize, 8_usize), (false, 2, 512)] {
@@ -306,19 +297,11 @@ fn assert_rank_profiles(
 /// registered by `root` opened at the mesh the base derives from the rank's place: the shapes
 /// named in `refused` are refused at load, every other one profiles on every rank. An expert
 /// group's ranks exchange their routes.
-fn assert_splits_profile(
-    release: Release,
-    root: &str,
-    splits: &[Shape],
-    refused: &[&str],
-) {
+fn assert_splits_profile(release: Release, root: &str, splits: &[Shape], refused: &[&str]) {
     for (shape, placed, ranks) in splits {
         for rank in 0..*ranks {
             let split = placed(*ranks, rank);
-            let model = match (
-                loaded(release, Some(root), &split),
-                refused.contains(shape),
-            ) {
+            let model = match (loaded(release, Some(root), &split), refused.contains(shape)) {
                 (Ok(model), false) => model,
                 (Err(refusal), true) => {
                     println!("{release} {shape}: refused: {refusal}");
@@ -712,7 +695,10 @@ fn the_qwen36_package_prefills_image_rows() {
     let images = |batch: nn::TokenBatch| nn::TokenBatch {
         content: Some(ContentBatch {
             fields: vec![
-                ("features".to_owned(), meta((tokens, hidden), package.dtype())),
+                (
+                    "features".to_owned(),
+                    meta((tokens, hidden), package.dtype()),
+                ),
                 ("coordinates".to_owned(), meta((tokens, 3), DType::I32)),
             ],
             marks: meta((tokens, 1), DType::U8),

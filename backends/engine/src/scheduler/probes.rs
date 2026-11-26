@@ -302,7 +302,12 @@ mod tests {
             let record = event.record();
             assert_eq!(serde_json::from_slice::<Read>(&record).unwrap(), read);
             let value: serde_json::Value = serde_json::from_slice(&record).unwrap();
-            assert!(value.get("op").and_then(serde_json::Value::as_str).is_some());
+            assert!(
+                value
+                    .get("op")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some()
+            );
         }
     }
 }

@@ -20,24 +20,24 @@ use super::frames::*;
 #[cfg(verus_keep_ghost)]
 use super::links::*;
 use super::*;
-use crate::decision::{Candidates, Pick};
-use crate::scheduler::Work;
+use crate::contexts::Request as CtxRequest;
 #[cfg(verus_keep_ghost)]
 use crate::contexts::{
-    spec_add_request, spec_admit, spec_commit, spec_discard, spec_discard_enabled, spec_forget,
-    spec_forget_enabled, spec_forward, spec_learned, spec_pick, spec_pick_enabled, spec_placed,
-    spec_reclaim, spec_short, spec_stutter, spec_upper, spec_withdraw, spec_withdraw_enabled,
-    spec_preempt, spec_move, spec_replace, spec_replace_enabled, decls_view, spec_fault,
-    spec_fault_enabled, spec_same_record, spec_store, spec_load, spec_demote,
-    spec_reserve, spec_import, spec_import_enabled, spec_keep_tail,
-    spec_dev_n, spec_dev_rec, spec_ran_count, spec_placed_count, spec_trim, commit_rest,
+    commit_rest, decls_view, spec_add_request, spec_admit, spec_commit, spec_demote, spec_dev_n,
+    spec_dev_rec, spec_discard, spec_discard_enabled, spec_fault, spec_fault_enabled, spec_forget,
+    spec_forget_enabled, spec_forward, spec_import, spec_import_enabled, spec_keep_tail,
+    spec_learned, spec_load, spec_move, spec_pick, spec_pick_enabled, spec_placed,
+    spec_placed_count, spec_preempt, spec_ran_count, spec_reclaim, spec_replace,
+    spec_replace_enabled, spec_reserve, spec_same_record, spec_short, spec_store, spec_stutter,
+    spec_trim, spec_upper, spec_withdraw, spec_withdraw_enabled,
 };
+use crate::decision::{Candidates, Pick};
+use crate::requests::RequestRecord;
 #[cfg(verus_keep_ghost)]
 use crate::requests::{
-    spec_take, spec_in_flight_sum, ActiveStep, other_records_unchanged, rec_tla_eq,
+    ActiveStep, other_records_unchanged, rec_tla_eq, spec_in_flight_sum, spec_take,
 };
-use crate::contexts::Request as CtxRequest;
-use crate::requests::RequestRecord;
+use crate::scheduler::Work;
 
 verus! {
 
@@ -6038,7 +6038,6 @@ impl Machine for Serving {
 }
 
 } // verus!
-
 
 /// An answer of the step's decision: each batch's group, and the requests it computes with their
 /// tokens, every one a pick of the decision.

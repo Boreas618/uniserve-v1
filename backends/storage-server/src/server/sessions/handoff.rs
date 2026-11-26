@@ -20,8 +20,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use storage::protocol::{PageLayout, Region, Span, UnitLayout, UnitRun, planes};
 use evoserve::kv::Transport;
+use storage::protocol::{PageLayout, Region, Span, UnitLayout, UnitRun, planes};
 
 /// One rank's part of a region's units, as the rank stated it (`Request::Place`): the Storage
 /// Server of its host (`None` for this host), the runs of storage its units lie in, and how its

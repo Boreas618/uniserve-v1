@@ -158,7 +158,9 @@ fn a_change_of_numerics_while_requests_verify_resumes_each_to_its_length() {
     for right in [0, 3] {
         let mut harness = Deployment::tokens().speculative(3).verifying().build();
         drafter(&harness, right);
-        let ids: Vec<RequestId> = (1..=4).map(|id| harness.submit(token(id, 12, 24))).collect();
+        let ids: Vec<RequestId> = (1..=4)
+            .map(|id| harness.submit(token(id, 12, 24)))
+            .collect();
         harness.run_until(200, |harness| harness.tokens(ids[0]).len() >= 5);
 
         let (reply, paused) = bounded(1);
@@ -228,7 +230,9 @@ fn a_preemption_gives_back_the_checkpoints_a_rejected_verification_placed() {
         .verifying()
         .build();
     drafter(&harness, 0);
-    let ids: Vec<RequestId> = (1..=2).map(|id| harness.submit(token(id, 10, 24))).collect();
+    let ids: Vec<RequestId> = (1..=2)
+        .map(|id| harness.submit(token(id, 10, 24)))
+        .collect();
     harness.run_until(200, |harness| harness.tokens(ids[0]).len() >= 9);
 
     let (reply, paused) = bounded(1);

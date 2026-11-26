@@ -329,7 +329,9 @@ impl Deployment {
             let (other_inbox, _) = unbounded();
             let other_fake = FakeExecutor::new(&other_ids, self.written(), other_inbox);
             pool.open(&other, vec![other_fake])
-                .unwrap_or_else(|refusal| panic!("the buffer pool refuses the other layout: {refusal}"));
+                .unwrap_or_else(|refusal| {
+                    panic!("the buffer pool refuses the other layout: {refusal}")
+                });
         }
         let (opened, mut ends) = pool
             .open(&layout, vec![fake.clone()])

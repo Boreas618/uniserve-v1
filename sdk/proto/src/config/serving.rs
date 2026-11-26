@@ -173,11 +173,9 @@ pub fn dialable(address: &str) -> bool {
     if let Some(path) = address.strip_prefix("unix:") {
         return path.starts_with('/');
     }
-    address
-        .rsplit_once(':')
-        .is_some_and(|(host, port)| {
-            !host.is_empty() && !host.contains('/') && port.parse::<u16>().is_ok_and(|p| p > 0)
-        })
+    address.rsplit_once(':').is_some_and(|(host, port)| {
+        !host.is_empty() && !host.contains('/') && port.parse::<u16>().is_ok_and(|p| p > 0)
+    })
 }
 
 impl Default for ServerConfig {

@@ -523,9 +523,8 @@ pub(crate) fn bind(
                         .iter()
                         .map(|named| named.as_ref().map(|(name, part)| (name.as_str(), *part)))
                         .collect();
-                    let stream = Stream::new(device).with_context(|| {
-                        format!("creating device {}'s copy stream", device.0)
-                    })?;
+                    let stream = Stream::new(device)
+                        .with_context(|| format!("creating device {}'s copy stream", device.0))?;
                     service::lock(&cache)
                         .map_host_parts(&client, (&name_refs, part), stream)
                         .context("mapping the rank's parts of the host KV regions")?;
@@ -798,7 +797,11 @@ pub(crate) fn spawn(
 ) -> Result<(Arc<Route>, Vec<Arc<Worker>>)> {
     // The pages of one block of each class: a context class's shapes, and none stated for a
     // class of units, whose block is a page on each rank that backs it.
-    let shapes: Vec<usize> = layout.classes.iter().map(|class| class.pages.len()).collect();
+    let shapes: Vec<usize> = layout
+        .classes
+        .iter()
+        .map(|class| class.pages.len())
+        .collect();
 
     // Each rank's group, and its place among the group's ranks of this process.
     let mut placed: Vec<(GroupId, usize)> = Vec::with_capacity(ranks.len());
@@ -852,9 +855,10 @@ pub(crate) fn spawn(
         let (tables, runners) = {
             let Loaded::Text(text) = &mut rank.loaded;
             let mapped = text_regions(layout, opened, group);
-            let runner = text.runner.take().context(
-                "the rank's runner was spawned already, or the rank was never opened",
-            )?;
+            let runner = text
+                .runner
+                .take()
+                .context("the rank's runner was spawned already, or the rank was never opened")?;
             if let Some(barrier) = barriers.get(id) {
                 crate::runner::Forward::graphs(&runner).set_launch_barrier(Arc::clone(barrier));
             }

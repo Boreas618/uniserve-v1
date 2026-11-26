@@ -302,7 +302,6 @@ impl<C, T: Clone, E: ?Sized> Completion<C, T, E> {
         self.ready.notify_all();
         Some(callbacks)
     }
-
 }
 
 /// What a completion calls once its status lands.

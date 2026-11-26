@@ -10,11 +10,9 @@ use vstd::prelude::*;
 
 use crate::storage::Medium;
 
-use super::util::{
-    sat_add_u32, take_units,
-};
 #[cfg(verus_keep_ghost)]
 use super::util::{byte_interval, ranges_byte_set, ranges_wf};
+use super::util::{sat_add_u32, take_units};
 
 verus! {
 
@@ -2527,15 +2525,33 @@ mod tests {
     use super::*;
 
     fn region(units: u32, limit: u32) -> Region {
-        Region::new(0, "units", Medium::Device, 0, (64, 64), 1, units, limit, None)
+        Region::new(
+            0,
+            "units",
+            Medium::Device,
+            0,
+            (64, 64),
+            1,
+            units,
+            limit,
+            None,
+        )
     }
 
     fn free_pairs(region: &Region) -> Vec<(u32, u32)> {
-        region.free_slice().iter().map(|r| (r.first(), r.count())).collect()
+        region
+            .free_slice()
+            .iter()
+            .map(|r| (r.first(), r.count()))
+            .collect()
     }
 
     fn outside_pairs(region: &Region) -> Vec<(u32, u32)> {
-        region.outside_slice().iter().map(|r| (r.first(), r.count())).collect()
+        region
+            .outside_slice()
+            .iter()
+            .map(|r| (r.first(), r.count()))
+            .collect()
     }
 
     #[test]
@@ -2543,7 +2559,10 @@ mod tests {
         let mut region = region(8, 9);
         let first = region.take(3).unwrap();
         let second = region.take(2).unwrap();
-        assert_eq!((first.first, first.count, second.first, second.count), (1, 3, 4, 2));
+        assert_eq!(
+            (first.first, first.count, second.first, second.count),
+            (1, 3, 4, 2)
+        );
         assert_eq!(region.free_units(), 3);
 
         region.give(second);

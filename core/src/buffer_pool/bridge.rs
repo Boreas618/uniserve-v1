@@ -27,10 +27,9 @@ use crate::key::Key;
 #[cfg(verus_keep_ghost)]
 use crate::storage::GroupId;
 
+use super::BufferPool;
 #[cfg(verus_keep_ghost)]
-use super::region::{
-    Region, Run, lemma_runs_sum_bounds, runs_contains_unit, runs_sum, runs_wf,
-};
+use super::region::{Region, Run, lemma_runs_sum_bounds, runs_contains_unit, runs_sum, runs_wf};
 #[cfg(verus_keep_ghost)]
 use super::spec::{
     self, SpecCopy, SpecDeferred, SpecGroup, SpecOwner, SpecOwnerState, SpecPoolState, SpecRole,
@@ -38,7 +37,6 @@ use super::spec::{
 };
 #[cfg(verus_keep_ghost)]
 use super::{Block, ClientId};
-use super::BufferPool;
 
 verus! {
 

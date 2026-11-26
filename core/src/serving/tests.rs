@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU32;
 
 use super::*;
-use crate::contexts::{Kind, KeyForm};
+use crate::contexts::{KeyForm, Kind};
 use crate::decision::{Candidates, Pick};
 use crate::machine::{Machine, drain};
 
@@ -801,7 +801,11 @@ fn a_replaced_declaration_preempts_running_requests_and_maps_nothing_published_b
     assert_eq!(s.preempted(), vec![7]);
     let refused = s.refused;
     let _ = answer_next(&mut s, question, 1);
-    assert_eq!(s.refused, refused + 1, "the old question is answered by nothing");
+    assert_eq!(
+        s.refused,
+        refused + 1,
+        "the old question is answered by nothing"
+    );
 
     // Resumed: the block published under the old declaration is not mapped.
     s.take(Input::Resume { request: 7 });
@@ -863,7 +867,13 @@ fn decide_on(s: &mut Serving, group: GroupId, tokens: &[(RequestId, u32)]) -> Ve
 
 /// Request `request` arrives on group `home` with `prompt`, its prompt computed in one step
 /// that samples `token`; returns the model's open question.
-fn computed_on(s: &mut Serving, request: RequestId, home: GroupId, prompt: &[Token], token: Token) -> Vec<Output> {
+fn computed_on(
+    s: &mut Serving,
+    request: RequestId,
+    home: GroupId,
+    prompt: &[Token],
+    token: Token,
+) -> Vec<Output> {
     s.take(Input::Arrived(Arrival {
         request,
         prompt: prompt.to_vec(),
@@ -882,7 +892,9 @@ fn computed_on(s: &mut Serving, request: RequestId, home: GroupId, prompt: &[Tok
     let _ = answer_next(s, out, prompt.len() as u32);
     let out = decide_on(s, home, &[(request, prompt.len() as u32)]);
     let mut out = place(s, out);
-    let launch = launches(&mut out).pop_front().expect("the prompt step launches");
+    let launch = launches(&mut out)
+        .pop_front()
+        .expect("the prompt step launches");
     let question = out;
     let _ = finish(s, launch, &[&[token]]);
     question
@@ -902,12 +914,16 @@ fn a_lost_batch_drops_its_groups_steps_and_its_requests_continue_from_their_comm
     let _ = answer_next(&mut s, question, 1);
     let out = decide_on(&mut s, 0, &[(7, 1)]);
     let mut out = place(&mut s, out);
-    let first = launches(&mut out).pop_front().expect("7's first decode step");
+    let first = launches(&mut out)
+        .pop_front()
+        .expect("7's first decode step");
     let out = answer_next(&mut s, out, 1);
     assert!(out.is_empty());
     let out = decide_on(&mut s, 0, &[(7, 1)]);
     let mut out = place(&mut s, out);
-    let second = launches(&mut out).pop_front().expect("7's second decode step");
+    let second = launches(&mut out)
+        .pop_front()
+        .expect("7's second decode step");
     let question = out;
     let _ = answer_next(&mut s, other, 1);
     let out = decide_on(&mut s, 1, &[(8, 1)]);
@@ -920,17 +936,30 @@ fn a_lost_batch_drops_its_groups_steps_and_its_requests_continue_from_their_comm
     // is told nothing.
     s.take(first.lost());
     let out = settled(&mut s);
-    assert!(contains(&out, |o| matches!(o, Output::Release(r) if r.request() == 7)));
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Release(r) if r.request() == 7)
+    ));
     assert!(told(&out).is_empty());
     assert_eq!(s.view(7).map(|v| (v.computed, v.in_flight)), Some((4, 0)));
-    assert!(contains(&out, |o| matches!(o, Output::Next(n) if n.request() == 7)));
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Next(n) if n.request() == 7)
+    ));
     let asked = out;
     let refused = s.refusals();
     let _ = answer_next(&mut s, question, 1);
-    assert_eq!(s.refusals(), refused + 1, "the question before the loss is answered by nothing");
+    assert_eq!(
+        s.refusals(),
+        refused + 1,
+        "the question before the loss is answered by nothing"
+    );
 
     // The batch behind it was counted out with it: its report changes nothing.
-    s.take(second.finished(vec![RowOutcome::Done { tokens: vec![12], named: BTreeMap::new() }]));
+    s.take(second.finished(vec![RowOutcome::Done {
+        tokens: vec![12],
+        named: BTreeMap::new(),
+    }]));
     assert!(settled(&mut s).is_empty());
     assert_eq!(s.refusals(), refused + 2);
 
@@ -943,7 +972,9 @@ fn a_lost_batch_drops_its_groups_steps_and_its_requests_continue_from_their_comm
     let _ = answer_next(&mut s, asked, 1);
     let out = decide_on(&mut s, 0, &[(7, 1)]);
     let mut out = place(&mut s, out);
-    let launch = launches(&mut out).pop_front().expect("7's step after the loss");
+    let launch = launches(&mut out)
+        .pop_front()
+        .expect("7's step after the loss");
     assert_eq!(launch.rows()[0].base, 4);
     let _ = answer_next(&mut s, out, 1);
     let out = finish(&mut s, launch, &[&[11]]);
@@ -983,14 +1014,20 @@ fn a_lost_row_preempts_its_request_when_a_context_is_overwritten_in_place() {
 
     s.take(launch.lost());
     let out = settled(&mut s);
-    assert!(contains(&out, |o| matches!(o, Output::Release(r) if r.request() == 7)));
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Release(r) if r.request() == 7)
+    ));
     assert!(told(&out).is_empty());
     assert_eq!(s.preempted(), vec![7]);
 
     // Resumed: it maps the snapshot published at the block boundary and recomputes the rest.
     s.take(Input::Resume { request: 7 });
     let out = settled(&mut s);
-    assert!(contains(&out, |o| matches!(o, Output::Map(m) if m.request() == 7 && m.prefix() == 4)));
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Map(m) if m.request() == 7 && m.prefix() == 4)
+    ));
 }
 
 /// A request whose prompt was computed on one group moves to another with no step in flight:
@@ -1003,7 +1040,9 @@ fn a_request_moves_to_another_group_between_steps() {
     let _ = answer_next(&mut s, out, 5);
     let out = decide(&mut s, &[(7, 5)]);
     let mut out = place(&mut s, out);
-    let launch = launches(&mut out).pop_front().expect("the prompt step launches");
+    let launch = launches(&mut out)
+        .pop_front()
+        .expect("the prompt step launches");
     assert_eq!(launch.group(), 0);
     let question = out;
 
@@ -1015,7 +1054,10 @@ fn a_request_moves_to_another_group_between_steps() {
     assert_eq!(s.refused, 3);
 
     let _ = finish(&mut s, launch, &[&[10]]);
-    s.take(Input::MoveGroup { request: 7, group: 1 });
+    s.take(Input::MoveGroup {
+        request: 7,
+        group: 1,
+    });
     let mut out = settled(&mut s);
     let migrate = match out.pop() {
         Some(Output::Migrate(m)) => m,
@@ -1023,14 +1065,22 @@ fn a_request_moves_to_another_group_between_steps() {
     };
     assert!(out.is_empty());
     assert_eq!((migrate.request(), migrate.from(), migrate.to()), (7, 0, 1));
-    assert_eq!(migrate.copied().len(), 1, "the published prompt block is copied");
+    assert_eq!(
+        migrate.copied().len(),
+        1,
+        "the published prompt block is copied"
+    );
     s.take(migrate.migrated(vec![40]));
     assert!(settled(&mut s).is_empty());
 
     // The next step runs on group 1; an answer placing it on group 0 is refused.
     let _ = answer_next(&mut s, question, 1);
     s.decide(|requests, groups| {
-        let (group, _) = groups.split().into_iter().find(|(_, g)| *g == 0).expect("group 0");
+        let (group, _) = groups
+            .split()
+            .into_iter()
+            .find(|(_, g)| *g == 0)
+            .expect("group 0");
         let work = requests
             .split()
             .into_iter()
@@ -1038,9 +1088,16 @@ fn a_request_moves_to_another_group_between_steps() {
             .collect();
         vec![(group, work)]
     });
-    assert!(contains(&settled(&mut s), |o| matches!(o, Output::Fault(_))));
+    assert!(contains(&settled(&mut s), |o| matches!(
+        o,
+        Output::Fault(_)
+    )));
     s.decide(|requests, groups| {
-        let (group, _) = groups.split().into_iter().find(|(_, g)| *g == 1).expect("group 1");
+        let (group, _) = groups
+            .split()
+            .into_iter()
+            .find(|(_, g)| *g == 1)
+            .expect("group 1");
         let work = requests
             .split()
             .into_iter()
@@ -1049,9 +1106,14 @@ fn a_request_moves_to_another_group_between_steps() {
         vec![(group, work)]
     });
     let out = settled(&mut s);
-    assert!(contains(&out, |o| matches!(o, Output::Grow(g) if g.group() == 1)));
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Grow(g) if g.group() == 1)
+    ));
     let mut out = place(&mut s, out);
-    let launch = launches(&mut out).pop_front().expect("the decode step launches");
+    let launch = launches(&mut out)
+        .pop_front()
+        .expect("the decode step launches");
     assert_eq!(launch.group(), 1);
     let out = finish(&mut s, launch, &[&[11]]);
     assert_eq!(told(&out), vec![(7, &Event::Tokens(vec![11]))]);
@@ -1060,7 +1122,10 @@ fn a_request_moves_to_another_group_between_steps() {
     s.take(Input::Cancelled { request: 7 });
     let _ = settled(&mut s);
     s.take(Input::Reclaim { block: 40 });
-    assert!(contains(&settled(&mut s), |o| matches!(o, Output::Reclaim(r) if r.block() == 40 && r.granted())));
+    assert!(contains(
+        &settled(&mut s),
+        |o| matches!(o, Output::Reclaim(r) if r.block() == 40 && r.granted())
+    ));
 }
 
 /// A drained scheduler admits nothing, lets its preempted requests leave at once and its
@@ -1084,10 +1149,15 @@ fn a_drained_scheduler_evicts_its_requests_at_the_deadline() {
     let mut out = place(&mut s, out);
     let launch = launches(&mut out).pop_front().expect("7's prompt launches");
 
-    s.take(Input::Drain { deadline: Some(100) });
+    s.take(Input::Drain {
+        deadline: Some(100),
+    });
     let out = settled(&mut s);
     assert_eq!(told(&out), vec![(8, &Event::End(End::Evicted))]);
-    assert!(contains(&out, |o| matches!(o, Output::Forget(f) if f.request() == 8)));
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Forget(f) if f.request() == 8)
+    ));
     let out = arrive(&mut s, 9, &[1, 2], 8);
     assert_eq!(told(&out), vec![(9, &Event::End(End::Refused))]);
 
@@ -1101,12 +1171,18 @@ fn a_drained_scheduler_evicts_its_requests_at_the_deadline() {
     s.take(Input::Tick { now: 100 });
     let out = settled(&mut s);
     assert_eq!(told(&out), vec![(7, &Event::End(End::Evicted))]);
-    assert!(contains(&out, |o| matches!(o, Output::Forget(f) if f.request() == 7)));
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Forget(f) if f.request() == 7)
+    ));
     assert!(s.drained());
 
     s.take(Input::Uncordon);
     let out = arrive(&mut s, 9, &[1, 2], 8);
-    assert!(contains(&out, |o| matches!(o, Output::Admit(a) if a.request() == 9)));
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Admit(a) if a.request() == 9)
+    ));
 }
 
 /// A request a drain evicts while its committed positions end inside a block keeps that block
@@ -1139,11 +1215,20 @@ fn a_continuation_learns_the_pools_blocks_and_clones_its_predecessors_tail() {
     // which the drain's eviction keeps as a tail.
     first.take(Input::Drain { deadline: Some(0) });
     let out = settled(&mut first);
-    assert!(contains(&out, |o| matches!(o, Output::Publish(p) if p.tokens() == Some(1))));
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Publish(p) if p.tokens() == Some(1))
+    ));
     published(&out);
     assert_eq!(
-        keys.iter().map(|(index, _, form)| (*index, *form)).collect::<Vec<_>>(),
-        [(0, KeyForm::Prefix), (1, KeyForm::Prefix), (2, KeyForm::Tail)]
+        keys.iter()
+            .map(|(index, _, form)| (*index, *form))
+            .collect::<Vec<_>>(),
+        [
+            (0, KeyForm::Prefix),
+            (1, KeyForm::Prefix),
+            (2, KeyForm::Tail)
+        ]
     );
 
     // The continuation holds the prompt and the token the first life generated.
@@ -1163,7 +1248,10 @@ fn a_continuation_learns_the_pools_blocks_and_clones_its_predecessors_tail() {
         import: None,
     }));
     let out = settled(&mut next);
-    assert!(!contains(&out, |o| matches!(o, Output::Map(_) | Output::Next(_))));
+    assert!(!contains(&out, |o| matches!(
+        o,
+        Output::Map(_) | Output::Next(_)
+    )));
     let list = out
         .into_iter()
         .find_map(|o| match o {

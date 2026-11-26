@@ -64,9 +64,9 @@ use crate::storage::{Completion, Context, GroupId, Location, OwnerId, Page, Requ
 use crate::machine::Machine;
 
 use super::arena;
-use super::machine::Output;
 #[cfg(verus_keep_ghost)]
 use super::keeps_outputs;
+use super::machine::Output;
 use super::{
     BlockId, BufferPool, ClientId, Held, QueueId, Taken, Validity, table_get, table_insert,
     table_remove,
@@ -1964,11 +1964,15 @@ fn composed(moves: Vec<(Page, Location)>) -> (Vec<(Page, Location)>, Vec<Page>) 
     // The moves so far, in order, and the index of the move that brings a page to each place.
     let mut copies: Vec<Option<(Page, Location)>> = Vec::with_capacity(moves.len());
     let mut vacated: Vec<Page> = Vec::new();
-    let mut arriving: std::collections::BTreeMap<(u32, u64, u64), usize> = std::collections::BTreeMap::new();
+    let mut arriving: std::collections::BTreeMap<(u32, u64, u64), usize> =
+        std::collections::BTreeMap::new();
     for (page, to) in moves {
         let at = (page.arena, page.offset, page.bytes);
         // A place arriving names the move that is still bringing its page there.
-        match arriving.remove(&at).and_then(|index| copies[index].map(|(first, _)| (index, first))) {
+        match arriving
+            .remove(&at)
+            .and_then(|index| copies[index].map(|(first, _)| (index, first)))
+        {
             Some((index, first)) => {
                 vacated.push(page);
                 if to == Location::Page(first) {
@@ -2061,14 +2065,23 @@ impl BufferPool {
             for output in ledger.outstanding() {
                 match output {
                     arena::Output::Allocate(question) => {
-                        outstanding.push(Output::Allocate(Allocate { ledger: *name, question }));
+                        outstanding.push(Output::Allocate(Allocate {
+                            ledger: *name,
+                            question,
+                        }));
                     }
                     arena::Output::Migrate(question) => {
-                        outstanding.push(Output::Migrate(Migrate { ledger: *name, question }));
+                        outstanding.push(Output::Migrate(Migrate {
+                            ledger: *name,
+                            question,
+                        }));
                     }
                     // A move made before the lease passed is carried out by the workers of the
                     // lessee that named it, which the image states: its token goes back to them.
-                    arena::Output::Move(inner) => outstanding.push(Output::Move(Move { ledger: *name, inner })),
+                    arena::Output::Move(inner) => outstanding.push(Output::Move(Move {
+                        ledger: *name,
+                        inner,
+                    })),
                     _ => {}
                 }
             }

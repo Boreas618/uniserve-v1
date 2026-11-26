@@ -424,8 +424,8 @@ impl StorageClient {
             .map(|entry| entry.bytes)
             .sum();
 
-        let untaken = untaken_device_bytes(&listing, scope, self.epoch, gpu, &state.taken)
-            .min(total);
+        let untaken =
+            untaken_device_bytes(&listing, scope, self.epoch, gpu, &state.taken).min(total);
 
         Ok((total.saturating_sub(untaken), untaken))
     }
@@ -1103,7 +1103,6 @@ impl StorageClient {
             client.host_part(region.to_owned(), part, bytes, numa_node)
         })
     }
-
 }
 
 /// The buffer pool's statement of `runs`: each run of a field of the rank's units, with the GPU
@@ -1319,9 +1318,9 @@ impl ExclusiveStorage for StorageClient {
         let t_import = std::time::Instant::now();
         let imported: Vec<(Arc<Storage>, Vec<bool>)> = if configs.len() == 1 {
             let config = &configs[0];
-            let item = fetched.pop().ok_or_else(|| {
-                Error::Invariant("segmented_many fetched no plane".into())
-            })?;
+            let item = fetched
+                .pop()
+                .ok_or_else(|| Error::Invariant("segmented_many fetched no plane".into()))?;
             let keys = item.keys;
             let storage = Storage::segmented(config.device, &config.lengths(), config.access)?;
             let mapped = import_found(&storage, &keys, item.found)?;
@@ -1345,11 +1344,9 @@ impl ExclusiveStorage for StorageClient {
                     }));
                 }
                 for handle in handles {
-                    results.push(
-                        handle
-                            .join()
-                            .map_err(|_| Error::Invariant("a plane import thread panicked".into()))??,
-                    );
+                    results.push(handle.join().map_err(|_| {
+                        Error::Invariant("a plane import thread panicked".into())
+                    })??);
                 }
                 Ok::<(), Error>(())
             })?;
@@ -1400,7 +1397,8 @@ impl ExclusiveStorage for StorageClient {
         }
 
         let mut out = Vec::with_capacity(configs.len());
-        for ((item, (storage, _)), created) in fetched.into_iter().zip(imported).zip(created_flags) {
+        for ((item, (storage, _)), created) in fetched.into_iter().zip(imported).zip(created_flags)
+        {
             for (index, key) in item.keys.iter().enumerate() {
                 if storage.segment_mapped(index)? {
                     state.taken.insert(*key);
@@ -1588,7 +1586,11 @@ fn untaken_device_bytes(
         })
         .map(|tensor| {
             if tensor.dtype == "uint8" && !tensor.shape.is_empty() {
-                tensor.shape.iter().copied().fold(1_u64, u64::saturating_mul)
+                tensor
+                    .shape
+                    .iter()
+                    .copied()
+                    .fold(1_u64, u64::saturating_mul)
             } else {
                 tensor.storage_bytes
             }
@@ -1902,7 +1904,8 @@ mod tests {
         let all_untaken = untaken_device_bytes(&listing, &scope, 3, gpu, &BTreeSet::new());
         assert_eq!(all_untaken, 4 * 4096);
 
-        let one_taken = untaken_device_bytes(&listing, &scope, 3, gpu, &BTreeSet::from([Key([1; 32])]));
+        let one_taken =
+            untaken_device_bytes(&listing, &scope, 3, gpu, &BTreeSet::from([Key([1; 32])]));
         assert_eq!(one_taken, 3 * 4096);
     }
 }

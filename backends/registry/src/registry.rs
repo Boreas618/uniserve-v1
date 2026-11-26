@@ -4,10 +4,10 @@
 
 use std::time::Instant as Clock;
 
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use evoserve::abi;
 use evoserve_core::Registry as CoreRegistry;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use wasmtime::Store;
 
 use crate::instance::{
@@ -237,7 +237,12 @@ impl Registry {
                     state.table.unregister(interface, &path);
                 }
                 Err(refusal) => {
-                    tracing::warn!(interface, path, ?refusal, "the mount point is not unmounted");
+                    tracing::warn!(
+                        interface,
+                        path,
+                        ?refusal,
+                        "the mount point is not unmounted"
+                    );
                 }
             }
         }
@@ -304,11 +309,14 @@ impl Registry {
                 key: key.to_owned(),
             })?;
         let state = self.store.data_mut();
-        let lease = state.mount_table.lease(interface, &path).map_err(|refusal| {
-            Error::Ended(format!(
-                "the mount point of the {interface} at `{path}` lends no share: {refusal:?}"
-            ))
-        })?;
+        let lease = state
+            .mount_table
+            .lease(interface, &path)
+            .map_err(|refusal| {
+                Error::Ended(format!(
+                    "the mount point of the {interface} at `{path}` lends no share: {refusal:?}"
+                ))
+            })?;
         // The mount point names the registration the table resolves: both took the same
         // registrations in the same order, and both unmount together.
         if state.implementations.get(lease.implementation() as usize) != Some(&entry) {

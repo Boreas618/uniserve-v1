@@ -66,9 +66,9 @@ impl Json {
     fn obj(entries: Vec<(&str, Json)>) -> Self {
         Self::Obj(
             entries
-.into_iter()
-.map(|(k, v)| (k.to_owned(), v))
-.collect(),
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v))
+                .collect(),
         )
     }
 
@@ -136,10 +136,7 @@ impl Json {
         let Self::Obj(fields) = self else {
             return None;
         };
-        fields
-.iter_mut()
-.find(|(k, _)| k == key)
-.map(|(_, v)| v)
+        fields.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 
     fn is_step(&self, action: &str, refused: bool) -> bool {
@@ -219,35 +216,35 @@ impl RegConfig {
     fn to_json(&self) -> Json {
         let obj_iface = Json::Obj(
             self.obj_iface
-.iter()
-.map(|(o, i)| ((*o).to_owned(), Json::str(*i)))
-.collect(),
+                .iter()
+                .map(|(o, i)| ((*o).to_owned(), Json::str(*i)))
+                .collect(),
         );
         let init_table = Json::Obj(
             self.paths
-.iter()
-.map(|p| {
+                .iter()
+                .map(|p| {
                     let v = self
-.init_table
-.get(p)
-.map(|s| s.iter().map(|m| Json::str(*m)).collect())
-.unwrap_or_default();
+                        .init_table
+                        .get(p)
+                        .map(|s| s.iter().map(|m| Json::str(*m)).collect())
+                        .unwrap_or_default();
                     ((*p).to_owned(), Json::Arr(v))
                 })
-.collect(),
+                .collect(),
         );
         let base_table = Json::Obj(
             self.paths
-.iter()
-.map(|p| {
+                .iter()
+                .map(|p| {
                     let v = self
-.base_table
-.get(p)
-.map(|s| s.iter().map(|m| Json::str(*m)).collect())
-.unwrap_or_default();
+                        .base_table
+                        .get(p)
+                        .map(|s| s.iter().map(|m| Json::str(*m)).collect())
+                        .unwrap_or_default();
                     ((*p).to_owned(), Json::Arr(v))
                 })
-.collect(),
+                .collect(),
         );
         Json::obj(vec![
             (
@@ -282,7 +279,12 @@ impl RegConfig {
             ),
             (
                 "handles",
-                Json::Arr(self.handles.iter().map(|h| Json::Uint(u64::from(*h))).collect()),
+                Json::Arr(
+                    self.handles
+                        .iter()
+                        .map(|h| Json::Uint(u64::from(*h)))
+                        .collect(),
+                ),
             ),
             (
                 "paths",
@@ -329,17 +331,17 @@ fn access_name(access: Access) -> &'static str {
 /// its public `Clone` + `unregister` API.
 fn registry_stacks(reg: &Registry<String>, paths: &[&str]) -> BTreeMap<String, Vec<String>> {
     let mut stacks: BTreeMap<String, Vec<String>> = paths
-.iter()
-.map(|p| ((*p).to_owned(), Vec::new()))
-.collect();
+        .iter()
+        .map(|p| ((*p).to_owned(), Vec::new()))
+        .collect();
     let mut copy = reg.clone();
     // Pop deepest paths first so parent registrations are not shadowed when draining child stacks.
     let mut ordered: Vec<&str> = paths.to_vec();
     ordered.sort_by(|a, b| {
         b.matches('/')
-.count()
-.cmp(&a.matches('/').count())
-.then_with(|| a.cmp(b))
+            .count()
+            .cmp(&a.matches('/').count())
+            .then_with(|| a.cmp(b))
     });
     for p in ordered {
         let mut popped = Vec::new();
@@ -480,33 +482,33 @@ impl RegistryDriver {
                 BTreeMap::new()
             };
             let per_path = self
-.cfg
-.paths
-.iter()
-.map(|p| {
+                .cfg
+                .paths
+                .iter()
+                .map(|p| {
                     let entries = stacks
-.get(*p)
-.map(|v| v.iter().map(|m| Json::str(m.clone())).collect())
-.unwrap_or_default();
+                        .get(*p)
+                        .map(|v| v.iter().map(|m| Json::str(m.clone())).collect())
+                        .unwrap_or_default();
                     ((*p).to_owned(), Json::Arr(entries))
                 })
-.collect();
+                .collect();
             reg_tables.push((r.to_owned(), Json::Obj(per_path)));
         }
 
         let htable = self
-.cfg
-.instances
-.iter()
-.map(|&inst| {
+            .cfg
+            .instances
+            .iter()
+            .map(|&inst| {
                 let Some(tbl) = self.handles.get(inst) else {
                     panic!("missing handles for {inst}");
                 };
                 let slots = self
-.cfg
-.handles
-.iter()
-.map(|&h| {
+                    .cfg
+                    .handles
+                    .iter()
+                    .map(|&h| {
                         // What the handle names: its entry's object (read through `check`), and the
                         // interface, extent, access and term `info` reports.
                         let entry = match tbl.info(h) {
@@ -528,17 +530,23 @@ impl RegistryDriver {
                                 ("present", Json::Bool(false)),
                                 ("obj", Json::str("none")),
                                 ("iface", Json::str("none")),
-                                ("ext", extent_json(Extent { offset: 0, length: 0 })),
+                                (
+                                    "ext",
+                                    extent_json(Extent {
+                                        offset: 0,
+                                        length: 0,
+                                    }),
+                                ),
                                 ("access", Json::str("Read")),
                                 ("term", Json::str("Call")),
                             ]),
                         };
                         (h.to_string(), entry)
                     })
-.collect();
+                    .collect();
                 (inst.to_owned(), Json::Obj(slots))
             })
-.collect();
+            .collect();
 
         let triple = |t: &(String, String, usize)| {
             Json::Arr(vec![
@@ -580,18 +588,18 @@ impl RegistryDriver {
                 "in_call",
                 Json::Obj(
                     self.in_call
-.iter()
-.map(|(k, v)| ((*k).to_owned(), Json::Bool(*v)))
-.collect(),
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), Json::Bool(*v)))
+                        .collect(),
                 ),
             ),
             (
                 "call_target",
                 Json::Obj(
                     self.call_target
-.iter()
-.map(|(k, v)| ((*k).to_owned(), triple(v)))
-.collect(),
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), triple(v)))
+                        .collect(),
                 ),
             ),
             ("htable", Json::Obj(htable)),
@@ -634,9 +642,9 @@ impl RegistryDriver {
         let can = self.step_active && !self.in_call[inst];
         let resolved = if can {
             self.binding
-.serving()
-.resolve_with_path(REG_IFACE, key)
-.map(|(p, _)| p.to_owned())
+                .serving()
+                .resolve_with_path(REG_IFACE, key)
+                .map(|(p, _)| p.to_owned())
         } else {
             None
         };
@@ -670,7 +678,7 @@ impl RegistryDriver {
         }
         self.in_call.insert(inst, false);
         self.call_target
-.insert(inst, ("none".to_owned(), "none".to_owned(), 0));
+            .insert(inst, ("none".to_owned(), "none".to_owned(), 0));
         self.record("EndCall", Json::obj(vec![("i", Json::str(inst))]), false);
     }
 
@@ -836,9 +844,9 @@ impl RegistryDriver {
         let res = match self.binding.prepared_mut() {
             Some(prepared) => prepared.register(REG_IFACE, path, implementation.to_owned()),
             None => self
-.binding
-.serving_mut()
-.register(REG_IFACE, path, implementation.to_owned()),
+                .binding
+                .serving_mut()
+                .register(REG_IFACE, path, implementation.to_owned()),
         };
         self.record(
             "Register",
@@ -910,10 +918,10 @@ impl RegistryDriver {
             return None;
         }
         let resolved_path = self
-.binding
-.serving()
-.resolve_with_path(REG_IFACE, key)
-.map(|(p, _)| p.to_owned());
+            .binding
+            .serving()
+            .resolve_with_path(REG_IFACE, key)
+            .map(|(p, _)| p.to_owned());
         let Some(path) = resolved_path else {
             self.record("Unregister", Json::obj(vec![("k", Json::str(key))]), true);
             return None;
@@ -923,7 +931,7 @@ impl RegistryDriver {
         let removed = self.binding.serving_mut().unregister(REG_IFACE, key);
         assert!(removed.is_some());
         self.removed_entries
-.insert((self.serving_reg.to_owned(), path, idx));
+            .insert((self.serving_reg.to_owned(), path, idx));
         self.record("Unregister", Json::obj(vec![("k", Json::str(key))]), false);
         removed
     }
@@ -934,10 +942,22 @@ fn export_registry_traces() {
     // Slot 1 at generation 1: bits 0..20 hold the slot's number, bits 20..32 its generation.
     const REUSED: Handle = (1 << 20) | 1;
     // The bytes of the objects of the runs, and the parts of them views name.
-    const EIGHT: Extent = Extent { offset: 0, length: 8 };
-    const ONE: Extent = Extent { offset: 0, length: 1 };
-    const LOW: Extent = Extent { offset: 0, length: 4 };
-    const HIGH: Extent = Extent { offset: 4, length: 4 };
+    const EIGHT: Extent = Extent {
+        offset: 0,
+        length: 8,
+    };
+    const ONE: Extent = Extent {
+        offset: 0,
+        length: 1,
+    };
+    const LOW: Extent = Extent {
+        offset: 0,
+        length: 4,
+    };
+    const HIGH: Extent = Extent {
+        offset: 4,
+        length: 4,
+    };
 
     // Positive 1: full Handles lifecycle across 2 instances, shared/writable objects, interfaces,
     // derivation, downgrade, borrowing, aliasing refusal, release, end_call cleanup, slot reuse.
@@ -1019,7 +1039,7 @@ fn export_registry_traces() {
         ));
         assert!(matches!(
             drv.base_call1("i1", "Tensor", h_queue, Access::Read),
-            Err(Fault::WrongInterface {.. })
+            Err(Fault::WrongInterface { .. })
         ));
         assert!(matches!(
             drv.base_call1("i1", "Tensor", h_weight, Access::Write),
@@ -1093,7 +1113,10 @@ fn export_registry_traces() {
         // Instance i2 can now exclusively hold o_buf for write.
         assert!(drv.invoke("i2", "op"));
         let h2 = drv.lend("i2", "o_buf", EIGHT, Access::Write, Term::Call);
-        assert_eq!(drv.base_call1("i2", "Tensor", h2, Access::Write), Ok("o_buf"));
+        assert_eq!(
+            drv.base_call1("i2", "Tensor", h2, Access::Write),
+            Ok("o_buf")
+        );
         drv.end_call("i2");
         drv.end_step();
         drv.lines
@@ -1159,7 +1182,7 @@ fn export_registry_traces() {
         // Sealed serving registry refuses further registrations.
         assert!(matches!(
             drv.register("op/prefill", "patch"),
-            Err(Fault::Sealed {.. })
+            Err(Fault::Sealed { .. })
         ));
 
         // Same-path fallback: op/prefill pops "patch" -> reveals "fast".
@@ -1219,7 +1242,10 @@ fn export_registry_traces() {
         assert!(drv.invoke("i2", "sched"));
         let h2 = drv.lend("i2", "o_rw", ONE, Access::Write, Term::Call);
         assert_eq!(drv.base_call1("i1", "Tensor", h1, Access::Read), Ok("o_w"));
-        assert_eq!(drv.base_call1("i2", "Tensor", h2, Access::Write), Ok("o_rw"));
+        assert_eq!(
+            drv.base_call1("i2", "Tensor", h2, Access::Write),
+            Ok("o_rw")
+        );
         drv.end_call("i1");
         drv.end_call("i2");
         drv.end_step();
@@ -1272,7 +1298,11 @@ fn export_registry_traces() {
     write_jsonl(
         "registry",
         "neg_write_readonly",
-        &mark_negative(neg2, "neg_write_readonly", "BaseCall1 Write on ReadOnly weight"),
+        &mark_negative(
+            neg2,
+            "neg_write_readonly",
+            "BaseCall1 Write on ReadOnly weight",
+        ),
     );
 
     // Negative 3: Aliased BaseCall2 (Read + Write on same handle) claimed accepted (violates R2).
@@ -1288,7 +1318,11 @@ fn export_registry_traces() {
     write_jsonl(
         "registry",
         "neg_aliased_write",
-        &mark_negative(neg3, "neg_aliased_write", "BaseCall2 aliased Write accepted"),
+        &mark_negative(
+            neg3,
+            "neg_aliased_write",
+            "BaseCall2 aliased Write accepted",
+        ),
     );
 
     // Negative 4: Lent handle left present in htable after EndCall (violates R1).
@@ -1296,10 +1330,10 @@ fn export_registry_traces() {
     for rec in neg4.iter_mut().skip(1) {
         if rec.is_step("EndCall", false) {
             if let Some(slot2) = rec
-.get_mut("state")
-.and_then(|s| s.get_mut("htable"))
-.and_then(|h| h.get_mut("i1"))
-.and_then(|i| i.get_mut("2"))
+                .get_mut("state")
+                .and_then(|s| s.get_mut("htable"))
+                .and_then(|h| h.get_mut("i1"))
+                .and_then(|i| i.get_mut("2"))
             {
                 if let Some(p) = slot2.get_mut("present") {
                     *p = Json::Bool(true);
@@ -1317,7 +1351,11 @@ fn export_registry_traces() {
     write_jsonl(
         "registry",
         "neg_leaked_lent_handle",
-        &mark_negative(neg4, "neg_leaked_lent_handle", "Lent handle survives EndCall"),
+        &mark_negative(
+            neg4,
+            "neg_leaked_lent_handle",
+            "Lent handle survives EndCall",
+        ),
     );
 
     // Negative 5: Unregister wipes entire path stack instead of popping top (violates R5).
@@ -1325,10 +1363,10 @@ fn export_registry_traces() {
     for rec in neg5.iter_mut().skip(1) {
         if rec.is_step("Unregister", false) {
             if let Some(stack) = rec
-.get_mut("state")
-.and_then(|s| s.get_mut("reg_table"))
-.and_then(|rt| rt.get_mut("r4"))
-.and_then(|r4| r4.get_mut("op/prefill"))
+                .get_mut("state")
+                .and_then(|s| s.get_mut("reg_table"))
+                .and_then(|rt| rt.get_mut("r4"))
+                .and_then(|r4| r4.get_mut("op/prefill"))
             {
                 *stack = Json::Arr(vec![]);
             }
@@ -1390,7 +1428,12 @@ impl ConnectionsDriver {
                 Json::obj(vec![
                     (
                         "listeners",
-                        Json::Arr(listeners.iter().map(|l| Json::Uint(u64::from(*l))).collect()),
+                        Json::Arr(
+                            listeners
+                                .iter()
+                                .map(|l| Json::Uint(u64::from(*l)))
+                                .collect(),
+                        ),
                     ),
                     (
                         "conns",
@@ -1404,7 +1447,8 @@ impl ConnectionsDriver {
     }
 
     fn snapshot_state(&self) -> Json {
-        let bytes_arr = |bs: &[u8]| Json::Arr(bs.iter().map(|&b| Json::Uint(u64::from(b))).collect());
+        let bytes_arr =
+            |bs: &[u8]| Json::Arr(bs.iter().map(|&b| Json::Uint(u64::from(b))).collect());
         let mut cstate = Vec::new();
         let mut rx_buf = Vec::new();
         let mut rx_off = Vec::new();
@@ -1470,10 +1514,10 @@ impl ConnectionsDriver {
                 "listeners",
                 Json::Arr(
                     self.machine
-.listeners()
-.iter()
-.map(|l| Json::Uint(u64::from(*l)))
-.collect(),
+                        .listeners()
+                        .iter()
+                        .map(|l| Json::Uint(u64::from(*l)))
+                        .collect(),
                 ),
             ),
             ("cstate", Json::Obj(cstate)),
@@ -1513,7 +1557,11 @@ impl ConnectionsDriver {
                     .cloned()
                     .unwrap_or_default();
                 rx_hist.extend_from_slice(self.machine.unread(connection));
-                let mut tx_hist = self.obs_written.get(&connection).cloned().unwrap_or_default();
+                let mut tx_hist = self
+                    .obs_written
+                    .get(&connection)
+                    .cloned()
+                    .unwrap_or_default();
                 tx_hist.extend_from_slice(self.machine.pending_write(connection));
                 (
                     connection,
@@ -1559,7 +1607,10 @@ impl ConnectionsDriver {
             ),
             ConnInput::AcceptStart { connection, len } => (
                 "AcceptStart",
-                Json::obj(vec![("c", Json::Uint(*connection)), ("n", Json::usize(*len))]),
+                Json::obj(vec![
+                    ("c", Json::Uint(*connection)),
+                    ("n", Json::usize(*len)),
+                ]),
             ),
             ConnInput::AcceptNeedMore(answer) => (
                 "AcceptNeedMore",
@@ -1602,10 +1653,9 @@ impl ConnectionsDriver {
                 "WriteError",
                 Json::obj(vec![("c", Json::Uint(failed.connection()))]),
             ),
-            ConnInput::Close { connection } => (
-                "Close",
-                Json::obj(vec![("c", Json::Uint(*connection))]),
-            ),
+            ConnInput::Close { connection } => {
+                ("Close", Json::obj(vec![("c", Json::Uint(*connection))]))
+            }
             ConnInput::DaemonExecStart => ("DaemonExecStart", Json::obj(vec![])),
             ConnInput::DaemonExecFinish(_) => ("DaemonExecFinish", Json::obj(vec![])),
             ConnInput::DaemonExecCancel(_) => ("DaemonExecCancel", Json::obj(vec![])),
@@ -1635,7 +1685,10 @@ impl ConnectionsDriver {
                     held.extend_from_slice(call.bytes());
                 }
                 ConnOutput::Delivered(delivered) => {
-                    let entry = self.obs_delivered.entry(delivered.connection()).or_default();
+                    let entry = self
+                        .obs_delivered
+                        .entry(delivered.connection())
+                        .or_default();
                     assert_eq!(delivered.offset(), entry.len());
                     entry.extend_from_slice(delivered.bytes());
                     self.obs_peeked.remove(&delivered.connection());
@@ -1652,11 +1705,9 @@ impl ConnectionsDriver {
                 _ => {}
             }
         }
-        if !refused
-            && let Some((cid, rx_hist, rx_off, tx_hist, tx_off)) = closing_snap
-        {
+        if !refused && let Some((cid, rx_hist, rx_off, tx_hist, tx_off)) = closing_snap {
             self.closed_final
-.insert(cid, (rx_hist, rx_off, tx_hist, tx_off));
+                .insert(cid, (rx_hist, rx_off, tx_hist, tx_off));
         }
         self.seq += 1;
         let state = self.snapshot_state();
@@ -1687,7 +1738,10 @@ impl ConnectionsDriver {
         let (machine, adopted) = Connections::restore(snap);
         self.machine = machine;
         let out2 = self.apply(adopted.finished());
-        assert!(matches!(out2.first(), Some(ConnOutput::ExecFinished { .. })));
+        assert!(matches!(
+            out2.first(),
+            Some(ConnOutput::ExecFinished { .. })
+        ));
     }
 
     /// The report of `count` bytes of the write the machine handed at the committed offset.
@@ -1716,13 +1770,12 @@ fn export_connections_traces() {
         // Refusal: duplicate Accept / Establish on an already-used connection, and a dial's
         // settlement with no dial outstanding.
         assert!(matches!(
-            drv.apply(recorded::accept(1, 1))
-.as_slice(),
+            drv.apply(recorded::accept(1, 1)).as_slice(),
             [ConnOutput::Fault(_)]
         ));
         assert!(matches!(
             drv.apply(recorded::dial_failed("127.0.0.1:80".to_owned()))
-.as_slice(),
+                .as_slice(),
             [ConnOutput::Fault(_)]
         ));
         drv.apply(ConnInput::Connect {
@@ -1751,7 +1804,7 @@ fn export_connections_traces() {
                 connection: 1,
                 len: 0
             })
-.as_slice(),
+            .as_slice(),
             [ConnOutput::Fault(_)]
         ));
         assert!(matches!(
@@ -1759,7 +1812,7 @@ fn export_connections_traces() {
                 connection: 1,
                 len: 10
             })
-.as_slice(),
+            .as_slice(),
             [ConnOutput::Fault(_)]
         ));
         drv.apply(ConnInput::AcceptStart {
@@ -1801,8 +1854,7 @@ fn export_connections_traces() {
             bytes: b"OK\r\n".to_vec(),
         });
         assert!(matches!(
-            drv.apply(drv.written(1, 10))
-.as_slice(),
+            drv.apply(drv.written(1, 10)).as_slice(),
             [ConnOutput::Fault(_)]
         ));
         drv.apply(drv.written(1, 2));
@@ -1814,7 +1866,7 @@ fn export_connections_traces() {
                 connection: 1,
                 bytes: b"x".to_vec()
             })
-.as_slice(),
+            .as_slice(),
             [ConnOutput::Fault(_)]
         ));
         assert!(matches!(
@@ -1879,12 +1931,11 @@ fn export_connections_traces() {
                 connection: 1,
                 bytes: b"z".to_vec()
             })
-.as_slice(),
+            .as_slice(),
             [ConnOutput::Fault(_)]
         ));
         assert!(matches!(
-            drv.apply(recorded::commit(1, 0, 2))
-.as_slice(),
+            drv.apply(recorded::commit(1, 0, 2)).as_slice(),
             [ConnOutput::Fault(_)]
         ));
         assert!(matches!(
@@ -1893,7 +1944,7 @@ fn export_connections_traces() {
                 generation: 0,
                 bytes: b"no".to_vec()
             })
-.as_slice(),
+            .as_slice(),
             [ConnOutput::Fault(_)]
         ));
         drv.apply(drv.finished());
@@ -1924,12 +1975,11 @@ fn export_connections_traces() {
                 connection: 1,
                 len: 3
             })
-.as_slice(),
+            .as_slice(),
             [ConnOutput::Fault(_)]
         ));
         assert!(matches!(
-            drv.apply(recorded::commit(1, 0, 3))
-.as_slice(),
+            drv.apply(recorded::commit(1, 0, 3)).as_slice(),
             [ConnOutput::Fault(_)]
         ));
 
@@ -1944,13 +1994,11 @@ fn export_connections_traces() {
             len: 3,
         });
         assert!(matches!(
-            drv.apply(recorded::commit(1, 0, 3))
-.as_slice(),
+            drv.apply(recorded::commit(1, 0, 3)).as_slice(),
             [ConnOutput::Fault(_)]
         ));
         assert!(matches!(
-            drv.apply(recorded::need_more(1, 0))
-.as_slice(),
+            drv.apply(recorded::need_more(1, 0)).as_slice(),
             [ConnOutput::Fault(_)]
         ));
         assert!(matches!(
@@ -1959,7 +2007,7 @@ fn export_connections_traces() {
                 generation: 0,
                 bytes: b"bad".to_vec()
             })
-.as_slice(),
+            .as_slice(),
             [ConnOutput::Fault(_)]
         ));
 
@@ -1984,7 +2032,8 @@ fn export_connections_traces() {
 
     // Positive 3: 3 interleaved connections across exec, loss, and isolated write error.
     let multi_trace = {
-        let mut drv = ConnectionsDriver::new("pos_multi_conn_interleaved", vec![1, 2], vec![1, 2, 3]);
+        let mut drv =
+            ConnectionsDriver::new("pos_multi_conn_interleaved", vec![1, 2], vec![1, 2, 3]);
         drv.apply(ConnInput::Take { listener: 1 });
         drv.apply(recorded::accept(1, 1));
         drv.apply(ConnInput::Take { listener: 2 });
@@ -2176,9 +2225,9 @@ fn export_connections_traces() {
     for rec in neg3.iter_mut().skip(1) {
         if rec.is_step("DaemonExecStart", false) {
             if let Some(c1) = rec
-.get_mut("state")
-.and_then(|s| s.get_mut("cstate"))
-.and_then(|cs| cs.get_mut("1"))
+                .get_mut("state")
+                .and_then(|s| s.get_mut("cstate"))
+                .and_then(|cs| cs.get_mut("1"))
             {
                 *c1 = Json::str("closed");
             }
@@ -2200,9 +2249,9 @@ fn export_connections_traces() {
     for rec in neg4.iter_mut().skip(1) {
         if rec.is_step("AcceptCommit", false) {
             if let Some(c1) = rec
-.get_mut("state")
-.and_then(|s| s.get_mut("rx_off"))
-.and_then(|ro| ro.get_mut("1"))
+                .get_mut("state")
+                .and_then(|s| s.get_mut("rx_off"))
+                .and_then(|ro| ro.get_mut("1"))
             {
                 *c1 = Json::usize(0);
             }
@@ -2341,9 +2390,9 @@ impl RequestsDriver {
                         "prompt_len",
                         Json::Obj(
                             prompt_len
-.iter()
-.map(|(q, l)| (q.to_string(), Json::usize(*l)))
-.collect(),
+                                .iter()
+                                .map(|(q, l)| (q.to_string(), Json::usize(*l)))
+                                .collect(),
                         ),
                     ),
                     ("max_in_flight", Json::usize(2)),
@@ -2391,7 +2440,12 @@ impl RequestsDriver {
                     rstate.push((k.clone(), Json::str(st_s)));
                     prompt.push((
                         k.clone(),
-                        Json::Arr(rec.prompt.iter().map(|&t| Json::Uint(u64::from(t))).collect()),
+                        Json::Arr(
+                            rec.prompt
+                                .iter()
+                                .map(|&t| Json::Uint(u64::from(t)))
+                                .collect(),
+                        ),
                     ));
                     seed.push((k.clone(), Json::Uint(rec.seed)));
                     stop.push((k.clone(), stop_json(&rec.stop)));
@@ -2399,17 +2453,17 @@ impl RequestsDriver {
                         k.clone(),
                         Json::Arr(
                             rec.generated
-.iter()
-.map(|&t| Json::Uint(u64::from(t)))
-.collect(),
+                                .iter()
+                                .map(|&t| Json::Uint(u64::from(t)))
+                                .collect(),
                         ),
                     ));
                     rec_pos.push((k.clone(), Json::usize(rec.rec_pos)));
                     durable_pos.push((k.clone(), Json::usize(rec.durable_pos)));
                     let origins = rec
-.origins
-.iter()
-.map(|o| {
+                        .origins
+                        .iter()
+                        .map(|o| {
                             Json::obj(vec![
                                 ("from_launch", Json::Bool(true)),
                                 ("req", Json::Uint(o.request)),
@@ -2421,7 +2475,7 @@ impl RequestsDriver {
                                 ),
                             ])
                         })
-.collect();
+                        .collect();
                     token_origin.push((k.clone(), Json::Arr(origins)));
                     mounted.push((k.clone(), Json::Bool(rec.mounted)));
                     ctx_committed.push((k.clone(), Json::usize(rec.ctx_committed)));
@@ -2489,9 +2543,7 @@ impl RequestsDriver {
                     ("stop", stop_json(stop)),
                 ]),
             ),
-            ReqInput::Mount { request } => {
-                ("Mount", Json::obj(vec![("q", Json::Uint(*request))]))
-            }
+            ReqInput::Mount { request } => ("Mount", Json::obj(vec![("q", Json::Uint(*request))])),
             ReqInput::Launch { request, bound } => (
                 "Launch",
                 Json::obj(vec![
@@ -2513,7 +2565,9 @@ impl RequestsDriver {
                     ("committed", Json::usize(*committed)),
                 ]),
             ),
-            ReqInput::RecordCommitTokens { request, tokens, .. } => (
+            ReqInput::RecordCommitTokens {
+                request, tokens, ..
+            } => (
                 "RecordCommitTokens",
                 Json::obj(vec![
                     ("q", Json::Uint(*request)),
@@ -2523,18 +2577,15 @@ impl RequestsDriver {
                     ),
                 ]),
             ),
-            ReqInput::RecordFinish { request, .. } => (
-                "RecordFinish",
-                Json::obj(vec![("q", Json::Uint(*request))]),
-            ),
-            ReqInput::Discard { request } => (
-                "Discard",
-                Json::obj(vec![("q", Json::Uint(*request))]),
-            ),
-            ReqInput::Preempt { request } => (
-                "Preempt",
-                Json::obj(vec![("q", Json::Uint(*request))]),
-            ),
+            ReqInput::RecordFinish { request, .. } => {
+                ("RecordFinish", Json::obj(vec![("q", Json::Uint(*request))]))
+            }
+            ReqInput::Discard { request } => {
+                ("Discard", Json::obj(vec![("q", Json::Uint(*request))]))
+            }
+            ReqInput::Preempt { request } => {
+                ("Preempt", Json::obj(vec![("q", Json::Uint(*request))]))
+            }
             ReqInput::Lose { request } => ("Lose", Json::obj(vec![("q", Json::Uint(*request))])),
             ReqInput::Mapped { request, prefix } => (
                 "Mapped",
@@ -2555,7 +2606,9 @@ impl RequestsDriver {
         if let Err(err) = self.machine.check() {
             panic!("Requests invariant violated: {err}");
         }
-        let refused = outputs.iter().any(|o| matches!(o, ReqOutput::Rejected {.. }));
+        let refused = outputs
+            .iter()
+            .any(|o| matches!(o, ReqOutput::Rejected { .. }));
         self.seq += 1;
         let state = self.snapshot_state();
         self.lines.push(Json::obj(vec![
@@ -2593,8 +2646,8 @@ fn export_requests_traces() {
                 seed: 42,
                 stop: trace_open_stop(),
             })
-.as_slice(),
-            [ReqOutput::Rejected {.. }]
+            .as_slice(),
+            [ReqOutput::Rejected { .. }]
         ));
         drv.apply(ReqInput::Mount { request: 1 });
         // Refusal: launch 0 tokens.
@@ -2603,8 +2656,8 @@ fn export_requests_traces() {
                 request: 1,
                 bound: 0
             })
-.as_slice(),
-            [ReqOutput::Rejected {.. }]
+            .as_slice(),
+            [ReqOutput::Rejected { .. }]
         ));
 
         // Chunk 1 of prefill: 2 of 4 prompt tokens.
@@ -2622,24 +2675,24 @@ fn export_requests_traces() {
                 request: 1,
                 rank: 0
             })
-.as_slice(),
-            [ReqOutput::Rejected {.. }]
+            .as_slice(),
+            [ReqOutput::Rejected { .. }]
         ));
         assert!(matches!(
             drv.apply(ReqInput::RankFinish {
                 request: 1,
                 rank: 9
             })
-.as_slice(),
-            [ReqOutput::Rejected {.. }]
+            .as_slice(),
+            [ReqOutput::Rejected { .. }]
         ));
         assert!(matches!(
             drv.apply(ReqInput::ContextCommit {
                 request: 1,
                 committed: 2,
             })
-.as_slice(),
-            [ReqOutput::Rejected {.. }]
+            .as_slice(),
+            [ReqOutput::Rejected { .. }]
         ));
         drv.apply(ReqInput::RankFinish {
             request: 1,
@@ -2656,8 +2709,8 @@ fn export_requests_traces() {
                 tokens: vec![],
                 named_outputs: BTreeMap::new(),
             })
-.as_slice(),
-            [ReqOutput::Rejected {.. }]
+            .as_slice(),
+            [ReqOutput::Rejected { .. }]
         ));
         drv.apply(ReqInput::ContextCommit {
             request: 1,
@@ -2670,8 +2723,8 @@ fn export_requests_traces() {
                 tokens: vec![50],
                 named_outputs: BTreeMap::new(),
             })
-.as_slice(),
-            [ReqOutput::Rejected {.. }]
+            .as_slice(),
+            [ReqOutput::Rejected { .. }]
         ));
         drv.apply(ReqInput::RecordCommitTokens {
             request: 1,
@@ -2700,8 +2753,8 @@ fn export_requests_traces() {
                 request: 1,
                 named_outputs: BTreeMap::new(),
             })
-.as_slice(),
-            [ReqOutput::Rejected {.. }]
+            .as_slice(),
+            [ReqOutput::Rejected { .. }]
         ));
         assert!(matches!(
             drv.apply(ReqInput::RecordCommitTokens {
@@ -2709,8 +2762,8 @@ fn export_requests_traces() {
                 tokens: vec![],
                 named_outputs: BTreeMap::new(),
             })
-.as_slice(),
-            [ReqOutput::Rejected {.. }]
+            .as_slice(),
+            [ReqOutput::Rejected { .. }]
         ));
         drv.apply(ReqInput::RecordCommitTokens {
             request: 1,
@@ -2764,8 +2817,8 @@ fn export_requests_traces() {
                 request: 1,
                 bound: 1
             })
-.as_slice(),
-            [ReqOutput::Rejected {.. }]
+            .as_slice(),
+            [ReqOutput::Rejected { .. }]
         ));
         drv.lines
     };
@@ -2834,16 +2887,16 @@ fn export_requests_traces() {
         // Refusals while engine dead.
         assert!(matches!(
             drv.apply(ReqInput::LoseEngine).as_slice(),
-            [ReqOutput::Rejected {.. }]
+            [ReqOutput::Rejected { .. }]
         ));
         assert!(matches!(
             drv.apply(ReqInput::Mount { request: 1 }).as_slice(),
-            [ReqOutput::Rejected {.. }]
+            [ReqOutput::Rejected { .. }]
         ));
         drv.apply(ReqInput::RestartEngine);
         assert!(matches!(
             drv.apply(ReqInput::RestartEngine).as_slice(),
-            [ReqOutput::Rejected {.. }]
+            [ReqOutput::Rejected { .. }]
         ));
 
         // Remount both requests from durable records.
@@ -3270,7 +3323,11 @@ fn export_requests_traces() {
         });
         drv.lines
     };
-    write_jsonl("requests", "pos_pipelined_speculative_stop", &pipelined_trace);
+    write_jsonl(
+        "requests",
+        "pos_pipelined_speculative_stop",
+        &pipelined_trace,
+    );
 
     // Negative 1: partial-rank ContextCommit claimed accepted (violates Q1/barrier).
     let mut neg1 = prefill_decode_trace.clone();
@@ -3348,9 +3405,9 @@ fn export_requests_traces() {
     for rec in neg4.iter_mut().skip(1) {
         if rec.is_step("LoseEngine", false) {
             if let Some(q2) = rec
-.get_mut("state")
-.and_then(|s| s.get_mut("rec_tokens"))
-.and_then(|rt| rt.get_mut("2"))
+                .get_mut("state")
+                .and_then(|s| s.get_mut("rec_tokens"))
+                .and_then(|rt| rt.get_mut("2"))
             {
                 *q2 = Json::Arr(vec![]);
             }

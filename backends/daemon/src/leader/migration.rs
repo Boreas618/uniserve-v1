@@ -1412,6 +1412,12 @@ mod tests {
         );
 
         let later = continuation(&mut record, &drained, None, None, 5);
-        assert_eq!(later.cache().resume.map(|resume| resume.num_computed_tokens), Some(9));
+        assert_eq!(
+            later
+                .cache()
+                .resume
+                .map(|resume| resume.num_computed_tokens),
+            Some(9)
+        );
     }
 }

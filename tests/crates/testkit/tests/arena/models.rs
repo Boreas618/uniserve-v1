@@ -68,8 +68,16 @@ fn every_model_places_its_pages_with_either_allocator() {
             ("slab", run(&model, &mut slab::Slabs::new(64))),
             ("bands", run(&model, &mut bands::Bands::new())),
         ] {
-            assert_eq!(measures.refused, 0, "{} with {name}: {measures:?}", model.name);
-            assert!(measures.peak_running > 0, "{} with {name}: {measures:?}", model.name);
+            assert_eq!(
+                measures.refused, 0,
+                "{} with {name}: {measures:?}",
+                model.name
+            );
+            assert!(
+                measures.peak_running > 0,
+                "{} with {name}: {measures:?}",
+                model.name
+            );
         }
     }
 }

@@ -7,19 +7,15 @@ use vstd::prelude::*;
 
 use crate::key::Key;
 use crate::storage::{
-    BlockCount, BlockState, BufferPoolListing, CopyListing, GroupId, GroupListing, Medium,
-    OwnerId, Waiting,
+    BlockCount, BlockState, BufferPoolListing, CopyListing, GroupId, GroupListing, Medium, OwnerId,
+    Waiting,
 };
 
 use super::util::{
     block_state_eq, block_state_min, block_state_rank, contains_u8, medium_eq, push_u64,
-    sat_add_u32, sat_add_u64,
-    sort_u32_pairs,
-    sort_u64_pairs,
+    sat_add_u32, sat_add_u64, sort_u32_pairs, sort_u64_pairs,
 };
-use super::{
-    BlockId, BufferPool, ClientId, Copy, Deferred, Held, Target,
-};
+use super::{BlockId, BufferPool, ClientId, Copy, Deferred, Held, Target};
 
 verus! {
 

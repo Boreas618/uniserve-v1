@@ -203,7 +203,9 @@ pub(super) fn compute(
             Ok(()) => host
                 .prepare_compare_call(handles, key, arguments, written)
                 .map(Some),
-            Err(reason) => host.refuse_call(handles, key, arguments, &reason).map(|()| None),
+            Err(reason) => host
+                .refuse_call(handles, key, arguments, &reason)
+                .map(|()| None),
         };
     }
     drop(host);

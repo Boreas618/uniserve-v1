@@ -10,21 +10,19 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
-use evoserve_core::connections::{
-    Connections, Input as ConnInput, Output as ConnOutput, recorded,
-};
+use evoserve_core::connections::{Connections, Input as ConnInput, Output as ConnOutput, recorded};
 use evoserve_core::contexts::{
     ContextDecl, Contexts, Input as CtxInput, Kind, Output as CtxOutput,
 };
+use evoserve_core::decision::{Candidates, Pick};
 use evoserve_core::device_storage::{
     DeviceStorage, Done as DsDone, GetMode, Input as DsInput, Output as DsOutput, ProcIdentity,
     Put, Refusal, TensorAccess,
 };
+use evoserve_core::fault::{GroupId, RequestId};
 use evoserve_core::handles::{Access, Extent, Handles};
 use evoserve_core::ledger::Term;
 use evoserve_core::registry::{Binding, Registry};
-use evoserve_core::decision::{Candidates, Pick};
-use evoserve_core::fault::{GroupId, RequestId};
 use evoserve_core::requests::{Input as ReqInput, Requests, Stop};
 use evoserve_core::scheduler::{
     Budget, Executor, ExecutorInput, ExecutorOutput, Input as SchedInput, Output as SchedOutput,

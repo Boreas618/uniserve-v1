@@ -22,10 +22,7 @@ pub enum Region {
     /// written: a read-only tensor is immutable. A key with copies at
     /// several locations names the copy at `at`; `None` names the key's
     /// only copy.
-    Tensor {
-        key: Key,
-        at: Option<Location>,
-    },
+    Tensor { key: Key, at: Option<Location> },
     /// Rank `rank`'s part of the host region `region` of the caller's
     /// deployment's buffer pool ([`Request::HostPart`]); offsets count from
     /// unit 0, at `unit × bytes` for the part's bytes of a unit.

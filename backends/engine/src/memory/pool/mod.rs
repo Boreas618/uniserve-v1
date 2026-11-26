@@ -747,10 +747,7 @@ impl KvCacheMemory {
                 {
                     continue;
                 }
-                let (source, target) = (
-                    from.offset / appended.align,
-                    to.offset / appended.align,
-                );
+                let (source, target) = (from.offset / appended.align, to.offset / appended.align);
                 if let Some(written) = &per_page.written {
                     batch.push(written.address() + target, written.address() + source, 1);
                 }
@@ -834,11 +831,7 @@ impl KvCacheMemory {
     /// # Errors
     ///
     /// An arena whose scratch pages do not hold the rows' blocks, or the driver's refusal.
-    pub(crate) fn copy_history(
-        &self,
-        history: &[RowHistory],
-        stream: &Stream,
-    ) -> Result<()> {
+    pub(crate) fn copy_history(&self, history: &[RowHistory], stream: &Stream) -> Result<()> {
         let mut batch = CopyBatch::new(SourceOrder::Stream);
         for (first, classes) in history {
             for (class, layers) in classes {

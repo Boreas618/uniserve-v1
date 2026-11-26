@@ -83,8 +83,16 @@ fn a_request_the_schedule_places_on_another_group_moves_there_with_its_positions
     assert_eq!(groups_of(&harness, id), [A, B]);
     assert_eq!(harness.tokens(id).len(), 6);
     let taken = harness.taken();
-    assert!(taken.iter().any(|request| matches!(request, Request::Lend { .. })));
-    assert!(taken.iter().any(|request| matches!(request, Request::Import { .. })));
+    assert!(
+        taken
+            .iter()
+            .any(|request| matches!(request, Request::Lend { .. }))
+    );
+    assert!(
+        taken
+            .iter()
+            .any(|request| matches!(request, Request::Import { .. }))
+    );
     // The step after the move continues the positions the request computed on its old group.
     let after = harness
         .batches_of(id)

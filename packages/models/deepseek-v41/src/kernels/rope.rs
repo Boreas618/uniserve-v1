@@ -43,7 +43,9 @@ impl<'a> Rotation<'a> {
         ]
     }
 
-    pub(super) fn from_arguments([freq, has_yarn, factor, low, high]: [Arg<'a>; 5]) -> Result<Self> {
+    pub(super) fn from_arguments(
+        [freq, has_yarn, factor, low, high]: [Arg<'a>; 5],
+    ) -> Result<Self> {
         let yarn = match has_yarn.integer()? {
             0 => None,
             _ => Some((factor.float()?, low.float()?, high.float()?)),

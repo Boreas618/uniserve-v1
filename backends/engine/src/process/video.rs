@@ -151,7 +151,10 @@ pub(crate) fn parse(
         .as_deref()
         .map(|size| {
             size_of(size).ok_or_else(|| {
-                invalid(Some("size"), format!("size must be WxH in pixels, got {size:?}"))
+                invalid(
+                    Some("size"),
+                    format!("size must be WxH in pixels, got {size:?}"),
+                )
             })
         })
         .transpose()?;
@@ -159,7 +162,10 @@ pub(crate) fn parse(
         None => None,
         Some(Number::Value(seconds)) => Some(seconds),
         Some(Number::Text(text)) => Some(text.trim().parse().map_err(|_| {
-            invalid(Some("seconds"), format!("seconds must be a number, got {text:?}"))
+            invalid(
+                Some("seconds"),
+                format!("seconds must be a number, got {text:?}"),
+            )
         })?),
     };
     if seconds.is_some() && parsed.num_frames.is_some() {
@@ -225,7 +231,12 @@ fn reference_of(index: usize, reference: &ReferenceBody) -> Result<Reference, Fa
         })?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded.trim())
-        .map_err(|error| invalid(Some(&param), format!("url's base64 does not decode: {error}")))?;
+        .map_err(|error| {
+            invalid(
+                Some(&param),
+                format!("url's base64 does not decode: {error}"),
+            )
+        })?;
     if bytes.is_empty() {
         return Err(invalid(Some(&param), "the medium is empty"));
     }
@@ -366,7 +377,10 @@ mod tests {
             parse("application/json", body.to_string().as_bytes(), || 11).unwrap();
 
         assert_eq!((model.as_deref(), priority), (Some("FastH3"), 3));
-        assert_eq!((video.size, video.seconds, video.seed), (Some((1344, 768)), Some(5.0), 11));
+        assert_eq!(
+            (video.size, video.seconds, video.seed),
+            (Some((1344, 768)), Some(5.0), 11)
+        );
         let [reference] = &video.references[..] else {
             panic!("one reference, not {:?}", video.references);
         };
@@ -398,7 +412,10 @@ mod tests {
                 .unwrap_err()
                 .param
         };
-        assert_eq!(refused(serde_json::json!({"prompt": "a", "task": "t2va"})), None);
+        assert_eq!(
+            refused(serde_json::json!({"prompt": "a", "task": "t2va"})),
+            None
+        );
         assert_eq!(
             refused(serde_json::json!({"prompt": "a", "seconds": 5, "num_frames": 124})),
             Some("num_frames".to_owned())

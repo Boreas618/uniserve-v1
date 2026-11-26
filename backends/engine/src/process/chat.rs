@@ -84,7 +84,6 @@ impl LoadedTokenizer {
     fn max_token_id(&self) -> Option<u32> {
         self.inner.get_vocab(true).into_values().max()
     }
-
 }
 
 /// Checkpoint-bound chat preprocessor and output decoder cached on `MainProcess`.
@@ -1223,8 +1222,10 @@ impl ChatEngine {
             const MAX_UTF8_LOOKBACK: usize = 8;
             let min_target = total_len.saturating_sub(MAX_UTF8_LOOKBACK).max(prev_len);
             let mut target_len = total_len;
-            let mut full_ctx =
-                self.decode_tokens(&session.tokens[read_start..target_len], session.skip_special_tokens);
+            let mut full_ctx = self.decode_tokens(
+                &session.tokens[read_start..target_len],
+                session.skip_special_tokens,
+            );
             if !finished {
                 while target_len > min_target && full_ctx.ends_with('\u{FFFD}') {
                     target_len -= 1;
@@ -1237,7 +1238,10 @@ impl ChatEngine {
                         session.skip_special_tokens,
                     );
                 }
-                if full_ctx.ends_with('\u{FFFD}') && target_len == min_target && min_target > prev_len {
+                if full_ctx.ends_with('\u{FFFD}')
+                    && target_len == min_target
+                    && min_target > prev_len
+                {
                     target_len = prev_len;
                     full_ctx = prev_ctx.clone();
                 }
@@ -1713,8 +1717,7 @@ impl ChatEngine {
         if !session.prompt_emitted {
             outputs.push(self.prompt_output(session));
         }
-        let (deltas, in_reasoning) =
-            self.advance_streaming_outputs(session, fallback, false)?;
+        let (deltas, in_reasoning) = self.advance_streaming_outputs(session, fallback, false)?;
         outputs.extend(deltas);
 
         let by_id = session.tokens_by_id;
