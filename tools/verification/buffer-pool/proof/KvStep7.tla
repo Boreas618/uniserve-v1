@@ -356,7 +356,7 @@ LEMMA CommitDue_Share ==
             BY <1>0, <4>2 DEF OwnerTyped, Private, Shared, Empty
           <5> QED
             BY <3>2, <4>2, <5>1
-        <4>4. \A q \in Positions : table'[o][q].u = table[o][q].u /\ table'[o][q].k = table[o][q].k
+        <4>4. \A q \in Positions : (table'[o][q].u = table[o][q].u /\ table'[o][q].k = table[o][q].k)
                                     \/ table'[o][q] = Shared(u)
           BY <1>2
         <4> QED
@@ -2459,12 +2459,12 @@ LEMMA FinishDue_Host ==
                  = (\E k \in Keys : cache[k] = x \/ hcache[k] = x)
       BY <1>1, <1>3 DEF AllUnits
     <2>2. \A x \in AllUnits : x # w =>
-            HeldIn(x, table, oslot, cache, hcache', deferred', copies', tasks)
-              => HeldIn(x, table, oslot, cache, hcache, deferred, copies, tasks)
+            (HeldIn(x, table, oslot, cache, hcache', deferred', copies', tasks)
+              => HeldIn(x, table, oslot, cache, hcache, deferred, copies, tasks))
       BY <2>1 DEF HeldIn
     <2>3. \A x \in AllUnits : x # w =>
-            HeldIn(x, table, oslot, cache, hcache, deferred, copies, tasks)
-              => HeldIn(x, table, oslot, cache, hcache', deferred', copies', tasks) \/ x = c.read
+            (HeldIn(x, table, oslot, cache, hcache, deferred, copies, tasks)
+              => HeldIn(x, table, oslot, cache, hcache', deferred', copies', tasks) \/ x = c.read)
       <3>1. \A x \in AllUnits : (\E e \in deferred : x \in e.units) => \E e \in deferred' : x \in e.units
         <4>1. d.units = {}
           BY FinishDue_Facts
