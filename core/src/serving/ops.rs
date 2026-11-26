@@ -289,24 +289,14 @@ impl Serving {
                 Some(CtxOutput::Picked { base, top, reserve, .. }) => {
                     drained.picked.push((base, top, reserve));
                 },
-                Some(CtxOutput::Committed { committed_pos, published, mapped, released, .. }) => {
+                Some(CtxOutput::Committed { published, released, .. }) => {
+                    // Every block and snapshot the commit took goes to the pool's commit under
+                    // its key, duplicates of blocks the group holds included: the pool keeps
+                    // whichever copy it still holds, and a duplicate block stays the request's
+                    // own. A commit maps nothing, so it never gives up pages the request reads
+                    // for a block the pool may no longer hold.
                     if published.len() > 0 {
                         self.emit(Output::Publish(Publish { request: id, slot, group, blocks: published, tokens: None }));
-                    }
-                    if mapped.len() > 0 {
-                        self.emit(
-                            Output::Map(
-                                Map {
-                                    request: id,
-                                    slot,
-                                    group,
-                                    prefix: committed_pos,
-                                    blocks: mapped,
-                                    live: Vec::new(),
-                                    cloned: Vec::new(),
-                                },
-                            ),
-                        );
                     }
                     if released.len() > 0 {
                         self.emit(Output::Release(Release { request: id, slot, group, cells: released }));

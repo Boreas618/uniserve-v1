@@ -389,12 +389,16 @@ pub enum Output {
         request: usize,
         committed_pos: usize,
         done: bool,
-        /// Filled blocks and snapshots published under their keys (`(context, index, key)`); their
-        /// pages become read-only shared blocks (`V1`).
+        /// Every block the kept positions newly filled and every snapshot taken, under its key
+        /// (`(context, index, key)`): the buffer pool commits the request's own pages there
+        /// under the key. A block or snapshot whose key the group did not know is the layer's
+        /// shared block from now on; the pool makes its pages read-only shared ones (`V1`). One
+        /// whose key the group knows already is a duplicate: the pool keeps whichever copy it
+        /// still holds under the key, publishing the request's own when it holds none (another
+        /// session evicted it), else leaving the request's pages private. A duplicate block
+        /// stays the request's own cell until the request ends or its window passes it; a
+        /// duplicate snapshot's cell names the group's block, whose content it holds.
         published: Vec<(usize, usize, BlockKey)>,
-        /// Filled blocks whose key a shared block of the group holds: the request's own pages
-        /// there are released and it holds that block (`(context, index, digest)`).
-        mapped: Vec<(usize, usize, Key)>,
         /// Cells the request no longer holds (`(context, index)`).
         released: Vec<(usize, usize)>,
     },
@@ -478,6 +482,11 @@ pub struct Contexts {
     pub(crate) ver: usize,
     /// Ghost history of every token prefix some request committed (`Contexts.tla` `ever`).
     pub(crate) ever: Ghost<Set<Seq<Token>>>,
+    /// Ghost history of the digest of every key this layer handed the buffer pool to publish
+    /// under (`Contexts.tla` `pubs`): each block and snapshot a commit took, duplicates
+    /// included, and each tail `KeepTail` published. A private block a running request that
+    /// writes holds within its committed positions is a duplicate whose digest is here (C13).
+    pub(crate) pubs: Ghost<Set<Seq<u8>>>,
     pub(crate) outputs: FifoQueue<Output>,
 }
 
@@ -923,6 +932,7 @@ impl Clone for Contexts {
             reqs: self.reqs.clone(),
             ver: self.ver,
             ever: self.ever,
+            pubs: self.pubs,
             outputs: self.outputs.clone(),
         }
     }
@@ -1006,14 +1016,12 @@ impl Clone for Output {
                 committed_pos,
                 done,
                 published,
-                mapped,
                 released,
             } => Self::Committed {
                 request: *request,
                 committed_pos: *committed_pos,
                 done: *done,
                 published: published.clone(),
-                mapped: mapped.clone(),
                 released: released.clone(),
             },
             Self::Withdrawn {

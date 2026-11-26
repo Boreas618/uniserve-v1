@@ -861,14 +861,14 @@ impl Contexts {
                 &&& forall|c: int, k: int| 0 <= c < self.decls@.len() && 0 <= k < self.num_indices as int ==>
                     match #[trigger] req.tab@[c]@[k] {
                         Cell::Empty => true,
-                        // C12 Released: a private position lies in the reservation. Filled: a
-                        // private block of a request that writes is never filled by the
-                        // committed positions (a commit publishes the blocks it fills), so the
-                        // cells below the committed positions are shared or empty; a request
-                        // that writes nothing keeps the blocks it fills as its own.
+                        // C12 Released: a private position lies in the reservation. C13 Filled:
+                        // a private block of a request that writes lies within the committed
+                        // positions only as a duplicate a commit handed the pool under its
+                        // published key (a commit publishes the other blocks it fills); a
+                        // request that writes nothing keeps the blocks it fills as its own.
                         Cell::Own => self.decls@[c].kind == Kind::Append
                             && k * b < spec_upper_c(req, self.decls@[c].ahead as nat)
-                            && spec_filled_own(req, b, self.decls@[c].window as int, k),
+                            && spec_filled_cell(*self, req, c, k),
                         // C5 Isolated: a held shared block is one of the request's group; an
                         // appended one holds committed positions only. Windowed: no appended
                         // block the window passed is held (a commit drops what its window
@@ -1212,6 +1212,18 @@ impl Contexts {
         }
     }
 
+    /// C13 (`Filled`): a private block of a running request that writes lies past its committed
+    /// positions, or the digest of its key over the request's record is one this layer published:
+    /// a duplicate, which a commit handed the pool under its key and kept as the request's own.
+    pub open(crate) spec fn filled(&self) -> bool {
+        forall|r: int, c: int, k: int|
+            0 <= r < self.reqs@.len() && self.reqs@[r].state == RequestState::Running && !self.reqs@[r].no_write
+            && 0 <= c < self.decls@.len() && 0 <= k < self.num_indices as int
+            && #[trigger] self.reqs@[r].tab@[c]@[k] == Cell::Own
+            && (k + 1) * (self.block_size as int) <= self.reqs@[r].n as int
+            ==> self.pubs@.contains(spec_own_digest(*self, self.reqs@[r], c, k))
+    }
+
     /// C12 (`Released`): a request holds private positions only through its committed ones and
     /// the reservation of its steps in flight; one that is not running holds no step and no
     /// position.
@@ -1299,6 +1311,7 @@ pub open(crate) spec fn spec_stutter(pre: Contexts, post: Contexts) -> bool {
     &&& spec_same_config(pre, post)
     &&& post.ver == pre.ver
     &&& post.ever@ == pre.ever@
+    &&& post.pubs@ == pre.pubs@
     &&& spec_shared_same(pre, post)
     &&& post.reqs@ == pre.reqs@
 }
@@ -1309,6 +1322,7 @@ pub open(crate) spec fn spec_init(s: Contexts) -> bool {
     &&& s.reqs@.len() == 0
     &&& s.ver == 1
     &&& s.ever@ == Set::<Seq<Token>>::empty()
+    &&& s.pubs@ == Set::<Seq<u8>>::empty()
     &&& forall|g: int| 0 <= g < s.shared@.len() ==> (#[trigger] s.shared@[g]).map_view() == Map::<Key, Shared>::empty()
 }
 
@@ -1329,6 +1343,7 @@ pub open(crate) spec fn spec_add_request(
     &&& spec_same_config(pre, post)
     &&& post.ver == pre.ver
     &&& post.ever@ == pre.ever@
+    &&& post.pubs@ == pre.pubs@
     &&& spec_shared_same(pre, post)
     &&& (home as int) < pre.shared@.len()
     &&& 1 <= prompt.len() < pre.max_len as int
@@ -1409,6 +1424,7 @@ pub open(crate) spec fn spec_admit(pre: Contexts, post: Contexts, r: usize) -> b
     &&& spec_same_config(pre, post)
     &&& post.ver == pre.ver
     &&& post.ever@ == pre.ever@
+    &&& post.pubs@ == pre.pubs@
     &&& spec_shared_same(pre, post)
     &&& (r as int) < pre.reqs@.len()
     &&& spec_others_same(pre, post, r as int)
@@ -1498,6 +1514,24 @@ pub open(crate) spec fn keep_tail_digest(pre: Contexts, p: Request, c: int) -> S
     spec_tail_digest(pre.ver as nat, c as nat, p.salt@, p.rec@, p.inputs@, p.n as int, pre.block_size as nat)
 }
 
+/// The digests of the tails of the first `c` contexts of `p` its group did not know.
+pub open(crate) spec fn keep_tail_new(pre: Contexts, p: Request, c: nat) -> Set<Seq<u8>>
+    decreases c,
+{
+    if c == 0 {
+        Set::empty()
+    } else {
+        let s = keep_tail_new(pre, p, (c - 1) as nat);
+        let x = keep_tail_digest(pre, p, c - 1);
+        if pre.found(p.group as int, x) { s } else { s.insert(x) }
+    }
+}
+
+/// The published keys once `KeepTail` of `p` published each tail its group did not know.
+pub open(crate) spec fn keep_tail_pubs(pre: Contexts, p: Request) -> Set<Seq<u8>> {
+    pre.pubs@.union(keep_tail_new(pre, p, pre.decls@.len()))
+}
+
 /// `Contexts.tla` `KeepTail(r)`: running request `r` publishes the partial last block of each
 /// context its group does not know under the digest of its tail key at its committed positions.
 /// Its cells, record and steps are unchanged; its committed prefix is recorded as committed (it
@@ -1511,6 +1545,7 @@ pub open(crate) spec fn spec_keep_tail(pre: Contexts, post: Contexts, r: usize) 
     &&& post.reqs@ == pre.reqs@
     &&& spec_keep_tail_enabled(pre, r)
     &&& post.ever@ == pre.ever@.insert(p.rec@.subrange(0, p.n as int))
+    &&& post.pubs@ == keep_tail_pubs(pre, p)
     &&& spec_shared_same_except(pre, post, g)
     &&& forall|x: Key| #[trigger] post.has(g, x) <==>
         (pre.has(g, x) || exists|c: int| 0 <= c < pre.decls@.len() && x.0@ == #[trigger] keep_tail_digest(pre, p, c))
@@ -1578,6 +1613,7 @@ pub open(crate) spec fn spec_reserve(pre: Contexts, post: Contexts, r: usize, bo
     &&& spec_same_config(pre, post)
     &&& post.ver == pre.ver
     &&& post.ever@ == pre.ever@
+    &&& post.pubs@ == pre.pubs@
     &&& spec_shared_same(pre, post)
     &&& (r as int) < pre.reqs@.len()
     &&& spec_others_same(pre, post, r as int)
@@ -1633,6 +1669,7 @@ pub open(crate) spec fn spec_placed(pre: Contexts, post: Contexts, r: usize, thr
     &&& spec_same_config(pre, post)
     &&& post.ver == pre.ver
     &&& post.ever@ == pre.ever@
+    &&& post.pubs@ == pre.pubs@
     &&& spec_shared_same(pre, post)
     &&& (r as int) < pre.reqs@.len()
     &&& spec_others_same(pre, post, r as int)
@@ -1730,6 +1767,7 @@ pub open(crate) spec fn spec_short(pre: Contexts, post: Contexts, r: usize) -> b
     &&& spec_same_config(pre, post)
     &&& post.ver == pre.ver
     &&& post.ever@ == pre.ever@
+    &&& post.pubs@ == pre.pubs@
     &&& spec_shared_same(pre, post)
     &&& (r as int) < pre.reqs@.len()
     &&& spec_others_same(pre, post, r as int)
@@ -1744,6 +1782,7 @@ pub open(crate) spec fn spec_withdraw(pre: Contexts, post: Contexts, r: usize) -
     &&& spec_same_config(pre, post)
     &&& post.ver == pre.ver
     &&& post.ever@ == pre.ever@
+    &&& post.pubs@ == pre.pubs@
     &&& spec_shared_same(pre, post)
     &&& (r as int) < pre.reqs@.len()
     &&& spec_others_same(pre, post, r as int)
@@ -1766,6 +1805,7 @@ pub open(crate) spec fn spec_forward(pre: Contexts, post: Contexts, r: usize, to
     &&& spec_same_config(pre, post)
     &&& post.ver == pre.ver
     &&& post.ever@ == pre.ever@
+    &&& post.pubs@ == pre.pubs@
     &&& spec_shared_same(pre, post)
     &&& (r as int) < pre.reqs@.len()
     &&& spec_others_same(pre, post, r as int)
@@ -1875,19 +1915,36 @@ pub open(crate) spec fn commit_unheld(pre: Contexts, p: Request, c: int, k: int)
 }
 
 /// C13 Filled and C14 Windowed of private block `k` of running request `req`, in a context of
-/// blocks of `b` positions and window `w` (`0` for none): the block reaches past the committed
-/// positions, or the request writes nothing (it keeps the blocks it fills) and the window still
-/// reads the block.
-pub open(crate) spec fn spec_filled_own(req: Request, b: int, w: int, k: int) -> bool {
+/// blocks of `b` positions and window `w` (`0` for none), `published` whether the digest of the
+/// block's key over the request's record is one this layer published (`pubs`): the block
+/// reaches past the committed positions, or the window still reads it and either the request
+/// writes nothing (it keeps the blocks it fills) or the block is a duplicate a commit handed the
+/// pool under its published key.
+pub open(crate) spec fn spec_filled_own(req: Request, b: int, w: int, k: int, published: bool) -> bool {
     ||| (k + 1) * b > req.n as int
-    ||| req.no_write && (w == 0 || (k + 1) * b + w > req.n as int)
+    ||| (req.no_write || published) && (w == 0 || (k + 1) * b + w > req.n as int)
 }
 
-/// Block `k` of context `c` is filled by the kept positions and published (or mapped to the
-/// group's block of its key); a request that writes nothing keeps it as its own.
+/// The digest of the key of block `k` of appended context `c` of request `req` over its record
+/// (what a commit publishes the block under).
+pub open(crate) spec fn spec_own_digest(s: Contexts, req: Request, c: int, k: int) -> Seq<u8> {
+    let decl = s.decls@[c];
+    spec_block_digest(s.ver as nat, c as nat, decl.by_content, decl.after as nat, req.salt@, req.rec@, req.inputs@, k, s.block_size as nat)
+}
+
+/// `spec_filled_own` of private block `(c, k)` of request `req` in state `s`.
+pub open(crate) spec fn spec_filled_cell(s: Contexts, req: Request, c: int, k: int) -> bool {
+    spec_filled_own(req, s.block_size as int, s.decls@[c].window as int, k, s.pubs@.contains(spec_own_digest(s, req, c, k)))
+}
+
+/// Block `k` of context `c` is newly filled by the kept positions (the committed positions
+/// before the step did not fill it): it is published, or, when the group holds its key already,
+/// handed the pool as a duplicate and kept as the request's own. A request that writes nothing
+/// keeps it as its own and hands the pool nothing.
 pub open(crate) spec fn commit_full(pre: Contexts, p: Request, c: int, k: int) -> bool {
     &&& pre.decls@[c].kind == Kind::Append
     &&& p.tab@[c]@[k] == Cell::Own
+    &&& (k + 1) * (pre.block_size as int) > p.n as int
     &&& (k + 1) * (pre.block_size as int) <= commit_kept(p)
     &&& !commit_passed(pre, p, c, k)
     &&& !p.no_write
@@ -1899,9 +1956,17 @@ pub open(crate) spec fn commit_pub_bytes(pre: Contexts, p: Request, c: int, k: i
     spec_block_digest(pre.ver as nat, c as nat, decl.by_content, decl.after as nat, p.salt@, p.steps@[0].record@, p.inputs@, k, pre.block_size as nat)
 }
 
-/// A filled block whose key a shared block of the group holds maps that block.
+/// A filled block whose key a shared block of the group holds: a duplicate, which stays the
+/// request's own.
 pub open(crate) spec fn commit_dup(pre: Contexts, p: Request, c: int, k: int) -> bool {
     commit_full(pre, p, c, k) && pre.found(p.group as int, commit_pub_bytes(pre, p, c, k))
+}
+
+/// `commit_dup`, opaque, so that the new cells a commit leaves (`commit_cell`) name the
+/// catalogue lookup without unfolding it.
+#[verifier::opaque]
+pub open(crate) spec fn commit_kept_dup(pre: Contexts, p: Request, c: int, k: int) -> bool {
+    commit_dup(pre, p, c, k)
 }
 
 pub open(crate) spec fn commit_fresh(pre: Contexts, p: Request, c: int, k: int) -> bool {
@@ -1972,7 +2037,7 @@ pub open(crate) spec fn commit_cell(pre: Contexts, p: Request, snapshots: Seq<us
     } else if pre.decls@[c].kind == Kind::Append {
         if commit_dropped(pre, p, c, k) || commit_unheld(pre, p, c, k) {
             cell == Cell::Empty
-        } else if commit_full(pre, p, c, k) {
+        } else if commit_full(pre, p, c, k) && !commit_kept_dup(pre, p, c, k) {
             exists|x: Key| cell == Cell::Shared(x) && x.0@ == commit_pub_bytes(pre, p, c, k)
         } else {
             cell == p.tab@[c]@[k]
@@ -1980,6 +2045,83 @@ pub open(crate) spec fn commit_cell(pre: Contexts, p: Request, snapshots: Seq<us
     } else {
         cell == p.tab@[c]@[k]
     }
+}
+
+/// The digests of the blocks `0 .. k` of context `c` the kept positions of `p` newly fill.
+pub open(crate) spec fn commit_row_pubs(pre: Contexts, p: Request, c: int, k: nat) -> Set<Seq<u8>>
+    decreases k,
+{
+    if k == 0 {
+        Set::empty()
+    } else {
+        let s = commit_row_pubs(pre, p, c, (k - 1) as nat);
+        if commit_full(pre, p, c, k - 1) { s.insert(commit_pub_bytes(pre, p, c, k - 1)) } else { s }
+    }
+}
+
+/// The digests of what a commit of `p` takes in the contexts `0 .. c`: the blocks the kept
+/// positions newly fill and the snapshots.
+pub open(crate) spec fn commit_taken_pubs(pre: Contexts, p: Request, snapshots: Seq<usize>, c: nat) -> Set<Seq<u8>>
+    decreases c,
+{
+    if c == 0 {
+        Set::empty()
+    } else {
+        let c1 = c - 1;
+        let s = commit_taken_pubs(pre, p, snapshots, (c - 1) as nat).union(commit_row_pubs(pre, p, c1, pre.num_indices as nat));
+        if commit_snap(pre, p, snapshots, c1) { s.insert(commit_snap_bytes(pre, p, c1)) } else { s }
+    }
+}
+
+/// The published keys once a commit of `p` handed the pool every block its kept positions newly
+/// filled and every snapshot it took, duplicates included.
+pub open(crate) spec fn commit_pubs(pre: Contexts, p: Request, snapshots: Seq<usize>) -> Set<Seq<u8>> {
+    pre.pubs@.union(commit_taken_pubs(pre, p, snapshots, pre.decls@.len()))
+}
+
+proof fn lemma_commit_row_pubs(pre: Contexts, p: Request, c: int, k: int, j: nat)
+    requires
+        0 <= k < j,
+        commit_full(pre, p, c, k),
+    ensures
+        commit_row_pubs(pre, p, c, j).contains(commit_pub_bytes(pre, p, c, k)),
+    decreases j,
+{
+    if k < j - 1 {
+        lemma_commit_row_pubs(pre, p, c, k, (j - 1) as nat);
+    }
+}
+
+proof fn lemma_commit_taken_pubs(pre: Contexts, p: Request, snapshots: Seq<usize>, c: int, x: Seq<u8>, j: nat)
+    requires
+        0 <= c < j,
+        commit_row_pubs(pre, p, c, pre.num_indices as nat).contains(x)
+            || (commit_snap(pre, p, snapshots, c) && x == commit_snap_bytes(pre, p, c)),
+    ensures
+        commit_taken_pubs(pre, p, snapshots, j).contains(x),
+    decreases j,
+{
+    if c < j - 1 {
+        lemma_commit_taken_pubs(pre, p, snapshots, c, x, (j - 1) as nat);
+    }
+}
+
+/// A commit publishes every block its kept positions newly fill and keeps every key published
+/// before.
+pub(crate) proof fn lemma_commit_pubs(pre: Contexts, p: Request, snapshots: Seq<usize>)
+    ensures
+        pre.pubs@.subset_of(commit_pubs(pre, p, snapshots)),
+        forall|c: int, k: int|
+            0 <= c < pre.decls@.len() && 0 <= k < pre.num_indices as int && #[trigger] commit_full(pre, p, c, k)
+            ==> commit_pubs(pre, p, snapshots).contains(commit_pub_bytes(pre, p, c, k)),
+{
+    assert forall|c: int, k: int|
+        0 <= c < pre.decls@.len() && 0 <= k < pre.num_indices as int && #[trigger] commit_full(pre, p, c, k)
+        implies commit_pubs(pre, p, snapshots).contains(commit_pub_bytes(pre, p, c, k))
+    by {
+        lemma_commit_row_pubs(pre, p, c, k, pre.num_indices as nat);
+        lemma_commit_taken_pubs(pre, p, snapshots, c, commit_pub_bytes(pre, p, c, k), pre.decls@.len());
+    };
 }
 
 /// `Contexts.tla` `Commit(r)`: the oldest step lands with the `snapshots` the caller lists, none
@@ -2021,6 +2163,7 @@ pub open(crate) spec fn spec_commit(pre: Contexts, post: Contexts, r: usize, sna
                 && x.0@ == commit_snap_bytes(pre, p, c) && commit_snap_entry(pre, p, c, post.entry(g, x))))
         // The record holds the token after the positions that stood.
         &&& post.ever@ == add_prefixes(pre.ever@, r2, (m + 1) as nat)
+        &&& post.pubs@ == commit_pubs(pre, p, snapshots)
         &&& q.rec@ == r2
         &&& q.inputs@ == p.inputs@
         &&& q.salt@ == p.salt@
@@ -2064,6 +2207,7 @@ pub open(crate) spec fn spec_discard(pre: Contexts, post: Contexts, r: usize) ->
     &&& spec_same_config(pre, post)
     &&& post.ver == pre.ver
     &&& post.ever@ == pre.ever@
+    &&& post.pubs@ == pre.pubs@
     &&& spec_shared_same(pre, post)
     &&& spec_others_same(pre, post, r as int)
     &&& spec_discard_enabled(pre, r)
@@ -2092,6 +2236,7 @@ pub open(crate) spec fn spec_preempt(pre: Contexts, post: Contexts, r: usize) ->
     &&& spec_same_config(pre, post)
     &&& post.ver == pre.ver
     &&& post.ever@ == pre.ever@
+    &&& post.pubs@ == pre.pubs@
     &&& spec_shared_same(pre, post)
     &&& (r as int) < pre.reqs@.len()
     &&& spec_others_same(pre, post, r as int)
@@ -2116,6 +2261,7 @@ pub open(crate) spec fn spec_reclaim(pre: Contexts, post: Contexts, block: usize
     &&& spec_same_config(pre, post)
     &&& post.ver == pre.ver
     &&& post.ever@ == pre.ever@
+    &&& post.pubs@ == pre.pubs@
     &&& post.reqs@ == pre.reqs@
     &&& exists|g: int, x: Key| #[trigger] pre.has(g, x) && pre.entry(g, x).id == Some(block) && {
         &&& forall|rr: int| 0 <= rr < pre.reqs@.len() && pre.reqs@[rr].group as int == g ==> !#[trigger] pre.holds(rr, x)
@@ -2163,6 +2309,7 @@ pub open(crate) spec fn spec_store(pre: Contexts, post: Contexts, group: usize, 
     &&& spec_same_dims(pre, post)
     &&& post.ver == pre.ver
     &&& post.ever@ == pre.ever@
+    &&& post.pubs@ == pre.pubs@
     &&& spec_shared_same(pre, post)
     &&& post.reqs@ == pre.reqs@
     &&& exists|x: Key| #[trigger] pre.has(g, x) && pre.entry(g, x).id == Some(block) && {
@@ -2182,6 +2329,7 @@ pub open(crate) spec fn spec_load(pre: Contexts, post: Contexts, group: usize, b
     &&& spec_same_config(pre, post)
     &&& post.ver == pre.ver
     &&& post.ever@ == pre.ever@
+    &&& post.pubs@ == pre.pubs@
     &&& post.reqs@ == pre.reqs@
     &&& g < pre.shared@.len()
     &&& pre.tier.map_view().contains_key(digest)
@@ -2200,6 +2348,7 @@ pub open(crate) spec fn spec_demote(pre: Contexts, post: Contexts, block: usize)
     &&& spec_same_dims(pre, post)
     &&& post.ver == pre.ver
     &&& post.ever@ == pre.ever@
+    &&& post.pubs@ == pre.pubs@
     &&& post.reqs@ == pre.reqs@
     &&& exists|g: int, x: Key| #[trigger] pre.has(g, x) && pre.entry(g, x).id == Some(block) && {
         &&& forall|rr: int| 0 <= rr < pre.reqs@.len() && pre.reqs@[rr].group as int == g ==> !#[trigger] pre.holds(rr, x)
@@ -2229,6 +2378,7 @@ pub open(crate) spec fn spec_tier_learned(pre: Contexts, post: Contexts, key: Sp
     &&& key.form != KeyForm::Tail
     &&& !pre.tier.map_view().contains_key(digest)
     &&& post.ever@ == if key.form == KeyForm::Content { pre.ever@ } else { pre.ever@.insert(key.tokens) }
+    &&& post.pubs@ == pre.pubs@
     &&& post.tier.map_view() == pre.tier.map_view().insert(digest, post.tier.map_view()[digest])
     &&& ({
         let e = post.tier.map_view()[digest];
@@ -2239,22 +2389,26 @@ pub open(crate) spec fn spec_tier_learned(pre: Contexts, post: Contexts, key: Sp
 }
 
 /// `Contexts.tla` `Learned(g, key)`: the pool states it holds shared block `block` of `group`
-/// under `key`. A block the layer knows by that digest is given the pool's identity; another
-/// is added, its preimage taken as committed by its publisher.
+/// under `key`. A block the layer knows by that digest takes the pool's identity, whether or not
+/// it had one (a commit's duplicate learns the identity of the copy the pool kept: the same
+/// one, or the request's own copy's when the pool held none); another is added, its preimage
+/// taken as committed by its publisher. No other block has the identity, so identities stay
+/// unique. The published keys are this layer's own (`pubs`), which a block the pool states
+/// does not add to.
 #[verifier::opaque]
 pub open(crate) spec fn spec_learned(pre: Contexts, post: Contexts, group: usize, block: usize, key: SpecKey, digest: Key) -> bool {
     let g = group as int;
     &&& spec_same_config(pre, post)
     &&& post.ver == pre.ver
+    &&& post.pubs@ == pre.pubs@
     &&& post.reqs@ == pre.reqs@
     &&& g < pre.shared@.len()
     &&& 1 <= key.ver <= pre.ver as nat
     &&& key.ctx < pre.decls@.len()
-    &&& forall|gg: int, x: Key| #[trigger] pre.has(gg, x) ==> pre.entry(gg, x).id != Some(block)
+    &&& forall|gg: int, x: Key| #[trigger] pre.has(gg, x) && !(gg == g && x == digest) ==> pre.entry(gg, x).id != Some(block)
     &&& spec_shared_same_except(pre, post, g)
     &&& if pre.has(g, digest) {
         let e = pre.entry(g, digest);
-        &&& e.id.is_none()
         &&& e.ver as nat == key.ver
         &&& e.ctx as nat == key.ctx
         &&& e.form == key.form
@@ -2303,6 +2457,7 @@ pub open(crate) spec fn spec_fault(pre: Contexts, post: Contexts, group: usize) 
     &&& spec_same_config(pre, post)
     &&& post.ver == pre.ver
     &&& post.ever@ == pre.ever@
+    &&& post.pubs@ == pre.pubs@
     &&& spec_shared_same(pre, post)
     &&& post.reqs@.len() == pre.reqs@.len()
     &&& spec_fault_enabled(pre, group)
@@ -2359,6 +2514,7 @@ pub open(crate) spec fn spec_replace(pre: Contexts, post: Contexts, decls: Optio
     &&& (pre.ver as int) < usize::MAX as int
     &&& post.ver == pre.ver + 1
     &&& post.ever@ == pre.ever@
+    &&& post.pubs@ == pre.pubs@
     &&& spec_shared_same(pre, post)
     &&& forall|r: int| 0 <= r < pre.reqs@.len() ==> (#[trigger] pre.reqs@[r]).steps@.len() == 0
     &&& post.reqs@.len() == pre.reqs@.len()
@@ -2406,6 +2562,7 @@ pub open(crate) spec fn spec_move(pre: Contexts, post: Contexts, r: usize, group
     &&& spec_same_config(pre, post)
     &&& post.ver == pre.ver
     &&& post.ever@ == pre.ever@
+    &&& post.pubs@ == pre.pubs@
     &&& (r as int) < pre.reqs@.len()
     &&& g2 < pre.shared@.len()
     &&& spec_others_same(pre, post, r as int)
@@ -2477,6 +2634,7 @@ pub open(crate) spec fn spec_forget(pre: Contexts, post: Contexts, r: usize) -> 
     &&& spec_same_config(pre, post)
     &&& post.ver == pre.ver
     &&& post.ever@ == pre.ever@
+    &&& post.pubs@ == pre.pubs@
     &&& spec_shared_same(pre, post)
     &&& (r as int) < pre.reqs@.len()
     &&& spec_others_same(pre, post, r as int)

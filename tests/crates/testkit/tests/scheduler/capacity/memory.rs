@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use engine::batch::Batch;
 use engine::batch::cache::ContextPolicy;
 use engine::scheduler::Message;
-use proto::request::{FinishReason, RequestId};
+use proto::request::{FinishReason, GenerationRequest, RequestId};
 use storage::Key;
 use storage::runtime::{Completion, GroupId, Medium, OwnerId, Request};
 
@@ -605,4 +605,65 @@ fn a_commit_onto_a_block_another_session_evicted_keeps_the_request_s_own_copy() 
         serving.terminal(again)
     );
     assert_eq!(serving.tokens(again)[..4], generated[..]);
+}
+
+/// A commit of a block whose key the machine knows, while the pool no longer holds that key
+/// (another session evicted it since), publishes the request's own copy under the key (SD §4.4
+/// "Pins, loads, clones and prefetches"): the serving epoch's request computed a prompt and the
+/// block its tokens fill, and the target beside it evicted the whole record; after the rollback,
+/// with no drain between that would list the catalogue again, a request of the same prompt that samples the same tokens computes that
+/// block again and commits it, and runs to its end; its commit is answered `Committed`, and a
+/// later request of its record finds that block on the device.
+#[test]
+fn a_commit_of_a_block_the_pool_no_longer_holds_publishes_the_request_s_own_copy() {
+    let mut serving = Deployment::tokens().build();
+    let computed = serving.submit(token(1, 13, 4));
+    serving.settle(100);
+    let generated = serving.tokens(computed);
+    let keys = keys_of(&commits(&serving, serving.owner(computed, A).unwrap()), 0);
+    assert_eq!(keys.len(), 4, "the prompt's three blocks and the one its tokens fill");
+
+    // The target maps the whole record, the block past the prompt included, and evicts it.
+    let mut record: Vec<u32> = crate::harness::prompt(1, 13);
+    record.extend_from_slice(&generated);
+    let mut target = serving.beside(Deployment::tokens());
+    let reader = target.submit(GenerationRequest {
+        prompt_token_ids: record.clone(),
+        ..token(2, 17, 1)
+    });
+    target.run_until(200, |harness| harness.terminal(reader).is_some());
+    target.settle(50);
+    let (reply, flushed) = crossbeam_channel::bounded(1);
+    target.apply(Message::Flush(reply));
+    target.run_until(10, |_| flushed.try_recv().is_ok());
+    target.run(10);
+
+    let mut serving = target.roll_back();
+    let again = serving.submit(sharing(3, 1, 13, 8));
+    serving.sample(again, &generated);
+    serving.run_until(200, |harness| harness.terminal(again).is_some());
+    assert!(
+        serving.finished_with(again, FinishReason::MaxTokens),
+        "{:?}",
+        serving.terminal(again)
+    );
+    let owner = serving.owner(again, A).unwrap();
+    let republished = serving.responses().into_iter().any(|response| {
+        matches!(
+            response,
+            (Request::Commit { owner: of, key, .. }, Completion::Committed) if of == owner && key == keys[3]
+        )
+    });
+    assert!(republished, "the block past the prompt is committed under its key again");
+    serving.settle(50);
+
+    // A request whose prompt is that record maps its four blocks, the last the one republished.
+    let before = hits(&mut serving);
+    let reader = serving.submit(GenerationRequest {
+        prompt_token_ids: record,
+        ..token(4, 17, 1)
+    });
+    serving.run_until(200, |harness| harness.terminal(reader).is_some());
+    let (hit, _) = hits(&mut serving);
+    assert_eq!(hit - before.0, 16, "{}", serving.summary());
 }

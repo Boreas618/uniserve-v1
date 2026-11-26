@@ -54,7 +54,7 @@ spec fn req_body(s: Contexts, req: Request) -> bool {
                 Cell::Empty => true,
                 Cell::Own => s.decls@[c].kind == Kind::Append
                     && k * b < spec_upper_c(req, s.decls@[c].ahead as nat)
-                    && spec_filled_own(req, b, s.decls@[c].window as int, k),
+                    && spec_filled_cell(s, req, c, k),
                 Cell::Shared(d) => s.has(req.group as int, d)
                     && (s.decls@[c].kind == Kind::Append ==> {
                         &&& (k + 1) * b <= req.n as int
@@ -191,6 +191,7 @@ spec fn reserve_frame(pre: Contexts, post: Contexts, r: int) -> bool {
     &&& spec_same_config(pre, post)
     &&& post.ver == pre.ver
     &&& post.ever@ == pre.ever@
+    &&& post.pubs@ == pre.pubs@
     &&& spec_shared_same(pre, post)
     &&& 0 <= r < pre.reqs@.len()
     &&& spec_others_same(pre, post, r)
@@ -523,7 +524,7 @@ proof fn lemma_reserve_req(pre: Contexts, post: Contexts, r: usize, bound: usize
             Cell::Empty => true,
             Cell::Own => post.decls@[c].kind == Kind::Append
                 && k * b < spec_upper_c(q, post.decls@[c].ahead as nat)
-                && spec_filled_own(q, b, post.decls@[c].window as int, k),
+                && spec_filled_cell(post, q, c, k),
             Cell::Shared(d) => post.has(q.group as int, d)
                 && (post.decls@[c].kind == Kind::Append ==> {
                     &&& (k + 1) * b <= q.n as int
@@ -881,7 +882,7 @@ pub(crate) proof fn lemma_placed_preserves(pre: Contexts, post: Contexts, r: usi
                 Cell::Empty => true,
                 Cell::Own => post.decls@[c].kind == Kind::Append
                     && k * (post.block_size as int) < spec_upper_c(q, post.decls@[c].ahead as nat)
-                    && spec_filled_own(q, (post.block_size as int), post.decls@[c].window as int, k),
+                    && spec_filled_cell(post, q, c, k),
                 Cell::Shared(d) => post.has(q.group as int, d)
                     && (post.decls@[c].kind == Kind::Append ==> {
                         &&& (k + 1) * (post.block_size as int) <= q.n as int
@@ -1031,7 +1032,7 @@ proof fn lemma_trim_req(pre: Contexts, post: Contexts, r: int, keep: int)
             Cell::Empty => true,
             Cell::Own => post.decls@[c].kind == Kind::Append
                 && k * b < spec_upper_c(q, post.decls@[c].ahead as nat)
-                && spec_filled_own(q, b, post.decls@[c].window as int, k),
+                && spec_filled_cell(post, q, c, k),
             Cell::Shared(d) => post.has(q.group as int, d)
                 && (post.decls@[c].kind == Kind::Append ==> {
                     &&& (k + 1) * b <= q.n as int
@@ -1043,6 +1044,13 @@ proof fn lemma_trim_req(pre: Contexts, post: Contexts, r: int, keep: int)
         let ahead = pre.decls@[c].ahead as nat;
         assert(spec_upper_c(q, ahead) == spec_upper(q) + if keep > 0 { ahead as int } else { 0 });
         assert(p.tab@[c]@[k] == p.tab@[c]@[k]);
+        if q.tab@[c]@[k] == Cell::Own {
+            // A private block that stays is one the request held, at the same committed
+            // positions and record.
+            assert(p.tab@[c]@[k] == Cell::Own);
+            assert(spec_filled_cell(pre, p, c, k));
+            assert(spec_own_digest(pre, p, c, k) == spec_own_digest(post, q, c, k));
+        }
     };
     assert forall|c: int, k: int| 0 <= c < post.decls@.len() && 0 <= k < post.num_indices as int
         && #[trigger] q.tab@[c]@[k] != Cell::Own implies q.pval@[c][k] =~= blank_val(post.block_size as nat)

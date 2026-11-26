@@ -46,9 +46,6 @@ pub(super) struct Entry {
     pub(super) seen: bool,
     /// The positions its admission found cached (`Map::prefix`).
     pub(super) cached: u32,
-    /// Whether the machine's next `Map` of the request is that of its admission or of its
-    /// resumption, which states the prefix it continues from.
-    pub(super) mapping: bool,
     /// The checkpoint of its overwritten contexts to restore before its first row, by its
     /// position in the request's state table, when its admission mapped a cached prefix.
     pub(super) restore: Option<u32>,
@@ -112,9 +109,9 @@ pub(super) struct Entry {
     /// The `(class, position)` of the blocks the host tier's loads put in the owner's pages
     /// before its admission: its admission's map pins none of them again.
     pub(super) loaded: Vec<(u8, u32)>,
-    /// Its `Pin`s submitted whose answers have not been read: the executor's tables do not hold
-    /// the blocks they map yet (a commit's map has released its own pages there), so no batch
-    /// of it reaches the executor until they are read ([`super::Scheduler::submit_queued`]).
+    /// Its `Pin`s and clones submitted whose answers have not been read: the executor's tables
+    /// do not hold the blocks they map yet, so no batch of it reaches the executor until they
+    /// are read ([`super::Scheduler::submit_queued`]).
     pub(super) unanswered: u32,
     /// The checkpoints a `Grow` placed for it that no commit of the machine snapshotted yet,
     /// as `(class, position)`: a step whose drafts were taken back before the block's end its
@@ -156,7 +153,6 @@ impl Entry {
             owner: None,
             seen: false,
             cached: 0,
-            mapping: false,
             restore: None,
             scored: 0,
             credit: window,

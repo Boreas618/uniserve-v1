@@ -4373,13 +4373,15 @@ fn export_contexts_traces() {
         })
         .as_slice()
     {
-        [CtxOutput::Committed { mapped, .. }] => assert_eq!(mapped.len(), 1),
+        // The content block the first request published is a duplicate here: it goes to the
+        // pool under the same key and stays the request's own.
+        [CtxOutput::Committed { published, .. }] => {
+            let shared = window.mapped_key(0, 1, 1);
+            assert!(published.iter().any(|(c, k, key)| (*c, *k) == (1, 1) && key.digest == shared));
+        }
         other => panic!("expected Committed, got {other:?}"),
     }
-    assert_eq!(
-        window.machine.requests()[0].tab[1][1],
-        window.machine.requests()[1].tab[1][1]
-    );
+    assert_eq!(window.machine.requests()[1].tab[1][1], Cell::Own);
     write_jsonl("context-layer", "pos_window_and_content", &window.lines);
 
     // Positive: tails. A request whose committed positions end inside a block keeps that block
@@ -4557,7 +4559,9 @@ fn export_contexts_traces() {
     assert_eq!(mtp.step(0, 2, 0, Vec::new()), 5);
     assert_eq!(mtp.step(0, 2, 1, Vec::new()), 7);
     assert_eq!(mtp.phase(0), RequestState::Done);
-    mtp.refuse(CtxInput::Reclaim { block: 0 });
+    // Request 1's commit of the prompt's block, whose key group 0 holds, kept its own copy: it
+    // holds no shared block there.
+    assert_eq!(mtp.machine.requests()[1].tab[0][0], Cell::Own);
     mtp.accept(CtxInput::Reclaim { block: 1 });
     mtp.accept(CtxInput::Forget { request: 0 });
     mtp.accept(CtxInput::AddRequest {

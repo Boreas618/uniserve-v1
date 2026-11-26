@@ -5,7 +5,7 @@
 use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
 
-use crate::collections::{DenseMap, FifoQueue};
+use crate::collections::{DenseMap, FifoQueue, TableKey};
 use crate::key::Key;
 
 use super::keys::chain_of;
@@ -323,6 +323,7 @@ proof fn lemma_end_preserves(pre: Contexts, post: Contexts, r: int)
         spec_same_config(pre, post),
         post.ver == pre.ver,
         post.ever@ == pre.ever@,
+        post.pubs@ == pre.pubs@,
         spec_shared_same(pre, post),
         0 <= r < pre.reqs@.len(),
         spec_others_same(pre, post, r),
@@ -677,6 +678,7 @@ impl Contexts {
             reqs: Vec::new(),
             ver: 1,
             ever: Ghost(Set::empty()),
+            pubs: Ghost(Set::empty()),
             outputs: FifoQueue::new(),
         };
         proof {
@@ -720,6 +722,7 @@ impl Contexts {
             final(self).shared@ == old(self).shared@,
             final(self).ver == old(self).ver,
             final(self).ever@ == old(self).ever@,
+            final(self).pubs@ == old(self).pubs@,
             final(self).outputs == old(self).outputs,
             final(self).reqs@.len() == old(self).reqs@.len(),
             forall|rr: int| 0 <= rr < old(self).reqs@.len() && rr != r as int ==>
@@ -994,18 +997,25 @@ impl Contexts {
             self.emit(Output::Rejected { reason: "learned: key out of range" });
             return;
         }
-        // The buffer pool's identities name one block each.
-        if self.find_block(block).is_some() {
-            self.emit(Output::Rejected { reason: "learned: block already known" });
-            return;
+        // The buffer pool's identities name one block each: an identity another block holds is
+        // refused, while the block under the digest may hold it already (a commit's duplicate
+        // learns the identity of the copy the pool kept).
+        let digest = key.digest;
+        match self.find_block(block) {
+            Some((g, i)) => {
+                if g != group || !self.shared[g].key_at(i).key_eq(&digest) {
+                    self.emit(Output::Rejected { reason: "learned: block already known" });
+                    return;
+                }
+            },
+            None => {},
         }
 
-        let digest = key.digest;
         let entry = match self.shared[group].get(&digest) {
             Some(e) => {
-                // A block the group knows by the digest takes the pool's identity; it must be the
-                // one the key names.
-                if e.id.is_some() || e.ver != key.ver || e.ctx != key.ctx || !key_form_eq(e.form, key.form) {
+                // A block the group knows by the digest takes the pool's identity, whether or
+                // not it had one; it must be the one the key names.
+                if e.ver != key.ver || e.ctx != key.ctx || !key_form_eq(e.form, key.form) {
                     self.emit(Output::Rejected { reason: "learned: digest names another block" });
                     return;
                 }
@@ -1355,6 +1365,7 @@ impl Contexts {
                 self.shared@ == pre.shared@,
                 self.ver == pre.ver,
                 self.ever@ == pre.ever@,
+                self.pubs@ == pre.pubs@,
                 self.outputs == pre.outputs,
                 self.reqs@.len() == count,
                 forall|rr: int| 0 <= rr < r ==>

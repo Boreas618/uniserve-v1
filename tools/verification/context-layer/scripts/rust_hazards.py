@@ -445,8 +445,8 @@ HAZARDS: tuple[Hazard, ...] = (
         mutations=(
             Mutation(
                 rel_path=f"{CONTEXTS}/ops_commit.rs",
-                old="                    } else if !no_write && (k + 1) * b <= kept {",
-                new="                    } else if false && !no_write && (k + 1) * b <= kept {",
+                old="                    } else if !no_write && (k + 1) * b > n && (k + 1) * b <= kept {",
+                new="                    } else if false && !no_write && (k + 1) * b > n && (k + 1) * b <= kept {",
             ),
         ),
         workload="commit",
@@ -458,8 +458,8 @@ HAZARDS: tuple[Hazard, ...] = (
         mutations=(
             Mutation(
                 rel_path=f"{CONTEXTS}/ops_commit.rs",
-                old="                    } else if !no_write && (k + 1) * b <= kept {",
-                new="                    } else if (k + 1) * b <= kept {",
+                old="                    } else if !no_write && (k + 1) * b > n && (k + 1) * b <= kept {",
+                new="                    } else if (k + 1) * b > n && (k + 1) * b <= kept {",
             ),
         ),
         workload="no_write",
@@ -593,7 +593,7 @@ const B: Token = 2;
 /// the property it breaks.
 /// The properties of the context layer's state a run breaks. `salts` names the isolation key
 /// each slot's request arrived with (empty when it named none).
-fn state_violations(m: &Contexts, salts: &BTreeMap<usize, Vec<u8>>) -> Vec<(&'static str, String)> {
+fn state_violations(m: &Contexts, salts: &BTreeMap<usize, Vec<u8>>, pubs: &BTreeSet<Key>) -> Vec<(&'static str, String)> {
     let mut v: Vec<(&'static str, String)> = Vec::new();
     let b = m.block_size();
     let ver = m.version();
@@ -685,10 +685,14 @@ fn state_violations(m: &Contexts, salts: &BTreeMap<usize, Vec<u8>>) -> Vec<(&'st
                 if own && k * b >= reach {
                     v.push(("Released", format!("request {r} ({c}, {k}) private past its reservation {reach}")));
                 }
-                // C13 Filled: the committed positions fill no private block of a request that
-                // writes.
+                // C13 Filled: a private block of a request that writes lies within its committed
+                // positions only as a duplicate a commit handed the pool under its key.
                 if own && !q.no_write && (k + 1) * b <= n {
-                    v.push(("Filled", format!("request {r} ({c}, {k}) private and filled by {n}")));
+                    let published = (k + 1) * b + decl.after <= q.rec.len()
+                        && pubs.contains(&block_digest(ver, c, decl.by_content, decl.after, salt, &q.rec, k, b));
+                    if !published {
+                        v.push(("Filled", format!("request {r} ({c}, {k}) private and filled by {n}, its key unpublished")));
+                    }
                 }
                 // C14 Windowed: no block the window passed is held.
                 if *cell != Cell::Empty && w > 0 && (k + 1) * b + w <= n {
@@ -814,6 +818,8 @@ struct Run {
     order: Vec<&'static str>,
     /// The isolation key of the request in each slot.
     salts: BTreeMap<usize, Vec<u8>>,
+    /// The digest of every key a commit or a kept tail handed the pool (`Contexts.tla` `pubs`).
+    pubs: BTreeSet<Key>,
 }
 
 impl Run {
@@ -827,6 +833,7 @@ impl Run {
             seen: BTreeMap::new(),
             order: Vec::new(),
             salts: BTreeMap::new(),
+            pubs: BTreeSet::new(),
         }
     }
 
@@ -838,7 +845,12 @@ impl Run {
         self.m.take(input);
         let outs = drain(&mut self.m);
         let mut found = transition_violations(&pre, &self.m, &outs, fault);
-        found.extend(state_violations(&self.m, &self.salts));
+        for o in &outs {
+            if let Output::Committed { published, .. } | Output::TailKept { published, .. } = o {
+                self.pubs.extend(published.iter().map(|(_, _, key)| key.digest));
+            }
+        }
+        found.extend(state_violations(&self.m, &self.salts, &self.pubs));
         for (prop, msg) in found {
             if !self.seen.contains_key(prop) {
                 self.seen.insert(prop, format!("{} step {} {shown}: {msg}", self.name, self.step));

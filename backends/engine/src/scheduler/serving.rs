@@ -12,7 +12,7 @@
 //! | `Grow` | `Request::Grow` of the owner's reaches, stamped with the batch that writes them | `Place` → `placed`, `Shortage` → `short` |
 //! | `Launch` | one token batch per function of the group's rows ([`Scheduler::token_batch`]) | every part's output → `finished` |
 //! | `Publish` | `Request::Commit` per block (a tail's with its token count) | the identities of the blocks committed → `learned` |
-//! | `Map` | `Request::Pin` per run of consecutive blocks (a commit's: after a `Release` of the request's own pages there); `Request::Clone` of each tail an admission continues from; a restore of the live state | — |
+//! | `Map` | `Request::Pin` per run of consecutive blocks of an admission's cached prefix; `Request::Clone` of each tail an admission continues from; a restore of the live state | — |
 //! | `Release` | `Request::Release` per run of consecutive blocks | — |
 //! | `Reclaim` | granted: `Request::Evict` of the block's key | — |
 //! | `Emit` | the client's events, the tokens being `Requests`' committed ones | — |
@@ -109,17 +109,16 @@ pub(super) struct Publishing {
 /// answer gave it (`Some(None)`: not published; `None`: not answered yet).
 type Committing = (OwnerId, u8, u32, Key, Option<Option<usize>>);
 
-/// A run of shared blocks a `Map` names for a request's owner, from position `at` of `class`,
-/// waiting for the commits of its keys when it cannot be pinned yet; `replaces` for a commit's
-/// map, whose own pages there are released first. A tail an admission continues from is a run
-/// of one key that is cloned into the owner's own pages there (`clone`) rather than pinned.
+/// A run of shared blocks an admission's `Map` names for a request's owner, from position `at`
+/// of `class`, waiting for the commits of its keys when it cannot be pinned yet. A tail an
+/// admission continues from is a run of one key that is cloned into the owner's own pages there
+/// (`clone`) rather than pinned.
 pub(super) struct Pinning {
     request: RequestId,
     owner: OwnerId,
     class: u8,
     at: u32,
     keys: Vec<Key>,
-    replaces: bool,
     clone: bool,
 }
 
@@ -391,7 +390,6 @@ impl Scheduler {
             };
             self.next_owner += 1;
             entry.owner = Some((owner, group));
-            entry.mapping = true;
             super::spans::admission_begins(entry);
             self.pair.submit(runtime::Request::Attach { owner, group });
             let inputs = self.image_inputs(id, home);
@@ -1318,10 +1316,9 @@ impl Scheduler {
                 return;
             }
             // A batch reads its rows' earlier positions through the executor's tables. A row
-            // whose request waits for a pin's answer would read a position the pin has not
-            // entered yet: a commit's map releases the request's own pages there first, and the
-            // release reaches the tables as the next batch is submitted. The group's batches wait
-            // in order until the answer is read ([`Scheduler::responded`]).
+            // whose request waits for a pin's or a clone's answer would read a position the
+            // answer has not entered yet. The group's batches wait in order until the answer is
+            // read ([`Scheduler::responded`]).
             let waits = group.queued.front().is_some_and(|batch| {
                 batch
                     .requests
@@ -1548,10 +1545,12 @@ impl Scheduler {
         self.send_migrations();
     }
 
-    /// `Map`: a `Pin` of each run of consecutive shared blocks of a context; a map of a commit
-    /// first releases the request's own pages the run replaces. A map of an admission whose
-    /// overwritten contexts continue a cached prefix restores the checkpoint the prefix ends at
-    /// before the request's first row.
+    /// `Map`: the cached prefix an admission (or a resumption) continues from: a `Pin` of each
+    /// run of consecutive shared blocks of a context. A map whose overwritten contexts continue a
+    /// cached prefix restores the checkpoint the prefix ends at before the request's first row.
+    /// A commit maps nothing: a block it fills whose key the group holds stays the request's
+    /// own, so no commit gives up pages the request reads for a block the pool may no longer
+    /// hold.
     fn map(&mut self, map: &Map) {
         let id = RequestId(map.request());
         let Some(entry) = self.cache.get_mut(&id) else {
@@ -1560,10 +1559,7 @@ impl Scheduler {
         let Some((owner, _)) = entry.owner else {
             return;
         };
-        // The map of an admission (or a resumption) states the prefix the request continues
-        // from; a later map of a commit names blocks its group already held.
-        let admission = std::mem::take(&mut entry.mapping);
-        if admission && map.prefix() > 0 {
+        if map.prefix() > 0 {
             if entry.cached == 0 {
                 entry.cached = u32::try_from(map.prefix()).unwrap_or(u32::MAX);
                 self.stats.prefix_cache_stats.base.hits = self
@@ -1583,13 +1579,6 @@ impl Scheduler {
             }
         }
 
-        // A commit's map of a snapshot replaces the request's own checkpoint there.
-        let mapped = self.cells(map.blocks().iter().map(|(c, k, _)| (*c, *k)));
-        if let Some(entry) = self.cache.get_mut(&id) {
-            for place in mapped {
-                entry.checkpoints.remove(&place);
-            }
-        }
         let mut runs: Vec<(u8, u32, Vec<Key>)> = Vec::new();
         let mut blocks: Vec<(usize, usize, Key)> = map
             .blocks()
@@ -1607,8 +1596,8 @@ impl Scheduler {
         // An admission's blocks its loads already put in the owner's pages are not pinned
         // again.
         let loaded = match self.cache.get_mut(&id) {
-            Some(entry) if admission => std::mem::take(&mut entry.loaded),
-            _ => Vec::new(),
+            Some(entry) => std::mem::take(&mut entry.loaded),
+            None => Vec::new(),
         };
         for (context, index, key) in blocks {
             let Some(&class) = self.contexts.get(context) else {
@@ -1649,7 +1638,6 @@ impl Scheduler {
                 class,
                 at,
                 keys,
-                replaces: !admission,
                 clone,
             };
             // A block the machine took as published may still be committing at the pool (its
@@ -1667,11 +1655,8 @@ impl Scheduler {
         }
     }
 
-    /// Submits `run`'s pin. A commit's map names blocks the request computed whose key its
-    /// group already holds: the request's own pages there are released first (stamped behind
-    /// the batches that may still read them), so the pin finds the positions free. The
-    /// request's batches formed meanwhile reach the executor only once the pin's answer is read
-    /// ([`Entry::unanswered`]).
+    /// Submits `run`'s pin. The request's batches formed meanwhile reach the executor only once
+    /// the pin's answer is read ([`Entry::unanswered`]).
     fn pin(&mut self, run: Pinning) {
         let Pinning {
             request,
@@ -1679,7 +1664,6 @@ impl Scheduler {
             class,
             at,
             keys,
-            replaces,
             clone,
         } = run;
         // A clone's copy fills the owner's pages at `at` before the request grows past them:
@@ -1702,15 +1686,6 @@ impl Scheduler {
             }
             return;
         }
-        if replaces {
-            self.pair.submit(runtime::Request::Release {
-                owner,
-                class,
-                at,
-                count: u32::try_from(keys.len()).unwrap_or(u32::MAX),
-                after: Vec::new(),
-            });
-        }
         self.pair.submit(runtime::Request::Pin {
             owner,
             class,
@@ -1721,10 +1696,8 @@ impl Scheduler {
             entry.unanswered += 1;
             // An admission's map holds the request until its answer, so that a map the pool
             // answers short finds it with no step formed ([`Scheduler::map_settled`]).
-            if !replaces {
-                entry.pins += 1;
-                self.mapping_pins.insert((owner, class, at));
-            }
+            entry.pins += 1;
+            self.mapping_pins.insert((owner, class, at));
         }
     }
 
@@ -1802,11 +1775,7 @@ impl Scheduler {
             return;
         };
         // A run of the map that waits for its blocks' commits is pinned, and answered, later.
-        if self
-            .pinning
-            .iter()
-            .any(|run| run.request == id && !run.replaces)
-        {
+        if self.pinning.iter().any(|run| run.request == id) {
             return;
         }
         let missing = match self.cache.get_mut(&id) {
@@ -3907,9 +3876,6 @@ impl Scheduler {
                 return;
             }
             self.preempted.pop_front();
-            if let Some(entry) = self.cache.get_mut(&id) {
-                entry.mapping = true;
-            }
             self.take(Input::Resume { request: id.0 });
             self.perform();
         }

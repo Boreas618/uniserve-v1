@@ -33,6 +33,7 @@ proof fn lemma_tier_frame(pre: Contexts, post: Contexts)
         spec_same_dims(pre, post),
         post.ver == pre.ver,
         post.ever@ == pre.ever@,
+        post.pubs@ == pre.pubs@,
         spec_shared_same(pre, post),
         post.reqs@ == pre.reqs@,
         tier_wf(post.tier),
