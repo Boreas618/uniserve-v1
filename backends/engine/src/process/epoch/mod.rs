@@ -637,9 +637,20 @@ pub(super) fn groups_of(open: &Open, index: usize) -> Vec<GroupId> {
 
 /// Every region a scheduler's queue pair uses, by the scheduler's position in the session's
 /// order and the region's number: the slot rows and the regions of every class of the groups the
-/// scheduler lists, each once.
+/// scheduler lists, each once; and the host region of each class's host copies, which every
+/// scheduler shares, under the first scheduler only, so that one queue pair resizes it.
 pub(super) fn scheduler_regions(open: &Open, opened: &Opened) -> Vec<(usize, u8)> {
-    let mut used = Vec::new();
+    let mut used: Vec<(usize, u8)> = Vec::new();
+    if !open.schedulers.is_empty() {
+        for (index, _) in open.classes.iter().filter_map(|class| class.host) {
+            let Some(&(number, _)) = opened.regions.get(usize::from(index)) else {
+                continue;
+            };
+            if !used.contains(&(0, number)) {
+                used.push((0, number));
+            }
+        }
+    }
     for (scheduler, listed) in open.schedulers.iter().enumerate() {
         for group in open
             .groups
