@@ -3758,8 +3758,19 @@ impl Scheduler {
     }
 
     /// Resumes the preempted requests in the order they were preempted, while the group of the
-    /// next has room for its whole record, free or held by published blocks; the first that
-    /// does not fit waits, and those behind it with it.
+    /// next has room for its whole record, free or held by published blocks, beyond the room the
+    /// group's other running requests are still to take; the first that does not fit waits, and
+    /// those behind it with it.
+    ///
+    /// The room a resumed request is promised is the room it finds: the scheduler's machine
+    /// assumes that a resumed request eventually gets the positions it computes again (its
+    /// progress obligation), and two requests resumed into room only one of them fits would
+    /// each fall short, give way to the other and be resumed again, for ever. So a request is
+    /// resumed only into what the running requests of its group, those resumed in this pass
+    /// among them, do not still need: the positions of their records they have not reserved,
+    /// and those their `Grow`s reserved that the pool has not placed yet. With nothing else
+    /// running there, the head request resumes whenever its record alone fits, so the rule
+    /// trades no livelock for starvation.
     pub(super) fn resume_preempted(&mut self) {
         while let Some(&id) = self.preempted.front() {
             if !self.serving.preempted().contains(&id.0) {
@@ -3771,11 +3782,7 @@ impl Scheduler {
                 self.preempted.pop_front();
                 continue;
             };
-            let record = self
-                .serving
-                .requests()
-                .get(id.0)
-                .map_or(0, |record| record.prompt.len() + record.generated.len());
+            let record = self.record_len(id.0);
             // No resumption in a step whose decision found its group short (vLLM admits no
             // waiting request in a step that preempted); the published blocks no request holds
             // give way to its pages (a short `Grow` reclaims them, [`Scheduler::relieve`]).
@@ -3790,7 +3797,9 @@ impl Scheduler {
                 .filter(|(key, _)| !holders.contains_key(&key.0))
                 .count();
             let cached = unheld.saturating_mul(self.block_size);
-            let room = (self.free_positions(home) as usize).saturating_add(cached);
+            let room = (self.free_positions(home) as usize)
+                .saturating_add(cached)
+                .saturating_sub(self.promised(home));
             if room < record {
                 return;
             }
@@ -3801,6 +3810,42 @@ impl Scheduler {
             self.take(Input::Resume { request: id.0 });
             self.perform();
         }
+    }
+
+    /// The positions of request `request`'s record: its prompt and the tokens it generated.
+    fn record_len(&self, request: u64) -> usize {
+        self.serving
+            .requests()
+            .get(request)
+            .map_or(0, |record| record.prompt.len() + record.generated.len())
+    }
+
+    /// The positions group `index`'s running requests are still to take there: of each, the
+    /// positions of its record past those its steps computed or reserved, and the positions its
+    /// `Grow` in flight reserved, which the pool has not placed yet and the group's free
+    /// positions still count free.
+    fn promised(&self, index: usize) -> usize {
+        let unreserved: usize = self
+            .homes
+            .iter()
+            .filter(|(_, home)| **home == index)
+            .filter_map(|(request, _)| {
+                let view = self.serving.view(request.0)?;
+                let reserved = view.computed.saturating_add(view.in_flight);
+                Some(self.record_len(request.0).saturating_sub(reserved))
+            })
+            .sum();
+        let growing: usize = self
+            .growing
+            .values()
+            .filter(|grow| grow.group() as usize == index)
+            .map(|grow| {
+                let (base, top) = grow.positions();
+                top.saturating_sub(base)
+            })
+            .sum();
+
+        unreserved.saturating_add(growing)
     }
 }
 
