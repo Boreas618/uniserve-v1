@@ -185,18 +185,19 @@ impl ModelRunner {
     }
 
     /// What the division sizes the media runner of a rank by, whose profile run measured
-    /// `measured` ([`crate::runner::media::MediaRunner::profile`]): its region, one call's peak
-    /// with one request's buffers held and every other slot's buffers beside it; the host values
-    /// one call copies; and one slot's buffers, which lie at the region's start.
+    /// `measured` ([`crate::runner::media::MediaRunner::profile`]): its region, every slot's
+    /// buffers at its start and one call's activations after them (the profile measures a call
+    /// from an empty region, as a serving call starts); the host values one call copies; and one
+    /// slot's buffers.
     pub(crate) fn media_peaks(
         &self,
         measured: crate::runner::media::Measured,
     ) -> super::memory::Peaks {
-        let others = u64::from(self.slots().saturating_sub(1));
+        let slots = u64::from(self.slots());
         super::memory::Peaks {
             graph: measured
                 .peak
-                .saturating_add(others.saturating_mul(measured.buffers)),
+                .saturating_add(slots.saturating_mul(measured.buffers)),
             shadow: 0,
             inputs: measured.inputs,
             buffers: measured.buffers,
