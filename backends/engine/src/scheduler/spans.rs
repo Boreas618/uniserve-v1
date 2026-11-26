@@ -1,0 +1,52 @@
+//! The scheduler's stages of a request's timeline (`service::span`, `docs/profiling.md`): a
+//! request's admission, and for each batch the call of the schedule that decided it, its
+//! formation, and a membership record of each traced request in it, which joins the request to
+//! the batch and so to the batch's worker spans.
+//!
+//! The driver calls these at the points it performs (`super::serving`); a request nothing traces
+//! (trace id 0, such as a warm-up request) records nothing.
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+use proto::request::RequestId;
+use service::span::{self, Stage};
+
+use super::entry::Entry;
+use crate::batch::Batch;
+
+/// The request of `entry` leaves the waiting queue for a group's slot: its admission begins.
+pub(super) fn admission_begins(entry: &Entry) {
+    if entry.input.trace != 0 {
+        span::begin(Stage::Admit, entry.input.trace);
+    }
+}
+
+/// The serving machine admitted the request of `entry`: its admission ends.
+pub(super) fn admission_ends(entry: &Entry) {
+    if entry.input.trace != 0 {
+        span::end(Stage::Admit, entry.input.trace);
+    }
+}
+
+/// The batches numbered `batches` were decided by one call of the schedule, which ran from
+/// `called` to `answered` (nanoseconds of [`span::now`]).
+pub(super) fn scheduled(batches: Range<u64>, called: u64, answered: u64) {
+    for batch in batches {
+        span::interval(Stage::Schedule, batch, called, answered);
+    }
+}
+
+/// `batch` was formed from `began` (nanoseconds of [`span::now`]) until now, of the requests
+/// `cache` holds: its formation, and a membership record of each traced request in it, which a
+/// reader joins to the formation by the batch's id (`span::spans`).
+pub(super) fn formed(batch: &Batch, began: u64, cache: &HashMap<RequestId, Entry>) {
+    let id = batch.id.0;
+    for request in &batch.requests {
+        let trace = cache.get(request).map_or(0, |entry| entry.input.trace);
+        if trace != 0 {
+            span::member(trace, id);
+        }
+    }
+    span::interval(Stage::Batch, id, began, span::now());
+}
