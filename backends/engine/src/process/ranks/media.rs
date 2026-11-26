@@ -169,7 +169,8 @@ impl ModelRunner {
     ///
     /// # Errors
     ///
-    /// A deployment that states no size, or one the model's processor refuses.
+    /// A deployment that states no size, one the model's processor refuses, or one none of whose
+    /// prompt capacities holds a request the processor admits.
     pub(crate) fn media_records(
         &self,
         processors: &Processors,
@@ -188,23 +189,45 @@ impl ModelRunner {
             bail!("the model's processor states no request the deployment admits");
         }
 
-        // A call's tensors over the prompt's own tokens (its ids and offsets, the text
-        // encoder's rows of them) grow with the prompt, so each record's prompt fills the
-        // capacity it is measured in: the processor's prompt, its last token repeated.
-        let mut records = Vec::new();
-        for media in largest {
-            for &capacity in &served.text_capacities {
-                if capacity >= media.capacity.text_rows {
-                    let mut record = media.clone();
-                    record.capacity.text_rows = capacity;
-                    let last = record.prompt.last().copied().unwrap_or_default();
-                    record.prompt.resize(capacity as usize, last);
-                    records.push(Arc::new(record));
-                }
+        capacity_records(&largest, &served.text_capacities)
+    }
+}
+
+/// The records `largest` lowers to in the prompt `capacities`: each request in every capacity
+/// that holds its prompt. A call's tensors over the prompt's own tokens (its ids and offsets, the
+/// text encoder's rows of them) grow with the prompt, so each record's prompt fills the capacity
+/// it is measured in: the processor's prompt, its last token repeated.
+///
+/// # Errors
+///
+/// No capacity holds any of `largest`: the profile sizes the region every call computes in, so
+/// with no record it would measure nothing and every request's first call would find no room.
+fn capacity_records(largest: &[Media], capacities: &[u32]) -> Result<Vec<Arc<Media>>> {
+    let mut records = Vec::new();
+    for media in largest {
+        for &capacity in capacities {
+            if capacity >= media.capacity.text_rows {
+                let mut record = media.clone();
+                record.capacity.text_rows = capacity;
+                let last = record.prompt.last().copied().unwrap_or_default();
+                record.prompt.resize(capacity as usize, last);
+                records.push(Arc::new(record));
             }
         }
-        Ok(records)
     }
+    if records.is_empty() {
+        let longest = largest
+            .iter()
+            .map(|media| media.capacity.text_rows)
+            .max()
+            .unwrap_or_default();
+        bail!(
+            "the model's processor admits requests of {longest} prompt rows, and no prompt \
+             capacity of the deployment ({capacities:?}, `video_config.text_capacities` and \
+             `max_model_len`) holds one"
+        );
+    }
+    Ok(records)
 }
 
 /// What the division sizes the media runner of a rank by, whose profile run measured `measured`
@@ -234,7 +257,9 @@ pub(crate) fn media_region(peaks: &super::memory::Peaks, slots: u32) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{media_peaks, media_region};
+    use evoserve::request::Media;
+
+    use super::{capacity_records, media_peaks, media_region};
     use crate::memory::division;
     use crate::runner::media::Measured;
 
@@ -276,5 +301,35 @@ mod tests {
 
         let refused = slots(3 * GB + peaks.buffers / 2).unwrap_err().to_string();
         assert!(refused.contains("holds no request slot"), "{refused}");
+    }
+
+    /// A largest request is profiled in every prompt capacity that holds its prompt, its prompt
+    /// filling the capacity; a deployment none of whose capacities holds a request the
+    /// processor admits is refused, naming the request's rows and the capacities.
+    #[test]
+    fn a_largest_request_is_profiled_in_each_capacity_that_holds_its_prompt() {
+        let request = |rows: u32| {
+            let mut media = Media {
+                prompt: vec![7; rows as usize],
+                ..Media::default()
+            };
+            media.capacity.text_rows = rows;
+            media
+        };
+
+        let records = capacity_records(&[request(1500)], &[1024, 2048, 4096]).unwrap();
+        let extents: Vec<(u32, usize)> = records
+            .iter()
+            .map(|record| (record.capacity.text_rows, record.prompt.len()))
+            .collect();
+        assert_eq!(extents, [(2048, 2048), (4096, 4096)]);
+
+        let refused = capacity_records(&[request(14372)], &[4096])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("14372") && refused.contains("[4096]"),
+            "{refused}"
+        );
     }
 }

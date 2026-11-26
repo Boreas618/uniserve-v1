@@ -184,6 +184,13 @@ pub enum InputError {
         rows: u32,
         capacity: u32,
     },
+    /// A prompt longer than the deployment's longest prompt capacity: `rows` prompt rows, the
+    /// request's text and its references' vision tokens, against `capacity`.
+    PromptCapacity {
+        param: String,
+        rows: u32,
+        capacity: u32,
+    },
     Internal(String),
 }
 
@@ -207,6 +214,14 @@ impl fmt::Display for InputError {
             } => write!(
                 f,
                 "{param}: the references take {rows} denoiser rows, more than the {capacity} this deployment serves"
+            ),
+            Self::PromptCapacity {
+                param,
+                rows,
+                capacity,
+            } => write!(
+                f,
+                "{param}: the prompt and its references' vision tokens take {rows} prompt rows, more than the {capacity} of this deployment's longest prompt (`max_model_len`)"
             ),
             Self::Internal(message) => f.write_str(message),
         }
