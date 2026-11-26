@@ -726,22 +726,55 @@ fn mp4(decoded: &Decoded, muxing: &Muxing, rgb: &[u8], pcm: &[u8]) -> Result<Vec
     }
     let media = crate::package::media::HostMedia;
     let failed = |error: evoserve::Error| Error::Invalid(format!("muxing the video: {error}"));
-    let video = media
-        .encode_video(
-            rgb,
-            decoded.width,
-            decoded.height,
-            decoded.frames,
-            muxing.frame_rate,
-        )
-        .map_err(failed)?;
-    let audio = media
-        .encode_audio(pcm, muxing.sample_rate)
-        .map_err(failed)?;
+
+    // The frames encode as consecutive units of their own, each an H.264 session that starts
+    // at a key frame, on threads of their own beside the soundtrack's: an encoder session
+    // scales over few threads at this raster, so several at once take a fraction of one
+    // session's time over the whole video. The container plays the units in order.
+    let frames = decoded.frames as usize;
+    let frame_bytes = decoded.width as usize * decoded.height as usize * 3;
+    let units = ENCODE_UNITS.min(frames.max(1));
+    let per = frames.div_ceil(units);
+    let (video, audio) = std::thread::scope(|scope| {
+        let encodes: Vec<_> = (0..frames)
+            .step_by(per.max(1))
+            .map(|first| {
+                let count = per.min(frames - first);
+                let pixels = &rgb[first * frame_bytes..(first + count) * frame_bytes];
+                scope.spawn(move || {
+                    media.encode_video(
+                        pixels,
+                        decoded.width,
+                        decoded.height,
+                        count as u32,
+                        muxing.frame_rate,
+                    )
+                })
+            })
+            .collect();
+        let audio = media.encode_audio(pcm, muxing.sample_rate);
+        let video: evoserve::Result<Vec<Vec<u8>>> = encodes
+            .into_iter()
+            .map(|encode| {
+                encode
+                    .join()
+                    .unwrap_or_else(|_| Err(evoserve::Error::new("an encoding thread panicked")))
+            })
+            .collect();
+        (video, audio)
+    });
     media
-        .mux_mp4(&[video], &audio, muxing.frame_rate, muxing.sample_rate)
+        .mux_mp4(
+            &video.map_err(failed)?,
+            &audio.map_err(failed)?,
+            muxing.frame_rate,
+            muxing.sample_rate,
+        )
         .map_err(failed)
 }
+
+/// The units a video's frames are encoded in at once ([`mp4`]).
+const ENCODE_UNITS: usize = 4;
 
 /// The block every allocation of a context's allocator takes whole (`ops::Allocator`).
 const BLOCK: u64 = 256;
