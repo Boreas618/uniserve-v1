@@ -721,6 +721,15 @@ UpdateReports == {"prepared", "prepare_failed", "switched", "rolled_back"}
 RefuseRoom(w, launch, r) ==
     IF r.k = "room_wanted" THEN Send(w, [k |-> "room", to |-> launch, id |-> r.id, refused |-> TRUE]) ELSE w
 
+\* `recovery_room_wanted`: an engine's ask for room while a recovery starts its replicas is asked
+\* of the leader, which makes it from the storage of the closed epochs the recovery retained; once
+\* the recovery no longer starts them, an ask is refused.
+RecoveryRoom(w, e) ==
+    IF e.r.k = "room_wanted" /\ U(w).phase = "preparing"
+    THEN Ask(w, [k |-> "ask_room", ticket |-> Ticket(w), update |-> U(w).n, host |-> e.host,
+                 launch |-> e.launch, id |-> e.r.id])
+    ELSE RefuseRoom(w, e.launch, e.r)
+
 \* Hazard `UntaggedReports`: a report of another update is taken as this update's.
 GenerationReport(w, i, r) ==
     LET u == U(w)
@@ -911,8 +920,9 @@ Undelivered(w, host, launch, n) ==
 (***************************************************************************)
 (* `Update::advance`: each event while the update has not left, an ended  *)
 (* update awaiting only the proof that the engines it stopped ended, then *)
-(* `progress`. With no update, or a recovery, in flight, an engine's ask  *)
-(* for room is refused and nothing else moves.                            *)
+(* `progress`. With no update in flight, an engine's ask for room is      *)
+(* refused and nothing else moves; with a recovery in flight, an ask for  *)
+(* room is the recovery's (`RecoveryRoom`) and nothing else moves.        *)
 (***************************************************************************)
 Events(w, es) ==
     Fold(es, w, LAMBDA x, e :
@@ -923,8 +933,10 @@ Events(w, es) ==
                   [] e.k = "exit" -> Exit(x, e.host, e.launch))
 
 AdvanceUpdater(w, es) ==
-    IF ~w.d.active \/ U(w).form = "recovery"
+    IF ~w.d.active
     THEN Fold(es, w, LAMBDA x, e : IF e.k = "report" THEN RefuseRoom(x, e.launch, e.r) ELSE x)
+    ELSE IF U(w).form = "recovery"
+    THEN Fold(es, w, LAMBDA x, e : IF e.k = "report" THEN RecoveryRoom(x, e) ELSE x)
     ELSE Settle(Progress(ResolveStops(Events(w, es), 0)))
 
 (***************************************************************************)
@@ -1189,15 +1201,22 @@ RoomMade(w, e, outcome) ==
        ELSE LET w1 == Send(w, [k |-> "room", to |-> e.launch, id |-> e.id, refused |-> ~made])
             IN Settle(IF made THEN w1 ELSE Abandon(w1))
 
+\* `recovery_room_made`: the engine a recovery starts is answered while the recovery starts its
+\* replicas; a room not made fails that start alone, which its restart's end reports.
+RecoveryRoomMade(w, e, outcome) ==
+    IF U(w).n # e.update \/ U(w).phase # "preparing" THEN w
+    ELSE Send(w, [k |-> "room", to |-> e.launch, id |-> e.id, refused |-> outcome.k # "done"])
+
 HandleDone(w, input) ==
     LET t == input.ticket
         e == input.effect
         o == input.outcome
         w0 == IF e.k # "command" THEN [w EXCEPT !.d.asked = @ \ {t}] ELSE w
-    \* A recovery takes the ends of its own restarts and publications, the retention in flight
-    \* its own; any other end is of an effect nothing of the recovery depends on.
+    \* A recovery takes the ends of its own restarts, rooms and publications, the retention in
+    \* flight its own; any other end is of an effect nothing of the recovery depends on.
     IN IF w0.d.active /\ U(w0).form = "recovery"
        THEN CASE e.k = "restart" -> RecoveryRestartDone(w0, t, e.replica, o)
+              [] e.k = "room" -> RecoveryRoomMade(w0, e, o)
               [] e.k = "publish" -> RecoveryPublished(w0, t)
               [] e.k = "keep" /\ Retains(w0, t) -> RetentionKept(w0, t, o)
               [] e.k = "stop" /\ Retains(w0, t) -> RetentionStopped(w0, t, o)

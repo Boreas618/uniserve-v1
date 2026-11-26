@@ -62,6 +62,8 @@ pub struct Leader {
     /// The records of the deployment's background requests, which outlive the epochs that
     /// compute them.
     jobs: Arc<jobs::Jobs>,
+    /// The recovery in flight whose starts take room from the closed epochs' storage.
+    recovery_room: updates::RecoveryRooms,
 }
 
 impl Leader {
@@ -548,6 +550,7 @@ impl Leader {
             recorder,
             _stats_logger: stats_logger,
             jobs: Arc::default(),
+            recovery_room: updates::RecoveryRooms::default(),
         })
     }
 

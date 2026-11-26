@@ -3347,8 +3347,8 @@ impl Phases {
             self.forget(ticket);
         }
         if self.recovering() {
-            // A recovery takes the ends of its own starts and publications; the retention in
-            // flight takes its own; any other end is of an effect of an update that ended, and
+            // A recovery takes the ends of its own starts, rooms and publications; the retention
+            // in flight takes its own; any other end is of an effect of an update that ended, and
             // nothing of the recovery depends on it.
             proof { self.lemma_wf_implies_spec_inv(); }
             match effect {
@@ -3365,6 +3365,18 @@ impl Phases {
                 }
                 Effect::Stop { launch } if self.retains(ticket) => {
                     self.retention_stopped(ticket, launch, outcome);
+                }
+                Effect::Room {
+                    update,
+                    host,
+                    launch,
+                    id,
+                } => {
+                    let made = match outcome {
+                        Outcome::Done => Ok(()),
+                        other => Err(outcome_reason(other)),
+                    };
+                    self.recovery_room_made(update, host, launch, id, made);
                 }
                 _ => {}
             }
@@ -3891,7 +3903,9 @@ impl Phases {
             old(self).spec_recovering() ==> final(self).spec_view() == old(self).spec_view(),
     {
         // With no update, or a recovery, in flight, no event moves anything: an engine asking for
-        // room is refused it. A recovery's engines are its replicas' own, which supervise them.
+        // room is refused it, but for one a recovery starts, whose room is asked of the leader
+        // ([`Self::recovery_room_wanted`]). A recovery's engines are its replicas' own, which
+        // supervise them.
         if self.active.is_none() || self.recovering() {
             let mut i: usize = 0;
             while i < events.len()
@@ -3904,17 +3918,10 @@ impl Phases {
                 if let EngineEvent::Report {
                     host,
                     launch,
-                    report: EngineReport::RoomWanted { id, .. },
+                    report: EngineReport::RoomWanted { id, devices },
                 } = &events[i]
                 {
-                    self.emit(Output::Command(Command {
-                        host: clone_string(host),
-                        launch: *launch,
-                        command: EngineCommand::Room {
-                            id: *id,
-                            refused: "no epoch update prepares this engine".to_owned(),
-                        },
-                    }));
+                    self.recovery_room_wanted(host, *launch, *id, devices);
                 }
                 i = i + 1;
             }
@@ -4920,6 +4927,91 @@ impl Phases {
             self.abandon(Failure::new(FailureKind::PrepareFailed, reason), now_ns);
         }
         self.finish_if_ended(now_ns);
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    /// Engine `launch` on `host` asks with ask `id` for room in the quotas of `devices`, while no
+    /// update other than a recovery is in flight. A recovery still starting its replicas asks
+    /// the leader for the room ([`Output::AskRoom`]): its engines start beside no serving epoch,
+    /// so the room is the leader's to make from the storage of the closed epochs it retained
+    /// (`Updater.tla` `RecoveryRoom`). Every other ask is refused.
+    fn recovery_room_wanted(&mut self, host: &String, launch: u64, id: u64, devices: &Vec<([u8; 16], u64)>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).spec_view() == old(self).spec_view(),
+    {
+        let starting = match &self.active {
+            Some(u) => match &u.form {
+                ActiveForm::Recovery(_) if stage_eq(u.stage, Stage::Preparing) => Some(u.number),
+                _ => None,
+            },
+            None => None,
+        };
+        match starting {
+            Some(update) => {
+                let mut asked: Vec<([u8; 16], u64)> = Vec::new();
+                let mut i: usize = 0;
+                while i < devices.len()
+                    invariant
+                        0 <= i <= devices@.len(),
+                    decreases devices@.len() - i,
+                {
+                    asked.push(devices[i]);
+                    i = i + 1;
+                }
+                let ticket = self.issue();
+                self.emit(Output::AskRoom(Room {
+                    ticket,
+                    update,
+                    host: clone_string(host),
+                    launch,
+                    id,
+                    devices: asked,
+                }));
+            }
+            None => {
+                self.emit(Output::Command(Command {
+                    host: clone_string(host),
+                    launch,
+                    command: EngineCommand::Room {
+                        id,
+                        refused: "no update starts or prepares this engine".to_owned(),
+                    },
+                }));
+            }
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    /// The room a recovery asked for engine `launch` on `host` with ask `id` was made, or not
+    /// (`made`): the engine is answered while the recovery still starts its replicas. A room not
+    /// made fails that engine's start alone, which its replica's restart reports
+    /// (`Updater.tla` `RoomMade`).
+    fn recovery_room_made(&mut self, update: u64, host: String, launch: u64, id: u64, made: Result<(), String>)
+        requires
+            old(self).wf(),
+            old(self).spec_recovering(),
+        ensures
+            final(self).wf(),
+            final(self).spec_view() == old(self).spec_view(),
+    {
+        let starting = match &self.active {
+            Some(u) => u.number == update && stage_eq(u.stage, Stage::Preparing),
+            None => false,
+        };
+        if starting {
+            let refused = match made {
+                Ok(()) => String::new(),
+                Err(reason) => reason,
+            };
+            self.emit(Output::Command(Command {
+                host,
+                launch,
+                command: EngineCommand::Room { id, refused },
+            }));
+        }
         proof { self.lemma_wf_implies_spec_inv(); }
     }
 

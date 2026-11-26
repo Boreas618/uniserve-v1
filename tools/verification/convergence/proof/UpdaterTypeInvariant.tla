@@ -1248,10 +1248,16 @@ LEMMA EventsW ==
   <1> QED
     BY <1>3 DEF Events
 
+LEMMA RecoveryRoomW ==
+  ASSUME NEW w, WorldOK(w), NEW e
+  PROVE  WorldOK(RecoveryRoom(w, e))
+  BY AskW, RefuseRoomW DEF RecoveryRoom
+
 LEMMA AdvanceUpdaterW ==
   ASSUME NEW w, WorldOK(w), NEW es, EventsOK(es)
   PROVE  WorldOK(AdvanceUpdater(w, es))
   <1> DEFINE Op(x, e) == IF e.k = "report" THEN RefuseRoom(x, e.launch, e.r) ELSE x
+             RecoveryOp(x, e) == IF e.k = "report" THEN RecoveryRoom(x, e) ELSE x
   <1>1. IsSeq(es)
     BY DEF EventsOK
   <1>2. \A acc : \A j \in 1..Len(es) : WorldOK(acc) => WorldOK(Op(acc, es[j]))
@@ -1260,10 +1266,16 @@ LEMMA AdvanceUpdaterW ==
     <2> HIDE DEF Op
     <2> QED
       BY ONLY <1>1, <1>2, WorldOK(w), FoldInv, IsaM("blast")
+  <1>2a. \A acc : \A j \in 1..Len(es) : WorldOK(acc) => WorldOK(RecoveryOp(acc, es[j]))
+    BY RecoveryRoomW
+  <1>3a. WorldOK(Fold(es, w, RecoveryOp))
+    <2> HIDE DEF RecoveryOp
+    <2> QED
+      BY ONLY <1>1, <1>2a, WorldOK(w), FoldInv, IsaM("blast")
   <1>4. WorldOK(Settle(Progress(ResolveStops(Events(w, es), 0))))
     BY EventsW, ResolveStopsW, ProgressW, SettleW
   <1> QED
-    BY <1>3, <1>4 DEF AdvanceUpdater
+    BY <1>3, <1>3a, <1>4 DEF AdvanceUpdater
 
 -----------------------------------------------------------------------------
 (* Starting an update.                                                      *)
@@ -1630,6 +1642,11 @@ LEMMA RoomMadeW ==
   PROVE  WorldOK(RoomMade(w, e, outcome))
   BY SendW, AbandonW, SettleW DEF RoomMade
 
+LEMMA RecoveryRoomMadeW ==
+  ASSUME NEW w, WorldOK(w), NEW e, NEW outcome
+  PROVE  WorldOK(RecoveryRoomMade(w, e, outcome))
+  BY SendW DEF RecoveryRoomMade
+
 LEMMA RevocationDoneW ==
   ASSUME NEW w, WorldOK(w), NEW launch, NEW outcome
   PROVE  WorldOK(RevocationDone(w, launch, outcome))
@@ -1650,8 +1667,8 @@ LEMMA HandleDoneW ==
     BY <1>1, UndeliveredW, StopEndedW, RevocationDoneW, ProgressW, SettleW
   <1> HIDE DEF w0
   <1> QED
-    BY <1>1, <1>2, RecoveryRestartDoneW, RecoveryPublishedW, RetentionKeptW, RetentionStoppedW, ReplyW,
-       RelaunchedW, RoomMadeW, ProgramDoneW, RevocationDoneW
+    BY <1>1, <1>2, RecoveryRestartDoneW, RecoveryRoomMadeW, RecoveryPublishedW, RetentionKeptW,
+       RetentionStoppedW, ReplyW, RelaunchedW, RoomMadeW, ProgramDoneW, RevocationDoneW
     DEF HandleDone, w0, DoneKinds
 
 -----------------------------------------------------------------------------

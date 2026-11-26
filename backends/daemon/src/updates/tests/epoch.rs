@@ -665,7 +665,7 @@ fn an_ask_for_room_of_no_target_is_refused() {
         deployment.engines.received(CONTROLLED),
         [command::Kind::Room(process::Room {
             id: 3,
-            refused: "no epoch update prepares this engine".to_owned(),
+            refused: "no update starts or prepares this engine".to_owned(),
         })]
     );
 }

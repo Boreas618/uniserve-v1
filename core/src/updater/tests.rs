@@ -1141,6 +1141,109 @@ fn a_failed_start_is_the_recoverys_failure() {
     assert!(u.check().is_ok());
 }
 
+/// An ask for room `id` of the engine of `launch` on `host`, for 1 GiB of one GPU.
+fn room_wanted(host: &str, launch: u64, id: u64) -> Input {
+    Input::Events {
+        events: vec![EngineEvent::Report {
+            host: host.to_owned(),
+            launch,
+            report: EngineReport::RoomWanted {
+                id,
+                devices: vec![([7; 16], 1 << 30)],
+            },
+        }],
+        now_ns: 20,
+    }
+}
+
+/// The answers to asks for room among `outputs`: each engine's launch, the ask and why no room
+/// was made (empty when it was).
+fn rooms_answered(outputs: &[Output]) -> Vec<(u64, u64, String)> {
+    outputs
+        .iter()
+        .filter_map(|output| match output {
+            Output::Command(Command {
+                launch,
+                command: EngineCommand::Room { id, refused },
+                ..
+            }) => Some((*launch, *id, refused.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// An engine a recovery starts beside no serving epoch has its ask for room asked of the leader,
+/// which makes the room from what the closed epochs held, and is answered as the leader made it
+/// or not: a room not made fails that engine's start alone, the recovery going on. Once the
+/// recovery no longer starts its replicas, an ask is refused.
+#[test]
+fn a_recovery_asks_the_leader_for_the_room_its_starts_want() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    u.take(Input::Apply {
+        spec: recovery_spec(),
+        now_ns: 10,
+    });
+    let (restarts, _, _) = recovery_effects_of(drain(&mut u));
+
+    u.take(room_wanted("host-0", 40, 1));
+    u.take(room_wanted("host-1", 41, 2));
+    let asks: Vec<Room> = drain(&mut u)
+        .into_iter()
+        .filter_map(|output| match output {
+            Output::AskRoom(room) => Some(room),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        asks.iter()
+            .map(|room| (
+                room.update(),
+                room.host().to_owned(),
+                room.launch(),
+                room.id()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (3, "host-0".to_owned(), 40, 1),
+            (3, "host-1".to_owned(), 41, 2)
+        ]
+    );
+    assert_eq!(asks[0].devices(), &[([7; 16], 1 << 30)]);
+
+    let mut asks = asks.into_iter();
+    let (made, refused) = (asks.next().unwrap(), asks.next().unwrap());
+    u.take(made.made(30));
+    u.take(refused.refused("the node refused the claim".to_owned(), 31));
+    let outputs = drain(&mut u);
+    assert_eq!(
+        rooms_answered(&outputs),
+        vec![
+            (40, 1, String::new()),
+            (41, 2, "the node refused the claim".to_owned())
+        ]
+    );
+    assert!(ended_of(&outputs).is_none(), "the recovery goes on");
+    assert_eq!(u.stage_of(3), Some(Stage::Preparing));
+
+    // Every start ended: the recovery publishes its epoch, and starts nothing more.
+    for (restart, launch) in restarts.into_iter().zip([40, 41]) {
+        u.take(restart.started(launch, 40));
+    }
+    let _ = drain(&mut u);
+    assert_eq!(u.stage_of(3), Some(Stage::Committed));
+    u.take(room_wanted("host-0", 40, 3));
+    let outputs = drain(&mut u);
+    assert!(
+        !outputs
+            .iter()
+            .any(|output| matches!(output, Output::AskRoom(_)))
+    );
+    assert_eq!(rooms_answered(&outputs).len(), 1);
+    assert!(!rooms_answered(&outputs)[0].2.is_empty());
+    assert!(u.check().is_ok());
+}
+
 /// Once a program update committed, every parked standby installs the target's program, and a
 /// promoted standby executes the replica's serving program: each is an effect whose end the
 /// updater takes.
