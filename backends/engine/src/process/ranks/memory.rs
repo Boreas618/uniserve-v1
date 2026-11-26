@@ -181,7 +181,7 @@ impl ModelRunner {
         let dtype = cache_dtype(model.dtype(), kv.dtype)?;
         let stored = ops::abi::from_wire(dtype.dtype());
 
-        if let Some(first) = contexts.iter().find(|context| context.planes.is_some())
+        if let Some(first) = contexts.iter().find(|context| context.is_paged())
             && first.after > 0
         {
             bail!(
@@ -933,8 +933,8 @@ impl ModelRunner {
 }
 
 /// The positions one block of the arena holds for a model of `contexts`: the deployment's block
-/// size `block` (`kv_cache_config.block_tokens`) when the model declares an appended context of
-/// attention planes, whose blocks are pages of that many positions; one otherwise.
+/// size `block` (`kv_cache_config.block_tokens`) when the model declares an appended context the
+/// arena keeps in pages, whose blocks are pages of that many positions; one otherwise.
 ///
 /// A model whose arena holds overwritten contexts alone (a diffusion model's latents, whose
 /// positions are its calls) has no appended class to set a block size, and the scheduler counts
@@ -942,7 +942,7 @@ impl ModelRunner {
 /// overwritten contexts lies after every position, and the state table holds a column for each
 /// position of the model's length.
 pub(crate) fn block_positions(contexts: &[ContextLayout], block: u32) -> u32 {
-    if contexts.iter().any(|context| context.planes.is_some()) {
+    if contexts.iter().any(ContextLayout::is_paged) {
         block
     } else {
         1
@@ -951,7 +951,7 @@ pub(crate) fn block_positions(contexts: &[ContextLayout], block: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use crate::memory::context::{AttentionPlanes, ContextLayout, StateField};
+    use crate::memory::context::{ContextLayout, StateField};
     use storage::Segment;
 
     use super::*;
@@ -973,17 +973,11 @@ mod tests {
     /// An arena of four attention layers of two heads of 128 in blocks of 64 positions, a 64 KiB
     /// page a layer, and with `state` the overwritten context of those layers.
     fn layout(state: Option<Vec<Vec<StateField>>>) -> CacheLayout {
-        let planes = AttentionPlanes {
-            layers: 4,
-            kv_heads: 2,
-            head_dim: 128,
-            index_keys: None,
-        };
         let keys = vec![
             field("keys", DType::BF16, &[2, 128]),
             field("values", DType::BF16, &[2, 128]),
         ];
-        let mut contexts = vec![ContextLayout::appended_planes("kv", (0, 0), planes, keys)];
+        let mut contexts = vec![ContextLayout::appended_planes("kv", (0, 0), 4, keys)];
         if let Some(state) = state {
             contexts.push(ContextLayout::overwritten("state", 0, state));
         }

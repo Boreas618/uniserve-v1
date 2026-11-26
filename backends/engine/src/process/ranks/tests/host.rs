@@ -10,7 +10,7 @@ use tensor::DType;
 use testkit::serving::{DEPLOYMENT, StorageServer, launch};
 
 use crate::memory::client::StorageClient;
-use crate::memory::context::{AttentionPlanes, ContextLayout, StateField};
+use crate::memory::context::{ContextLayout, StateField};
 use crate::memory::pool::CacheLayout;
 use crate::process::ranks::text_layout;
 
@@ -58,16 +58,10 @@ fn rank_cache_of(kv_heads: usize, tensor: usize, stored: DType) -> CacheLayout {
         dtype: DType::BF16,
         dims: vec![heads, dim],
     };
-    let planes = AttentionPlanes {
-        layers: 2,
-        kv_heads: heads as u32,
-        head_dim: 64,
-        index_keys: None,
-    };
     let attention = ContextLayout::appended_planes(
         "kv",
         (0, 0),
-        planes,
+        2,
         vec![field("keys", 64), field("values", 64)],
     );
     let state = ContextLayout::overwritten("state", 0, vec![vec![field("conv", 128)]; 2]);

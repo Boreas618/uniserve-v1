@@ -13,25 +13,6 @@ use tensor::DType;
 
 use crate::error::{Error, Result};
 
-/// Derived attention-plane geometry for an appended context written by attention layers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AttentionPlanes {
-    pub layers: u32,
-    pub kv_heads: u32,
-    pub head_dim: u32,
-    pub index_keys: Option<IndexKeys>,
-}
-
-/// The index keys an attention layer keeps beside its keys and values: one key of `width`
-/// elements per `ratio` consecutive positions of a block.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IndexKeys {
-    /// Elements of one index key.
-    pub width: u32,
-    /// Positions one key stands for; it divides the block size.
-    pub ratio: u32,
-}
-
 /// One field of one layer of an overwritten context, as the kernel that writes it states it in
 /// the profile run: its element type and the extents of one request's state of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,10 +63,10 @@ pub struct ContextLayout {
     pub name: String,
     /// Pure core context declaration (`Kind`, `window`, `by_content`, `bytes_per_position`).
     pub decl: ContextDecl,
-    /// Attention planes derived when attention kernels write this appended context.
-    pub planes: Option<AttentionPlanes>,
     /// The fields each layer keeps, as the model declared them: a position's entries of an
-    /// appended context's planes, or a request's state of an overwritten context.
+    /// appended context's pages, or a request's state of an overwritten context. An entry a
+    /// layer, whatever the number and the shapes of its fields: the arena lays every field out
+    /// by its declaration alone (`crate::memory::pool::layout`).
     pub fields: Vec<Vec<StateField>>,
     /// The positions one entry of each field stands for, in the fields' order
     /// (`evoserve::context::Context::every`): one for a field kept at every position, and for
@@ -103,11 +84,12 @@ pub struct ContextLayout {
 }
 
 impl ContextLayout {
-    /// Appended attention-plane context of `fields` at each position of each of its layers.
+    /// Appended context of `layers` layers kept in the arena's pages, each layer keeping
+    /// `fields` at each position.
     pub fn appended_planes(
         name: impl Into<String>,
         (window, bytes_per_position): (usize, u64),
-        planes: AttentionPlanes,
+        layers: u32,
         fields: Vec<StateField>,
     ) -> Self {
         let name = name.into();
@@ -117,8 +99,7 @@ impl ContextLayout {
             name,
             decl,
             strides: vec![1; fields.len()],
-            fields: vec![fields; planes.layers as usize],
-            planes: Some(planes),
+            fields: vec![fields; layers as usize],
             ephemeral: false,
             ahead: 0,
             after: 0,
@@ -137,7 +118,6 @@ impl ContextLayout {
         Self {
             name,
             decl,
-            planes: None,
             strides: vec![1; fields.first().map_or(0, Vec::len)],
             fields,
             ephemeral: false,
@@ -158,7 +138,6 @@ impl ContextLayout {
         Self {
             name,
             decl,
-            planes: None,
             strides: vec![1; fields.len()],
             fields: vec![fields],
             ephemeral: false,
@@ -175,7 +154,6 @@ impl ContextLayout {
         Self {
             name,
             decl,
-            planes: None,
             fields: Vec::new(),
             strides: Vec::new(),
             ephemeral: true,
@@ -216,31 +194,35 @@ impl ContextLayout {
     pub fn is_overwrite(&self) -> bool {
         self.decl.kind == Kind::Overwrite
     }
+
+    /// Whether this is an appended context the arena keeps in pages: neither keyed by content
+    /// nor the step rows the runner keeps.
+    pub fn is_paged(&self) -> bool {
+        self.decl.kind == Kind::Append && !self.decl.by_content && !self.ephemeral
+    }
+
+    /// The layers whose fields this context keeps.
+    pub fn layers(&self) -> u32 {
+        u32::try_from(self.fields.len()).unwrap_or(u32::MAX)
+    }
 }
 
-/// An appended context of keys and values: `(layers, kv_heads, head_dim, index_keys)`.
-pub type KeyValues = (u32, u32, u32, Option<IndexKeys>);
-
-/// The primary appended attention-plane context of `contexts`; `None` for a model that declares none.
-pub fn pages(contexts: &[ContextLayout]) -> Option<KeyValues> {
-    contexts.iter().find_map(|ctx| {
-        ctx.planes
-            .map(|p| (p.layers, p.kv_heads, p.head_dim, p.index_keys))
-    })
-}
-
-/// Every appended attention-plane context of `contexts`, in declaration order.
-pub fn all_pages(contexts: &[ContextLayout]) -> Vec<(&str, KeyValues)> {
+/// The layers of the first appended context of `contexts` the arena keeps in pages; `None` for
+/// a model that declares none.
+pub fn pages(contexts: &[ContextLayout]) -> Option<u32> {
     contexts
         .iter()
-        .filter_map(|ctx| {
-            ctx.planes.map(|p| {
-                (
-                    ctx.name.as_str(),
-                    (p.layers, p.kv_heads, p.head_dim, p.index_keys),
-                )
-            })
-        })
+        .find(|ctx| ctx.is_paged())
+        .map(ContextLayout::layers)
+}
+
+/// Every appended context of `contexts` the arena keeps in pages, by name with its layers, in
+/// declaration order.
+pub fn all_pages(contexts: &[ContextLayout]) -> Vec<(&str, u32)> {
+    contexts
+        .iter()
+        .filter(|ctx| ctx.is_paged())
+        .map(|ctx| (ctx.name.as_str(), ctx.layers()))
         .collect()
 }
 
@@ -299,28 +281,8 @@ mod tests {
     #[test]
     fn context_layout_supports_windows_and_multiple_contexts() {
         let layouts = vec![
-            ContextLayout::appended_planes(
-                "kv_full",
-                (0, 512),
-                AttentionPlanes {
-                    layers: 2,
-                    kv_heads: 4,
-                    head_dim: 64,
-                    index_keys: None,
-                },
-                Vec::new(),
-            ),
-            ContextLayout::appended_planes(
-                "kv_window",
-                (128, 512),
-                AttentionPlanes {
-                    layers: 2,
-                    kv_heads: 4,
-                    head_dim: 64,
-                    index_keys: None,
-                },
-                Vec::new(),
-            ),
+            ContextLayout::appended_planes("kv_full", (0, 512), 2, Vec::new()),
+            ContextLayout::appended_planes("kv_window", (128, 512), 2, Vec::new()),
             ContextLayout::overwritten(
                 "video_state",
                 1024,
@@ -340,7 +302,8 @@ mod tests {
                 }],
             ),
         ];
-        assert_eq!(pages(&layouts), Some((2, 4, 64, None)));
+        assert_eq!(pages(&layouts), Some(2));
+        assert_eq!(all_pages(&layouts), [("kv_full", 2), ("kv_window", 2)]);
         assert_eq!(layouts[1].decl.window, 128);
         assert_eq!(state_layers(&layouts).len(), 1);
         assert!(has_content(&layouts));

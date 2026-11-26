@@ -176,7 +176,16 @@ type Model = Arc<crate::package::PackageModel>;
 /// root crate `tests/deployments/<root>` registers, built for wasm32, or for no root the base's
 /// built-in package.
 fn loaded(release: Release, root: Option<&str>, split: &TextSplit) -> nn::Result<Model> {
-    let checkpoint = Arc::new(release.checkpoint());
+    loaded_from(release.checkpoint(), root, split)
+}
+
+/// [`loaded`] over `checkpoint`, opened from wherever it lies.
+fn loaded_from(
+    checkpoint: nn::Checkpoint,
+    root: Option<&str>,
+    split: &TextSplit,
+) -> nn::Result<Model> {
+    let checkpoint = Arc::new(checkpoint);
     let store = MetaWeights::new();
 
     let module = root.map(|root| {
@@ -565,10 +574,7 @@ fn the_qwen3_package_profiles_an_nvfp4_export() {
 #[ignore = "reads the Hugging Face release Qwen/Qwen3.6-35B-A3B and builds a package for wasm32"]
 fn the_qwen36_package_profiles_its_buckets() {
     let model = model(QWEN3_6_35B_A3B, Some("qwen36"), &TextSplit::WHOLE);
-    assert_eq!(
-        context::pages(&model.contexts()).map(|(layers, ..)| layers),
-        Some(10)
-    );
+    assert_eq!(context::pages(&model.contexts()), Some(10));
     assert!(!state_layers(&model.contexts()).is_empty());
     assert_rank_profiles("Qwen3.6-35B-A3B", &model, &[], None);
 }
@@ -623,7 +629,14 @@ fn the_qwen4_exp_package_profiles_its_buckets() {
         Some("qwen4-exp"),
         &TextSplit::WHOLE,
     );
-    assert!(context::pages(&model.contexts()).is_some_and(|(.., keys)| keys.is_some()));
+    let indexed = model
+        .contexts()
+        .into_iter()
+        .find(|context| context.is_paged());
+    assert!(
+        indexed.is_some_and(|context| context.strides.iter().any(|&every| every > 1)),
+        "the attention context keeps its index keys once every several positions"
+    );
     assert!(model.token_history().is_some());
     assert_rank_profiles("Qwen3.8 Flash Next", &model, &[], None);
 
@@ -742,6 +755,58 @@ fn the_qwen36_mtp_package_drafts() {
     let package = model(QWEN3_6_35B_A3B, Some("qwen36"), &split);
     assert_eq!(context::all_pages(&package.contexts()).len(), 2);
     assert_rank_profiles("Qwen3.6-35B-A3B MTP", &package, &[], None);
+}
+
+/// The checkpoint the deployment `tests/deployments/<root>` serves: the directory its manifest
+/// names (`[package.metadata.evoserve] model_dir`), as a transformers checkpoint.
+fn deployment_checkpoint(root: &str) -> nn::Checkpoint {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/deployments")
+        .join(root)
+        .join("Cargo.toml");
+    let text = std::fs::read_to_string(&manifest)
+        .unwrap_or_else(|error| panic!("{}: {error}", manifest.display()));
+    let table: toml::Table = text
+        .parse()
+        .unwrap_or_else(|error| panic!("{}: {error}", manifest.display()));
+    let directory = table
+        .get("package")
+        .and_then(|package| package.get("metadata"))
+        .and_then(|metadata| metadata.get("evoserve"))
+        .and_then(|options| options.get("model_dir"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or_else(|| panic!("{} names no model_dir", manifest.display()));
+
+    nn::Checkpoint::shards(
+        &nn::Source::Local(directory.into()),
+        nn::Library::Transformers,
+    )
+    .unwrap_or_else(|error| panic!("{directory}: {error}"))
+}
+
+/// The DeepSeek-V4.1 package loads and profiles on every rank of the tensor split of four its
+/// deployment serves: its target context, one layer of every plane of its compact layout, is
+/// kept in the arena's pages.
+#[test]
+#[ignore = "reads the checkpoint the deployment tests/deployments/deepseek-v41 names and builds a \
+            package for wasm32"]
+fn the_deepseek_v41_package_profiles_every_tensor_rank() {
+    for rank in 0..4 {
+        let what = format!("DeepSeek-V4.1, tensor rank {rank} of 4");
+        let split = tensor_rank(4, rank);
+        let package = loaded_from(
+            deployment_checkpoint("deepseek-v41"),
+            Some("deepseek-v41"),
+            &split,
+        )
+        .unwrap_or_else(|error| panic!("{what}: the package's model: {error}"));
+        assert_eq!(
+            context::all_pages(&package.contexts()).first(),
+            Some(&("rows", 1)),
+            "{what}"
+        );
+        assert_rank_profiles(&what, &package, &[split.tensor], None);
+    }
 }
 
 /// A kernel package's calls name the modules they reach, as the built-in package's do: every

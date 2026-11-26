@@ -63,8 +63,8 @@ fn function_ranks(
     (functions, ranks)
 }
 
-/// Whether `model` computes token steps: it declares an appended context of attention planes,
-/// whose pages its steps write. A model that declares none computes calls of media requests.
+/// Whether `model` computes token steps: it declares an appended context the arena keeps in
+/// pages, which its steps write. A model that declares none computes calls of media requests.
 pub(crate) fn computes_tokens(model: &crate::package::PackageModel) -> bool {
     context::pages(&model.contexts()).is_some()
 }
