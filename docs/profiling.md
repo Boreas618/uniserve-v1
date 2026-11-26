@@ -140,23 +140,23 @@ GROUP BY 1 ORDER BY tokens DESC;
 
 ## Request timelines
 
-Every request has a timeline of its own: the stages it passes through in the daemon, its scheduler, its workers and the Storage Server, and the steps of the batches it was a member of. They are `span` events of the observation store (`kind = 'span'`), which stay in the rings of the processes that recorded them until `/admin/query` reads them.
+Every request has a timeline of its own: the stages it passes through in the daemon, its engine's handlers and scheduler, its workers and the Storage Server, and the steps of the batches it was a member of. Every request is traced; there is no sampling. They are `span` events of the observation store (`kind = 'span'`), which stay in the rings of the processes that recorded them until `/admin/query` reads them.
 
 **Host stages.** Each stage writes two records of 16 bytes into a ring of its thread, one as it begins and one as it ends: the host's `CLOCK_REALTIME` in nanoseconds and one word holding the owner's id (48 bits), the stage (14 bits) and the record's mark (2 bits). A record takes a clock read and three stores, with no lock and no allocation (`service::span`); a thread claims its ring at its first record and frees it as it exits, and a ring keeps the last 65,536 records of its thread, overwriting the oldest. The stages, by process:
 
 | Process | Stage | Owner | What it spans |
 | --- | --- | --- | --- |
-| daemon | `receive` | request | The request's head read, through the HTTP layers, until its route takes it |
-| | `parse` | request | Its body read, parsed and validated |
-| | `fetch` | request | Its media downloaded and decoded |
-| | `template` | request | The chat template rendered |
-| | `tokenize` | request | The prompt tokenized |
-| | `preprocess` | request | Its media prepared for the model's encoders |
-| | `route` | request | The replica and scheduler chosen |
+| daemon | `receive` | request | From the handler call of the bytes that complete the request until its engine's handler answered what to do with it; the handler's stages of the request run within it |
+| handler | `parse` | request | The request framed, parsed and validated by its protocol handler (`accept`); a video request's body parsed again into its video |
+| | `fetch` | request | One of its media read by the processor through the base's `Media` service: probed for its format and size, or decoded |
+| | `template` | request | A conversation rendered by the architecture's processor (`render`), the `fetch`es of its media within it |
+| | `tokenize` | request | One piece of the prompt tokenized: the whole text, or each text between two images |
+| | `preprocess` | request | Its media placed for the model's encoders: a chat prompt's image blocks spliced at their placeholders, and each image the processor resizes |
+| daemon | `route` | request | The replica and scheduler chosen |
 | | `submit` | request | The hand-over to the engine, until the engine accepted it |
-| | `detokenize` | request | One engine event's tokens decoded and parsed |
-| | `assemble` | request | One event's outputs assembled into the response's chunks or document |
-| | `send` | request | One event's chunks passed to the connection |
+| handler | `detokenize` | request | One run of a choice's engine events decoded and parsed into its outputs |
+| | `assemble` | request | One `respond` call: the outputs assembled into the response's chunks or document |
+| daemon | `send` | request | One formatted piece of the response written to the client's connection |
 | scheduler | `enqueue` | request | From the main process's receipt until its scheduler took it |
 | | `admit` | request | The admission: from its first round at the buffer pool until its last response settled it |
 | | `schedule` | batch | The call of the schedule's `pick` in the step that formed the batch |
@@ -167,11 +167,11 @@ Every request has a timeline of its own: the stages it passes through in the dae
 | | `postprocess` | batch | The calls' outputs assembled on the host: sampled tokens, stop conditions, logprobs |
 | storage | `handoff` | request | A prefill-to-decode handoff: the decode replica's import of the request's lent blocks into blocks of its own, with the `bytes` it wrote |
 
-A request's id is its trace id, which the daemon gives it as it receives it and which the request carries to the engine (`Request.trace`) and to the Storage Server (`Transfer.trace`); it stays the same when the request migrates, and the request's `request` event states it as its `request` field. A batch's id is its scheduler's number of it, which carries the scheduler's data-parallel rank from bit 40. As the scheduler forms a batch it writes a membership record for each request in it, which joins the request to the batch.
+A request's id is its trace id, which the daemon gives it as it receives it: the daemon numbers every handler call of a connection's bytes (its start second in the high 24 of the id's 48 bits, a count in the low 24) and hands the number with the bytes (`HandleBytes.trace`), so the engine's handler records its stages of the request under it and every request it lowers carries it to the scheduler (`Request.trace`, each choice of a request of several alike) and to the Storage Server (`Transfer.trace`). It stays the same when the request migrates, and the request's `request` event states it as its `request` field, which joins the event to the spans. A request whose trace id is 0, such as a warm-up request, records no span. The handler's stages are spans of the `handler` process, which an engine leaves out of what it answers a daemon of an interface before `proto::HANDLER_SPANS`. A batch's id is its scheduler's number of it, which carries the scheduler's data-parallel rank from bit 40. As the scheduler forms a batch it writes a membership record for each request in it, which joins the request to the batch.
 
-**Reading.** A query whose `kind` condition admits `span`, or that states none, has the leader read the spans: every replica's engine reads its processes' rings (its control thread's, schedulers' and workers'; a peer's through the peer link), and every node's daemon reads its own and its Storage Server's. Each process names its own records, so a reader of another build reads them. Only the spans that ended within `profiling_config.span_window` (5 minutes by default) are read: each process leaves out those that ended before it. A read arrives in pages, each within half of what one message of the engine's and the nodes' interfaces takes (32 MiB of spans), the earliest ends first, and the leader asks for pages until the last, so a read of any size reaches the leader and leaves the engine serving. They are the query's rows only: an SSE stream of `events` carries none.
+**Reading.** A query whose `kind` condition admits `span`, or that states none, has the leader read the spans: every replica's engine reads its processes' rings (its control thread's, handler threads', schedulers' and workers'; a peer's through the peer link), and every node's daemon reads its own and its Storage Server's. Each process names its own records, so a reader of another build reads them. Only the spans that ended within `profiling_config.span_window` (5 minutes by default) are read: each process leaves out those that ended before it. A read arrives in pages, each within half of what one message of the engine's and the nodes' interfaces takes (32 MiB of spans), the earliest ends first, and the leader asks for pages until the last, so a read of any size reaches the leader and leaves the engine serving. They are the query's rows only: an SSE stream of `events` carries none.
 
-A span's labels are where it ran: `process` (`daemon`, `scheduler`, `worker` or `storage`), an engine's `replica`, a daemon's or Storage Server's `host`, a scheduler's `scheduler`, a worker's `group` and `rank`. Its fields are `start` and `end`, in nanoseconds since the Unix epoch on the host clock, the `request` (the trace id) or the `batch` (`<epoch>.<batch id>`), the host stage's name (`stage`), and the `bytes` a stage moved. A span that names both a request and a batch is the scheduler's membership record of the request in the batch, spanning the batch's formation, which joins a request to its batches; a batch's worker spans join it to its steps.
+A span's labels are where it ran: `process` (`daemon`, `handler`, `scheduler`, `worker` or `storage`), an engine's `replica`, a daemon's or Storage Server's `host`, a scheduler's `scheduler`, a worker's `group` and `rank`. Its fields are `start` and `end`, in nanoseconds since the Unix epoch on the host clock, the `request` (the trace id) or the `batch` (`<epoch>.<batch id>`), the host stage's name (`stage`), and the `bytes` a stage moved. A span that names both a request and a batch is the scheduler's membership record of the request in the batch, spanning the batch's formation, which joins a request to its batches; a batch's worker spans join it to its steps.
 
 ```bash
 curl --unix-socket "$admin" -G http://admin/admin/query --data-urlencode "q=

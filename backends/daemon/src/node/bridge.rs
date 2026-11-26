@@ -58,6 +58,9 @@ struct Call {
     /// its arrival): the acceptance, a retry on a replacement engine and the compute after it all
     /// spend this one deadline. The admin socket's requests have none.
     deadline: Option<tokio::time::Instant>,
+    /// The trace id the daemon gave the request the bytes may complete, which the engine's
+    /// handling of them and every request it lowers name (`docs/profiling.md`).
+    trace: u64,
 }
 
 /// A handler's answer to a framed request (`EngineReply::HandledBytes` without `need_more`): it
@@ -216,6 +219,11 @@ impl Bridge {
         // When the request arrived, as the `request` events of the engine requests it lowers to
         // state it (`record::Request`).
         let arrived = SystemTime::now();
+        // Every request is traced: the bytes of each handler call are given a trace id, which a
+        // call that completes no request leaves unused, and the request they complete is received
+        // from this call on (`receive`, nanoseconds of the host's `CLOCK_REALTIME`).
+        let trace = crate::observation::spans::next_trace();
+        let received = service::span::now();
 
         // No engine serves now (between two epochs, or while a crashed engine is replaced): the
         // node answers by itself.
@@ -245,6 +253,7 @@ impl Bridge {
             deadline: (!admin)
                 .then(|| response_head_deadline(arrived, server.request_timeout))
                 .flatten(),
+            trace,
         };
         let Some((client, (slots, reply))) =
             self.accept(&call, client, bytes, conns.as_ref()).await
@@ -267,6 +276,18 @@ impl Bridge {
                 ),
             };
         };
+        // The bytes framed a request: its receipt ends with its handler's answer.
+        if let Ok(EngineReply::HandledBytes {
+            need_more: false, ..
+        }) = &reply
+        {
+            service::span::interval(
+                service::span::Stage::Receive,
+                trace,
+                received,
+                service::span::now(),
+            );
+        }
         match reply {
             Ok(EngineReply::HandledBytes {
                 need_more: true,
@@ -444,6 +465,7 @@ impl Bridge {
             api_key: call.api_key.clone(),
             max_request_body: call.max_request_body,
             max_request_head: call.max_request_head,
+            trace: call.trace,
             store: Some(self.recorder.store().clone()),
         });
         let reply = match call.deadline {

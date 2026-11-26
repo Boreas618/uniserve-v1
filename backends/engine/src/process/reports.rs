@@ -380,6 +380,9 @@ impl MainProcess {
             return self.operated(front, id, Err(starting()));
         };
         let epoch = self.launch.epoch;
+        // A daemon of an interface before `proto::HANDLER_SPANS` decodes no span of the
+        // `handler` process: its pages leave them out.
+        let handler_spans = self.agreed.0 >= proto::HANDLER_SPANS;
         self.work(Box::new(move || {
             let read = operations::on_ranks(&binding, &RankOperation::ReadSpans { since })
                 .and_then(|reports| {
@@ -388,7 +391,13 @@ impl MainProcess {
                             "the processes responded to a read of their spans with {reports:?}"
                         );
                     };
-                    let spans = processes.into_iter().flatten().collect();
+                    let spans = processes
+                        .into_iter()
+                        .flatten()
+                        .filter(|span| {
+                            handler_spans || span.process != service::span::Process::Handler
+                        })
+                        .collect();
                     let (spans, next) = service::span::page(spans, since, proto::SPAN_PAGE_BYTES)?;
                     Ok(Some(wire::operated::Reports::Spans(wire::Spans {
                         spans,
