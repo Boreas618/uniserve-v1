@@ -648,7 +648,7 @@ THEOREM StepSessionScoped ==
 (* A step that grants nothing: every tensor it keeps keeps its mode and     *)
 (* loses retainers, its writer and standbys at most; no reservation grows   *)
 (* and no task starts.                                                      *)
-LOCAL LEMMA ScopedNoGrants ==
+LEMMA ScopedNoGrants ==
   ASSUME TypeInv, SharedInv,
          \A id \in Ids : ten'[id].on =>
             /\ ten[id].on /\ ten'[id].acc = ten[id].acc /\ ten'[id].ret \subseteq ten[id].ret
@@ -681,7 +681,7 @@ LOCAL LEMMA ScopedNoGrants ==
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4 DEF ScopedStep
 
-LOCAL LEMMA ScopedHeadActions ==
+LEMMA ScopedHeadActions ==
   ASSUME IndInv, SharedInv, NEW h \in Heads,
          \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
          \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
@@ -769,7 +769,7 @@ LOCAL LEMMA ScopedHeadActions ==
   <1> QED
     BY <1>1, <1>2, <1>3
 
-LOCAL LEMMA ScopedProcNoGrant ==
+LEMMA ScopedProcNoGrant ==
   ASSUME IndInv, SharedInv, NEW p \in Procs,
          \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)
          \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
@@ -840,7 +840,7 @@ LOCAL LEMMA ScopedProcNoGrant ==
   <1> QED
     BY <1>0, <1>1, <1>2, <1>3, ScopedNoGrants
 
-LOCAL LEMMA ScopedTsRestart ==
+LEMMA ScopedTsRestart ==
   ASSUME IndInv, SharedInv,
          \/ TsStart \/ TsDie \/ TsClose \/ TsReap \/ TsSettle
          \/ (\E g \in Gpus, i \in Items, b \in Bytes \cup {0} : TsReserve(g, {<<i, b>>}))
