@@ -52,7 +52,7 @@ CmBoundary(r) ==
     IF (CmReach(r) \div B) * B > CmS(r).base THEN (CmReach(r) \div B) * B ELSE 0
 CmNewTab(r, c, k) ==
     IF CmDropped(r, c, k) \/ CmUnheld(r, c, k) THEN None
-    ELSE IF CmFull(r, c, k) THEN Ref(CmPubKey(r, c, k))
+    ELSE IF CmFull(r, c, k) /\ ~CmDup(r, c, k) THEN Ref(CmPubKey(r, c, k))
     ELSE tab[r][c][k]
 CmDone(r) == Len(CmR2(r)) >= MaxLen
 CmSnapKey(r, c) == SnapKey(ver, c, Salt[r], CmS(r).inputs, CmBoundary(r))
@@ -562,13 +562,13 @@ LEMMA CommitCellOw ==
 LEMMA NewTabCases ==
   ASSUME NEW r, NEW c \in Appended, NEW k
   PROVE  /\ CmNewTab(r, c, k) = Own =>
-               (tab[r][c][k] = Own /\ ~CmDropped(r, c, k) /\ ~CmFull(r, c, k))
+               (tab[r][c][k] = Own /\ ~CmDropped(r, c, k) /\ (~CmFull(r, c, k) \/ CmDup(r, c, k)))
          /\ IsRef(CmNewTab(r, c, k)) =>
-               \/ (CmFull(r, c, k) /\ CmNewTab(r, c, k) = Ref(CmPubKey(r, c, k)))
+               \/ (CmFull(r, c, k) /\ ~CmDup(r, c, k) /\ CmNewTab(r, c, k) = Ref(CmPubKey(r, c, k)))
                \/ (IsRef(tab[r][c][k]) /\ ~CmPassed(r, c, k) /\ CmNewTab(r, c, k) = tab[r][c][k])
          /\ CmNewTab(r, c, k) = None =>
                (tab[r][c][k] = None \/ CmDropped(r, c, k) \/ CmUnheld(r, c, k))
-         /\ (~CmDropped(r, c, k) /\ ~CmUnheld(r, c, k) /\ ~CmFull(r, c, k)) =>
+         /\ (~CmDropped(r, c, k) /\ ~CmUnheld(r, c, k) /\ (~CmFull(r, c, k) \/ CmDup(r, c, k))) =>
                CmNewTab(r, c, k) = tab[r][c][k]
   <1>1. /\ None # Own /\ ~IsRef(None) /\ ~IsRef(Own)
         /\ IsRef(Ref(CmPubKey(r, c, k))) /\ Ref(CmPubKey(r, c, k)) # Own
