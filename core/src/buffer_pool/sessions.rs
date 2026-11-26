@@ -818,6 +818,50 @@ impl BufferPool {
         self.close_region_and_return_quota(region);
     }
 
+    /// Retires the host region `region` when no open session names it: closes it as a session's
+    /// end closes a device region ([`Self::close_region`]), so the copies only the cache holds
+    /// leave it and its free units leave it, and the copies other holders still hold (a task
+    /// that copies to or from it, a hold) leave the cache as those holders let go
+    /// ([`Self::reclaim`]). A region a session names, a device region, or a number the pool gives
+    /// no region is left as it is. Asked again of a closed region, it lets go of what became
+    /// free since. Returns whether the region is retired ([`Self::retired`]).
+    ///
+    /// The Storage Server asks it of the host regions no session names, oldest first, when the
+    /// host tiers outgrow their share of the host's memory, and releases a retired region's
+    /// memory. A session that names a region before it is retired reopens it ([`Self::admit`]).
+    pub fn retire_region(&mut self, region: u8) -> (res: bool)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        if (region as usize) >= self.regions.len()
+            || !medium_eq(self.regions[region as usize].tier, Medium::Host)
+        {
+            return false;
+        }
+        let named = self.named_by_sessions();
+        if contains_u8(named.as_slice(), region) {
+            return false;
+        }
+        self.close_region(region);
+        self.retired(region)
+    }
+
+    /// Whether region `region` is retired: closed, and no live block holds a unit of it, so
+    /// nothing reads or writes its memory and the pool may give its number to another region.
+    pub fn retired(&self, region: u8) -> bool
+        requires
+            self.inv(),
+    {
+        (region as usize) < self.regions.len()
+            && self.regions[region as usize].is_closed()
+            && self.regions[region as usize].units() == 0
+    }
+
     /// Admits session `client` with layout `open`.
     pub fn admit(&mut self, client: ClientId, open: &Open) -> (res: Result<Vec<(u8, u32)>, String>)
         requires

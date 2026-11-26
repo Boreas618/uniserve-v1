@@ -1412,3 +1412,84 @@ fn a_session_states_groups_numbered_below_the_bits_of_a_set() {
         ))
     );
 }
+
+/// The fixture's session with one host copy of each key of `names` in the host KV region, each
+/// key's device block cached without a pin.
+fn host_copies(names: &[u8]) -> Fixture {
+    let mut fixture = Fixture::new();
+    for (owner, name) in (1..).zip(names) {
+        fixture.cached(owner, *name);
+        let store = fixture.submit(
+            QUEUE,
+            Request::Store {
+                group: PREFILL,
+                keys: vec![key(*name)],
+                tier: Medium::Host,
+            },
+        );
+        fixture.finish(store, true);
+    }
+    fixture
+}
+
+/// The keys the pool holds host copies of.
+fn host_keys(pool: &BufferPool) -> usize {
+    pool.holdings()
+        .iter()
+        .filter(|(medium, ..)| *medium == Medium::Host)
+        .map(|(_, keys, _)| keys.len())
+        .sum()
+}
+
+/// A host region retires only once no session names it: its copies leave the cache, its units
+/// leave the region, and nothing holds the region any more.
+#[test]
+fn a_host_region_no_session_names_retires_with_its_copies() {
+    let mut fixture = host_copies(&[7, 8]);
+    assert_eq!(host_keys(&fixture.pool), 2);
+
+    // The serving session names the region: it stays as it is.
+    assert!(!fixture.pool.retire_region(HOST));
+    assert!(!fixture.pool.retired(HOST));
+    assert_eq!(host_keys(&fixture.pool), 2);
+
+    // Once the session ended the region retires at once: only the cache held its copies.
+    fixture.pool.end(SERVING);
+    fixture.checked();
+    assert!(fixture.pool.retire_region(HOST));
+    fixture.checked();
+    assert!(fixture.pool.retired(HOST));
+    assert_eq!(host_keys(&fixture.pool), 0);
+
+    // A device region is no host region to retire.
+    assert!(!fixture.pool.retire_region(UNITS));
+}
+
+/// A closed region drains: a copy something besides the cache held when the region closed leaves
+/// the cache once that holder lets go, and the units its block held leave the region, which is
+/// then retired. Before, the units went back to the closed region's free units and the copy
+/// stayed cached, so the region was never retired and its memory never returned.
+#[test]
+fn a_closed_region_drains_once_the_holders_of_its_blocks_let_go() {
+    let mut fixture = host_copies(&[7]);
+    assert_eq!(fixture.pool.hold(9, &[key(7)]).len(), 1);
+    fixture.pool.end(SERVING);
+    fixture.checked();
+
+    // The hold keeps the copy: the region is closed, and not retired.
+    assert!(!fixture.pool.retire_region(HOST));
+    fixture.checked();
+    assert!(!fixture.pool.retired(HOST));
+    assert_eq!(host_keys(&fixture.pool), 1);
+
+    // The hold's release lets go of the block's last holder but the cache, which lets go too.
+    assert!(fixture.pool.release_holds(9));
+    fixture.checked();
+    assert!(fixture.pool.retired(HOST));
+    assert_eq!(host_keys(&fixture.pool), 0);
+    assert_eq!(
+        fixture.pool.free_units(HOST),
+        0,
+        "no unit stays free in a closed region"
+    );
+}
