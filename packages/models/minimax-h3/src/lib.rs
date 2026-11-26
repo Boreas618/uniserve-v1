@@ -648,31 +648,32 @@ impl MinimaxH3 {
         // Each modality's velocity rows in its own order, and the Euler step of its latents.
         let velocity =
             Transformer::unpatchify(&video_velocity.take(&video_places, 0)?, &video_dims)?;
-        let advanced = euler_step(&video, &velocity, schedule.video_step(step))?;
+        // The step's levels are device values, so the launches of a step follow from the
+        // request's layout alone and one captured step serves every step of the schedule.
+        let levels = |(sigma, sigma_next): (f32, f32)| -> Result<Tensor> {
+            Tensor::host(&[sigma, sigma_next], &[2])?.to_device(&video_places)
+        };
+        let advanced = euler_step(&video, &velocity, &levels(schedule.video_step(step))?)?;
         video.slice_set(&advanced, 0, 0)?;
 
         let velocity = audio_velocity
             .take(&audio_places, 0)?
             .reshape(&audio_shape)?;
-        let advanced = euler_step(&audio, &velocity, schedule.audio_step(step))?;
+        let advanced = euler_step(&audio, &velocity, &levels(schedule.audio_step(step))?)?;
         audio.slice_set(&advanced, 0, 0)?;
 
         Ok(Outputs::default())
     }
 }
 
-/// `sample + velocity · (sigma − sigma_next)` in FP32.
-fn euler_step(
-    sample: &Tensor,
-    velocity: &Tensor,
-    (sigma, sigma_next): (f32, f32),
-) -> Result<Tensor> {
+/// `sample + velocity · (sigma − sigma_next)` in FP32, `sigmas` the `[2]` FP32 levels
+/// `(sigma, sigma_next)` on the device.
+fn euler_step(sample: &Tensor, velocity: &Tensor, sigmas: &Tensor) -> Result<Tensor> {
     let mut out = Tensor::unbound();
     call::<EulerStep>(EulerStepArgs {
         sample,
         velocity,
-        sigma,
-        sigma_next,
+        sigmas,
         out: &mut out,
     })?;
     Ok(out)
