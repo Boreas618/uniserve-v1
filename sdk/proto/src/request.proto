@@ -439,6 +439,14 @@ message EngineCommand {
     // (`Controller::target_lost`); responded with `TargetLostStated`. Sent on
     // a connection whose agreed version is `proto::TARGET_LOST` or later.
     ReadTargetLost read_target_lost = 41;
+    // Answer the `FetchMedia` a `HandleBytes`' handler reported with the
+    // media its URLs name, in the order it named them, or with the refusal of
+    // the first it could not resolve. The media ride this frame as
+    // descriptors (one host) or precede it as `condition_part`s (another
+    // host). Responded as that `HandleBytes` is (`HandledBytes`), or with the
+    // handler's next ask. Sent on a connection whose agreed version is
+    // `proto::MEDIA_URLS` or later.
+    MediaFetched media_fetched = 42;
   }
 }
 
@@ -712,6 +720,32 @@ message FetchResponse {
   string error = 4;
 }
 
+// The handler of a video request names references by URL (`file://`,
+// `http(s)://`), which the leader daemon resolves under the deployment's
+// media policy (`media_config`): the handler waits for the `MediaFetched`
+// that answers this. Reported as the response to the `HandleBytes`, or to the
+// command that answered the handler's previous ask.
+message FetchMedia {
+  // The URLs, in the order of the references that name them.
+  repeated string urls = 1;
+  // The bytes the request's `data:` references hold, which count against the
+  // media one request may carry in total (`media_config.max_request_bytes`).
+  uint64 inline_bytes = 2;
+}
+
+// The media a handler's `FetchMedia` named, one per URL in order, carried
+// beside this frame; or, with `error`, the refusal of the URL at `refused`,
+// and no media.
+message MediaFetched {
+  uint64 id = 1;
+  // The command whose response was the `FetchMedia` this answers.
+  uint64 correlation_id = 2;
+  // Why the URL at `refused` could not be resolved; empty when every URL was.
+  string error = 3;
+  // The position, among the asked URLs, of the one `error` refuses.
+  uint32 refused = 4;
+}
+
 // NAME-PENDING: `ResponsePart`.
 // A part of the response bytes of the `HandledBytes` that answers command
 // `id`: a response longer than `proto::FETCH_MAX_BYTES` crosses as parts of
@@ -952,6 +986,8 @@ message Operated {
     // NAME-PENDING: `fetch`.
     Fetch fetch = 18;
     TargetLostStated target_lost_stated = 19;
+    // `HandleBytes`' handler waits for the media its request names by URL.
+    FetchMedia fetch_media = 20;
   }
 }
 

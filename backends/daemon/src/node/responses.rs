@@ -594,6 +594,36 @@ pub(super) async fn serve_job(
     }
 }
 
+/// Gives the media request `request` the containers of its conditions, `conditions` in
+/// condition order as the engine's handler lowered them (`ComputeTask::conditions`): each is held
+/// in a sealed memory file, which every `Submit` of the request, its first and each
+/// continuation's, carries beside its frame. A token request takes none.
+///
+/// # Errors
+///
+/// Containers that do not match the request's conditions in number, or a container the kernel
+/// cannot hold in a memory file.
+pub(crate) fn hold_conditions(
+    request: &mut proto::request::Request,
+    conditions: Vec<Vec<u8>>,
+) -> Result<(), String> {
+    if conditions.len() != request.conditions() {
+        return Err(format!(
+            "the request states {} conditions and its handler lowered {} containers",
+            request.conditions(),
+            conditions.len()
+        ));
+    }
+    if let proto::request::Request::Media(media) = request {
+        media.containers = conditions
+            .iter()
+            .map(|container| proto::MappedMedia::copy(container).map(Arc::new))
+            .collect::<std::io::Result<_>>()
+            .map_err(|error| format!("holding a condition's container: {error}"))?;
+    }
+    Ok(())
+}
+
 /// Records the job `create` states and submits its request on its route among `slot_coords`,
 /// leaving its driver to record what the request computes: the job's record as created.
 ///
@@ -626,10 +656,12 @@ pub(crate) async fn create_job(
             "a job's creation states no request or no record".to_owned(),
         ));
     };
-    let request = prost::Message::decode(&task.request[..])
+    let mut request = prost::Message::decode(&task.request[..])
         .map_err(|error| error.to_string())
         .and_then(|wire| EngineRequest::from_wire(wire).map_err(|error| error.to_string()))
         .map_err(|error| refused(400, "invalid_request_error", error))?;
+    hold_conditions(&mut request, task.conditions)
+        .map_err(|error| refused(500, "server_error", error))?;
 
     let records = Arc::clone(leader.jobs());
     let (record, cancel) = records.create(record, limits, now)?;
@@ -716,8 +748,11 @@ pub(super) async fn drive_compute_request(
         streamed,
         return_logprobs,
         choices: further,
+        conditions,
         ..
     } = task;
+    // The containers of a media request's conditions, which its every submission carries.
+    let mut conditions = Some(conditions);
     // A refusal fails the response as its first choice's event: the engine formats it as the
     // request's failure.
     let refuse = |session: Vec<u8>, kind: RejectionKind, message: String| {
@@ -740,10 +775,15 @@ pub(super) async fn drive_compute_request(
                 return;
             }
         };
-        let request = match EngineRequest::from_wire(wire_request) {
+        let request = match EngineRequest::from_wire(wire_request)
+            .map_err(|error| error.to_string())
+            .and_then(|mut request| {
+                hold_conditions(&mut request, conditions.take().unwrap_or_default())
+                    .map(|()| request)
+            }) {
             Ok(request) => request,
             Err(error) => {
-                refuse(session, RejectionKind::Invalid, error.to_string()).await;
+                refuse(session, RejectionKind::Invalid, error).await;
                 return;
             }
         };

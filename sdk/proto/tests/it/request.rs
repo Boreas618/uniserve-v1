@@ -118,6 +118,7 @@ fn a_media_request_comes_back_from_its_message_unchanged() {
             isolation_key: Some(4),
             ..CachePolicy::default()
         },
+        containers: Vec::new(),
     });
     assert_eq!(request.conditions(), 0);
     assert_eq!(

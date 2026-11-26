@@ -86,7 +86,7 @@ pub mod process {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, HANDLER_SPANS);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, MEDIA_URLS);
 
 // NAME-PENDING: `FETCH`.
 /// The version of the engine interface in which the handler of an admin request reads the
@@ -227,6 +227,16 @@ pub const GENERATIONS: u32 = 33;
 /// (`HandleBytes::trace`). An engine whose connection agreed on an earlier version leaves them
 /// out of every page of `ReadSpans`, whose reader could not decode them.
 pub const HANDLER_SPANS: u32 = 34;
+
+/// The version of the engine interface in which a video request's handler asks the leader daemon
+/// for the references its request names by URL (`file://` under `media_config.directory`,
+/// `http(s)://`), which the daemon resolves under the deployment's media policy
+/// (`media_config`) while the handler waits: the handler reports `FetchMedia` as the response to
+/// the command it answers, and the daemon answers with `MediaFetched`, whose media ride its frame
+/// as descriptors (one host) or precede it as `condition_part`s (another host). On a connection
+/// that agreed on an earlier version a reference named by URL is refused `501`, and only `data:`
+/// references are read.
+pub const MEDIA_URLS: u32 = 35;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the

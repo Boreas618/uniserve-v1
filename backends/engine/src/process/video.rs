@@ -1,8 +1,13 @@
 //! The lowering of a video request (`Action::Video`): the client's body (OpenAI's video request,
 //! JSON or a `multipart/form-data` form) parsed into the SDK's [`Video`], its references'
-//! containers decoded, lowered by the model's processor (`Processor::process`) under what the
+//! containers read, lowered by the model's processor (`Processor::process`) under what the
 //! deployment serves ([`served`]) into a [`MediaRequest`] whose conditions' containers travel
 //! with it, one per reference in request order.
+//!
+//! A reference's container is in the request (`data:`), which this process decodes, or at a URL
+//! (`file://`, `http(s)://`), which the leader daemon resolves under the deployment's media
+//! policy (`media_config`) while the handler waits ([`Remote`]): the engine opens no file a client
+//! names and makes no network connection.
 
 use base64::Engine as _;
 use evoserve::handler::Failure;
@@ -20,7 +25,8 @@ struct ReferenceBody {
     /// `image`, `video` or `audio`.
     #[serde(rename = "type")]
     kind: String,
-    /// A `data:` URL holding the medium's bytes in base64.
+    /// A `data:` URL holding the medium's bytes in base64, or a `file://` or `http(s)://` URL
+    /// the leader daemon resolves.
     url: String,
     #[serde(default)]
     frame_index: Option<i64>,
@@ -74,6 +80,32 @@ pub(crate) struct Lowered {
     pub(crate) request: MediaRequest,
     pub(crate) conditions: Vec<Vec<u8>>,
     pub(crate) model: Option<String>,
+}
+
+/// The references of a request named by URL, which the leader daemon resolves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Remote {
+    /// The URLs, in the order of the references that name them.
+    pub(crate) urls: Vec<String>,
+    /// The bytes the request's `data:` references hold, which count against its media total.
+    pub(crate) inline_bytes: u64,
+}
+
+/// Why a request's [`Remote`] references were not resolved.
+#[derive(Debug)]
+pub(crate) enum Unresolved {
+    /// The daemon refused the URL at `position` of [`Remote::urls`].
+    Refused { position: usize, message: String },
+    /// The daemon could not be asked; the request fails with this.
+    Failed(Failure),
+}
+
+/// Where a reference's container is.
+enum Source {
+    /// In the request: a `data:` URL's decoded bytes.
+    Inline(Vec<u8>),
+    /// At a URL the daemon resolves.
+    Remote(String),
 }
 
 /// A refusal of the request's field `param` (`invalid_request_error`, 400).
@@ -147,17 +179,23 @@ fn size_of(text: &str) -> Option<(u32, u32)> {
     (size.0 > 0 && size.1 > 0).then_some(size)
 }
 
-/// Parses a video request's body of media type `content_type`, its references' containers
-/// decoded, the seed drawn from `seed` when the client states none.
+/// Parses a video request's body of media type `content_type`, the seed drawn from `seed` when
+/// the client states none, its references' containers read: a `data:` reference's decoded here,
+/// each within `media.max_bytes` and all within `media.max_request_bytes`, and those named by URL
+/// through `resolve`, which is called once, after every other field was read, and only when some
+/// reference names a URL.
 ///
 /// # Errors
 ///
-/// A body that is not the schema, a size that is not `WxH`, a length stated twice, or a reference
-/// whose kind or `data:` URL does not read, each refused by the field at fault.
+/// A body that is not the schema, a size that is not `WxH`, a length stated twice, a reference
+/// whose kind or `data:` URL does not read or that `resolve` refuses, each refused by the field at
+/// fault; or the failure `resolve` reports.
 pub(crate) fn parse(
     content_type: &str,
     body: &[u8],
     seed: impl FnOnce() -> u64,
+    media: &proto::config::MediaConfig,
+    resolve: impl FnOnce(Remote) -> Result<Vec<Vec<u8>>, Unresolved>,
 ) -> Result<(Video, Option<String>, i32), Failure> {
     let parsed: VideoBody = if content_type
         .to_ascii_lowercase()
@@ -199,17 +237,12 @@ pub(crate) fn parse(
             "a request states its length once: seconds or num_frames",
         ));
     }
-    let references = parsed
-        .input_references
-        .iter()
-        .enumerate()
-        .map(|(index, reference)| reference_of(index, reference))
-        .collect::<Result<_, _>>()?;
     let extra_params = match parsed.extra_params.is_empty() {
         true => Vec::new(),
         false => serde_json::to_vec(&parsed.extra_params)
             .map_err(|error| invalid(Some("extra_params"), error.to_string()))?,
     };
+    let references = references_of(&parsed.input_references, media, resolve)?;
 
     let video = Video {
         prompt: parsed.prompt,
@@ -227,8 +260,86 @@ pub(crate) fn parse(
     Ok((video, parsed.model, parsed.priority.unwrap_or(0)))
 }
 
-/// Reference `index` with its container decoded from its `data:` URL.
-fn reference_of(index: usize, reference: &ReferenceBody) -> Result<Reference, Failure> {
+/// The references `bodies` state, in order, with their containers: each `data:` one decoded,
+/// those named by URL resolved through `resolve` in one call.
+fn references_of(
+    bodies: &[ReferenceBody],
+    media: &proto::config::MediaConfig,
+    resolve: impl FnOnce(Remote) -> Result<Vec<Vec<u8>>, Unresolved>,
+) -> Result<Vec<Reference>, Failure> {
+    let param = |index: usize| format!("input_references[{index}]");
+
+    let mut inline_bytes = 0_u64;
+    let mut remote = Vec::new();
+    let mut references = Vec::with_capacity(bodies.len());
+    for (index, body) in bodies.iter().enumerate() {
+        let (kind, source) = reference_of(index, body, media.max_bytes)?;
+        let bytes = match source {
+            Source::Inline(bytes) => {
+                inline_bytes += bytes.len() as u64;
+                if let Some(total) = media.max_request_bytes
+                    && inline_bytes > total
+                {
+                    return Err(invalid(
+                        Some(&param(index)),
+                        format!("the request's media exceed {total} bytes in total"),
+                    ));
+                }
+                bytes
+            }
+            // Filled once the daemon resolved every URL, below.
+            Source::Remote(url) => {
+                remote.push((index, url));
+                Vec::new()
+            }
+        };
+        references.push(Reference {
+            kind,
+            bytes,
+            frame_index: body.frame_index,
+            start_time_seconds: body.start_time_seconds,
+        });
+    }
+    if remote.is_empty() {
+        return Ok(references);
+    }
+
+    let asked = Remote {
+        urls: remote.iter().map(|(_, url)| url.clone()).collect(),
+        inline_bytes,
+    };
+    let resolved = resolve(asked).map_err(|unresolved| match unresolved {
+        Unresolved::Refused { position, message } => {
+            let index = remote.get(position).map_or(0, |(index, _)| *index);
+            invalid(Some(&param(index)), message)
+        }
+        Unresolved::Failed(failure) => failure,
+    })?;
+    if resolved.len() != remote.len() {
+        return Err(Failure {
+            status: 500,
+            code: "server_error".to_owned(),
+            message: format!(
+                "the daemon resolved {} of the request's {} URLs",
+                resolved.len(),
+                remote.len()
+            ),
+            param: None,
+        });
+    }
+    for ((index, _), bytes) in remote.into_iter().zip(resolved) {
+        references[index].bytes = bytes;
+    }
+    Ok(references)
+}
+
+/// The kind of reference `index` and where its container is: a `data:` URL's decoded bytes, of
+/// at most `max_bytes`, or the URL the daemon resolves.
+fn reference_of(
+    index: usize,
+    reference: &ReferenceBody,
+    max_bytes: u64,
+) -> Result<(ReferenceKind, Source), Failure> {
     let param = format!("input_references[{index}]");
     let kind = match reference.kind.as_str() {
         "image" => ReferenceKind::Image,
@@ -241,36 +352,57 @@ fn reference_of(index: usize, reference: &ReferenceBody) -> Result<Reference, Fa
             ));
         }
     };
-    // `data:[<media type>][;base64],<data>`: this deployment reads media the request carries.
-    let encoded = reference
-        .url
-        .strip_prefix("data:")
-        .and_then(|rest| rest.split_once(','))
-        .filter(|(header, _)| header.ends_with(";base64"))
-        .map(|(_, data)| data)
+    // Any URL but `data:` is the daemon's to resolve, under the deployment's policy.
+    let url = &reference.url;
+    let is_data = url
+        .get(.."data:".len())
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"));
+    if !is_data {
+        return Ok((kind, Source::Remote(url.clone())));
+    }
+
+    // `data:[<media type>][;<parameter>]*;base64,<data>`.
+    let encoded = url["data:".len()..]
+        .split_once(',')
+        .filter(|(header, _)| {
+            header
+                .rsplit(';')
+                .next()
+                .is_some_and(|marker| marker.eq_ignore_ascii_case("base64"))
+        })
+        .map(|(_, data)| data.trim())
         .ok_or_else(|| {
             invalid(
                 Some(&param),
-                "url must be a base64 `data:` URL holding the medium",
+                "a data: URL must be data:[<type>][;<parameter>];base64,<payload>",
             )
         })?;
+    // Padded base64 decodes to its estimate less at most two padding bytes, so a payload whose
+    // smallest decoding exceeds the limit is refused before it is decoded.
+    let too_large = || {
+        invalid(
+            Some(&param),
+            format!("the medium exceeds {max_bytes} bytes"),
+        )
+    };
+    if base64::decoded_len_estimate(encoded.len()).saturating_sub(2) as u64 > max_bytes {
+        return Err(too_large());
+    }
     let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded.trim())
+        .decode(encoded)
         .map_err(|error| {
             invalid(
                 Some(&param),
                 format!("url's base64 does not decode: {error}"),
             )
         })?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(too_large());
+    }
     if bytes.is_empty() {
         return Err(invalid(Some(&param), "the medium is empty"));
     }
-    Ok(Reference {
-        kind,
-        bytes,
-        frame_index: reference.frame_index,
-        start_time_seconds: reference.start_time_seconds,
-    })
+    Ok((kind, Source::Inline(bytes)))
 }
 
 /// The text fields of a `multipart/form-data` body, as the JSON schema names them: each part a
@@ -361,6 +493,9 @@ pub(crate) fn lower(
             isolation_key,
             ..CachePolicy::default()
         },
+        // The containers travel to the daemon in the compute task (`Lowered::conditions`), which
+        // holds them with the request it submits.
+        containers: Vec::new(),
     };
     request
         .validate()
@@ -381,6 +516,25 @@ pub(crate) fn lower(
 mod tests {
     use super::*;
 
+    /// The resolution of a request that names no URL: never called.
+    fn unasked(remote: Remote) -> Result<Vec<Vec<u8>>, Unresolved> {
+        panic!("a request of data: references alone asks for nothing, not {remote:?}")
+    }
+
+    /// Parses `body` as JSON under the default media policy, resolving URLs with `resolve`.
+    fn parse_json(
+        body: &Value,
+        resolve: impl FnOnce(Remote) -> Result<Vec<Vec<u8>>, Unresolved>,
+    ) -> Result<(Video, Option<String>, i32), Failure> {
+        parse(
+            "application/json",
+            body.to_string().as_bytes(),
+            || 0,
+            &proto::config::MediaConfig::default(),
+            resolve,
+        )
+    }
+
     /// A JSON request parses into the SDK's video request: its size, its length in seconds as
     /// OpenAI states it (text), the drawn seed, and an image keyframe decoded from its `data:`
     /// URL.
@@ -398,8 +552,14 @@ mod tests {
                 "frame_index": 0,
             }],
         });
-        let (video, model, priority) =
-            parse("application/json", body.to_string().as_bytes(), || 11).unwrap();
+        let (video, model, priority) = parse(
+            "application/json",
+            body.to_string().as_bytes(),
+            || 11,
+            &proto::config::MediaConfig::default(),
+            unasked,
+        )
+        .unwrap();
 
         assert_eq!((model.as_deref(), priority), (Some("FastH3"), 3));
         assert_eq!(
@@ -420,8 +580,14 @@ mod tests {
         let form = "--b\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\na river\r\n\
                     --b\r\nContent-Disposition: form-data; name=\"num_frames\"\r\n\r\n124\r\n\
                     --b\r\nContent-Disposition: form-data; name=\"seed\"\r\n\r\n7\r\n--b--\r\n";
-        let (video, _, _) =
-            parse("multipart/form-data; boundary=b", form.as_bytes(), || 0).unwrap();
+        let (video, _, _) = parse(
+            "multipart/form-data; boundary=b",
+            form.as_bytes(),
+            || 0,
+            &proto::config::MediaConfig::default(),
+            unasked,
+        )
+        .unwrap();
         assert_eq!(
             (video.prompt.as_str(), video.num_frames, video.seed),
             ("a river", Some(124), 7)
@@ -429,14 +595,10 @@ mod tests {
     }
 
     /// A field the schema does not have, a length stated twice, a size that is not `WxH` and a
-    /// reference that is not a `data:` URL are refused by their field.
+    /// `data:` URL that is not base64 are refused by their field.
     #[test]
     fn malformed_requests_are_refused_by_their_field() {
-        let refused = |body: Value| {
-            parse("application/json", body.to_string().as_bytes(), || 0)
-                .unwrap_err()
-                .param
-        };
+        let refused = |body: Value| parse_json(&body, unasked).unwrap_err().param;
         assert_eq!(
             refused(serde_json::json!({"prompt": "a", "task": "t2va"})),
             None
@@ -451,8 +613,123 @@ mod tests {
         );
         assert_eq!(
             refused(serde_json::json!({"prompt": "a", "input_references": [
-                {"type": "image", "url": "https://example.com/a.png"}]})),
+                {"type": "image", "url": "data:image/png,iVBORw0K"}]})),
             Some("input_references[0]".to_owned())
+        );
+    }
+
+    /// References named by URL are resolved in one ask, in request order, with the bytes the
+    /// request's `data:` references hold; each reference takes its own container, wherever it
+    /// was.
+    #[test]
+    fn data_file_and_http_references_take_their_containers_in_order() {
+        let body = serde_json::json!({"prompt": "a", "input_references": [
+            {"type": "image", "url": "file:///srv/media/subject.png"},
+            {"type": "image", "url": "DATA:image/png;base64,iVBORw0K", "frame_index": 0},
+            {"type": "audio", "url": "https://example.com/voice.mp3"},
+        ]});
+        let mut asked = None;
+        let (video, _, _) = parse_json(&body, |remote| {
+            asked = Some(remote);
+            Ok(vec![b"subject".to_vec(), b"voice".to_vec()])
+        })
+        .unwrap();
+
+        assert_eq!(
+            asked,
+            Some(Remote {
+                urls: vec![
+                    "file:///srv/media/subject.png".to_owned(),
+                    "https://example.com/voice.mp3".to_owned(),
+                ],
+                inline_bytes: 6,
+            })
+        );
+        let containers: Vec<&[u8]> = video
+            .references
+            .iter()
+            .map(|reference| reference.bytes.as_slice())
+            .collect();
+        assert_eq!(containers, [&b"subject"[..], b"\x89PNG\r\n", b"voice"]);
+        assert_eq!(video.references[2].kind, ReferenceKind::Audio);
+    }
+
+    /// The daemon's refusal of a URL is the refusal of the reference that names it; a failure
+    /// to ask it is the request's.
+    #[test]
+    fn a_refused_url_is_refused_by_its_reference() {
+        let body = serde_json::json!({"prompt": "a", "input_references": [
+            {"type": "image", "url": "data:image/png;base64,iVBORw0K"},
+            {"type": "image", "url": "file:///srv/media/a.png"},
+            {"type": "image", "url": "file:///etc/passwd"},
+        ]});
+        let refused = parse_json(&body, |_| {
+            Err(Unresolved::Refused {
+                position: 1,
+                message: "/etc/passwd lies outside the media directory".to_owned(),
+            })
+        })
+        .unwrap_err();
+        assert_eq!(
+            (refused.status, refused.param.as_deref()),
+            (400, Some("input_references[2]"))
+        );
+        assert_eq!(
+            refused.message,
+            "/etc/passwd lies outside the media directory"
+        );
+
+        let failed = parse_json(&body, |_| {
+            Err(Unresolved::Failed(Failure {
+                status: 501,
+                code: "unsupported_action".to_owned(),
+                message: "no daemon resolves URLs".to_owned(),
+                param: None,
+            }))
+        })
+        .unwrap_err();
+        assert_eq!(failed.status, 501);
+    }
+
+    /// A `data:` medium past `max_bytes`, and `data:` media past the request's total, are refused
+    /// by the reference that passes the bound.
+    #[test]
+    fn inline_media_are_held_to_the_media_bounds() {
+        let body = serde_json::json!({"prompt": "a", "input_references": [
+            {"type": "image", "url": "data:image/png;base64,iVBORw0K"},
+            {"type": "image", "url": "data:image/png;base64,iVBORw0K"},
+        ]});
+        let bounded = |max_bytes: u64, max_request_bytes: Option<u64>| {
+            let media = proto::config::MediaConfig {
+                max_bytes,
+                max_request_bytes,
+                ..proto::config::MediaConfig::default()
+            };
+            parse(
+                "application/json",
+                body.to_string().as_bytes(),
+                || 0,
+                &media,
+                unasked,
+            )
+            .map(|_| ())
+            .map_err(|failure| (failure.param, failure.message))
+        };
+
+        assert_eq!(bounded(6, Some(12)), Ok(()));
+        assert_eq!(
+            bounded(5, None),
+            Err((
+                Some("input_references[0]".to_owned()),
+                "the medium exceeds 5 bytes".to_owned()
+            ))
+        );
+        assert_eq!(
+            bounded(6, Some(11)),
+            Err((
+                Some("input_references[1]".to_owned()),
+                "the request's media exceed 11 bytes in total".to_owned()
+            ))
         );
     }
 

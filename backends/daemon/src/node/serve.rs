@@ -150,7 +150,9 @@ async fn revised<T: Send + 'static>(
 ) -> Result<T, ChangeError> {
     tokio::task::spawn_blocking(work)
         .await
-        .map_err(|error| ChangeError::new(format!("the revisions' work did not complete: {error}")))?
+        .map_err(|error| {
+            ChangeError::new(format!("the revisions' work did not complete: {error}"))
+        })?
         .map_err(ChangeError::state)
 }
 
@@ -186,6 +188,10 @@ pub async fn serve(
     if !identity.leads() {
         return member(package.config, deployment, identity, ready, shutdown).await;
     }
+    // The leader resolves the media requests name by URL: a media directory it cannot read as
+    // stated fails the start rather than every request that names a file.
+    crate::media::Connector::new(&package.config.media_config)
+        .context("invalid serving configuration")?;
 
     let revisions = Revisions::open(crate::package::revision::directory(&deployment)?)?;
     revisions.abandon()?;
@@ -1055,6 +1061,12 @@ impl Node {
                 &config.media_config,
             ));
         let in_flight = Arc::new(InFlightTracker::default());
+        // The media the deployment's video requests name by URL resolve under its policy here,
+        // on the leader, where its media directory lies.
+        let media = Arc::new(
+            crate::media::Connector::new(&config.media_config)
+                .context("the deployment's media policy")?,
+        );
         // The bridge handles the connections' bytes from the next engine generation on, which
         // refuses whatever the node's own consumer decided meanwhile (`service_unavailable`).
         let bridge = Bridge::new(
@@ -1064,6 +1076,7 @@ impl Node {
             Arc::clone(&self.active_streams),
             Arc::clone(&in_flight),
             egress_stop.clone(),
+            media,
         );
         self.connections.set_consumer(bridge.consumer());
         let resume = bridge.resume();

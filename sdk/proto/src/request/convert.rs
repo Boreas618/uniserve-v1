@@ -193,6 +193,7 @@ impl TryFrom<wire::MediaRequest> for MediaRequest {
             priority: 0,
             cache,
             media: Media::try_from(request)?,
+            containers: Vec::new(),
         })
     }
 }

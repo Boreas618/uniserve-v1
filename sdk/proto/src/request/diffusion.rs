@@ -5,10 +5,13 @@
 //! module adds what the engine and the daemon keep beside it: the request's identity, trace and
 //! priority, and its cache policy (its partition, and the calls a previous life computed).
 
+use std::sync::Arc;
+
 use evoserve::request::{Decode, Media};
 use serde::{Deserialize, Serialize};
 
 use super::{CachePolicy, RequestId};
+use crate::media::MappedMedia;
 
 // NAME-PENDING: `MediaRequest`, `MediaRequestError`.
 /// A media generation request as the engine admits it.
@@ -28,6 +31,13 @@ pub struct MediaRequest {
     /// previous life computed (`resume.num_computed_tokens`), whose trajectory the engine finds
     /// by key.
     pub cache: CachePolicy,
+    /// The containers of the request's conditions, one per condition in condition order, as the
+    /// daemon holds them to submit with the request: every `Submit` of it, its first and each
+    /// continuation's, carries them beside its frame (descriptors on one host, parts from
+    /// another). They are never part of the record's wire form or of its serialized copy, so a
+    /// record decoded from either holds none.
+    #[serde(skip)]
+    pub containers: Vec<Arc<MappedMedia>>,
 }
 
 /// Why a media request is not one an engine can compute.
@@ -187,6 +197,7 @@ mod tests {
                 },
             },
             cache: CachePolicy::default(),
+            containers: Vec::new(),
         }
     }
 
