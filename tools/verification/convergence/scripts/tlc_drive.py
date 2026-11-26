@@ -3,7 +3,7 @@
 
 For each configuration of the updater (`CONFIGS`), TLC simulates behaviours of
 `Convergence.tla`; every step of a behaviour that gives the daemon an input (`Apply`, `Decide`,
-`Wake`, `TakeEnd`, `StopEngine`, `RetainWeights`) becomes that input in the model's terms, and
+`Wake`, `TakeEnd`, `RetainWeights`) becomes that input in the model's terms, and
 every step that moves a command (`Receive`, `Undeliver`) moves it in the driver too.
 `scripts/replay.rs` takes those inputs on the shipped `core/src/updater/` machine, compiled
 alone with `collections` and `machine`: it holds each effect the machine gives until the
@@ -83,7 +83,6 @@ DAEMON_ACTIONS = {
     "Steer",
     "Wake",
     "TakeEnd",
-    "StopEngine",
     "RetainWeights",
 }
 
@@ -271,8 +270,6 @@ def daemon_input(
         return {"k": "advance", "events": model_json(events)}
     if action == "TakeEnd":
         return model_json(pre["replies"][0])
-    if action == "StopEngine":
-        return {"k": "stop_engine", "launch": args[0]}
     if action == "RetainWeights":
         retention = constants["retention"]
         engines = retention["engines"]

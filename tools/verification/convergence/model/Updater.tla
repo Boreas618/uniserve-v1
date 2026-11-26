@@ -1341,7 +1341,6 @@ Act(d, input) ==
          [] input.k = "promote" ->
                LET w1 == PromoteCmd(w, [launch |-> input.launch], FALSE, FALSE)
                IN IF input.program THEN ProgramAsk(w1, input.launch, FALSE, TRUE) ELSE w1
-         [] input.k = "stop_engine" -> Stop(w, input.launch)
          [] input.k = "retain" -> Retain(w, input)
          [] input.k \in RevisionInputs -> [w EXCEPT !.d = RevisionStep(d, input)]
 

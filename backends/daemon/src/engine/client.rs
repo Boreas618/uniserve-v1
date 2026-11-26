@@ -84,8 +84,8 @@ pub enum EngineOp {
     ReadTargetLost,
     /// Gives back or restores the KV cache device storage.
     ResizeCache(wire::CacheChange),
-    /// Gives back the tail of the KV cache until device quotas hold `Room`.
-    ReserveStorage(Room),
+    /// Gives back the tail of the KV cache until the quota of each named GPU holds its bytes.
+    ReserveStorage(std::collections::BTreeMap<storage::manifest::Gpu, u64>),
     /// Lowers every rank's GPU share to `deployment` and per-group shares.
     LowerFractions {
         deployment: f64,
@@ -379,16 +379,6 @@ pub struct EngineProcess {
     /// The daemon connection the process lives under, when this daemon's engine control started
     /// it or the previous image passed it on: the process ends with it.
     pub(crate) control: Option<Connection>,
-}
-
-/// The device storage a resize of the engine's KV cache makes room for
-/// ([`EngineClient::reserve_storage`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Room {
-    /// The same bytes on every device the engine's ranks use.
-    Each(u64),
-    /// The bytes of each named GPU.
-    Devices(std::collections::BTreeMap<storage::manifest::Gpu, u64>),
 }
 
 /// Why a request could not be submitted to an engine.
@@ -1137,7 +1127,7 @@ impl EngineClient {
             EngineOp::ReadSpans { since } => self.read_spans(since).await,
             EngineOp::ReadTargetLost => self.read_target_lost().await,
             EngineOp::ResizeCache(change) => self.resize_cache(change).await,
-            EngineOp::ReserveStorage(room) => self.reserve_storage(room).await,
+            EngineOp::ReserveStorage(devices) => self.reserve_storage(devices).await,
             EngineOp::LowerFractions { deployment, groups } => {
                 self.lower_fractions(deployment, groups).await
             }
@@ -1657,25 +1647,23 @@ impl EngineClient {
         .map(|_| EngineReply::Empty)
     }
 
-    async fn reserve_storage(&self, room: Room) -> Result<EngineReply, String> {
-        let (room_bytes, device_bytes) = match room {
-            Room::Each(bytes) => (bytes, Vec::new()),
-            Room::Devices(devices) => (
-                0,
-                devices
-                    .into_iter()
-                    .map(|(gpu, bytes)| wire::DeviceBytes {
-                        gpu: gpu.to_vec(),
-                        bytes,
-                    })
-                    .collect(),
-            ),
-        };
+    /// Has the engine give back the tail of its KV cache until the quota of each GPU of
+    /// `devices` holds the bytes stated for it.
+    async fn reserve_storage(
+        &self,
+        devices: std::collections::BTreeMap<storage::manifest::Gpu, u64>,
+    ) -> Result<EngineReply, String> {
+        let device_bytes = devices
+            .into_iter()
+            .map(|(gpu, bytes)| wire::DeviceBytes {
+                gpu: gpu.to_vec(),
+                bytes,
+            })
+            .collect();
         self.ask(|id| {
             wire::engine_command::Kind::ResizeCache(wire::ResizeCache {
                 id,
                 change: wire::CacheChange::MakeRoom as i32,
-                room_bytes,
                 device_bytes,
                 ..wire::ResizeCache::default()
             })

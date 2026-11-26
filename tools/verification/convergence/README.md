@@ -33,7 +33,7 @@ The tools are TLC (`tla2tools.jar`, the build `TLA_TOOLS` holds, resolved via `$
 | `MC_UnprovenTarget` | `MC_Unproven` whose target's stops may also end without proof while it serves on: the rollback awaits the target's exit or its revocation, which the leader completes once no replica routes to its epoch |
 | `MC_Steer` | An epoch update of one replica whose target takes half of the new requests at first, the serving engine serving the rest beside it through the trial until a steer or the commit makes the share whole; its plan relaunches lost targets, so a target lost on trial is started again in its place, or its failed start rolls the trial back (every other epoch configuration rolls back on a lost target, `LostRolledBack`); one request |
 | `MC_ReplicasUnproven` | `MC_Replicas` with one request whose serving node may not take its drain (one fault) and whose stops may end without proof while it serves on: the commit's claim of epoch 1 on host 1, where the other replica executes nothing, keeps the storage the unproven engine may still use |
-| `MC_Recovery` | Two closed replicas recovered at epoch 3, each start may fail; before it the leader may stop either engine and retain epoch 1's weights on both hosts, the stop of launch 1 possibly ending without proof; one request |
+| `MC_Recovery` | Two closed replicas recovered at epoch 3, each start may fail; before it the leader may retain epoch 1's weights on both hosts, stopping their engines first, the stop of launch 1 possibly ending without proof; one request |
 | `MC_Revisions` | Three revisions with every end of their updates, an update in flight on trial or committed, crash, start from `current` and pruning |
 
 ## Running the checks

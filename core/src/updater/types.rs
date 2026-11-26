@@ -658,9 +658,6 @@ pub enum Input {
         epochs: Vec<u64>,
         hosts: Vec<String>,
     },
-    /// Stop the engine of launch `launch` of worker group `group`, which the deployment serves
-    /// with no more (a replica whose engine stopped answering), outside an update.
-    StopEngine { group: String, launch: u64 },
     /// The step options of the epoch update in flight change: what the previous epoch keeps,
     /// how migrated requests continue, the drain's deadline, and the thousandths of new requests
     /// the targets take, which change until the previous epoch drains ([`EpochPlan::share`]).

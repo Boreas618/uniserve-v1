@@ -3308,10 +3308,6 @@ impl Phases {
                     }));
                 }
             }
-            Input::StopEngine { group, launch } => {
-                let ticket = self.issue();
-                self.emit(Output::Stop(Stop { ticket, group, launch }));
-            }
             Input::Steer {
                 keeps,
                 recompute,
@@ -8415,7 +8411,7 @@ pub open spec fn spec_updater_step_unless_recovering(pre: SpecUpdater, post: Spe
         Input::ThresholdFailed { update, .. } => spec_updater_threshold(pre, post, update),
         Input::Tick { .. } => spec_updater_tick(pre, post),
         Input::Steer { .. } => spec_updater_steer(pre, post),
-        Input::PromoteStandby { .. } | Input::StopEngine { .. } | Input::Retain { .. } => post == pre,
+        Input::PromoteStandby { .. } | Input::Retain { .. } => post == pre,
     }
 }
 
@@ -8682,7 +8678,7 @@ pub proof fn lemma_take_refines_spec_next(
         Input::Steer { .. } => {
             assert(spec_steer(s, post_s));
         }
-        Input::PromoteStandby { .. } | Input::StopEngine { .. } | Input::Retain { .. } => {
+        Input::PromoteStandby { .. } | Input::Retain { .. } => {
             assert(post_s == s);
         }
     }

@@ -36,7 +36,7 @@ use super::prepare::{
 };
 use super::replica::{ControlThrottle, EpochTarget, Replica, Replicas};
 use crate::config::{Config, Stated};
-use crate::engine::client::{EngineClient, EngineOp, EngineReply, Program, Room};
+use crate::engine::client::{EngineClient, EngineOp, EngineReply, Program};
 use crate::engine::control::{EngineControl, LaunchNumbers, NodeOp};
 use crate::epoch::{Change, Epoch};
 use crate::updates::UpdateError;
@@ -545,62 +545,11 @@ impl Leader {
         }
         let options = target.update_config.clone();
         if form == Effect::Epoch {
-            // Probe each serving replica's operations thread with a 1-byte room check (`<1 ms` and
-            // zero KV shrink on a healthy engine, while bypassing the `room == 0` control-thread
-            // fast path). If a predecessor engine's operations thread is unresponsive (cannot
-            // yield KV segments or complete `MakeRoom`), stop that wedged launch and recover into
-            // the target epoch via `recover_closed_replicas`, which has the updater keep the
-            // closed epochs' shared model weights in VRAM once their engines are proven ended.
-            let mut wedged = false;
-            for replica in &replicas {
-                if let Some(client) = replica.client() {
-                    let probe = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        client.operate(EngineOp::ReserveStorage(Room::Each(1))),
-                    )
-                    .await;
-                    if probe.is_err() {
-                        warn!(
-                            replica = replica.ordinal(),
-                            engine = ?client.engine(),
-                            "serving engine operations thread unresponsive; stopping wedged \
-                             engine and recovering into target epoch with retained weights"
-                        );
-                        replica.close_hold(
-                            "recovering unresponsive serving engine into target epoch".to_owned(),
-                        );
-                        if let Some(launch) = client.engine() {
-                            self.updates
-                                .stop_engine(crate::engine::control::ENGINE_GROUP, launch);
-                        }
-                        // The recovery reuses the engine's devices, so it waits for the engine's
-                        // proven end (its reaping), which the daemon's supervision bounds; an end
-                        // that is not proven refuses the update rather than starting beside it.
-                        if let Err(unproven) = client.terminate().await {
-                            return Err(UpdateError::Refused(format!(
-                                "the unresponsive engine of replica {} was not proven ended: \
-                                 {unproven}",
-                                replica.ordinal()
-                            )));
-                        }
-                        wedged = true;
-                    }
-                }
-            }
-            if wedged {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                if Box::pin(self.recover_closed_replicas(
-                    &replicas,
-                    &current,
-                    (&target, &stated, checkpoints),
-                    number,
-                    revision,
-                ))
-                .await?
-                {
-                    return Ok(Convergence::InPlace);
-                }
-            }
+            // A serving engine's operations thread runs its cache operations one after another,
+            // and one may take seconds (a `Grow` that creates the segments a rollback or a commit
+            // gave back): the room this update's targets ask for is made behind it, in its turn.
+            // How long an operation waits says nothing about the engine's life, which its process
+            // states: a lost engine is replaced once its end is proven (`Replica::watch_engine`).
             if current.flush != target.flush {
                 for replica in self.replicas() {
                     if let Some(client) = replica.client() {
@@ -1454,11 +1403,7 @@ impl Leader {
         // GPUs shrink their KV cache tails in parallel rather than sequentially.
         futures::future::try_join_all(clients.into_iter().map(|client| {
             let devices = devices.clone();
-            async move {
-                client
-                    .operate(EngineOp::ReserveStorage(Room::Devices(devices)))
-                    .await
-            }
+            async move { client.operate(EngineOp::ReserveStorage(devices)).await }
         }))
         .await?;
         Ok(())
@@ -2678,6 +2623,42 @@ mod tests {
         assert!(
             !matches!(moved, Ok(Convergence::Unchanged | Convergence::InPlace)),
             "a change of the slot count is an epoch: {moved:?}"
+        );
+    }
+
+    /// An epoch change submitted while the serving engine's operations thread is busy (here an
+    /// engine that answers no cache operation, as one whose thread still creates the segments a
+    /// `Grow` gave it) leaves that engine serving: a busy operations thread is no lost engine,
+    /// and only the engine's end replaces it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_epoch_change_beside_a_busy_operations_thread_keeps_the_serving_engine() {
+        let directory = tempfile::tempdir().unwrap();
+        let leader = serving(directory.path()).await;
+        let replica = Arc::clone(&leader.replicas()[0]);
+        let engine = replica.client().expect("the replica serves an engine");
+
+        let fewer = changed(&leader, |config| {
+            config.max_running_requests = std::num::NonZeroUsize::new(3).unwrap();
+        });
+        let moved = tokio::time::timeout(Duration::from_secs(30), apply(&leader, fewer))
+            .await
+            .expect("the change ends");
+        assert!(
+            !matches!(moved, Ok(Convergence::Unchanged | Convergence::InPlace)),
+            "a change of the slot count is an epoch: {moved:?}"
+        );
+
+        let serving = replica
+            .client()
+            .expect("the replica still serves an engine after the change");
+        assert!(
+            Arc::ptr_eq(&serving, &engine),
+            "the engine that served before the change serves on"
+        );
+        assert!(
+            matches!(replica.status().engine, proto::admin::ServingState::Serving),
+            "the replica serves, not closed: {:?}",
+            replica.status().engine
         );
     }
 

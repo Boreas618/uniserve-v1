@@ -2881,14 +2881,6 @@ owners = ["Outcome"]
 def = ["core/src/updater/types.rs"]
 paths = ["core/src/updater/**", "backends/daemon/**", "tools/verification/convergence/**"]
 
-# source: 监督者停止一个子进程正是 OTP supervisor:terminate_child；systemd StopUnit 针对单元而非受监督的子进程。
-[[rename]]
-id = "a-updater-input-stop-engine"
-area = "updater"
-from = "StopEngine"
-to = "TerminateChild"
-paths = ["core/src/updater/**", "backends/daemon/**", "tools/verification/convergence/**"]
-
 # source: 步写到已提交位置之后的位置数正是 vLLM 的 lookahead slots，max_draft_len 只适用于投机解码草稿。
 [[rename]]
 id = "a-contexts-contexts-max-ahead"

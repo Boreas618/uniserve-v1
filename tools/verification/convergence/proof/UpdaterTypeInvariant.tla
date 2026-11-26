@@ -48,7 +48,7 @@ EventKinds == {"hello", "report", "exit"}
 DoneKinds == {"copy", "spawn", "claim", "keep", "command", "stop", "relaunch", "room", "program",
               "publish", "restart", "revoke"}
 InputKinds == {"adopt", "apply", "advance", "commit", "rollback", "threshold", "begin_trial", "done",
-               "promote", "stop_engine", "retain", "steer"} \cup RevisionInputs
+               "promote", "retain", "steer"} \cup RevisionInputs
 ApplyOK(i) == IsSeq(i.nodes) /\ IsSeq(i.bystanders) /\ IsSeq(i.rhosts) /\ IsSeq(i.standbys) /\ IsSeq(i.replicas)
 EventsOK(es) == IsSeq(es) /\ \A j \in 1..Len(es) : es[j].k \in EventKinds
 InputOK(i) ==
@@ -1746,8 +1746,6 @@ THEOREM ActOK ==
       BY <1>1, <1>10, <2>1, HandleDoneW DEF Act, InputOK, RevisionInputs
   <1>11. CASE input.k = "promote"
     BY <1>1, <1>11, PromoteCmdW, ProgramAskW DEF Act, RevisionInputs
-  <1>12. CASE input.k = "stop_engine"
-    BY <1>1, <1>12, StopW DEF Act, RevisionInputs
   <1>13. CASE input.k = "retain"
     BY <1>1, <1>13, RetainW DEF Act, RevisionInputs, InputOK
   <1>14. CASE input.k \in RevisionInputs
@@ -1756,14 +1754,14 @@ THEOREM ActOK ==
     <2>2. WorldOK([w EXCEPT !.d = RevisionStep(x, input)])
       BY <2>1, IsSeqEmpty DEF WorldOK
     <2>3. input.k \notin {"adopt", "apply", "advance", "commit", "steer", "rollback", "threshold", "begin_trial",
-                          "done", "promote", "stop_engine", "retain"}
+                          "done", "promote", "retain"}
       BY <1>14 DEF RevisionInputs
     <2>4. Act(x, input) = [[d |-> x, out |-> << >>] EXCEPT !.d = RevisionStep(x, input)]
       BY <1>14, <2>3 DEF Act
     <2> QED
       BY <2>2, <2>4
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>6a, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14 DEF InputKinds
+    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>6a, <1>7, <1>8, <1>9, <1>10, <1>11, <1>13, <1>14 DEF InputKinds
 
 THEOREM StepOK ==
   ASSUME NEW x, DaemonOK(x), NEW input, InputOK(input)
