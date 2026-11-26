@@ -920,11 +920,10 @@ impl Executor for FakeExecutor {
 /// draw ([`SAMPLED`] plus its place when the row has none), `end.token` from `end.position` on,
 /// and nothing when that row's logits are not wanted; it reports as committed the tokens of a
 /// prompt chunk and the token a progress call chose, and scores every prompt target its tokens
-/// name. A media call completes its denoising
-/// step, opens its trajectory at the step its row states, and on the final muxing call (the one
-/// that hands no round) copies the artifact into a sealed memory file (`proto::MappedMedia`), as a
-/// worker's media host holds one. A case's own [`OutputFn`] starts from this to change some calls
-/// and keep the rest.
+/// name. A media call completes, and the last call of its request (its row's `call` the last of
+/// its `calls`) copies the request's artifact into a sealed memory file (`proto::MappedMedia`), as
+/// the rank that ran it holds the container it muxed. A case's own [`OutputFn`] starts from this
+/// to change some calls and keep the rest.
 pub fn output_of(batch: &Batch, end: Option<EndOfText>) -> BatchOutput {
     let token = matches!(batch.function.as_ref(), "prefill" | "decode" | "verify");
     let calls = (0..batch.requests.len()).map(|index| {
@@ -982,15 +981,12 @@ fn media(batch: &Batch, index: usize) -> CallOutput {
     let Some(row) = batch.media.get(index) else {
         return output;
     };
-    match batch.function.as_ref() {
-        "mux" if row.rounds == 0 => {
-            let payload = format!("evoserve-fake-video request={}", row.request.0);
-            match publish(payload.as_bytes()) {
-                Ok(media) => output.media_output = Some(media),
-                Err(_) => return failed(ErrorCode::ResourceError, None),
-            }
+    if row.call.saturating_add(1) == row.calls {
+        let payload = format!("evoserve-fake-video request={}", row.request.0);
+        match publish(payload.as_bytes()) {
+            Ok(media) => output.media_output = Some(media),
+            Err(_) => return failed(ErrorCode::ResourceError, None),
         }
-        _ => {}
     }
     output
 }

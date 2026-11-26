@@ -27,7 +27,7 @@ use engine::batch::Generations;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -118,6 +118,9 @@ pub(crate) struct Deployment {
     /// opened on the buffer pool first, so that the pool numbers this session's regions past
     /// that one's.
     beside: bool,
+    /// Whether the scheduler asks the suite's media model ([`MEDIA_ARCHITECTURE`]) what each
+    /// request computes next, its groups serving that model's calls ([`Deployment::media`]).
+    media: bool,
 }
 
 impl Deployment {
@@ -146,6 +149,7 @@ impl Deployment {
             blocks: Vec::new(),
             ranks: Vec::new(),
             beside: false,
+            media: false,
         }
     }
 
@@ -154,6 +158,28 @@ impl Deployment {
         Self {
             groups: vec![(WorkerGroupRole::Model, vec!["encode_image".to_owned()])],
             cache: Vec::new(),
+            ..Self::tokens()
+        }
+    }
+
+    /// A media deployment: group [`A`] serves the calls of the suite's media model
+    /// ([`MEDIA_ARCHITECTURE`], registered by the suite's deployment module), `encode`, the
+    /// `denoise` steps and `decode_video` (no token function's name, which the fake would
+    /// sample), as a host-mode bucket of one row each, over a model whose one context is a
+    /// request's overwritten latents; 8 slots, queue depth 2. The scheduler asks that model
+    /// each media request's calls ([`Harness::submit_media`]).
+    pub(crate) fn media() -> Self {
+        Self {
+            groups: vec![(
+                WorkerGroupRole::Model,
+                MEDIA_FUNCTIONS
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .collect(),
+            )],
+            cache: vec![(ContextPolicy::overwrite(), 1)],
+            schedule: Some(crate::execution::schedule::ranked()),
+            media: true,
             ..Self::tokens()
         }
     }
@@ -342,7 +368,7 @@ impl Deployment {
             .collect();
         let (output, outputs) = unbounded();
         let tuning = Arc::new(ArcSwap::from_pointee(self.tuning()));
-        let scheduler = Scheduler::new(
+        let mut scheduler = Scheduler::new(
             self.scheduler_config(),
             limits(),
             &layout,
@@ -361,6 +387,11 @@ impl Deployment {
             Arc::clone(&tuning),
         )
         .unwrap_or_else(|refusal| panic!("the scheduler refuses the deployment: {refusal}"));
+        if self.media {
+            scheduler
+                .serve_model(Arc::new(nn::Checkpoint::config_only(&media_checkpoint())))
+                .unwrap_or_else(|refusal| panic!("the scheduler opens no media model: {refusal}"));
+        }
 
         let mut harness = Harness {
             scheduler,
@@ -601,6 +632,11 @@ impl Deployment {
             );
             buckets.push(Shape::host_tokens("encode_image", self.rows, self.tokens));
         }
+        if self.media {
+            for function in &functions {
+                buckets.push(Shape::step(function.clone(), StepMode::HOST, 1, 0));
+            }
+        }
         if serves("encode_latent") {
             encoders.insert(
                 proto::request::ImageEncoder::Latent,
@@ -615,12 +651,12 @@ impl Deployment {
                 .map(|function| (function.clone(), self.slots))
                 .collect(),
             slots: self.slots,
-            kv_cache: tokens.then(|| KvCacheConfig {
+            kv_cache: (tokens || self.media).then(|| KvCacheConfig {
                 block_size: self.block_size(),
                 host_tier: false,
                 ..KvCacheConfig::default()
             }),
-            cache_groups: if tokens {
+            cache_groups: if tokens || self.media {
                 self.cache.clone()
             } else {
                 Vec::new()
@@ -714,6 +750,52 @@ impl Deployment {
 /// over.
 pub(crate) fn builtins() -> &'static registry::Module {
     registry::tree_builtins().expect("the built-in packages build")
+}
+
+/// The architecture of the suite's media model, which its deployment module registers
+/// (`tests/deployment`): a media request's calls are `encode`, one `denoise` a step of its
+/// record and `decode_video`.
+pub(crate) const MEDIA_ARCHITECTURE: &str = "TestkitPlannedMedia";
+
+/// The functions of the suite's media model's calls.
+const MEDIA_FUNCTIONS: [&str; 3] = ["encode", "denoise", "decode_video"];
+
+/// A configuration-only checkpoint of the suite's media model: a `config.json` that names its
+/// architecture and nothing else, which the scheduler opens over no shard.
+fn media_checkpoint() -> std::path::PathBuf {
+    static ROOT: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+    ROOT.get_or_init(|| {
+        let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("media-checkpoint");
+        std::fs::create_dir_all(&root).expect("the checkpoint's directory is made");
+        let config = format!("{{\"architectures\": [\"{MEDIA_ARCHITECTURE}\"]}}");
+        std::fs::write(root.join("config.json"), config)
+            .expect("the checkpoint's config is written");
+        root
+    })
+    .clone()
+}
+
+/// A media request of `steps` denoising steps, which writes no cache and reads none, as the
+/// daemon submits a video request a model's processor lowered.
+pub(crate) fn media_request(id: u64, steps: u32) -> proto::request::MediaRequest {
+    proto::request::MediaRequest {
+        request_id: RequestId(id),
+        trace: 0,
+        priority: 0,
+        media: evoserve::request::Media {
+            width: 64,
+            height: 64,
+            frames: 8,
+            fps: 8,
+            seed: id,
+            steps,
+            units: 1,
+            prompt: vec![1, 2, 3],
+            ..evoserve::request::Media::default()
+        },
+        cache: proto::request::CachePolicy::default(),
+    }
 }
 
 /// The generation limits of every deployment: room for the images and scores a case asks for.
@@ -968,6 +1050,12 @@ impl Harness {
     /// the harness states as its consumer ([`EVENT_WINDOW`]).
     pub(crate) fn submit(&mut self, request: GenerationRequest) -> RequestId {
         self.add(request.into())
+    }
+
+    /// Submits a media request, as the daemon does a video request (`Message::AddRequest`), with
+    /// no condition, under the harness's event window.
+    pub(crate) fn submit_media(&mut self, request: proto::request::MediaRequest) -> RequestId {
+        self.add(proto::request::Request::Media(Box::new(request)))
     }
 
     /// Hands the scheduler `request` as its warm-up request, as the engine does when admission
