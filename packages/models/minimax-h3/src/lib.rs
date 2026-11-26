@@ -1135,10 +1135,10 @@ impl Model for MinimaxH3 {
                         lent.reshape(&lent.shape())?
                     }
                 };
-                let (ids, offsets) = (batch.ids, batch.offsets);
+                let ids = batch.ids;
                 let (_, features) = batch.contexts.text.split();
                 part(&self.text_encoder, "text encoder")?.encode(
-                    (&prompt, ids, offsets),
+                    (&prompt, ids),
                     (&grids, &images),
                     features,
                 )?;
