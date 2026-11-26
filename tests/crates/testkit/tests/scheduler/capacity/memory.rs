@@ -320,6 +320,38 @@ fn a_demotion_stores_the_cached_blocks_the_host_lacks_before_it_replies() {
     assert_eq!(replied.try_recv().ok(), Some(0));
 }
 
+/// A block the machine reclaims while its host-tier store still copies it gives its device
+/// pages back once the store ended (SD §4.4 "The write policy"): every prompt of a run of
+/// prompts that each push the last one's blocks out of a device of 32 blocks is computed, none
+/// refused for room the stored blocks kept, and the first prompt is found on the host.
+#[test]
+fn a_block_reclaimed_while_it_is_stored_gives_its_pages_back_once_stored() {
+    let mut harness = filled(32, 60, 6);
+    let reader = harness.submit(sharing(2, 1, 13, 2));
+    harness.run_until(400, |harness| harness.terminal(reader).is_some());
+    assert!(harness.finished_with(reader, FinishReason::MaxTokens));
+    assert_eq!(hits(&mut harness), (12, 12));
+}
+
+/// A deployment of `kv` device blocks with a host tier where request 1, of a prompt of 13
+/// tokens, ran, and then `fills` prompts of `tokens` tokens each, one after the other, whose
+/// blocks push older ones out of the device. Every fill is computed to its one token.
+fn filled(kv: u32, tokens: u32, fills: u64) -> Harness {
+    let mut harness = Deployment::tokens().host(256).kv_units(kv).build();
+    let first = harness.submit(token(1, 13, 3));
+    harness.run_until(200, |harness| harness.terminal(first).is_some());
+    for index in 0..fills {
+        let fill = harness.submit(token(100 + index, tokens, 1));
+        harness.run_until(400, |harness| harness.terminal(fill).is_some());
+        assert!(
+            harness.finished_with(fill, FinishReason::MaxTokens),
+            "fill {index}: {:?}",
+            harness.terminal(fill)
+        );
+    }
+    harness
+}
+
 /// The hit counters of every report up to the next one: the tokens of the hits, and those
 /// loaded from the host.
 fn hits(harness: &mut Harness) -> (u64, u64) {

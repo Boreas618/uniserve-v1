@@ -233,6 +233,9 @@ pub struct Scheduler {
     /// The keys of each host-tier store's copy the workers carry out, by the number of its
     /// `Store`: the copy's `Finish` names that number.
     store_copies: HashMap<u64, Vec<storage::Key>>,
+    /// The keys of granted reclaims whose block a host-tier store still copies: the pool keeps
+    /// a block a copy reads, so each is evicted once its store ended ([`Scheduler::stored`]).
+    behind_stores: Vec<storage::Key>,
     /// The machine's `Load`s whose blocks the pool has not all answered.
     loading: Vec<serving::Loading>,
     /// The owner and position each host-tier load's copy fills, by the number of its `Load`:
@@ -545,6 +548,7 @@ impl Scheduler {
             offered: HashSet::new(),
             storing: Vec::new(),
             store_copies: HashMap::new(),
+            behind_stores: Vec::new(),
             loading: Vec::new(),
             load_copies: HashMap::new(),
             listed_once: false,
