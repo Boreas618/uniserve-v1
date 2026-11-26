@@ -33,6 +33,7 @@ mod probes;
 mod queue;
 mod rows;
 mod serving;
+mod spans;
 mod stats;
 pub(crate) use stats::STATS_PERIOD;
 #[cfg(test)]

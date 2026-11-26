@@ -158,9 +158,9 @@ Every request has a timeline of its own: the stages it passes through in the dae
 | | `assemble` | request | One `respond` call: the outputs assembled into the response's chunks or document |
 | daemon | `send` | request | One formatted piece of the response written to the client's connection |
 | scheduler | `enqueue` | request | From the main process's receipt until its scheduler took it |
-| | `admit` | request | The admission: from its first round at the buffer pool until its last response settled it |
-| | `schedule` | batch | The call of the schedule's `pick` in the step that formed the batch |
-| | `batch` | batch | The batch's formation; each request in it writes a membership record |
+| | `admit` | request | The admission: from the request leaving the waiting queue for a group's slot, its owner attached at the buffer pool, until the serving machine admitted it |
+| | `schedule` | batch | The call of the schedule's `pick` in the step that decided the batch |
+| | `batch` | batch | The batch's formation from the decision's launch; each traced request in it writes a membership record |
 | worker | `copy_in` | batch | The batch's columns, slots and inputs, up to the replay |
 | | `launch` | batch | The replay of its graph |
 | | `copy_out` | batch | From the issue of its outputs' copy until the host holds them |
@@ -179,7 +179,7 @@ curl --unix-socket "$admin" -G http://admin/admin/query --data-urlencode "q=
   FROM events WHERE kind = 'request' ORDER BY time DESC LIMIT 5"
 ```
 
-**Cost.** On GB200, a host record (`the_cost_of_one_record` in `service::span`, a release build) took 36.0 ns on the Grace CPU, of which 30.6 ns is the read of `CLOCK_REALTIME`: a request that decodes 512 tokens writes about 3,000 records in the daemon (three stages per engine event), about 110 µs of the daemon's CPU over its life.
+**Cost.** On GB200, a host record (`the_cost_of_one_record` in `service::span`, a release build) took 33.3 ns on the Grace CPU, of which 30.1 ns is the read of `CLOCK_REALTIME`. A text chat request writes 16 records before its first step (two a stage, `receive` through `admit`; a request with media two more per medium read and per image placed), then per step a membership record in the scheduler and, per formatted run of its events, six more: `detokenize` and `assemble` in the engine's handler thread, `send` in the daemon. A streamed request that decodes 512 tokens one event a step writes about 3,600 records, about 120 µs of CPU over its life (35 µs of it in the daemon), against the milliseconds of each of its 512 decode steps. No request is sampled out for its cost; what bounds a read at high rates is the rings' retention: a thread's 65,536 records hold its last 32,768 stages, so a daemon or handler thread that streams tens of thousands of tokens a second keeps seconds of spans, not the whole `span_window`.
 
 `evoserve-profile timeline` reads the spans through the admin socket and writes them as one trace in the Trace Event Format, which the Perfetto UI opens:
 

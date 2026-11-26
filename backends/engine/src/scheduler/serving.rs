@@ -326,6 +326,7 @@ impl Scheduler {
             self.next_owner += 1;
             entry.owner = Some((owner, group));
             entry.mapping = true;
+            super::spans::admission_begins(entry);
             self.pair.submit(runtime::Request::Attach { owner, group });
             let Some(entry) = self.cache.get(&id) else {
                 continue;
@@ -477,6 +478,7 @@ impl Scheduler {
         let mut fault = None;
         let mut moves: Vec<(u64, u32)> = Vec::new();
         let started = Instant::now();
+        let (first_batch, called) = (self.next_batch, service::span::now());
         self.serving.decide(|requests, groups| {
             let requests: Vec<_> = split(requests)
                 .into_iter()
@@ -534,11 +536,13 @@ impl Scheduler {
             }
         });
         self.ledger.add(super::cost::Operation::Decide, 1, started);
+        let answered = service::span::now();
         match fault {
             Some(fault) => self.schedule_failed(fault),
             None => self.schedule.decided(),
         }
         self.perform();
+        super::spans::scheduled(first_batch..self.next_batch, called, answered);
 
         // A request the decision reserved positions for (or admitted) made progress; one it
         // passed over keeps the instant since which every decision has.
@@ -755,6 +759,7 @@ impl Scheduler {
             return;
         };
         entry.admitted = Some(now);
+        super::spans::admission_ends(entry);
         self.count_admitted(id, now);
     }
 
@@ -1107,6 +1112,7 @@ impl Scheduler {
                 .get(function as usize)
                 .cloned()
                 .unwrap_or_default();
+            let forming = service::span::now();
             let batch = loop {
                 if positions.is_empty() {
                     break None;
@@ -1129,6 +1135,7 @@ impl Scheduler {
             let Some(batch) = batch else {
                 continue;
             };
+            super::spans::formed(&batch, forming, &self.cache);
             self.next_batch += 1;
             self.batches.insert(batch.id, (key, positions));
             // The batch takes the group's next sequence now, whether it is submitted at once or
