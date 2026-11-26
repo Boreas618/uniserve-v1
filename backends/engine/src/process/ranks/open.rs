@@ -294,9 +294,17 @@ fn open_rank(
         0
     };
     let resident = outputs;
+    // A media runner's region holds every request slot's buffers the division chose beside one
+    // call's activations and the captured state.
     let regions: Vec<(RunnerId, u64)> = (0..)
         .zip(&peaks)
-        .map(|(id, peaks)| (RunnerId(id), peaks.graph))
+        .map(|(id, peaks)| {
+            let bytes = match media {
+                true => super::media::media_region(peaks, slots),
+                false => peaks.graph,
+            };
+            (RunnerId(id), bytes)
+        })
         .collect();
     let (_, fraction) = model_runner.fractions()?;
     let peers = model_runner.peers(device)?;

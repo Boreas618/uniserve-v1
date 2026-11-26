@@ -114,6 +114,7 @@ impl ModelRunner {
             launch: Arc::new(launch.clone()),
             devices,
             slots: rows_bound,
+            request_buffers: 0,
             buckets,
             rank: launch.rank,
             group: launch.group.clone(),
@@ -966,7 +967,7 @@ fn load_rank(
         )
         .context("profiling the rank's media calls")?;
         keys.extend(meta.open_keys().iter().cloned());
-        let peaks = model_runner.media_peaks(measured);
+        let peaks = super::media::media_peaks(measured);
         let profiles = Profiles::default();
         if let Some(guard) = lead_guard {
             guard.complete(SharedProfile {
@@ -1195,6 +1196,9 @@ fn load_rank(
     // member as its package states it, the request slots and the cache's units; on a rank that
     // encodes images, also its vision runner's region, its region of encoder outputs and its
     // causal runner's feature buffer.
+    // A media rank's request slots each hold their buffers in its region (zero for a rank of
+    // token steps), which the division counts per slot rather than in the graph pool.
+    let model_runner = model_runner.with_request_buffers(peaks.buffers);
     let (graph, scratch) = model_runner.pools(device, &[peaks])?;
     let mut regions = vec![("graph pool", graph), ("scratch pool", scratch)];
     if has_content {
