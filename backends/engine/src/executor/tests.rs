@@ -588,16 +588,32 @@ fn prepared(ranks: &[Arc<crate::worker::Worker>]) {
 }
 
 /// Submits prompt `id`, of a shape the open pass has shadowed, and returns once its output
-/// arrived: the group's waiter reports its jobs in order, so every shadow batch passed before it
-/// has ended by then.
-fn settled(groups: &WorkerExecutor, messages: &Receiver<Message>, id: u64) {
+/// arrived and every shadow batch handed before it has ended. The group's waiter reports its
+/// jobs in order, but a shadow batch ends on the group's own shadow thread, beside the batches
+/// after it (`WorkerExecutor::new`): the output alone does not say that the shadow batches
+/// before it ended, so the pass's groups are waited for until none is busy.
+fn settled(
+    groups: &WorkerExecutor,
+    messages: &Receiver<Message>,
+    shadow: &Mutex<Shadow>,
+    id: u64,
+) {
     groups.submit(prompt(id, 1));
     loop {
         match messages.recv_timeout(LONG).unwrap() {
-            Message::Output(batch, Ok(_)) if batch.id.0 == id => return,
+            Message::Output(batch, Ok(_)) if batch.id.0 == id => break,
             Message::Output(_, Ok(_)) => {}
             other => panic!("only outputs are sent: {other:?}"),
         }
+    }
+
+    let deadline = std::time::Instant::now() + LONG;
+    while !lock(shadow).busy.is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a shadow batch did not end"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
 
@@ -618,7 +634,7 @@ fn a_pass_of_a_decoding_scheduler_closes_once_a_progress_batch_it_shadowed_ended
     let (reply, replied) = crossbeam_channel::bounded(1);
     lock(&shadow).open(2, reply);
     groups.submit(prompt(2, 1));
-    settled(&groups, &messages, 3);
+    settled(&groups, &messages, &shadow, 3);
     assert!(
         matches!(replied.try_recv(), Err(TryRecvError::Empty)),
         "the pass closed on a prompt alone"
@@ -654,7 +670,7 @@ fn a_pass_shadows_no_batch_whose_first_call_outgrows_the_scratch_page_set() {
 
     // 100 keys take 7 pages of 16 tokens, past the 4 the set keeps for contexts.
     groups.submit(decode_reading(1, &[100, 10]));
-    settled(&groups, &messages, 2);
+    settled(&groups, &messages, &shadow, 2);
     assert!(
         matches!(replied.try_recv(), Err(TryRecvError::Empty)),
         "the pass closed on a decode it could not pair"
@@ -718,7 +734,7 @@ fn a_pass_with_no_progress_batch_closes_on_its_prompts() {
 
     // Its prompts' shadow batches ended, and no decode came: closing it responds.
     groups.submit(prompt(3, 1));
-    settled(&groups, &messages, 4);
+    settled(&groups, &messages, &shadow, 4);
     assert!(matches!(replied.try_recv(), Err(TryRecvError::Empty)));
     lock(&shadow).close();
     assert!(matches!(replied.try_recv(), Ok(Ok(()))));
