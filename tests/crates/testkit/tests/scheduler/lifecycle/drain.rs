@@ -645,6 +645,29 @@ fn a_request_running_through_a_shrinking_drain_steps_on_to_its_end() {
     assert_eq!((reason, completion_tokens), (FinishReason::MaxTokens, 30));
 }
 
+/// A request running alone through a shrinking drain keeps room for every page of the blocks
+/// it may still take, a block of a model of several layers holding a page per layer: the shrink
+/// keeps its held pages and that many pages for each of its remaining blocks, and the request
+/// steps on to its end rather than meeting a shortage the shrink made.
+#[test]
+fn a_shrink_keeps_room_for_every_page_of_the_blocks_a_running_request_may_take() {
+    let mut harness = Deployment::tokens().pages(4).kv_units(1024).build();
+    let running = harness.submit(token(1, 6, 60));
+    harness.run_until(20, |harness| !harness.tokens(running).is_empty());
+    let replied = harness.drain_to(Instant::now() + Duration::from_secs(60), true);
+    responded_after(&mut harness, &replied);
+
+    let Some(Event::Finished {
+        reason,
+        completion_tokens,
+        ..
+    }) = harness.terminal(running)
+    else {
+        panic!("{:?}", harness.events(running));
+    };
+    assert_eq!((reason, completion_tokens), (FinishReason::MaxTokens, 60));
+}
+
 /// A shrinking drain gives memory back while a request still runs, not only once the last one
 /// ended (SD §3.8): once the cached blocks are evicted, the arena is reported shrunk below what
 /// it took before the drain while the running request steps on, and the request, whose blocks
