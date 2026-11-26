@@ -8,8 +8,11 @@
 //! The suite's media model (`crate::harness::MEDIA_ARCHITECTURE`) plans `encode`, one `denoise`
 //! a step and `decode_video`; the fake answers the last call with the request's artifact.
 
+use std::time::Instant;
+
 use engine::scheduler::Message;
-use proto::request::{Event, FinishReason, RequestId};
+use proto::request::{Event, FinishReason, MigrationCause, RequestId};
+use storage::runtime::Request;
 
 use crate::harness::{Deployment, Harness, media_request};
 
@@ -71,6 +74,77 @@ fn a_media_request_runs_its_planned_calls_and_ends_with_its_artifact() {
         .filter(|event| matches!(event, Event::MediaProgress { .. }))
         .count();
     assert_eq!(progress, planned().len(), "one progress event a call");
+}
+
+/// A drain that evicts a running media request ends it as migratable and keeps nothing of it at
+/// the buffer pool: no tail is committed (the request writes no cache) and none is cloned. The
+/// daemon's resubmission lists no block and computes every call again from its first, ending
+/// completed with its artifact.
+#[test]
+fn a_drained_media_request_keeps_no_tail_and_its_continuation_runs_from_its_first_call() {
+    let mut harness = Deployment::media().build();
+    let request = media_request(1, STEPS);
+    let id = harness.submit_media(request.clone());
+    harness.run_until(50, |harness| {
+        calls(harness, id)
+            .iter()
+            .any(|function| function == "denoise")
+    });
+
+    let replied = harness.drain(Instant::now());
+    let mut drained = false;
+    harness.run_until(50, |_| {
+        drained = replied.try_recv().is_ok();
+        drained
+    });
+    assert!(drained, "{}", harness.summary());
+    assert!(
+        matches!(
+            harness.events(id).last(),
+            Some(Event::Migratable {
+                cause: MigrationCause::Drain,
+                ..
+            })
+        ),
+        "{:?}",
+        harness.events(id)
+    );
+    let ran = calls(&harness, id).len();
+    assert!(
+        ran < planned().len(),
+        "the drain ended it after {ran} calls"
+    );
+
+    // Its owner leaves the buffer pool once the workers stamped its `Detach`, and the drained
+    // scheduler admits again (`Resume`).
+    harness.run_until(10, |harness| {
+        harness
+            .taken()
+            .iter()
+            .any(|request| matches!(request, Request::Detach { .. }))
+    });
+    harness.apply(Message::Resume);
+    harness.submit_media(request);
+    // Its first life's events end in its `Migratable`; its continuation's in its own end.
+    harness.run_until(200, |harness| completed(harness, id));
+    assert!(completed(&harness, id), "{}", harness.summary());
+    assert_eq!(
+        calls(&harness, id).split_off(ran),
+        planned(),
+        "the continuation computes every call from its first"
+    );
+
+    let kept: Vec<Request> = harness
+        .taken()
+        .into_iter()
+        .filter(|taken| {
+            matches!(
+                taken,
+                Request::Commit { .. } | Request::Clone { .. } | Request::List
+            )
+        })
+        .collect();
+    assert!(kept.is_empty(), "the pool took {kept:?}");
 }
 
 /// While its arena's growth is outstanding (`Message::Growing`), a media request whose latents
