@@ -1,11 +1,10 @@
 //! Built-in update trial controller.
 //!
-//! Judges both phases of an update against the [`Thresholds`] it was registered with:
+//! Judges an update's trial against the [`Thresholds`] it was registered with. A kernel
+//! generation's preparation is judged before it by the engine's resident shadow sandbox under
+//! the deployment's `worker_config.shadow` bounds; this controller decides nothing while an
+//! update prepares ([`TrialPhase::Preparing`]).
 //!
-//! - During [`TrialPhase::Preparing`], compares `comparison.max_relative_diff`, the largest
-//!   relative difference of the paired forwards, against [`Thresholds::compare_tolerance`]. A
-//!   non-finite difference or a difference beyond the tolerance returns `Some(trial.kept)`,
-//!   telling the base to abandon the update before switching.
 //! - During [`TrialPhase::Trial`], reads the series the base publishes of the trial
 //!   (`evoserve::controller::TRIAL_*`) and the deployment's own series: the share of the trial's
 //!   requests that failed, what each bounded metric added up over the trial, and, once a whole
@@ -20,7 +19,7 @@
 //!   [`TargetLost::Relaunch`] starts the engine again in its place while the trial goes on.
 //!
 //! The built-in packages register the trial controller with [`Thresholds::default`]: no
-//! threshold but a lost target and the comparison tolerance. A deployment states its own by
+//! threshold but a lost target. A deployment states its own by
 //! registering it again in its root package's `main`, which covers the built-in registration;
 //! a deployment's `main` that rolls a trial back once 5% of its requests failed calls:
 //!
@@ -43,19 +42,11 @@ use evoserve::register;
 use evoserve::stats::stats;
 use evoserve::time::{Duration, Instant, secs};
 
-/// Largest relative output difference recorded by paired forwards during preparation.
-pub const COMPARISON_MAX_RELATIVE_DIFF: &str = "comparison.max_relative_diff";
-
-/// The default [`Thresholds::compare_tolerance`]: 1.6e-2, the relative tolerance
-/// `torch.testing.assert_close` holds BF16 results to.
-pub const DEFAULT_COMPARE_TOLERANCE: f64 = 1.6e-2;
-
 /// Evaluation period of [`TrialJudge`].
 const PERIOD: Duration = secs(1);
 
-/// The thresholds past which the trial controller keeps the kept side of an update. None but
-/// [`Self::compare_tolerance`] has a default: each is measured on the deployment's own workload
-/// before it is set.
+/// The thresholds past which the trial controller keeps the kept side of an update. None has a
+/// default: each is measured on the deployment's own workload before it is set.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Thresholds {
     /// The share of the requests that end during the trial, in `(0, 1]`, past which it rolls
@@ -74,18 +65,12 @@ pub struct Thresholds {
     pub window: Option<Duration>,
     /// Bounds on any series of the deployment, by its name: the most it may add up over the
     /// trial (a counter's increase, a histogram's sum of observations, a gauge's sum of
-    /// readings), a number zero or more, past which the trial rolls back. A probe's metric
-    /// judges an update this way: `departed_tokens_total = 0` rolls back at the first chosen
-    /// token the `agreement` probe finds the update departing from the code it replaces.
+    /// readings), a number zero or more, past which the trial rolls back.
     pub metrics: BTreeMap<String, f64>,
     /// What a target engine lost once an epoch update's switch began makes of the update: the
     /// base rolls the update back at once ([`TargetLost::Rollback`]) or starts the engine again
     /// in its place and lets the trial go on ([`TargetLost::Relaunch`]).
     pub target_lost: TargetLost,
-    /// The largest relative difference, positive, a function a generation changes may show on
-    /// the paired forwards of its preparation against the function it replaces; beyond it, or
-    /// on a difference that is not finite, the preparation is abandoned.
-    pub compare_tolerance: f64,
 }
 
 impl Default for Thresholds {
@@ -97,7 +82,6 @@ impl Default for Thresholds {
             window: None,
             metrics: BTreeMap::new(),
             target_lost: TargetLost::Rollback,
-            compare_tolerance: DEFAULT_COMPARE_TOLERANCE,
         }
     }
 }
@@ -108,8 +92,8 @@ impl Thresholds {
     /// # Errors
     ///
     /// The first threshold that does not, named with why: a failure rate outside `(0, 1]`, a
-    /// regression that is not positive or has no [`Self::window`] (or a zero one), a metric's
-    /// bound that is negative or not finite, or a comparison tolerance that is not positive.
+    /// regression that is not positive or has no [`Self::window`] (or a zero one), or a metric's
+    /// bound that is negative or not finite.
     pub fn check(&self) -> Result<(), String> {
         if let Some(rate) = self.failure_rate
             && !(rate.is_finite() && rate > 0.0 && rate <= 1.0)
@@ -141,19 +125,11 @@ impl Thresholds {
                 ));
             }
         }
-
-        let tolerance = self.compare_tolerance;
-        if !(tolerance.is_finite() && tolerance > 0.0) {
-            return Err(format!(
-                "`compare_tolerance` of {tolerance}: it must be positive"
-            ));
-        }
         Ok(())
     }
 }
 
-/// The update trial controller: judges preparing comparisons and active update trials against
-/// its [`Thresholds`].
+/// The update trial controller: judges active update trials against its [`Thresholds`].
 #[derive(Clone, Debug, Default)]
 pub struct TrialJudge {
     thresholds: Thresholds,
@@ -163,20 +139,6 @@ impl TrialJudge {
     /// The controller judging by `thresholds`, which [`Thresholds::check`] accepted.
     pub fn new(thresholds: Thresholds) -> Self {
         Self { thresholds }
-    }
-
-    fn judge_preparing(&self, trial: &Trial, elapsed: Duration) -> Option<Options> {
-        let span = elapsed.max(PERIOD);
-        let window = stats(COMPARISON_MAX_RELATIVE_DIFF).window(span);
-        if window.count() == 0 {
-            return None;
-        }
-
-        let max_diff = window.max();
-        if max_diff.is_nan() || max_diff > self.thresholds.compare_tolerance {
-            return Some(trial.kept.clone());
-        }
-        None
     }
 
     /// The mean of the observations series `name` holds over the last `window`; `None` when it
@@ -251,7 +213,8 @@ impl Controller for TrialJudge {
         let trial = controller::trial()?;
         let elapsed = Instant::now() - trial.since;
         match trial.phase {
-            TrialPhase::Preparing => self.judge_preparing(&trial, elapsed),
+            // The shadow sandbox judged the preparation before the controllers are asked.
+            TrialPhase::Preparing => None,
             TrialPhase::Trial => self.judge_trial(&trial, elapsed),
         }
     }
@@ -330,30 +293,19 @@ mod tests {
         assert_eq!(base.run(|| judge.tune(&options(&[]))), None);
     }
 
-    /// The tolerance the deployment states decides a preparation's comparison: a difference
-    /// within it goes on, one beyond it or one that is not finite abandons.
+    /// A preparation is the shadow sandbox's to judge: the controller keeps no side while an
+    /// update prepares, whatever the comparison's readings.
     #[test]
-    fn preparing_abandons_beyond_the_stated_tolerance() {
+    fn a_preparation_is_not_judged_by_the_trial_thresholds() {
         let kept = options(&[]);
         let mut base = judging(&kept, TrialPhase::Preparing, 2_000_000_000);
         let mut judge = TrialJudge::new(Thresholds {
-            compare_tolerance: 0.01,
+            failure_rate: Some(0.01),
             ..Thresholds::default()
         });
 
-        base.series(COMPARISON_MAX_RELATIVE_DIFF, 0.005);
+        base.series("comparison.max_relative_diff", f64::NAN);
         assert_eq!(base.run(|| judge.tune(&options(&[]))), None);
-
-        base.series(COMPARISON_MAX_RELATIVE_DIFF, 0.012);
-        assert_eq!(base.run(|| judge.tune(&options(&[]))), Some(kept.clone()));
-
-        base.series(COMPARISON_MAX_RELATIVE_DIFF, f64::NAN);
-        assert_eq!(base.run(|| judge.tune(&options(&[]))), Some(kept.clone()));
-
-        // The default tolerance lets a difference of 0.012 go on.
-        base.series(COMPARISON_MAX_RELATIVE_DIFF, 0.012);
-        let mut default = TrialJudge::default();
-        assert_eq!(base.run(|| default.tune(&options(&[]))), None);
     }
 
     /// A failure rate rolls back once the failed share of the trial's ended requests passes it,
@@ -458,7 +410,6 @@ mod tests {
             window: Some(Duration::from_secs(30)),
             metrics: [("departed_tokens_total".to_owned(), 0.0)].into(),
             target_lost: TargetLost::Relaunch,
-            compare_tolerance: 1e-3,
         };
         assert_eq!(stated.check(), Ok(()));
 
@@ -504,13 +455,6 @@ mod tests {
                 ..Thresholds::default()
             },
             "departed_tokens_total",
-        );
-        refused(
-            Thresholds {
-                compare_tolerance: 0.0,
-                ..Thresholds::default()
-            },
-            "compare_tolerance",
         );
     }
 }

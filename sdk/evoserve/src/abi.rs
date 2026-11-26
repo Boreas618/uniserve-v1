@@ -99,6 +99,10 @@ pub enum Argument {
     Read(u32),
     /// A tensor the kernel writes (`Access::Write`).
     Write(u32),
+    /// A tensor the kernel may overwrite as scratch (`Access::Write`): an input it consumes, whose
+    /// content after the call is no part of the call's result, so two kernels of the call agree
+    /// whatever each leaves there.
+    Clobber(u32),
     // NAME-PENDING: Borrow
     /// An object of another interface than a tensor's that the kernel reads (`Access::Read`),
     /// such as the checkpoint a `load` kernel reads: lent on to a kernel of another instance for
@@ -179,6 +183,9 @@ pub enum ArgKind {
     /// An object of another interface than a tensor's that the kernel reads: the value is its
     /// handle.
     Borrow = 6,
+    /// A tensor the kernel may overwrite as scratch ([`Argument::Clobber`]): the value is its
+    /// handle.
+    Clobber = 7,
 }
 
 impl ArgKind {
@@ -192,6 +199,7 @@ impl ArgKind {
             4 => Self::Output,
             5 => Self::Text,
             6 => Self::Borrow,
+            7 => Self::Clobber,
             _ => return None,
         })
     }

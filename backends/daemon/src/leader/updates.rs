@@ -767,6 +767,10 @@ impl Leader {
         // Each closed replica with the arguments its engine starts from at the recovery's epoch.
         let mut starts = BTreeMap::new();
         for (replica, mut args) in replicas.iter().zip(launches) {
+            // A replica's own loss handling ([`Replica::watch_engine`]) relaunches it under its
+            // replacement lock; holding that lock here keeps the two from starting two engines
+            // on the replica's devices, and a replica it already relaunched is skipped.
+            let _replacing = replica.lock_replacing().await;
             if replica.client().is_some() {
                 continue;
             }
@@ -1769,58 +1773,8 @@ impl Replica {
         let mut began = false;
         let mut phase = updater.phase_of(number);
         let kept_config = self.config();
-        let mut idle_probed = false;
         loop {
             match phase {
-                Some(Phase::Preparing) if !idle_probed => {
-                    // When no client traffic is serving during preparation, submit one normal
-                    // 1-token probe request through the ordinary request path after 1s so paired
-                    // forwards execute on a real served batch without synthetic runner code.
-                    let mut records = self.observer.records();
-                    let wait = tokio::time::sleep(Duration::from_secs(1));
-                    tokio::select! {
-                        changed = phases.changed() => {
-                            if changed.is_err() {
-                                return;
-                            }
-                            phases.borrow_and_update();
-                            phase = updater.phase_of(number);
-                            continue;
-                        }
-                        _ = records.changed() => {
-                            idle_probed = true;
-                        }
-                        () = wait => {
-                            idle_probed = true;
-                            if let Some(client) = self.hold.client() {
-                                let probe = proto::request::Request::Generation(Box::new(
-                                    proto::request::GenerationRequest {
-                                        request_id: proto::request::RequestId(0),
-                                        trace: 0,
-                                        prompt_token_ids: vec![0, 0],
-                                        multimodal_inputs: Default::default(),
-                                        sampling: proto::request::SamplingParams {
-                                            temperature: 0.0,
-                                            ..Default::default()
-                                        },
-                                        max_und_tokens: 2,
-                                        priority: i32::MAX,
-                                        cache: Default::default(),
-                                        generated_token_ids: Vec::new(),
-                                        adapter: 0,
-                                        transfer: false,
-                                        lend: None,
-                                    },
-                                ));
-                                if let Ok((mut stream, _)) = client.submit(probe, None).await {
-                                    tokio::spawn(async move {
-                                        while stream.recv().await.is_some() {}
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
                 Some(Phase::Trial) if !began => {
                     let epoch = self.hold.client().map(|client| client.epoch());
                     let target_opts = controller_options(&config, None);

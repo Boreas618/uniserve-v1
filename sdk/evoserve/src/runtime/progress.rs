@@ -621,6 +621,7 @@ mod tests {
             .map(|argument| match argument {
                 Arg::Read(tensor) => ("read", i128::from(tensor.handle())),
                 Arg::Write(tensor) => ("write", i128::from(tensor.handle())),
+                Arg::Clobber(tensor) => ("clobber", i128::from(tensor.handle())),
                 Arg::Integer(value) => ("integer", *value),
                 other => panic!("an operator's list holds no {other:?}"),
             })

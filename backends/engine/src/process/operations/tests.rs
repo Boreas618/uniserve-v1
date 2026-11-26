@@ -169,14 +169,12 @@ impl Node {
             .map(|(layout, opened)| (layout.clone(), opened.clone()))
             .unwrap();
 
-        let (route, workers) = node(1, &Arc::default());
+        let (route, workers) = node(1);
         let (inbox, messages) = crossbeam_channel::unbounded();
         let (output, outputs) = crossbeam_channel::unbounded();
         let served = Arc::new(crate::batch::Generations::new(1, 1));
 
-        let groups =
-            WorkerExecutor::new(Arc::clone(&route), &[GROUP], inbox.clone(), Arc::default())
-                .unwrap();
+        let groups = WorkerExecutor::new(Arc::clone(&route), &[GROUP], inbox.clone()).unwrap();
         let config = WorkerGroupConfig::data_parallel(
             &["localhost".to_owned()],
             proto::config::DeviceKind::Cpu,

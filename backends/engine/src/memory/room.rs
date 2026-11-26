@@ -86,7 +86,7 @@ mod tests {
     /// first segment with the planes of every numbered unit is larger.
     #[test]
     fn the_fewest_bytes_hold_the_fixed_regions_and_the_larger_cache_floor() {
-        let regions = [("graph pool", 3_000), ("scratch pool", 500)];
+        let regions = [("graph pool", 3_000), ("resident pool", 500)];
 
         // The planes of 100 units at 10 bytes and a segment of 2,000 pass 16 units of 100.
         assert_eq!(

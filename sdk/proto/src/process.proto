@@ -530,11 +530,12 @@ message Command {
   reserved 8;
   reserved "serve";
   oneof kind {
-    // Make the next generation ready beside the serving one: resolve and load
-    // the modules, build the deployment's module, begin capturing the buckets whose
-    // kernels changed on each worker's capture thread, and shadow each changed
-    // kernel on a paired forward. Serving is untouched. Acknowledged with
-    // `Prepared`, or `PrepareFailed` when nothing changed.
+    // Make the next generation ready beside the serving one: verify its kernels
+    // in the engine's resident shadow sandbox, resolve and load the modules,
+    // build the deployment's module, and begin capturing the buckets whose
+    // kernels changed on each worker's capture thread. Serving is untouched.
+    // Acknowledged with `Prepared`, or `PrepareFailed` when nothing changed or
+    // the sandbox refused the generation.
     Prepare prepare = 1;
     // Execute generation `generation`: its schedule from the next batch
     // boundary, its kernels bucket by bucket as every rank captured each, then
@@ -802,9 +803,9 @@ message Report {
 message Prepared {
   // The number the engine gave the generation it prepared.
   uint64 generation = 1;
-  // The operators this update could not compare, each with the reason (a
-  // changed output shape or element type, a launch with no shadow output).
-  // Empty states every replaced operator was compared.
+  // What of the generation the engine's shadow sandbox could not verify,
+  // each with the reason (an engine whose ranks lie on several hosts runs no
+  // sandbox). Empty states the sandbox verified the generation.
   repeated string uncompared = 2;
   // The keys of every compiled module the engine loaded (`compile::Key`),
   // this generation's among them: the daemon adds them to the record of the

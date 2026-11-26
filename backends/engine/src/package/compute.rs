@@ -152,7 +152,9 @@ pub(crate) fn launch(
     for argument in arguments {
         operands.push(match argument {
             Argument::Read(handle) => Some(ops::operand(&tensor(*handle, false)?)),
-            Argument::Write(handle) => Some(ops::operand(&tensor(*handle, true)?)),
+            Argument::Write(handle) | Argument::Clobber(handle) => {
+                Some(ops::operand(&tensor(*handle, true)?))
+            }
             _ => None,
         });
     }
@@ -165,7 +167,7 @@ pub(crate) fn launch(
     for (argument, operand) in arguments.iter().zip(&operands) {
         launched.push(match (argument, operand) {
             (Argument::Read(_), Some(operand)) => Arg::Read(operand),
-            (Argument::Write(_), Some(operand)) => Arg::Write(operand),
+            (Argument::Write(_) | Argument::Clobber(_), Some(operand)) => Arg::Write(operand),
             // A floating value converts to the parameter's floating type when the launch packs it.
             (Argument::Float(value), _) => Arg::F64(*value),
             // An integer is packed by its value, which the parameter's range must hold: a `u64`

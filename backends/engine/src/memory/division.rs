@@ -9,7 +9,6 @@
 //! | --- | --- |
 //! | Weights | The checkpoint's, less what the server retains of them already |
 //! | Graph pool: one region per runner | Each runner's profile-run peak (`Graphs::peak`) |
-//! | Scratch pool | Each runner's shadow region and the scratch page set of a causal runner |
 //! | Request slots | What one request holds on the rank (a causal runner's slot state with its page-table rows, a denoising rank's trajectory row and the products a request takes in its buffer), times the request slots |
 //! | Cache planes | What remains, in whole units |
 //!
@@ -19,7 +18,7 @@
 //!    server's storages: the CUDA context, the loaded kernels, the communicators.
 //! 2. [`unreserved`] states the bytes of the quota the rank may divide: the limit less every
 //!    reservation of the deployment's epochs and less the measured process.
-//! 3. [`pool_bytes`] states what the graph pool and the scratch pool map for the runners.
+//! 3. [`pool_bytes`] states what the graph pool maps for the runners.
 //! 4. [`remainder`] takes every region but the cache out of the unreserved bytes and refuses,
 //!    naming the region and the shortfall, when one does not fit.
 //! 5. [`request_slots`] gives the request slots what the regions that do not grow with them and
@@ -31,40 +30,6 @@
 //! No step uses a fraction of the device or an allowance: a figure is a profile run's, an
 //! owner's, the checkpoint's, the server's or a measurement. The input buffers of the runners
 //! are page-locked host memory (`Graphs::input_peak` per slot) and take none of the quota.
-//!
-//! ## The shadow region's bound
-//!
-//! A paired forward computes every call of a function an update changes twice: the candidate
-//! into shadow outputs carved from the runner's shadow region (`ops::comparison`), the reference into the
-//! real tensors. Each call is compared as soon as both sides ran it: its pairs are copied to
-//! page-locked host memory right behind the reference, before any later launch writes over the
-//! real tensors, and compared there (`Graphs::compare_detached`). The region therefore holds one call's
-//! shadow outputs at a time: the tensors the call writes (`ops::Args::written`), each from an
-//! `ops::allocator::ALIGNMENT` boundary.
-//!
-//! The figure is the profile run's: each call of a recorded launch table states the bytes its
-//! shadow outputs take (`ops::call`, `ops::Context::record_launches`), the request
-//! slots' state a commit writes and the outputs a speculating runner keeps included, and
-//! `Graphs::shadow_peak` takes the largest over every profiled forward. A paired forward
-//! computes over other pages than the profiled one: its cache writes write the scratch page
-//! set's planes of one layer in place (`StepRunner::cache_writes`), which the region holds
-//! beside the largest call. A paired call that needs more than the region launches the serving
-//! kernel alone and compares nothing: the update names the operator and the batch uncompared.
-//!
-//! The region is held from the rank's start, as the pools are, and not taken when an update is
-//! prepared: a cache that fills the rank's share (no `kv_cache_config.max_tokens`) leaves no
-//! memory to take then, and every update of the deployment compares its changed kernels on
-//! served batches.
-//!
-//! ## The scratch page set
-//!
-//! A causal runner's paired forwards write their keys and values to a scratch page set in the
-//! scratch pool, beside its shadow region (`KvCacheMemory::open_scratch`). The set is one set
-//! the rows of a batch share, `ceil(T / page) + R` pages for the `T` tokens and `R` rows of the
-//! runner's largest bucket (`StepRunner::scratch_pages`), with a page table of a row per
-//! page (`memory::pool::scratch::bytes`). The rows take its pages in order, each the pages of
-//! the context it reads, so every batch whose rows' contexts sum to at most `T` tokens fits; a
-//! batch whose rows need more is not paired, and the update names it uncompared.
 //!
 //! ## After the division
 //!
@@ -102,8 +67,8 @@ pub(crate) fn allocation_bytes(bytes: u64, granularity: u64) -> u64 {
 ///
 /// The figure is NVML's usage of the process, less the segments the process created for the
 /// server and keeps the creating handles of (`platform::created_bytes`), which NVML counts
-/// with the process, and less the `pools` bytes the graph and scratch pools of every rank of the
-/// process on the device map ([`GraphPool::mapped`](super::graph_pool::GraphPool::mapped)), which
+/// with the process, and less the `pools` bytes the graph pools of every rank of the process on
+/// the device map ([`GraphPool::mapped`](super::graph_pool::GraphPool::mapped)), which
 /// the quota holds as theirs. `unattributed` is the bytes of communication buffers NVML
 /// attributes to no process, as their owners state them. The figure is the process's whole on
 /// the device, however many ranks it holds there.
@@ -285,34 +250,22 @@ pub(crate) fn held_elsewhere(quota: &Quota, epoch: u64) -> u64 {
         .bytes(|reservation| !reservation.epochs.is_empty() && !reservation.epochs.contains(&epoch))
 }
 
-/// The bytes the graph pool and the scratch pool of a device map for its runners, in that
-/// order.
+/// The bytes the graph pool of a device maps for its runners.
 ///
-/// `regions` are the runners' profile-run peaks, each mapped as a region of its own;
-/// `shadows` are the runners' shadow regions (the module documentation states their bound),
-/// zero for a runner that is never shadowed. Every mapping takes multiples of the allocation
-/// granularity `granularity`.
-pub(crate) fn pool_bytes(granularity: u64, regions: &[u64], shadows: &[u64]) -> (u64, u64) {
-    let graph = regions
+/// `regions` are the runners' profile-run peaks, each mapped as a region of its own, in
+/// multiples of the allocation granularity `granularity`.
+pub(crate) fn pool_bytes(granularity: u64, regions: &[u64]) -> u64 {
+    regions
         .iter()
         .map(|bytes| allocation_bytes(*bytes, granularity))
-        .sum();
-
-    let scratch = shadows
-        .iter()
-        .filter(|bytes| **bytes > 0)
-        .map(|bytes| allocation_bytes(*bytes, granularity))
-        .sum();
-
-    (graph, scratch)
+        .sum()
 }
 
 /// Takes the rank's regions out of the `unreserved` bytes of its GPU's quota and returns what
 /// remains for the cache planes.
 ///
 /// `regions` are `(name, bytes)` of the storages that do not grow with the request slots: the
-/// weights the load retains, the graph pool, the scratch pool, and what any other owner
-/// states. `slot_regions` are `(name, bytes per request slot)` of the storages that do, such
+/// weights the load retains, the graph pool, and what any other owner states. `slot_regions` are `(name, bytes per request slot)` of the storages that do, such
 /// as the encoder cache and the latent buffers, each taken `slots` times.
 ///
 /// # Errors
@@ -354,7 +307,7 @@ pub(crate) fn remainder(
 
 /// The request slots a rank holds: the most, up to `stated` (the deployment's
 /// `max_running_requests`), whose storages fit in `left`, the bytes the rank's share of its GPU
-/// leaves once its weights, its graph and scratch pools and the fewest units of its cache are
+/// leaves once its weights, its graph pool and the fewest units of its cache are
 /// taken out. `storage(slots)` is the bytes the storages the rank keeps per request slot take
 /// for `slots` slots, which grows with them; a rank of no slot runs no request, so one slot is
 /// the least it starts with.
@@ -372,7 +325,7 @@ pub(crate) fn request_slots<E: From<Error>>(
     if one > left {
         return Err(E::from(Error::Unsupported(format!(
             "the rank's share of its GPU holds no request slot: one slot needs {one} bytes, and \
-             {left} are left once its weights, its graph and scratch pools and the fewest units \
+             {left} are left once its weights, its graph pool and the fewest units \
              of its cache are taken out, {} short",
             one - left
         ))));
@@ -557,22 +510,10 @@ mod tests {
     #[test]
     fn a_pool_maps_every_region_in_multiples_of_the_granularity() {
         // Two runners' regions, of one byte past one allocation granularity and of three times
-        // the allocation granularity exactly; one runner is shadowed.
-        let (graph, scratch) = pool_bytes(
-            GRANULARITY,
-            &[GRANULARITY + 1, 3 * GRANULARITY],
-            &[GRANULARITY / 4, 0],
-        );
+        // the allocation granularity exactly.
+        let graph = pool_bytes(GRANULARITY, &[GRANULARITY + 1, 3 * GRANULARITY]);
 
         assert_eq!(graph, 2 * GRANULARITY + 3 * GRANULARITY);
-        // The shadow region is one mapping; the runner that is never shadowed maps nothing.
-        assert_eq!(scratch, GRANULARITY);
-
-        // A rank whose runners are never shadowed maps no scratch.
-        assert_eq!(
-            pool_bytes(GRANULARITY, &[GRANULARITY], &[0]),
-            (GRANULARITY, 0)
-        );
     }
 
     /// Once warm, a process is reserved beside what its GPU's quota holds: the excess is what the
@@ -638,19 +579,9 @@ mod tests {
 
         // The second epoch's regions come out of that, never out of the whole limit: its
         // weights are reserved already, so it takes its pools and gives the cache the rest.
-        let (graph, scratch) = pool_bytes(GRANULARITY, &[4 * GIB], &[GIB]);
-        let rest = remainder(
-            unreserved,
-            &[
-                ("weights", 0),
-                ("graph pool", graph),
-                ("scratch pool", scratch),
-            ],
-            0,
-            &[],
-        )
-        .unwrap();
-        assert_eq!(rest, 14 * GIB - 4 * GIB - GIB);
+        let graph = pool_bytes(GRANULARITY, &[4 * GIB]);
+        let rest = remainder(unreserved, &[("weights", 0), ("graph pool", graph)], 0, &[]).unwrap();
+        assert_eq!(rest, 14 * GIB - 4 * GIB);
     }
 
     #[test]
@@ -838,11 +769,7 @@ mod tests {
     fn the_regions_are_taken_in_order_and_the_slot_regions_once_per_slot() {
         let rest = remainder(
             40 * GIB,
-            &[
-                ("weights", 20 * GIB),
-                ("graph pool", 4 * GIB),
-                ("scratch pool", GIB),
-            ],
+            &[("weights", 20 * GIB), ("graph pool", 5 * GIB)],
             8,
             &[("encoder cache", 64 * MIB), ("latent buffers", 192 * MIB)],
         )

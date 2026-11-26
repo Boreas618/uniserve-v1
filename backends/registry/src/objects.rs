@@ -213,11 +213,13 @@ pub trait OperatorBackend: Send + 'static {
         false
     }
 
-    /// Binds shadow outputs in place of `written` before current the candidate side.
+    /// Binds shadow outputs in place of `written`, every tensor the call may write, before the
+    /// candidate side runs; `clobbered`, those among them the call overwrites as scratch, are
+    /// no part of its result and are not compared.
     fn lend(
         &mut self,
         _handles: &mut Handles<ObjectEntry>,
-        _written: &[u32],
+        (_written, _clobbered): (&[u32], &[u32]),
     ) -> std::result::Result<(), String> {
         Err("this host does not compare updates".to_owned())
     }
@@ -259,7 +261,7 @@ pub trait OperatorBackend: Send + 'static {
 
     /// Ends the compared call at `key` whose reference the instance ran again
     /// ([`OperatorBackend::reruns`]): `sides` are what its candidate and its reference returned.
-    /// A candidate that failed is recorded as the paired forward's refusal, and one that ran is
+    /// A candidate that failed is recorded as the diagnostic forward's refusal, and one that ran is
     /// compared with what the reference wrote at `written`.
     fn rerun(
         &mut self,
@@ -391,7 +393,7 @@ pub fn module_extra_borrows(
         .iter()
         .filter_map(|arg| match arg {
             Argument::Read(h) => Some((*h, Access::Read)),
-            Argument::Write(h) => Some((*h, Access::Write)),
+            Argument::Write(h) | Argument::Clobber(h) => Some((*h, Access::Write)),
             _ => None,
         })
         .collect();
@@ -424,7 +426,7 @@ pub fn check_operator_arguments(
     for arg in arguments {
         let borrow = match arg {
             Argument::Read(h) => (*h, Access::Read),
-            Argument::Write(h) => (*h, Access::Write),
+            Argument::Write(h) | Argument::Clobber(h) => (*h, Access::Write),
             _ => continue,
         };
         if let Some(vec) = overflow.as_mut() {

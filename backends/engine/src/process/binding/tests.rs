@@ -4,7 +4,6 @@ use crate::executor::messages::{
 };
 use crate::executor::peers::{Liveness, accept, register};
 use crate::memory::pool::info::CacheSegment;
-use crate::process::generation;
 use std::thread::JoinHandle;
 
 use testkit::LONG;
@@ -335,81 +334,6 @@ fn a_sleep_releases_every_peer_s_segments() {
 }
 
 #[test]
-fn a_preparation_reports_what_peers_ranks_did_not_compare_once_the_shadow_pass_ended() {
-    const GENERATION: u64 = 3;
-    let entry = "operator `softmax` is new in generation 3".to_owned();
-    // A peer's preparation responds once it ended; what its ranks could not compare, the shadow
-    // batches that reached them included, it states when asked.
-    let response = {
-        let entry = entry.clone();
-        move |operation: &DataOperation| match operation {
-            DataOperation::Prepared {
-                generation: GENERATION,
-            } => OperatedReply::Changed(Vec::new()),
-            DataOperation::Uncompared => OperatedReply::Uncompared(vec![entry.clone()]),
-            other => panic!("the peer was sent {other:?}"),
-        }
-    };
-
-    let operated = over(
-        vec![
-            peer(1, vec![GroupId(0)], response.clone()),
-            peer(2, vec![GroupId(1)], response),
-        ],
-        |binding| {
-            // An update that replaced an operator: every peer's ranks are asked once the pass
-            // ended, and each entry is reported once.
-            let changed = ["softmax".to_owned()];
-            let uncompared =
-                generation::compare(&[], &[], binding, GENERATION, &changed, LONG, None).unwrap();
-            assert_eq!(uncompared, [entry.as_str()]);
-
-            // An update that replaced none compares nothing.
-            let none = generation::compare(&[], &[], binding, GENERATION, &[], LONG, None).unwrap();
-            assert!(none.is_empty());
-        },
-    );
-
-    // Each peer held the generation before any shadow batch, and was asked what its ranks did
-    // not compare only after the pass.
-    let prepared = DataOperation::Prepared {
-        generation: GENERATION,
-    };
-    let asked = vec![prepared.clone(), DataOperation::Uncompared, prepared];
-    assert_eq!(operated, [asked.clone(), asked]);
-}
-
-/// A function a peer's preparation found changed on its ranks is compared, though the scheduler
-/// node's own ranks changed none: the shadow pass runs, and what the peers could not compare is
-/// asked once it ended.
-#[test]
-fn a_function_a_peer_s_preparation_changed_is_compared() {
-    const GENERATION: u64 = 4;
-    let entry = "the changed functions in bucket decode: no paired step".to_owned();
-    let response = {
-        let entry = entry.clone();
-        move |operation: &DataOperation| match operation {
-            DataOperation::Prepared {
-                generation: GENERATION,
-            } => OperatedReply::Changed(vec!["gemm/bf16".to_owned()]),
-            DataOperation::Uncompared => OperatedReply::Uncompared(vec![entry.clone()]),
-            other => panic!("the peer was sent {other:?}"),
-        }
-    };
-
-    let operated = over(vec![peer(1, vec![GroupId(0)], response)], |binding| {
-        let uncompared =
-            generation::compare(&[], &[], binding, GENERATION, &[], LONG, None).unwrap();
-        assert_eq!(uncompared, [entry.as_str()]);
-    });
-
-    let prepared = DataOperation::Prepared {
-        generation: GENERATION,
-    };
-    assert_eq!(operated, [vec![prepared, DataOperation::Uncompared]]);
-}
-
-#[test]
 fn a_load_fits_both_the_quota_and_the_device() {
     let room = Room {
         quota: 100,
@@ -429,4 +353,69 @@ fn one_set_of_weights_has_one_identity_whatever_loads_it() {
     let first = identity_of(["a", "b"]);
     assert_eq!(first, identity_of(["a", "b"]));
     assert_ne!(first, identity_of(["a", "c"]));
+}
+
+/// Tail segments of a shared region that the serving predecessor withdrew during `ask_warm_room`
+/// are retained solely by the new epoch in `quota` and are truncated cleanly while segment 0,
+/// still-shared segments, and the new epoch's own segments remain intact.
+#[test]
+fn shared_tail_kept_in_quota_drops_only_withdrawn_shared_tail_segments() {
+    use storage::{Item, Quota, Reservation, Segment};
+
+    let seg = |epoch, ordinal| Segment { epoch, ordinal };
+    let res = |segment, epochs: Vec<u64>| Reservation {
+        item: Item::CacheSegment,
+        segment: Some(segment),
+        scope: None,
+        epochs,
+        bytes: 1024,
+    };
+    let quota_with = |reservations| Quota {
+        gpu: [0; 16],
+        deployment: Some("dep".into()),
+        total: 10_000,
+        limit: Some(9_000),
+        reservations,
+        host_link_bytes_per_second: None,
+        transfer_context: 0,
+        transfer_staging: 0,
+    };
+
+    // Grandparent epoch 0 + predecessor epoch 1 segments; epoch 1 withdrew segments 2 and 3.
+    let table = [
+        (seg(0, 0), 0, 64),
+        (seg(1, 1), 64, 64),
+        (seg(1, 2), 128, 64),
+        (seg(0, 3), 192, 64),
+    ];
+    let quota = quota_with(vec![
+        res(seg(0, 0), vec![1, 2]),
+        res(seg(1, 1), vec![1, 2]),
+        res(seg(1, 2), vec![2]),
+        res(seg(0, 3), vec![2]),
+    ]);
+    assert_eq!(segments::shared_tail_kept_in_quota(&table, &quota, 2), 2);
+
+    // Segment 0 is always preserved even if no other epoch retains it.
+    let only_epoch_2 = quota_with(vec![res(seg(0, 0), vec![2]), res(seg(1, 1), vec![2])]);
+    assert_eq!(
+        segments::shared_tail_kept_in_quota(&table[..2], &only_epoch_2, 2),
+        1
+    );
+
+    // A tail segment created by epoch 2 itself is never truncated as a withdrawn shared segment.
+    let with_own = [
+        (seg(1, 0), 0, 64),
+        (seg(1, 1), 64, 64),
+        (seg(2, 2), 128, 64),
+    ];
+    let quota_own = quota_with(vec![
+        res(seg(1, 0), vec![1, 2]),
+        res(seg(1, 1), vec![2]),
+        res(seg(2, 2), vec![2]),
+    ]);
+    assert_eq!(
+        segments::shared_tail_kept_in_quota(&with_own, &quota_own, 2),
+        3
+    );
 }

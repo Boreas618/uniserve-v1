@@ -326,8 +326,10 @@ impl Op for AllReduce {
     }
 }
 
-/// `x = all_reduce(x)` along `axis`, `residual = x + residual`, then
-/// `out = rms_norm(residual) · weight` (or `· (1 + weight)`).
+/// `residual = all_reduce(x) + residual` along `axis`, then `out = rms_norm(residual) · weight`
+/// (or `· (1 + weight)`). `x`, the partial sum, is consumed: a kernel may reduce it in place or
+/// leave it as it was, so its content after the call is no part of the result
+/// ([`Arg::Clobber`]).
 pub struct AllReduceAddRmsNorm;
 
 pub struct AllReduceAddRmsNormArgs<'a> {
@@ -347,7 +349,7 @@ impl Op for AllReduceAddRmsNorm {
     fn arguments<'a>(arguments: &'a mut AllReduceAddRmsNormArgs<'_>) -> Vec<Arg<'a>> {
         vec![
             Arg::from(arguments.axis),
-            Arg::Write(arguments.x),
+            Arg::Clobber(arguments.x),
             Arg::Write(arguments.residual),
             Arg::Read(arguments.weight),
             Arg::from(arguments.eps),
@@ -362,7 +364,7 @@ impl Op for AllReduceAddRmsNorm {
         let [axis, x, residual, weight, eps, centred, out] = listed(Self::NAME, arguments)?;
         Ok(AllReduceAddRmsNormArgs {
             axis: axis.integer()?,
-            x: x.write()?,
+            x: x.clobbered()?,
             residual: residual.write()?,
             weight: weight.read()?,
             eps: eps.float()?,

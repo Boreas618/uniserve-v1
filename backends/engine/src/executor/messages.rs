@@ -13,8 +13,8 @@
 //!   numbers every completion, block table and copy names. The peer responds once its ranks are
 //!   open, bound, spawned and warm ([`MainProcessResponse::Placed`]): where their units lie, the
 //!   segments they created, and what they serve.
-//! - **The jobs of a worker group** whose ranks are on several hosts: its batches and shadow
-//!   batches under the numbers the scheduler node gave them, the buffer pool's completions the
+//! - **The jobs of a worker group** whose ranks are on several hosts: its batches under the
+//!   numbers the scheduler node gave them, the buffer pool's completions the
 //!   ranks' device block tables are fed by, and the requests the ranks stamp. A request or a
 //!   completion of the buffer pool travels as the record of its own encoding
 //!   (`storage::runtime`), the one statement of its layout. Every response to a job states the
@@ -65,15 +65,6 @@ pub(crate) enum MainProcessRequest {
         /// the group runs the batch alone.
         pass: bool,
         /// The batch.
-        batch: Box<Batch>,
-    },
-    /// Submits a shadow batch: the paired forwards of the batch's generation
-    /// against the serving one, which a group's ranks run together as they run
-    /// its serving batches. Responds as [`Self::Submit`] is.
-    Shadow {
-        /// The shadow batch's number among the group's jobs, as for a batch.
-        sequence: u64,
-        /// The shadow batch.
         batch: Box<Batch>,
     },
     /// Maps a completion of the buffer pool, with the request it responds, into
@@ -137,15 +128,6 @@ impl MainProcessRequest {
         Self::Submit {
             sequence,
             pass,
-            batch: Box::new(batch),
-        }
-    }
-
-    /// Constructs a shadow-batch request of the shadow batch numbered
-    /// `sequence`.
-    pub(crate) fn shadow(sequence: u64, batch: Batch) -> Self {
-        Self::Shadow {
-            sequence,
             batch: Box::new(batch),
         }
     }
@@ -286,15 +268,6 @@ pub enum DataOperation {
     /// Reclaims evicted GPU module images and retired page-locked buffers on the peer and flushes
     /// deferred CUDA frees; invoked only while the scheduler node holds a quiescent batch boundary.
     Reclaim,
-    /// Responds once the process's own preparation of generation `generation` ended, with the
-    /// functions the generation changes on the process's ranks, which the scheduler node's shadow
-    /// pass compares, or the preparation's failure: no shadow batch of the generation reaches its
-    /// ranks before.
-    Prepared { generation: u64 },
-    /// Responds to the operators the process's ranks have no comparison for in the generation update
-    /// in flight, each with the reason: those their preparation added and those the shadow
-    /// batches that reached them could not compare. Asked once the shadow pass ended.
-    Uncompared,
     /// Responds what a generation update that replaces `operators` asks of every rank's device
     /// of the peer (`crate::process::binding::UpdateRoom`), its runners measured under
     /// `options`, the generation's graph options where they differ from the serving ones.
@@ -435,10 +408,6 @@ pub(crate) enum OperatedReply {
     WeightsUpdated(Vec<WeightsUpdated>),
     /// Per-rank served weight load order (`ServingOrder`).
     ServingOrder(Vec<(u8, bool, Vec<String>)>),
-    /// Operators left uncompared by a generation shadow pass (`Uncompared`).
-    Uncompared(Vec<String>),
-    /// The functions a prepared generation changes on the peer's ranks (`Prepared`).
-    Changed(Vec<String>),
     /// Reports from a [`RankOperation`] (`DataOperation::Rank`).
     Rank(RankReports),
 }
@@ -459,8 +428,6 @@ impl OperatedReply {
             Self::LoweredLimits(_) => "lowered_limits",
             Self::WeightsUpdated(_) => "weights_updated",
             Self::ServingOrder(_) => "serving_order",
-            Self::Uncompared(_) => "uncompared",
-            Self::Changed(_) => "changed",
             Self::Rank(_) => "rank",
         }
     }
@@ -522,8 +489,8 @@ pub(crate) enum MainProcessResponse {
         /// What the peer's ranks serve, per worker group they are ranks of.
         capacities: Vec<(GroupId, Capacity)>,
     },
-    /// Responds to a job of a worker group: a batch, a shadow batch, a
-    /// completion mapped, requests stamped.
+    /// Responds to a job of a worker group: a batch, a completion mapped,
+    /// requests stamped.
     Result {
         /// A batch's output; empty for every other job.
         result: BatchOutput,
@@ -907,8 +874,6 @@ mod link_tests {
             DataOperation::ReserveServing,
             DataOperation::CommitExperts { order },
             DataOperation::ServingOrder,
-            DataOperation::Prepared { generation: 4 },
-            DataOperation::Uncompared,
             DataOperation::Rank(RankOperation::LoadAdapter {
                 slot: 1,
                 path: "/adapters/a".into(),
@@ -949,7 +914,6 @@ mod link_tests {
             MainProcessRequest::session(&open, &opened),
             MainProcessRequest::submit(12, false, group_batch()),
             MainProcessRequest::submit(13, true, group_batch()),
-            MainProcessRequest::shadow(14, group_batch()),
             MainProcessRequest::map(
                 GroupId(2),
                 3,
@@ -1023,9 +987,6 @@ mod link_tests {
             },
             MainProcessResponse::Operated {
                 reply: OperatedReply::Count(Some(4)),
-            },
-            MainProcessResponse::Operated {
-                reply: OperatedReply::Uncompared(vec!["softmax".to_owned()]),
             },
             MainProcessResponse::Operated {
                 reply: OperatedReply::Rank(RankReports::None),

@@ -560,6 +560,17 @@ mod tests {
             ("worker_config.compare_timeout", |config: &mut Config| {
                 config.worker_config.compare_timeout = std::time::Duration::from_secs(60)
             }),
+            (
+                "worker_config.shadow.strict_tolerance",
+                |config: &mut Config| config.worker_config.shadow.strict_tolerance = 0.01,
+            ),
+            ("worker_config.shadow.js_max", |config: &mut Config| {
+                config.worker_config.shadow.js_max = 0.004
+            }),
+            (
+                "worker_config.shadow.operator_tolerance",
+                |config: &mut Config| config.worker_config.shadow.operator_tolerance = 0.03,
+            ),
             ("worker_config.report_period", |config: &mut Config| {
                 config.worker_config.report_period = std::time::Duration::from_millis(250)
             }),

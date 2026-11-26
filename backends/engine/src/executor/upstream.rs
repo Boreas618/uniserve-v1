@@ -42,8 +42,6 @@ enum ReplyKind {
     LoweredLimits,
     WeightsUpdated,
     ServingOrder,
-    Uncompared,
-    Changed,
     Rank,
 }
 
@@ -68,11 +66,9 @@ impl ReplyKind {
             | DataOperation::ReserveServing
             | DataOperation::LoadModules { .. }
             | DataOperation::Reclaim => Self::Unit,
-            DataOperation::Prepared { .. } => Self::Changed,
             DataOperation::AwaitModules { .. } => Self::Bool,
             DataOperation::CommitExperts { .. } => Self::WeightsUpdated,
             DataOperation::ServingOrder => Self::ServingOrder,
-            DataOperation::Uncompared => Self::Uncompared,
             DataOperation::Rank(_) => Self::Rank,
         }
     }
@@ -117,12 +113,6 @@ impl ReplyKind {
             Self::ServingOrder => service::msgpack::decode(bytes)
                 .map(OperatedReply::ServingOrder)
                 .map_err(decode_err),
-            Self::Uncompared => service::msgpack::decode(bytes)
-                .map(OperatedReply::Uncompared)
-                .map_err(decode_err),
-            Self::Changed => service::msgpack::decode(bytes)
-                .map(OperatedReply::Changed)
-                .map_err(decode_err),
             Self::Rank => service::msgpack::decode(bytes)
                 .map(OperatedReply::Rank)
                 .map_err(decode_err),
@@ -156,14 +146,12 @@ impl Upstream {
     /// ranks, running each data plane's operation with `operate`; a close of the connection
     /// marks `liveness` lost, and the scheduler node's orderly close marks it closed.
     ///
-    /// Five threads: the link, which owns the connection and hands every job to the ranks in
+    /// Four threads: the link, which owns the connection and hands every job to the ranks in
     /// the order it arrived; the responder, which waits for each job in that order (each worker
     /// takes its jobs in that order) and gives its response to the link, with the group's ended
     /// sequence as this process knows it then; the readiness responder, which waits in the same
     /// way for each question whether a generation's buckets are ready
-    /// ([`MainProcessRequest::Ready`]), which no job's response waits behind; the shadow
-    /// responder, which waits so for each shadow batch ([`MainProcessRequest::Shadow`]), whose
-    /// paired forward the ranks' shadow threads compute beside the jobs after it; and the
+    /// ([`MainProcessRequest::Ready`]), which no job's response waits behind; and the
     /// operations thread, which runs the data plane's operations one at a time in the order
     /// they arrived.
     ///
@@ -179,7 +167,6 @@ impl Upstream {
         let (responses, responded) = crossbeam_channel::unbounded::<FromPeer>();
         let (waiting, awaited) = crossbeam_channel::unbounded::<Awaited>();
         let (readying, readiness) = crossbeam_channel::unbounded::<Awaited>();
-        let (shadowing, shadowed) = crossbeam_channel::unbounded::<Awaited>();
         let (operations, operating) = crossbeam_channel::unbounded::<(u64, DataOperation)>();
         let closing = Arc::new(AtomicBool::new(false));
         let wake = channel.wake();
@@ -193,12 +180,6 @@ impl Upstream {
         let readiness = respond(
             "peer-readiness",
             readiness,
-            (responses.clone(), wake.clone()),
-            Arc::clone(&route),
-        )?;
-        let shadows = respond(
-            "peer-shadows",
-            shadowed,
             (responses.clone(), wake.clone()),
             Arc::clone(&route),
         )?;
@@ -236,7 +217,7 @@ impl Upstream {
                     upstream_link(
                         channel,
                         route.as_ref(),
-                        (&waiting, &readying, &shadowing, &operations),
+                        (&waiting, &readying, &operations),
                         &responded,
                         &liveness,
                         &closing,
@@ -249,7 +230,7 @@ impl Upstream {
             closing,
             wake,
             link: Mutex::new(Some(link)),
-            threads: Mutex::new(vec![responder, readiness, shadows, operator]),
+            threads: Mutex::new(vec![responder, readiness, operator]),
             held: Mutex::new(None),
         })
     }
@@ -344,12 +325,7 @@ fn respond(
 fn upstream_link(
     mut channel: Connection,
     route: &Route,
-    (waiting, readying, shadowing, operations): (
-        &Sender<Awaited>,
-        &Sender<Awaited>,
-        &Sender<Awaited>,
-        &Sender<Operation>,
-    ),
+    (waiting, readying, operations): (&Sender<Awaited>, &Sender<Awaited>, &Sender<Operation>),
     responded: &Receiver<FromPeer>,
     liveness: &Liveness,
     closing: &AtomicBool,
@@ -387,22 +363,7 @@ fn upstream_link(
                     sequence,
                     pass,
                     batch,
-                } => (Some(batch.group), route.run(sequence, *batch, pass, false)),
-                MainProcessRequest::Shadow { sequence, batch } => {
-                    // Its response waits for its paired forward, which the shadow thread
-                    // computes beside the jobs after it: never in the jobs' order.
-                    let group = batch.group;
-                    match route.run(sequence, *batch, false, true) {
-                        Ok(submission) => {
-                            if shadowing.send((id, Some(group), submission)).is_err() {
-                                failed = Some("the peer's shadow responder ended".into());
-                                break;
-                            }
-                            continue;
-                        }
-                        Err(error) => (Some(group), Err(error)),
-                    }
-                }
+                } => (Some(batch.group), route.run(sequence, *batch, pass)),
                 MainProcessRequest::Map {
                     group,
                     slot,

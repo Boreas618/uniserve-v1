@@ -154,6 +154,12 @@ pub(super) fn rebind_slot(
         .map_err(|fault| fault.to_string())
 }
 
+/// Whether `one` and `other` are the same view: of the same storage, with the same layout and
+/// element type.
+fn same_view(one: &Tensor, other: &Tensor) -> bool {
+    one.same_storage(other) && one.layout() == other.layout() && one.dtype() == other.dtype()
+}
+
 /// Takes a [`Slot`] payload out of `handles`.
 pub(super) fn take_slot(
     handles: &mut Handles<ObjectEntry>,
@@ -1321,18 +1327,18 @@ impl TensorHost {
         let mut listed = Vec::with_capacity(arguments.len());
         for argument in arguments {
             listed.push(match argument {
-                Argument::Read(handle) | Argument::Write(handle) => {
+                Argument::Read(handle) | Argument::Write(handle) | Argument::Clobber(handle) => {
                     let slot = slot_ref(caller, *handle)
                         .cloned()
                         .ok_or_else(|| format!("no tensor is named {handle}"))?;
-                    let written = matches!(argument, Argument::Write(_));
+                    let written = !matches!(argument, Argument::Read(_));
                     let access = if written { Access::Write } else { Access::Read };
                     let there = lend_slot(callee, slot, access);
                     lent.push((*handle, there, written));
-                    if written {
-                        Argument::Write(there)
-                    } else {
-                        Argument::Read(there)
+                    match argument {
+                        Argument::Write(_) => Argument::Write(there),
+                        Argument::Clobber(_) => Argument::Clobber(there),
+                        _ => Argument::Read(there),
                     }
                 }
                 other => other.clone(),
@@ -1351,7 +1357,21 @@ impl TensorHost {
     ) -> Result<(), String> {
         for (handle, there, written) in lent {
             let slot = take_slot(callee, there).ok();
-            if written && let Some(slot) = slot {
+            // A tensor the reference wrote in place is still the one the caller lent: the
+            // caller's handle keeps naming its own object, whose identity the step's contexts are
+            // lent under (a present half, `TensorHost::pages`), so the forward's later calls
+            // find their contexts. Only a tensor the reference bound anew is bound back.
+            let rebound = match (&slot, slot_ref(caller, handle)) {
+                (Some(Slot::Bound(returned)), Some(Slot::Bound(held))) => {
+                    !same_view(returned, held)
+                }
+                (Some(_), _) => true,
+                (None, _) => false,
+            };
+            if written
+                && rebound
+                && let Some(slot) = slot
+            {
                 rebind_slot(caller, handle, slot)?;
             }
         }
@@ -1398,7 +1418,7 @@ mod tests {
     use registry::Handles;
     use tensor::{DType, Device, Tensor};
 
-    use super::{Files, Read, TensorHost, code};
+    use super::{Files, Read, Slot, TensorHost, code, lend_slot, rebind_slot};
 
     const ROW_MAJOR: evoserve::checkpoint::Layout = evoserve::checkpoint::Layout::ROW_MAJOR;
 
@@ -1439,6 +1459,53 @@ mod tests {
             ROW_MAJOR,
         );
         assert!(refused.is_err());
+    }
+
+    /// A tensor lent to another instance for a reference call and written there in place is
+    /// still the caller's object once the call returns, so the identity the step's contexts are
+    /// lent under (a present half) names it for the forward's later calls; one the reference
+    /// bound anew is bound back to the caller's handle.
+    #[test]
+    fn a_reference_call_keeps_the_identity_of_a_tensor_it_wrote_in_place() {
+        use evoserve::abi::Argument;
+        use evoserve_core::Access;
+
+        let mut host =
+            TensorHost::reopened(Files::at(PathBuf::from("/nonexistent")), Read::default());
+        let (mut caller, mut callee) = (Handles::new(), Handles::new());
+        // A tensor the reference writes in place, as a step's present half is.
+        let in_place = Tensor::zeros((0,), DType::U8, &Device::Cpu).unwrap();
+        let written = lend_slot(&mut caller, Slot::Bound(in_place), Access::Write);
+        let output = lend_slot(
+            &mut caller,
+            Slot::Bound(Tensor::zeros((2, 3), DType::BF16, &Device::Cpu).unwrap()),
+            Access::Write,
+        );
+        let identity = |handles: &Handles<_>, handle| registry::koid(handles, handle).unwrap();
+        let (kept, replaced) = (identity(&caller, written), identity(&caller, output));
+
+        let arguments = [Argument::Write(written), Argument::Write(output)];
+        let (listed, lent) = host
+            .bridge_arguments(&arguments, &caller, &mut callee)
+            .unwrap();
+        // The reference binds a tensor of its own at the second handle.
+        let Argument::Write(there) = listed[1] else {
+            panic!("a written tensor is bridged written");
+        };
+        let fresh = Tensor::zeros((2, 3), DType::BF16, &Device::Cpu).unwrap();
+        rebind_slot(&mut callee, there, Slot::Bound(fresh.clone())).unwrap();
+        host.return_bridged(
+            lent,
+            Ok(Vec::new()),
+            "paged_attention",
+            &mut caller,
+            &mut callee,
+        )
+        .unwrap();
+
+        assert_eq!(identity(&caller, written), kept);
+        assert_ne!(identity(&caller, output), replaced);
+        assert!(host.tensor(&caller, output).unwrap().same_storage(&fresh));
     }
 
     /// A weight read in another floating type than the checkpoint stores loads converted through

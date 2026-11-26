@@ -3,8 +3,9 @@
 //! Runs `evoserve-builtins` (including the built-in `trial` controller) layered under any
 //! deployment-supplied package through the single wasm32 [`registry::Registry`]. The daemon
 //! drives controllers over [`proto::request::wire::TuneControllers`], and the engine also
-//! invokes `ControllerHost` directly after paired forwards during preparation so both phases of
-//! an update are judged by the same `Controller` package interface.
+//! invokes `ControllerHost` directly once the resident shadow sandbox passed a generation's
+//! probe steps during preparation, so both phases of an update are judged by the same
+//! `Controller` package interface.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -82,8 +83,8 @@ pub(crate) struct ControllerContext {
     /// The call's instant on the base's clock (nanoseconds since the UNIX epoch), at which the
     /// controllers called periodically are due ([`Asked::Due`]).
     pub(crate) now_ns: u64,
-    /// The readings the call lends of the preparation it judges (the paired forwards'
-    /// `comparison.max_relative_diff`): a controller reading one of these names reads it whatever
+    /// The readings the call lends of the preparation it judges (the shadow sandbox's metrics,
+    /// `comparison.*`): a controller reading one of these names reads it whatever
     /// window it asks, and every other name of the deployment's series (`crate::stats::store`),
     /// a trial's readings among them, over the window it asks.
     pub(crate) series: BTreeMap<String, SeriesReadings>,
@@ -499,33 +500,30 @@ mod tests {
             .collect()
     }
 
+    /// The built-in `trial` controller leaves a preparation to the shadow sandbox, which judged
+    /// it before the controllers are asked, whatever the comparison's readings, and judges a
+    /// trial by its thresholds.
     #[test]
-    fn wasm_trial_controller_judges_preparing_and_trial_phases() {
+    fn the_wasm_trial_controller_leaves_a_preparation_to_the_shadow_sandbox() {
         let builtins = registry::tree_builtins().expect("build builtins wasm");
         let mut host = ControllerHost::open(builtins, None).expect("open controller host");
         let kept = sample_options(&[("trial.side", "kept")]);
         let target = sample_options(&[]);
 
-        // Preparing phase: within the default tolerance passes, above it returns kept.
         let diff = "comparison.max_relative_diff";
-        let pass = host.tune(
-            &target,
-            judging(
-                &kept,
-                TrialPhase::Preparing,
-                1_000_000_000,
-                &[(diff, 0.004)],
-            ),
-            Asked::Every,
-        );
-        assert_eq!(pass.keeping(&kept), None);
-
-        let abandon = host.tune(
-            &target,
-            judging(&kept, TrialPhase::Preparing, 1_000_000_000, &[(diff, 0.05)]),
-            Asked::Every,
-        );
-        assert_eq!(abandon.keeping(&kept), Some("trial"));
+        for reading in [0.004, 0.05, f64::NAN] {
+            let preparing = host.tune(
+                &target,
+                judging(
+                    &kept,
+                    TrialPhase::Preparing,
+                    1_000_000_000,
+                    &[(diff, reading)],
+                ),
+                Asked::Every,
+            );
+            assert_eq!(preparing.keeping(&kept), None);
+        }
 
         // Trial phase: the default thresholds state no bound, so the trial goes on.
         let trial = judging(&kept, TrialPhase::Trial, 2_000_000_000, &[]);
@@ -552,9 +550,9 @@ mod tests {
     }
 
     /// A controller whose call traps answers nothing and keeps no other from answering: the
-    /// built-in `trial` still abandons a preparation whose comparison is beyond its tolerance
-    /// after the deployment's `stepping`, asked before it, trapped; and the deployment's instance
-    /// is loaded again, so `stepping` answers the next call.
+    /// built-in `trial` still answers after the deployment's `stepping`, asked before it,
+    /// trapped; and the deployment's instance is loaded again, so `stepping` answers the next
+    /// call.
     #[test]
     fn a_controller_that_traps_leaves_the_others_answering() {
         let builtins = registry::tree_builtins().expect("build builtins wasm");
@@ -573,7 +571,7 @@ mod tests {
         let trapping = sample_options(&[("registry_deployment.traps", "yes")]);
         let judged = host.tune(&trapping, beyond(2_000_000_000), Asked::Every);
         assert!(!asked(&judged).contains(&"stepping"), "{judged:?}");
-        assert_eq!(judged.keeping(&kept), Some("trial"));
+        assert!(asked(&judged).contains(&"trial"), "{judged:?}");
 
         let target = sample_options(&[]);
         let judged = host.tune(&target, beyond(3_000_000_000), Asked::Every);
@@ -587,7 +585,7 @@ mod tests {
             }),
             "{judged:?}"
         );
-        assert_eq!(judged.keeping(&kept), Some("trial"));
+        assert!(asked(&judged).contains(&"trial"), "{judged:?}");
     }
 
     /// A controller called periodically is asked once its period has elapsed and not before:

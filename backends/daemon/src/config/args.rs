@@ -238,21 +238,37 @@ mod tests {
         }
     }
 
-    /// A trial's thresholds and the comparison tolerance are the `trial` controller's parameters,
-    /// which a deployment states by registering it in its `main`: a package that states them as
-    /// options is refused, naming the option, rather than served without them.
+    /// A trial's thresholds are the `trial` controller's parameters, which a deployment states by
+    /// registering it in its `main`: a package that states them as options is refused, naming
+    /// the option, rather than served without them.
     #[test]
     fn trial_thresholds_stated_as_options_are_refused() {
+        let text = "[update_config.rollback]\nfailure_rate = 0.1\n";
+        let error = parse(&package(text)).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("rollback"),
+            "{text}: {error:#}"
+        );
+    }
+
+    /// The shadow sandbox's bounds are finite numbers zero or more, the strict bound within the
+    /// ceiling: a package that states otherwise is refused, naming the bound.
+    #[test]
+    fn shadow_bounds_that_bound_nothing_are_refused() {
         for (text, named) in [
-            ("[update_config.rollback]\nfailure_rate = 0.1\n", "rollback"),
+            ("[worker_config.shadow]\njs_max = -0.1\n", "js_max"),
+            ("[worker_config.shadow]\nl1_mean = nan\n", "l1_mean"),
             (
-                "[worker_config]\ncompare_tolerance = 0.01\n",
-                "compare_tolerance",
+                "[worker_config.shadow]\nstrict_tolerance = 0.3\nlogit_ceiling = 0.2\n",
+                "strict_tolerance",
             ),
         ] {
             let error = parse(&package(text)).unwrap_err();
             assert!(format!("{error:#}").contains(named), "{text}: {error:#}");
         }
+        let (config, _) = parse(&package("[worker_config.shadow]\nlogit_ceiling = 0.3\n")).unwrap();
+        assert_eq!(config.worker_config.shadow.logit_ceiling, 0.3);
+        assert_eq!(config.worker_config.shadow.strict_tolerance, 1.6e-2);
     }
 
     /// The stated paths are what the file named, tables and options alike, and nothing it left

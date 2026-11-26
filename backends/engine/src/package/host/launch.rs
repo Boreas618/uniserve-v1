@@ -806,7 +806,7 @@ impl TensorHost {
     /// by; with the positions one page of the context holds and the step's span
     /// ([`TokenBatch::span`]).
     ///
-    /// While a paired forward compares a generation's kernels, the states of every page the
+    /// While a diagnostic forward compares a generation's kernels, the states of every page the
     /// kernel may write are kept first, so the comparison can put them back.
     fn context_field(
         &mut self,
@@ -851,7 +851,7 @@ impl TensorHost {
             arena,
         ];
 
-        // While a paired forward compares a generation's kernels, the states of every page the
+        // While a diagnostic forward compares a generation's kernels, the states of every page the
         // kernel may write (each request's page, its checkpoint's, and in a verification the
         // page after each token) are kept first, on the device from the lent columns, so the
         // comparison puts them back before the other side runs.
@@ -910,7 +910,7 @@ impl TensorHost {
     /// span.
     ///
     /// The field is the one the model declared under `name`, whichever its place among the
-    /// context's fields. While a paired forward compares a generation's kernels, the rows of a
+    /// context's fields. While a diagnostic forward compares a generation's kernels, the rows of a
     /// contiguous field the step's tokens may write are kept first, so the comparison can put
     /// them back.
     fn context_pages(
@@ -955,7 +955,7 @@ impl TensorHost {
             lend_slot(handles, Slot::Bound(tensor), access)
         });
         // A field kept once every several positions is written by the model's own kernels at
-        // rows it computes from the tables; a paired forward keeps the rows its tokens' slots
+        // rows it computes from the tables; a diagnostic forward keeps the rows its tokens' slots
         // address first.
         if ratio > 1
             && let Some(keys) = koid(handles, lent[0])
@@ -1320,7 +1320,7 @@ impl TensorHost {
         // skips collective launches) still binds every written tensor before subsequent kernels
         // read it.
         for argument in arguments {
-            if let Argument::Write(handle) = argument {
+            if let Argument::Write(handle) | Argument::Clobber(handle) = argument {
                 self.storage(handles, *handle)?;
             }
         }
@@ -1429,12 +1429,17 @@ impl TensorHost {
     pub(crate) fn lend_compare(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
-        written: &[u32],
+        (written, clobbered): (&[u32], &[u32]),
     ) -> Result<(), String> {
         let (comparison, stream) = ops::comparison::current()
-            .ok_or_else(|| "a call is compared outside a paired forward".to_owned())?;
+            .ok_or_else(|| "a call is compared outside a diagnostic forward".to_owned())?;
         self.saved_planes.clear();
         let written = &self.outputs(handles, written);
+        // A clobbered tensor is lent and restored as every written one, and compared as none.
+        let results: Vec<bool> = written
+            .iter()
+            .map(|handle| !clobbered.contains(handle))
+            .collect();
         let mut operands = Vec::with_capacity(written.len());
         let mut to_bind: Vec<(usize, u32, Tensor)> = Vec::new();
 
@@ -1465,7 +1470,7 @@ impl TensorHost {
         }
 
         let outputs = ops::comparison::lock(&comparison)
-            .lend(&operands, &stream)
+            .lend(&operands, &results, &stream)
             .map_err(|error| error.to_string())?;
 
         for (index, handle, tensor) in to_bind {
@@ -1535,13 +1540,14 @@ impl TensorHost {
 
     /// The call at `key` whose candidate failed with `reason` (its lend, launch or restore): its
     /// reference runs over the real tensors `written`, which the forward goes on with, and the
-    /// failure is recorded as the paired forward's refusal (`ops::comparison::Comparison::refuse`),
-    /// so the forward ends on every rank with the same launches and the update is refused at its
-    /// end rather than by a forward one rank abandoned before a collective the others entered.
+    /// failure is recorded as the diagnostic forward's refusal
+    /// (`ops::comparison::Comparison::refuse`), so the forward ends on every rank with the same
+    /// launches and the update is refused at its end rather than by a forward one rank abandoned
+    /// before a collective the others entered.
     ///
     /// # Errors
     ///
-    /// Outside a paired forward, or when no replaced reference covers `key` or it fails: the
+    /// Outside a diagnostic forward, or when no replaced reference covers `key` or it fails: the
     /// reference is what the forward goes on with.
     pub(crate) fn refuse_call(
         &mut self,
@@ -1551,7 +1557,7 @@ impl TensorHost {
         reason: &str,
     ) -> Result<(), String> {
         let (comparison, _) = ops::comparison::current()
-            .ok_or_else(|| "a call is compared outside a paired forward".to_owned())?;
+            .ok_or_else(|| "a call is compared outside a diagnostic forward".to_owned())?;
         self.saved_planes.clear();
 
         if self.launch_replaced(handles, key, arguments)?.is_none() {
@@ -1582,7 +1588,7 @@ impl TensorHost {
         written: &[u32],
     ) -> Result<DeferredCompare, String> {
         let (comparison, stream) = ops::comparison::current()
-            .ok_or_else(|| "a call is compared outside a paired forward".to_owned())?;
+            .ok_or_else(|| "a call is compared outside a diagnostic forward".to_owned())?;
         let written = &self.outputs(handles, written);
 
         let Some(reference) = self.launch_replaced(handles, key, arguments)? else {
@@ -1618,7 +1624,7 @@ impl TensorHost {
         (candidate, reference): (Result<(), String>, Result<(), String>),
     ) -> Result<Option<DeferredCompare>, String> {
         let (comparison, stream) = ops::comparison::current()
-            .ok_or_else(|| "a call is compared outside a paired forward".to_owned())?;
+            .ok_or_else(|| "a call is compared outside a diagnostic forward".to_owned())?;
         reference?;
         if let Err(reason) = candidate {
             self.saved_planes.clear();
@@ -2184,8 +2190,12 @@ impl OperatorBackend for TensorOperators {
         lock(&self.0).compares(key)
     }
 
-    fn lend(&mut self, handles: &mut Handles<ObjectEntry>, written: &[u32]) -> Result<(), String> {
-        lock(&self.0).lend_compare(handles, written)
+    fn lend(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        (written, clobbered): (&[u32], &[u32]),
+    ) -> Result<(), String> {
+        lock(&self.0).lend_compare(handles, (written, clobbered))
     }
 
     fn restore(

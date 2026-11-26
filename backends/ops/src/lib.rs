@@ -66,7 +66,7 @@ pub use backend::{
     retained,
 };
 pub use base::{Allocator, Error, Profiler, Result, Tolerance};
-pub use comparison::Comparison;
+pub use comparison::{Compared, Comparison};
 pub use context::{
     Context, ContextGuard, Generation, Group, Member, StepBarrier, clone_templates, has_build,
     retarget, set_build, set_sources,

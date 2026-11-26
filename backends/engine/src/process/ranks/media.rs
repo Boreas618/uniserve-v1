@@ -146,7 +146,6 @@ impl ModelRunner {
             page_size: 1,
             max_kv_len: self.engine_config().model.max_model_len,
             candidates: 0,
-            scratch_pages: 0,
         })
     }
 
@@ -239,7 +238,6 @@ fn capacity_records(largest: &[Media], capacities: &[u32]) -> Result<Vec<Arc<Med
 pub(crate) fn media_peaks(measured: crate::runner::media::Measured) -> super::memory::Peaks {
     super::memory::Peaks {
         graph: measured.peak.saturating_add(measured.state),
-        shadow: 0,
         inputs: measured.inputs,
         buffers: measured.buffers,
         state: measured.state,

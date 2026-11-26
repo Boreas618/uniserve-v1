@@ -1296,6 +1296,41 @@ fn the_next_update_grows_the_serving_epoch_into_what_a_dropped_epochs_release_fr
     assert_eq!(names(&deployment.engines.received(PREVIOUS))[0], "grow");
 }
 
+#[test]
+fn a_generation_fault_and_exit_during_trial_settles_rollback_without_wedging() {
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = deployment.generation(1, 1, LONG);
+    deployment.updater.apply(update).unwrap();
+    // `deployment.run()` drives Prepare -> Switch -> Trial automatically.
+    deployment.run();
+    assert_eq!(deployment.status()["phase"], "trial");
+
+    // Engine crashes with a fatal CUDA fault during Trial and then exits.
+    deployment.engines.report(
+        PREVIOUS,
+        proto::process::Report {
+            kind: Some(proto::process::report::Kind::Fault(proto::process::Fault {
+                kind: proto::process::FaultKind::Device as i32,
+                reason: "CUDA_ERROR_ILLEGAL_INSTRUCTION".to_owned(),
+                device: Some(0),
+            })),
+        },
+    );
+    deployment.updater.advance();
+    // Engine process exit settles rollback cleanly instead of wedging in Stage::Switching.
+    deployment
+        .engines
+        .exit(HOST, PREVIOUS, "signal: 15 (SIGTERM)");
+    deployment.updater.advance();
+
+    assert_eq!(deployment.updater.in_flight(), None);
+    let phase = deployment.status()["phase"].as_str().unwrap().to_owned();
+    assert!(
+        phase == "rolled_back" || phase == "abandoned" || phase == "failed",
+        "unexpected phase after trial crash + exit: {phase}"
+    );
+}
+
 mod epoch;
 
 /// The launch generation the leader starts a recovered replica's engine at.

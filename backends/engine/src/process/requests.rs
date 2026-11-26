@@ -769,7 +769,6 @@ mod tests {
             schedulers: vec![SchedulerThread {
                 inbox,
                 outputs,
-                shadow: Arc::default(),
                 thread: std::thread::spawn(|| {}),
             }],
             graphs: shapes::Bounds::of(Vec::new(), ceilings, limits.clone(), scheduling).scheduling,
@@ -794,7 +793,6 @@ mod tests {
             head: None,
             remotes: Vec::new(),
             upstream: None,
-            prepared: None,
             peer_modules: None,
             liveness: None,
             counters: Arc::new(Mutex::new(None)),

@@ -495,12 +495,26 @@ message Tune {
   // The recurrent state's checkpoints are the allocator's, not a step value.
   reserved 27;
   reserved "state_interval";
-  // The comparison tolerance is the trial controller's own parameter (`packages/controllers/trial`).
+  // Retired; the shadow sandbox's bounds are `shadow`.
   reserved 28;
   reserved "compare_tolerance";
   // The acceptance rule is read by the model when it opens (`GraphOptions`), not per step.
   reserved 29;
   reserved "synthetic_conditional_rates";
+  // The bounds the resident shadow sandbox judges a kernel generation by
+  // (`worker_config.shadow`); unset is the deployment's default.
+  optional ShadowBounds shadow = 30;
+}
+
+// The resident shadow sandbox's bounds (`proto::config::ShadowBounds`).
+message ShadowBounds {
+  double strict_tolerance = 1;
+  double logit_ceiling = 2;
+  double js_max = 3;
+  double l1_mean = 4;
+  double top1_dlogp_p95 = 5;
+  double near_tie = 6;
+  double operator_tolerance = 7;
 }
 
 // Replace the serving generation's packages, the built-in packages and the deployment's, with
