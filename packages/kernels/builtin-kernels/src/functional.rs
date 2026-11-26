@@ -1038,6 +1038,49 @@ impl Kernel<Sinusoidal> for BuiltinSinusoidal {
 }
 
 struct BuiltinEulerStep;
+/// Refuses operands `euler_step`'s program cannot read as it reads them: it indexes the sample,
+/// the velocity and the levels as flat row-major arrays, so each must be contiguous, the sample
+/// and the velocity of one shape, and the levels the `[2]` FP32 `(sigma, sigma_next)`. Each
+/// operand is its `(shape, strides)`, the levels with their element type.
+fn euler_operands(
+    (sample, sample_strides): (&[usize], &[usize]),
+    (velocity, velocity_strides): (&[usize], &[usize]),
+    (levels, levels_strides, levels_dtype): (&[usize], &[usize], DType),
+) -> Result<()> {
+    if velocity != sample || levels != [2] || levels_dtype != DType::F32 {
+        return Err(Error::new(format!(
+            "euler_step reads a sample and a velocity of one shape and [2] F32 levels, got \
+             {sample:?}, {velocity:?} and {levels:?} {levels_dtype:?}"
+        )));
+    }
+
+    // A view's elements lie at its strides; the program reads them at their row-major positions.
+    // An axis of one element is stepped through by no stride, whatever it states.
+    let contiguous = |shape: &[usize], strides: &[usize]| {
+        let mut step = 1;
+        for (&extent, &stride) in shape.iter().zip(strides).rev() {
+            if extent != 1 && stride != step {
+                return false;
+            }
+            step *= extent;
+        }
+        shape.len() == strides.len()
+    };
+    for (name, shape, strides) in [
+        ("sample", sample, sample_strides),
+        ("velocity", velocity, velocity_strides),
+        ("levels", levels, levels_strides),
+    ] {
+        if !contiguous(shape, strides) {
+            return Err(Error::new(format!(
+                "euler_step reads its {name} as a contiguous array, and it is a view of \
+                 {shape:?} at strides {strides:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Kernel<EulerStep> for BuiltinEulerStep {
     fn launch(&self, a: EulerStepArgs<'_>) -> Result<()> {
         // The flow-matching Euler step:
@@ -1045,15 +1088,11 @@ impl Kernel<EulerStep> for BuiltinEulerStep {
         // read from `sigmas` on the device.
         const BLOCK: usize = 1024;
         let shape = a.sample.shape();
-        if a.velocity.shape() != shape || a.sigmas.dtype() != DType::F32 || a.sigmas.len() != 2 {
-            return Err(Error::new(format!(
-                "euler_step reads a sample and a velocity of one shape and [2] F32 levels, got \
-                 {shape:?}, {:?} and {:?} {:?}",
-                a.velocity.shape(),
-                a.sigmas.shape(),
-                a.sigmas.dtype()
-            )));
-        }
+        euler_operands(
+            (&shape, &a.sample.strides()),
+            (&a.velocity.shape(), &a.velocity.strides()),
+            (&a.sigmas.shape(), &a.sigmas.strides(), a.sigmas.dtype()),
+        )?;
         let mut out = Tensor::temporary(&shape, a.sample.dtype());
         let count = numel(&shape);
         if count > 0 {
@@ -2722,7 +2761,7 @@ pub(crate) fn register() {
 
 #[cfg(test)]
 mod tests {
-    use super::grid_positions;
+    use super::*;
 
     /// Each axis's coordinates are its cells' centres normalized to `[-1, 1)` and scaled, in the
     /// grid's raster order: the time of every cell of a frame, then the row, then the column.
@@ -2734,5 +2773,34 @@ mod tests {
         assert_eq!(time, [-1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0]);
         assert_eq!(row, [0.0; 8]);
         assert_eq!(column, [-1.5, -0.5, 0.5, 1.5, -1.5, -0.5, 0.5, 1.5]);
+    }
+
+    /// `euler_step` reads contiguous operands of one shape and `[2]` FP32 levels, an axis of one
+    /// element at any stride; a strided or transposed view, a velocity of another shape and
+    /// levels of another type or extent are refused, naming what is wrong.
+    #[test]
+    fn the_euler_step_refuses_operands_it_would_misread() {
+        let levels = (&[2][..], &[1][..], DType::F32);
+        let refused = |sample: (&[usize], &[usize]), velocity: (&[usize], &[usize])| {
+            euler_operands(sample, velocity, levels)
+                .unwrap_err()
+                .to_string()
+        };
+
+        let rows = (&[4, 8][..], &[8, 1][..]);
+        assert!(euler_operands(rows, rows, levels).is_ok());
+        let unit_axis = (&[1, 8][..], &[96, 1][..]);
+        assert!(euler_operands(unit_axis, unit_axis, levels).is_ok());
+
+        // Every other row of a larger buffer, and a transposed view.
+        assert!(refused((&[4, 8], &[16, 1]), rows).contains("sample"));
+        assert!(refused(rows, (&[4, 8], &[1, 4])).contains("velocity"));
+        assert!(refused(rows, (&[8, 4], &[4, 1])).contains("one shape"));
+
+        let wrong_levels =
+            |levels: (&[usize], &[usize], DType)| euler_operands(rows, rows, levels).is_err();
+        assert!(wrong_levels((&[2], &[1], DType::Bf16)));
+        assert!(wrong_levels((&[3], &[1], DType::F32)));
+        assert!(wrong_levels((&[2], &[2], DType::F32)));
     }
 }
