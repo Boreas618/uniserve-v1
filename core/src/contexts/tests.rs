@@ -1083,7 +1083,7 @@ fn a_demoted_block_counts_for_a_request_only_once_the_pool_loaded_it() {
 
     // A request of the same prefix would map it once loaded; admitted before, it maps nothing.
     let b = add(&mut m, 0, vec![1, 2, 4]);
-    assert_eq!(m.tier_hits(b), vec![digest]);
+    assert_eq!(m.tier_hits(b), vec![(0, 0, digest)]);
     assert_eq!(admit_request(&mut m, b), (0, Vec::new()));
 
     // Loaded into the group, the block maps for the next request.
@@ -1124,6 +1124,67 @@ fn a_demoted_block_counts_for_a_request_only_once_the_pool_loaded_it() {
             block: 11
         }
     )));
+}
+
+/// A block the pool states its host tier holds (another scheduler stored it) counts as a block
+/// this layer stored: a request of its prefix is told to load it, and once the pool loaded it,
+/// admission maps it. A statement of a digest the tier holds, of a key of another declaration,
+/// or of a tail is refused and changes nothing.
+#[test]
+fn a_block_the_tier_holds_for_another_scheduler_loads_as_a_stored_one() {
+    // Another scheduler's layer publishes the block of the prompt's first two positions.
+    let mut other = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let a = add(&mut other, 0, vec![1, 2, 3]);
+    admit_request(&mut other, a);
+    let key = step(&mut other, a, 2, Vec::new()).published[0].2.clone();
+    let (digest, form) = (key.digest, key.form);
+
+    // This layer knows nothing of it until the pool states its tier holds it.
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let b = add(&mut m, 0, vec![1, 2, 4]);
+    assert!(m.tier_hits(b).is_empty());
+    let out = take(
+        &mut m,
+        Input::TierLearned {
+            key: BlockKey::stated(1, 0, form, digest),
+        },
+    );
+    assert_eq!(out, vec![Output::TierLearned { digest }]);
+    assert!(catalogue(&m, 0).is_empty());
+    assert_eq!(m.tier_hits(b), vec![(0, 0, digest)]);
+
+    // Refused, changing nothing: the digest again, a version not in effect, an undeclared
+    // context, and a tail.
+    for key in [
+        BlockKey::stated(1, 0, form, digest),
+        BlockKey::stated(0, 0, form, Key([9; 32])),
+        BlockKey::stated(2, 0, form, Key([9; 32])),
+        BlockKey::stated(1, 1, form, Key([9; 32])),
+        BlockKey::stated(1, 0, KeyForm::Tail, Key([9; 32])),
+    ] {
+        assert!(refused(&take(&mut m, Input::TierLearned { key })));
+    }
+    assert_eq!(m.tier_blocks().len(), 1);
+
+    // Loaded into the group, it maps for the waiting request.
+    let out = take(
+        &mut m,
+        Input::Load {
+            group: 0,
+            block: 11,
+            digest,
+        },
+    );
+    assert_eq!(
+        out,
+        vec![Output::Loaded {
+            group: 0,
+            block: 11,
+            digest
+        }]
+    );
+    assert!(m.tier_hits(b).is_empty());
+    assert_eq!(admit_request(&mut m, b), (2, vec![(0, 0, digest)]));
 }
 
 #[test]

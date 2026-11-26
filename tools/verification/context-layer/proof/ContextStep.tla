@@ -57,7 +57,8 @@ LEMMA CommitTier ==
 LEMMA LayerTier ==
   ASSUME IndInv, TierKeyed, [Next]_vars,
          ~\E s \in shared : Store(s[1], s[2]) \/ Demote(s[1], s[2]),
-         ~\E g \in Groups, t \in tier : Load(g, t[1])
+         ~\E g \in Groups, t \in tier : Load(g, t[1]),
+         ~\E key \in pubs : TierLearned(key)
   PROVE  TierKeyed'
   <1>0. UNCHANGED <<tier, ever>> => TierKeyed'
     BY TierKept
@@ -120,6 +121,7 @@ LEMMA LayerStep ==
   ASSUME IndInv, TailEver, [Next]_vars,
          ~\E s \in shared : Store(s[1], s[2]) \/ Demote(s[1], s[2]),
          ~\E g \in Groups, t \in tier : Load(g, t[1]),
+         ~\E key \in pubs : TierLearned(key),
          ~\E r \in Requests : AdmitHit(r)
   PROVE  IndInv'
   <1>1. CASE \E r \in Requests : Admit(r)
@@ -350,9 +352,10 @@ LEMMA LayerTailEver ==
              \/ \E g \in Groups, key \in pubs : Learned(g, key)
              \/ \E s \in shared : Store(s[1], s[2]) \/ Demote(s[1], s[2])
              \/ \E g \in Groups, t \in tier : Load(g, t[1])
+             \/ \E key \in pubs : TierLearned(key)
              \/ UNCHANGED vars
     <2>1. UNCHANGED <<phase, rec, n, ever>>
-      BY <1>8 DEF Reclaim, Learned, Store, Demote, Load, vars
+      BY <1>8 DEF Reclaim, Learned, Store, Demote, Load, TierLearned, vars
     <2> QED
       BY <1>U, <2>1
   <1>9. CASE \E r \in Requests : AdmitHit(r)
@@ -379,8 +382,11 @@ THEOREM Step == Inv /\ [Next]_vars => Inv'
     BY <1>E, <1>T1, StepStore, StepDemote
   <1>T2. CASE \E g \in Groups, t \in tier : Load(g, t[1])
     BY <1>E, <1>T2, StepLoad
+  <1>T4. CASE \E key \in pubs : TierLearned(key)
+    BY <1>E, <1>T4, StepTierLearned
   <1>T3. CASE /\ ~(\E s \in shared : Store(s[1], s[2]) \/ Demote(s[1], s[2]))
               /\ ~(\E g \in Groups, t \in tier : Load(g, t[1]))
+              /\ ~(\E key \in pubs : TierLearned(key))
     <2>0. TierKeyed'
       BY <1>T3, LayerTier
     <2>1. IndInv'
@@ -393,7 +399,7 @@ THEOREM Step == Inv /\ [Next]_vars => Inv'
     <2> QED
       BY <1>E, <2>0, <2>1
   <1> QED
-    BY <1>T1, <1>T2, <1>T3
+    BY <1>T1, <1>T2, <1>T3, <1>T4
 
 THEOREM Tiered == Spec => []Inv
   <1>1. Init => Inv
@@ -496,9 +502,11 @@ LEMMA NextHandoff == IndInv /\ [Next]_vars => [HandoffStep]_vars
       BY <1>0, <2>2 DEF Import
   <1>13. CASE \E r \in Requests : KeepTail(r)
     BY <1>0, <1>13, KeepTailAction
+  <1>14. CASE \E key \in pubs : TierLearned(key)
+    BY <1>0, <1>14 DEF TierLearned
   <1> QED
     BY <1>1a, <1>1b, <1>1c, <1>1d, <1>1e, <1>1f, <1>1g, <1>1h, <1>1i,
-       <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13 DEF Next
+       <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14 DEF Next
 
 THEOREM HandoffSafe == Spec => HandoffKeeps
   <1>1. [][Next]_vars /\ []IndInv => [][HandoffStep]_vars
@@ -582,9 +590,11 @@ LEMMA NextFault == IndInv /\ [Next]_vars => [FaultStep]_vars
       BY <1>0, <2>2 DEF Import
   <1>13. CASE \E r \in Requests : KeepTail(r)
     BY <1>0, <1>13, KeepTailAction
+  <1>14. CASE \E key \in pubs : TierLearned(key)
+    BY <1>0, <1>14 DEF TierLearned
   <1> QED
     BY <1>1a, <1>1b, <1>1c, <1>1d, <1>1e, <1>1f, <1>1g, <1>1h, <1>1i, <1>1j,
-       <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13 DEF Next
+       <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14 DEF Next
 
 THEOREM FaultSafe == Spec => FaultKeeps
   <1>1. [][Next]_vars /\ []IndInv => [][FaultStep]_vars
@@ -782,9 +792,15 @@ LEMMA NextRecorded == IndInv /\ [Next]_vars => [RecordedStep]_vars
       BY <1>14, KeepTailAction
     <2> QED
       BY <1>0, <2>1, RecUnchangedRecorded
+  <1>15. CASE \E key \in pubs : TierLearned(key)
+    <2>1. UNCHANGED rec
+      BY <1>15 DEF TierLearned
+    <2> QED
+      BY <1>0, <2>1, RecUnchangedRecorded
   <1> QED
     BY <1>1a, <1>1b, <1>1c, <1>1d, <1>1e, <1>1f, <1>1g, <1>1h, <1>1i,
-       <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14 DEF Next
+       <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14,
+       <1>15 DEF Next
 
 THEOREM RecordedSafe == Spec => Recorded
   <1>1. [][Next]_vars /\ []IndInv => [][RecordedStep]_vars

@@ -66,7 +66,7 @@ MC_Mtp NoHit NoRejected NoReused
 MC_Tenants NoHit NoSnapshotHit NoReused
 MC_Replace NoReplaced NoReplacedAdmitted NoHit NoSnapshotHit
 MC_GroupFault NoFaultSpared NoFaultCommit
-MC_Tier NoStored NoDemoted NoLoaded NoTierHit NoSnapshotHit
+MC_Tier NoStored NoDemoted NoLoaded NoTierHit NoTierLearned NoSnapshotHit
 MC_Disagg NoImported NoImportCommit NoImportLost NoHit NoSnapshotHit
 MC_SkipReading NoSkipped NoDeduplicated NoHit
 MC_NoWrite NoUnwritten NoHit NoSnapshotHit

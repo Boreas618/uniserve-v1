@@ -2177,6 +2177,31 @@ pub open(crate) spec fn spec_demote(pre: Contexts, post: Contexts, block: usize)
     }
 }
 
+/// `Contexts.tla` `TierLearned(key)`: the pool states its host tier holds a block under `key`,
+/// whose digest is `digest` (one another scheduler stored). The tier, which did not hold the
+/// digest, holds the content the key names, with no pool identity; a prefix or a snapshot is of
+/// a prefix its publisher committed. The key is of a version and a context the layer declared,
+/// and never a tail's.
+#[verifier::opaque]
+pub open(crate) spec fn spec_tier_learned(pre: Contexts, post: Contexts, key: SpecKey, digest: Key) -> bool {
+    &&& spec_same_dims(pre, post)
+    &&& post.ver == pre.ver
+    &&& spec_shared_same(pre, post)
+    &&& post.reqs@ == pre.reqs@
+    &&& 1 <= key.ver <= pre.ver as nat
+    &&& key.ctx < pre.decls@.len()
+    &&& key.form != KeyForm::Tail
+    &&& !pre.tier.map_view().contains_key(digest)
+    &&& post.ever@ == if key.form == KeyForm::Content { pre.ever@ } else { pre.ever@.insert(key.tokens) }
+    &&& post.tier.map_view() == pre.tier.map_view().insert(digest, post.tier.map_view()[digest])
+    &&& ({
+        let e = post.tier.map_view()[digest];
+        &&& e.spec_key() == key
+        &&& e.id.is_none()
+        &&& e.val@ == key_content(key, pre.block_size as nat)
+    })
+}
+
 /// `Contexts.tla` `Learned(g, key)`: the pool states it holds shared block `block` of `group`
 /// under `key`. A block the layer knows by that digest is given the pool's identity; another
 /// is added, its preimage taken as committed by its publisher.

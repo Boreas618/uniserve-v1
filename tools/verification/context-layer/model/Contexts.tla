@@ -758,11 +758,12 @@ Learned(g, key) ==
 (***************************************************************************)
 (* The host tier. The pool copies a shared block of a group to host memory *)
 (* (`Store`), or evicts a block no request holds keeping that copy         *)
-(* (`Demote`); a block of the tier counts in a group only once the pool    *)
-(* loaded it there and states it (`Load`): admission looks prefixes up in  *)
-(* the group's shared blocks alone, so it maps a tier block only after its *)
-(* load completed, and starts from the deepest position every context      *)
-(* reaches there.                                                          *)
+(* (`Demote`), or states a block its tier holds that another scheduler     *)
+(* stored (`TierLearned`); a block of the tier counts in a group only once *)
+(* the pool loaded it there and states it (`Load`): admission looks        *)
+(* prefixes up in the group's shared blocks alone, so it maps a tier block *)
+(* only after its load completed, and starts from the deepest position     *)
+(* every context reaches there.                                            *)
 (***************************************************************************)
 
 \* The pool's copy of a shared block the group knows to the tier completed.
@@ -793,6 +794,20 @@ Demote(g, key) ==
     /\ tier' = IF InTier(key) THEN tier ELSE tier \cup {<<key, ValOf(g, key)>>}
     /\ seen' = seen \cup {"demoted"}
     /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver, faults, moves, preempts, forgets, ever, pubs>>
+
+\* The pool states that its tier holds a block under a key some request
+\* published, one another scheduler stored: the tier holds the content the
+\* key names, and it counts in a group only once loaded there, as a block
+\* the layer stored does. A tail, which only the group that kept it clones,
+\* is never stated.
+TierLearned(key) ==
+    /\ key \in pubs
+    /\ key[3] # "tail"
+    /\ ~InTier(key)
+    /\ Cardinality(tier) < MaxTier
+    /\ tier' = tier \cup {<<key, KeyContent(key)>>}
+    /\ seen' = seen \cup {"tierLearned"}
+    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, shared, ver, faults, moves, preempts, forgets, ever, pubs>>
 
 \* Admission that takes a host hit wrongly. `LoadUncompleted` counts a block
 \* the tier holds as found in the group though its load never completed;
@@ -975,6 +990,7 @@ Next ==
     \/ Replace
     \/ \E s \in shared : Store(s[1], s[2]) \/ Demote(s[1], s[2])
     \/ \E g \in Groups, t \in tier : Load(g, t[1])
+    \/ \E key \in pubs : TierLearned(key)
     \/ \E r \in Requests : AdmitHit(r)
     \/ \E r \in Requests, d \in 1 .. MaxLen : Import(r, d) \/ ImportStated(r, d)
 

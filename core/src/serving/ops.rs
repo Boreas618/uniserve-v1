@@ -28,7 +28,7 @@ use crate::contexts::{
     spec_forget_enabled, spec_forward, spec_import, spec_import_enabled, spec_keep_tail,
     spec_learned, spec_load, spec_move, spec_pick, spec_pick_enabled, spec_placed,
     spec_placed_count, spec_preempt, spec_ran_count, spec_reclaim, spec_replace,
-    spec_replace_enabled, spec_reserve, spec_same_record, spec_short, spec_store, spec_stutter,
+    spec_replace_enabled, spec_reserve, spec_same_record, spec_short, spec_store, spec_stutter, spec_tier_learned,
     spec_trim, spec_upper, spec_withdraw, spec_withdraw_enabled,
 };
 use crate::decision::{Candidates, Pick};
@@ -849,15 +849,17 @@ impl Serving {
     /// The pool listed the shared blocks it holds in a group for a continuation waiting for
     /// them ([`List`]): `Contexts` learns each block its catalogue does not know, under the
     /// stated digest, context and form of the declaration version in effect (`Learned`; a block
-    /// it knows, or an identity it knows, changes nothing), and the request is admitted then (or
-    /// waits for the host tier's blocks that would let it start deeper).
+    /// it knows, or an identity it knows, changes nothing), then each block the pool's host tier
+    /// holds that its tier does not (`TierLearned`, under the same version; one it holds changes
+    /// nothing), and the request is admitted then (or waits for the host tier's blocks that
+    /// would let it start deeper, [`Load`]).
     fn listed(&mut self, listed: Listed)
         requires
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
     {
-        let Listed { request, group, blocks } = listed;
+        let Listed { request, group, blocks, tiered } = listed;
         let mut blocks = blocks;
         while blocks.len() > 0
             invariant
@@ -875,6 +877,26 @@ impl Serving {
             let _ = self.drain_contexts(0, 0, group, 0, &mut none);
             proof {
                 reveal(spec_learned);
+                lemma_same_links(before, *self, Set::empty());
+            }
+        }
+        let mut tiered = tiered;
+        while tiered.len() > 0
+            invariant
+                self.spec_inv(),
+            decreases tiered@.len(),
+        {
+            let (digest, ctx, form) = match tiered.pop() {
+                Some(t) => t,
+                None => break,
+            };
+            let key = BlockKey::stated(self.contexts.ver, ctx, form, digest);
+            let ghost before = *self;
+            self.contexts.take(CtxInput::TierLearned { key });
+            let mut none: Vec<(usize, usize)> = Vec::new();
+            let _ = self.drain_contexts(0, 0, group, 0, &mut none);
+            proof {
+                reveal(spec_tier_learned);
                 lemma_same_links(before, *self, Set::empty());
             }
         }
@@ -1840,9 +1862,9 @@ impl Serving {
             _ => false,
         };
         if live && waits {
-            let digests = self.contexts.tier_hits(slot);
-            if digests.len() > 0 {
-                self.emit(Output::Load(Load { request, slot, group, digests }));
+            let hits = self.contexts.tier_hits(slot);
+            if hits.len() > 0 {
+                self.emit(Output::Load(Load::new(request, slot, group, hits)));
                 proof {
                     lemma_same_links(pre, *self, Set::empty());
                 }
@@ -5744,9 +5766,9 @@ impl Serving {
             self.arrive_waiting(request, slot, home, prompt, seed, stop, params, list, Ghost(pre));
             return;
         }
-        let digests = self.contexts.tier_hits(slot);
-        if digests.len() > 0 && import.is_none() {
-            let load = Output::Load(Load { request, slot, group: home, digests });
+        let hits = self.contexts.tier_hits(slot);
+        if hits.len() > 0 && import.is_none() {
+            let load = Output::Load(Load::new(request, slot, home, hits));
             self.arrive_waiting(request, slot, home, prompt, seed, stop, params, load, Ghost(pre));
             return;
         }

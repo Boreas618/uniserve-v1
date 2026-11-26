@@ -2127,7 +2127,7 @@ impl Scheduler {
                 blocks.push((self.blocks.identity(key), digest, context, form));
             }
         }
-        self.take(list.listed(blocks));
+        self.take(list.listed(blocks, Vec::new()));
         self.perform();
     }
 

@@ -1265,7 +1265,7 @@ fn a_continuation_learns_the_pools_blocks_and_clones_its_predecessors_tail() {
         .enumerate()
         .map(|(id, (_, digest, form))| (id, *digest, 0, *form))
         .collect();
-    next.take(list.listed(blocks));
+    next.take(list.listed(blocks, Vec::new()));
     let out = settled(&mut next);
     let map = out
         .iter()
@@ -1282,6 +1282,87 @@ fn a_continuation_learns_the_pools_blocks_and_clones_its_predecessors_tail() {
         _ => None,
     });
     assert_eq!(view.map(|v| v.computed), Some(9));
+}
+
+/// A continuation whose blocks another engine published and its pool's host tier holds, its
+/// group holding none: once the pool listed them as the tier's, the request waits for their
+/// load ([`Load`]), naming the cell each maps, and is admitted mapping them once loaded.
+#[test]
+fn a_continuation_loads_the_blocks_the_pools_tier_holds_then_is_admitted() {
+    let mut first = serving(2);
+    let prompt = [1, 2, 3, 4, 5, 6];
+    let out = arrive(&mut first, 7, &prompt, 8);
+    let _ = answer_next(&mut first, out, 6);
+    let out = decide(&mut first, &[(7, 6)]);
+    let mut out = place(&mut first, out);
+    let launch = launches(&mut out).pop_front().expect("the prompt launches");
+    let published: Vec<(Key, KeyForm)> = finish(&mut first, launch, &[&[10]])
+        .iter()
+        .filter_map(|o| match o {
+            Output::Publish(publish) => Some(
+                publish
+                    .blocks()
+                    .iter()
+                    .map(|(_, _, key)| (key.digest, key.form)),
+            ),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(published.len(), 1);
+    let (digest, form) = published[0];
+
+    let mut next = serving(2);
+    next.take(Input::Arrived(Arrival {
+        request: 7,
+        prompt: prompt.to_vec(),
+        seed: 0,
+        stop: stop(8),
+        home: 0,
+        params: vec![7],
+        inputs: Vec::new(),
+        salt: Vec::new(),
+        skip_reading_prefix_cache: false,
+        no_write: false,
+        continues: true,
+        import: None,
+    }));
+    let list = settled(&mut next)
+        .into_iter()
+        .find_map(|o| match o {
+            Output::List(list) => Some(list),
+            _ => None,
+        })
+        .expect("the continuation asks for the group's blocks");
+
+    // The group holds none of them; the tier holds the published block.
+    next.take(list.listed(Vec::new(), vec![(digest, 0, form)]));
+    let out = settled(&mut next);
+    assert!(!contains(&out, |o| matches!(o, Output::Map(_) | Output::Next(_))));
+    let load = out
+        .into_iter()
+        .find_map(|o| match o {
+            Output::Load(load) => Some(load),
+            _ => None,
+        })
+        .expect("the continuation waits for the tier's block");
+    assert_eq!(load.request(), 7);
+    assert_eq!(load.digests(), &vec![digest]);
+    assert_eq!(load.blocks(), &vec![(0, 0, digest)]);
+
+    // Once loaded, it is admitted at the block's end, mapping the block.
+    next.take(load.loaded(vec![200]));
+    let out = settled(&mut next);
+    let map = out
+        .iter()
+        .find_map(|o| match o {
+            Output::Map(map) => Some(map),
+            _ => None,
+        })
+        .expect("the continuation is admitted");
+    assert_eq!(map.prefix(), B);
+    assert_eq!(map.blocks(), &vec![(0, 0, digest)]);
+    assert!(contains(&out, |o| matches!(o, Output::Next(_))));
 }
 
 /// A serving machine whose model declares a context keyed by prefix (`kv`) and one keyed by

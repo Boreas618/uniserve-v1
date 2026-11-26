@@ -20,9 +20,10 @@
 //! - **A continuation** ([`Arrival::continues`]): a request that continues a record another
 //!   engine computed (a migrated request) may find its blocks in the pool though its group's
 //!   catalogue never learned them: it waits, holding no position, while the pool lists the
-//!   shared blocks it holds in the group ([`List`]); `Contexts` learns each ([`List::listed`]),
-//!   and the request is admitted then, mapping the deepest prefix they reach, a tail its
-//!   predecessor kept included.
+//!   shared blocks it holds in the group and the blocks its host tier holds ([`List`]);
+//!   `Contexts` learns each ([`List::listed`]), and the request is admitted then, mapping the
+//!   deepest prefix they reach, a tail its predecessor kept included, or first waits for the
+//!   tier's blocks that let it start deeper ([`Load`]).
 //! - **Inputs** ([`Arrival::inputs`]): an input of the prompt (an image) takes rows of the
 //!   record, one position each ([`Placeholder`]); the record's tokens there are the placeholder
 //!   its text stands at them. The keys of the blocks holding its rows cover its digest and the
@@ -524,19 +525,24 @@ pub struct Release {
 /// A request waits for blocks of the host tier: the pool loads each block under `digests` into
 /// `group` (blocks the request's own keys name, through the deepest position every context
 /// reaches with them), then answers [`Load::loaded`]; the request is admitted then, mapping the
-/// blocks loaded. Until then it holds no position and its client is told nothing.
+/// blocks loaded. Until then it holds no position and its client is told nothing. `blocks` names
+/// the cell of the request's table each digest is mapped to once loaded (`(context, index,
+/// digest)`, in the order of `digests`).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Load {
     request: RequestId,
     slot: usize,
     group: GroupId,
     digests: Vec<Key>,
+    blocks: Vec<(usize, usize, Key)>,
 }
 
 /// A request waits for the group's catalogue to learn the shared blocks the pool holds there
 /// ([`Arrival::continues`]): the pool lists them, and [`List::listed`] states each with its
-/// identity, context and key form; the request is admitted then. Until then it holds no
-/// position and its client is told nothing.
+/// identity, context and key form, and each block its host tier holds that it can load into the
+/// group, with its context and key form; the request is admitted then, or first waits for the
+/// tier's blocks that let it start deeper ([`Load`]). Until then it holds no position and its
+/// client is told nothing.
 #[derive(Debug, PartialEq, Eq)]
 pub struct List {
     request: RequestId,
@@ -545,12 +551,14 @@ pub struct List {
 }
 
 /// The shared blocks the pool holds in a group, as a [`List`] asked: `(identity, digest,
-/// context, form)` each. Only [`List::listed`] constructs one.
+/// context, form)` each; and the blocks its host tier holds that it can load into the group,
+/// `(digest, context, form)` each. Only [`List::listed`] constructs one.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Listed {
     request: RequestId,
     group: GroupId,
     blocks: Vec<(usize, Key, usize, KeyForm)>,
+    tiered: Vec<(Key, usize, KeyForm)>,
 }
 
 /// Load the host tier's blocks under `digests` into `group`, with no request waiting for them.
@@ -967,6 +975,20 @@ impl Import {
 }
 
 impl Load {
+    /// The load of the tier's blocks `blocks` (`(context, index, digest)`) into `group` that
+    /// `request`, in `slot`, waits for.
+    pub(crate) fn new(request: RequestId, slot: usize, group: GroupId, blocks: Vec<(usize, usize, Key)>) -> Load {
+        let mut digests: Vec<Key> = Vec::new();
+        let mut i: usize = 0;
+        while i < blocks.len()
+            decreases blocks@.len() - i,
+        {
+            digests.push(blocks[i].2);
+            i += 1;
+        }
+        Load { request, slot, group, digests, blocks }
+    }
+
     pub fn request(&self) -> RequestId {
         self.request
     }
@@ -983,6 +1005,13 @@ impl Load {
     /// The digests of the tier's blocks to load.
     pub fn digests(&self) -> &Vec<Key> {
         &self.digests
+    }
+
+    /// The cell of the request's table each block maps once loaded: `(context, index, digest)`,
+    /// in the order of [`Load::digests`] (block `index` of an appended context, the snapshot at
+    /// depth `(index + 1) * B` of an overwritten one, as [`Map`] names them).
+    pub fn blocks(&self) -> &Vec<(usize, usize, Key)> {
+        &self.blocks
     }
 
     /// The pool loaded the blocks into the group under the identities `ids`, one per digest in
@@ -1008,9 +1037,11 @@ impl List {
 
     /// The pool holds the shared blocks `blocks` in the group: `(identity, digest, context,
     /// form)` each, the identity the backend names the block by in [`Reclaim`] and [`Publish`]'s
-    /// answers.
-    pub fn listed(self, blocks: Vec<(usize, Key, usize, KeyForm)>) -> Input {
-        Input::Listed(Listed { request: self.request, group: self.group, blocks })
+    /// answers. Its host tier holds the blocks `tiered`, which it can load into the group:
+    /// `(digest, context, form)` each, never a tail; the request waits for those that let it
+    /// start deeper ([`Load`]).
+    pub fn listed(self, blocks: Vec<(usize, Key, usize, KeyForm)>, tiered: Vec<(Key, usize, KeyForm)>) -> Input {
+        Input::Listed(Listed { request: self.request, group: self.group, blocks, tiered })
     }
 }
 

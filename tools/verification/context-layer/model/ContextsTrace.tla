@@ -104,6 +104,7 @@ Refused(m) ==
       [] m.input = "Store" -> ~m.known \/ ~ENABLED Store(m.g, m.key)
       [] m.input = "Load" -> m.named \/ ~ENABLED Load(m.g, m.key)
       [] m.input = "Demote" -> ~m.known \/ ~ENABLED Demote(m.g, m.key)
+      [] m.input = "TierLearned" -> ~ENABLED TierLearned(m.key)
 
 \* The model action an accepted input takes. `Named` is the pool naming a
 \* shared block the layer already knows: the identity is the pool's, so the
@@ -131,6 +132,7 @@ Act(m) ==
       [] m.act = "Store" -> Store(m.g, m.key)
       [] m.act = "Load" -> Load(m.g, m.key)
       [] m.act = "Demote" -> Demote(m.g, m.key)
+      [] m.act = "TierLearned" -> TierLearned(m.key)
       [] m.act = "Refused" -> Refused(m) /\ Same
 
 TraceNext ==
