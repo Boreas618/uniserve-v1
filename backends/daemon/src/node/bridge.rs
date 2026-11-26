@@ -303,7 +303,7 @@ impl Bridge {
                     close_after,
                     compute,
                     subscription,
-                    job,
+                    job: job.map(|job| *job),
                 };
                 self.decide(&call, &server, conns, slots, handled, arrived)
             }

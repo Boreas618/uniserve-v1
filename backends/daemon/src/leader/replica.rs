@@ -1893,7 +1893,7 @@ impl Replica {
         args: proto::config::EngineArgs,
     ) -> anyhow::Result<Arc<EngineClient>> {
         let prev_config = std::mem::replace(&mut *service::lock(&self.config), target);
-        let prev_served = std::mem::replace(&mut *service::lock(&self.served), Some(args));
+        let prev_served = service::lock(&self.served).replace(args);
         match self.recover(None).await {
             Ok(client) => {
                 self.monitor();

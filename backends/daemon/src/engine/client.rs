@@ -219,7 +219,8 @@ pub enum EngineReply {
         close_after: bool,
         compute: Option<wire::ComputeTask>,
         subscription: Option<wire::Subscription>,
-        job: Option<wire::JobRequest>,
+        /// Boxed: a job request is several times the size of every other reply.
+        job: Option<Box<wire::JobRequest>>,
     },
     FormattedEvents {
         session: Vec<u8>,
@@ -1222,7 +1223,7 @@ impl EngineClient {
                 close_after: handled.close_after,
                 compute: handled.compute,
                 subscription: handled.subscription,
-                job: handled.job,
+                job: handled.job.map(Box::new),
             }),
             other => Err(unexpected("handle_bytes", other)),
         }

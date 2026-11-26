@@ -361,7 +361,7 @@ impl MainProcess {
             Completed::Operated {
                 front,
                 id,
-                result: reports,
+                result: Box::new(reports),
             }
         }));
     }
@@ -399,7 +399,7 @@ impl MainProcess {
             Completed::Operated {
                 front,
                 id,
-                result: read,
+                result: Box::new(read),
             }
         }));
     }
@@ -553,7 +553,7 @@ impl MainProcess {
             Completed::Operated {
                 front,
                 id,
-                result: relayed,
+                result: Box::new(relayed),
             }
         }));
     }
@@ -687,12 +687,12 @@ impl MainProcess {
                 Ok(Program::Generation(built)) => Completed::Operated {
                     front,
                     id,
-                    result: Ok(Some(program_applied(false, built))),
+                    result: Box::new(Ok(Some(program_applied(false, built)))),
                 },
                 Err(error) => Completed::Operated {
                     front,
                     id,
-                    result: Err(error),
+                    result: Box::new(Err(error)),
                 },
             }
         }));
@@ -760,7 +760,7 @@ impl MainProcess {
             Completed::Operated {
                 front,
                 id,
-                result: rooms,
+                result: Box::new(rooms),
             }
         }));
     }
@@ -826,7 +826,7 @@ impl MainProcess {
                 Completed::Operated {
                     front,
                     id,
-                    result: slept.map(|()| None),
+                    result: Box::new(slept.map(|()| None)),
                 }
             }),
             Ok(wire::CacheChange::Wake) => Box::new(move || {
@@ -834,7 +834,7 @@ impl MainProcess {
                 Completed::Operated {
                     front,
                     id,
-                    result: woken.map(|_| None),
+                    result: Box::new(woken.map(|_| None)),
                 }
             }),
             Ok(wire::CacheChange::Grow) => {
@@ -844,7 +844,7 @@ impl MainProcess {
                     Completed::Operated {
                         front,
                         id,
-                        result: grown.map(|_| None),
+                        result: Box::new(grown.map(|_| None)),
                     }
                 })
             }
@@ -866,7 +866,7 @@ impl MainProcess {
                     Completed::Operated {
                         front,
                         id,
-                        result: made.map(|()| None),
+                        result: Box::new(made.map(|()| None)),
                     }
                 })
             }

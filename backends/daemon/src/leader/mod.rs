@@ -512,27 +512,6 @@ impl Leader {
         Ok(engine)
     }
 
-    /// Serves a model of `model_kind` over the independent engine clients in `clients`.
-    pub(crate) fn new(
-        clients: Vec<Arc<EngineClient>>,
-        options: &Config,
-        model_kind: ModelKind,
-        observer: Arc<Observer>,
-        recorder: Recorder,
-        updates: Arc<Updater>,
-        epochs: Arc<Epochs>,
-    ) -> anyhow::Result<Self> {
-        Self::new_optional(
-            clients.into_iter().map(Some).collect(),
-            options,
-            model_kind,
-            observer,
-            recorder,
-            updates,
-            epochs,
-        )
-    }
-
     /// Serves a model of `model_kind`, the kind its resolved checkpoint's format serves, over
     /// optional independent engine clients (supporting exec recovery of lost engines).
     pub(crate) fn new_optional(

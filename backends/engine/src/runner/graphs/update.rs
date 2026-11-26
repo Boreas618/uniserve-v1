@@ -20,6 +20,12 @@ use super::load::Counters;
 use super::{Axes, Bucket, Copies, Costs, Graphs, Recorded, Table};
 use crate::error::{Error, Result};
 
+/// Module images a retarget replaces, each with the image that replaces it.
+type ImagePairs = Vec<(Arc<ops::Image>, Arc<ops::Image>)>;
+
+/// A retarget's cloned graph templates, the images they launch, and the replaced images.
+type Templates = (Box<dyn Recording>, Vec<Arc<ops::Image>>, ImagePairs);
+
 /// The rehearsal region of a runner's standing update room (`docs/configuration.md`): device
 /// memory as large as the runner's region, which a rehearsal of a bucket on the capture thread
 /// ([`Graphs::rehearse`]) and a detached paired forward on the shadow thread
@@ -240,11 +246,9 @@ pub(crate) struct RetargetPlan {
     outputs: Vec<Tensor>,
     next: Arc<Generation>,
     costs: Costs,
-    templates: Option<(
-        Box<dyn Recording>,
-        Vec<Arc<ops::Image>>,
-        Vec<(Arc<ops::Image>, Arc<ops::Image>)>,
-    )>,
+    /// The cloned graph templates, the images they launch and the images the retarget replaces
+    /// in them; `None` for a graph that holds no templates.
+    templates: Option<Templates>,
     pre_instantiate: bool,
 }
 
@@ -372,8 +376,8 @@ fn retargeted_pairs(
     graph: &Graph,
     next: &Generation,
     replaced: &BTreeMap<compile::Key, compile::Key>,
-) -> Result<Option<Vec<(Arc<ops::Image>, Arc<ops::Image>)>>> {
-    let mut pairs: Vec<(Arc<ops::Image>, Arc<ops::Image>)> = Vec::new();
+) -> Result<Option<ImagePairs>> {
+    let mut pairs: ImagePairs = Vec::new();
     for (operator, entry, _) in &graph.table {
         if operator.as_ref() == BREAK {
             continue;
@@ -832,9 +836,8 @@ impl Graphs {
         let committed_tables: Vec<(Bucket, Table)> = state
             .graphs
             .iter()
-            .filter_map(|((bucket, generation), graph)| {
-                (*generation == number).then(|| (bucket.clone(), graph.table.clone()))
-            })
+            .filter(|((_, generation), _)| *generation == number)
+            .map(|((bucket, _), graph)| (bucket.clone(), graph.table.clone()))
             .collect();
         for (bucket, table) in committed_tables {
             state.profiles.insert(bucket, table);

@@ -15,9 +15,8 @@
 //!
 //! - a token request's generated tokens, every one its engine counted, in
 //!   order (`GenerationRequest::generated_token_ids`);
-//! - the stored steps of a video request's trajectory and the engine's
-//!   record of where they lie (`Trajectory::denoised_steps`,
-//!   `Trajectory::stored_layout`).
+//! - a media request's computed calls, whose trajectory the engine that serves
+//!   next finds by key.
 //!
 //! These facts, with the request's seed and the position its contexts reached, are the
 //! request's record, which the daemon, the node's state-holding
@@ -72,7 +71,6 @@
 //! video request the identity that keys its stored trajectories
 //! (`Trajectory::id`) when it is first submitted.
 
-use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, ready};
@@ -279,14 +277,6 @@ fn reach_cache(cache: &mut CachePolicy, provenance: Option<CacheResume>, num_com
 /// (`Event::Migratable`).
 struct Migration {
     cause: MigrationCause,
-    /// How many steps of a video request's trajectory its engine stored when
-    /// it ended the request at a step boundary; zero when it stored none, as
-    /// the request interface states none.
-    denoised_steps: u32,
-    /// Where the engine put the stored trajectory's pages and how each stored
-    /// rank laid its part out (`Trajectory::stored_layout`); opaque to the
-    /// daemon.
-    stored_layout: Vec<u8>,
     /// The KV a prefill replica lent at a handoff, which the continuation
     /// imports.
     lend: Option<Lend>,
@@ -419,18 +409,10 @@ impl RequestEvents {
     /// what the consumer receives of it otherwise ([`Self::unrepeated`]).
     fn pends(&mut self, event: Event) -> Option<Event> {
         match event {
-            Event::Migratable {
-                cause,
-                denoised_steps,
-                stored_layout,
-                lend,
-            } => {
-                self.pending = Some(Pending::Migration(Migration {
-                    cause,
-                    denoised_steps,
-                    stored_layout,
-                    lend,
-                }));
+            // A media request's continuation finds its trajectory by key: the stored steps
+            // the event states are not part of its record.
+            Event::Migratable { cause, lend, .. } => {
+                self.pending = Some(Pending::Migration(Migration { cause, lend }));
                 None
             }
             // The record's alone: its consumer reads tokens and scores.
@@ -1412,8 +1394,6 @@ mod tests {
         }));
         let drained = Migration {
             cause: MigrationCause::Drain,
-            denoised_steps: 0,
-            stored_layout: Vec::new(),
             lend: None,
         };
         let provenance = CacheResume {

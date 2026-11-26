@@ -638,12 +638,14 @@ impl Lander {
         })
     }
 
-    /// Lands `landing` once every step passed over before it was landed; the landing back when
-    /// the thread has stopped.
-    fn watch(&self, landing: Landing) -> std::result::Result<(), Landing> {
+    /// Lands `landing` once every step passed over before it was landed; the landing back, boxed
+    /// as the rare case it is, when the thread has stopped.
+    fn watch(&self, landing: Landing) -> std::result::Result<(), Box<Landing>> {
         match &self.steps {
-            Some(steps) => steps.send(landing).map_err(|returned| returned.0),
-            None => Err(landing),
+            Some(steps) => steps
+                .send(landing)
+                .map_err(|returned| Box::new(returned.0)),
+            None => Err(Box::new(landing)),
         }
     }
 }

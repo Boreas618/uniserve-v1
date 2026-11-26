@@ -8,7 +8,6 @@ const GROUP: GroupId = GroupId(0);
 const ARENA: u8 = 0;
 const HOST: u8 = 4;
 const PRODUCTS: u8 = 2;
-const OTHER_PRODUCTS: u8 = 3;
 /// Another epoch's arena, which this rank does not map.
 const FOREIGN: u8 = 9;
 
@@ -403,7 +402,7 @@ fn a_clone_is_an_entry_only_once_its_copy_is_responded() {
 /// A block of a class of units states its run of units at the region's part bytes.
 #[test]
 fn a_page_of_a_region_of_units_is_a_run() {
-    let mut tables = tables().with_peers(&[(OTHER_PRODUCTS, 256)]);
+    let mut tables = tables();
     attach(&mut tables, 1, 3);
     let pin = Request::Pin {
         owner: OwnerId(1),
@@ -424,10 +423,6 @@ fn a_page_of_a_region_of_units_is_a_run() {
     assert_eq!(
         tables.run_of(&page(PRODUCTS, 512, 1024)),
         Some((PRODUCTS, 2, 4))
-    );
-    assert_eq!(
-        tables.run_of(&page(OTHER_PRODUCTS, 256, 256)),
-        Some((OTHER_PRODUCTS, 1, 1))
     );
     assert_eq!(tables.run_of(&page(PRODUCTS, 100, 256)), None);
 }

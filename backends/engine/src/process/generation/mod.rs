@@ -1110,6 +1110,10 @@ pub(crate) fn schedule(
     Ok((built, module))
 }
 
+/// What judges a shadow pass's measured differences, refusing the generation when they are
+/// beyond its tolerance.
+type Judge<'a> = &'a dyn Fn(&[f64]) -> Result<()>;
+
 /// Compares the functions generation `generation` changes (`changed` on this process's ranks,
 /// and what every peer's preparation found changed on its ranks: the paths their kernels are
 /// registered at) with the serving ones on every rank, this process's and its peers': waits until
@@ -1129,7 +1133,7 @@ pub(crate) fn compare(
     generation: u64,
     changed: &[String],
     bound: Duration,
-    judge: Option<&dyn Fn(&[f64]) -> Result<()>>,
+    judge: Option<Judge<'_>>,
 ) -> Result<Vec<String>> {
     // No shadow batch of the generation reaches a peer's ranks before they hold it.
     let mut changed: BTreeSet<String> = changed.iter().cloned().collect();
