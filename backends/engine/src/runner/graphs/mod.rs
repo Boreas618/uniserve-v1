@@ -1076,7 +1076,12 @@ impl Graphs {
         let device = cuda.stream.device();
 
         let mut state = self.state.borrow_mut();
-        for graph in state.graphs.values_mut() {
+        // A graph installed to be instantiated at its first replay is left to it.
+        for graph in state
+            .graphs
+            .values_mut()
+            .filter(|graph| !graph.at_first_replay)
+        {
             if let Some(executable) = graph.executable.as_mut() {
                 Self::refresh_executable(device, executable, &mut graph.costs)?;
             }
@@ -1092,6 +1097,7 @@ impl Graphs {
         let copies = state
             .graphs
             .values()
+            .filter(|graph| !graph.at_first_replay)
             .filter_map(|graph| graph.executable.as_ref())
             .map(|executable| {
                 let mut copy = executable.clone_templates()?;
@@ -1976,6 +1982,7 @@ impl Graphs {
                 kernels: Arc::clone(kernels),
                 executable: None,
                 costs: Costs::default(),
+                at_first_replay: false,
             });
         };
 
@@ -2050,6 +2057,7 @@ impl Graphs {
             kernels: Arc::clone(kernels),
             executable: Some(executable),
             costs,
+            at_first_replay: false,
         })
     }
 
