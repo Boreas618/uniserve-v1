@@ -474,13 +474,19 @@ impl H3Processor {
     /// The processor bound to what the deployment `served` serves: the sizes it prepared (a
     /// subset of the resolutions MiniMax-H3 generates, the first a request's that names none),
     /// its longest output, its longest prompt capacity, the condition rows one request may take,
-    /// and the tasks of the networks it places (of those the checkpoint presents, the ones
-    /// `served.blocks` names).
+    /// the tasks of the networks it places (of those the checkpoint presents, the ones
+    /// `served.blocks` names) and the reference sizing its processor options state
+    /// (`served.options`, `mm_processor_kwargs`), which an option the processor does not take
+    /// refuses.
     ///
     /// When the deployment states no condition capacity, a request may take the rows of two
     /// keyframes at the largest resolution it serves: every `fl2va` request fits.
     fn deployed(&self, served: &Served) -> Result<Self, InputError> {
         let mut deployed = self.clone();
+        deployed.sizing = ReferenceSizing::from_options(&served.options, &self.denoiser.references)
+            .map_err(|message| {
+                InputError::Internal(format!("invalid mm_processor_kwargs: {message}"))
+            })?;
         if !served.sizes.is_empty() {
             deployed.denoiser.resolutions = served
                 .sizes
@@ -895,8 +901,9 @@ impl H3Processor {
     /// each of the largest facts the rules admit (a video of the longest length with its
     /// soundtrack, an audio track of that length, an image whose short edge is the deployment's
     /// image edge), added a video, an image and an audio reference in turn while the limits, the
-    /// condition capacity and the longest prompt capacity admit one more of the kind; a video
-    /// they refuse at the longest length is added at the longest length they hold.
+    /// condition capacity and the longest prompt capacity admit one more of the kind; a video or
+    /// an image they refuse at its largest facts is added at the longest length or the longest
+    /// short edge they hold.
     ///
     /// Each request's media are facts alone: what the base's profile run computes the model's
     /// functions over, reading no medium. `vocabulary` tokenizes the requests' prompt.
@@ -1011,6 +1018,10 @@ impl H3Processor {
                         soundtrack: Some(soundtrack),
                     })
                 };
+                // An image reference whose short edge is `steps` of the resolution rule's
+                // multiple.
+                let image_of =
+                    |steps: u64| image((steps as u32).saturating_mul(RESOLUTION_RULE.multiple));
                 let mut kinds = vec![
                     (ReferenceKind::Video, video_of(frames), limits.videos),
                     (
@@ -1041,30 +1052,40 @@ impl H3Processor {
                         }
                         references.push(reference_of(*kind, None, facts.clone()));
                         let mut result = lowered(&references, longest);
-                        // A video of the longest length the capacities refuse is tried at the
-                        // longest length they hold (its vision tokens and condition rows grow
-                        // with its frames), so the profile computes a video reference wherever
-                        // the deployment admits one.
-                        if result.is_none() && *kind == ReferenceKind::Video {
+                        // A video or an image of the largest facts the capacities refuse is tried
+                        // at the largest they hold (its vision tokens and condition rows grow
+                        // with a video's frames and an image's short edge), so the profile
+                        // computes a reference of the kind wherever the deployment admits one.
+                        // `extent` counts a video's frames or an image's short edge in steps of
+                        // the resolution rule's multiple.
+                        let scaled: Option<(u64, &dyn Fn(u64) -> MediaMetadata)> = match kind {
+                            ReferenceKind::Video => Some((frames, &video_of)),
+                            ReferenceKind::Image => Some((
+                                u64::from(limits.image_short_edge / RESOLUTION_RULE.multiple),
+                                &image_of,
+                            )),
+                            ReferenceKind::Audio => None,
+                        };
+                        if let (None, Some((largest_extent, facts_at))) = (&result, scaled) {
                             references.pop();
-                            let (mut held, mut refused) = (0, frames);
-                            let mut longest_held = None;
+                            let (mut held, mut refused) = (0, largest_extent);
+                            let mut largest_held = None;
                             while held + 1 < refused {
                                 let tried = (held + refused) / 2;
-                                references.push(reference_of(*kind, None, video_of(tried)));
+                                references.push(reference_of(*kind, None, facts_at(tried)));
                                 match lowered(&references, longest) {
                                     Some(input) => {
-                                        longest_held = Some((tried, input));
+                                        largest_held = Some((tried, input));
                                         held = tried;
                                     }
                                     None => refused = tried,
                                 }
                                 references.pop();
                             }
-                            let held_facts = match longest_held {
-                                Some((frames, input)) => {
+                            let held_facts = match largest_held {
+                                Some((extent, input)) => {
                                     result = Some(input);
-                                    video_of(frames)
+                                    facts_at(extent)
                                 }
                                 None => facts.clone(),
                             };
@@ -1532,6 +1553,65 @@ mod tests {
         );
     }
 
+    /// The deployment's processor options take effect: with `enlarge_references` an image
+    /// reference smaller than the reference edge is enlarged to it, so the same request takes
+    /// more prompt and condition rows and the capabilities state the sizing; an option the
+    /// processor does not take refuses the deployment.
+    #[test]
+    fn the_deployment_s_processor_options_size_its_references() {
+        let mut processor = processor(&[VideoTask::ReferenceToVideoAudio], 5.0).unwrap();
+        processor.denoiser.references = REFERENCE_LIMITS;
+        let served = |options: Value| Served {
+            sizes: vec![(1344, 768)],
+            max_seconds: Some(5.0),
+            max_condition_rows: Some(1 << 20),
+            blocks: placed(),
+            options: options.as_object().unwrap().clone(),
+            ..Served::default()
+        };
+        let mut request = spec(Some((1344, 768)), Some(Length::Seconds(5.0)));
+        request.references.push(Reference {
+            kind: ReferenceKind::Image,
+            frame_index: None,
+            start_time_seconds: None,
+        });
+        let small = [MediaMetadata::Image(ImageMetadata {
+            width: 640,
+            height: 360,
+        })];
+        let lowered = |options: Value| {
+            let deployed = processor.deployed(&served(options)).unwrap();
+            let input = deployed
+                .process_with(&request, &small, &CharacterTokenizer)
+                .unwrap();
+            let stated = deployed.capabilities_value();
+            (
+                input.prompt_token_ids.len(),
+                input.condition_rows,
+                stated["task_references"]["ref2va"]["enlarge_references"].clone(),
+            )
+        };
+
+        let (kept_prompt, kept_rows, kept_stated) = lowered(json!({}));
+        let (enlarged_prompt, enlarged_rows, enlarged_stated) =
+            lowered(json!({"enlarge_references": true}));
+        assert!(
+            enlarged_prompt > kept_prompt && enlarged_rows > kept_rows,
+            "kept {kept_prompt} prompt and {kept_rows} condition rows, enlarged \
+             {enlarged_prompt} and {enlarged_rows}"
+        );
+        assert_eq!((kept_stated, enlarged_stated), (json!(false), json!(true)));
+
+        let refused = processor
+            .deployed(&served(json!({"min_pixels": 1024})))
+            .err()
+            .expect("an option the processor does not take is refused");
+        assert!(
+            refused.to_string().contains("mm_processor_kwargs"),
+            "{refused}"
+        );
+    }
+
     /// A prompt is computed in a prompt capacity that holds its text and its references' vision
     /// tokens: a request whose prompt rows exceed the deployment's longest capacity by one is
     /// refused naming its references, the rows and the capacity; at the capacity it is served.
@@ -1546,6 +1626,7 @@ mod tests {
                 text_capacities: vec![capacity],
                 max_condition_rows: Some(1 << 20),
                 blocks: placed(),
+                ..Served::default()
             };
             processor.deployed(&served).unwrap()
         };
@@ -1596,6 +1677,7 @@ mod tests {
             text_capacities: vec![capacity],
             max_condition_rows: Some(1 << 20),
             blocks: placed(),
+            ..Served::default()
         };
         let longest = |capacity: u32| {
             processor
@@ -1628,6 +1710,7 @@ mod tests {
             text_capacities: vec![4096],
             max_condition_rows: Some(1 << 20),
             blocks: placed(),
+            ..Served::default()
         };
         let deployed = processor.deployed(&served).unwrap();
         let inputs = deployed.dummy_inputs(&CharacterTokenizer);

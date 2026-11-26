@@ -120,6 +120,7 @@ pub fn launch(name: &str, schedulers: usize) -> EngineArgs {
         worker: Default::default(),
         speculative: Default::default(),
         video: Default::default(),
+        processor_options: Default::default(),
         profiling: Default::default(),
         kv_events: Default::default(),
         package: None,

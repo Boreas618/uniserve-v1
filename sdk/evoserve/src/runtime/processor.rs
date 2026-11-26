@@ -193,7 +193,8 @@ pub enum ReferenceKind {
 /// capacities it captured, and the most condition rows a request may take; `None` where the
 /// deployment states nothing and the model's own bound applies. `blocks` names the blocks its
 /// worker groups place: a model serves the requests of the networks these blocks compute, which
-/// may be fewer than its checkpoint presents.
+/// may be fewer than its checkpoint presents. `options` are the options the deployment states
+/// for the processor (`mm_processor_kwargs`); a processor refuses one it does not take.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Served {
     pub sizes: Vec<(u32, u32)>,
@@ -201,6 +202,7 @@ pub struct Served {
     pub text_capacities: Vec<u32>,
     pub max_condition_rows: Option<u32>,
     pub blocks: Vec<String>,
+    pub options: serde_json::Map<String, serde_json::Value>,
 }
 
 /// What a media model's decoders generated for one request, in the formats the base encodes
