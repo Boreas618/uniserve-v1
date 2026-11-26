@@ -1338,7 +1338,10 @@ fn a_continuation_loads_the_blocks_the_pools_tier_holds_then_is_admitted() {
     // The group holds none of them; the tier holds the published block.
     next.take(list.listed(Vec::new(), vec![(digest, 0, form)]));
     let out = settled(&mut next);
-    assert!(!contains(&out, |o| matches!(o, Output::Map(_) | Output::Next(_))));
+    assert!(!contains(&out, |o| matches!(
+        o,
+        Output::Map(_) | Output::Next(_)
+    )));
     let load = out
         .into_iter()
         .find_map(|o| match o {
