@@ -441,9 +441,12 @@ impl Scheduler {
             return;
         };
         let index = media_row.call as usize;
+        // A call of a request whose terminal was sent (a drain ended it while consecutive
+        // denoising steps were in flight) tells its client nothing more.
         let Some(work) = self
             .cache
             .get_mut(&id)
+            .filter(|entry| !entry.ended)
             .and_then(|entry| entry.media.as_deref_mut())
         else {
             return;
