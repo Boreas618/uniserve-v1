@@ -20,8 +20,9 @@
 //!   stamps it: without the wait, a release of a block the `Grow` places would reach the pool and
 //!   the device tables before the placement does. A `Detach` waits for no `Grow`, and takes the
 //!   requests waiting before it along: it takes every entry of its owner back, and a completion
-//!   of a detached owner is never mapped (**Forgotten owners**), so the slot it frees reaches the
-//!   pool ahead of the `Attach`es submitted after it.
+//!   of a detached owner is never mapped (**Forgotten owners**). The slot row it frees is free
+//!   at the pool only once the pool took it, after the stamps it waits for: the scheduler
+//!   attaches no owner to that row until the `Detach` is answered (`Scheduler::detaching`).
 //! - **Room**: a request is written only while the completion queue has room for the response of
 //!   every request outstanding and its own ([`Pair::post`]); its number is drawn as it is
 //!   written, so numbers rise in the order the pool takes them (BP §7, R1).
