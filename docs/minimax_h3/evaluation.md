@@ -115,7 +115,7 @@ suite() {
 
 ## FastH3 post
 
-The [EvoServe FastH3 post](https://hao-ai-lab.github.io/blogs/evoserve-fasth3/) measures FastH3 8-Step V2 and its NVFP4 export. The workload is 72 latency requests one at a time, 12 for each combination of a 5, 10 or 15 second clip and a 1000- or 10000-token prompt (`fasth3-latency`), and 32 throughput requests at each concurrency after the priming requests of that concurrency (`fasth3-throughput`, `fasth3-priming-c<N>`), all preceded by six unmeasured warmup requests (`fasth3-warmup`). Each hardware configuration serves a latency deployment and a throughput deployment of each checkpoint:
+The [FastH3 serving post](https://haoailab.com/blogs/uniserve-fasth3/) measures FastH3 8-Step V2 and its NVFP4 export. The workload is 72 latency requests one at a time, 12 for each combination of a 5, 10 or 15 second clip and a 1000- or 10000-token prompt (`fasth3-latency`), and 32 throughput requests at each concurrency after the priming requests of that concurrency (`fasth3-throughput`, `fasth3-priming-c<N>`), all preceded by six unmeasured warmup requests (`fasth3-warmup`). Each hardware configuration serves a latency deployment and a throughput deployment of each checkpoint:
 
 | Configuration | Latency deployment | Throughput deployment | Concurrencies | Memory fraction |
 | --- | --- | --- | --- | --- |
