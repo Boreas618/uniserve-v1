@@ -139,13 +139,17 @@ def test_every_admitted_duration_and_prompt_length_replays(
 def test_a_clip_shorter_than_the_longest_admitted_is_served(
     deployments: Deployments, repository: Path
 ) -> None:
-    """A deployment admitting 10-second clips serves the shortest one.
+    """A 10-second deployment serves its shortest clip and its longest.
 
+    The longest clip comes with a prompt that fills its text capacity.
     A clip's length sets the denoiser's sequence extents, for which kernels
     are compiled (the sparse attention's tile selection compiles one module
     per power-of-two of its key tiles), and serving compiles nothing: the
     start's profile computes every admitted length, so a 4-second clip, far
-    below the longest, is served with the modules it needs.
+    below the longest, is served with the modules it needs. A call's tensors
+    over the prompt's own tokens grow with them, so the profile measures a
+    prompt as long as its capacity, and the region it sizes holds the
+    longest clip's calls over a 1024-token prompt.
     """
     layout = client.layout(
         [
@@ -171,8 +175,9 @@ def test_a_clip_shorter_than_the_longest_admitted_is_served(
                     "served_model_name": "FastH3",
                     "max_running_requests": 1,
                     "max_model_len": 1024,
-                    # One GPU holds the weights and a 10-second clip's calls only beside a
-                    # larger share of its memory than the default.
+                    # One GPU holds the weights and a 10-second clip's calls
+                    # only beside a larger share of its memory than the
+                    # default.
                     "mem_fraction_static": 0.9,
                     "video_config": {
                         "max_seconds": 10,
@@ -192,4 +197,18 @@ def test_a_clip_shorter_than_the_longest_admitted_is_served(
         response = api.post("/v1/videos/sync", json=request)
         media.assert_generated(
             response, size=SIZE, frames=shortest, media_format=media.MINIMAX_H3
+        )
+
+        longest = 243
+        tokenizer = media.tokenizer(assets.CHECKPOINTS["fasth3"])
+        request = media.t2va_request(
+            "FastH3",
+            media.exact_prompt(tokenizer, TEXT_CAPACITIES[0]),
+            longest,
+            43,
+            size=SIZE,
+        )
+        response = api.post("/v1/videos/sync", json=request)
+        media.assert_generated(
+            response, size=SIZE, frames=longest, media_format=media.MINIMAX_H3
         )

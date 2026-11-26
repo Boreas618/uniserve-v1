@@ -188,12 +188,17 @@ impl ModelRunner {
             bail!("the model's processor states no request the deployment admits");
         }
 
+        // A call's tensors over the prompt's own tokens (its ids and offsets, the text
+        // encoder's rows of them) grow with the prompt, so each record's prompt fills the
+        // capacity it is measured in: the processor's prompt, its last token repeated.
         let mut records = Vec::new();
         for media in largest {
             for &capacity in &served.text_capacities {
                 if capacity >= media.capacity.text_rows {
                     let mut record = media.clone();
                     record.capacity.text_rows = capacity;
+                    let last = record.prompt.last().copied().unwrap_or_default();
+                    record.prompt.resize(capacity as usize, last);
                     records.push(Arc::new(record));
                 }
             }
