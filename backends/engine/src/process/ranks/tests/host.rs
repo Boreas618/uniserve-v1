@@ -45,7 +45,14 @@ fn layout_launch(tensor: usize, data_parallel: usize) -> EngineArgs {
 /// over two layers, of which the rank keeps its share, and a recurrent state of the same share,
 /// in 64-position blocks stored in `stored`.
 fn rank_cache(tensor: usize, stored: DType) -> CacheLayout {
-    let heads = HEADS / tensor;
+    rank_cache_of(HEADS, tensor, stored)
+}
+
+/// [`rank_cache`] of a model of `kv_heads` key-value heads: a rank keeps `kv_heads / tensor` of
+/// them, or one when the group has more ranks than heads (each head then replicated on
+/// `tensor / kv_heads` ranks).
+fn rank_cache_of(kv_heads: usize, tensor: usize, stored: DType) -> CacheLayout {
+    let heads = (kv_heads / tensor).max(1);
     let field = |name: &str, dim: usize| StateField {
         name: name.to_owned(),
         dtype: DType::BF16,
@@ -219,6 +226,64 @@ fn no_two_layouts_state_one_host_region_with_two_shapes_and_an_epoch_of_each_ope
                 "the epoch of layout {:?} is refused: {error:#}",
                 layouts[index]
             );
+        }
+        if let Some(mut serving) = previous.replace(head) {
+            serving.close().unwrap();
+        }
+    }
+    previous.unwrap().close().unwrap();
+}
+
+/// A model of fewer key-value heads than a group's ranks replicates its heads, so a rank of TP4
+/// lays a block's part out as a rank of TP2 does while the block is split over twice the ranks:
+/// the two layouts still state host regions of their own, and a Storage Server opens a TP4
+/// epoch beside a TP2 one rather than refusing a region named alike with another unit size.
+#[test]
+fn a_layout_that_replicates_heads_states_host_regions_of_its_own_and_opens_beside() {
+    let opens: Vec<Open> = (1..)
+        .zip([2, 4])
+        .map(|(epoch, tensor)| {
+            let mut launch = layout_launch(tensor, 1);
+            launch.epoch = epoch;
+            launch.engine = epoch;
+            let cache = rank_cache_of(2, tensor, DType::BF16);
+            session(&launch, &cache, tensor as u32)
+        })
+        .collect();
+    let host = |open: &Open| -> Vec<Region> {
+        open.regions
+            .iter()
+            .filter(|region| region.tier == Medium::Host)
+            .cloned()
+            .collect()
+    };
+    let (tp2, tp4) = (host(&opens[0]), host(&opens[1]));
+    assert!(!tp2.is_empty());
+    // A rank's part is alike, the unit (the whole block over the ranks) is not.
+    assert_eq!(tp2[0].part_bytes, tp4[0].part_bytes);
+    assert_ne!(tp2[0].unit_bytes, tp4[0].unit_bytes);
+    for region in &tp4 {
+        assert!(
+            tp2.iter().all(|other| other.name != region.name),
+            "{} is stated by TP2 and TP4",
+            region.name
+        );
+    }
+
+    let server = StorageServer::start();
+    let mut previous: Option<StorageClient> = None;
+    for open in opens {
+        let epoch = open.epoch;
+        let mut head = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            epoch,
+            epoch,
+            server.claim(epoch),
+        )
+        .unwrap();
+        if let Err(error) = head.open(open) {
+            panic!("the epoch {epoch} is refused: {error:#}");
         }
         if let Some(mut serving) = previous.replace(head) {
             serving.close().unwrap();
