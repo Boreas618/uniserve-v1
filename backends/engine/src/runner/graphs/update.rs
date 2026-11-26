@@ -1,8 +1,8 @@
-//! Graph state, generation transitions, axis configuration, and shadow helpers for [`Graphs`].
+//! Graph state, generation transitions, axis configuration, and profile helpers for [`Graphs`].
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use ops::allocator::ALIGNMENT;
 use ops::breaks::BREAK;
@@ -22,10 +22,9 @@ use crate::error::{Error, Result};
 
 /// The rehearsal region of a runner's standing update room (`docs/configuration.md`): device
 /// memory as large as the runner's region, which a rehearsal of a bucket on the capture thread
-/// ([`Graphs::rehearse`]) and a detached paired forward on the shadow thread
-/// ([`Graphs::compare_detached`]) each compute in, its input tensors at its start and its
-/// allocations after them. Each takes the lease for its whole use and returns it only once the
-/// device passed what it issued there, so the two never compute in it at once.
+/// ([`Graphs::rehearse`]) computes in, its input tensors at its start and its allocations after
+/// them. A rehearsal takes the lease for its whole use and returns it only once the device passed
+/// what it issued there, so no two rehearsals compute in it at once.
 pub(crate) struct RehearsalRegion {
     pub(super) memory: DeviceAllocation,
     pub(super) lease: std::sync::Mutex<()>,
@@ -39,14 +38,6 @@ impl RehearsalRegion {
             lease: std::sync::Mutex::new(()),
         })
     }
-
-    /// The region's memory as a device range.
-    pub(super) fn range(&self) -> DeviceRange {
-        DeviceRange::new(
-            platform::DevicePtr::from_address(self.memory.address()),
-            self.memory.len(),
-        )
-    }
 }
 
 /// The device side of a runner's graphs.
@@ -55,8 +46,7 @@ pub(super) struct Cuda {
     /// The stream these graphs' captures are replayed on: their own, or for graphs beside a
     /// runner's, the runner's, whose step markers the captured range markers read.
     pub(super) replays_on: Stream,
-    /// The context that launches: a serving runner's eager and paired forwards compute under
-    /// it, and graphs beside them capture under it. A rehearsal's graphs derive each rehearsal's
+    /// The context that launches: a serving runner's eager forwards compute under it, and graphs beside them capture under it. A rehearsal's graphs derive each rehearsal's
     /// context from it.
     pub(super) launching: Context,
     /// The runner's region: its input tensors, then its allocator's.
@@ -64,9 +54,8 @@ pub(super) struct Cuda {
     /// Recorded on the stream behind each replay and eager forward: what a reader of the
     /// outputs waits on.
     pub(super) done: Event,
-    /// The device memory rehearsals of these graphs' buckets and the runner's detached paired
-    /// forwards run in, a region as large as the runner's: made by the first
-    /// [`Graphs::rehearsal`] or [`Graphs::detached`] of the graphs and shared by every graphs
+    /// The device memory rehearsals of these graphs' buckets run in, a region as large as the
+    /// runner's: made by the first [`Graphs::rehearsal`] of the graphs and shared by every graphs
     /// made from them so. Held for as long as any of them, so no generation allocates or
     /// releases it beside the serving graphs. `None` until the first such graphs are made.
     pub(super) rehearsal: RefCell<Option<Arc<RehearsalRegion>>>,
@@ -87,16 +76,10 @@ pub(super) struct State {
     pub(super) stamp: Option<u64>,
     /// The launch table of each profiled bucket.
     pub(super) profiles: HashMap<Bucket, Table>,
-    /// The launch table of each profiled bucket's paired forwards ([`Forward::paired_forwards`]):
-    /// kernels a generation's shadow pass launches beside the bucket's own, which no graph
-    /// captures.
-    ///
-    /// [`Forward::paired_forwards`]: crate::runner::Forward::paired_forwards
-    pub(super) paired: HashMap<Bucket, Table>,
-    /// Distinct `(dtype, merged_rank)` layouts written during profiling, used to compile and load
-    /// the `difference` + `fill` kernels shadow comparisons invoke on those outputs.
+    /// Distinct `(dtype, merged_rank)` layouts written during profiling: what a per-operator
+    /// comparison of the resident shadow sandbox compiles its `difference` kernels for.
     pub(super) written_layouts: std::collections::HashSet<(tensor::DType, usize)>,
-    /// The most one paired call of each profiled bucket's forward carves from a shadow region
+    /// The most one compared call of each profiled bucket's forward carves from a shadow region
     /// ([`shadowed`]).
     pub(super) shadows: HashMap<Bucket, u64>,
     /// The values area of a slot that holds the copies of each profiled bucket's forward at any
@@ -113,8 +96,7 @@ pub(super) struct State {
     /// The input buffer: page-locked for graphs that serve or rehearse, and made at the first
     /// use over ordinary host memory for graphs that hold no device or capture beside.
     pub(super) buffer: Option<InputBuffer>,
-    /// The step prepared for a bucket, until the replay, the eager forward or the paired
-    /// forward that issues it.
+    /// The step prepared for a bucket, until the replay or the eager forward that issues it.
     pub(super) prepared: Option<Prepared>,
     /// The step the next replay or eager forward is, when the worker stated one
     /// ([`Graphs::mark_step`]): its batch's number.
@@ -122,12 +104,6 @@ pub(super) struct State {
     /// The step id for aligning local TP ranks in [`Graphs::replay`]; kept independent of
     /// `step` so [`Graphs::bracket_step`] can consume `step` without suppressing replay alignment.
     pub(super) align_step: Option<u64>,
-    /// What paired forwards are compared with, once the device's scratch pool gave its region
-    /// ([`Graphs::set_shadow`]).
-    pub(super) shadow: Option<Arc<Mutex<ops::Comparison>>>,
-    /// The pairs the paired forwards of the generation being prepared could not compare, each
-    /// with the reason.
-    pub(super) uncompared: Vec<String>,
     /// The kernels the serving forwards launched since the graphs were made: a replay's
     /// captured kernel nodes, an eager forward's launches ([`Graphs::launches`]).
     pub(super) launches: u64,
@@ -145,21 +121,18 @@ pub(super) struct State {
     pub(super) kernels: BTreeMap<KernelLaunch, u64>,
 }
 
-/// The step prepared for a bucket ([`Graphs::prepare_inputs`], [`Graphs::unpaired`]).
+/// The step prepared for a bucket ([`Graphs::prepare_inputs`]).
 pub(super) enum Prepared {
     /// The bucket's inputs, in this slot of the input buffer, for the graph of the generation
     /// of this number (`None` for an eager forward), with the leading column bytes to copy.
     Inputs(Bucket, usize, Option<u64>, u64),
-    /// A paired forward of the bucket that its runner prepared no inputs for: it runs nothing
-    /// (`Graphs::agreement` judges no step of it).
-    Unpaired(Bucket),
 }
 
 impl Prepared {
     /// The bucket the step is of.
     pub(super) const fn bucket(&self) -> &Bucket {
         match self {
-            Self::Inputs(bucket, _, _, _) | Self::Unpaired(bucket) => bucket,
+            Self::Inputs(bucket, _, _, _) => bucket,
         }
     }
 }
@@ -478,7 +451,7 @@ impl Graphs {
     ///
     /// Set it before graphs beside these are made ([`Graphs::beside`]): their context lends the
     /// load as it stands, so the graphs they capture count into the same counters. A rehearsal
-    /// and a paired forward count nothing.
+    /// and a shadow probe step count nothing.
     ///
     /// # Errors
     ///
@@ -626,22 +599,19 @@ impl Graphs {
         graph.plan_retarget(&next, replaced, pairs, pre_instantiate)
     }
 
-    /// Begins preparing `next` beside the serving generation for paired forwards alone, when the
-    /// generation captures the runner's graphs for another shape of it (`Runner::reshape`): no
-    /// bucket of these graphs is examined, since the shape's graphs are captured for graphs of
-    /// their own ([`Graphs::over`]), and a paired forward of a bucket of these graphs compares
-    /// each function the generation changes with the serving one ([`Graphs::compare_detached`]). The
-    /// preparation ends with [`Graphs::rollback`] of `next`, at the switch to the shape as when
-    /// the generation is given back. Beginning runs no forward.
+    /// Begins preparing `next` beside the serving generation when the generation captures the
+    /// runner's graphs for another shape of it (`Runner::reshape`): no bucket of these graphs is
+    /// examined, since the shape's graphs are captured for graphs of their own
+    /// ([`Graphs::over`]). The preparation ends with [`Graphs::rollback`] of `next`, at the switch
+    /// to the shape as when the generation is given back. Beginning runs no forward.
     ///
     /// # Errors
     ///
     /// As [`Graphs::prepare`].
-    pub fn pair(&self, next: Arc<Generation>) -> Result<()> {
+    pub fn prepare_shape(&self, next: Arc<Generation>) -> Result<()> {
         let mut state = self.state.borrow_mut();
         check_steady_for_next(&state, &next)?;
 
-        state.uncompared.clear();
         state.update = Update::Preparing {
             next,
             examined: BTreeSet::new(),
@@ -765,25 +735,6 @@ impl Graphs {
             pending,
         };
         Ok(())
-    }
-
-    /// Gives these graphs the region the shadow outputs of compared calls are written in:
-    /// device memory of the scratch pool, which no serving forward reads.
-    ///
-    /// # Errors
-    ///
-    /// For graphs that hold no device.
-    pub fn set_shadow(&self, region: platform::Buffer) -> Result<()> {
-        self.cuda()?;
-
-        self.state.borrow_mut().shadow = Some(Arc::new(Mutex::new(ops::Comparison::new(region))));
-        Ok(())
-    }
-
-    /// The pairs the paired forwards of the generation being prepared could not compare, each
-    /// with the reason: what the update has no evidence for.
-    pub fn uncompared(&self) -> Vec<String> {
-        self.state.borrow().uncompared.clone()
     }
 
     /// Commits the trial of generation `number`: every bucket the generation still held switches
@@ -994,47 +945,6 @@ impl Graphs {
     }
 }
 
-/// `tokens`, a step's chosen tokens on the device, on the host as `u32`s.
-///
-/// # Errors
-///
-/// A tensor of no integer element type, or a device that cannot be read.
-/// What reads a forward's chosen tokens, and its most likely tokens at each position when the
-/// runner states them, from the forward's outputs ([`Graphs::agreement`]).
-pub(crate) type Read<'a> = dyn Fn(&[Tensor]) -> Option<(Tensor, Option<Tensor>)> + 'a;
-
-/// What one side of a paired forward chose ([`Graphs::agreement`]): the token at each position,
-/// and the most likely tokens at each, most likely first (empty when the runner states none).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Chosen {
-    pub(crate) tokens: Vec<u32>,
-    pub(crate) candidates: Vec<Vec<u32>>,
-}
-
-/// The rows of `rows`, a `[positions, k]` tensor of token ids, on the host.
-pub(super) fn host_rows(rows: &Tensor) -> Result<Vec<Vec<u32>>> {
-    let read = match rows.dtype() {
-        tensor::DType::U32 => rows.to_vec2::<u32>(),
-        _ => rows
-            .to_dtype(tensor::DType::U32)
-            .and_then(|rows| rows.to_vec2::<u32>()),
-    };
-    read.map_err(|error| Error::Invalid(format!("reading the most likely tokens: {error}")))
-}
-
-pub(super) fn host_tokens(tokens: &Tensor) -> Result<Vec<u32>> {
-    let read = match tokens.dtype() {
-        tensor::DType::U32 => tokens.to_vec1::<u32>(),
-        tensor::DType::I64 => tokens
-            .to_vec1::<i64>()
-            .map(|tokens| tokens.into_iter().map(|token| token as u32).collect()),
-        _ => tokens
-            .to_dtype(tensor::DType::U32)
-            .and_then(|tokens| tokens.to_vec1::<u32>()),
-    };
-    read.map_err(|error| Error::Invalid(format!("reading the chosen tokens: {error}")))
-}
-
 /// Whether two launch tables hold the same launches: the same operators with the same keys in
 /// the same order, breaks included. Module paths are not compared: they name where a launch
 /// was issued, not what it launches.
@@ -1147,7 +1057,6 @@ pub(super) fn check_prepared_copies(
 /// pending until installed.
 pub(super) fn begin_preparing(state: &mut State, next: Arc<Generation>, buckets: &[Bucket]) {
     let examined: BTreeSet<Bucket> = buckets.iter().cloned().collect();
-    state.uncompared.clear();
     state.update = Update::Preparing {
         next,
         pending: examined.clone(),
@@ -1266,7 +1175,6 @@ impl State {
             update: Update::Steady,
             stamp: None,
             profiles: HashMap::new(),
-            paired: HashMap::new(),
             written_layouts: std::collections::HashSet::new(),
             shadows: HashMap::new(),
             inputs: HashMap::new(),
@@ -1277,8 +1185,6 @@ impl State {
             prepared: None,
             step: None,
             align_step: None,
-            shadow: None,
-            uncompared: Vec::new(),
             launches: 0,
             replays: 0,
             eager: 0,
@@ -1427,7 +1333,7 @@ pub(crate) fn input_bound(copies: &[(u64, u64, u64)]) -> u64 {
 }
 
 /// The launch table of the forward `recorded` states, the fingerprint of each entry, and the
-/// most one of its launches carves from a shadow region when it is paired: its outputs and the
+/// most one of its launches carves from a shadow region when it is compared: its outputs and the
 /// operands it writes in place. A graph break carves nothing.
 pub(super) fn shadowed(recorded: Recorded) -> (Table, Vec<u64>, u64) {
     let mut most = 0;

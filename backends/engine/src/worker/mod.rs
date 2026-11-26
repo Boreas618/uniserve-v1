@@ -23,10 +23,6 @@
 //!   them. Such work is a media request's reading, encoding and muxing on its runner's thread
 //!   pool, which the second turn writes out, and a token step the device computes while the
 //!   worker issues the next batch behind it, which the second turn reads;
-//! - a **shadow batch** of the generation being prepared: one paired forward
-//!   ([`Graphs::compare_detached`](crate::runner::graphs::Graphs::compare_detached)) in which every call of a
-//!   function the generation changes is computed by both sides on the same inputs. It reads the
-//!   device block tables, so it takes a number;
 //! - a completion of the buffer pool to **map** into the rank's device block tables, and
 //!   requests to **stamp** ([`BlockTables`]);
 //! - the **capture** of the runners' buckets (warm-up), which hands them to the capture thread;
@@ -173,14 +169,13 @@ pub mod completion;
 pub use crate::error::{Error, Result};
 pub(crate) mod queue;
 pub(crate) mod sequences;
-pub(crate) mod shadow;
 mod thread;
 pub(crate) mod watchdog;
 
 use self::thread::Thread;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -190,10 +185,9 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::Receiver;
 use ops::Generation;
 use platform::DeviceId;
-use service::lock;
 use storage::runtime::{Completion, GroupId, Request, RequestId};
 
-use crate::batch::{Batch, BatchId, Shape};
+use crate::batch::{Batch, BatchId};
 
 use self::completion::{Status, Submission, Waker};
 
@@ -206,7 +200,6 @@ use crate::memory::tables::BlockTables;
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::{Graph, Launches};
 use crate::runner::{GraphOptions, Runner};
-use crate::runner::step::Scratch;
 
 use self::capture::{Capturer, Key, Readiness};
 
@@ -243,9 +236,6 @@ pub(crate) struct Reshape {
     /// Whether every bucket of the runners the options shape nothing of is captured again as
     /// well: CUPTI samples the graphs' program counters otherwise than for the serving ones.
     pub(crate) recapture: bool,
-    /// The functions the generation's model changes, by the paths their kernels are registered
-    /// at: what the generation's paired forwards compute with both sides.
-    pub(crate) compared: Vec<String>,
 }
 
 /// What a kernel generation changes of a worker's runners beside their kernels
@@ -268,11 +258,9 @@ pub(crate) enum Change {
 
 /// What a generation of other kernel sources changes of a worker's runners ([`Change::Sources`]):
 /// the key of each serving module compiled from a changed source, mapped to the key the
-/// generation compiles it under (`ops::Generation::replaced`), and the functions whose calls
-/// launch those modules with the update's tolerance, which its paired forwards compare.
+/// generation compiles it under (`ops::Generation::replaced`).
 pub(crate) struct Sources {
     pub(crate) replaced: BTreeMap<compile::Key, compile::Key>,
-    pub(crate) compared: Vec<String>,
 }
 
 /// What a kernel generation of other modules prepares of a worker's runners ([`Change::Model`]):
@@ -287,8 +275,6 @@ pub(crate) struct Replacement {
     /// Whether every bucket is captured again, whatever its launches: CUPTI samples the graphs'
     /// program counters otherwise than for the serving ones.
     pub(crate) recapture: bool,
-    /// The functions the model changes, as [`Reshape::compared`].
-    pub(crate) compared: Vec<String>,
 }
 
 /// The generation a profile run of a generation keys its modules under: `serving`, the
@@ -318,13 +304,9 @@ pub(crate) struct Profiled {
     /// none), with the graph's launches, in the order the runner states them: what the capture
     /// thread captures again.
     pub(crate) changed: Vec<(Bucket, Option<Launches>)>,
-    /// Every launch-table entry the model's forwards of every bucket, eager ones and paired ones
-    /// included, launch, as `(operator, entry)`: the modules a generation loads before its
-    /// captures and its shadow pass.
+    /// Every launch-table entry the model's forwards of every bucket, eager ones included,
+    /// launch, as `(operator, entry)`: the modules a generation loads before its captures.
     pub(crate) keys: BTreeSet<(Cow<'static, str>, String)>,
-    /// The kernel paths of the calls whose launches differ, in a bucket the runner serves from a
-    /// graph: the functions the model changes, which its paired forwards compare.
-    pub(crate) paths: BTreeSet<String>,
     /// Whether every forward of the model fits the runner's region and the host values of a
     /// replay fit a slot of its input buffer: a model that does not computes in a shape of its
     /// own ([`Change::Shapes`]).
@@ -465,26 +447,6 @@ pub(crate) enum Job {
         sequence: u64,
         wait: Option<PassGate>,
     },
-    /// Run the paired forward of one shadow batch: the generation `batch.kernels` names, which
-    /// is being prepared, computes the batch with every call of a changed function computed by
-    /// both sides on the same inputs. While a generation is prepared, the worker takes the
-    /// batch's snapshot and the shadow thread computes the forward ([`shadow`]); the batch's
-    /// remainder then waits as [`Job::Paired`].
-    Shadow {
-        batch: Arc<Batch>,
-        /// The shadow batch's number, as a batch's.
-        sequence: u64,
-    },
-    /// The remainder of shadow batch `batch`, numbered `sequence`, whose paired forward runner
-    /// `runner`'s detached graphs compute on the shadow thread: it waits until the snapshot's
-    /// copies passed on the device, when the batch's number ends, and then, `compared` set,
-    /// until the forward ended, when the batch ends with the comparison's outcome.
-    Paired {
-        batch: Arc<Batch>,
-        sequence: u64,
-        runner: usize,
-        compared: bool,
-    },
     /// Map `completion`, the buffer pool's response to `request` numbered `id`, into the rank's
     /// device block tables under `slot` ([`BlockTables::map`]).
     Map {
@@ -538,13 +500,10 @@ pub(crate) enum Job {
 }
 
 impl Job {
-    /// The batch the job executes, ends or shadows.
+    /// The batch the job executes or ends.
     fn batch(&self) -> Option<&Batch> {
         match self {
-            Self::Execute { batch, .. }
-            | Self::Resume { batch, .. }
-            | Self::Shadow { batch, .. }
-            | Self::Paired { batch, .. } => Some(batch),
+            Self::Execute { batch, .. } | Self::Resume { batch, .. } => Some(batch),
             _ => None,
         }
     }
@@ -554,7 +513,6 @@ impl Job {
     fn runs_forwards(&self) -> bool {
         match self {
             Self::Execute { batch, .. } => forwards(batch),
-            Self::Shadow { .. } => true,
             _ => false,
         }
     }
@@ -562,7 +520,7 @@ impl Job {
     /// The number of the batch whose remainder the job is, which waits for its host work.
     fn waits(&self) -> Option<u64> {
         match self {
-            Self::Resume { sequence, .. } | Self::Paired { sequence, .. } => Some(*sequence),
+            Self::Resume { sequence, .. } => Some(*sequence),
             _ => None,
         }
     }
@@ -574,8 +532,6 @@ impl Job {
             Self::Execute { .. } => c"evoserve.worker.execute",
             Self::Resume { .. } => c"evoserve.worker.resume",
             Self::Pass { .. } => c"evoserve.worker.pass",
-            Self::Shadow { .. } => c"evoserve.worker.shadow",
-            Self::Paired { .. } => c"evoserve.worker.paired",
             Self::Map { .. } => c"evoserve.worker.map",
             Self::Stamp(_) => c"evoserve.worker.stamp",
             Self::Capture => c"evoserve.worker.capture",
@@ -589,10 +545,6 @@ impl Job {
         }
     }
 }
-
-/// The function whose two sides an update's paired forward computes whole when a probe attaches
-/// to it.
-pub(super) const MODEL_FORWARD: &str = "Model::forward";
 
 /// What the job is, as a stall report and a failure name the work in flight.
 impl std::fmt::Display for Job {
@@ -611,24 +563,6 @@ impl std::fmt::Display for Job {
             Self::Pass { sequence, .. } => write!(
                 formatter,
                 "passing job {sequence}, which another rank runs alone"
-            ),
-            Self::Shadow { batch, .. } => write!(
-                formatter,
-                "shadowing generation {} on batch {} of function {:?} ({})",
-                batch.kernels, batch.id.0, batch.function, batch.shape
-            ),
-            Self::Paired {
-                batch, compared, ..
-            } => write!(
-                formatter,
-                "ending shadow batch {} of generation {} once its paired forward {}",
-                batch.id.0,
-                batch.kernels,
-                if *compared {
-                    "ended"
-                } else {
-                    "took its snapshot"
-                }
             ),
             Self::Map { id, .. } => write!(
                 formatter,
@@ -744,21 +678,8 @@ pub struct Worker {
     readiness: Arc<Readiness>,
     queue: Arc<Queue>,
     counters: Arc<Counters>,
-    /// What the generation update in flight has no comparison for; see [`Worker::uncompared`].
-    uncompared: Arc<Mutex<Vec<String>>>,
-    /// Largest relative output differences recorded by paired forwards of the current preparation.
-    comparison_diffs: Arc<Mutex<Vec<f64>>>,
-    /// What the update in flight's paired forwards computed by both sides; see
-    /// [`Worker::paired`].
-    paired: Arc<AtomicU64>,
-    /// The shapes whose paired forward of the generation update in flight compared no call of a
-    /// function it changes; see [`Worker::barren`].
-    barren: Arc<Mutex<HashSet<Shape>>>,
     /// The device's fault, which the worker thread settles; see [`Worker::on_fault`].
     fault: Arc<Fault>,
-    /// What a paired forward's rows may take of the scratch page set of the first runner that
-    /// was lent one; see [`Worker::scratch`].
-    scratch: Option<Scratch>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -809,7 +730,6 @@ impl Worker {
 
         // Each runner's forward is instanced twice for the capture thread: over graphs beside
         // the runner's, which capture, and over a rehearsal's, which run kernels' first uses.
-        let scratch = runners.iter().find_map(|runner| runner.scratch());
         let mut instances = capture::Instances::new();
         for (index, runner) in runners.iter().enumerate() {
             let graphs = runner.graphs();
@@ -822,16 +742,6 @@ impl Worker {
             );
         }
         let capturer = Capturer::spawn(device, instances, Arc::clone(&queue))?;
-
-        // Each runner's detached paired forwards compute over graphs of their own and a snapshot
-        // of slot state, made here once, before the warm-up, as part of the rank's standing
-        // update room; the shadow thread computes them.
-        let mut runners = runners;
-        let detached = runners
-            .iter_mut()
-            .map(|runner| runner.detach())
-            .collect::<Result<Vec<_>>>()?;
-        let shadows = shadow::Shadows::spawn(device, Arc::clone(&queue))?;
 
         // The communicators the runners issue on, each once: several runners of a rank may share
         // a group.
@@ -858,15 +768,7 @@ impl Worker {
         let readiness = Arc::new(Readiness::default());
         let first = kernels.number();
         let counters = Arc::new(Counters::default());
-        let uncompared = Arc::new(Mutex::new(Vec::new()));
-        let comparison_diffs = Arc::new(Mutex::new(Vec::new()));
-        let paired = Arc::new(AtomicU64::new(0));
-        let barren = Arc::new(Mutex::new(HashSet::new()));
         let fault = Arc::new(Fault::default());
-        let free_lists = runners
-            .iter()
-            .map(|runner| thread::free_list(runner.graphs()))
-            .collect::<Result<Vec<_>>>()?;
 
         let state = Thread::new(
             device,
@@ -877,11 +779,6 @@ impl Worker {
             capturer,
             Arc::clone(&readiness),
             Arc::clone(&counters),
-            Arc::clone(&uncompared),
-            Arc::clone(&comparison_diffs),
-            (Arc::clone(&paired), Arc::clone(&barren)),
-            free_lists,
-            (shadows, detached),
             Arc::clone(&fault),
             tables,
             sequences,
@@ -904,12 +801,7 @@ impl Worker {
             readiness,
             queue,
             counters,
-            uncompared,
-            comparison_diffs,
-            paired,
-            barren,
             fault,
-            scratch,
             thread: Some(thread),
         })
     }
@@ -922,13 +814,6 @@ impl Worker {
     /// The worker group the device is a rank of.
     pub(crate) fn group(&self) -> GroupId {
         self.group
-    }
-
-    /// What a paired forward's rows may take of the scratch page set the rank's runner was lent
-    /// ([`Scratch`]), which decides the calls of a shadow batch it computes; `None` for a rank
-    /// whose runners were lent none.
-    pub(crate) fn scratch(&self) -> Option<Scratch> {
-        self.scratch
     }
 
     /// The rank's place among those that report to the group's [`Sequences`].
@@ -1010,19 +895,6 @@ impl Worker {
             batch: Arc::new(batch),
             sequence: None,
             guard: None,
-        })
-    }
-
-    /// Submits the paired forwards of the shadow batch `batch`, the group's job number `sequence`
-    /// ([`Job::Shadow`]).
-    ///
-    /// # Errors
-    ///
-    /// As [`Queue::submit`].
-    pub(crate) fn shadow(&self, sequence: u64, batch: impl Into<Arc<Batch>>) -> Result<Submission> {
-        self.queue.submit(Job::Shadow {
-            batch: batch.into(),
-            sequence,
         })
     }
 
@@ -1227,6 +1099,7 @@ impl Worker {
                     .saturating_add(peak.max(region))
                     .saturating_add(own)
                     .saturating_add(measure.storage);
+
                 Ok(Some(Measured {
                     keys: graphs.keys(),
                     peak,
@@ -1441,7 +1314,7 @@ impl Worker {
     }
 
     /// The batches executed since the worker started; the nanoseconds it spent in jobs that run a
-    /// runner's forwards: batches, captures, preparations and paired forwards; and the kernels its
+    /// runner's forwards: batches, captures and preparations; and the kernels its
     /// runners' serving forwards launched, each replay's captured kernel nodes and each eager
     /// forward's launches ([`Graphs::launches`](crate::runner::graphs::Graphs::launches)). A
     /// runner's `execute` returns once the device completed the step, so the time is the device's
@@ -1452,37 +1325,6 @@ impl Worker {
             self.counters.forward_ns.load(Ordering::Relaxed),
             self.counters.launches.load(Ordering::Relaxed),
         )
-    }
-
-    /// What the generation update in flight has no comparison for, each with the reason: the
-    /// kernels the generation adds, which nothing serving computes, and the pairs its paired
-    /// forwards could not compare. Empty states that every kernel the update replaced and a
-    /// shadow batch reached was compared. It is cleared when the next preparation begins.
-    pub(crate) fn uncompared(&self) -> Vec<String> {
-        lock(&self.uncompared).clone()
-    }
-
-    /// Whether the paired forward of a batch of `shape` compared no call of a function the
-    /// generation update in flight changes: a forward launches the same calls whatever the batch,
-    /// so no later batch of the shape compares one, and the shadow pass shadows it no more
-    /// (`crate::executor::Shadow`). Cleared when the next preparation begins.
-    pub(crate) fn barren(&self, shape: &Shape) -> bool {
-        lock(&self.barren).contains(shape)
-    }
-
-    /// The paired forwards of the generation update in flight that compared it since its
-    /// preparation began: those that compared at least one call of a function it changes, and,
-    /// for a generation that changes none, those a probe of `Model::forward` judged. A shadow
-    /// batch the runner cannot pair, and a paired forward that reached no changed call, count
-    /// none; it starts at zero with each preparation.
-    pub(crate) fn paired(&self) -> u64 {
-        self.paired.load(Ordering::Relaxed)
-    }
-
-    /// Largest relative output differences observed by paired forwards of the generation update
-    /// in flight, cleared when the next preparation begins.
-    pub(crate) fn comparison_diffs(&self) -> Vec<f64> {
-        lock(&self.comparison_diffs).clone()
     }
 
     /// Closes the queue and joins the thread: the job in flight ends, and the jobs still queued
@@ -1561,7 +1403,6 @@ fn profiled(
     let eager = capture.eager_buckets();
 
     let mut changed = Vec::new();
-    let mut paths = BTreeSet::new();
     let mut fits = true;
     for (bucket, replays) in captured
         .iter()
@@ -1576,9 +1417,6 @@ fn profiled(
 
         fits &= crate::runner::graphs::input_bound(&launches.copies) <= values;
         let kept = held.get(bucket);
-        if let Some(kept) = kept {
-            paths.extend(changed_paths(kept, &launches));
-        }
         if moved || kept != Some(&launches) {
             changed.push((bucket.clone(), kept.cloned()));
         }
@@ -1592,63 +1430,15 @@ fn profiled(
         fits,
         "a runner's buckets were profiled with another model"
     );
-    // Every bucket's launch tables, its paired forwards' among them, are the model's now that
-    // each was profiled with it (`Graphs::forward_launches`).
+    // Every bucket's launch tables are the model's now that each was profiled with it
+    // (`Graphs::forward_launches`).
     let keys = graphs.keys();
     Ok(Profiled {
         instances,
         changed,
         keys,
-        paths,
         fits,
     })
-}
-
-/// The kernel paths of the calls whose launches differ between `held`, a graph's, and `next`,
-/// the same bucket's forward of another model: where the tables are the same calls, each call
-/// whose fingerprint differs; otherwise each call either side launches that the other does not,
-/// with its fingerprint. A call's path is the first word of its entry (`ops::call`); graph breaks
-/// and modules launched outside an operator name no function.
-fn changed_paths(held: &Launches, next: &Launches) -> BTreeSet<String> {
-    let function = |operator: &str, entry: &str| -> Option<String> {
-        let (path, _) = entry.split_once(' ')?;
-        (operator != "launch" && operator != ops::breaks::BREAK).then(|| path.to_owned())
-    };
-
-    let same_calls =
-        held.table.len() == next.table.len()
-            && held.table.iter().zip(&next.table).all(
-                |((operator, key, _), (other, other_key, _))| operator == other && key == other_key,
-            );
-    if same_calls {
-        return held
-            .table
-            .iter()
-            .zip(held.prints.iter().zip(&next.prints))
-            .filter(|(_, (one, other))| one != other)
-            .filter_map(|((operator, key, _), _)| function(operator, key))
-            .collect();
-    }
-
-    let calls = |launches: &Launches| -> BTreeMap<(String, String, u64), usize> {
-        let mut calls = BTreeMap::new();
-        for ((operator, key, _), print) in launches.table.iter().zip(&launches.prints) {
-            *calls
-                .entry((operator.to_string(), key.clone(), *print))
-                .or_insert(0) += 1;
-        }
-        calls
-    };
-    let (one, other) = (calls(held), calls(next));
-    one.iter()
-        .filter(|(call, count)| other.get(*call) != Some(count))
-        .chain(
-            other
-                .iter()
-                .filter(|(call, count)| one.get(*call) != Some(count)),
-        )
-        .filter_map(|((operator, key, _), _)| function(operator, key))
-        .collect()
 }
 
 #[cfg(test)]

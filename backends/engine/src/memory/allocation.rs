@@ -413,9 +413,6 @@ pub(crate) trait PoolAllocator {
     /// The device the pool allocates on.
     fn device(&self) -> DeviceId;
 
-    /// Allocates one contiguous buffer of `bytes` from `pool`.
-    fn allocate(&mut self, pool: platform::PoolKind, bytes: usize) -> Result<platform::Buffer>;
-
     /// Allocates `parts` independently releasable parts of `bytes` each from `pool`.
     fn allocate_parts(
         &mut self,
@@ -431,10 +428,6 @@ pub(crate) trait PoolAllocator {
 impl PoolAllocator for platform::Allocator {
     fn device(&self) -> DeviceId {
         platform::Allocator::device(self)
-    }
-
-    fn allocate(&mut self, pool: platform::PoolKind, bytes: usize) -> Result<platform::Buffer> {
-        Ok(platform::Allocator::allocate(self, pool, bytes)?)
     }
 
     fn allocate_parts(

@@ -995,8 +995,8 @@ pub struct Tuning {
     /// How long a job may stay in flight before it is reported stalled
     /// (`worker_config.watchdog_timeout`).
     pub watchdog_timeout: Duration,
-    /// How long a generation update's shadow pass and a peer's own preparation are waited for
-    /// (`worker_config.compare_timeout`).
+    /// How long the resident shadow sandbox's probe steps of a generation, and a peer's wait for
+    /// the generation's staged modules, may take (`worker_config.compare_timeout`).
     pub compare_timeout: Duration,
     /// Whether the processes emit their NVTX ranges (`profiling_config.nvtx_ranges`).
     pub nvtx_ranges: bool,

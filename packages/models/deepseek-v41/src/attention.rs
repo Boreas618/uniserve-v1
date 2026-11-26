@@ -1,4 +1,4 @@
-//! DeepSeek-V4.1's attention (`Attention`, `Compressor` and two-level 128K `Indexer`) over
+//! DeepSeek-V4.1's attention (`Attention`, `Compressor` and two-level sparse `Indexer`) over
 //! the 16-plane compact MXFP8/NVFP4 paged context layout.
 //!
 //! Layout (`PLANES = 16`, `PLANE_WIDTH = 1216` BF16 = `2,432 B` per plane):
@@ -48,8 +48,11 @@ const ENTRY_OFF_BF16: usize = 1024;
 /// Offset in BF16 elements of the packed MXFP4 index key (`96 B = 48 BF16`).
 const KEY_OFF_BF16: usize = 1168;
 
-/// Maximum query rows scored per scratch chunk during full-context Level-1 indexing (`128 MB` max).
-const INDEX_Q_CHUNK: usize = 256;
+/// Byte budget for the full-context Level-1 indexer `scores` scratch buffer per chunk.
+/// Computes dynamic query chunk rows (`budget / (capacity * sizeof(u32))`) following vLLM's
+/// `dense_logits_rows` pattern so context scales to 1M+ without hardcoded context caps, while
+/// keeping decode batches up to BS=64 unchunked at 1M (`capacity = 1,048,576` -> 64 rows = 256 MiB).
+const INDEX_SCORES_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 
 /// Where one layer's window key and optional compressed source lie in the 16-plane layout.
 #[derive(Clone, Copy, Debug)]
@@ -641,13 +644,16 @@ impl Indexer {
             return Ok(list);
         }
 
-        // Full-context indexing (layers 2, 8, 14, and candidate-source layer 20): chunk queries
-        // into blocks of at most `INDEX_Q_CHUNK` rows so score scratch stays <= 128 MB at 128K.
-        let q_chunk = if tokens <= 512 {
-            tokens.max(1)
-        } else {
-            INDEX_Q_CHUNK
-        };
+        // Full-context indexing (layers 2, 8, 14, and candidate-source layer 20): dynamically size
+        // the query chunk from `INDEX_SCORES_BUDGET_BYTES` so `scores` scratch stays <= 256 MiB
+        // across any context length (including 1M), while keeping decode batches unchunked.
+        let score_row_bytes = source
+            .capacity
+            .saturating_mul(std::mem::size_of::<u32>())
+            .max(1);
+        let q_chunk = (INDEX_SCORES_BUDGET_BYTES / score_row_bytes)
+            .max(1)
+            .min(tokens.max(1));
         let mut scores = Tensor::temporary(&[q_chunk, source.capacity], DType::U32);
 
         let mut cand_out = match self.is_candidate_source {

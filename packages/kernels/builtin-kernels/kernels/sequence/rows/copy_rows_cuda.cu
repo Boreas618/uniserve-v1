@@ -48,13 +48,30 @@ __device__ __forceinline__ Ptr select_ptr32(
     }
 }
 
+__device__ __forceinline__ uint4 ld_global_cs_u4(const uint4* ptr) {
+    uint32_t x, y, z, w;
+    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(x), "=r"(y), "=r"(z), "=r"(w)
+                 : "l"(ptr));
+    return make_uint4(x, y, z, w);
+}
+
+__device__ __forceinline__ void st_global_cs_u4(uint4* ptr, uint4 v) {
+    asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+                 : "memory");
+}
+
 __device__ __forceinline__ void copy_row_bytes(
     const uint8_t* __restrict__ s_ptr,
     uint8_t* __restrict__ d_ptr,
     int64_t row_bytes,
     int64_t lane_idx,
-    int64_t stride) {
-    // Fast path: 16-byte vectorized uint4 loads/stores when pointers and row width are 16B aligned.
+    int64_t stride,
+    bool stream_dst) {
+    // Fast path: 4-way unrolled 16-byte vectorized loads/stores with cache-streaming source reads
+    // (source snapshots are read once) and optional cache-streaming destination writes when the
+    // aggregate copy volume exceeds half of L2.
     if (((row_bytes & 15) == 0) &&
         ((reinterpret_cast<uintptr_t>(s_ptr) & 15) == 0) &&
         ((reinterpret_cast<uintptr_t>(d_ptr) & 15) == 0)) {
@@ -62,14 +79,26 @@ __device__ __forceinline__ void copy_row_bytes(
         const uint4* __restrict__ s4 = reinterpret_cast<const uint4*>(s_ptr);
         uint4* __restrict__ d4 = reinterpret_cast<uint4*>(d_ptr);
         int64_t i = lane_idx;
-        for (; i + stride < vecs; i += 2 * stride) {
-            const uint4 v0 = s4[i];
-            const uint4 v1 = s4[i + stride];
-            d4[i] = v0;
-            d4[i + stride] = v1;
-        }
-        if (i < vecs) {
-            d4[i] = s4[i];
+        if (stream_dst) {
+            for (; i + stride < vecs; i += 2 * stride) {
+                const uint4 v0 = ld_global_cs_u4(s4 + i);
+                const uint4 v1 = ld_global_cs_u4(s4 + i + stride);
+                st_global_cs_u4(d4 + i, v0);
+                st_global_cs_u4(d4 + i + stride, v1);
+            }
+            if (i < vecs) {
+                st_global_cs_u4(d4 + i, ld_global_cs_u4(s4 + i));
+            }
+        } else {
+            for (; i + stride < vecs; i += 2 * stride) {
+                const uint4 v0 = ld_global_cs_u4(s4 + i);
+                const uint4 v1 = ld_global_cs_u4(s4 + i + stride);
+                d4[i] = v0;
+                d4[i + stride] = v1;
+            }
+            if (i < vecs) {
+                d4[i] = ld_global_cs_u4(s4 + i);
+            }
         }
         return;
     }
@@ -134,7 +163,8 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_copy_rows_bytes(
     uint8_t* d_ptr = destination + static_cast<int64_t>(dst_row) * row_bytes;
     const int64_t lane_idx = static_cast<int64_t>(blockIdx.y) * blockDim.x + threadIdx.x;
     const int64_t stride = static_cast<int64_t>(gridDim.y) * blockDim.x;
-    copy_row_bytes(s_ptr, d_ptr, row_bytes, lane_idx, stride);
+    const bool stream_dst = (static_cast<int64_t>(count) * row_bytes) > (64LL << 20);
+    copy_row_bytes(s_ptr, d_ptr, row_bytes, lane_idx, stride, stream_dst);
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     __syncthreads();
@@ -217,7 +247,9 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_copy_rows_batch32_byt
     uint8_t* d_ptr = d_base + static_cast<int64_t>(dst_row) * row_bytes;
     const int64_t lane_idx = static_cast<int64_t>(blockIdx.y) * blockDim.x + threadIdx.x;
     const int64_t stride = static_cast<int64_t>(gridDim.y) * blockDim.x;
-    copy_row_bytes(s_ptr, d_ptr, row_bytes, lane_idx, stride);
+    const bool stream_dst =
+        (static_cast<int64_t>(count) * static_cast<int64_t>(num_views) * row_bytes) > (64LL << 20);
+    copy_row_bytes(s_ptr, d_ptr, row_bytes, lane_idx, stride, stream_dst);
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     __syncthreads();

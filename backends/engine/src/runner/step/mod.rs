@@ -106,43 +106,6 @@
 //! carry no page work and refuses one that carries some. [`wiring`] builds the runner and the
 //! hook from the rank's cache.
 //!
-//! ## Paired forwards
-//!
-//! While a generation update prepares, and while it is on trial when a probe judges
-//! `Model::forward`, the worker computes a served batch again as a paired forward
-//! (`Graphs::shadow`, `Graphs::agreement`), whose inputs
-//! [`StepRunner::prepare_shadow_inputs`] writes. A prompt's is the same forward over other
-//! pages: the rows write and read the scratch page set the cache lends
-//! ([`StepRunner::set_scratch`]), the forward commits nothing and no slot is started, so
-//! nothing a serving request reads is written. A model that keeps a recurrent state advances
-//! each row's state in a block of the same set, after the pages of the rows' contexts: the
-//! forward first copies the row's live block into it, and keeps no checkpoint and no state after
-//! each token (`columns::scratch_state`). A step that continues its rows from the device is
-//! paired before the step it shadows (`crate::executor`) and reads the progress and the state
-//! that step reads, whatever its stride; a prompt is paired after it, so a row that continues a
-//! prompt reads the state the served chunk left, and a prompt's first chunk reads none.
-//!
-//! The scratch page set is one set the rows of a batch share: `ceil(T / page) + R` pages for
-//! the `T` tokens and `R` rows of the runner's largest bucket, and for a model that keeps a
-//! recurrent state a state block for each of the `R` rows after them
-//! ([`StepRunner::scratch_pages`]). It hands its pages to the rows in order, each row the pages
-//! of the context it reads, its history copied in before the forward
-//! ([`PageWork::BeforeShadow`]); state row `r` advances its state in the set's block `r`, which
-//! lies at the same place in every paired forward ([`StepRunner::scratch_blocks`]). A batch
-//! whose rows' contexts need no more than `T` tokens always fits, since a row wastes less than
-//! one page, and a row of a model whose step writes a context past its last position takes those
-//! positions too (`columns::scratch_spans`). A batch whose rows need more pages than the set
-//! holds is paired on its leading calls whose rows' contexts the set holds together
-//! ([`Scratch::calls`], `Batch::prefix`): the paired forward computes them over the bucket that
-//! serves the whole batch, the rows past them being that bucket's padding, so every changed call
-//! is computed by both sides at the shapes the served step launches it at, over the rows of those
-//! calls. A batch whose first call's rows alone outgrow the set has no paired forward: it is
-//! reported uncompared (`Graphs::unpaired`), and the batch itself was served as it was.
-//!
-//! A batch whose rows name no request slot owns no live block, page or slot: each of its rows
-//! reads and writes only its pages and its state block of the set, where the paired forward
-//! before it left its history.
-//!
 //! ## Expert unions
 //!
 //! A runner whose model's experts are split across ranks is a member of an expert union
@@ -166,8 +129,8 @@
 //! ([`Runner::reshaped_capturer`]), while the serving shape serves. The switch exchanges the two
 //! whole at a batch boundary ([`Runner::switch_shape`]), the serving one kept until the commit
 //! ([`Runner::commit_shape`]) and served again after a rollback ([`Runner::rollback_shape`]).
-//! The request slots' state, the cache and the recurrent state's views of it, the scratch page
-//! set, the page work and the expert union are the runner's whatever shape serves; a step lands
+//! The request slots' state, the cache and the recurrent state's views of it, the page work and
+//! the expert union are the runner's whatever shape serves; a step lands
 //! with the candidates of the shape that launched it. A slot's future holds as many tokens as the
 //! widest stride of the shape it was made for; a shape of a wider stride is not prepared beside
 //! it.
@@ -180,13 +143,13 @@ pub(crate) mod content;
 pub(crate) mod experts;
 mod output;
 mod parts;
+mod probe;
 mod readback;
 mod slots;
 pub(crate) mod wiring;
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -208,7 +171,7 @@ use crate::error::Waker;
 use crate::error::{Error, Result};
 use crate::memory::buffers::BufferMemory;
 use crate::memory::context::{self, state_layers};
-use crate::memory::pool::{Blocks, CacheLayout, scratch};
+use crate::memory::pool::Blocks;
 use crate::memory::tables::{BlockCopy, BlockTables, Change};
 use crate::runner::DeviceCopy;
 use crate::runner::buckets::{Bucket, Buckets};
@@ -242,12 +205,6 @@ pub struct StepConfig {
     /// The most likely tokens a scored row reports beside its own: the deployment's
     /// `max_logprobs`, and zero to report none.
     pub candidates: u32,
-    /// The pages of the scratch page set a paired forward's rows share
-    /// ([`StepRunner::scratch_pages`]), and zero for a runner that computes no paired
-    /// forward. A batch whose rows' contexts and states need more is not compared. For a model
-    /// that keeps a recurrent state, the set holds a state block of `state_units` pages for each
-    /// row of the largest bucket beside the pages of its contexts.
-    pub scratch_pages: u32,
     /// The class of the cache's state group, in which a request's table names its state blocks,
     /// and the most frames one state of a field spans (`crate::memory::pool::StateCells`):
     /// `None` and zero for a model that keeps no recurrent state.
@@ -257,59 +214,6 @@ pub struct StepConfig {
     /// The units of one block of the state group (`CacheLayout::state_units`); zero without
     /// one.
     pub state_units: u32,
-}
-
-/// What the rows of a paired forward may take of a runner's scratch page set
-/// ([`StepRunner::scratch_pages`]): the pages it keeps for the rows' contexts,
-/// `ceil(T / page_size) + R` for the `T` tokens and `R` rows of the runner's largest bucket,
-/// with the tokens of a page and the positions past a step's last one a step writes of any
-/// context (`columns::scratch_spans`).
-///
-/// A paired forward computes the batch's leading calls whose rows' contexts these pages hold
-/// together ([`Scratch::calls`]), over the bucket that serves the whole batch. Every rank of a
-/// worker group states the same, its runners sharing the deployment's buckets, page size and
-/// model: the shadow pass of a generation update reads it to shadow only the batches a paired
-/// forward computes some calls of (`crate::executor::Shadow`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Scratch {
-    /// The pages of the set kept for the rows' contexts; the state blocks lie after them.
-    pub pages: u32,
-    /// Tokens of one cache page.
-    pub page_size: u32,
-    /// The positions past its last one a step writes of any context the model declares.
-    pub ahead: u32,
-}
-
-impl Scratch {
-    /// The leading calls of `batch` a paired forward computes: the most calls, in row order,
-    /// whose rows' contexts the set's context pages hold together, each row taking the pages
-    /// `columns::scratch_spans` hands it. Zero when the first call's rows alone outgrow those
-    /// pages, or when the calls do not own the batch's rows in row order from the first on.
-    ///
-    /// # Errors
-    ///
-    /// As `columns::scratch_spans`, for columns that describe different rows or token counts.
-    pub fn calls(&self, batch: &Batch) -> Result<usize> {
-        let spans = columns::scratch_spans(&batch.columns.rows, self.page_size, self.ahead)?;
-        let fitting = spans
-            .iter()
-            .take_while(|span| span.end <= self.pages)
-            .count();
-
-        // A call is kept with every row it owns: the rows past the last call kept are the
-        // bucket's padding in the paired forward.
-        let mut next = 0_usize;
-        let mut calls = 0;
-        for call in &batch.columns.rows.calls {
-            let (start, end) = (call.rows.start as usize, call.rows.end as usize);
-            if start != next || end > fitting {
-                break;
-            }
-            next = end;
-            calls += 1;
-        }
-        Ok(calls)
-    }
 }
 
 /// Which part of a batch's page work the rank's cache issues, with what that part reads.
@@ -342,10 +246,6 @@ pub enum PageWork<'a> {
     /// Whether the cache's memory holds the region of this number (`KvCacheMemory::holds`): the
     /// hook sets the flag when it does, and issues nothing.
     Holds(u8, &'a Cell<bool>),
-    /// What a paired forward of the batch reads: the pages its rows have cached are copied into
-    /// the rows' scratch pages, row `r`'s from the first page of the set it takes, the slice's
-    /// entry `r` (`columns::scratch_spans`).
-    BeforeShadow(&'a Batch, &'a [u32]),
 }
 
 /// The seam through which the rank's cache issues a batch's page work on the runner's stream
@@ -382,24 +282,6 @@ pub struct StepRunner {
     writable: Option<Tensor>,
     /// What issues a batch's page work; `None` for a runner that serves no batch with any.
     page_work: Option<PageWorkHook>,
-    /// The scratch page set of paired forwards, group for group as `cache`; empty for a
-    /// runner that was lent none.
-    scratch: Vec<Blocks>,
-    /// The views of the recurrent state's fields over the scratch page set, for a model that
-    /// keeps one: what a paired forward of a decode or a prompt advances its rows' states in.
-    scratch_state: Option<StateViews>,
-    /// Whether the prepared inputs are a paired forward's: the forward then computes over
-    /// `scratch` and `scratch_state` and commits nothing. Set by
-    /// [`StepRunner::prepare_shadow_inputs`] and cleared by every other fill of the input block,
-    /// so no capture and no replay computes over the scratch set.
-    paired: Cell<bool>,
-    /// Whether this is the instance of a detached paired forward ([`Runner::detached`]): its
-    /// rows' recurrent state was copied into the scratch set when the snapshot was taken, so
-    /// its forward copies none before it computes.
-    detached: bool,
-    /// What the runner's detached paired forwards compute with ([`Runner::detach`]); `None`
-    /// before the worker's start detached it, and for an instance.
-    detachment: Option<Detachment>,
     /// The buckets the runner states: the config's, or their capacity classes and the join
     /// bucket for a member of an expert union. These are the shapes the base prepares; the
     /// runner package captures those it replays ([`Policy`]).
@@ -445,7 +327,7 @@ pub struct StepRunner {
     /// the generation's number ([`Runner::prepare_model`]): a forward instance over graphs beside
     /// the runner's, whose input tensors are the runner's, holding the model and its runner
     /// policy. It writes the host values of each step that computes at the generation
-    /// ([`StepRunner::writer`]) and is what the generation's paired forwards compute with.
+    /// ([`StepRunner::writer`]).
     next_model: Option<(u64, Box<StepRunner>)>,
     /// After the switch to the generation of this number, the instance [`StepRunner::next_model`]
     /// was holding the model and the policy that served before: it writes the host values of the
@@ -453,31 +335,6 @@ pub struct StepRunner {
     /// bucket the generation holds), until the generation commits or serves it again on a
     /// rollback ([`Runner::switch_model`]).
     kept_model: Option<(u64, Box<StepRunner>)>,
-}
-
-/// What a runner holds for the detached paired forwards of its shadow batches (module
-/// documentation, "Paired forwards"), made once at its worker's start ([`Runner::detach`]) and
-/// part of the rank's standing update room (`docs/configuration.md`): everything such a forward
-/// reads or writes that a serving forward also does, in memory of its own.
-struct Detachment {
-    /// The slot state a detached paired forward reads, a row per row of the largest bucket
-    /// ([`Slots::snapshot`]), which each snapshot fills ([`Slots::copy_rows`]).
-    slots: Slots,
-    /// The attention workspace of the detached forwards (`Blocks::workspace`): its head holds a
-    /// decode's arrival counters, which a forward clears before its first layer and which two
-    /// forwards on two streams must not share. `None` for graphs that hold no device.
-    workspace: Option<(Arc<crate::memory::allocation::Storage>, Tensor)>,
-    /// The content staging of the detached forwards, whose marks stay clear
-    /// ([`ContentState::apart`]); `None` for a runner of no content context.
-    content: Option<ContentState>,
-    /// For a model that keeps a recurrent state on a device: the frames of each state row's
-    /// live block and of its block of the scratch set, `[2, rows, frames]` U32, which the copy
-    /// of the rows' state reads ([`StepRunner::copy_state_frames`]), and the page-locked memory
-    /// they are copied from on the runner's stream.
-    frames: Option<(
-        Arc<crate::memory::allocation::Storage>,
-        platform::PinnedBuffer,
-    )>,
 }
 
 /// One shape of a runner: what a kernel generation's options fix of it, and the graphs captured
@@ -690,7 +547,6 @@ impl StepRunner {
             &idle,
             &joined,
             &[],
-            None,
             columns,
         )?;
         self.layout.put(columns, Column::LiveTokens, &[0_u32])?;
@@ -722,71 +578,6 @@ impl StepRunner {
         _model: &crate::package::PackageModel,
     ) -> Vec<String> {
         buckets.functions()
-    }
-
-    /// The pages of the scratch page set paired forwards of a runner of `buckets` compute over,
-    /// for pages of `page_size` tokens and state blocks of `state_units` units:
-    /// `ceil(T / page_size) + R` for the `T` tokens and `R` rows of the largest bucket
-    /// (`Buckets::bounds`), then `R · state_units`, a state block for each row.
-    ///
-    /// The rows of a batch share the set and take its pages in order, each the pages of the
-    /// context it reads, and a row wastes less than one page, so every batch whose rows' contexts
-    /// sum to at most `T` tokens fits: a prompt's chunks with no history always do. Each state
-    /// row advances its state in its own block of the pages after those
-    /// ([`StepRunner::scratch_blocks`]).
-    pub(crate) fn scratch_pages(buckets: &Buckets, page_size: u32, state_units: u32) -> u32 {
-        let rows = buckets.bounds().0;
-
-        Self::scratch_context(buckets, page_size).saturating_add(rows.saturating_mul(state_units))
-    }
-
-    /// The most positions past a step's last one a step writes of any context the model declares
-    /// (`evoserve::context::Context::ahead`), which a paired forward's rows take scratch pages for
-    /// (`columns::scratch_spans`).
-    fn ahead(&self) -> u32 {
-        self.model
-            .contexts()
-            .iter()
-            .map(|context| context.ahead)
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// The pages of the scratch page set the contexts of a paired forward's rows take at most,
-    /// `ceil(T / page_size) + R` ([`StepRunner::scratch_pages`]): the state blocks lie after
-    /// them.
-    fn scratch_context(buckets: &Buckets, page_size: u32) -> u32 {
-        let (rows, tokens) = buckets.bounds();
-
-        tokens.div_ceil(page_size.max(1)).saturating_add(rows)
-    }
-
-    /// The first page of each state block of the scratch page set a paired forward of `rows`
-    /// state rows advances their states in: state row `r`'s block is the `state_units` pages
-    /// from `C + r · state_units` on, `C` the pages the rows' contexts take at most
-    /// ([`StepRunner::scratch_context`]). A row's block is thus the same in every paired forward
-    /// whatever the contexts of the batch take, so an engine-formed row that continues the history
-    /// an earlier paired forward left in the set finds its state where that forward advanced it
-    /// (`synthetic`). Empty for a model that keeps no recurrent state.
-    fn scratch_blocks(&self, rows: u32) -> Vec<u32> {
-        let units = self.config.state_units;
-        if units == 0 {
-            return Vec::new();
-        }
-
-        let context = Self::scratch_context(&self.config.buckets, self.config.page_size);
-        (0..rows).map(|row| context + row * units).collect()
-    }
-
-    /// The bytes a cache write of a paired forward of a runner under `config`, over a cache of
-    /// `layout`, writes in place beyond what the same call of a profiled forward writes, which
-    /// the shadow region holds beside the largest profiled call (`Graphs::shadow_peak`): one
-    /// layer of the scratch page set (`memory::pool::scratch::in_place`), the pages a paired
-    /// forward's cache writes write instead of the cache's. Zero for a runner that computes no
-    /// paired forward. What every other paired call writes in place, the request slots' state
-    /// included, is the profiled call's own.
-    pub(crate) fn cache_writes(config: &StepConfig, layout: &CacheLayout) -> u64 {
-        scratch::in_place(layout, config.scratch_pages)
     }
 
     /// The bytes of device memory the request slots' state takes for a runner of `model` under
@@ -905,11 +696,6 @@ impl StepRunner {
             state_table: None,
             writable: None,
             page_work: None,
-            scratch: Vec::new(),
-            scratch_state: None,
-            paired: Cell::new(false),
-            detached: false,
-            detachment: None,
             union: None,
             regions: None,
             stream,
@@ -971,49 +757,6 @@ impl StepRunner {
         model: &crate::package::PackageModel,
     ) -> Result<u64> {
         ContentState::staging_bytes(model, stated(config, model)?.1.tokens())
-    }
-
-    /// The bytes of device memory a runner of `config` computing with `model` holds for its
-    /// detached paired forwards ([`Runner::detach`]): the snapshot of slot state, a row per logits
-    /// row of its largest bucket ([`Slots::snapshot`]); an attention workspace of `workspace`
-    /// bytes, the cache's; the content staging of a runner that stages content (`content`); and
-    /// the frames of the copy of the rows' recurrent state. Zero for a config that states no
-    /// scratch pages, whose runner computes no paired forward. Part of the rank's standing update
-    /// room, which its division counts (`docs/configuration.md`).
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Invalid`] for a config with no bucket.
-    pub(crate) fn detachment_bytes(
-        config: &StepConfig,
-        model: &crate::package::PackageModel,
-        (workspace, content): (u64, bool),
-    ) -> Result<u64> {
-        if config.scratch_pages == 0 {
-            return Ok(0);
-        }
-        let (_, layout) = stated(config, model)?;
-        let rows = layout.logits() as u32;
-        let snapshot = Slots::bytes(
-            rows,
-            model.vocabulary(),
-            rows,
-            layout.width() as u32,
-            model.token_history(),
-        );
-        let content = match content {
-            true => ContentState::staging_bytes(model, layout.tokens())?,
-            false => 0,
-        };
-        let frames = match config.state_class {
-            Some(_) => {
-                2 * layout.rows() as u64
-                    * u64::from(config.state_frames)
-                    * std::mem::size_of::<u32>() as u64
-            }
-            None => 0,
-        };
-        Ok(snapshot + workspace + content + frames)
     }
 
     /// Lends the runner a content buffer state, [`StepRunner::content_bytes`] of device memory it
@@ -1114,73 +857,6 @@ impl StepRunner {
         self.graphs.set_exchange(member.transport(), None);
         self.regions = Some(member.regions());
         self.union = Some(member);
-        Ok(())
-    }
-
-    /// Lends the scratch page set paired forwards compute over: one `Blocks` per attention
-    /// group, in the order and with the layers of the runner's cache, over the config's
-    /// `scratch_pages` pages, whose `block_tables` is the set's own page table: `[pages, width]`
-    /// U32, row `i` naming the pages `i, i + 1, …` of the set's planes and the set's last page
-    /// where they run past its end, `width` the set's pages or, when fewer, the width of the
-    /// group's pooled table, which bounds the pages any served row reads. A row of a paired
-    /// forward whose pages begin at page `i` gathers row `i`.
-    ///
-    /// The caller keeps the set's memory as it keeps the cache's. Before each paired forward
-    /// the pages the batch's rows read are copied, on the runner's stream, into the pages the
-    /// set hands each row (page `k` of row `r`'s request into the `k`-th page row `r` takes), so
-    /// the forward attends over the context the served batch attended over: the runner asks the
-    /// page-work hook for it ([`PageWork::BeforeShadow`]).
-    ///
-    /// A runner of a model that keeps a recurrent state is lent `state` too, the views of its
-    /// fields over the same set (`KvCacheMemory::scratch_state_views`): a paired forward copies
-    /// each row's live block into the row's block of the set, after the pages of the rows'
-    /// contexts, and advances it there ([`StepRunner::scratch_blocks`]).
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Invalid`] for a config that states no scratch pages, a set that is not the
-    /// cache's groups and layers over the config's page size and scratch pages, or state views
-    /// lent exactly when the runner keeps no recurrent state, or not of the model's fields.
-    pub(crate) fn set_scratch(
-        &mut self,
-        scratch: Vec<Blocks>,
-        state: Option<StateViews>,
-    ) -> Result<()> {
-        let pages = self.config.scratch_pages as usize;
-        let same_groups = scratch.len() == self.cache.len()
-            && scratch
-                .iter()
-                .zip(&self.cache)
-                .all(|(lent, group)| lent.layers() == group.layers());
-
-        let tabled = scratch.iter().zip(&self.cache).all(|(lent, group)| {
-            let table = &lent.tables;
-            let width = pages.min(group.tables.dims().get(1).copied().unwrap_or(0));
-
-            table.dims() == [pages, width]
-                && table.dtype() == DType::U32
-                && lent.block_size == self.config.page_size
-        });
-        if pages == 0 || !same_groups || !tabled {
-            return Err(Error::Invalid(format!(
-                "a scratch page set of {} groups for a cache of {}, whose tables are not u32 \
-                 rows of the {pages} pages of the set",
-                scratch.len(),
-                self.cache.len()
-            )));
-        }
-
-        if state.is_some() != self.state.is_some() {
-            return Err(Error::Invalid(
-                "a runner that keeps a recurrent state is lent its fields over the scratch set, \
-                 and one that keeps none is lent none"
-                    .into(),
-            ));
-        }
-        check_state(&self.model, state.as_ref())?;
-
-        self.scratch = scratch;
-        self.scratch_state = state;
         Ok(())
     }
 
@@ -1312,45 +988,6 @@ impl StepRunner {
         Ok(bans + content)
     }
 
-    /// Graphs beside the runner's for an instance of a paired forward: the last of `free`, the
-    /// worker's free list of them made at its start, or new ones when it holds none. A probe's
-    /// whole-step paired forward launches on the runner's own context and stream
-    /// (`Graphs::agreement`), so graphs beside them serve any number of paired forwards in turn,
-    /// and the worker returns them to its free list once the forward ended
-    /// (`Forward::into_graphs`): no stream or event is made or destroyed on the serving thread for
-    /// a pair.
-    fn free_graphs(&self, free: &mut Vec<Graphs>) -> Result<Graphs> {
-        match free.pop() {
-            Some(graphs) => Ok(graphs),
-            None => self.graphs.beside(),
-        }
-    }
-
-    /// A runner of the serving shape that computes with `model` over `graphs`: one side of an
-    /// update's paired forward, over the inputs the serving shape prepared for a batch it
-    /// computed (`Runner::compared`, `Runner::reference`).
-    fn paired(
-        &self,
-        model: Arc<crate::package::PackageModel>,
-        graphs: Graphs,
-    ) -> Result<Box<dyn Forward>> {
-        let shape = Form {
-            model,
-            config: self.config.clone(),
-            graphs,
-            layout: self.layout.clone(),
-            slots: self.slots.shared(),
-            buckets: self.buckets.clone(),
-            policy: Arc::clone(&self.policy),
-            content: self.content.clone(),
-        };
-
-        // The side computes over the inputs the runner prepared for the pair.
-        let instance = self.instance(shape);
-        instance.paired.set(self.paired.get());
-        Ok(Box::new(instance))
-    }
-
     /// A forward instance of the runner computing with `shape` (`Runner::capturer`).
     fn instance(&self, shape: Form) -> Self {
         let Form {
@@ -1377,11 +1014,6 @@ impl StepRunner {
             state_table: self.state_table.clone(),
             writable: self.writable.clone(),
             page_work: None,
-            scratch: self.scratch.clone(),
-            scratch_state: self.scratch_state.clone(),
-            paired: Cell::new(false),
-            detached: false,
-            detachment: None,
             buckets,
             policy,
             eager: Cell::new(false),
@@ -1615,34 +1247,30 @@ impl StepRunner {
     }
 
     /// Prepares the inputs of a step of `batch` in `bucket` over `tables`: its padded columns,
-    /// with `mapping` the cache slot each token writes and, for a paired forward, `scratch` the
-    /// scratch pages each row takes (`columns::fill`), and the host values the bucket's forward
-    /// computes.
+    /// with `mapping` the cache slot each token writes (`columns::fill`), and the host values the
+    /// bucket's forward computes.
     fn fill(
         &mut self,
         batch: &Batch,
         bucket: &Bucket,
         tables: &BlockTables,
         mapping: &[u32],
-        scratch: Option<&[Range<u32>]>,
     ) -> Result<()> {
-        self.fill_inputs(batch, bucket, tables, mapping, scratch)?;
+        self.fill_inputs(batch, bucket, tables, mapping)?;
         self.write_inputs(bucket)
     }
 
     /// Pads `batch`'s columns to `bucket` in the runner's own bytes of the input block, with
-    /// `mapping` the cache slot each of its tokens writes and `scratch` the scratch pages each
-    /// row of a paired forward takes, and returns the ban masks of the step's sampling rows
+    /// `mapping` the cache slot each of its tokens writes, and returns the ban masks of the step's sampling rows
     /// (`sampler::adjustments`), empty for a step that bans nothing. The columns of a bucket
     /// are those of every capacity class of it. `block` is either the pinned `InputBuffer` slot
-    /// on the direct serving path or `self.inputs` for the union and paired paths.
+    /// on the direct serving path or `self.inputs` for the union path.
     fn fill_inputs_into(
         &self,
         batch: &Batch,
         bucket: &Bucket,
         tables: &BlockTables,
         mapping: &[u32],
-        scratch: Option<&[Range<u32>]>,
         block: &mut [u8],
     ) -> Result<Vec<u32>> {
         let masks = columns::fill(
@@ -1652,7 +1280,6 @@ impl StepRunner {
             &batch.columns,
             bucket,
             mapping,
-            scratch,
             block,
         )?;
 
@@ -1670,11 +1297,10 @@ impl StepRunner {
         bucket: &Bucket,
         tables: &BlockTables,
         mapping: &[u32],
-        scratch: Option<&[Range<u32>]>,
     ) -> Result<Vec<u32>> {
         self.inputs.resize(self.layout.bytes() as usize, 0);
         let mut inputs = std::mem::take(&mut self.inputs);
-        let result = self.fill_inputs_into(batch, bucket, tables, mapping, scratch, &mut inputs);
+        let result = self.fill_inputs_into(batch, bucket, tables, mapping, &mut inputs);
         self.inputs = inputs;
         result
     }
@@ -1688,13 +1314,11 @@ impl StepRunner {
         tables: &BlockTables,
         mapping: &[u32],
     ) -> Result<Vec<u32>> {
-        self.paired.set(false);
-
         let active = self.layout.active_bytes(bucket);
         let mut masks = Vec::new();
         self.graphs
             .prepare_inputs_sized(self.writer(bucket), bucket, active, |block| {
-                masks = self.fill_inputs_into(batch, bucket, tables, mapping, None, block)?;
+                masks = self.fill_inputs_into(batch, bucket, tables, mapping, block)?;
                 Ok(())
             })?;
         Ok(masks)
@@ -1705,8 +1329,6 @@ impl StepRunner {
     fn write_inputs(&self, bucket: &Bucket) -> Result<()> {
         // The meta forward that writes the host values computes over the serving cache: a
         // forward's host values follow from the bucket alone.
-        self.paired.set(false);
-
         let active = self.layout.active_bytes(bucket);
         self.graphs
             .prepare_inputs_sized(self.writer(bucket), bucket, active, |block| {
@@ -1802,7 +1424,6 @@ impl StepRunner {
             member.write(agreed.capacity, stream)?;
         }
 
-        self.paired.set(false);
         self.graphs
             .prepare_inputs(&*self, &bucket, |columns| self.join_inputs(columns))?;
 
@@ -1822,15 +1443,10 @@ impl StepRunner {
         })
     }
 
-    /// The appended contexts of a forward: every attention group's page-table rows gathered by
-    /// `table_rows`, from the serving cache or, in a paired forward, from the scratch page set.
+    /// The appended contexts of a forward: every attention group's page-table rows of the
+    /// serving cache gathered by `table_rows`.
     fn gathered_pages(&self, table_rows: &Tensor) -> Result<Vec<Blocks>> {
-        let groups = if self.paired.get() {
-            &self.scratch
-        } else {
-            &self.cache
-        };
-        self.pages_of(groups, table_rows)
+        self.pages_of(&self.cache, table_rows)
     }
 
     /// Gathers every attention group's page-table rows by `table_rows`.
@@ -1844,144 +1460,6 @@ impl StepRunner {
             .iter()
             .map(|group| Ok(group.gathered(table_rows)?))
             .collect()
-    }
-
-    /// Copies, on the runner's stream, each state row of the paired forward of `bucket` whose
-    /// columns the input block on the host holds ([`Runner::snapshot_shadow`]) from its live
-    /// block into its block of the scratch set, under `kernels`, the generation being prepared:
-    /// the copy a paired forward computed on the runner's stream makes first
-    /// ([`StepRunner::copy_paired_state`]), with the frames it reads copied from the host block
-    /// into the detachment's memory ahead of it. Nothing for a model that keeps no recurrent
-    /// state, or graphs that hold no device.
-    ///
-    /// # Errors
-    ///
-    /// A block that holds no such columns, or a copy or launch the driver refuses.
-    fn snapshot_state(&mut self, bucket: &Bucket, kernels: &Arc<ops::Generation>) -> Result<()> {
-        let frames = self.config.state_frames as usize;
-        let count = bucket.rows as usize * frames;
-        let mut block = std::mem::take(&mut self.inputs);
-        let read = |block: &mut [u8], column: Column| -> Result<Vec<u32>> {
-            Ok(self.layout.slice_mut::<u32>(block, column, count)?.to_vec())
-        };
-        let frames_of = read(&mut block, Column::LiveFrames)
-            .and_then(|live| Ok((live, read(&mut block, Column::AdvancedFrames)?)));
-        self.inputs = block;
-
-        let (Some(live), Some(scratch), Some(stream)) =
-            (&self.state, &self.scratch_state, &self.stream)
-        else {
-            return Ok(());
-        };
-        let Some((memory, staging)) = self
-            .detachment
-            .as_ref()
-            .and_then(|detachment| detachment.frames.as_ref())
-        else {
-            return Ok(());
-        };
-        let (live_frames, advanced_frames) = frames_of?;
-
-        // The staging is written only while no copy of an earlier snapshot reads it: a runner's
-        // paired forwards are detached one at a time, the next snapshot after the previous
-        // forward ended, long behind its copies on the stream.
-        let bytes = count * std::mem::size_of::<u32>();
-        if 2 * bytes > staging.len() {
-            return Err(Error::Invariant(format!(
-                "the frames of {count} state rows outgrow the detachment's {} bytes",
-                staging.len()
-            )));
-        }
-        // SAFETY: the staging holds both halves, bounded above, and nothing reads it now.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                live_frames.as_ptr().cast::<u8>(),
-                staging.as_ptr(),
-                bytes,
-            );
-            std::ptr::copy_nonoverlapping(
-                advanced_frames.as_ptr().cast::<u8>(),
-                staging.as_ptr().add(bytes),
-                bytes,
-            );
-            platform::memcpy_async(memory.address(), staging.address(), 2 * bytes, stream)?;
-        }
-
-        let shape = (bucket.rows as usize, frames);
-        // SAFETY: both tensors lie inside the detachment's memory, which the runner keeps.
-        let (live_frames, advanced_frames) = unsafe {
-            (
-                memory.external(0, shape, DType::U32)?,
-                memory.external(bytes, shape, DType::U32)?,
-            )
-        };
-        // The base's calls of the copy resolve in the serving model's modules, as a forward's
-        // calls resolve in its model's.
-        let _packages = ops::packages::enter(self.model.packages());
-        self.graphs.launch(kernels, || {
-            self.copy_state_frames((live, scratch), (&live_frames, &advanced_frames))
-        })
-    }
-
-    /// Copies the recurrent state of each state row's live block into the block a paired forward
-    /// advances in its place.
-    pub(super) fn copy_paired_state(
-        &self,
-        (from, into): (&StateViews, &StateViews),
-        rows: usize,
-    ) -> Result<()> {
-        let frames = self.config.state_frames as usize;
-        let live = self.column(Column::LiveFrames, (rows, frames))?;
-        let advanced = self.column(Column::AdvancedFrames, (rows, frames))?;
-        self.copy_state_frames((from, into), (&live, &advanced))
-    }
-
-    /// Copies, for each row, the frames `live` names (`[rows, frames]` U32) of the views `from`
-    /// into the frames `advanced` names of the views `into`, field by field, each field's frames
-    /// it spans: the copy of each state row's live block into its block of the scratch set.
-    pub(super) fn copy_state_frames(
-        &self,
-        (from, into): (&StateViews, &StateViews),
-        (live, advanced): (&Tensor, &Tensor),
-    ) -> Result<()> {
-        let fields = crate::memory::context::state_layers(&self.model.contexts());
-        let mut indices: std::collections::BTreeMap<usize, (Tensor, Tensor)> =
-            std::collections::BTreeMap::new();
-        let views = from.iter().flatten().zip(into.iter().flatten());
-        let mut groups: std::collections::BTreeMap<(usize, usize), (Vec<&Tensor>, Vec<&Tensor>)> =
-            std::collections::BTreeMap::new();
-        for ((source, target), field) in views.zip(fields.iter().flatten()) {
-            let held = columns::field_frames(source, field);
-            let row_bytes = target.dims()[1] * target.dtype().size_in_bytes().unwrap_or(0);
-            let entry = groups.entry((held, row_bytes)).or_default();
-            entry.0.push(target);
-            entry.1.push(source);
-        }
-        let get_indices = |indices: &mut std::collections::BTreeMap<usize, (Tensor, Tensor)>,
-                           held: usize|
-         -> Result<(Tensor, Tensor)> {
-            match indices.entry(held) {
-                std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.get().clone()),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    let read = live
-                        .narrow(1, 0, held)?
-                        .contiguous()?
-                        .flatten_all()?
-                        .view(DType::I32)?;
-                    let written = advanced
-                        .narrow(1, 0, held)?
-                        .contiguous()?
-                        .flatten_all()?
-                        .view(DType::I32)?;
-                    Ok(entry.insert((read, written)).clone())
-                }
-            }
-        };
-        for ((held, _), (dst_views, src_views)) in groups {
-            let (read, written) = get_indices(&mut indices, held)?;
-            columns::copy_rows(&dst_views, &src_views, &written, &read)?;
-        }
-        Ok(())
     }
 }
 
@@ -2055,10 +1533,9 @@ impl StepRunner {
     /// staged ids are the host's columns ([`Column::Progress`], [`Column::Seeds`],
     /// [`Column::StagedIds`], with [`Column::Positions`] and [`Column::SlotMapping`] the staged
     /// rows' positions and cache slots); `tables`
-    /// is each row's page table, `[rows, pages]` U32, the one the step's attention reads, and
-    /// `scratch` whether it is the scratch page set's, every entry of which a paired forward
-    /// writes. A serving step's rows write only the entries whose writable bit is set: the bits
-    /// of the pooled table gathered by the same table rows.
+    /// is each row's page table, `[rows, pages]` U32, the one the step's attention reads. A
+    /// step's rows write only the entries whose writable bit is set: the bits of the pooled table
+    /// gathered by the same table rows.
     ///
     /// # Errors
     ///
@@ -2067,27 +1544,23 @@ impl StepRunner {
     pub(super) fn prepare(
         &self,
         (rows, tokens): (usize, usize),
-        (tables, scratch): (&Tensor, bool),
+        tables: &Tensor,
     ) -> Result<Prepared> {
         let page = self.config.page_size;
-        // A scratch page set's pages are the paired forward's own: an entry that names one is
-        // writable, so the set's table is its own writable bits.
-        let writable = match (scratch, &self.writable) {
-            (true, _) => tables.clone(),
-            (false, Some(bits)) => bits.index_select(&self.column(Column::TableRows, rows)?, 0)?,
-            (false, None) => {
+        let writable = match &self.writable {
+            Some(bits) => bits.index_select(&self.column(Column::TableRows, rows)?, 0)?,
+            None => {
                 return Err(Error::Invariant(
                     "a step over the cache's tables of a runner lent no writable bits".into(),
                 ));
             }
         };
-        // A paired forward keeps no checkpoint, so no serving state block is written.
-        let state = match (&self.state_table, self.paired.get()) {
-            (Some(table), false) => {
+        let state = match &self.state_table {
+            Some(table) => {
                 let table_rows = self.column(Column::TableRows, rows)?;
                 Some((table.index_select(&table_rows, 0)?, page))
             }
-            _ => None,
+            None => None,
         };
         self.prepare_over(
             (rows, tokens),

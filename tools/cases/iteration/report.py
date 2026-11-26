@@ -90,7 +90,10 @@ def parse_server_logs(
                 rec.setdefault("capture_start", at_s)
             if "a bucket was captured beside the serving graphs" in line:
                 rec["capture_end"] = at_s
-            if "a paired forward compared" in line or "paired forward" in line:
+            if (
+                "the shadow sandbox computed the generation's probe steps"
+                in line
+            ):
                 rec.setdefault("compare_start", at_s)
                 rec["compare_end"] = at_s
             if "report=Some(Prepared(" in line:

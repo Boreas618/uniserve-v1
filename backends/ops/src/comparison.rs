@@ -1,16 +1,17 @@
 //! The comparison of an update's two sides on the same inputs: shadow.
 //!
-//! While an update prepares, the base runs a forward of the side being prepared on a batch the
-//! serving side already computed (a paired forward), and each call of a function the update
-//! changed is computed by both sides: the candidate first, the prepared side's kernel, writing
-//! shadow outputs in place of the tensors the call writes, each holding its tensor's bytes before
-//! the call; and then the reference, the kernel the serving side computes the call with, writing
+//! When the engine's resident shadow sandbox refuses a generation whose probe steps' logits left
+//! the update's tolerance, it runs the step that differed most again as a forward of the
+//! candidate side (a diagnostic forward), and each call of a function the update changed is
+//! computed by both sides: the candidate first, the prepared side's kernel, writing shadow
+//! outputs in place of the tensors the call writes, each holding its tensor's bytes before the
+//! call; and then the reference, the kernel the serving side computes the call with, writing
 //! the tensors themselves, which the forward goes on with. The difference of one function
 //! therefore never accumulates through the next, and every call's pair is compared as soon as both
 //! sides ran it.
 //!
-//! A [`Comparison`] owns one region of the worker's scratch memory the shadow outputs of a call and
-//! their differences are carved from, so they never touch the serving model's memory or the graph
+//! A [`Comparison`] owns one region of the sandbox's scratch memory the shadow outputs of a call
+//! and their differences are carved from, so they never touch the model's memory or the graph
 //! pool, and the page-locked memory a call's differences are copied to. The region holds one
 //! call's outputs at a time: a call is compared before the next compared call carves the region
 //! again, and a call made inside a compared call is computed by its own side alone. A profile run
@@ -20,11 +21,11 @@
 //! (`evoserve::primitives::Difference`), a call of the base's that resolves in the packages the
 //! serving side computes with, under the kept generation's modules: the judge of an update is the
 //! side already serving. Only two numbers a pair cross to the host, and the host reads them once
-//! per paired forward: each call's differences stay in an area of the region of their own until
+//! per diagnostic forward: each call's differences stay in an area of the region of their own until
 //! the forward ends ([`Comparison::finish`]), so the thread that launches the forward never waits
 //! for the device between its calls.
 //!
-//! Execution installs the comparison on the context of a paired forward
+//! Execution installs the comparison on the context of a diagnostic forward
 //! ([`crate::Context::set_comparison`]); whoever calls a function it names lends the candidate the
 //! shadow outputs ([`Comparison::lend`]) and, once the reference ran, compares them with what the
 //! reference wrote ([`Comparison::compare`]).
@@ -45,9 +46,9 @@ use crate::{Error, Result, context};
 const DIFFERENCE_BYTES: u64 = 8;
 
 /// The pairs whose differences a comparison's region holds at its start until they are read:
-/// the `difference` launches of a paired forward's compared calls write there one after
+/// the `difference` launches of a diagnostic forward's compared calls write there one after
 /// another, and the host reads them all with one copy and one wait at the forward's end
-/// ([`Comparison::finish`]), or earlier when this many pairs are pending. A paired forward of
+/// ([`Comparison::finish`]), or earlier when this many pairs are pending. A diagnostic forward of
 /// Qwen3.6-35B-A3B compares 120 calls of at most three tensors each.
 const PENDING_PAIRS: u64 = 4096;
 
@@ -55,7 +56,7 @@ const PENDING_PAIRS: u64 = 4096;
 /// ([`PENDING_PAIRS`]); a call's shadow outputs are carved after them.
 pub(crate) const DIFFERENCES_AREA: u64 = DIFFERENCE_BYTES * PENDING_PAIRS;
 
-/// Per-forward comparison state shared across every compared call in one paired forward.
+/// Per-forward comparison state shared across every compared call in one diagnostic forward.
 ///
 /// Refusals are deferred until [`Tally::finish`] so every rank in a tensor-parallel group
 /// finishes all collectives on the reference tensors before rejecting an update.
@@ -66,11 +67,12 @@ struct Tally {
     /// Whether a call is being compared: between its [`Comparison::lend`] and its
     /// [`Comparison::compare`].
     comparing: bool,
-    /// The calls the paired forward in progress compared, and the largest difference among them.
+    /// The calls the diagnostic forward in progress compared, and the largest difference among
+    /// them.
     calls: usize,
     largest: f32,
     /// First fatal comparison refusal (non-finite output, mismatch, or candidate failure) observed
-    /// during the paired forward in progress. Numeric tolerance thresholds are judged by the
+    /// during the diagnostic forward in progress. Numeric tolerance thresholds are judged by the
     /// deployment's `trial` controller over the reported `largest` difference.
     refusal: Option<Error>,
 }
@@ -165,11 +167,11 @@ impl Tally {
     }
 }
 
-/// The comparison of a runner's paired forwards: the region a compared call's shadow outputs are
-/// carved from, and the functions, the tolerance and the results of the paired forward in
+/// The comparison of a runner's diagnostic forwards: the region a compared call's shadow outputs
+/// are carved from, and the functions, the tolerance and the results of the diagnostic forward in
 /// progress.
 pub struct Comparison {
-    /// The region's memory, of the worker's scratch pool.
+    /// The region's memory, of the sandbox rank's scratch pool.
     region: Buffer,
     /// The first byte of the region not carved for the call in progress.
     cursor: u64,
@@ -183,26 +185,26 @@ pub struct Comparison {
     /// not read yet, in the forward's order, and the pairs they take there.
     pending: Vec<Pending>,
     pending_pairs: u64,
-    /// Superseded page-locked buffers retained until the next quiescent generation boundary
-    /// ([`Self::drain_retired`] + `platform::reclaim::flush()`) or comparison drop so paired
-    /// forwards never invoke `cuMemFreeHost` while TP ranks execute NCCL collectives.
+    /// Superseded page-locked buffers retained until the comparison drops, after its forward
+    /// ended, so a diagnostic forward never invokes `cuMemFreeHost` while the ranks of a
+    /// tensor-parallel group execute its NCCL collectives.
     retired: Vec<PinnedBuffer>,
     /// Per-forward comparison state and deferred refusal.
     tally: Tally,
-    /// The generation the references of the paired forward compute under, the serving one, and,
+    /// The generation the references of the diagnostic forward compute under, the serving one, and,
     /// while a reference computes ([`keep`]), the generation the forward computes under, which
     /// it returns to.
     kept: Option<Arc<crate::Generation>>,
     paired: Option<Arc<crate::Generation>>,
     /// The packages the serving side computes with, whose `difference` kernel measures every
-    /// pair of the paired forward in progress.
+    /// pair of the diagnostic forward in progress.
     judge: Option<Arc<dyn Packages>>,
 }
 
 impl Comparison {
-    /// A comparison over `region`, device memory of the worker's scratch pool sized by the most
-    /// one call of the runner's forwards writes ([`bytes`]), comparing nothing until a paired
-    /// forward begins ([`Comparison::begin`]).
+    /// A comparison over `region`, device memory of the sandbox rank's scratch pool sized by the
+    /// most one call of the runner's forwards writes ([`bytes`]), comparing nothing until a
+    /// diagnostic forward begins ([`Comparison::begin`]).
     pub fn new(region: Buffer) -> Self {
         Self {
             region,
@@ -224,7 +226,7 @@ impl Comparison {
         self.region.len() as u64
     }
 
-    /// Begins a paired forward that compares every call at the paths `changed` or below them,
+    /// Begins a diagnostic forward that compares every call at the paths `changed` or below them,
     /// each call's reference computing under `kept`, the generation the paired one would replace
     /// ([`keep`]), and each pair measured by the `difference` kernel of `judge`, the packages the
     /// serving side computes with ([`compare`]).
@@ -242,31 +244,13 @@ impl Comparison {
         self.judge = Some(judge);
     }
 
-    /// The calls the paired forward compared since it began, and the largest difference among
+    /// The calls the diagnostic forward compared since it began, and the largest difference among
     /// them.
     pub fn compared(&self) -> (usize, f32) {
         self.tally.compared()
     }
 
-    /// Whether any superseded page-locked host buffers are retained awaiting quiescent boundary
-    /// reclamation.
-    pub fn has_retired(&self) -> bool {
-        !self.retired.is_empty()
-    }
-
-    /// Drops every superseded page-locked host buffer retained from earlier growths, returning the
-    /// number of buffers released.
-    ///
-    /// Call only inside a quiescent batch boundary (with zero NCCL collectives in flight),
-    /// followed by `platform::reclaim::flush()`, so `cuMemFreeHost` never contends with live
-    /// collectives.
-    pub fn drain_retired(&mut self) -> usize {
-        let count = self.retired.len();
-        self.retired.clear();
-        count
-    }
-
-    /// Completes the paired forward, whose launches `stream` ran, and returns its count and
+    /// Completes the diagnostic forward, whose launches `stream` ran, and returns its count and
     /// largest difference, or the first comparison refusal recorded on this rank during the
     /// forward. The differences still pending are read first, with one copy and one wait for
     /// `stream`, and each of their calls is logged and recorded.
@@ -274,7 +258,7 @@ impl Comparison {
     /// # Errors
     ///
     /// The first refusal recorded by [`Comparison::candidate`] or [`Comparison::compare`] during
-    /// this paired forward, or a copy or wait the driver refuses.
+    /// this diagnostic forward, or a copy or wait the driver refuses.
     pub fn finish(&mut self, stream: &Stream) -> Result<(usize, f32)> {
         if let Err(error) = self.read_pending(stream) {
             self.tally.record_refusal(error);
@@ -342,7 +326,7 @@ impl Comparison {
                 written.len(),
                 self.outputs.len()
             );
-            tracing::warn!(%reason, "a paired forward's candidate output count mismatched; deferring refusal");
+            tracing::warn!(%reason, "a diagnostic forward's candidate output count mismatched; deferring refusal");
             self.tally.record_refusal(refused(reason));
             return Ok(());
         }
@@ -355,7 +339,7 @@ impl Comparison {
                 let reason = "the candidate's output is not row-major, or differs from its shadow \
                      output in size or element type"
                     .to_owned();
-                tracing::warn!(%reason, "a paired forward's candidate output mismatched; deferring refusal");
+                tracing::warn!(%reason, "a diagnostic forward's candidate output mismatched; deferring refusal");
                 self.tally.record_refusal(refused(reason));
                 return Ok(());
             }
@@ -369,7 +353,7 @@ impl Comparison {
     /// update is refused at [`Comparison::finish`], as a call beyond the tolerance is. The caller
     /// runs the call's reference all the same, which writes the tensors the forward goes on with,
     /// so every rank of a tensor-parallel group launches the same collectives whichever ranks'
-    /// candidates failed, and the step a paired forward shadows is untouched by the failure.
+    /// candidates failed, and the step a diagnostic forward shadows is untouched by the failure.
     pub fn refuse(&mut self, key: &str, reason: &str) {
         self.tally.exit_call();
         tracing::warn!(
@@ -443,7 +427,7 @@ impl Comparison {
 
         let (Some(kept), Some(judge)) = (self.kept.clone(), self.judge.clone()) else {
             return Err(Error::NoContext {
-                operation: "a comparison of a paired forward that began with no serving side",
+                operation: "a comparison of a diagnostic forward that began with no serving side",
             });
         };
         Ok(Some(Measured {
@@ -564,10 +548,10 @@ struct Measured {
 /// tensors, their elements and its difference: the largest `max |candidate − reference| / max
 /// |reference|` among its written tensors.
 ///
-/// Comparison refusals (tolerance exceeded, `NaN`, mismatched tensor count, shape or element
-/// type, a pair the `difference` kernel refuses) are recorded on the comparison and surfaced by
-/// [`Comparison::finish`] after the paired forward finishes, so no rank aborts mid-forward ahead
-/// of a tensor-parallel collective.
+/// Comparison refusals (tolerance exceeded, `NaN`, mismatched tensor count, shape or element type,
+/// a pair the `difference` kernel refuses) are recorded on the comparison and surfaced by
+/// [`Comparison::finish`] after the diagnostic forward finishes, so no rank aborts mid-forward
+/// ahead of a tensor-parallel collective.
 ///
 /// # Errors
 ///
@@ -651,7 +635,8 @@ pub fn compare(
 
 /// Profiles `difference` (and its inner `fill`) under a meta context for every `(dtype, rank)`
 /// layout observed during a runner's profile run, returning `(operator, launch_entry)` keys so
-/// startup compiles and loads the exact comparison kernels shadow passes invoke.
+/// the shadow sandbox compiles and loads the exact comparison kernels its diagnostic forwards
+/// invoke.
 pub fn profile_difference(
     generation: Arc<crate::Generation>,
     packages: Arc<dyn Packages>,
@@ -724,7 +709,7 @@ pub fn bytes<'o>(written: impl IntoIterator<Item = &'o Operand>) -> u64 {
 
 impl context::Context {
     /// The comparison of an update's two sides the forwards under this context compute, or
-    /// `None` outside a paired forward ([`crate::comparison`]).
+    /// `None` outside a diagnostic forward ([`crate::comparison`]).
     pub fn set_comparison(&self, comparison: Option<Arc<Mutex<Comparison>>>) {
         self.state().comparison =
             comparison.map(|comparison| comparison as Arc<dyn std::any::Any + Send + Sync>);
@@ -732,7 +717,7 @@ impl context::Context {
 }
 
 /// The comparison installed on this thread's context, with the stream its forward launches on;
-/// `None` outside a paired forward.
+/// `None` outside a diagnostic forward.
 pub fn current() -> Option<(Arc<Mutex<Comparison>>, Stream)> {
     let context = context::installed()?;
     let comparison = context.state().comparison.clone()?;
@@ -741,7 +726,7 @@ pub fn current() -> Option<(Arc<Mutex<Comparison>>, Stream)> {
     Some((comparison, stream))
 }
 
-/// Runs `f` with the current thread's paired-forward comparison temporarily suspended.
+/// Runs `f` with the current thread's diagnostic-forward comparison temporarily suspended.
 ///
 /// Used by paired-forward harness setup (such as copying live recurrent state into isolated
 /// verification blocks inside the full multi-gigabyte state pool before the model executes) so
@@ -765,7 +750,7 @@ pub fn without_comparison<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Makes the calls this thread's paired forward launches from now on compute under the kept
+/// Makes the calls this thread's diagnostic forward launches from now on compute under the kept
 /// generation (`true`), whose modules the paired generation replaces, or under the paired
 /// generation again (`false`): what a compared call's reference is computed within. The
 /// reference of a call is the kept side's: the replaced model's kernel when the paired
@@ -775,8 +760,8 @@ pub fn without_comparison<T>(f: impl FnOnce() -> T) -> T {
 ///
 /// # Errors
 ///
-/// [`Error::NoContext`] outside a paired forward, or a paired forward that began with no kept
-/// generation.
+/// [`Error::NoContext`] outside a diagnostic forward, or a diagnostic forward that began with no
+/// kept generation.
 pub fn keep(kept: bool) -> Result<()> {
     let context = context::current("a reference")?;
     let comparison = context
@@ -785,13 +770,13 @@ pub fn keep(kept: bool) -> Result<()> {
         .clone()
         .and_then(|comparison| Arc::downcast::<Mutex<Comparison>>(comparison).ok())
         .ok_or(Error::NoContext {
-            operation: "a reference outside a paired forward",
+            operation: "a reference outside a diagnostic forward",
         })?;
     let mut comparison = lock(&comparison);
     match kept {
         true => {
             let generation = comparison.kept.clone().ok_or(Error::NoContext {
-                operation: "a reference of a paired forward with no kept generation",
+                operation: "a reference of a diagnostic forward with no kept generation",
             })?;
             let paired = context.state().kernels.replace(generation);
             comparison.paired = paired;
@@ -806,7 +791,7 @@ pub fn keep(kept: bool) -> Result<()> {
 }
 
 /// The comparison `comparison` held, whatever a panic elsewhere left it as: its state is
-/// rewritten by each paired forward's [`Comparison::begin`] and each call's
+/// rewritten by each diagnostic forward's [`Comparison::begin`] and each call's
 /// [`Comparison::lend`].
 pub fn lock(comparison: &Mutex<Comparison>) -> std::sync::MutexGuard<'_, Comparison> {
     comparison.lock().unwrap_or_else(PoisonError::into_inner)
@@ -886,7 +871,7 @@ mod tests {
             .expect_err("finish must return the deferred non-finite refusal");
         assert!(err.to_string().contains("op_a"), "unexpected refusal: {err}");
 
-        // Next paired forward resets refusal.
+        // Next diagnostic forward resets refusal.
         tally.begin(vec!["op_a".into()]);
         tally.record_result("op_a", "module", 1, 1024, 0.002);
         assert_eq!(tally.finish().expect("should pass"), (1, 0.002));

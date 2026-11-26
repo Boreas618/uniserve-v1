@@ -98,7 +98,14 @@ pub(super) fn units_region(
         layout.unit_bytes,
         layout.plane_bytes,
         u64::from(layout.columns),
+        layout.split_bytes(),
+        layout.index_bytes(),
     ]);
+    if layout.index_bytes() > 0 {
+        // Distinguish caches whose index-key plane is segmented alongside the value planes from
+        // older regions that kept `prefix_cache.index_key.values` as one unsplit allocation.
+        digest.text("segmented-index-keys");
+    }
     let digest = digest.finish();
     Ok(format!("kv {scheduler} {}", short(&digest)))
 }

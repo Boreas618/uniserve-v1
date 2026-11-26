@@ -24,14 +24,14 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::executor::messages::{DataOperation, RankOperation, RankReports};
 use crate::executor::upstream::Operate;
 use crate::process::binding::WeightsUpdated;
 use anyhow::{Context as _, Result, anyhow, bail};
 use arc_swap::ArcSwap;
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::Sender;
 use proto::config::Tuning;
 
 use service::lock;
@@ -379,27 +379,23 @@ fn read_spans(since: u64) -> Vec<service::span::Span> {
     spans
 }
 
-/// The end of a process's own preparation of a generation, as its control thread states it: the
-/// generation, and the functions it changes on this process's ranks, or why it failed.
-pub(crate) type Preparation = (u64, std::result::Result<Vec<String>, String>);
-
 /// What a peer runs each operation of the scheduler node's data plane with
 /// (`crate::executor::upstream::Upstream::serve`): [`operate`] on `binding` and `workers`, this
-/// process's, reading the ends of this process's own preparations from `preparations`, which it
-/// waits for at most the comparison bound of `tuning`, the peer's step values, which a relayed
-/// `Tune` replaces. `config` is the epoch's engine configuration, whose bounds the graph
+/// process's, with `tuning`, the peer's step values, which a relayed `Tune` replaces. `config` is the epoch's engine configuration, whose bounds the graph
 /// options of a measured generation are resolved against.
 pub(crate) fn operator(
     (binding, workers): (Arc<WeightBinding>, Vec<Arc<Worker>>),
-    preparations: Receiver<Preparation>,
     peer_modules: Arc<PeerModules>,
     tuning: Arc<ArcSwap<Tuning>>,
     config: proto::config::EngineConfig,
 ) -> Operate {
     Box::new(move |operation| {
-        let preparations = (&preparations, &peer_modules, &*tuning);
-        operate((&binding, &workers, &config), preparations, operation)
-            .map_err(|error| format!("{error:#}"))
+        operate(
+            (&binding, &workers, &config),
+            (&peer_modules, &*tuning),
+            operation,
+        )
+        .map_err(|error| format!("{error:#}"))
     })
 }
 
@@ -415,11 +411,7 @@ fn operate(
         &[Arc<Worker>],
         &proto::config::EngineConfig,
     ),
-    (preparations, peer_modules, tuning): (
-        &Receiver<Preparation>,
-        &Arc<PeerModules>,
-        &ArcSwap<Tuning>,
-    ),
+    (peer_modules, tuning): (&Arc<PeerModules>, &ArcSwap<Tuning>),
     operation: DataOperation,
 ) -> Result<Vec<u8>> {
     use DataOperation as Operation;
@@ -442,6 +434,7 @@ fn operate(
                 Some(options) if reshapes => super::generation::measure(
                     workers,
                     binding,
+                    None,
                     &super::shapes::runner_options(config, options)?,
                     None,
                 )?,
@@ -457,12 +450,6 @@ fn operate(
         }
         Operation::LoadModules { generation } => encoded(&peer_modules.run_load(generation)?),
         Operation::Reclaim => encoded(&super::generation::reclaim_local(workers)?),
-        Operation::Prepared { generation } => {
-            // Within the comparison bound of the step values this peer holds now.
-            let bound = tuning.load().compare_timeout;
-            encoded(&prepared(preparations, generation, bound)?)
-        }
-        Operation::Uncompared => encoded(&super::generation::uncompared(workers)),
         // A peer runs the operation on its own ranks alone: the scheduler node asks every peer.
         // The scheduler node's step values become this peer's snapshot, which its control
         // thread takes at its next turn (`MainProcess::retune`).
@@ -492,37 +479,6 @@ fn operate(
 /// An operation's value in the peer link's own encoding (MessagePack).
 fn encoded(value: &impl serde::Serialize) -> Result<Vec<u8>, rmp_serde::encode::Error> {
     rmp_serde::to_vec(value)
-}
-
-/// The end of this process's own preparation of generation `generation`, which its control
-/// thread states on `preparations` as each ends. An earlier generation's end, whose preparation
-/// was abandoned, is passed over.
-///
-/// # Errors
-///
-/// A preparation that failed, or that did not end within `bound`.
-fn prepared(
-    preparations: &Receiver<Preparation>,
-    generation: u64,
-    bound: Duration,
-) -> Result<Vec<String>> {
-    let deadline = Instant::now() + bound;
-    loop {
-        match preparations.recv_deadline(deadline) {
-            Ok((ended, result)) if ended == generation => {
-                return result.map_err(|reason| {
-                    anyhow!(
-                        "this process's preparation of generation {generation} failed: {reason}"
-                    )
-                });
-            }
-            Ok(_) => {}
-            Err(_) => bail!(
-                "this process's preparation of generation {generation} did not end within {} s",
-                bound.as_secs()
-            ),
-        }
-    }
 }
 
 #[cfg(test)]

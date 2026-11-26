@@ -12,8 +12,7 @@
 //!   group's entries of the rank's device block table, which a forward gathers its rows from;
 //! - the **attention workspace**, which the paged-attention kernel uses during a forward;
 //! - the **host tier** ([`host`]): the rank's parts of the host regions of the cache groups'
-//!   pages, which pages are loaded from and stored to on the rank's copy stream;
-//! - the **scratch pages** ([`scratch`]) a shadow forward writes.
+//!   pages, which pages are loaded from and stored to on the rank's copy stream.
 //!
 //! A model that keeps a recurrent state keeps it in the same pool: a block of the state group is
 //! units of it, over whose cells every field of every recurrent layer lies
@@ -63,15 +62,13 @@
 //!
 //! Page tables and unit ids are `u32`. A pooled table never holds `nn::NO_SLOT`: a page a row
 //! does not hold names unit 0, the padding unit, because a table entry feeds a gather. The slot
-//! column of a shadow forward, which its runner numbers over the scratch set's pages, holds
-//! `nn::NO_SLOT` where a token writes nothing, as the slot column of a served batch does.
+//! column of a served batch holds `nn::NO_SLOT` where a token writes nothing.
 
 mod blocks;
 pub(crate) mod host;
 pub(crate) mod info;
 pub(crate) mod layout;
 mod planes;
-pub(crate) mod scratch;
 pub mod segments;
 mod tables;
 
@@ -87,8 +84,6 @@ use self::host::{HostPage, HostTier};
 pub use self::layout::{CacheLayout, GroupLayout, StateCells};
 use self::planes::Planes;
 pub(crate) use self::planes::{SplitRelease, SplitRestore};
-use self::scratch::ScratchPages;
-pub(crate) use self::scratch::bytes as scratch_bytes;
 pub(crate) use self::segments::PlaneSegment;
 use self::tables::PageTables;
 use crate::error::{Error, Result};
@@ -165,7 +160,7 @@ pub(crate) struct CacheRegions {
     pub host: Vec<Option<u8>>,
 }
 
-/// The KV cache of one rank: its planes, page tables, workspace, host tier and scratch pages.
+/// The KV cache of one rank: its planes, page tables, workspace and host tier.
 pub struct KvCacheMemory {
     config: KvCacheConfig,
     planes: Planes,
@@ -178,8 +173,6 @@ pub struct KvCacheMemory {
     /// The host tier, once the rank's parts of the host regions are mapped
     /// ([`Self::map_host_parts`]).
     host: Option<HostTier>,
-    /// The scratch pages of shadow forwards, once opened ([`Self::open_scratch`]).
-    scratch: Option<ScratchPages>,
     /// Per-unit flag indicating that a pool unit may contain raw state bytes whose dtype differs
     /// from the attention cache's element type and therefore must have its value planes zeroed
     /// once before reuse as an attention KV page. Always empty when
@@ -230,7 +223,6 @@ impl KvCacheMemory {
             workspace: None,
             regions: None,
             host: None,
-            scratch: None,
             dirty_values: if config.layout.state_may_poison_attention() {
                 vec![true; config.units as usize]
             } else {
@@ -289,7 +281,6 @@ impl KvCacheMemory {
             workspace: Some(workspace),
             regions: None,
             host: None,
-            scratch: None,
             dirty_values,
         })
     }
@@ -914,151 +905,15 @@ impl KvCacheMemory {
         self.planes.reconcile_released()
     }
 
-    /// Opens the scratch page set of shadow forwards, `pages` pages, whose table rows are as
-    /// wide as the set or the cache's pooled tables, whichever is narrower: taken from the
-    /// scratch pool of `allocator` and prepared on `stream` for a cache on a device
-    /// ([`scratch::bytes`] of them), and with `None` a set of meta tensors for a cache that
-    /// holds none.
+    /// Resets every unit of the cache on `stream`: its values, initialization flags and scales,
+    /// as a unit the buffer pool allocates is. The resident shadow sandbox's probe suites each
+    /// begin from a cache reset so (`process::shadow`).
     ///
     /// # Errors
     ///
-    /// A set opened twice, a set of no pages, a device stated for a cache that holds none or
-    /// the reverse, or a pool that cannot hold the set.
-    pub(crate) fn open_scratch(
-        &mut self,
-        pages: u32,
-        device: Option<(&mut dyn crate::memory::allocation::PoolAllocator, &Stream)>,
-    ) -> Result<()> {
-        if self.scratch.is_some() {
-            return Err(Error::State("the cache's scratch pages are open already"));
-        }
-        if self.planes.device_id().is_some() != device.is_some() {
-            return Err(Error::Invalid(
-                "scratch pages are taken from a device's pool exactly when the cache is on one"
-                    .into(),
-            ));
-        }
-
-        let layout = Arc::clone(&self.config.layout);
-        let width = self.config.width;
-        self.scratch = Some(match device {
-            Some((allocator, stream)) => {
-                ScratchPages::open(layout, pages, width, allocator, stream)?
-            }
-            None => ScratchPages::meta(layout, pages, width)?,
-        });
-        Ok(())
-    }
-
-    /// The scratch page set, or the refusal of a cache that opened none.
-    fn scratch(&self) -> Result<&ScratchPages> {
-        self.scratch.as_ref().ok_or(Error::State(
-            "the cache's scratch pages are not open: a shadow forward has no pages to write",
-        ))
-    }
-
-    /// The pages the scratch set holds, which a shadow forward's rows share; zero before it is
-    /// opened.
-    pub(crate) fn scratch_capacity(&self) -> u32 {
-        self.scratch.as_ref().map_or(0, ScratchPages::pages)
-    }
-
-    /// Attention group `group` over the scratch pages, in the shape [`Self::lend`] lends it with
-    /// the set's pages in place of the pool's units and `tables` its rows' pages.
-    ///
-    /// # Errors
-    ///
-    /// A cache whose scratch pages are not open, or a group that is no attention group.
-    pub(crate) fn lend_scratch(&self, group: usize, tables: Tensor) -> Result<Blocks> {
-        let layout = self.attention(group)?;
-        self.scratch()?.blocks(layout, tables, self.workspace()?)
-    }
-
-    /// The scratch set's page table, `[pages, width]` U32, for every attention group: row `i`
-    /// names the set's pages from page `i` on, so a row of a shadow forward whose pages begin at
-    /// page `i` gathers row `i`.
-    ///
-    /// # Errors
-    ///
-    /// A cache whose scratch pages are not open.
-    pub(crate) fn scratch_table(&self) -> Result<Tensor> {
-        self.scratch()?.table()
-    }
-
-    /// The fields of the model's overwritten contexts over the scratch page set, as
-    /// [`Self::state_views`] lends them over the pool: the views a paired forward advances its
-    /// rows' states in, a block of the set being as many of its pages as a block of the state
-    /// group is units.
-    ///
-    /// # Errors
-    ///
-    /// A cache without a state group or whose scratch pages are not open, or fields that are not
-    /// the layout's.
-    pub(crate) fn scratch_state_views(
-        &self,
-        fields: &[Vec<crate::memory::context::StateField>],
-    ) -> Result<Vec<Vec<Tensor>>> {
-        if self.config.layout.state_group().is_none() {
-            return Err(Error::Invalid("the cache keeps no state group".into()));
-        }
-        self.scratch()?.state_views(fields)
-    }
-
-    /// Copies what a batch's rows have cached in attention group `group` into their scratch
-    /// pages on `stream`, before a shadow forward: `slots` are the rows' request slots
-    /// (`nn::NO_SLOT` for a padding row), `lengths` the keys each row has cached and `first`
-    /// the first scratch page the set hands each row. A row of no keys, or a padding row, copies
-    /// nothing.
-    ///
-    /// # Errors
-    ///
-    /// A cache that holds no device or whose scratch pages are not open; a row whose slot
-    /// holds no entry of the group, whose keys need more pages than its slot's table names, or
-    /// whose pages lie past the set's.
-    pub(crate) fn copy_history(
-        &self,
-        group: usize,
-        slots: &[u32],
-        lengths: &[u32],
-        first: &[u32],
-        stream: &Stream,
-    ) -> Result<()> {
-        let layout = self.attention(group)?;
-        let scratch = self.scratch()?;
-        if slots.len() != lengths.len() || slots.len() != first.len() {
-            return Err(Error::Invalid(format!(
-                "a shadow forward names {} slots, {} lengths and {} first pages",
-                slots.len(),
-                lengths.len(),
-                first.len()
-            )));
-        }
-
-        let table = self.tables.host_table(group)?;
-        let width = self.tables.width() as usize;
-        let sub_page = layout.block_size / self.config.layout.group_span(layout);
-        let mut history = Vec::with_capacity(slots.len());
-        for ((slot, length), first) in slots.iter().zip(lengths).zip(first) {
-            if *slot == nn::NO_SLOT || *length == 0 {
-                continue;
-            }
-            let held = length.div_ceil(sub_page) as usize;
-            if held > width {
-                return Err(Error::Invalid(format!(
-                    "a row of {length} keys needs {held} pages of a table of {width}"
-                )));
-            }
-            let row = self.tables.row(*slot)? as usize;
-            let units = &table[row * width..row * width + held];
-            if units.iter().all(|unit| *unit == 0) {
-                return Err(Error::Invalid(format!(
-                    "request slot {slot} holds no entry of cache group {group}"
-                )));
-            }
-            history.push((*first, units.to_vec()));
-        }
-
-        scratch.copy_history(&self.planes, layout, &history, stream)
+    /// A cache that holds no device, or the driver's refusal of the fills.
+    pub(crate) fn reset_all_units(&self, stream: &Stream) -> Result<()> {
+        self.planes.reset_units(0, self.config.units, true, stream)
     }
 
     /// The fields of the model's overwritten contexts as a forward is lent them: per recurrent
@@ -1468,28 +1323,6 @@ mod tests {
         Ok(())
     }
 
-    /// The scratch page set of a cache with no device is a set of meta tensors in the cache's
-    /// page shape.
-    #[test]
-    fn scratch_pages_have_the_caches_page_shape() -> Result<()> {
-        let mut cache = KvCacheMemory::meta(two_groups())?;
-        assert_eq!(cache.scratch_capacity(), 0);
-        assert!(cache.lend_scratch(0, cache.page_table(0)?).is_err());
-
-        cache.open_scratch(12, None)?;
-        assert_eq!(cache.scratch_capacity(), 12);
-        assert!(cache.open_scratch(12, None).is_err());
-
-        let blocks = cache.lend_scratch(1, cache.scratch_table()?)?;
-        assert_eq!(blocks.layers(), 2);
-        assert_eq!(blocks.planes(0)?.0.dims(), [12, 4, 1, 4]);
-
-        // A table row for every page of the set, as wide as the set or the pooled tables.
-        let width = cache.width().min(12) as usize;
-        assert_eq!(cache.scratch_table()?.dims(), [12, width]);
-        Ok(())
-    }
-
     /// A runner is built on one thread and moved to the worker thread with the cache it holds.
     #[test]
     fn the_cache_moves_to_the_worker_thread() {
@@ -1752,116 +1585,6 @@ mod tests {
         Ok(())
     }
 
-    /// A paired forward's row reads its whole history in the scratch page set: a row of 72
-    /// cached pages of a cache of 48 layers and no sliding window, as many pages as the set of a
-    /// bucket of 4,096 tokens and 8 rows holds, is copied page for page into the set ahead of
-    /// the shadow forward (13,824 copies: every layer's keys and values and their flags), every
-    /// plane byte for byte and every flag raised.
-    #[test]
-    #[ignore = "requires a GPU"]
-    fn a_paired_forward_s_row_reads_its_whole_history_in_the_scratch_pages() -> Result<()> {
-        /// A budget that reserves every mapping: the test's scratch pool has the device to itself.
-        struct Unbounded;
-        impl platform::Budget for Unbounded {
-            fn reserve(&self, _: DeviceId, _: platform::PoolKind, _: u64) -> platform::Result<()> {
-                Ok(())
-            }
-        }
-
-        const PAGES: u32 = 72;
-        const LAYERS: u32 = 48;
-        let device = DeviceId(0);
-        let stream = Stream::new(device)?;
-
-        // 64-token pages of one 128-wide BF16 head a layer: planes of 16 KiB.
-        let layout = Arc::new(
-            CacheLayout::dense(64, LAYERS, 1, 128, PrefixCacheDtype::BFloat16).validated()?,
-        );
-        let plane = layout.plane_bytes as usize;
-        let config = KvCacheConfig {
-            layout,
-            units: 1 + PAGES + 7,
-            slots: 2,
-            width: PAGES + 8,
-            segments: None,
-            workspace_bytes: 1 << 20,
-        };
-        let mut cache = KvCacheMemory::open(
-            config,
-            (device, &[]),
-            &crate::memory::exclusive::LocalStorage,
-            &stream,
-        )?;
-        cache.set_regions(CacheRegions {
-            units: UNITS,
-            host: vec![None],
-        })?;
-
-        // Slot 1 holds units 1..=72, which hold a pattern of their own in every column of both
-        // fields, written column by column (a column's units lie back to back), and are
-        // initialized.
-        let units: Vec<u32> = (1..=PAGES).collect();
-        cache.apply(&allocated(1, 0, &units), Some(&stream))?;
-        let pattern = |field: usize, layer: u32| -> Vec<u8> {
-            (0..PAGES as usize * plane)
-                .map(|byte| (byte * 31 + field * 7 + layer as usize * 13 + byte / 4093) as u8)
-                .collect()
-        };
-        for field in 0..2 {
-            for layer in 0..LAYERS {
-                let bytes = pattern(field, layer);
-                let address = cache.planes.plane_address(field, layer, 1)?;
-                // SAFETY: units 1..=72 of the column, one storage the cache owns, which nothing
-                // else writes; the host pattern is read before the stream is synchronized.
-                unsafe {
-                    platform::memcpy_async(address, bytes.as_ptr() as u64, bytes.len(), &stream)?
-                };
-                stream.synchronize()?;
-            }
-        }
-        cache.planes.mark_initialized(&units, &stream)?;
-
-        // The set of 72 pages, from a scratch pool of the device's own.
-        let mut allocator =
-            platform::Allocator::new(&platform::Device::new(device)?, &[], Arc::new(Unbounded))?;
-        allocator.reserve(platform::PoolKind::Scratch, 1 << 30)?;
-        cache.open_scratch(PAGES, Some((&mut allocator, &stream)))?;
-        cache.copy_history(0, &[1], &[PAGES * 64], &[0], &stream)?;
-        stream.synchronize()?;
-
-        let read = |tensor: &Tensor, bytes: usize| -> Result<Vec<u8>> {
-            let mut copied = vec![0_u8; bytes];
-            // SAFETY: the first `bytes` of a tensor over the set, which the copies above wrote
-            // and nothing writes now; the host vector holds them.
-            unsafe {
-                platform::memcpy_async(
-                    copied.as_mut_ptr() as u64,
-                    ops::operand(tensor)?.ptr.address(),
-                    bytes,
-                    &stream,
-                )?;
-            }
-            stream.synchronize()?;
-            Ok(copied)
-        };
-        let blocks = cache.lend_scratch(0, cache.scratch_table()?)?;
-        for layer in 0..blocks.layers() {
-            let ((key, value), (key_initialized, value_initialized)) =
-                (blocks.planes(layer)?, blocks.flags(layer)?);
-            let layer = layer as u32;
-            for (field, values, flags) in
-                [(0, &key, &key_initialized), (1, &value, &value_initialized)]
-            {
-                assert!(
-                    read(values, PAGES as usize * plane)? == pattern(field, layer),
-                    "field {field} of layer {layer} differs in the scratch pages"
-                );
-                assert_eq!(read(flags, PAGES as usize)?, vec![1; PAGES as usize]);
-            }
-        }
-        Ok(())
-    }
-
     /// A cache whose planes split gives its segments back in a sleep and creates them again in
     /// a wake, at the same addresses.
     #[test]
@@ -1874,9 +1597,16 @@ mod tests {
         let layout =
             Arc::new(CacheLayout::dense(64, 2, 2, 256, PrefixCacheDtype::BFloat16).validated()?);
         let granularity = platform::DeviceAllocation::granularity(device)? as u64;
-        let units = segments::segmented_units(4096, layout.plane_bytes, granularity);
+        let units =
+            segments::segmented_units(4096, layout.plane_bytes, layout.index_bytes(), granularity);
         let config = KvCacheConfig {
-            segments: segments::own(1, units, layout.plane_bytes, granularity),
+            segments: segments::own(
+                1,
+                units,
+                layout.plane_bytes,
+                layout.index_bytes(),
+                granularity,
+            ),
             layout,
             units,
             slots: 2,

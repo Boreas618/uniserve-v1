@@ -530,10 +530,11 @@ pub struct WorkerConfig {
     #[serde(with = "values::duration")]
     #[reload(step)]
     pub join_timeout: Duration,
-    /// Time a generation update's shadow pass waits for the running requests of every scheduler
-    /// to run a step its changed kernels are compared on, and for every peer's own preparation of
-    /// the generation to end, before the update is abandoned as uncompared. A change bounds the
-    /// next preparation ([`Tuning`]).
+    /// Time the engine's resident shadow sandbox is given to compute a generation's probe steps
+    /// once it compiled and loaded the generation's modules (at least ten seconds), before the
+    /// sandbox is replaced and the update abandoned, and time a peer main process waits for the
+    /// generation's modules the scheduler node stages. A change bounds the next preparation
+    /// ([`Tuning`]).
     #[serde(with = "values::duration")]
     #[reload(step)]
     pub compare_timeout: Duration,
@@ -631,10 +632,10 @@ pub const DEFAULT_HOST_QUEUE_DEPTH: usize = 4;
 /// replacing a stuck group by hand.
 pub const DEFAULT_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(150);
 
-/// How long a generation update's shadow pass waits for a step of the running requests, when the
-/// deployment states no bound (`worker_config.compare_timeout`): five minutes, long enough for an
-/// engine whose requests arrive at a low rate to run a step of each scheduler, and short enough
-/// that an update on an idle engine is abandoned within the time an operator waits for it.
+/// How long the resident shadow sandbox's probe steps of a generation may take, when the
+/// deployment states no bound (`worker_config.compare_timeout`): five minutes, far above the
+/// seconds an eager probe suite takes on a loaded device, and short enough that a sandbox that
+/// hangs is replaced within the time an operator waits for an update.
 pub const DEFAULT_COMPARE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// How long the main processes of a multi-host epoch wait for one another as they start, when the

@@ -36,10 +36,10 @@ use crate::worker::{Sequences, Worker};
 ///   region's units the quota held free at the division ([`plane_segments`],
 ///   `ModelRunner::divide`), none on a standby, which commits nothing at its start; the rest stay
 ///   given back until a grow creates them;
-/// - the graph pool with the scratch and resident pools, the cache over those segments (a
-///   recurrent state's blocks among its units), the scratch pages of paired forwards, and the serving runner in its region
-///   of the graph pool with its shadow region beside it, which takes the launch tables of the
-///   rank's one profile pass (`TextRank::profiles`) and profiles nothing again;
+/// - the graph pool with the resident pool, the cache over those segments (a recurrent state's
+///   blocks among its units), and the serving runner in its region of the graph pool, which
+///   takes the launch tables of the rank's one profile pass (`TextRank::profiles`) and profiles
+///   nothing again;
 /// - on a rank that encodes images, its media memory over its group's region of encoder outputs
 ///   ([`encoder_memory`]), which its causal runner is lent with a feature buffer, and its vision
 ///   runner in its own region of the graph pool, which takes its profile pass's tables too.
@@ -216,8 +216,13 @@ fn open_rank(
                 None => layout.plane_bytes,
             };
             let held = if creates_past(table) { rank.first } else { 0 };
-            let (segments, created) =
-                plane_segments(epoch, (units, held), layout.plane_bytes, granularity, table)?;
+            let (segments, created) = plane_segments(
+                epoch,
+                (units, held),
+                (layout.plane_bytes, layout.index_bytes()),
+                granularity,
+                table,
+            )?;
             (Some(segments), created)
         }
         None => (None, Segments::new()),
@@ -261,15 +266,9 @@ fn open_rank(
         return Ok(created);
     };
 
-    // Step 17: the graph pool, with a region for the runner and the scratch and resident pools
-    // it reserves; the resident pool holds, on a rank that encodes content, its region of
-    // content outputs.
+    // Step 17: the graph pool, with a region for the runner and the resident pool it reserves;
+    // the resident pool holds, on a rank that encodes content, its region of content outputs.
     let peaks = [rank.peaks];
-    let (_, scratch) = model_runner.pools(
-        device,
-        (&config, &cache_config.layout, cache_config.width),
-        &peaks,
-    )?;
     let outputs = if rank.has_content {
         encoder_bytes(rank.model.as_ref(), images)?
     } else {
@@ -288,14 +287,13 @@ fn open_rank(
         (device, &peers),
         fraction,
         &regions,
-        scratch,
         resident,
     )?;
 
     // Step 18: the cache, whose segments the rank maps or creates at the Storage Server.
     let stream =
         Stream::new(device).with_context(|| format!("creating device {}'s stream", device.0))?;
-    let mut cache = KvCacheMemory::open(cache_config, (device, &kv_peers), &*client, &stream)
+    let cache = KvCacheMemory::open(cache_config, (device, &kv_peers), &*client, &stream)
         .context("opening the rank's KV cache")?;
     tracing::info!(
         rank = model_runner.rank(),
@@ -303,11 +301,6 @@ fn open_rank(
         "the rank mapped its KV cache's segments"
     );
 
-    // Step 20: the scratch page set of paired forwards, the pages the rows of a batch share,
-    // from the scratch pool.
-    if config.scratch_pages > 0 {
-        cache.open_scratch(config.scratch_pages, Some((&mut pool, &stream)))?;
-    }
     let cache = Arc::new(Mutex::new(cache));
 
     // On a rank that encodes content, its media memory over its group's region of encoder
@@ -328,10 +321,8 @@ fn open_rank(
         (false, _) => None,
     };
 
-    // Steps 21-22: the serving runner in its region of the graph pool, its shadow region beside
-    // it (the profile run's shadow figure less the scratch pages, which the scratch pool holds),
-    // with the launch tables of the rank's one profile pass, which its captures are checked
-    // against.
+    // Steps 21-22: the serving runner in its region of the graph pool, with the launch tables of
+    // the rank's one profile pass, which its captures are checked against.
     let graphs = Graphs::new(
         stream.clone(),
         Arc::clone(kernels),
@@ -355,9 +346,7 @@ fn open_rank(
     }
     // A model of blocks computes each function over the groups of the block that computes it.
     runner.set_partitionings(model_runner.partitionings(&rank.block_axes));
-    let graphs = crate::runner::Forward::graphs(&runner);
-    graphs.set_shadow(pool.shadow(rank.peaks.shadow)?)?;
-    graphs.adopt_profiles(&rank.profiles);
+    crate::runner::Forward::graphs(&runner).adopt_profiles(&rank.profiles);
     streams.push(("device", stream));
 
     tracing::info!(
@@ -1039,6 +1028,144 @@ pub(crate) fn capacities(
         }
     }
     Ok(stated)
+}
+
+/// What a rank of the resident shadow sandbox computes in beside its runner
+/// ([`open_shadow_ranks`]): the memory its eager forwards allocate in, and the stream they run on.
+pub(crate) struct ShadowRankMemory {
+    /// The device memory the runner's region lies in, kept for as long as the runner addresses
+    /// it.
+    pub(crate) scratch: Arc<crate::memory::allocation::Storage>,
+    /// The bytes of `scratch`.
+    pub(crate) scratch_bytes: usize,
+    /// The stream the runner computes on.
+    pub(crate) stream: Stream,
+}
+
+/// What a shadow rank's region holds beside its profile run's peak, so a candidate whose forwards
+/// allocate a little more computes in the same region.
+const SHADOW_HEADROOM: usize = 32 * 1024 * 1024;
+
+/// Opens every rank loaded onto [`super::Backing::Shadow`], each on a thread of its own: a cache
+/// of its loaded units in this process's own memory (no segment of the Storage Server, no share
+/// of the GPU's quota), and its runner over that cache in a region of its own, with its rank's
+/// communicators, expert union and content context, which takes the launch tables of its profile
+/// pass. Its forwards run eagerly: nothing is captured.
+///
+/// # Errors
+///
+/// What allocating the cache, the region or the runner fails with.
+pub(crate) fn open_shadow_ranks(ranks: &mut [LoadedRank]) -> Result<Vec<ShadowRankMemory>> {
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(ranks.len());
+        for (index, rank) in ranks.iter_mut().enumerate() {
+            let handle = std::thread::Builder::new()
+                .name(format!("shadow-open-{index}"))
+                .spawn_scoped(scope, move || open_shadow_rank(rank))
+                .context("starting a shadow rank's opening")?;
+            handles.push(handle);
+        }
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("a shadow rank's opening panicked"))?
+            })
+            .collect::<Result<Vec<_>>>()
+    })
+}
+
+/// One rank of [`open_shadow_ranks`].
+fn open_shadow_rank(rank: &mut LoadedRank) -> Result<ShadowRankMemory> {
+    let device = rank.device()?;
+    let LoadedRank {
+        model_runner,
+        kernels,
+        loaded,
+        ..
+    } = rank;
+    let Loaded::Text(text) = loaded;
+    let layout = Arc::clone(service::lock(&text.cache).layout());
+    let stream = Stream::new(device)
+        .with_context(|| format!("creating the shadow rank's stream on device {}", device.0))?;
+
+    let cache_config = model_runner.cache_config(Arc::clone(&layout), text.units, None);
+    let mut cache = KvCacheMemory::open(
+        cache_config,
+        (device, &[]),
+        &crate::memory::exclusive::LocalStorage,
+        &stream,
+    )
+    .context("opening the shadow rank's cache")?;
+    cache.set_regions(CacheRegions {
+        units: 0,
+        host: vec![None; layout.group_count()],
+    })?;
+    let cache = Arc::new(Mutex::new(cache));
+
+    let config = model_runner.causal_config(text.model.as_ref(), &layout, text.units)?;
+    let inputs = StepRunner::input_bytes(&config, text.model.as_ref())?;
+    let scratch_bytes =
+        (text.peaks.graph as usize + SHADOW_HEADROOM).next_multiple_of(2 * 1024 * 1024);
+    let scratch = crate::memory::allocation::Storage::linear(device, scratch_bytes)
+        .context("allocating the shadow rank's region")?;
+    let range = platform::DeviceRange::new(
+        platform::DevicePtr::from_address(scratch.address()),
+        scratch.bytes(),
+    );
+    let graphs = Graphs::new(
+        stream.clone(),
+        Arc::clone(kernels),
+        range,
+        inputs,
+        text.peaks.inputs.max(1024 * 1024),
+        2,
+    )?;
+
+    // Every rank of the sandbox computes each probe step on a thread of its own at once, so a
+    // member of an expert union joins its peers' steps without a worker queue.
+    let member = match &text.union {
+        Some((group, _, _, multiprocessors)) => model_runner.union_member(
+            (device, *multiprocessors),
+            text.model.as_ref(),
+            Arc::clone(group),
+            Arc::new(|_| Ok(())),
+        )?,
+        None => None,
+    };
+    let mut runner = model_runner.runner(
+        Arc::clone(&text.model),
+        config.clone(),
+        graphs,
+        Some(stream.clone()),
+        &cache,
+        text.group.clone(),
+        member,
+        kernels,
+    )?;
+    if text.has_content {
+        let class = encoder_class(&layout)?;
+        let memory = Arc::new(BufferMemory::meta(
+            model_runner.rank(),
+            (1, 1),
+            (0, model_runner.slots()),
+            0,
+            &[],
+        )?);
+        runner.set_content(memory, class)?;
+    }
+    runner.set_partitionings(model_runner.partitionings(&text.block_axes));
+    crate::runner::Forward::graphs(&runner).adopt_profiles(&text.profiles);
+
+    text.config = config;
+    text.cache = cache;
+    text.runner = Some(runner);
+    Ok(ShadowRankMemory {
+        scratch,
+        scratch_bytes,
+        stream,
+    })
 }
 
 /// Joins what another rank of a group states into `group`, the group's statement: the group

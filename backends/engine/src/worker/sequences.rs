@@ -1,8 +1,8 @@
 //! `Sequences`: the ended sequences of one worker group's ranks, and the group's `completed`
 //! word in the buffer pool's registers.
 //!
-//! The engine numbers a group's jobs that read or write its device block tables (a batch, a
-//! shadow batch) when it hands them to the group's ranks, and every rank takes them in that
+//! The engine numbers a group's jobs that read or write its device block tables (its batches)
+//! when it hands them to the group's ranks, and every rank takes them in that
 //! order. A rank has *ended* number `n` once every numbered job it was passed up to `n` has ended
 //! on its device: its stream event awaited. The group's `completed` is the smallest ended
 //! sequence over its ranks, this node's workers and the processes on other hosts that hold the

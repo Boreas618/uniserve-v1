@@ -724,16 +724,12 @@ impl MainProcess {
                 let recapture = crate::probes::device(&stated.builtins, stated.package.as_ref())
                     != crate::probes::device(&self.options.builtins, self.options.package.as_ref());
                 let runners = shapes::runner_options(&self.launch.engine_config, &stated)?;
-                // A measure loads no model: what a generation of other modules alone compares is
-                // found when it is prepared.
                 let reshapes = stated.reshapes(&self.options);
-                let compared = Vec::new();
                 Ok(Some(generation::Options {
                     stated,
                     runners,
                     reshapes,
                     recapture,
-                    compared,
                     serving: self.options.clone(),
                 }))
             }
@@ -1148,40 +1144,6 @@ pub(super) fn device_bytes(devices: &[wire::DeviceBytes]) -> Result<BTreeMap<[u8
             Ok((gpu, device.bytes))
         })
         .collect()
-}
-
-/// The functions a generation of the graph options `stated` changes against the serving ones,
-/// `serving`: for each module that changed, the deployment's or the built-in packages', every
-/// path either side's module registers a kernel at. A path the new module registers is computed
-/// by its kernel and compared with what the serving side computes the call with (the serving
-/// module's kernel covering the call, else the base's); a path only the serving module registers
-/// is computed by the base's kernel on the new side and compared with the serving module's; the
-/// deployment's `trial` controller judges their difference.
-///
-/// # Errors
-///
-/// A module that does not build or whose `main` fails.
-pub(super) fn compared(
-    serving: &proto::config::GraphOptions,
-    stated: &proto::config::GraphOptions,
-) -> std::result::Result<Vec<String>, String> {
-    // Each module's package on the serving side and on the generation's.
-    let modules = [
-        (serving.package.as_ref(), stated.package.as_ref()),
-        (Some(&serving.builtins), Some(&stated.builtins)),
-    ];
-    if modules.iter().all(|(serving, stated)| serving == stated) {
-        return Ok(Vec::new());
-    }
-    let paths = |package| crate::package::kernels(package).map_err(|error| error.to_string());
-    let mut changed = std::collections::BTreeSet::new();
-    for (serving, stated) in modules {
-        if serving != stated {
-            changed.extend(paths(stated)?);
-            changed.extend(paths(serving)?);
-        }
-    }
-    Ok(changed.into_iter().collect())
 }
 
 #[cfg(test)]

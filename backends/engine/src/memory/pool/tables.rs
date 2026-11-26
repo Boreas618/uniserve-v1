@@ -150,11 +150,6 @@ impl PageTables {
         Ok(tables)
     }
 
-    /// Pages per row.
-    pub(crate) fn width(&self) -> u32 {
-        self.width
-    }
-
     /// The pooled table's row that request slot `slot` owns.
     ///
     /// # Errors
@@ -196,6 +191,7 @@ impl PageTables {
 
     /// The pooled table of attention group `group` on the host, `[slots + 1, width]` row-major:
     /// what the device table holds once the changes applied so far completed.
+    #[cfg(test)]
     pub(crate) fn host_table(&self, group: usize) -> Result<&[u32]> {
         self.rows
             .get(group)

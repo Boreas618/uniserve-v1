@@ -1,4 +1,4 @@
-//! The graph pool of a device: one region per runner at a fixed address, and the scratch pool
+//! The graph pool of a device: one region per runner at a fixed address, and the resident pool
 //! beside it.
 //!
 //! A captured graph holds the addresses of the tensors its forward allocated, so the memory behind
@@ -9,11 +9,8 @@
 //! `ops::Context` places every forward's tensors inside its region; the pool keeps no account of
 //! them.
 //!
-//! The scratch pool holds what no serving forward reads: the regions the shadow outputs of
-//! paired forwards are written in ([`GraphPool::shadow`]), and the scratch page set of paired
-//! forwards, which its owner maps through the pool's allocator ([`GraphPool::allocator`]). The
-//! resident pool holds a rank's region of encoder outputs and a media rank's buffers, mapped the
-//! same way.
+//! The resident pool holds a rank's region of encoder outputs and a media rank's buffers, which
+//! their owners map through the pool's allocator ([`GraphPool::allocator`]).
 //!
 //! ## The quota
 //!
@@ -115,7 +112,7 @@ impl Budget for Reservation {
     }
 }
 
-/// The regions of a device's runners and its scratch pool; see the module documentation.
+/// The regions of a device's runners and its resident pool; see the module documentation.
 pub struct GraphPool {
     allocator: Allocator,
     /// What the pools map, as their reservation publishes it.
@@ -137,12 +134,10 @@ impl GraphPool {
         self.usage.limit.store(limit, Ordering::Release);
     }
 
-    /// Maps one region per runner on `device` and reserves the addresses of its scratch and
-    /// resident pools.
+    /// Maps one region per runner on `device` and reserves the addresses of its resident pool.
     ///
-    /// `regions` are each runner's bytes, the peak of its profile run; `scratch` is the bytes
-    /// the scratch pool is divided ([`pool_bytes`](super::division::pool_bytes)), and zero
-    /// reserves none, for a rank that never shadows. `resident` is the bytes of the rank's
+    /// `regions` are each runner's bytes, the peak of its profile run. `resident` is the bytes of
+    /// the rank's
     /// resident buffers (a region of encoder outputs, a media rank's buffers), and zero reserves
     /// no resident pool. `fraction` is the deployment's
     /// `mem_fraction_static`, whose limit the pools' reservation restates. Every block the pools
@@ -159,7 +154,6 @@ impl GraphPool {
         (device, peers): (DeviceId, &[DeviceId]),
         fraction: f64,
         regions: &[(RunnerId, u64)],
-        scratch: u64,
         resident: u64,
     ) -> Result<Self> {
         let total = device.memory_info()?.total;
@@ -186,9 +180,6 @@ impl GraphPool {
         let addresses = usize::try_from(limit.max(1))
             .map_err(|_| Error::Resource("the GPU's quota is larger than the address space"))?;
         allocator.reserve(PoolKind::Graph, addresses)?;
-        if scratch > 0 {
-            allocator.reserve(PoolKind::Scratch, addresses)?;
-        }
         if resident > 0 {
             allocator.reserve(PoolKind::Resident, addresses)?;
         }
@@ -357,22 +348,6 @@ impl GraphPool {
             })
     }
 
-    /// A region of `bytes` of the scratch pool for the shadow outputs of one runner's paired
-    /// forwards: what [`Graphs::set_shadow`](crate::runner::graphs::Graphs::set_shadow) takes.
-    ///
-    /// # Errors
-    ///
-    /// When the pool was opened without scratch, its addresses are exhausted, or the quota
-    /// refuses the mapping.
-    pub fn shadow(&mut self, bytes: u64) -> Result<Buffer> {
-        let bytes = usize::try_from(bytes.max(ops::allocator::ALIGNMENT)).map_err(|_| {
-            Error::Invalid(format!(
-                "a shadow region of {bytes} bytes is larger than usize::MAX"
-            ))
-        })?;
-        Ok(self.allocator.allocate(PoolKind::Scratch, bytes)?)
-    }
-
     /// The bytes the pools map now: what the rank's process holds through them, which a
     /// measurement of the process leaves out
     /// ([`process_bytes`](super::division::process_bytes)).
@@ -428,10 +403,6 @@ impl GraphPool {
 impl PoolAllocator for GraphPool {
     fn device(&self) -> DeviceId {
         self.allocator.device()
-    }
-
-    fn allocate(&mut self, pool: PoolKind, bytes: usize) -> Result<Buffer> {
-        Ok(self.allocator.allocate(pool, bytes)?)
     }
 
     fn allocate_parts(

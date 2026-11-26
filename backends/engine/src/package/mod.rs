@@ -278,7 +278,7 @@ fn refused(error: impl std::fmt::Display) -> nn::Error {
     nn::Error::Unsupported(format!("the deployment's model package: {error}"))
 }
 
-pub(crate) use crate::modules::{kernels, module};
+pub(crate) use crate::modules::module;
 
 /// The loader a package's model reads `checkpoint` through, over `weights`: the checkpoint's own
 /// quantization declaration resolved against its shards, so a packed weight is read in its packed

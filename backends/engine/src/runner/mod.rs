@@ -7,7 +7,7 @@
 //! thread, one job at a time.
 //!
 //! There is one implementation per capability. Everything the implementations share (the
-//! profile run, capture, replay, the input buffer, generations and shadow) is [`Graphs`]'s, which
+//! profile run, capture, replay, the input buffer and generations) is [`Graphs`]'s, which
 //! reaches a runner through [`Forward`] alone: [`Forward::buckets`] states what warm-up captures
 //! and [`Forward::forward`] is the one function that is run on the meta device, rehearsed,
 //! captured, and run again before each replay. A runner's worker captures on a thread of its own,
@@ -18,8 +18,8 @@
 //! The worker thread owns the rank's device block tables ([`BlockTables`]): the buffer pool's
 //! completions the scheduler maps and the requests it has the worker stamp change them, as jobs
 //! of the worker's queue, so the tables a batch sees are those of every job before it. The
-//! runners read them and keep none of their own. For every batch, and for every turn of a shadow
-//! batch, the worker calls in this order:
+//! runners read them and keep none of their own. For every batch, the worker calls in this
+//! order:
 //!
 //! 1. [`Runner::write_tables`] on every runner of the rank, with the positions whose entries
 //!    changed since the tables were last written ([`BlockTables::changes`]), each change until
@@ -29,10 +29,8 @@
 //! 2. [`Runner::copy`] on the runners whose memory holds the copies that start with the batch
 //!    ([`BlockTables::start_copy`]), when there are any, each runner once with its copies in the
 //!    order they were queued. Copies start only with a batch the engine numbered and that every
-//!    rank of the group runs; never with a shadow batch, an expert join, or a batch one rank runs
-//!    alone.
-//! 3. [`Runner::execute`] with the batch and the tables, or for a shadow turn
-//!    [`Runner::prepare_shadow_inputs`] with the batch and the tables.
+//!    rank of the group runs; never with an expert join, or a batch one rank runs alone.
+//! 3. [`Runner::execute`] with the batch and the tables.
 //! 4. [`Runner::wait_copies`] on every runner that was passed copies in step 2, once the batch's
 //!    runner returned.
 //!
@@ -235,16 +233,16 @@ pub trait Runner: Forward {
     }
 
     /// Whether the runner holds any superseded page-locked buffers awaiting quiescent boundary
-    /// reclamation.
+    /// reclamation. The default holds none.
     fn has_retired(&self) -> bool {
-        self.graphs().has_retired()
+        false
     }
 
     /// Drops superseded page-locked buffers retained by this runner, returning the number of
     /// buffers released. Call only inside a quiescent batch boundary followed by
-    /// `platform::reclaim::flush()`.
+    /// `platform::reclaim::flush()`. The default holds none.
     fn drain_retired(&mut self) -> usize {
-        self.graphs().drain_retired()
+        0
     }
 
     /// The runner's member of an expert union, which the runner leaves: its worker takes it when
@@ -356,58 +354,6 @@ pub trait Runner: Forward {
         Err(crate::error::Error::State("the runner prepares no shape"))
     }
 
-    /// A forward of the serving shape that computes with the model of the prepared shape, or the
-    /// model a generation of other modules prepared in the serving shape
-    /// ([`Runner::prepare_model`]), over graphs beside the runner's taken from `free` (made
-    /// anew when it holds none): what an update's paired forward runs on a batch
-    /// the serving shape computed, so both sides' functions read the same inputs, each compared
-    /// call taking its reference from the serving model. `None` while no other model is
-    /// prepared.
-    ///
-    /// # Errors
-    ///
-    /// What allocating the instance's own tensors fails with.
-    fn compared(&self, free: &mut Vec<Graphs>) -> Result<Option<Box<dyn Forward>>> {
-        let _ = free;
-        Ok(None)
-    }
-
-    /// The packages the serving model's base calls compute with (`ops::packages::enter`): what
-    /// measures each pair of an update's paired forward ([`Runner::compared`]). `None` for a
-    /// runner that computes with no model's packages.
-    fn packages(&self) -> Option<std::sync::Arc<dyn ops::Packages>> {
-        None
-    }
-
-    /// A forward of the serving shape that computes with the serving model, over graphs beside
-    /// the runner's taken from `free` (made anew when it holds none): the
-    /// reference side of an update's paired forward that runs a step whole on both sides
-    /// ([`Graphs::agreement`]), beside the candidate [`Runner::compared`] gives. `None` for a
-    /// runner whose step chooses no token.
-    ///
-    /// # Errors
-    ///
-    /// What allocating the instance's own tensors fails with.
-    fn reference(&self, free: &mut Vec<Graphs>) -> Result<Option<Box<dyn Forward>>> {
-        let _ = free;
-        Ok(None)
-    }
-
-    /// A forward of the serving shape that computes with the model of the shape a switch kept,
-    /// or the model a switch of models kept ([`Runner::switch_model`]), over graphs beside the
-    /// runner's taken from `free` (made anew when it holds none): the
-    /// reference side of a paired forward while a generation of another model is on trial,
-    /// beside the candidate [`Runner::reference`] gives, the model that serves. `None` while no
-    /// other model is kept.
-    ///
-    /// # Errors
-    ///
-    /// What allocating the instance's own tensors fails with.
-    fn kept(&self, free: &mut Vec<Graphs>) -> Result<Option<Box<dyn Forward>>> {
-        let _ = free;
-        Ok(None)
-    }
-
     /// Two forward instances of the serving shape computing with `model`, the model a kernel
     /// generation of other modules loaded over the serving weights, as [`Runner::capturer`] makes
     /// the serving model's: one over graphs beside the runner's, whose meta forwards state what
@@ -427,8 +373,7 @@ pub trait Runner: Forward {
 
     /// Begins computing generation `number` with `model` beside the serving model, in the
     /// serving shape's graphs: a step of a bucket that computes at the generation writes its host
-    /// values with it (`Graphs::computes_at`), its paired forwards compute with it
-    /// ([`Runner::compared`]), and its switch makes it the model that serves
+    /// values with it (`Graphs::computes_at`), and its switch makes it the model that serves
     /// ([`Runner::switch_model`]). Returns whether the runner computes with it: `false` for one
     /// [`Runner::instances`] gives none.
     ///
@@ -513,100 +458,6 @@ pub trait Runner: Forward {
     /// entry for, or a writable one for, where the batch writes.
     fn prepare_inputs(&mut self, batch: &Batch, tables: &BlockTables) -> Result<Bucket>;
 
-    /// The tokens a step chose among `outputs`, a forward's outputs in the order this runner
-    /// fixes ([`Forward::forward`]): what an update's two sides are judged by when a probe
-    /// attaches to `Model::forward` (`crate::probes`). `None` for a runner whose step chooses
-    /// no token.
-    fn chosen(&self, outputs: &[Tensor]) -> Option<Tensor> {
-        let _ = outputs;
-        None
-    }
-
-    /// The most likely tokens at each position of a step among `outputs`, most likely first,
-    /// `[positions, k]` U32, beside [`Runner::chosen`]'s: what a probe judging an update's two
-    /// sides reads a near tie from. `None` for a runner whose step states none.
-    fn candidates(&self, outputs: &[Tensor]) -> Option<Tensor> {
-        let _ = outputs;
-        None
-    }
-
-    /// What a paired forward's rows may take of the scratch page set the runner was lent
-    /// ([`step::Scratch`]): what decides which calls of a shadow batch
-    /// [`Runner::prepare_shadow_inputs`] computes. `None` for a runner that states no scratch
-    /// memory, which shadows nothing.
-    fn scratch(&self) -> Option<step::Scratch> {
-        None
-    }
-
-    /// As [`Runner::prepare_inputs`], for a shadow batch of the generation being prepared: the
-    /// inputs of a paired forward ([`Graphs::shadow`]), which must write no state a serving
-    /// request reads, so the runner redirects what the forward writes to scratch memory.
-    ///
-    /// # Errors
-    ///
-    /// The default refuses: a runner that states no scratch memory shadows nothing.
-    fn prepare_shadow_inputs(&mut self, batch: &Batch, tables: &BlockTables) -> Result<Bucket> {
-        let _ = (batch, tables);
-        Err(crate::error::Error::Unsupported(
-            "this runner prepares no inputs for a paired forward".to_owned(),
-        ))
-    }
-
-    /// Makes what the runner's detached paired forwards compute with, apart from everything a
-    /// serving forward reads or writes, and returns their graphs ([`Graphs::detached`]): a
-    /// snapshot of slot state of a row per row of the largest bucket, an attention workspace
-    /// and content staging of their own, and the memory the copy of the rows' recurrent state
-    /// reads its frames from. Every rank calls it once, at the same point of its worker's
-    /// start, before the warm-up. `None` for a runner that computes no paired forward: one lent
-    /// no scratch page set, or a member of an expert union.
-    ///
-    /// # Errors
-    ///
-    /// What allocating the memory or making the graphs fails with.
-    fn detach(&mut self) -> Result<Option<Graphs>> {
-        Ok(None)
-    }
-
-    /// Takes the snapshot of shadow batch `batch` of the generation being prepared, whose
-    /// kernels are `kernels`, for a paired forward computed beside the serving steps
-    /// ([`Runner::detached`]): on the runner's stream, behind everything it was given and ahead
-    /// of the batch's own step, the rows' cached history is copied into the scratch set, each
-    /// state row's live recurrent state into its block of the set and each row's slot state
-    /// into the snapshot ([`Runner::detach`]); and the bytes of the input block of the paired
-    /// forward are written on the host, its rows reading the snapshot. What the forward reads
-    /// is thereby what the step finds, and nothing the serving steps write after it.
-    ///
-    /// # Errors
-    ///
-    /// The default refuses: a runner that states no scratch memory shadows nothing. A batch no
-    /// bucket holds, or a copy the driver refuses.
-    fn snapshot_shadow(
-        &mut self,
-        batch: &Batch,
-        tables: &BlockTables,
-        kernels: &Arc<ops::Generation>,
-    ) -> Result<Snapshot> {
-        let _ = (batch, tables, kernels);
-        Err(crate::error::Error::Unsupported(
-            "this runner takes no snapshot for a paired forward".to_owned(),
-        ))
-    }
-
-    /// The paired forward a snapshot of a shadow batch is computed by, over `graphs`, the
-    /// runner's detached graphs ([`Runner::detach`]): the serving shape computing with the model
-    /// of the generation being prepared (the serving one for a generation that keeps it), over
-    /// the snapshot's slot state, with the detached attention workspace and content staging.
-    ///
-    /// # Errors
-    ///
-    /// The default refuses; a runner that was not detached.
-    fn detached(&self, graphs: Graphs) -> Result<Detached> {
-        let _ = graphs;
-        Err(crate::error::Error::Unsupported(
-            "this runner computes no detached paired forward".to_owned(),
-        ))
-    }
-
     /// One step: prepare the inputs from `batch` and `tables`, run the bucket's graph, read the
     /// outputs. It returns once the device has completed the step.
     ///
@@ -657,8 +508,7 @@ pub trait Runner: Forward {
     /// The rank's device block tables changed at `changes` since the last call, in slot, class
     /// and position order: each states the run a position holds now, or none, and whether the
     /// run's units are new to their owner and must be reset before a forward reads them. Called
-    /// on every runner of the rank before the forward of every batch and every shadow turn,
-    /// with every change until every runner wrote it: after a failed write the same changes, and
+    /// on every runner of the rank before the forward of every batch, with every change until every runner wrote it: after a failed write the same changes, and
     /// those made since, are passed again, so writing a change twice must leave what writing it
     /// once does.
     ///
@@ -782,36 +632,6 @@ impl Forward for HostForward {
     fn graphs(&self) -> &Graphs {
         &self.graphs
     }
-}
-
-/// A snapshot of a shadow batch ([`Runner::snapshot_shadow`]).
-pub enum Snapshot {
-    /// The batch pairs: the bucket its paired forward computes over, the bytes of that forward's
-    /// input block, and the event recorded on the runner's stream behind the snapshot's copies,
-    /// which the forward waits for on the device (`None` for graphs that hold no device).
-    Taken {
-        bucket: Bucket,
-        inputs: Vec<u8>,
-        taken: Option<platform::Event>,
-    },
-    /// The batch's first call's rows alone outgrow the scratch set: nothing was copied, and the
-    /// bucket's changed functions are uncompared for `reason`.
-    Unpaired { bucket: Bucket, reason: String },
-}
-
-/// The paired forward of a snapshot ([`Runner::detached`]), which a shadow thread computes.
-pub struct Detached {
-    /// The forward instance.
-    pub(crate) forward: Box<dyn Forward>,
-    /// For a generation of another model, that model and the serving one, which its compared
-    /// calls take their references from (`PackageModel::replaces`), stated on the thread that
-    /// computes them; `None` for a generation that keeps the serving model.
-    pub(crate) replaced: Option<(
-        Arc<crate::package::PackageModel>,
-        Arc<crate::package::PackageModel>,
-    )>,
-    /// The serving side's packages, whose `difference` kernel measures every pair.
-    pub(crate) judge: Arc<dyn ops::Packages>,
 }
 
 /// A rehearsal instance's own device storage when `graphs` rehearses, or the runner's shared

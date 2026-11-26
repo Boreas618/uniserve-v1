@@ -128,7 +128,8 @@ pub struct UpdateReport {
     pub deadline_s: Option<f64>,
     /// Why the update did not stand, when it did not.
     pub failure: Option<Failure>,
-    /// The engines' state the switch could not compare with the target's.
+    /// What of the generation the engines' shadow sandboxes could not verify, each with the
+    /// reason (an engine whose ranks lie on several hosts runs no sandbox).
     pub uncompared: Vec<String>,
     /// Why the storage claim that ended the update failed: the storage it released stays
     /// retained until the deployment's next claim.

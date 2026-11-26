@@ -259,7 +259,7 @@ pub trait OperatorBackend: Send + 'static {
 
     /// Ends the compared call at `key` whose reference the instance ran again
     /// ([`OperatorBackend::reruns`]): `sides` are what its candidate and its reference returned.
-    /// A candidate that failed is recorded as the paired forward's refusal, and one that ran is
+    /// A candidate that failed is recorded as the diagnostic forward's refusal, and one that ran is
     /// compared with what the reference wrote at `written`.
     fn rerun(
         &mut self,

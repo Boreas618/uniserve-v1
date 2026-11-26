@@ -75,8 +75,8 @@ fn reported(pool: &GraphPool, name: &str) -> u64 {
 }
 
 /// Each runner's region is mapped when the pool opens, holds at least the runner's bytes,
-/// overlaps no other region, and is reserved in the GPU's quota with the scratch the pool
-/// maps afterwards.
+/// overlaps no other region, and is reserved in the GPU's quota with the resident buffers the
+/// pool maps afterwards.
 #[test]
 #[ignore = "requires a GPU"]
 fn the_runners_regions_are_mapped_apart_and_reserved_in_the_quota() {
@@ -85,15 +85,8 @@ fn the_runners_regions_are_mapped_apart_and_reserved_in_the_quota() {
     let (_head, client) = rank(&server);
 
     let sizes = [(RunnerId(0), 5 * MIB), (RunnerId(1), 3 * MIB)];
-    let mut pool = GraphPool::open(
-        Arc::clone(&client),
-        (device, &[]),
-        0.5,
-        &sizes,
-        4 * MIB,
-        4 * MIB,
-    )
-    .unwrap();
+    let mut pool =
+        GraphPool::open(Arc::clone(&client), (device, &[]), 0.5, &sizes, 4 * MIB).unwrap();
 
     let first = pool.region(RunnerId(0)).unwrap();
     let second = pool.region(RunnerId(1)).unwrap();
@@ -114,12 +107,7 @@ fn the_runners_regions_are_mapped_apart_and_reserved_in_the_quota() {
     assert_eq!(pool.mapped(), graph);
     assert_eq!(reserved(&client, device), graph);
 
-    // The shadow region of a runner comes from the scratch pool and joins the reservation.
-    let shadow = pool.shadow(MIB).unwrap().len() as u64;
-    assert!(shadow >= MIB);
     assert_eq!(reported(&pool, "graph"), graph);
-    assert_eq!(reported(&pool, "scratch"), shadow);
-    assert_eq!(reserved(&client, device), graph + shadow);
 
     // A resident owner's buffers come from the resident pool through the pool's allocator and
     // join the reservation too.
@@ -127,7 +115,7 @@ fn the_runners_regions_are_mapped_apart_and_reserved_in_the_quota() {
     let resident = DeviceRange::from(&live).bytes() as u64;
     assert!(resident >= MIB);
     assert_eq!(reported(&pool, "resident"), resident);
-    assert_eq!(reserved(&client, device), graph + shadow + resident);
+    assert_eq!(reserved(&client, device), graph + resident);
 
     let total = device.memory_info().unwrap().total;
     assert_eq!(pool.usage().budget, quota_limit(total, 0.5));
@@ -145,7 +133,7 @@ fn regions_past_the_quota_are_refused_and_reserve_nothing() {
     // A hundredth of the device is the limit; the second region alone is a fiftieth.
     let total = device.memory_info().unwrap().total;
     let sizes = [(RunnerId(0), 2 * MIB), (RunnerId(1), total / 50)];
-    let refused = GraphPool::open(Arc::clone(&client), (device, &[]), 0.01, &sizes, 0, 0);
+    let refused = GraphPool::open(Arc::clone(&client), (device, &[]), 0.01, &sizes, 0);
     assert!(refused.is_err());
 
     // The first region was mapped and reserved before the second was refused; its storage
@@ -165,7 +153,7 @@ fn a_suspended_pool_is_restored_at_the_same_addresses_with_its_bytes() {
     let (_head, client) = rank(&server);
 
     let sizes = [(RunnerId(0), 4 * MIB)];
-    let mut pool = GraphPool::open(Arc::clone(&client), (device, &[]), 0.5, &sizes, 0, 0).unwrap();
+    let mut pool = GraphPool::open(Arc::clone(&client), (device, &[]), 0.5, &sizes, 0).unwrap();
     let region = pool.region(RunnerId(0)).unwrap();
     let mapped = pool.mapped();
 
