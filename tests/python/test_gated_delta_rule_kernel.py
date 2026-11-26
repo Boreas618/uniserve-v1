@@ -656,3 +656,343 @@ def test_the_cuda_recurrence_over_scattered_pages_matches_the_block_layout(
     # A padding request's outputs are finite zeros.
     padded = scattered.out[span:]
     assert torch.equal(padded, torch.zeros_like(padded))
+
+
+# ---- The fused convolution and recurrence (`gdn_conv_recurrent_norm*`) ----
+
+#: The causal convolution's source, whose program the fused kernels replace.
+CONV_SOURCE = KERNELS / "causal_conv1d_cuda.cu"
+
+#: The channels the convolution mixes: the queries', keys' and values'.
+CHANNELS = 2 * KEY_HEADS * KEY_DIM + VALUE_HEADS * VALUE_DIM
+
+#: The value heads that share one key head, whose CTAs form one cluster.
+GROUP = VALUE_HEADS // KEY_HEADS
+
+#: A request that starts at position zero, from no window and no state.
+FRESH = Row(count=1, end=1, state=3)
+
+
+def _nvcc(source: Path, cubin: Path, definitions: dict[str, int]) -> None:
+    """Compiles ``source`` into ``cubin`` for this device, as a build does."""
+    from torch.utils.cpp_extension import CUDA_HOME
+
+    assert CUDA_HOME is not None, "the CUDA toolkit compiles the program"
+    major, minor = torch.cuda.get_device_capability()
+    subprocess.run(
+        [
+            str(Path(CUDA_HOME) / "bin" / "nvcc"),
+            "-cubin",
+            f"-arch=sm_{major}{minor}a",
+            "-std=c++20",
+            *[f"-D{name}={value}" for name, value in definitions.items()],
+            str(source),
+            "-o",
+            str(cubin),
+        ],
+        check=True,
+    )
+
+
+@pytest.fixture(scope="module")
+def fusion(tmp_path_factory):
+    """The modules of the fused kernels and of the two programs they replace.
+
+    ``fusion(name, cluster_v, dtype)`` is the module of ``gdn_cuda.cu`` for
+    the state element type ``dtype`` and ``cluster_v`` CTAs a value head;
+    ``fusion("conv", 1, None)`` the convolution's, for BF16 inputs of four
+    taps and a SiLU.
+    """
+    from cuda.bindings import driver
+
+    directory = tmp_path_factory.mktemp("gdn_fusion")
+    modules: dict[tuple, object] = {}
+
+    def module(name: str, cluster_v: int, dtype: torch.dtype | None) -> object:
+        key = (name, cluster_v, dtype)
+        if key in modules:
+            return modules[key]
+
+        cubin = directory / f"{name}_{cluster_v}_{len(modules)}.cubin"
+        if name == "conv":
+            definitions = {
+                "EVOSERVE_DTYPE": 1,
+                "EVOSERVE_WIDTH": 4,
+                "EVOSERVE_DILATION": 1,
+                "EVOSERVE_ACTIVATION": 1,
+            }
+            _nvcc(CONV_SOURCE, cubin, definitions)
+        else:
+            definitions = {
+                "EVOSERVE_DTYPE": 1,
+                "EVOSERVE_STATE_DTYPE": CUDA_TYPES[dtype],
+                "EVOSERVE_KEY_HEADS": KEY_HEADS,
+                "EVOSERVE_VALUE_HEADS": VALUE_HEADS,
+                "EVOSERVE_KEY_DIM": KEY_DIM,
+                "EVOSERVE_VALUE_DIM": VALUE_DIM,
+                "EVOSERVE_TILE_V": TILE_V,
+                "EVOSERVE_VALUE_ROWS": 0,
+                "EVOSERVE_CLUSTER_V": cluster_v,
+            }
+            _nvcc(CUDA_SOURCE, cubin, definitions)
+        torch.zeros(1, device="cuda")
+        loaded = _checked(driver.cuModuleLoadData(cubin.read_bytes()))
+        modules[key] = loaded
+        return loaded
+
+    yield module
+    for loaded in modules.values():
+        _checked(driver.cuModuleUnload(loaded))
+
+
+def _launch(
+    module, name: str, grid: tuple, threads: int, arguments: list, cluster=1
+) -> None:
+    """Launches ``name`` of ``module`` over ``grid`` in clusters of
+    ``cluster`` CTAs along x, and waits for it.
+    """  # noqa: D205
+    from cuda.bindings import driver
+
+    function = _checked(driver.cuModuleGetFunction(module, name.encode()))
+    values = tuple(
+        value.data_ptr() if isinstance(value, torch.Tensor) else value
+        for value, _ in arguments
+    )
+    types = tuple(kind for _, kind in arguments)
+    config = driver.CUlaunchConfig()
+    config.gridDimX, config.gridDimY, config.gridDimZ = grid
+    config.blockDimX, config.blockDimY, config.blockDimZ = threads, 1, 1
+    config.sharedMemBytes = 0
+    config.hStream = torch.cuda.current_stream().cuda_stream
+    if cluster > 1:
+        attribute = driver.CUlaunchAttribute()
+        attribute.id = (
+            driver.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
+        )
+        attribute.value.clusterDim.x = cluster
+        attribute.value.clusterDim.y = 1
+        attribute.value.clusterDim.z = 1
+        config.attrs = [attribute]
+        config.numAttrs = 1
+    _checked(driver.cuLaunchKernelEx(config, function, (values, types), 0))
+    torch.cuda.synchronize()
+
+
+def _windows(
+    rows: list[Row], tokens: int
+) -> tuple[torch.Tensor, list[int], list[int], list[int]]:
+    """The arena of the convolution's windows, as `_layout` places states.
+
+    A row's page holds a window of its own (three inputs of every channel),
+    every other page and gap noise.
+    """
+    window_bytes = 3 * CHANNELS * 2
+    pages = 2 * len(rows) + tokens + 1
+    offsets, size = place(pages, window_bytes, True, len(rows) * 17 + tokens)
+    generator = torch.Generator(device="cuda").manual_seed(11)
+    arena = torch.randint(
+        0, 256, (size,), dtype=torch.uint8, device="cuda", generator=generator
+    )
+    for index, row in enumerate(rows):
+        if row.state is not None:
+            window = torch.randn(
+                3, CHANNELS, device="cuda", generator=generator
+            ).to(torch.bfloat16)
+            at = offsets[index]
+            arena[at : at + window_bytes] = window.view(torch.uint8).flatten()
+
+    live = [
+        offsets[index] if row.state is not None else NO_PAGE
+        for index, row in enumerate(rows)
+    ]
+    kept = [
+        offsets[len(rows) + index]
+        if row.checkpoint and row.state is not None
+        else NO_PAGE
+        for index, row in enumerate(rows)
+    ]
+    after = offsets[2 * len(rows) : 2 * len(rows) + tokens]
+    return arena, live, kept, after
+
+
+def _fusion_step(
+    fusion, inputs, rows: list[Row], span: int, dtype, cluster_v: int | None
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """One step over ``rows``: the fused kernel with ``cluster_v`` CTAs a
+    value head, or, for ``None``, the convolution and then the recurrence
+    with its norm, the two programs the fused kernel replaces.
+
+    Returns:
+        The outputs, the arena of states and the arena of windows.
+    """  # noqa: D205
+    pointer, i32, f32 = ctypes.c_void_p, ctypes.c_int32, ctypes.c_float
+    columns = _columns(rows, span)
+    tokens = int(columns["offsets"][-1])
+    per_token = span > 1
+    states, live, kept, after = _layout(inputs, rows, tokens, True, dtype)
+    windows, w_live, w_kept, w_after = _windows(rows, tokens)
+    act = _activations(inputs, rows, span)
+    weight = inputs["conv"]
+    out = torch.empty(
+        tokens, VALUE_HEADS, VALUE_DIM, dtype=torch.bfloat16, device="cuda"
+    )
+    token_pages = _pages(after if per_token else [NO_PAGE] * tokens)
+    w_token_pages = _pages(w_after if per_token else [NO_PAGE] * tokens)
+    span_columns = [
+        (columns[name], pointer) for name in ("offsets", "queries", "lengths")
+    ]
+    norm = [
+        (act["z"], pointer),
+        (inputs["norm"], pointer),
+        (act["z"].stride(0), i32),
+        (1e-6, f32),
+        (0, i32),
+    ]
+
+    if cluster_v is None:
+        mixed = torch.empty(
+            tokens, CHANNELS, dtype=torch.bfloat16, device="cuda"
+        )
+        conv = [(act["qkv"], pointer), (weight, pointer), (mixed, pointer)]
+        conv += [*span_columns, (_pages(w_live), pointer)]
+        conv += [(columns["checkpoints"], pointer), (_pages(w_kept), pointer)]
+        conv += [(w_token_pages, pointer), (windows, pointer)]
+        conv += [(CHANNELS, i32), (act["qkv"].stride(0), i32)]
+        conv += [(int(per_token), i32)]
+        _launch(
+            fusion("conv", 1, None),
+            "causal_conv1d_short",
+            (-(-CHANNELS // 128), len(rows), 1),
+            128,
+            conv,
+        )
+
+        keys = KEY_HEADS * KEY_DIM
+        rule = [
+            (mixed[:, :keys], pointer),
+            (mixed[:, keys : 2 * keys], pointer),
+            (mixed[:, 2 * keys :], pointer),
+            (act["a"], pointer),
+            (act["b"], pointer),
+            (inputs["a_log"], pointer),
+            (inputs["dt_bias"], pointer),
+            *span_columns,
+            (_pages(live), pointer),
+            (columns["checkpoints"], pointer),
+            (_pages(kept), pointer),
+            (token_pages, pointer),
+            (states, pointer),
+            (out, pointer),
+            (CHANNELS, i32),
+            (act["a"].stride(0), i32),
+            (KEY_DIM**-0.5, f32),
+            (int(per_token), i32),
+            (UNBOUNDED, i32),
+            (tokens, i32),
+            *norm,
+        ]
+        _launch(
+            fusion("gdn", 1, dtype),
+            "gdn_recurrent_norm_kernel",
+            (1, VALUE_HEADS, len(rows)),
+            256,
+            rule,
+        )
+        return out, states, windows
+
+    fused = [
+        (act["qkv"], pointer),
+        (weight, pointer),
+        (act["a"], pointer),
+        (act["b"], pointer),
+        (inputs["a_log"], pointer),
+        (inputs["dt_bias"], pointer),
+        *span_columns,
+        (_pages(live), pointer),
+        (columns["checkpoints"], pointer),
+        (_pages(kept), pointer),
+        (token_pages, pointer),
+        (states, pointer),
+        (_pages(w_live), pointer),
+        (_pages(w_kept), pointer),
+        (w_token_pages, pointer),
+        (windows, pointer),
+        (out, pointer),
+        (act["qkv"].stride(0), i32),
+        (act["a"].stride(0), i32),
+        (KEY_DIM**-0.5, f32),
+        (int(per_token), i32),
+        (int(per_token), i32),
+        (UNBOUNDED, i32),
+        (tokens, i32),
+        *norm,
+    ]
+    name = "gdn_conv_recurrent_norm_kernel"
+    if cluster_v > 1:
+        name = "gdn_conv_recurrent_norm_cluster_kernel"
+    cluster = cluster_v * GROUP
+    _launch(
+        fusion("gdn", cluster_v, dtype),
+        name,
+        (cluster, KEY_HEADS, len(rows)),
+        256,
+        fused,
+        cluster,
+    )
+    return out, states, windows
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.bfloat16], ids=["f32", "bf16"]
+)
+@pytest.mark.parametrize(
+    ("rows", "span"),
+    [([DECODE, FRESH, PADDING], 1), ([VERIFY, PADDING], 3)],
+    ids=["decode", "verification"],
+)
+@pytest.mark.parametrize("cluster_v", [1, 4], ids=["one-cta", "four-ctas"])
+def test_the_fused_convolution_computes_what_its_two_programs_do(
+    fusion, inputs, rows, span, dtype, cluster_v
+):
+    """The fused kernels compute the convolution and then the recurrence.
+
+    Every window page, the output and every state page hold what the
+    convolution's program followed by the recurrence's write, and the bytes
+    of either arena outside the step's pages stay as they were. One CTA a
+    value head computes every number as the recurrence does, bit for bit; four
+    CTAs a value head sum each key's products in other groups, an FP32
+    reassociation, so their outputs and states agree to the BF16 precision
+    the outputs are rounded to, one unit in the last place.
+    """
+    inputs = dict(inputs)
+    generator = torch.Generator(device="cuda").manual_seed(5)
+    inputs["conv"] = (
+        torch.randn(CHANNELS, 4, device="cuda", generator=generator) * 0.5
+    ).to(torch.bfloat16)
+
+    out, states, windows = _fusion_step(fusion, inputs, rows, span, dtype, None)
+    f_out, f_states, f_windows = _fusion_step(
+        fusion, inputs, rows, span, dtype, cluster_v
+    )
+
+    assert torch.equal(f_windows, windows)
+    if cluster_v == 1:
+        assert torch.equal(f_out, out)
+        assert torch.equal(f_states, states)
+    else:
+        bf16_ulp = 2**-7
+        torch.testing.assert_close(
+            f_out.float(),
+            out.float(),
+            rtol=bf16_ulp,
+            atol=bf16_ulp * out.float().abs().max().item(),
+        )
+        reference = states.view(dtype).float()
+        fused = f_states.view(dtype).float()
+        torch.testing.assert_close(
+            fused,
+            reference,
+            rtol=bf16_ulp,
+            atol=bf16_ulp * reference[reference.isfinite()].abs().max().item(),
+            equal_nan=True,
+        )
