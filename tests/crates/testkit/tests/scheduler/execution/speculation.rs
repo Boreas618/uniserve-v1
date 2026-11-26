@@ -245,3 +245,74 @@ fn a_preemption_gives_back_the_checkpoints_a_rejected_verification_placed() {
     harness.run(5);
     assert_eq!(harness.pool.held_context_blocks(), 0);
 }
+
+/// Serves `count` token requests of 12 prompt tokens and 48 generated ones one after another,
+/// each asking for 5 logprobs per token, on a speculating deployment whose drafter gets `right`
+/// drafts right, stepping with `step` (each step checks A1 to A4). The consumer takes every event
+/// it was sent, as it is sent. Returns each request's id and stream key once all ended, or fails.
+fn serve_one_after_another(
+    harness: &mut Harness,
+    count: u64,
+    step: fn(&mut Harness) -> bool,
+) -> Vec<RequestId> {
+    let mut ended = Vec::new();
+    for id in 1..=count {
+        let mut request = token(id, 12, 48);
+        request.sampling.n_logprobs = 5;
+        let id = harness.submit(request);
+        let mut taken = 0;
+        for _ in 0..400 {
+            step(harness);
+            let sent = harness.events(id).len();
+            harness.apply(Message::Consumed(id, (sent - taken) as u32));
+            taken = sent;
+            if harness.terminal(id).is_some() {
+                break;
+            }
+        }
+        assert!(
+            matches!(harness.terminal(id), Some(Event::Finished { .. })),
+            "request {}: {}",
+            id.0,
+            harness.summary()
+        );
+        ended.push(id);
+    }
+    ended
+}
+
+/// Speculating requests whose verifications reject some or all of their drafts, one after
+/// another, each reach their length with the model's tokens: every landing that takes the step
+/// behind it back to the committed positions releases the blocks past them, and the request runs
+/// on.
+#[test]
+fn speculating_requests_one_after_another_each_reach_their_length() {
+    for right in [0, 1, 2] {
+        let mut harness = Deployment::tokens().speculative(3).verifying().build();
+        drafter(&harness, right);
+        for id in serve_one_after_another(&mut harness, 10, Harness::step) {
+            let key = stream(&harness, id);
+            assert_eq!(harness.tokens(id), model(key, 12, 48), "right {right}");
+        }
+    }
+}
+
+/// On a device that runs each batch through the step after the one that formed it, a
+/// verification is picked while the one before it is on the device, and its `Grow` asks for the
+/// block past the positions that verification reserves. When the one before lands with its
+/// drafts rejected, its landing releases that block: the `Release` reaches the pool and the
+/// device tables only after the `Grow`'s placement (the fake states a completion mapped after a
+/// later request naming its positions), and every request reaches its length with the model's
+/// tokens.
+#[test]
+fn a_release_behind_an_unanswered_growth_reaches_the_pool_after_it() {
+    for right in [0, 1] {
+        let mut harness = Deployment::tokens().speculative(3).verifying().build();
+        drafter(&harness, right);
+        harness.fake.hold();
+        for id in serve_one_after_another(&mut harness, 4, Harness::step_slow) {
+            let key = stream(&harness, id);
+            assert_eq!(harness.tokens(id), model(key, 12, 48), "right {right}");
+        }
+    }
+}
