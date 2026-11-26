@@ -426,3 +426,71 @@ fn a_page_of_a_region_of_units_is_a_run() {
     );
     assert_eq!(tables.run_of(&page(PRODUCTS, 100, 256)), None);
 }
+
+/// A copy to the host states one host unit per key, which holds the block's pages back to back:
+/// the block's pages are copied into it page by page, each at its offset in the unit; a load
+/// from the host is split the same way into the pages it fills.
+#[test]
+fn a_host_unit_is_split_into_the_pages_of_its_block() {
+    let mut tables = tables();
+    attach(&mut tables, 1, 3);
+    let store = Request::Store {
+        group: GROUP,
+        keys: keys(1),
+        tier: storage::runtime::Medium::Host,
+    };
+    let stored = Completion::Copy {
+        group: GROUP,
+        keys: keys(1),
+        from: kv_block(ARENA, 0),
+        to: vec![page(HOST, 8192, 8192)],
+        encodings: None,
+        parts: Vec::new(),
+    };
+    tables.map(u32::MAX, RequestId(7), Some(&store), &stored).unwrap();
+    let (queued, bytes) = tables.queued_copies().next().unwrap();
+    assert_eq!(
+        queued.pages,
+        vec![
+            (page(ARENA, 0, 4096), page(HOST, 8192, 4096)),
+            (page(ARENA, 4096, 4096), page(HOST, 12288, 4096)),
+        ]
+    );
+    assert_eq!(bytes, 8192);
+    tables.start_copy().unwrap();
+
+    let load = Request::Load {
+        owner: OwnerId(1),
+        class: KV,
+        at: 0,
+        keys: keys(1),
+    };
+    let loaded = Completion::Copy {
+        group: GROUP,
+        keys: keys(1),
+        from: vec![page(HOST, 8192, 8192)],
+        to: kv_block(ARENA, 1 << 20),
+        encodings: None,
+        parts: Vec::new(),
+    };
+    tables.map(3, RequestId(8), Some(&load), &loaded).unwrap();
+    let (queued, _) = tables.queued_copies().next().unwrap();
+    assert_eq!(
+        queued.pages,
+        vec![
+            (page(HOST, 8192, 4096), page(ARENA, 1 << 20, 4096)),
+            (page(HOST, 12288, 4096), page(ARENA, (1 << 20) + 4096, 4096)),
+        ]
+    );
+
+    // A unit smaller than the block's pages is refused.
+    let short = Completion::Copy {
+        group: GROUP,
+        keys: keys(1),
+        from: kv_block(ARENA, 0),
+        to: vec![page(HOST, 0, 4096)],
+        encodings: None,
+        parts: Vec::new(),
+    };
+    assert!(tables.map(u32::MAX, RequestId(9), Some(&store), &short).is_err());
+}

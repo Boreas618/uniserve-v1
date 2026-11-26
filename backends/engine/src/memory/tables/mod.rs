@@ -221,6 +221,47 @@ fn region(page: &Page) -> Option<u8> {
     u8::try_from(page.arena).ok()
 }
 
+/// A copy's sources and destinations page by page, for `keys` keys. A host unit holds one rank's
+/// pages of a block back to back, in the order of the class's pages, so a copy to the host
+/// states one destination per key for the block's pages, and a copy from the host one source:
+/// that unit is split into the pages of the other side, each at its offset in the unit. `None`
+/// when the two sides fit neither way, or a unit is smaller than the pages it holds.
+fn split_units(from: &[Page], to: &[Page], keys: usize) -> Option<(Vec<Page>, Vec<Page>)> {
+    if from.len() == to.len() {
+        return Some((from.to_vec(), to.to_vec()));
+    }
+    if keys == 0 {
+        return None;
+    }
+    // Each unit, split after the pages of its block on the other side.
+    let split = |units: &[Page], pages: &[Page]| -> Option<Vec<Page>> {
+        let shape = pages.len() / keys;
+        let mut out = Vec::with_capacity(pages.len());
+        for (unit, block) in units.iter().zip(pages.chunks(shape)) {
+            let mut offset = 0u64;
+            for page in block {
+                out.push(Page {
+                    arena: unit.arena,
+                    offset: unit.offset.checked_add(offset)?,
+                    bytes: page.bytes,
+                });
+                offset = offset.checked_add(page.bytes)?;
+            }
+            if offset > unit.bytes {
+                return None;
+            }
+        }
+        Some(out)
+    };
+    if to.len() == keys && from.len().is_multiple_of(keys) {
+        return Some((from.to_vec(), split(to, from)?));
+    }
+    if from.len() == keys && to.len().is_multiple_of(keys) {
+        return Some((split(from, to)?, to.to_vec()));
+    }
+    None
+}
+
 impl BlockTables {
     /// The empty table of a rank of `group` that maps the memory of `regions`, by the numbers
     /// the response to `Open` gave them, each with the bytes of one rank's part of a unit of it:
@@ -1092,7 +1133,10 @@ impl BlockTables {
         destination: Option<(OwnerId, u32, u8, u32, bool)>,
     ) -> Result<()> {
         self.check_group(group)?;
+        let (from, to) = split_units(from, to, keys).unwrap_or_default();
+        let (from, to) = (from.as_slice(), to.as_slice());
         if keys == 0
+            || from.is_empty()
             || from.len() != to.len()
             || !from.len().is_multiple_of(keys)
             || !(parts.is_empty() || parts.len() == keys)
