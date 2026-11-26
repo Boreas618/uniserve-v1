@@ -1376,10 +1376,10 @@ fn a_recovery_records_and_publishes_its_epoch_from_the_updaters_outputs() {
 }
 
 /// An engine the daemon's engine control started for epoch 1 (a deployment's first launch, a
-/// relaunch) and that was killed is named by its epoch in the process table from its start to
-/// its end: a recovery's retention finds it among the closed epoch's engines, proven ended, and
-/// keeps the epoch's weights, which the recovery's starts may then take their room from. The
-/// relaunch that did not start counts as the epoch's engine too.
+/// relaunch) and that was killed, and the relaunch that then failed to start, stay the closed
+/// epoch's engines, proven ended, once the process table dropped their rows (the service lists
+/// live processes alone): a recovery's retention names them and keeps the epoch's weights,
+/// which the recovery's starts may then take their room from.
 #[test]
 fn a_killed_engine_of_a_closed_epoch_is_retained_by_its_epoch() {
     const KILLED: u64 = 7;
@@ -1401,16 +1401,17 @@ fn a_killed_engine_of_a_closed_epoch_is_retained_by_its_epoch() {
         "preloading CUDA primary context: out of memory",
     );
     deployment.run();
+    // The service publishes the node's live processes alone: the ended ones' rows go.
+    deployment.epochs.set_processes(
+        deployment
+            .epochs
+            .processes()
+            .into_iter()
+            .filter(|row| ![KILLED, FAILED_START].contains(&row.generation))
+            .collect(),
+    );
 
-    let rows = deployment.epochs.processes();
-    for launch in [KILLED, FAILED_START] {
-        let row = rows
-            .iter()
-            .find(|row| row.generation == launch)
-            .expect("the engine has a row");
-        assert_eq!(row.epoch, Some(SERVING), "{row:?}");
-    }
-    let closed = crate::leader::updates::closed_engines(&rows, &[SERVING].into());
+    let closed = deployment.updater.closed_engines(&[SERVING].into());
     assert_eq!(closed.epochs, [SERVING]);
     assert_eq!(
         closed.engines,

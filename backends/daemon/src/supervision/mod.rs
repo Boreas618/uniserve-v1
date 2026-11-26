@@ -1090,11 +1090,12 @@ mod tests {
     }
 
     /// A process the service starts for its connection, as the daemon's engine control starts a
-    /// deployment's first launch and the relaunch of a lost engine, is told to the updater with
-    /// the epoch its launch states, so the engine's row of the process table names its epoch
-    /// from its start on.
+    /// deployment's first launch and the relaunch of a lost engine, reaches the updater with the
+    /// epoch its launch states; once it ended, the service's process table drops its row, and
+    /// the updater still names it among its epoch's engines, ended: what a recovery's retention
+    /// of the epoch reads.
     #[test]
-    fn an_engine_control_start_reaches_the_updater_with_its_launchs_epoch() {
+    fn an_ended_engine_control_start_stays_its_launchs_epochs_ended_engine() {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("process.sock");
         let daemon = Daemon::start(
@@ -1110,13 +1111,20 @@ mod tests {
                 join_timeout: JOIN_TIMEOUT,
                 node_lease: lease::DEFAULT_NODE_LEASE,
                 storage: storage::Settings::default(),
-                // A process that ends at once: the start is what the case reads.
-                image: PathBuf::from("/bin/true"),
+                // A process that ends at once, as an engine whose start failed.
+                image: PathBuf::from("/bin/false"),
             },
             None,
         )
         .unwrap();
-        let link = daemon.process_link().expect("the leader's updater link");
+        let (link, _awake, table) = daemon.take_leader_handles().expect("the leader's handles");
+        let epochs = Arc::new(crate::epoch::Epochs::new(table));
+        let mut processes = processes::Processes::new(
+            Arc::clone(&epochs),
+            "model".to_owned(),
+            link,
+            crate::test_support::recorder(),
+        );
         let address = daemon.address().unwrap().to_owned();
         let mut client = Connection::connect(&address.parse().unwrap()).unwrap();
         client
@@ -1156,11 +1164,32 @@ mod tests {
             "{spawned:?}"
         );
 
-        let start = link
-            .started
-            .recv_timeout(Duration::from_secs(10))
-            .expect("the updater is told of the start");
-        assert_eq!((start.generation, start.epoch), (5, Some(3)));
+        // The updater takes the start and the exit the service saw.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut exited = false;
+        while !exited {
+            assert!(std::time::Instant::now() < deadline, "the exit arrives");
+            exited = processes
+                .events()
+                .iter()
+                .any(|event| matches!(event, processes::Event::Exit(_)));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The service lists live processes alone: at its next rounds (here, the replies to
+        // queries on the connection) the ended one's row goes.
+        let mut id = 2;
+        while epochs.processes().iter().any(|row| row.generation == 5) {
+            assert!(id < 1000, "the row goes");
+            let _ = ask(&mut client, id, request::Kind::Nodes(NodesQuery {}));
+            id += 1;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let closed = processes.closed_engines(&[3].into());
+        assert_eq!(
+            (closed.engines, closed.ended, closed.epochs),
+            (vec![("engine".to_owned(), 5)], vec![5], vec![3])
+        );
     }
 
     /// A leader's service passed on goes on with what it served: the next image responds to a
