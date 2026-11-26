@@ -53,11 +53,11 @@ constexpr size_t kLocalStateOffset = 1024u;
 constexpr size_t kMinRegionBytes = 32u * 1024u * 1024u;
 constexpr size_t kMinLocalBytes = 1280u;
 
-// Disjoint 3-ring zero-barrier Multimem Lamport window inside the 40 MiB lent multicast region:
-//   region  [38 MiB, 39.5 MiB)  3 x 512 KiB rings, fixed per-rank lanes
+// Disjoint 3-ring zero-barrier Multimem Lamport window inside the 58 MiB lent multicast region:
+//   region  [56 MiB, 57.5 MiB)  3 x 512 KiB rings, fixed per-rank lanes
 //           [30 MiB + 768, +896) one-time Lamport initialization barrier flag
 //   local   [1536, 1792)        [0] init, [8] seq, [16] arrivals, [24..32] init barrier, [40..56] slot_n_keys[3]
-constexpr size_t kLamportOffset = 38u * 1024u * 1024u;
+constexpr size_t kLamportOffset = 56u * 1024u * 1024u;
 constexpr size_t kLamportSlotBytes = 512u * 1024u;
 constexpr size_t kLamportEnd = kLamportOffset + 3u * kLamportSlotBytes;
 constexpr size_t kLamportLocalOffset = 1536u;
@@ -504,7 +504,7 @@ __global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_lamport_k
     const int64_t fstride = static_cast<int64_t>(nctas) * kThreads;
     for (int64_t v = static_cast<int64_t>(bid) * kThreads + tid; v < total_keys; v += fstride) {
       uint64_t* p = uc_lamport_base + v;
-      asm volatile("st.volatile.global.u64 [%0], %1;" :: "l"(p), "l"(kNotReady) : "memory");
+      asm volatile("st.relaxed.gpu.global.u64 [%0], %1;" :: "l"(p), "l"(kNotReady) : "memory");
     }
     gpu_mc_barrier(
         lstate + 3,
@@ -522,10 +522,6 @@ __global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_lamport_k
   asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(seq) : "l"(lstate + 1));
   const int slot = static_cast<int>(seq % 3ULL);
   const int clear_slot = static_cast<int>((seq + 2ULL) % 3ULL);
-  uint64_t clear_n_keys_raw;
-  asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];"
-               : "=l"(clear_n_keys_raw)
-               : "l"(lstate + 5 + clear_slot));
 
   uint64_t* uc_slot = uc_lamport_base + static_cast<int64_t>(slot) * kSlotKeys;
   uint64_t* mc_slot = mc_lamport_base + static_cast<int64_t>(slot) * kSlotKeys;
@@ -574,7 +570,12 @@ __global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_lamport_k
     }
   }
 
-  // Step 2: clear `(seq + 2) % 3` across all `NRanks` lanes during NVSwitch flight time.
+  // Step 2: clear `(seq + 2) % 3` across all `NRanks` lanes during NVSwitch flight time, then
+  // advance the ring sequence once every warp has read `lstate` (zero atomic stall before clear).
+  uint64_t clear_n_keys_raw;
+  asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];"
+               : "=l"(clear_n_keys_raw)
+               : "l"(lstate + 5 + clear_slot));
   const int64_t clear_n_keys = static_cast<int64_t>(clear_n_keys_raw);
   if (clear_n_keys > 0) {
     const int64_t cstride = static_cast<int64_t>(nctas) * kThreads;
@@ -582,31 +583,70 @@ __global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_lamport_k
 #pragma unroll
       for (int r = 0; r < NRanks; ++r) {
         uint64_t* p = uc_clear + static_cast<int64_t>(r) * kLaneKeys + v;
-        asm volatile("st.volatile.global.u64 [%0], %1;" :: "l"(p), "l"(kNotReady) : "memory");
+        asm volatile("st.relaxed.gpu.global.u64 [%0], %1;" :: "l"(p), "l"(kNotReady) : "memory");
       }
     }
   }
 
-  // Step 3: poll all `NRanks` lanes (including self loopback so every `multimem.st` from `seq`
-  // has landed locally before `seq + 1` resets this ring), reduce max, and write `out_tok`.
+  __syncthreads();
+  uint64_t arrive_prev = 0ULL;
+  if (tid == 0) {
+    asm volatile("atom.relaxed.gpu.global.add.u64 %0, [%1], %2;"
+                 : "=l"(arrive_prev)
+                 : "l"(lstate + 2), "l"(arrive_inc)
+                 : "memory");
+  }
+
+  // Step 3: poll all `NRanks` lanes in parallel (including self loopback so every `multimem.st`
+  // from `seq` has landed locally before `seq + 1` resets this ring), reduce max, and write
+  // `out_tok`.
+  auto poll_all_ranks_max = [&](int64_t key_offset) -> uint64_t {
+    const uint64_t* poll_p[NRanks];
+    uint64_t vals[NRanks];
+#pragma unroll
+    for (int r = 0; r < NRanks; ++r) {
+      poll_p[r] = uc_slot + static_cast<int64_t>(r) * kLaneKeys + key_offset;
+    }
+#pragma unroll
+    for (int r = 0; r < NRanks; ++r) {
+      asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(vals[r]) : "l"(poll_p[r]));
+    }
+    uint32_t pending = 0u;
+#pragma unroll
+    for (int r = 0; r < NRanks; ++r) {
+      if (vals[r] == kNotReady) {
+        pending |= (1u << r);
+      }
+    }
+    while (pending != 0u) {
+#pragma unroll
+      for (int r = 0; r < NRanks; ++r) {
+        if (pending & (1u << r)) {
+          asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(vals[r]) : "l"(poll_p[r]));
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < NRanks; ++r) {
+        if ((pending & (1u << r)) && vals[r] != kNotReady) {
+          pending &= ~(1u << r);
+        }
+      }
+    }
+    uint64_t best = 0ULL;
+#pragma unroll
+    for (int r = 0; r < NRanks; ++r) {
+      if (vals[r] > best) {
+        best = vals[r];
+      }
+    }
+    return best;
+  };
+
   if (splits > 1) {
     const int64_t row = static_cast<int64_t>(bid / splits);
     const int s = bid - static_cast<int>(row) * splits;
     if (s == 0 && tid < 32) {
-      uint64_t key = 0ULL;
-      if (tid < splits) {
-#pragma unroll
-        for (int r = 0; r < NRanks; ++r) {
-          const uint64_t* p = uc_slot + static_cast<int64_t>(r) * kLaneKeys + row * splits + tid;
-          uint64_t v;
-          do {
-            asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(v) : "l"(p));
-          } while (v == kNotReady);
-          if (v > key) {
-            key = v;
-          }
-        }
-      }
+      uint64_t key = (tid < splits) ? poll_all_ranks_max(row * splits + tid) : 0ULL;
 #pragma unroll
       for (int d = kMaxSplits >> 1; d >= 1; d >>= 1) {
         const uint64_t other = shfl_xor_u64(key, d);
@@ -622,40 +662,20 @@ __global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_lamport_k
   } else {
     if (tid == 0) {
       for (int64_t row = bid; row < rows; row += nctas) {
-        uint64_t key = 0ULL;
-#pragma unroll
-        for (int r = 0; r < NRanks; ++r) {
-          const uint64_t* p = uc_slot + static_cast<int64_t>(r) * kLaneKeys + row;
-          uint64_t v;
-          do {
-            asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(v) : "l"(p));
-          } while (v == kNotReady);
-          if (v > key) {
-            key = v;
-          }
-        }
+        const uint64_t key = poll_all_ranks_max(row);
         const uint32_t winner = (key == 0ULL) ? 0xFFFFFFFFu : ~static_cast<uint32_t>(key);
         out_tok[row] = (winner < vocab_u32) ? winner : 0u;
       }
     }
   }
 
-  // Step 4: advance ring sequence once all CTAs finish clearing and writing `out_tok`.
-  __syncthreads();
-  if (tid == 0) {
-    uint64_t prev;
-    asm volatile("atom.acq_rel.gpu.global.add.u64 %0, [%1], %2;"
-                 : "=l"(prev)
-                 : "l"(lstate + 2), "l"(arrive_inc)
+  if (tid == 0 && arrive_prev + arrive_inc == (seq + 1ULL) * static_cast<uint64_t>(kArrivalStride)) {
+    asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
+                 :: "l"(lstate + 5 + slot), "l"(static_cast<uint64_t>(n_keys))
                  : "memory");
-    if (prev + arrive_inc == (seq + 1ULL) * static_cast<uint64_t>(kArrivalStride)) {
-      asm volatile("st.release.gpu.global.u64 [%0], %1;"
-                   :: "l"(lstate + 5 + slot), "l"(static_cast<uint64_t>(n_keys))
-                   : "memory");
-      asm volatile("st.release.gpu.global.u64 [%0], %1;"
-                   :: "l"(lstate + 1), "l"(seq + 1ULL)
-                   : "memory");
-    }
+    asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
+                 :: "l"(lstate + 1), "l"(seq + 1ULL)
+                 : "memory");
   }
 }
 

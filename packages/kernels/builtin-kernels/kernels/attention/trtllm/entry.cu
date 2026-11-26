@@ -281,8 +281,8 @@ extern "C" int32_t evoserve_launch(const evoserve_paged_attention_call* call, vo
   if (decode) {
     // Use FlashInfer's stock 1-wave KV-split policy (`mMultiCtasKvScratchBytes = 0`):
     // small batches still split KV across SMs within one wave (`CgaSmemReduction` / 1-wave
-    // `GmemReduction`), while large batches (BS=64/128) walk shared long prefixes in lockstep
-    // inside L2 cache without multi-wave prefix eviction or GMEM partial reduction overhead.
+    // `GmemReduction`), while large batches walk long contexts in lockstep without multi-wave
+    // GMEM partial reduction overhead.
     params.mMaskType = TrtllmGenAttentionMaskType::Causal;
     params.mKernelType = FmhaKernelType::Generation;
     params.mTileScheduler = TileScheduler::Static;
