@@ -1548,14 +1548,15 @@ def run(arguments: argparse.Namespace) -> int:
     check_floors(hosts)
     with ExitStack() as owned:
         tag = f"live-matrix-{plan.model.split('/')[1].split('@')[0]}"
-        owned.enter_context(
-            held_locks(
-                leader,
-                gpus,
-                (hosts.peer, peer_gpus, tag) if hosts.peer else None,
-                arguments.wait_for_locks,
+        if not arguments.locks_held:
+            owned.enter_context(
+                held_locks(
+                    leader,
+                    gpus,
+                    (hosts.peer, peer_gpus, tag) if hosts.peer else None,
+                    arguments.wait_for_locks,
+                )
             )
-        )
 
         # Every Transfer Server copies by a calibration of its host's GPUs at
         # one path (a two-host plan's on both hosts, with NIXL's READs),
@@ -2029,6 +2030,12 @@ def main() -> int:
         action="store_true",
         help="wait until the GPU locks of this host (and the peer) are all "
         "free at once",
+    )
+    running.add_argument(
+        "--locks-held",
+        action="store_true",
+        help="the caller holds the GPU locks for this run (a hold that "
+        "spans several runs), so the run takes none",
     )
     running.add_argument(
         "--cells",
