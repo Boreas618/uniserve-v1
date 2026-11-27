@@ -340,8 +340,10 @@ FLASH_NEXT = (
     "RadixArk/Qwen3.8-Flash-Next-NVFP4@7b719225242aacd3dbd3f9407468c2ee9a9d2594"
 )
 
-#: The GPU share of a Qwen3.6 deployment (see its plans).
+#: The GPU share of a Qwen3.6 and of a Qwen3.8 Flash Next deployment (see
+#: their plans).
 QWEN36_SHARE = {"mem_fraction_static": 0.85}
+FLASH_SHARE = QWEN36_SHARE
 
 #: Qwen3.6's multi-token-prediction drafter proposing three drafts.
 MTP = {"speculative_config": {"num_draft_tokens": 3}}
@@ -495,8 +497,42 @@ PLANS: dict[str, Plan] = {
         two_hosts=True,
         options=QWEN36_SHARE,
     ),
-    "flash-next-host": Plan(FLASH_NEXT, host_cells(sequence_split=False)),
-    "flash-next-two-hosts": Plan(FLASH_NEXT, two_host_cells(), two_hosts=True),
+    # Qwen3.8 Flash Next's NVFP4 checkpoint takes about 120 GB on one GPU,
+    # which 0.7 of a GB200 does not hold beside the rank's scratch pool, and
+    # no GPU holds a second epoch's share beside it: its one-GPU cells run on
+    # a deployment of their own, its moves start from two ranks, and every
+    # deployment holds 0.85 of each GPU.
+    "flash-next-tp1-host": Plan(
+        FLASH_NEXT,
+        (
+            Cell("tp1", tensor(1)),
+            Cell("schedule-swap", tensor(1), main="priority"),
+            Cell("kernel-update", tensor(1), main="kernel"),
+            Cell("kernel-revert", tensor(1)),
+        ),
+        options=FLASH_SHARE,
+    ),
+    "flash-next-host": Plan(
+        FLASH_NEXT,
+        (
+            Cell("tp2", tensor(2)),
+            Cell("rollback-tp4", tensor(4), rollback=True),
+            Cell("tp4", tensor(4)),
+            Cell(
+                "kernel-update-tp4",
+                tensor(4),
+                main="kernel",
+                pending=TP_KERNEL,
+            ),
+            Cell("ep4", experts(4)),
+            Cell("replicas-2xtp2", replicas(2)),
+            Cell("prefill-decode-2xtp2", replicas(2), main="disaggregation"),
+        ),
+        options=FLASH_SHARE,
+    ),
+    "flash-next-two-hosts": Plan(
+        FLASH_NEXT, two_host_cells(), two_hosts=True, options=FLASH_SHARE
+    ),
 }
 
 
