@@ -291,7 +291,7 @@ pub(super) fn copy(ranges: &[Range<'_>], places: &[Place], way: Way) -> Result<(
                 let stream = match streams.iter().position(|(of, _)| *of == device) {
                     Some(index) => &streams[index].1,
                     None => {
-                        let stream = Stream::new(device).map_err(|error| {
+                        let stream = Stream::transient(device).map_err(|error| {
                             format!("creating a stream for a staging copy on {device}: {error}")
                         })?;
                         streams.push((device, stream));

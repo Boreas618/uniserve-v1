@@ -24,7 +24,9 @@
 //!   device mappings of the server's allocations, host allocations
 //!   registered for the GPU's copy engines, the RDMA registrations of device
 //!   storage this host's own READs and WRITEs with another host take, and the
-//!   copy threads' streams and events. An exposure to another host registers
+//!   copy threads' streams and events. Those streams are transient
+//!   (`platform::Stream::transient`): a stream the platform kept idle for
+//!   reuse would retain the context past its session. An exposure to another host registers
 //!   its ranges apart and holds them itself, until the server ends it
 //!   ([`super::network::Exposure`]): none of them stays in the session, or
 //!   usable by another host, past the exposure.
