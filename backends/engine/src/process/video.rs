@@ -118,6 +118,16 @@ fn invalid(param: Option<&str>, message: impl Into<String>) -> Failure {
     }
 }
 
+/// Whether the deployment serves video: it states the sizes it prepares, as the leader states
+/// them for every video deployment and for no chat deployment.
+pub(crate) fn serves(config: &proto::config::EngineConfig) -> bool {
+    config
+        .video
+        .sizes
+        .as_ref()
+        .is_some_and(|sizes| !sizes.is_empty())
+}
+
 /// What the deployment serves media requests in, from its options: the sizes it prepared, its
 /// longest output, its prompt capacities (the stated ladder completed with `max_model_len`, the
 /// largest), the condition rows one request may take, the blocks its worker groups place,

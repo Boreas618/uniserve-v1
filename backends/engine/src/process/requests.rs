@@ -568,10 +568,12 @@ impl MainProcess {
     /// Lazily loads and caches the checkpoint's [`ChatEngine`].
     pub(super) fn chat_engine(&mut self) -> Arc<ChatEngine> {
         Arc::clone(self.chat.get_or_insert_with(|| {
-            let model = &self.launch.engine_config.model;
+            let config = &self.launch.engine_config;
+            let model = &config.model;
             Arc::new(ChatEngine::load(
                 std::path::Path::new(&model.model),
                 model.base.as_deref().map(std::path::Path::new),
+                crate::process::video::serves(config),
                 model.max_model_len,
                 &model.eos,
             ))
