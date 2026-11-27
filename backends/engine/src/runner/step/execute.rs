@@ -232,6 +232,9 @@ struct Stated<'a> {
     /// `[tokens]`: each token's rotary position, draw position and parent, as `prepare_inputs`
     /// computed them.
     prepared: (&'a Tensor, &'a Tensor, &'a Tensor),
+    /// `[tokens]` U32: each token's id, as `prepare_inputs` computed it: what a slot's token
+    /// history takes of the positions its row commits.
+    ids: &'a Tensor,
     /// `[fields, rows]` I64: each row's live page of each layer field, for a model that keeps a
     /// recurrent state: what the state after each row's last standing token is copied into.
     state_pages: Option<&'a Tensor>,
@@ -269,7 +272,9 @@ fn successors(inputs: &Tensor, parents: &Tensor) -> Result<Tensor> {
 
 impl StepRunner {
     /// Commits a step into its slots' progress, on the step's stream behind its forward: the
-    /// `commit` operator (`evoserve::progress::Commit`) over the step's rows, then, for a step of
+    /// `commit` operator (`evoserve::progress::Commit`) over the step's rows, which also advances
+    /// each slot's token history by the ids its row commits for a model whose layers read them
+    /// (`slots`, the context table), then, for a step of
     /// a stride above one, the moves it states: the standing tokens' entries of every appended
     /// context (`compact_entries`, each context's views with the cache slots `prepare_inputs`
     /// stated of its layers) and the state after each row's last standing token into its live
@@ -316,12 +321,14 @@ impl StepRunner {
             positions: ops::operand(positions)?,
             drawn: ops::operand(drawn)?,
             parents: ops::operand(parents)?,
+            ids: ops::operand(step.ids)?,
             lengths: ops::operand(self.slots.lengths())?,
             future: ops::operand(self.slots.future())?,
             future_parents: ops::operand(self.slots.parents())?,
             logical: ops::operand(self.slots.logical())?,
             sampling: ops::operand(self.slots.sampling())?,
             penalties: ops::operand(self.slots.counts())?,
+            history: lent(self.slots.context())?,
             committed: ops::operand(&committed)?,
             state_from: ops::operand(&state_from)?,
             cache_from: ops::operand(&cache_from)?,
@@ -460,7 +467,9 @@ impl StepRunner {
             _ => None,
         };
 
-        // Token-history ids for models that read ids before each token: each row's slot's.
+        // The ids before each row's first token, for a model whose layers read them: its slot's
+        // history, gathered before the forward, which the commit then advances in place by the
+        // ids the row commits.
         let contexts = match self.slots.context() {
             Some(table) => Some(table.index_select(&self.column(Column::SlotRows, rows)?, 0)?),
             None => None,
@@ -618,16 +627,10 @@ impl StepRunner {
             commit: step_out.commit.as_ref(),
             proposal: step_out.propose.as_ref(),
             prepared: (&positions, &drawn, &parents),
+            ids: &ids,
             state_pages: state_pages.as_ref(),
         };
         let committed = self.commit(&step, (rows, tokens), &pages)?;
-
-        // A slot's next row continues from the row's last token ids.
-        if let (Some(table), Some(contexts)) = (self.slots.context(), &contexts) {
-            let index = self.column(Column::NextContext, (rows, table.dim(1)?))?;
-            let slots = self.column(Column::Slots, rows)?;
-            write_rows(table, &slots, &history_ids(contexts, &ids, &index)?)?;
-        }
 
         let mut scores = scores.into_iter();
         let mut outputs = vec![chosen];
@@ -1205,13 +1208,9 @@ impl Runner for StepRunner {
 
 /// The buckets a runner of `config` states outside an expert union, and the layout of its
 /// input tensors.
-pub(super) fn stated(
-    config: &StepConfig,
-    model: &crate::package::PackageModel,
-) -> Result<(Buckets, Layout)> {
+pub(super) fn stated(config: &StepConfig) -> Result<(Buckets, Layout)> {
     let buckets = config.buckets.clone();
-    let history = model.token_history().map_or(0, |history| history.width);
-    let layout = Layout::of(buckets.iter(), history)?;
+    let layout = Layout::of(buckets.iter())?;
 
     Ok((buckets, layout))
 }

@@ -95,8 +95,8 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
 /// Implements `ops::Args` for the arguments of an operator's call: every field marked
 /// `#[written]` is a tensor the call writes, an output or an operand it updates in place, and
-/// `written` lends them in field order. A field is an `Operand`, an `Option` of one, or a `Vec` or
-/// an array of them.
+/// `written` lends them in field order. A field is an `Operand`, an `Option` of one, a `Lent` one
+/// (`ops::progress::Lent`), or a `Vec` or an array of them.
 ///
 /// The arguments of an operator a package's kernel computes are marked `#[listed]`: `list` states
 /// every field in declaration order as the kernel takes it (`ops::Listed`), the tensors marked
@@ -139,6 +139,8 @@ fn expand_args(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         };
         lends.push(match outer.as_deref() {
             Some("Option") => quote! { if let Some(tensor) = self.#ident.as_mut() { written.push(tensor); } },
+            // A tensor the caller lends or not (`ops::progress::Lent`).
+            Some("Lent") => quote! { if let Some(tensor) = self.#ident.0.as_mut() { written.push(tensor); } },
             Some("Vec" | "array") => quote! { written.extend(self.#ident.iter_mut()); },
             _ => quote! { written.push(&mut self.#ident); },
         });

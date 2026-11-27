@@ -92,11 +92,17 @@ class Progress:
     logical: list[int]
     sampling: list[int]
     penalties: list[list[int]]
+    #: The ids before each slot's next token, the oldest first, for a model
+    #: whose layers read them; ``None`` for one that reads none.
+    history: list[list[int]] | None = None
 
     @classmethod
-    def blank(cls, slots: int, width: int, vocabulary: int) -> Progress:
+    def blank(
+        cls, slots: int, width: int, vocabulary: int, history: int = 0
+    ) -> Progress:
         """Progress of ``slots`` slots and the padding row, with values a
-        commit that writes nothing leaves as they are.
+        commit that writes nothing leaves as they are, and a history of
+        ``history`` ids a slot when it is not 0.
         """  # noqa: D205
         return cls(
             lengths=[100 + s for s in range(slots + 1)],
@@ -105,6 +111,12 @@ class Progress:
             logical=[200 + s for s in range(slots + 1)],
             sampling=[300 + s for s in range(slots + 1)],
             penalties=[[0] * vocabulary for _ in range(slots)],
+            history=[
+                [400 + 10 * s + c for c in range(history)]
+                for s in range(slots + 1)
+            ]
+            if history
+            else None,
         )
 
 
@@ -121,9 +133,15 @@ class Step:
     commit: list[int] | None = None
     proposal: list[list[int]] | None = None
     proposal_parents: list[list[int]] | None = None
+    #: Each token's id; zeros when the step states none.
+    ids: list[int] | None = None
     vocabulary: int = 64
     width: int = 4
     outputs: dict = field(default_factory=dict)
+
+    def id_column(self) -> list[int]:
+        """Each token's id, as the kernel reads them."""
+        return self.ids if self.ids is not None else [0] * len(self.positions)
 
 
 def reference(step: Step, progress: Progress) -> tuple[Progress, dict]:
@@ -139,6 +157,13 @@ def reference(step: Step, progress: Progress) -> tuple[Progress, dict]:
     for _, first, count, *_ in step.rows:
         for at in range(first, min(first + count, tokens)):
             moves[0][at] = moves[1][at] = -1
+    ids = step.id_column()
+
+    def remember(slot: int, committed_ids: list[int]) -> None:
+        # The slot's history continues with the ids its row commits.
+        if after.history is not None:
+            held = len(after.history[slot])
+            after.history[slot] = (after.history[slot] + committed_ids)[-held:]
 
     def propose(row: int, slot: int) -> None:
         for column in range(step.width - 1):
@@ -177,6 +202,7 @@ def reference(step: Step, progress: Progress) -> tuple[Progress, dict]:
                 continue
             committed[row] = count
             after.lengths[slot] = start + count
+            remember(slot, ids[first : first + count])
             if samples:
                 last = first + count - 1
                 after.future[slot][0] = token
@@ -214,6 +240,7 @@ def reference(step: Step, progress: Progress) -> tuple[Progress, dict]:
         last = standing[-1]
         committed[row] = len(standing)
         after.lengths[slot] += len(standing)
+        remember(slot, [ids[first + t] for t in standing])
         after.future[slot][0] = step.tokens[logits + last]
         after.future_parents[slot][0] = -1
         after.logical[slot] = step.positions[first + last] + 1
@@ -257,6 +284,12 @@ def run(
     cache_into = i32([9] * tokens)
 
     tokens_u32 = u32(step.tokens)
+    history = (
+        u32(sum(progress.history, [])).reshape(len(progress.history), -1)
+        if progress.history is not None
+        else None
+    )
+    held = history.shape[1] if history is not None else 0
     # A tensor the kernel does not read stands in for an unbound one.
     commit = u32(step.commit) if step.commit is not None else tokens_u32
     proposal = (
@@ -278,12 +311,14 @@ def run(
         i32(step.positions),
         i32(step.drawn),
         i32(step.parents),
+        u32(step.id_column()),
         lengths,
         future,
         future_parents,
         logical,
         sampling,
         penalties,
+        history if history is not None else tokens_u32,
         committed,
         state_from,
         cache_from,
@@ -297,6 +332,8 @@ def run(
         PROPOSES=step.proposal is not None,
         BLOCK=block,
         COLUMNS=max(1, 1 << (width - 2).bit_length()),
+        HISTORY=held,
+        HISTORY_BLOCK=1 << (max(held, 1) - 1).bit_length(),
     )
     after = Progress(
         lengths=ints(lengths),
@@ -305,6 +342,7 @@ def run(
         logical=ints(logical),
         sampling=ints(sampling),
         penalties=ints(penalties),
+        history=ints(history) if history is not None else None,
     )
     outputs = {
         "committed": ints(committed),
@@ -361,11 +399,14 @@ def tree_step(
     )
 
 
-def check(kernel: ModuleType, step: Step, slots: int, block: int = 4) -> dict:
-    """Runs ``step`` on fresh progress of ``slots`` slots and holds the
-    kernel's progress and outputs to the reference's; returns the outputs.
+def check(
+    kernel: ModuleType, step: Step, slots: int, block: int = 4, history: int = 0
+) -> dict:
+    """Runs ``step`` on fresh progress of ``slots`` slots, with a history of
+    ``history`` ids a slot when it is not 0, and holds the kernel's progress
+    and outputs to the reference's; returns the outputs.
     """  # noqa: D205
-    progress = Progress.blank(slots, step.width, step.vocabulary)
+    progress = Progress.blank(slots, step.width, step.vocabulary, history)
     expected, outputs = reference(step, progress)
     after, computed = run(kernel, step, progress, block)
     assert computed == outputs
@@ -569,6 +610,131 @@ def test_penalties_count_only_the_rows_that_count_them(
     assert after.penalties[0][5] == 2
     assert after.penalties[0][6] == 1
     assert after.penalties[1] == [0] * step.vocabulary
+
+
+def test_a_slots_history_takes_the_ids_of_the_positions_its_row_commits(
+    kernel: ModuleType,
+) -> None:
+    # Histories of three ids. Slot 0 verifies a chain of three drafts of
+    # which two stand, slot 1 one whose drafts all fall; slot 2 computes a
+    # middle chunk of five prompt tokens, slot 3 a last chunk of two; a
+    # padding row commits nothing. Slot s's history starts at 400 + 10 s.
+    accepted, accepted_sampled = device_row(0, 0, 4, 0)
+    rejected, rejected_sampled = device_row(1, 4, 4, 4)
+    middle, middle_sampled = staged_row(2, 8, 5, 16, 8, samples=False)
+    last, last_sampled = staged_row(3, 13, 2, 3, 8, samples=True)
+    padding = [NONE, 15, 0, 0, 0, 0]
+    step = Step(
+        rows=[accepted, rejected, middle, last, padding],
+        sampled=[
+            accepted_sampled,
+            rejected_sampled,
+            middle_sampled,
+            last_sampled,
+            [0, 0, 0],
+        ],
+        tokens=[11, 12, 13, 14, 21, 22, 23, 24, 44],
+        positions=[9, 10, 11, 12, 30, 31, 32, 33, 16, 17, 18, 19, 20, 3, 4],
+        drawn=[10, 11, 12, 13, 31, 32, 33, 34, 17, 18, 19, 20, 21, 4, 5],
+        parents=[-1, 0, 1, 2, -1, 0, 1, 2, -1, 0, 1, 2, 3, -1, 0],
+        commit=[1, 1, 1, 0, 1, 0, 0, 0, 1],
+        ids=[50, 51, 52, 53, 60, 61, 62, 63, 70, 71, 72, 73, 74, 80, 81],
+    )
+    progress = Progress.blank(4, step.width, step.vocabulary, history=3)
+    after, outputs = run(kernel, step, progress)
+
+    assert outputs["committed"] == [3, 1, 5, 2, 0]
+    assert after.history == [
+        # The root and the two drafts that stand.
+        [50, 51, 52],
+        # The root alone: the slot's last two ids, then it.
+        [411, 412, 60],
+        # A chunk of more tokens than the history: its last three.
+        [72, 73, 74],
+        [432, 80, 81],
+        # The padding row is as it was.
+        [440, 441, 442],
+    ]
+    assert check(kernel, step, slots=4, history=3) == outputs
+
+
+def test_a_slots_history_continues_across_verifications(
+    kernel: ModuleType,
+) -> None:
+    # Slot 0 verifies a chain of three drafts of which one stands, then a
+    # chain of which every draft stands, then one of which none does: each
+    # step's history is the one the step before left, which the host never
+    # names.
+    progress = Progress.blank(1, 4, 64, history=4)
+    expected = [400, 401, 402, 403]
+    for ids, commit in [
+        ([20, 21, 22, 23], [1, 1, 0, 0]),
+        ([30, 31, 32, 33], [1, 1, 1, 1]),
+        ([40, 41, 42, 43], [1, 0, 0, 0]),
+    ]:
+        fields, sampled = device_row(0, 0, 4, 0)
+        step = Step(
+            rows=[fields],
+            sampled=[sampled],
+            tokens=[ids[1], ids[2], ids[3], 9],
+            positions=[5, 6, 7, 8],
+            drawn=[6, 7, 8, 9],
+            parents=[-1, 0, 1, 2],
+            commit=commit,
+            ids=ids,
+        )
+        progress, _ = run(kernel, step, progress)
+        standing = [ids[t] for t, flag in enumerate(commit) if flag]
+        expected = (expected + standing)[-4:]
+        assert progress.history[0] == expected
+
+    assert progress.history[0] == [31, 32, 33, 40]
+
+
+def test_a_compacted_branch_appends_its_path_to_the_history(
+    kernel: ModuleType,
+) -> None:
+    # The branch 0, 2, 3 of a tree of five tokens stands: the history takes
+    # its ids in path order. A path read four tokens at a time across the
+    # blocks of a row takes its last ids from the second block.
+    branch = tree_step([-1, 0, 0, 2, 1], [1, 0, 1, 1, 0])
+    branch.ids = [90, 91, 92, 93, 94]
+    progress = Progress.blank(2, branch.width, branch.vocabulary, history=4)
+    after, _ = run(kernel, branch, progress)
+    assert after.history[1] == [413, 90, 92, 93]
+    check(kernel, branch, slots=2, history=4)
+
+    across = tree_step([-1, 0, 1, 2, 2, 4, 5, 6], [1, 1, 1, 0, 1, 1, 1, 1])
+    across.ids = [60 + t for t in range(8)]
+    progress = Progress.blank(2, across.width, across.vocabulary, history=3)
+    after, _ = run(kernel, across, progress, block=4)
+    assert after.history[1] == [65, 66, 67]
+    check(kernel, across, slots=2, block=4, history=3)
+
+
+def test_a_row_that_commits_nothing_leaves_its_history(
+    kernel: ModuleType,
+) -> None:
+    # A verification whose standing set is no path, and a prompt chunk that
+    # sampled a token past the vocabulary: both row errors.
+    broken = tree_step([-1, 0, 0, 1], [1, 1, 1, 0])
+    chunk, chunk_sampled = staged_row(2, 4, 2, 0, 4, samples=True)
+    step = Step(
+        rows=broken.rows + [chunk],
+        sampled=broken.sampled + [chunk_sampled],
+        tokens=broken.tokens + [70],
+        positions=broken.positions + [0, 1],
+        drawn=broken.drawn + [1, 2],
+        parents=broken.parents + [-1, 0],
+        commit=broken.commit + [1],
+        ids=[1, 2, 3, 4, 5, 6],
+        width=broken.width,
+    )
+    progress = Progress.blank(3, step.width, step.vocabulary, history=2)
+    after, outputs = run(kernel, step, progress)
+
+    assert outputs["committed"] == [NONE, NONE]
+    assert after.history == progress.history
 
 
 def entries(units: int, page: int, entry: int) -> torch.Tensor:

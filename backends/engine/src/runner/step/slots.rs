@@ -43,9 +43,9 @@
 //!   on the device ([`Slots::carry`]).
 //!
 //! The copies read page-locked memory this module keeps until the stream has passed them: a
-//! step's writes take a staging turn no copy in flight reads ([`Slots::begin`]). The forwards
-//! advance `context` themselves, as the commit advances the other tables (`super` module
-//! documentation, the forward).
+//! step's writes take a staging turn no copy in flight reads ([`Slots::begin`]). The commit
+//! advances `context` with the other tables, by the ids of the positions each row commits
+//! (`super` module documentation, the forward).
 //!
 //! ## Without a device
 //!

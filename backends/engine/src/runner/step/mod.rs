@@ -19,9 +19,9 @@
 //! ids, batch, cache, state, record      → Model::forward  → tokens [logits], commit flags,
 //!                                                            proposal, hidden [tokens, hidden]
 //! hidden, targets (a scoring bucket)    → compute_logits, logprobs, in chunks
-//! tokens, flags, proposal               → commit          → the slots' progress, committed [rows]
+//! tokens, flags, proposal, ids          → commit          → the slots' progress and contexts,
+//!                                                            committed [rows]
 //! a stride above one: the commit's moves → compact_entries, copy_pages → cache, states
-//! contexts, ids                         ─ index_select(next contexts) → scatter(slots) → contexts
 //! ```
 //!
 //! A bucket's rows are packed (a prompt's chunks, staged by the host) or strided (each row
@@ -36,8 +36,10 @@
 //! outputs and their order are stated in [`output`].
 //!
 //! A model whose layers read token ids (`TextModel::token_history`) is lent the ids the
-//! forward embeds and the `w` ids before each row its history declares, which its slot keeps
-//! and the forward advances to the row's last `w` (`columns`, token ids).
+//! forward embeds and the `w` ids before each row its history declares, which its slot keeps on
+//! the device: the commit appends the ids of the positions the row commits and keeps the last
+//! `w`, so a strided row's history follows the drafts that stand without the host
+//! (`columns`, token ids).
 //!
 //! A model that declares an overwritten context is lent the arena's view, which its kernels
 //! address by the page columns `prepare_inputs` states from the state table: each row's live
@@ -576,14 +578,14 @@ impl StepRunner {
         self.layout.put(columns, Column::LiveTokens, &[0_u32])
     }
 
-    /// The bytes of the input tensors of a runner of `model` under `config`: the `inputs` its
-    /// [`Graphs`] are made with.
+    /// The bytes of the input tensors of a runner under `config`, whatever its model: the
+    /// `inputs` its [`Graphs`] are made with.
     ///
     /// # Errors
     ///
     /// [`Error::Invalid`] for a config with no bucket.
-    pub fn input_bytes(config: &StepConfig, model: &crate::package::PackageModel) -> Result<u64> {
-        Ok(stated(config, model)?.1.bytes())
+    pub fn input_bytes(config: &StepConfig, _model: &crate::package::PackageModel) -> Result<u64> {
+        Ok(stated(config)?.1.bytes())
     }
 
     /// The step pages a runner of `config` needs of the arena (`crate::memory::pool::step`): the
@@ -625,7 +627,7 @@ impl StepRunner {
         config: &StepConfig,
         model: &crate::package::PackageModel,
     ) -> Result<u64> {
-        let layout = stated(config, model)?.1;
+        let layout = stated(config)?.1;
 
         Ok(Slots::bytes(
             config.slots,
@@ -657,9 +659,7 @@ impl StepRunner {
     /// [`Error::Invalid`] for a bucket that is no causal forward, input tensors `graphs` do
     /// not hold, a stream without a device or the reverse, a cache that is not the model's
     /// layers over `config`'s page size and slots, or a state lent exactly when the model keeps
-    /// none;
-    /// [`Error::Unsupported`] for a bucket of a stride above one of a model that reads token ids
-    /// (`columns`, token ids); the refusals of the slot state's allocation and of the sampler.
+    /// none; the refusals of the slot state's allocation and of the sampler.
     pub(crate) fn new(
         model: Arc<crate::package::PackageModel>,
         config: StepConfig,
@@ -671,8 +671,7 @@ impl StepRunner {
         for bucket in config.buckets.iter() {
             bucket.causal_lm()?;
         }
-        let (buckets, layout) = stated(&config, &model)?;
-        strided_history(&model, &layout)?;
+        let (buckets, layout) = stated(&config)?;
 
         if graphs.enter().is_ok() != stream.is_some() {
             return Err(Error::Invalid(
@@ -789,7 +788,7 @@ impl StepRunner {
         config: &StepConfig,
         model: &crate::package::PackageModel,
     ) -> Result<u64> {
-        ContentState::staging_bytes(model, stated(config, model)?.1.tokens())
+        ContentState::staging_bytes(model, stated(config)?.1.tokens())
     }
 
     /// Gives the runner its content staging, [`StepRunner::content_bytes`] of device memory it
@@ -892,8 +891,7 @@ impl StepRunner {
     /// # Errors
     ///
     /// [`Error::Invalid`] for a bucket that is no causal forward or of more tokens than a member
-    /// of an expert union sends; [`Error::Unsupported`] for buckets of a stride above one of a
-    /// model that reads token ids; what `graphs` and the allocations refuse.
+    /// of an expert union sends; what `graphs` and the allocations refuse.
     fn shape(
         &self,
         options: &GraphOptions,
@@ -916,8 +914,7 @@ impl StepRunner {
                 config.functions.push(function.to_owned());
             }
         }
-        let (mut buckets, layout) = stated(&config, model)?;
-        strided_history(model, &layout)?;
+        let (mut buckets, layout) = stated(&config)?;
 
         // A member of an expert union captures every bucket at each capacity class, which bound
         // what the member sends a step.
@@ -1477,39 +1474,6 @@ pub(super) struct LentState {
     pub(super) tokens: Option<Tensor>,
 }
 
-/// Refuses a runner of `layout`'s buckets of a stride above one for a `model` whose layers read
-/// token ids: such a row commits as many of its tokens as stand, which the host does not know,
-/// so the ids its slot continues from are not the host's to name (`columns`, token ids).
-///
-/// # Errors
-///
-/// [`Error::Unsupported`] for such a runner.
-fn strided_history(model: &crate::package::PackageModel, layout: &Layout) -> Result<()> {
-    if layout.width() > 1 && model.token_history().is_some() {
-        return Err(Error::Unsupported(format!(
-            "steps of {} tokens a row continued from the device, of a model whose layers read \
-             the token ids before each token",
-            layout.width()
-        )));
-    }
-    Ok(())
-}
-
-/// The ids `index` names in the id history of a forward (`columns`, token ids): `contexts`,
-/// `[rows, w]` U32, the `w` ids before each of its rows, then `ids`, `[tokens]` U32, its token
-/// ids. The result has `index`'s shape.
-///
-/// # Errors
-///
-/// Tensors of other shapes or element types.
-pub(crate) fn history_ids(contexts: &Tensor, ids: &Tensor, index: &Tensor) -> Result<Tensor> {
-    let history = Tensor::cat(&[&contexts.flatten_all()?, ids], 0)?;
-
-    Ok(history
-        .index_select(&index.flatten_all()?, 0)?
-        .reshape(index.shape())?)
-}
-
 /// The inputs of a step's rows, computed on the device from their progress
 /// ([`StepRunner::prepare`]): each a function of the row's slot and position alone.
 pub(super) struct Prepared {
@@ -1702,19 +1666,4 @@ impl StepRunner {
         };
         Ok((prepared, slots))
     }
-}
-
-/// Writes `values`, one entry along the leading axis for each entry of `slots`, `[rows]` U32,
-/// into the rows of `table`, a per-slot buffer, that `slots` names; an entry of `slots` that
-/// names no row (`nn::NO_SLOT`, a row on no request slot) writes nothing.
-///
-/// # Errors
-///
-/// Tensors of other shapes or element types.
-pub(crate) fn write_rows(table: &Tensor, slots: &Tensor, values: &Tensor) -> Result<()> {
-    let mut broadcast = vec![1; values.rank()];
-    broadcast[0] = slots.elem_count();
-    let index = slots.reshape(broadcast)?.broadcast_as(values.shape())?;
-
-    Ok(table.scatter_set(&index, values, 0)?)
 }

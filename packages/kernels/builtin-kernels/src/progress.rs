@@ -421,6 +421,7 @@ impl Kernel<Commit> for CommitTriton {
             &[Some(tokens)],
         )?;
         operand("the parents", args.parents, DType::I32, &[Some(tokens)])?;
+        operand("the token ids", args.ids, DType::U32, &[Some(tokens)])?;
         operand("the lengths", args.lengths, DType::I32, &[Some(slots + 1)])?;
         let future = [Some(slots + 1), Some(width)];
         operand("the future tokens", args.future, DType::U32, &future)?;
@@ -441,6 +442,23 @@ impl Kernel<Commit> for CommitTriton {
         )?;
         let counted = [Some(slots), Some(args.vocabulary)];
         operand("the penalty counts", args.penalties, DType::I32, &counted)?;
+        // The ids before each slot's next token, `[slots + 1, history]`: none for a model that
+        // reads no token ids, whose launch reads and writes no history.
+        let history = match args.history.as_deref() {
+            Some(held) => {
+                let history = held.shape().get(1).copied().unwrap_or(0);
+                let shape = [Some(slots + 1), Some(history)];
+                operand("the token history", held, DType::U32, &shape)?;
+                if history == 0 {
+                    return Err(refused(
+                        Commit::NAME,
+                        "a token history of no id a slot".to_owned(),
+                    ));
+                }
+                history
+            }
+            None => 0,
+        };
         operand(
             "the committed counts",
             args.committed,
@@ -473,6 +491,7 @@ impl Kernel<Commit> for CommitTriton {
             .next_power_of_two()
             .clamp(COMMIT_BLOCK.0, COMMIT_BLOCK.1);
         let columns = (width - 1).max(1).next_power_of_two();
+        let history_block = history.max(1).next_power_of_two();
         let module = compute::module(
             COMMIT,
             &[
@@ -485,12 +504,14 @@ impl Kernel<Commit> for CommitTriton {
                 ("positions", pointer(DType::I32)),
                 ("drawn", pointer(DType::I32)),
                 ("parents", pointer(DType::I32)),
+                ("ids", pointer(DType::U32)),
                 ("lengths", pointer(DType::I32)),
                 ("future", pointer(DType::U32)),
                 ("future_parents", pointer(DType::I32)),
                 ("logical", pointer(DType::I32)),
                 ("sampling", pointer(DType::I32)),
                 ("penalties", pointer(DType::I32)),
+                ("history", pointer(DType::U32)),
                 ("committed", pointer(DType::U32)),
                 ("state_from", pointer(DType::I32)),
                 ("cache_from", pointer(DType::I32)),
@@ -504,6 +525,8 @@ impl Kernel<Commit> for CommitTriton {
                 ("PROPOSES", Value::Bool(proposes)),
                 ("BLOCK", Value::from(block)),
                 ("COLUMNS", Value::from(columns)),
+                ("HISTORY", Value::from(history)),
+                ("HISTORY_BLOCK", Value::from(history_block)),
                 ("num_warps", Value::Integer(4)),
             ],
         )?;
@@ -520,12 +543,19 @@ impl Kernel<Commit> for CommitTriton {
                 Arg::Read(args.positions),
                 Arg::Read(args.drawn),
                 Arg::Read(args.parents),
+                Arg::Read(args.ids),
                 Arg::Write(args.lengths),
                 Arg::Write(args.future),
                 Arg::Write(args.future_parents),
                 Arg::Write(args.logical),
                 Arg::Write(args.sampling),
                 Arg::Write(args.penalties),
+                // A model of no token history: the tokens stand in, which the program never
+                // reads or writes.
+                match args.history {
+                    Some(history) => Arg::Write(history),
+                    None => Arg::Read(args.tokens),
+                },
                 Arg::Write(args.committed),
                 Arg::Write(args.state_from),
                 Arg::Write(args.cache_from),

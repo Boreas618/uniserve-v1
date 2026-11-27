@@ -39,6 +39,15 @@ function chose after logits row ``l``'s position.
   a row error: ``committed = NONE`` and nothing is written but its own outputs
   (no state copy and no entry move).
 
+For a model whose layers read the ``HISTORY`` ids before each token, a slot's
+``history`` row holds the ids before its next token, the oldest first: a step
+lends each row's as the ids before its first token. A row that commits
+appends the ids (``ids``, the step's token ids) of the positions it commits,
+in order, and keeps the last ``HISTORY``: a staged row's ``count`` tokens, a
+device row's standing path. A row that commits nothing (padding, a row error)
+leaves it as it was, so the history always ends where the slot's length does,
+however many of a verification's drafts stand.
+
 Every write is bounded by its tensor: a slot's state only for a request slot,
 a penalty only for a token inside the vocabulary, and a row's moves only at
 its tokens inside the step. A slot is unique within a step, so a row's reads
@@ -137,6 +146,32 @@ def _propose(
 
 
 @triton.jit
+def _remember(
+    history,
+    slot,
+    appended,
+    total,
+    HISTORY: tl.constexpr,  # noqa: N803
+    HISTORY_BLOCK: tl.constexpr,  # noqa: N803
+):
+    """Advances a slot's history row by the ``total`` ids a row committed:
+    column ``j`` takes the row's column ``j + total`` while that lies in the
+    row, else the committed id ``appended[j]``, which holds the last
+    ``HISTORY`` committed ids at the columns they end at.
+    """  # noqa: D205
+    j = tl.arange(0, HISTORY_BLOCK)
+    held = j < HISTORY
+    row = history + slot * HISTORY
+    kept = held & (j + total < HISTORY)
+    earlier = tl.load(row + j + total, mask=kept, other=0)
+    ids = tl.where(kept, earlier, appended.to(tl.uint32))
+    # Every lane's read of the row lands before any lane writes it: a lane may
+    # read a column another lane writes.
+    tl.debug_barrier()
+    tl.store(row + j, ids, mask=held)
+
+
+@triton.jit
 def commit(
     rows,  # *u32 [rows, FIELDS]
     sampled,  # *u32 [rows, SAMPLED]
@@ -147,12 +182,14 @@ def commit(
     positions,  # *i32 [token_count]
     drawn,  # *i32 [token_count]
     parents,  # *i32 [token_count]
+    ids,  # *u32 [token_count]; unread unless HISTORY
     lengths,  # *i32 [slots + 1]
     future,  # *u32 [slots + 1, WIDTH]
     future_parents,  # *i32 [slots + 1, WIDTH]
     logical,  # *i32 [slots + 1]
     sampling,  # *i32 [slots + 1]
     penalties,  # *i32 [slots, vocabulary]
+    history,  # *u32 [slots + 1, HISTORY]; untouched unless HISTORY
     committed,  # *u32 [rows]
     state_from,  # *i32 [rows]
     cache_from,  # *i32 [token_count]
@@ -166,6 +203,8 @@ def commit(
     PROPOSES: tl.constexpr,  # noqa: N803  the step states a proposal
     BLOCK: tl.constexpr,  # noqa: N803  the tokens one pass over a row covers
     COLUMNS: tl.constexpr,  # noqa: N803  a power of two of at least WIDTH - 1
+    HISTORY: tl.constexpr,  # noqa: N803  the ids a history row holds, 0 for none
+    HISTORY_BLOCK: tl.constexpr,  # noqa: N803  a power of two of at least HISTORY
 ):
     row = tl.program_id(0).to(tl.int64)
     fields = rows + row * FIELDS
@@ -204,6 +243,16 @@ def commit(
         else:
             tl.store(committed + row, count.to(tl.uint32))
             tl.store(lengths + slot, (start + count.to(tl.uint32)).to(tl.int32))
+            if HISTORY > 0:
+                # The chunk's last ids, at the history columns they end at.
+                j = tl.arange(0, HISTORY_BLOCK)
+                tail = (j < HISTORY) & (j + count >= HISTORY)
+                appended = tl.load(
+                    ids + first + count - HISTORY + j, mask=tail, other=0
+                )
+                _remember(
+                    history, slot, appended, count, HISTORY, HISTORY_BLOCK
+                )
             if samples:
                 last = first + count - 1
                 tl.store(future + slot * WIDTH, chosen.to(tl.uint32))
@@ -298,8 +347,13 @@ def commit(
             # moves from index i_k to k. The tokens before `lead` stand at
             # their own index; every standing token after it moves to its
             # rank, so the destinations are exactly `lead..total` and the
-            # two stores into `cache_from` below never meet.
+            # two stores into `cache_from` below never meet. The history's
+            # column `j` takes the id of the standing token of rank
+            # `total - HISTORY + j`.
             rank = tl.full((), 0, tl.int32)
+            column = tl.arange(0, HISTORY_BLOCK)
+            ranked = total - HISTORY + column
+            appended = tl.zeros((HISTORY_BLOCK,), tl.int64)
             for begin in range(0, count, BLOCK):
                 t = begin + lane
                 within = t < count
@@ -325,4 +379,17 @@ def commit(
                     (first + t).to(tl.int32),
                     mask=stands & (t > lead),
                 )
+                if HISTORY > 0:
+                    own = tl.load(ids + first + t, mask=stands, other=0)
+                    lands = stands[:, None] & (
+                        ranks[:, None] == ranked[None, :]
+                    )
+                    appended += tl.sum(
+                        tl.where(lands, own.to(tl.int64)[:, None], 0), 0
+                    )
                 rank += tl.sum(standing, 0)
+
+            if HISTORY > 0:
+                _remember(
+                    history, slot, appended, total, HISTORY, HISTORY_BLOCK
+                )

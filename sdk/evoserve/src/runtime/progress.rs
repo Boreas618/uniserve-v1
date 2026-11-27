@@ -291,6 +291,9 @@ impl Op for PrepareInputs {
 ///              state_from[r] = first + path[a − 1]      when count > 1
 /// proposal     future[s, 1..] = proposal[r]             future_parents[s, 1..] = proposal_parents[r] + 1
 ///              (unbound: u32::MAX and −1)
+/// history      history[s] = the last w ids of history[s] followed by the ids the row commits:
+///              ids[first .. first + count] of a staged row, ids[first + path[k]] for k < a of a
+///              device row (w = history's width; unbound: nothing)
 /// row error    committed[r] = u32::MAX and nothing else: a device row whose standing tokens are
 ///              no root-to-node path (none standing included), or a token a row commits at or
 ///              above the vocabulary
@@ -298,6 +301,11 @@ impl Op for PrepareInputs {
 ///
 /// A penalty counts only for a row whose flags (`sampled[r, 2]`) set bit 0. `cache_from`,
 /// `cache_into` and `state_from` hold −1 wherever they name no move.
+///
+/// `history` is the token history of a model whose layers read the ids before each token
+/// (`base::token_history`): the ids before each slot's next token, which a step lends the model
+/// as each row's ids before its first token. The commit advances it with the row's length, so a
+/// verification's history stays on the device however many of its drafts stand.
 ///
 /// A path that is a prefix of its row's tokens is already in place. A compacted path moves after
 /// the commit: the base calls [`CompactEntries`] over every appended context with `cache_into`
@@ -347,6 +355,9 @@ pub struct CommitArgs<'a> {
     /// `[tokens]` I32: each token's parent among its row's tokens ([`PrepareArgs::parents`]): the
     /// tree a device row's standing tokens are checked against.
     pub parents: &'a Tensor,
+    /// `[tokens]` U32: each token's id ([`PrepareArgs::ids`]): the ids `history` takes of the
+    /// positions a row commits.
+    pub ids: &'a Tensor,
     /// `[slots + 1]` I32: each slot's length, the padding row's last.
     pub lengths: &'a mut Tensor,
     /// `[slots + 1, width]` U32: each slot's future tokens ([`PrepareArgs::future`]).
@@ -360,6 +371,9 @@ pub struct CommitArgs<'a> {
     /// `[slots, vocabulary]` I32: the times each token was committed for a slot, which biases its
     /// later sampling.
     pub penalties: &'a mut Tensor,
+    /// `[slots + 1, w]` U32: the `w` token ids before each slot's first future token, the oldest
+    /// first, for a model whose layers read token ids; `None` for a model that reads none.
+    pub history: Option<&'a mut Tensor>,
     /// `[rows]` U32: the positions each row committed, `u32::MAX` for a row error; the host
     /// reads it back.
     pub committed: &'a mut Tensor,
@@ -379,8 +393,8 @@ impl Op for Commit {
     type Args<'a> = CommitArgs<'a>;
 
     /// The tensors read, those written, then the vocabulary. A tensor that may be unbound
-    /// (`commit`, `proposal`, `proposal_parents`) crosses as
-    /// [`Arg::read_bound`]: the integer 0 when unbound.
+    /// (`commit`, `proposal`, `proposal_parents`) crosses as [`Arg::read_bound`], and the
+    /// history as [`Arg::write_bound`]: the integer 0 when unbound.
     fn arguments<'a>(arguments: &'a mut CommitArgs<'_>) -> Vec<Arg<'a>> {
         vec![
             Arg::Read(arguments.rows),
@@ -392,12 +406,14 @@ impl Op for Commit {
             Arg::Read(arguments.positions),
             Arg::Read(arguments.drawn),
             Arg::Read(arguments.parents),
+            Arg::Read(arguments.ids),
             Arg::Write(arguments.lengths),
             Arg::Write(arguments.future),
             Arg::Write(arguments.future_parents),
             Arg::Write(arguments.logical),
             Arg::Write(arguments.sampling),
             Arg::Write(arguments.penalties),
+            Arg::write_bound(arguments.history.as_deref_mut()),
             Arg::Write(arguments.committed),
             Arg::Write(arguments.state_from),
             Arg::Write(arguments.cache_from),
@@ -417,12 +433,14 @@ impl Op for Commit {
             positions,
             drawn,
             parents,
+            ids,
             lengths,
             future,
             future_parents,
             logical,
             sampling,
             penalties,
+            history,
             committed,
             state_from,
             cache_from,
@@ -439,12 +457,14 @@ impl Op for Commit {
             positions: positions.read()?,
             drawn: drawn.read()?,
             parents: parents.read()?,
+            ids: ids.read()?,
             lengths: lengths.write()?,
             future: future.write()?,
             future_parents: future_parents.write()?,
             logical: logical.write()?,
             sampling: sampling.write()?,
             penalties: penalties.write()?,
+            history: history.bound_mut()?,
             committed: committed.write()?,
             state_from: state_from.write()?,
             cache_from: cache_from.write()?,
@@ -765,7 +785,7 @@ mod tests {
 
     #[test]
     fn commit_lists_its_arguments_in_order_and_reads_each_back_into_its_field() {
-        let mut held = tensors::<19>();
+        let mut held = tensors::<21>();
         let [
             rows,
             sampled,
@@ -776,12 +796,14 @@ mod tests {
             positions,
             drawn,
             parents,
+            ids,
             lengths,
             future,
             future_parents,
             logical,
             sampling,
             penalties,
+            history,
             committed,
             state_from,
             cache_from,
@@ -797,12 +819,14 @@ mod tests {
             positions,
             drawn,
             parents,
+            ids,
             lengths,
             future,
             future_parents,
             logical,
             sampling,
             penalties,
+            history: Some(history),
             committed,
             state_from,
             cache_from,
@@ -810,9 +834,9 @@ mod tests {
             vocabulary: 151_936,
         };
 
-        // The 9 tensors read, the 10 written, then the vocabulary.
+        // The 10 tensors read, the 11 written, then the vocabulary.
         let list = Commit::arguments(&mut arguments);
-        let runs = [Run::Read(9), Run::Write(10), Run::Integer(151_936)];
+        let runs = [Run::Read(10), Run::Write(11), Run::Integer(151_936)];
         assert_eq!(described(&list), expected(&runs));
 
         let read = Commit::from_arguments(list).unwrap();
@@ -826,12 +850,14 @@ mod tests {
             read.positions.handle(),
             read.drawn.handle(),
             read.parents.handle(),
+            read.ids.handle(),
             read.lengths.handle(),
             read.future.handle(),
             read.future_parents.handle(),
             read.logical.handle(),
             read.sampling.handle(),
             read.penalties.handle(),
+            read.history.as_ref().map_or(0, |history| history.handle()),
             read.committed.handle(),
             read.state_from.handle(),
             read.cache_from.handle(),
@@ -844,8 +870,8 @@ mod tests {
     #[test]
     fn commit_carries_the_tensors_a_step_lends_none_of_as_unbound() {
         // A step of a model without an overwritten context whose function stated no commit
-        // flags and no proposal.
-        let mut held = tensors::<16>();
+        // flags and no proposal, of a model that reads no token ids.
+        let mut held = tensors::<17>();
         let [
             rows,
             sampled,
@@ -853,6 +879,7 @@ mod tests {
             positions,
             drawn,
             parents,
+            ids,
             lengths,
             future,
             future_parents,
@@ -876,12 +903,14 @@ mod tests {
             positions,
             drawn,
             parents,
+            ids,
             lengths,
             future,
             future_parents,
             logical,
             sampling,
             penalties,
+            history: None,
             committed,
             state_from,
             cache_from,
@@ -896,8 +925,10 @@ mod tests {
             Run::Integer(0),
             Run::Integer(0),
             Run::Integer(0),
-            Run::Read(3),
-            Run::Write(10),
+            Run::Read(4),
+            Run::Write(6),
+            Run::Integer(0),
+            Run::Write(4),
             Run::Integer(32),
         ];
         assert_eq!(described(&list), expected(&runs));
@@ -906,12 +937,13 @@ mod tests {
         assert!(!read.commit.is_bound());
         assert!(!read.proposal.is_bound());
         assert!(!read.proposal_parents.is_bound());
+        assert!(read.history.is_none());
         assert_eq!(
             (read.tokens.handle(), read.positions.handle()),
             (3, 4),
             "the bound tensors around them keep their places"
         );
-        assert_eq!(read.cache_into.handle(), 16);
+        assert_eq!(read.cache_into.handle(), 17);
     }
 
     #[test]
