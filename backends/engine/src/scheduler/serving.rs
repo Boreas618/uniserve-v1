@@ -2437,52 +2437,17 @@ impl Scheduler {
             };
             *submitted = true;
             self.pair.submit(request.clone());
-            // The import's bound: as a copy of the positions it moves.
-            if let Some(import) = self.importing.get(&owner) {
-                let (base, top) = import.positions();
-                let tokens = u32::try_from(top.saturating_sub(base)).unwrap_or(u32::MAX);
-                let bound = self.clock.now() + self.config.copy_timeout(tokens);
-                self.import_bounds.insert(owner, bound);
-            }
         }
     }
 
     /// The pool answered the import of `owner` short of room for its pages, which it gave up
-    /// whole: the import waits for the room again, its bound stopped, and is submitted anew once
-    /// its group's arenas hold its pages ([`Scheduler::submit_roomed_imports`]).
+    /// whole: the import waits for the room again, and is submitted anew once its group's arenas
+    /// hold its pages ([`Scheduler::submit_roomed_imports`]).
     fn import_short(&mut self, owner: OwnerId) {
-        self.import_bounds.remove(&owner);
         if let Some((_, _, _, submitted)) = self.import_rooms.get_mut(&owner) {
             *submitted = false;
         }
         self.submit_roomed_imports();
-    }
-
-    /// Gives up every import past its bound: its request ends as migratable, and the daemon
-    /// submits it again. The pool may still answer the import, which a request that left cannot
-    /// wait for; its owner's `Detach` takes back whatever the late answer places, which then
-    /// enters no table (**Forgotten owners** of the queue pair).
-    pub(super) fn give_up_late_imports(&mut self) {
-        let now = self.clock.now();
-        let late: Vec<OwnerId> = self
-            .import_bounds
-            .iter()
-            .filter(|(_, bound)| **bound <= now)
-            .map(|(owner, _)| *owner)
-            .collect();
-        for owner in late {
-            self.import_bounds.remove(&owner);
-            self.import_rooms.remove(&owner);
-            if let Some(import) = self.importing.remove(&owner) {
-                self.count_import(None);
-                let id = RequestId(import.request());
-                // The machine ends the import first, so the request leaves at once rather than
-                // waiting for the copy the pool may never end.
-                self.take(import.failed());
-                self.migrate_away(id, "the import of its lend passed its bound".to_owned());
-                self.perform();
-            }
-        }
     }
 
     /// The table position of the checkpoint a step of request `id` over the positions
@@ -3753,7 +3718,6 @@ impl Scheduler {
                 }
             }
             (runtime::Request::Import { owner, tables, .. }, Completion::Imported { .. }) => {
-                self.import_bounds.remove(owner);
                 self.import_rooms.remove(owner);
                 if let Some(import) = self.importing.remove(owner) {
                     let id = RequestId(import.request());
@@ -3809,7 +3773,6 @@ impl Scheduler {
                 runtime::Request::Import { owner, .. },
                 Completion::Failed | Completion::Refused { .. },
             ) => {
-                self.import_bounds.remove(owner);
                 self.import_rooms.remove(owner);
                 if let Some(import) = self.importing.remove(owner) {
                     tracing::warn!(

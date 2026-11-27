@@ -20,7 +20,7 @@ use proto::request::{Event, FinishReason, GenerationRequest, MigrationCause, Req
 use storage::Key;
 use storage::runtime::{Completion, Request};
 
-use crate::harness::{A, BLOCK, Deployment, Harness, sharing, token};
+use crate::harness::{BLOCK, Deployment, Harness, sharing, token};
 
 /// Whether `event` is the `Migratable` of a drain with no stored step.
 fn drained(event: Option<&Event>) -> bool {
@@ -784,16 +784,20 @@ fn a_shrinking_drain_gives_memory_back_while_a_request_runs_and_keeps_what_it_ta
     assert_eq!((reason, completion_tokens), (FinishReason::MaxTokens, 40));
 }
 
-/// P/D: a continuation whose import the pool does not answer within the import's bound (the
-/// prefetch timeouts of its positions) gives the import up and ends as migratable, so the daemon
-/// submits it again; the import's late answer then enters nothing, and the pool holds nothing of
-/// the request once it answered (`kv_cache_config.prefetch_timeout_base`).
+/// P/D: an import has no bound. A continuation whose import the pool answers only long after a
+/// copy of its size would be given up (`kv_cache_config.prefetch_timeout_base`, which bounds the
+/// copies of cached blocks alone; a transfer's one-time setup, such as the Transfer Server taking
+/// its GPUs' contexts, can take that long) waits for the answer, sends nothing meanwhile, and
+/// then runs on from the imported positions to its end as an import, not a migration.
 #[test]
-fn an_import_past_its_bound_is_given_up_and_its_request_migrates() {
+fn an_import_the_pool_answers_late_lands_as_an_import() {
     const PROMPT: u32 = 13;
     let mut harness = Deployment::tokens().build();
     let mut request = token(1, PROMPT, BUDGET);
     request.transfer = true;
+    // Nothing is published under keys, so the continuation finds the lent positions only by
+    // importing them.
+    request.cache.write = false;
     let id = harness.submit(request.clone());
     harness.run_until(50, |harness| harness.terminal(id).is_some());
     let Some(Event::Migratable {
@@ -804,7 +808,7 @@ fn an_import_past_its_bound_is_given_up_and_its_request_migrates() {
     };
     let generated = harness.tokens(id);
 
-    // The pool holds the import's answer back past its bound.
+    // The pool holds the import's answer back far past a copy's bound.
     harness
         .pool
         .withhold(|request, _| matches!(request, Request::Import { .. }));
@@ -820,54 +824,45 @@ fn an_import_past_its_bound_is_given_up_and_its_request_migrates() {
             .iter()
             .any(|request| matches!(request, Request::Import { .. }))
     });
-    harness.run(5);
+    harness.advance(proto::config::DEFAULT_PREFETCH_TIMEOUT_BASE * 10);
+    harness.run(20);
     assert!(harness.pool.withheld() > 0, "the import is unanswered");
-    let transferred = |harness: &mut Harness| {
-        matches!(
-            harness.events(id).last(),
-            Some(Event::Migratable {
-                cause: MigrationCause::Transfer,
-                ..
-            })
-        )
-    };
-    assert!(!transferred(&mut harness), "it waits for the import");
     assert_eq!(
         harness.events(id).len(),
         before,
-        "nothing of it is sent meanwhile"
+        "nothing of it is sent while the import is unanswered: {:?}",
+        harness.events(id)
     );
 
-    harness.advance(proto::config::DEFAULT_PREFETCH_TIMEOUT_BASE * 2);
-    harness.run_until(22, transferred);
-    // The import's late answer enters no table: its owner left with the request.
-    let importer = harness
-        .taken()
-        .iter()
-        .find_map(|request| match request {
-            Request::Import { owner, .. } => Some(*owner),
-            _ => None,
-        })
-        .expect("the import");
     harness.pool.release();
-    harness.run(20);
-    assert_eq!(harness.failure(), None);
-    let entered = harness
-        .fake
-        .entries(A)
-        .into_iter()
-        .filter(|(_, entry)| entry.owner == importer)
+    harness.run_until(200, |harness| {
+        harness.terminal(id).is_some() && harness.events(id).len() > before
+    });
+    assert!(
+        harness.finished_with(id, FinishReason::MaxTokens),
+        "{:?}",
+        harness.events(id)
+    );
+    let migrations = harness
+        .events(id)
+        .iter()
+        .filter(|event| matches!(event, Event::Migratable { .. }))
         .count();
-    assert_eq!(entered, 0, "the late import's pages are entered nowhere");
+    assert_eq!(
+        migrations,
+        1,
+        "only the handoff migrated it: {:?}",
+        harness.events(id)
+    );
+    assert_eq!(harness.failure(), None);
 }
 
-/// P/D: the import's bound times the copy, not the wait for room. A continuation whose group's
-/// arena cannot hold the imported pages now, with growth outstanding (a promoted target growing
-/// into its predecessor's memory), waits for the room past the import's bound without giving the
-/// import up, and once the arena grew its import lands and the request runs on from the lent
-/// positions, computing none of them here.
+/// P/D: a continuation whose group's arena cannot hold the imported pages now, with growth
+/// outstanding (a promoted target growing into its predecessor's memory), waits for the room
+/// however long it takes without giving the import up, and once the arena grew its import lands
+/// and the request runs on from the lent positions, computing none of them here.
 #[test]
-fn an_import_waiting_for_room_past_its_bound_lands_once_the_arena_grew() {
+fn an_import_waiting_for_room_lands_once_the_arena_grew() {
     // Ten blocks: more than the room the arena keeps beside the lender's blocks below.
     const PROMPT: u32 = 10 * BLOCK;
     let mut harness = Deployment::tokens().build();
