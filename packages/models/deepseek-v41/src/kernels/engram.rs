@@ -1,10 +1,11 @@
 //! Engram n-gram hashing, MXFP8 table lookup, and signed-sqrt stream gating kernels.
 
-use evoserve::compute::Value;
+use evoserve::compute::{self, Arg, Grid, Value};
 use evoserve::kernel::Kernel;
+use evoserve::tensor::DType;
 use evoserve::{Result, register};
 
-use super::{Param, launch, request_lanes, warps};
+use super::{HC_ROPE_QUANT_SM100, Param, is_sm100, launch, request_lanes, warps};
 
 operator! {
     EngramHash, EngramHashArgs = "engram_hash" {
@@ -29,10 +30,52 @@ impl Kernel<EngramHash> for EngramHashKernel {
             return Ok(());
         }
         let requests = a.offsets.len() - 1;
-        let lanes = request_lanes(a.offsets);
         let (layers, ngram) = (a.multipliers.shape()[0], a.multipliers.shape()[1]);
         let heads = a.primes.shape()[2];
+        // Verification steps lend per-token preceding history `[tokens, ngram - 1]`; prefill
+        // lends per-request history `[requests, ngram - 1]` (decode has `tokens == requests`).
+        let per_token_history = a.history.len() == tokens;
 
+        if is_sm100()?
+            && (2..=8).contains(&ngram)
+            && a.ids.dtype() == DType::U32
+            && a.positions.dtype() == DType::I32
+            && a.offsets.dtype() == DType::U32
+            && a.history.dtype() == DType::U32
+            && a.map.dtype() == DType::I32
+            && a.multipliers.dtype() == DType::U32
+            && a.primes.dtype() == DType::I32
+            && a.starts.dtype() == DType::I32
+            && a.out.dtype() == DType::I32
+        {
+            let module = compute::module(
+                HC_ROPE_QUANT_SM100,
+                &[
+                    ("kernel", Value::Text("engram_hash_sm100")),
+                    ("layers", Value::from(layers)),
+                    ("ngram", Value::from(ngram)),
+                    ("heads", Value::from(heads)),
+                    ("per_token_history", Value::Bool(per_token_history)),
+                ],
+            )?;
+            let mut args = vec![
+                Arg::Read(a.ids),
+                Arg::Read(a.positions),
+                Arg::Read(a.offsets),
+                Arg::Read(a.history),
+                Arg::Read(a.map),
+                Arg::Read(a.multipliers),
+                Arg::Read(a.primes),
+                Arg::Read(a.starts),
+                Arg::Write(a.out),
+                Arg::from(requests),
+                Arg::from(tokens),
+                Arg::from(a.map.len()),
+            ];
+            return compute::launch(&module, Grid::linear(tokens.div_ceil(4)), &mut args);
+        }
+
+        let lanes = request_lanes(a.offsets);
         launch(
             "engram_hash",
             vec![
@@ -53,6 +96,7 @@ impl Kernel<EngramHash> for EngramHashKernel {
                 ("LAYERS", Value::from(layers)),
                 ("NGRAM", Value::from(ngram)),
                 ("HEADS", Value::from(heads)),
+                ("PER_TOKEN_HISTORY", Value::Bool(per_token_history)),
                 lanes,
                 warps(1),
             ],
@@ -81,6 +125,42 @@ impl Kernel<EngramLookup> for EngramLookupKernel {
             return Ok(());
         }
         let (layers, cols) = (a.hashes.shape()[1], a.hashes.shape()[2]);
+        let dim = a.table.width();
+
+        if is_sm100()?
+            && dim > 0
+            && dim.is_multiple_of(32)
+            && a.hashes.dtype() == DType::I32
+            && a.table.dtype() == DType::Fp8
+            && a.scale.dtype() == DType::U8
+            && a.out.dtype() == DType::Bf16
+        {
+            let module = compute::module(
+                HC_ROPE_QUANT_SM100,
+                &[
+                    ("kernel", Value::Text("engram_lookup_sm100")),
+                    ("layers", Value::from(layers)),
+                    ("cols", Value::from(cols)),
+                    ("dim", Value::from(dim)),
+                ],
+            )?;
+            let mut args = vec![
+                Arg::Read(a.hashes),
+                Arg::Read(a.table),
+                Arg::Read(a.scale),
+                Arg::Write(a.out),
+                Arg::from(a.layer),
+                Arg::from(a.first),
+                Arg::from(a.table.len()),
+            ];
+            return compute::launch(
+                &module,
+                Grid {
+                    blocks: [tokens, cols, 1],
+                },
+                &mut args,
+            );
+        }
 
         launch(
             "engram_lookup",
@@ -96,7 +176,7 @@ impl Kernel<EngramLookup> for EngramLookupKernel {
             &[
                 ("LAYERS", Value::from(layers)),
                 ("COLS", Value::from(cols)),
-                ("DIM", Value::from(a.table.width())),
+                ("DIM", Value::from(dim)),
                 warps(2),
             ],
             [tokens, cols, 1],
@@ -123,6 +203,38 @@ impl Kernel<EngramGate> for EngramGateKernel {
         let (tokens, hc, dim) = (shape[0], shape[1], shape[2]);
         if tokens == 0 {
             return Ok(());
+        }
+
+        if is_sm100()?
+            && dim == 5120
+            && a.h.dtype() == DType::Bf16
+            && a.kv.dtype() == DType::Bf16
+            && a.q_weight.dtype() == DType::Bf16
+            && a.k_weight.dtype() == DType::Bf16
+            && a.out.dtype() == DType::Bf16
+        {
+            let module = compute::module(
+                HC_ROPE_QUANT_SM100,
+                &[
+                    ("kernel", Value::Text("engram_gate_sm100")),
+                    ("hc", Value::from(hc)),
+                ],
+            )?;
+            let mut args = vec![
+                Arg::Read(a.h),
+                Arg::Read(a.kv),
+                Arg::Read(a.q_weight),
+                Arg::Read(a.k_weight),
+                Arg::Write(a.out),
+                Arg::from(a.eps),
+            ];
+            return compute::launch(
+                &module,
+                Grid {
+                    blocks: [tokens, hc, 1],
+                },
+                &mut args,
+            );
         }
 
         launch(

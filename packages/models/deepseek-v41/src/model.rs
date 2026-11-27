@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use evoserve::compute::collective;
 use layers::nn::{Embedding, HyperStreams, RmsNorm, SinkhornConfig, sample};
 use layers::ops::{
-    Accept, AcceptArgs, IndexSelect, IndexSelectArgs, KEYS, KvWrite, KvWriteArgs, VALUES,
-    VocabUnpad, VocabUnpadArgs,
+    Accept, AcceptArgs, AllReduceArgmax, AllReduceArgmaxArgs, IndexSelect, IndexSelectArgs, KEYS,
+    KvWrite, KvWriteArgs, VALUES, VocabUnpad, VocabUnpadArgs,
 };
 use layers::prelude::*;
 
@@ -69,6 +69,28 @@ struct Step<'a> {
     hashes: Option<Tensor>,
     selection: Option<Tensor>,
     candidates: Option<Tensor>,
+    dedup: Option<(usize, usize, Tensor, Tensor)>,
+}
+
+enum BlockTail<'a> {
+    NextNormQuant {
+        norm: &'a RmsNorm,
+        needs_bf16_x: bool,
+    },
+    FinalNorm(&'a RmsNorm),
+    PostOnly,
+}
+
+enum BlockOut {
+    Streams(Tensor, Spread, Option<NormQuant>),
+    Normalized(Tensor),
+}
+
+/// Whether single-group `wq_kv` (`[tokens, hidden]` BF16) dispatches to cuBLASLt `Mxfp8Gemm` on
+/// `sm_100+` (`tokens > 16`) and can consume 1D `128x4` pre-swizzled `VEC32_UE8M0` scales directly
+/// without a standalone `swizzle_a_scale` launch.
+fn preswizzle_wq_kv(tokens: usize, width: usize, sm100: bool) -> bool {
+    sm100 && tokens > 16 && width.is_multiple_of(32)
 }
 
 impl Block {
@@ -77,23 +99,34 @@ impl Block {
         h: &Tensor,
         pre: Option<Spread>,
         pre_input: Option<NormQuant>,
-        next_attn_norm: Option<&RmsNorm>,
+        tail: BlockTail<'_>,
         streams: &Streams,
         step: &mut Step<'_>,
-    ) -> Result<(Tensor, Spread, Option<NormQuant>)> {
+    ) -> Result<BlockOut> {
+        let sm100 = compute::properties().is_ok_and(|p| p.capability >= (10, 0));
         let engram_h = match (&self.engram, &step.hashes) {
             (Some(engram), Some(hashes)) => Some(engram.forward(h, hashes)?),
             _ => None,
         };
         let h_in = engram_h.as_ref().unwrap_or(h);
 
-        let attn_spread = streams.spread(&self.attn_connection, h_in)?;
+        let mut attn_spread = streams.spread(&self.attn_connection, h_in)?;
         let (x, x_codes, x_scales) = match (engram_h.is_none(), pre_input) {
             (true, Some(inp)) => inp,
-            _ => streams.read_norm_quant(h_in, pre.as_ref(), &self.attn_norm)?,
+            _ => {
+                let swizzle = preswizzle_wq_kv(h_in.len(), h_in.width(), sm100);
+                let skip_x_out = sm100 && !self.attn.needs_bf16_x();
+                streams.read_norm_quant_opts(
+                    h_in,
+                    pre.as_ref(),
+                    &self.attn_norm,
+                    skip_x_out,
+                    swizzle,
+                )?
+            }
         };
         drop(pre);
-        let f = self.attn.forward_quantized(
+        let mut f = self.attn.forward_quantized_local(
             &x,
             &x_codes,
             &x_scales,
@@ -101,22 +134,59 @@ impl Block {
             step.rope,
             &mut step.selection,
             &mut step.candidates,
+            &mut step.dedup,
+            || streams.join_spread(&self.attn_connection, h_in, &mut attn_spread),
         )?;
         drop((x, x_codes, x_scales));
-        let (h_mid, x, x_codes, x_scales) =
-            streams.write_and_read_norm_quant(&f, h_in, &attn_spread, &self.ffn_norm)?;
+        let (h_mid, x, x_codes, x_scales) = streams.all_reduce_write_and_read_norm_quant(
+            &mut f,
+            h_in,
+            &attn_spread,
+            &self.ffn_norm,
+            self.attn.reduces(),
+        )?;
         drop((f, engram_h, attn_spread));
 
-        let ffn_spread = streams.spread(&self.ffn_connection, &h_mid)?;
-        let f = self.ffn.forward_quantized(&x, &x_codes, &x_scales)?;
+        let mut ffn_spread = streams.spread(&self.ffn_connection, &h_mid)?;
+        let mut f = self
+            .ffn
+            .forward_quantized_local(&x, &x_codes, &x_scales, || {
+                streams.join_spread(&self.ffn_connection, &h_mid, &mut ffn_spread)
+            })?;
         drop((x, x_codes, x_scales));
-        match next_attn_norm {
-            Some(next_norm) => {
-                let (h_next, nx, nc, ns) =
-                    streams.write_and_read_norm_quant(&f, &h_mid, &ffn_spread, next_norm)?;
-                Ok((h_next, ffn_spread, Some((nx, nc, ns))))
+        match tail {
+            BlockTail::NextNormQuant {
+                norm: next_norm,
+                needs_bf16_x,
+            } => {
+                let swizzle = preswizzle_wq_kv(h_mid.len(), h_mid.width(), sm100);
+                let skip_x_out = sm100 && !needs_bf16_x;
+                let (h_next, nx, nc, ns) = streams.all_reduce_write_and_read_norm_quant_opts(
+                    &mut f,
+                    &h_mid,
+                    &ffn_spread,
+                    next_norm,
+                    self.ffn.reduces(),
+                    skip_x_out,
+                    swizzle,
+                )?;
+                Ok(BlockOut::Streams(h_next, ffn_spread, Some((nx, nc, ns))))
             }
-            None => Ok((streams.write(&f, &h_mid, &ffn_spread)?, ffn_spread, None)),
+            BlockTail::FinalNorm(final_norm) => {
+                let normalized = streams.all_reduce_write_and_read_norm(
+                    &mut f,
+                    &h_mid,
+                    &ffn_spread,
+                    final_norm,
+                    self.ffn.reduces(),
+                )?;
+                Ok(BlockOut::Normalized(normalized))
+            }
+            BlockTail::PostOnly => {
+                let h_next =
+                    streams.all_reduce_write(&mut f, &h_mid, &ffn_spread, self.ffn.reduces())?;
+                Ok(BlockOut::Streams(h_next, ffn_spread, None))
+            }
         }
     }
 }
@@ -178,17 +248,16 @@ impl Head {
         let rank_base = self.rank * shard_step;
         let valid_cols = shard_step.min(self.vocabulary.saturating_sub(rank_base));
 
-        let mut local_best = Tensor::temporary(&[count, 2], DType::I32);
-        call::<LocalArgmax>(LocalArgmaxArgs {
-            local_logits: &local_logits,
-            out_best: &mut local_best,
-            valid_cols,
-            rank_base,
-        })?;
-        drop(local_logits);
-
         let mut tokens = Tensor::temporary(&[count], DType::U32);
         if self.ranks == 1 {
+            let mut local_best = Tensor::temporary(&[count, 2], DType::I32);
+            call::<LocalArgmax>(LocalArgmaxArgs {
+                local_logits: &local_logits,
+                out_best: &mut local_best,
+                valid_cols,
+                rank_base,
+            })?;
+            drop(local_logits);
             call::<DsparkReduceArgmax>(DsparkReduceArgmaxArgs {
                 all_best: &local_best,
                 out_tok: &mut tokens,
@@ -196,14 +265,16 @@ impl Head {
                 vocab: self.vocabulary,
             })?;
         } else {
-            let mut all_best = Tensor::temporary(&[count, 2 * self.ranks], DType::I32);
-            collective::all_gather(Axis::Tensor, &local_best, &mut all_best)?;
-            call::<DsparkReduceArgmax>(DsparkReduceArgmaxArgs {
-                all_best: &all_best,
+            call::<AllReduceArgmax>(AllReduceArgmaxArgs {
+                axis: Axis::Tensor.code() as usize,
+                local_logits: &local_logits,
                 out_tok: &mut tokens,
+                valid_cols,
+                rank_base,
                 ranks: self.ranks,
                 vocab: self.vocabulary,
             })?;
+            drop(local_logits);
         }
         Ok(tokens)
     }
@@ -397,7 +468,7 @@ impl Model for DeepseekV41 {
         let (positions, offsets) = (batch.positions, batch.offsets);
         let embedded = self.embed.forward(ids)?;
         let (tables, slots, planes) = self.place(&embedded, &mut batch.contexts.rows)?;
-        let mut h = self.streams.expand(&embedded)?;
+        let mut h = Some(self.streams.expand(&embedded)?);
         drop(embedded);
 
         let mut step = Step {
@@ -412,6 +483,7 @@ impl Model for DeepseekV41 {
             hashes: None,
             selection: None,
             candidates: None,
+            dedup: None,
         };
         if let Some(hashing) = &self.hashing {
             step.hashes = Some(hashing.hash(ids, positions, offsets)?);
@@ -421,30 +493,55 @@ impl Model for DeepseekV41 {
         let mut captured: [Option<Tensor>; TARGET_LAYERS] = Default::default();
         let mut pre = None;
         let mut pre_input = None;
+        let mut final_normalized = None;
+        let last_layer = self.blocks.len().saturating_sub(1);
         for (layer_id, block) in self.blocks.iter().enumerate() {
-            let next_attn_norm = self
-                .blocks
-                .get(layer_id + 1)
-                .filter(|next_block| next_block.engram.is_none())
-                .map(|next_block| &next_block.attn_norm);
-            let (next, spread, next_input) =
-                block.forward(&h, pre, pre_input, next_attn_norm, &self.streams, &mut step)?;
+            let tail = if layer_id == last_layer {
+                BlockTail::FinalNorm(&self.norm)
+            } else if let Some(next_block) = self.blocks.get(layer_id + 1)
+                && next_block.engram.is_none()
+            {
+                BlockTail::NextNormQuant {
+                    norm: &next_block.attn_norm,
+                    needs_bf16_x: next_block.attn.needs_bf16_x(),
+                }
+            } else {
+                BlockTail::PostOnly
+            };
+            let cur_h = h
+                .take()
+                .ok_or_else(|| Error::new("missing block input streams"))?;
+            let out = block.forward(&cur_h, pre, pre_input, tail, &self.streams, &mut step)?;
             if let Some(dspark) = &self.dspark
                 && let Some(slot) = dspark.target_layers.slot(layer_id)
             {
-                captured[slot] = Some(h);
+                captured[slot] = Some(cur_h);
             }
-            h = next;
-            pre = Some(spread);
-            pre_input = next_input;
+            match out {
+                BlockOut::Streams(next, spread, next_input) => {
+                    h = Some(next);
+                    pre = Some(spread);
+                    pre_input = next_input;
+                }
+                BlockOut::Normalized(normed) => {
+                    pre = None;
+                    pre_input = None;
+                    final_normalized = Some(normed);
+                }
+            }
         }
         drop(pre_input);
         drop(step);
 
-        let x = self.streams.read(&h, pre.as_ref())?;
-        drop((h, pre));
-        let normalized = self.norm.forward(&x)?;
-        drop(x);
+        let normalized = match final_normalized {
+            Some(normed) => normed,
+            None => {
+                let cur_h = h.ok_or_else(|| Error::new("missing final streams"))?;
+                let x = self.streams.read(&cur_h, pre.as_ref())?;
+                drop((cur_h, pre));
+                self.norm.forward(&x)?
+            }
+        };
         let chosen = if sampling.shape().len() == 2 && sampling.width() == 0 {
             self.head.greedy_argmax(&normalized, logits_rows)?
         } else {

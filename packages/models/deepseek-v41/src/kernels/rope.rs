@@ -308,7 +308,6 @@ impl Kernel<RopeHeadsIndex> for RopeHeadsIndexKernel {
             return Ok(());
         }
         if is_sm100()?
-            && tokens >= 192
             && heads == 32
             && dim == 128
             && a.rotation.freq.len() == 32
@@ -440,6 +439,61 @@ impl Kernel<SplitQKvNorm> for SplitQKvNormKernel {
             return Ok(());
         }
         let (q_dim, kv_dim) = (a.qr_codes.width(), a.key_codes.width());
+        let swizzle_scales = a.qr_scales.shape().len() == 1;
+        if swizzle_scales {
+            let expected = tokens.next_multiple_of(128) * (q_dim / 32).next_multiple_of(4);
+            if a.qr_scales.len() != expected {
+                return Err(Error::new(format!(
+                    "split_q_kv_norm 1D qr_scales len {} != expected {expected}",
+                    a.qr_scales.len()
+                )));
+            }
+        }
+        if is_sm100()?
+            && q_dim == 1280
+            && kv_dim == 512
+            && a.rotation.freq.len() == 32
+            && a.q_kv.dtype() == DType::Bf16
+            && a.q_norm.dtype() == DType::Bf16
+            && a.kv_norm.dtype() == DType::Bf16
+            && a.positions.dtype() == DType::I32
+            && a.rotation.freq.dtype() == DType::F32
+            && a.qr_codes.dtype() == DType::Fp8
+            && a.qr_scales.dtype() == DType::U8
+            && a.key_codes.dtype() == DType::Fp8
+            && a.key_scales.dtype() == DType::U8
+        {
+            let (factor, low, high) = a.rotation.yarn.unwrap_or((1.0, 0.0, 1.0));
+            let module = compute::module(
+                HC_ROPE_QUANT_SM100,
+                &[
+                    ("kernel", Value::Text("split_q_kv_norm_sm100")),
+                    ("yarn", Value::Bool(a.rotation.yarn.is_some())),
+                    ("swizzle_scales", Value::Bool(swizzle_scales)),
+                ],
+            )?;
+            let mut args = vec![
+                Arg::Read(a.q_kv),
+                Arg::Read(a.q_norm),
+                Arg::Read(a.kv_norm),
+                Arg::Read(a.positions),
+                Arg::Read(a.rotation.freq),
+                Arg::Write(a.qr_codes),
+                Arg::Write(a.qr_scales),
+                Arg::Write(a.key_codes),
+                Arg::Write(a.key_scales),
+                Arg::from(a.eps),
+                Arg::from(factor),
+                Arg::from(low),
+                Arg::from(high),
+            ];
+            return compute::launch(&module, Grid::linear(tokens), &mut args);
+        }
+        if swizzle_scales {
+            return Err(Error::new(
+                "split_q_kv_norm 1D pre-swizzled qr_scales requires sm_100a (q_dim=1280, kv_dim=512)",
+            ));
+        }
         let mut params = vec![
             Param::Read("q_kv_ptr", a.q_kv),
             Param::Read("q_norm_ptr", a.q_norm),
@@ -571,6 +625,16 @@ impl Kernel<SplitQKvNormCommit> for SplitQKvNormCommitKernel {
         }
         let q_dim = a.qr_codes.width();
         let kv_dim = a.q_kv.width().saturating_sub(q_dim);
+        let swizzle_scales = a.qr_scales.shape().len() == 1;
+        if swizzle_scales {
+            let expected = tokens.next_multiple_of(128) * (q_dim / 32).next_multiple_of(4);
+            if a.qr_scales.len() != expected {
+                return Err(Error::new(format!(
+                    "split_q_kv_norm_commit 1D qr_scales len {} != expected {expected}",
+                    a.qr_scales.len()
+                )));
+            }
+        }
         if is_sm100()?
             && q_dim == 1280
             && kv_dim == 512
@@ -590,6 +654,7 @@ impl Kernel<SplitQKvNormCommit> for SplitQKvNormCommitKernel {
                     ("kernel", Value::Text("split_q_kv_norm_commit_sm100")),
                     ("yarn", Value::Bool(a.rotation.yarn.is_some())),
                     ("ratio", Value::from(a.ratio)),
+                    ("swizzle_scales", Value::Bool(swizzle_scales)),
                 ],
             )?;
             let mut args = vec![

@@ -66,6 +66,7 @@ macro_rules! operator {
 }
 
 pub mod attention;
+pub mod attn_overlap;
 pub mod dspark;
 pub mod engram;
 pub mod hyper;
@@ -74,8 +75,11 @@ pub mod kv;
 pub mod linear;
 pub mod moe;
 pub mod rope;
+pub mod router;
+pub mod shared;
 
 pub use attention::*;
+pub use attn_overlap::*;
 pub use dspark::*;
 pub use engram::*;
 pub use hyper::*;
@@ -84,6 +88,8 @@ pub use kv::*;
 pub use linear::*;
 pub use moe::*;
 pub use rope::*;
+pub use router::*;
+pub use shared::*;
 
 /// Self-authored Blackwell `sm_100a` CUDA C++ / `tcgen05` Sparse Attention cubins.
 pub(super) const ATTEND_SM100: Source = Source::Cuda {
@@ -103,7 +109,39 @@ pub(super) const HC_ROPE_QUANT_SM100: Source = Source::Cuda {
     module: "hc_rope_quant_sm100_build",
 };
 
+/// The hyper-connection spread beside the main stream: a native module that forks a per-stream
+/// auxiliary stream, runs the width-split mix and Sinkhorn weights there, and joins it where the
+/// next block reads the weights.
+pub(super) const HC_SPREAD_OVERLAP_SM100: Source = Source::Cuda {
+    files: &[
+        evoserve::kernel_file!("hc_spread_overlap_build.py", "hc_spread_overlap_build.py"),
+        evoserve::kernel_file!("hc_spread_overlap_sm100.cu", "hc_spread_overlap_sm100.cu"),
+        evoserve::kernel_file!("overlap_streams.cuh", "overlap_streams.cuh"),
+    ],
+    module: "hc_spread_overlap_build",
+};
+
+/// Zero-barrier 3-ring NVSwitch Multimem Lamport collectives (`AllReduce + hc_post + hc_reduce +
+/// rms_norm + MXFP8 quant`, standalone BF16 `AllReduce`, and distributed `ReduceArgmax`).
+pub(super) const HC_ALLREDUCE_LAMPORT_SM100: Source = Source::Cuda {
+    files: &[
+        evoserve::kernel_file!(
+            "hc_allreduce_lamport_build.py",
+            "hc_allreduce_lamport_build.py"
+        ),
+        evoserve::kernel_file!(
+            "hc_allreduce_lamport_sm100.cu",
+            "hc_allreduce_lamport_sm100.cu"
+        ),
+    ],
+    module: "hc_allreduce_lamport_build",
+};
+
+
 /// Multiprocessor count of the active device, queried from its runtime properties.
+///
+/// Used by launch geometry that fills the machine's slots rather than a fixed program count,
+/// and by kernels whose programs wait on a predecessor only as late as their inputs require.
 pub(super) fn device_sms() -> Result<usize> {
     Ok(usize::try_from(compute::properties()?.multiprocessors)
         .unwrap_or(1)
@@ -313,6 +351,9 @@ pub fn register() {
     kv::register();
     indexer::register();
     attention::register();
+    attn_overlap::register();
     engram::register();
     dspark::register();
+    router::register();
+    shared::register();
 }
