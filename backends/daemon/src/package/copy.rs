@@ -118,7 +118,11 @@ pub(crate) fn request(
 /// The leader holds no copy of the source, or no kernel source of a digest the request names.
 pub(crate) fn fill(copy: &mut proto::process::CopySource) -> anyhow::Result<()> {
     if !copy.digest.is_empty() {
-        copy.files = read(&copy.digest)?.into_iter().collect();
+        // The copy placed at the request's root package: the leader's tree of the digest holds
+        // every placement of the source it kept, and the node verifies the files as that one.
+        copy.files = read(&copy.digest, std::path::Path::new(&copy.directory))?
+            .into_iter()
+            .collect();
     }
     for (digest, bytes) in &mut copy.kernels {
         let kept = service::kernel_source(digest).context("naming a kernel source")?;
