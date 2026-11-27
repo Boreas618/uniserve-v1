@@ -44,6 +44,14 @@ written by an earlier request or never, and an FP16 cache of a BF16 model holds
 an infinity where such a value overflowed FP16: decode replaces a hidden lane's
 value by zero before the product (`0 · inf` is NaN), and prefill never loads a
 key past the last one its tile sees.
+
+A key whose table entry names no page is no key. The tables are read as i32,
+in which the entry that names none (`u32::MAX`, the device arena's `NO_PAGE`)
+is -1: a row whose stated keys run past the pages its table names (a padding
+row, which names none, under a warm-up's idle columns) has no element there to
+read, and its address would lie before the arena. Neither program dereferences
+such an entry: its keys and values are not loaded, and they score `-inf`, so a
+query that sees no named key writes zero.
 """
 
 import triton
@@ -188,6 +196,9 @@ def _paged_attention_decode_kernel(
 
     for index in range(0, pages):
         page = tl.load(page_table_ptr + row * max_pages + index).to(tl.int64)
+        # An entry that names no page reads -1: none of its lanes is a key.
+        named = page >= 0
+        page = tl.maximum(page, 0)
         key_offsets = (
             key_ptr
             + page * k_stride_pages
@@ -202,13 +213,13 @@ def _paged_attention_decode_kernel(
             + kv_head * v_stride_heads
             + dims[None, :] * v_stride_dim
         )
-        keys = tl.load(key_offsets)
-        values = tl.load(value_offsets)
+        keys = tl.load(key_offsets, mask=named, other=0.0)
+        values = tl.load(value_offsets, mask=named, other=0.0)
         if QUANTIZED:
             # One multiply per element, in f32, and the decoded value is never
             # written back.
-            key_scale = tl.load(key_scale_ptr + page)
-            value_scale = tl.load(value_scale_ptr + page)
+            key_scale = tl.load(key_scale_ptr + page, mask=named, other=0.0)
+            value_scale = tl.load(value_scale_ptr + page, mask=named, other=0.0)
             keys = keys.to(tl.float32) * key_scale
             values = values.to(tl.float32) * value_scale
         else:
@@ -220,21 +231,25 @@ def _paged_attention_decode_kernel(
         # attended to, and a masked score cannot win the maximum or the
         # normaliser. Their values are zeroed, so a stale non-finite value meets
         # a zero weight as zero rather than as NaN.
-        live = lanes < seq_len - index * PAGE
+        live = (lanes < seq_len - index * PAGE) & named
         scores = tl.where(live, scores, float("-inf"))
         values = tl.where(live[:, None], values, 0.0)
 
         page_max = tl.max(scores, axis=0)
         new_max = tl.maximum(running_max, page_max)
-        weights = tl.exp(scores - new_max)
-        correction = tl.exp(running_max - new_max)
+        # While no named key was seen the maximum stays `-inf`; shifting by
+        # zero keeps the weights `exp(-inf) = 0` rather than NaN.
+        shift = tl.where(new_max == float("-inf"), 0.0, new_max)
+        weights = tl.exp(scores - shift)
+        correction = tl.exp(running_max - shift)
         running_sum = running_sum * correction + tl.sum(weights, axis=0)
         accumulator = accumulator * correction + tl.sum(
             weights[:, None] * values, axis=0
         )
         running_max = new_max
 
-    result = accumulator / running_sum
+    # A row whose keys name no page has a zero normaliser: it writes zero.
+    result = accumulator / tl.where(running_sum > 0.0, running_sum, 1.0)
     if OUT_BF16:
         tl.store(out_offsets, result.to(tl.bfloat16))
     else:
@@ -343,23 +358,23 @@ def _attend(
         page = tl.load(table + keys // PAGE, mask=present, other=0).to(tl.int64)
     else:
         page = tl.load(table + keys // PAGE).to(tl.int64)
+    # A key whose entry names no page (-1) is none: neither loaded nor seen.
+    named = page >= 0
+    page = tl.maximum(page, 0)
+    loaded = present & named
     slot = keys % PAGE
     key_rows = page * k_stride_pages + slot * k_stride_tokens
     value_rows = page * v_stride_pages + slot * v_stride_tokens
-    if MASKED:
-        key = tl.load(
-            key_heads + key_rows[:, None] + dims[None, :],
-            mask=present[:, None],
-            other=0.0,
-        )
-        value = tl.load(
-            value_heads + value_rows[:, None] + dims[None, :],
-            mask=present[:, None],
-            other=0.0,
-        )
-    else:
-        key = tl.load(key_heads + key_rows[:, None] + dims[None, :])
-        value = tl.load(value_heads + value_rows[:, None] + dims[None, :])
+    key = tl.load(
+        key_heads + key_rows[:, None] + dims[None, :],
+        mask=loaded[:, None],
+        other=0.0,
+    )
+    value = tl.load(
+        value_heads + value_rows[:, None] + dims[None, :],
+        mask=loaded[:, None],
+        other=0.0,
+    )
 
     # The query times the key bytes, exactly product by product and summed in
     # f32: the decoded key is the byte times its page's scale, which multiplies
@@ -369,7 +384,7 @@ def _attend(
     else:
         scores = tl.dot(query, tl.trans(key.to(tl.bfloat16)))
     if QUANTIZED:
-        key_scale = tl.load(key_scale_ptr + page)
+        key_scale = tl.load(key_scale_ptr + page, mask=named, other=0.0)
         if TILE <= PAGE:
             scores = scores * (key_scale * softmax_scale)
         else:
@@ -380,6 +395,8 @@ def _attend(
         # A key after a pair's own key is in its future, and a key not loaded is
         # after every live pair's: both score `-inf` and weigh exactly zero.
         scores = tl.where(keys[None, :] <= own[:, None], scores, float("-inf"))
+    # A key of no page scores `-inf` for every pair.
+    scores = tl.where(loaded[None, :], scores, float("-inf"))
 
     new_max = tl.maximum(running_max, tl.max(scores, axis=1))
     # A pair that has seen no key yet keeps a `-inf` maximum; shifting by zero
@@ -393,7 +410,7 @@ def _attend(
     if QUANTIZED:
         # The value's page scale multiplies its weight, so the product reads the
         # value bytes.
-        value_scale = tl.load(value_scale_ptr + page)
+        value_scale = tl.load(value_scale_ptr + page, mask=named, other=0.0)
         if TILE <= PAGE:
             weights = weights * value_scale
         else:
@@ -448,21 +465,32 @@ def _attend_key(
     infinity reaches only the pairs that see it.
     """
     page = tl.load(table + key // PAGE).to(tl.int64)
+    # A key whose entry names no page (-1) is none: neither loaded nor seen.
+    named = page >= 0
+    page = tl.maximum(page, 0)
     slot = key % PAGE
     decoded_key = tl.load(
-        key_heads + page * k_stride_pages + slot * k_stride_tokens + dims
+        key_heads + page * k_stride_pages + slot * k_stride_tokens + dims,
+        mask=named,
+        other=0.0,
     )
     decoded_value = tl.load(
-        value_heads + page * v_stride_pages + slot * v_stride_tokens + dims
+        value_heads + page * v_stride_pages + slot * v_stride_tokens + dims,
+        mask=named,
+        other=0.0,
     )
     decoded_key = decoded_key.to(tl.float32)
     decoded_value = decoded_value.to(tl.float32)
     if QUANTIZED:
-        decoded_key = decoded_key * tl.load(key_scale_ptr + page)
-        decoded_value = decoded_value * tl.load(value_scale_ptr + page)
+        decoded_key = decoded_key * tl.load(
+            key_scale_ptr + page, mask=named, other=0.0
+        )
+        decoded_value = decoded_value * tl.load(
+            value_scale_ptr + page, mask=named, other=0.0
+        )
 
     scores = tl.sum(query * decoded_key[None, :], axis=1) * softmax_scale
-    visible = key <= own
+    visible = (key <= own) & named
     scores = tl.where(visible, scores, float("-inf"))
 
     new_max = tl.maximum(running_max, scores)

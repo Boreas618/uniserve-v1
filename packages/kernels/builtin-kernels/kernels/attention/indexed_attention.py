@@ -12,7 +12,9 @@ Position ``n`` of the token's request lies at row ``n % PAGE`` of page
 ``page_table[rows[t], n // PAGE]`` of the ``[pages, PAGE, KV_HEADS,
 HEAD_DIM]`` planes, views of the device arena whose pages lie ``page_stride``
 elements apart and whose rows of a page are contiguous; a negative entry
-names no position.
+names no position. A position whose table entry names no page (`u32::MAX`, the
+arena's `NO_PAGE`, which the i32 table reads as -1) is none either: it is
+neither loaded nor weighed.
 
 The scores, the softmax and the sum are FP32. Each probability is rounded
 into the values' element type before it multiplies its value, as the
@@ -57,6 +59,8 @@ def _scores(
     page = tl.load(
         page_table + row * max_pages + position // PAGE, mask=named, other=0
     ).to(tl.int64)
+    named = named & (page >= 0)
+    page = tl.maximum(page, 0)
     rows = (
         page * page_stride
         + ((position % PAGE) * KV_HEADS + kv_head).to(tl.int64) * HEAD_DIM
