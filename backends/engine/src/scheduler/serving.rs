@@ -354,9 +354,18 @@ impl Scheduler {
                 .copied()
                 .filter(|&index| self.shortfall(index, prompt, writes).is_none())
                 .collect();
-            // A prompt no serving group can ever hold is rejected before the machine admits it,
-            // so it is never scheduled and holds no owner; the requests behind it go on.
-            if !serving.is_empty() && holding.is_empty() {
+            // The serving groups whose arenas hold the prompt's pages at the size their regions
+            // are numbered to (`numbered_bytes`), as a promoted target's arena does once it grew
+            // into its predecessor's memory, though it holds its first segments alone now.
+            let numbered: Vec<usize> = serving
+                .iter()
+                .copied()
+                .filter(|&index| self.numbered_holds(index, prompt, writes))
+                .collect();
+            // A prompt no serving group can ever hold, even at the size its regions are numbered
+            // to, is rejected before the machine admits it, so it is never scheduled and holds no
+            // owner; the requests behind it go on.
+            if !serving.is_empty() && numbered.is_empty() {
                 self.waiting.pop_front();
                 self.cache.remove(&id);
                 if warm_up {
@@ -370,7 +379,11 @@ impl Scheduler {
                 }
                 continue;
             }
-            let home = holding
+            // A group that holds the prompt now or through its growth outstanding is its home;
+            // a prompt only the numbered size holds is admitted as before, and waits for the room
+            // or ends with the pool's refusal for size as the growth then stated decides.
+            let homes = if holding.is_empty() { numbered } else { holding };
+            let home = homes
                 .into_iter()
                 .filter(|&index| {
                     self.groups[index].held < self.slots(index) && self.hosts_images(index, id)
@@ -3840,6 +3853,18 @@ impl Scheduler {
         needs.into_iter().find_map(|(arena, need)| {
             let reach = self.reach(arena);
             (need > reach).then_some((arena, need, reach))
+        })
+    }
+
+    /// Whether group `index`'s arenas hold the pages of a `top`-position context of a request
+    /// that `writes` the cache or not at the size their regions are numbered to, or at what they
+    /// reach now when that is more ([`Scheduler::fits`]).
+    fn numbered_holds(&self, index: usize, top: usize, writes: bool) -> bool {
+        self.needs(index, top, writes).is_some_and(|needs| {
+            needs.into_iter().all(|(arena, need)| {
+                let numbered = self.numbered_bytes.get(&arena).copied().unwrap_or(0);
+                need <= self.reach(arena).max(numbered)
+            })
         })
     }
 

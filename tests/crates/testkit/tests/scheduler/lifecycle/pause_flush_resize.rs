@@ -120,8 +120,10 @@ fn a_flush_evicts_the_published_blocks_no_request_holds() {
 
 /// `Resize` asks the buffer pool for the arena's quota of `units` of its part bytes and is
 /// responded to at its `Resized`, with the units the arena takes; those units bound the pages
-/// placed from then on: with no growth outstanding, a prompt the smaller arena cannot hold is
-/// rejected, computing nothing, and the same prompt runs once the arena grew back
+/// placed from then on: with no growth outstanding, a prompt the smaller arena cannot hold but its
+/// numbering does is admitted, as a promoted target's arena at its first segments admits what it
+/// grows to hold, and ends with the pool's refusal for size, computing nothing; the same prompt
+/// runs once the arena grew back
 /// (SD §2.4 `Resize`).
 #[test]
 fn a_resize_is_replied_at_resized_and_bounds_the_pages_placed() {
@@ -145,11 +147,12 @@ fn a_resize_is_replied_at_resized_and_bounds_the_pages_placed() {
     });
     assert!(resized);
 
-    // Ten blocks of prompt, more than the eight units the arena holds.
+    // Ten blocks of prompt, more than the eight units the arena holds and fewer than its
+    // numbering spans: it is not rejected at admission.
     let refused = harness.submit(token(1, 40, 2));
     harness.settle(50);
     assert!(
-        harness.rejected_for_capacity(refused),
+        harness.finished_with(refused, FinishReason::Error),
         "{:?}",
         harness.events(refused)
     );

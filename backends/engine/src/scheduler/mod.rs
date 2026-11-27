@@ -297,6 +297,10 @@ pub struct Scheduler {
     region_numbers: Vec<u8>,
     /// The part bytes of each region, by number: what a region's units are stated in.
     part_bytes: HashMap<u32, u64>,
+    /// The bytes each region's numbering spans, by number (`limit - reserved` units of its part
+    /// bytes): the most its arena ever holds in this epoch, as a target's grows into the memory
+    /// its predecessor gives back. A prompt past it is one this epoch can never hold.
+    numbered_bytes: HashMap<u32, u64>,
     /// The bytes each arena with growth outstanding reaches through it, by number
     /// (`Message::Growing`): a target's arena after an epoch switch while the serving epoch's
     /// memory returns, an arena whose segments the engine creates. A context the arena does not
@@ -513,6 +517,18 @@ impl Scheduler {
             .enumerate()
             .map(|(index, region)| (number(index as u8), region.part_bytes))
             .collect();
+        let numbered_bytes = layout
+            .regions
+            .iter()
+            .enumerate()
+            .map(|(index, region)| {
+                let units = region.limit.saturating_sub(region.reserved);
+                (
+                    number(index as u8),
+                    u64::from(units).saturating_mul(region.part_bytes),
+                )
+            })
+            .collect();
         // The context classes whose blocks the session gives a host tier to copy to.
         let hosted: Vec<u8> = (0u8..)
             .zip(&layout.classes)
@@ -597,6 +613,7 @@ impl Scheduler {
             layout_regions: layout.regions.iter().map(|region| region.tier).collect(),
             region_numbers,
             part_bytes,
+            numbered_bytes,
             growth: HashMap::new(),
             resizing: Vec::new(),
             bounds: Vec::new(),
