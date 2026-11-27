@@ -1072,6 +1072,31 @@ impl Scheduler {
     pub(super) fn perform(&mut self) {
         let mut grows = Vec::new();
         while let Some(output) = self.serving.next() {
+            // An output that may follow a change of its request's table: the step's rows, its
+            // answers and its tokens change positions only, never which blocks are shared.
+            match &output {
+                Output::Admit(admit) => self.holding.get_mut().touch(RequestId(admit.request())),
+                Output::Map(map) => self.holding.get_mut().touch(RequestId(map.request())),
+                Output::Publish(publish) => {
+                    self.holding.get_mut().touch(RequestId(publish.request()));
+                }
+                Output::Release(release) => {
+                    self.holding.get_mut().touch(RequestId(release.request()));
+                }
+                // A request's end, a reclaim of a block no request holds, a host-tier copy and
+                // a listing change no running request's table.
+                Output::Next(_)
+                | Output::Grow(_)
+                | Output::Launch(_)
+                | Output::Emit(_)
+                | Output::Forget(_)
+                | Output::Reclaim(_)
+                | Output::Store(_)
+                | Output::Prefetch(_)
+                | Output::List(_)
+                | Output::Fault(_) => {}
+                _ => self.holding.get_mut().touch_all(),
+            }
             match output {
                 Output::Admit(admit) => {
                     let id = RequestId(admit.request());
@@ -4797,8 +4822,30 @@ impl Scheduler {
     }
 
     /// The requests of group `index` holding each shared block, by the block's digest: the
-    /// machine's tables of its running requests.
+    /// counts the scheduler keeps of the machine's tables of its running requests, reading again
+    /// those that may have changed ([`super::holding::Holding`]).
     fn holders(&self, index: usize) -> HashMap<[u8; 32], u32> {
+        self.with_holders(index, Clone::clone)
+    }
+
+    /// `read` of the counts [`Scheduler::holders`] returns, without copying them.
+    fn with_holders<T>(&self, index: usize, read: impl FnOnce(&HashMap<[u8; 32], u32>) -> T) -> T {
+        let mut holding = self.holding.borrow_mut();
+        holding.settle(&self.serving);
+        let empty = HashMap::new();
+        let counts = holding.counts(index).unwrap_or(&empty);
+        debug_assert_eq!(
+            *counts,
+            self.scanned_holders(index),
+            "the holders kept of group {index} differ from the machine's tables"
+        );
+        read(counts)
+    }
+
+    /// The requests of group `index` holding each shared block, counted from the machine's
+    /// tables of its running requests: what [`Scheduler::holders`] keeps, checked against it in
+    /// debug builds.
+    fn scanned_holders(&self, index: usize) -> HashMap<[u8; 32], u32> {
         let mut holders: HashMap<[u8; 32], u32> = HashMap::new();
         for request in self.serving.contexts().requests() {
             if request.group != index
@@ -5067,18 +5114,18 @@ impl Scheduler {
         let Some((class, positions, _)) = self.first_class() else {
             return 0;
         };
-        let holders = self.holders(index);
-        let unheld = self
-            .serving
-            .contexts()
-            .shared_blocks(index)
-            .into_iter()
-            .filter(|(digest, shared)| {
-                shared.id.is_some()
-                    && self.contexts.get(shared.ctx) == Some(&class)
-                    && !holders.contains_key(&digest.0)
-            })
-            .count();
+        let unheld = self.with_holders(index, |holders| {
+            self.serving
+                .contexts()
+                .shared_blocks(index)
+                .into_iter()
+                .filter(|(digest, shared)| {
+                    shared.id.is_some()
+                        && self.contexts.get(shared.ctx) == Some(&class)
+                        && !holders.contains_key(&digest.0)
+                })
+                .count()
+        });
         unheld.saturating_mul(positions as usize)
     }
 

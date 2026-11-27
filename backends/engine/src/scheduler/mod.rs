@@ -29,6 +29,7 @@ mod bounds;
 pub(crate) mod cost;
 mod entry;
 mod group;
+mod holding;
 mod images;
 mod media;
 mod package;
@@ -183,6 +184,9 @@ pub struct Scheduler {
     ledger: cost::Ledger,
     /// The execution cache: each request's immutable inputs, from its arrival to its `Forget`.
     cache: HashMap<RequestId, Entry>,
+    /// The running requests holding each shared block, per group, kept as the machine's
+    /// tables change ([`holding::Holding`]): read every step, through `&self`.
+    holding: std::cell::RefCell<holding::Holding>,
     /// The requests that arrived and wait for a slot, in arrival order.
     waiting: VecDeque<RequestId>,
     /// Requests of the daemon that took the id of a warm-up request still held, with their event
@@ -640,6 +644,7 @@ impl Scheduler {
             serving,
             ledger: cost::Ledger::default(),
             cache: HashMap::new(),
+            holding: std::cell::RefCell::default(),
             waiting: VecDeque::new(),
             behind_warm_up: Vec::new(),
             homes: HashMap::new(),
@@ -1652,6 +1657,29 @@ impl Scheduler {
 
     /// Gives `input` to the serving machine, its cost accounted.
     pub(super) fn take(&mut self, input: Input) {
+        // An input that may change a running request's table: one that names the request marks
+        // it, one that may change any table marks them all; the step's answers, placements and
+        // ends change positions only ([`holding::Holding`]).
+        match &input {
+            Input::Cancelled { request }
+            | Input::Preempt { request }
+            | Input::Resume { request }
+            | Input::Defer { request }
+            | Input::MoveGroup { request, .. }
+            | Input::Lend { request } => self.holding.get_mut().touch(RequestId(*request)),
+            Input::Arrived(_)
+            | Input::Tick { .. }
+            | Input::Nexted(_)
+            | Input::Grown(_)
+            | Input::Finished(_)
+            | Input::Learned(_)
+            | Input::Store { .. }
+            | Input::Demote { .. }
+            | Input::Stored(_)
+            | Input::Prefetch { .. }
+            | Input::Uncordon => {}
+            _ => self.holding.get_mut().touch_all(),
+        }
         let operation = match &input {
             Input::Arrived(_) => cost::Operation::Arrive,
             Input::Cancelled { .. } => cost::Operation::Cancel,
