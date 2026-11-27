@@ -50,6 +50,23 @@
 //! - [`BlockTables::apply`]: a `Release`, `Detach`, `Commit`, `Lend`, `Replicate`, `Moved` or
 //!   `Finish` on its way to the submission queue, before the worker stamps it.
 //!
+//! ## Moves carried out before the pool learns of their end
+//!
+//! The pool repoints its own record of a moved block only when it takes the move's `Moved`,
+//! which the worker reports after it carried the move out. A completion the pool wrote in
+//! between still names the page's old place: the pin of a shared block a resumed request maps,
+//! the copy of a store or a clone that reads it. Such a completion may reach the table after the
+//! worker repointed every entry, so the table keeps each moved page's new place until the pool
+//! states the old one free (`Freed`, which follows the `Moved`), and every page a completion
+//! names in that time is taken at its new place ([`BlockTables::current`]). An entry that kept
+//! the old place would name a page the pool frees and places again under other blocks while
+//! batches still read it.
+//!
+//! The translation is the table's because only the rank knows whether it carried a move out:
+//! until its batch copied the page, the old place holds the block's bytes and the new one holds
+//! nothing yet. A pool that named the new place as soon as it asked for the move would have the
+//! table enter pages before their bytes arrive.
+//!
 //! ## The obligations of the control plane each method serves
 //!
 //! | Method | Obligation |
@@ -62,7 +79,7 @@
 //! | [`BlockTables::queued_copies`], [`BlockTables::start_copy`] | 2 and 4: a copy is started once, by the batch that takes it, and only that copy writes its destination |
 //! | [`BlockTables::start_moves`], [`BlockTables::moved`] | A move's destination is entered only once its copy was issued, behind every batch that read the page before it |
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::RangeInclusive;
 
 use storage::runtime::{Completion, GroupId, Location, OwnerId, Page, Request, RequestId, Stamps};
@@ -165,6 +182,10 @@ pub struct BlockTables {
     queued: VecDeque<(BlockCopy, u64)>,
     /// The moves no batch has started, oldest first.
     moves: VecDeque<PageMove>,
+    /// By page `(arena, offset)`, the place a move the rank carried out took it to, until the
+    /// pool states the old place free: a completion the pool wrote before it took the move's
+    /// `Moved` still names the old place (module documentation).
+    carried: HashMap<(u32, u64), Page>,
     /// By the request that started the copies of a `Load` or a `Clone`: its owner, whether the
     /// `Finish` that reports the copies run was applied, and the entries the owner gets when that
     /// `Finish` is responded to.
@@ -281,6 +302,7 @@ impl BlockTables {
             changed: BTreeMap::new(),
             queued: VecDeque::new(),
             moves: VecDeque::new(),
+            carried: HashMap::new(),
             destinations: HashMap::new(),
         }
     }
@@ -426,12 +448,43 @@ impl BlockTables {
     }
 
     /// The move `moved` was carried out (`ok`) or not: when it was, every entry that names its
-    /// page names its new place from now on, and is a change; when it was not, every entry keeps
-    /// the page it names, whose bytes the move left as they were.
+    /// page names its new place from now on, and is a change, and so do the copies no batch has
+    /// started and every page a completion names until the pool states the old place free
+    /// ([`Self::current`]); when it was not, every entry keeps the page it names, whose bytes the
+    /// move left as they were.
     pub(crate) fn moved(&mut self, moved: &PageMove, ok: bool) {
         if !ok {
             return;
         }
+
+        // A page an earlier carried move took to this move's page lies at its destination now.
+        for to in self.carried.values_mut() {
+            if *to == moved.page {
+                *to = moved.to;
+            }
+        }
+        self.carried
+            .insert((moved.page.arena, moved.page.offset), moved.to);
+
+        // The copies queued for later batches, and the entries a load or a clone fills once its
+        // copies ran, read and write the page's new place.
+        let repoint = |page: &mut Page| {
+            if *page == moved.page {
+                *page = moved.to;
+            }
+        };
+        for (copy, _) in &mut self.queued {
+            for (source, target) in &mut copy.pages {
+                repoint(source);
+                repoint(target);
+            }
+        }
+        for (_, _, entries) in self.destinations.values_mut() {
+            for (_, _, pages, _) in entries {
+                pages.iter_mut().for_each(repoint);
+            }
+        }
+
         let Some(positions) = self.named.remove(&(moved.page.arena, moved.page.offset)) else {
             return;
         };
@@ -484,7 +537,11 @@ impl BlockTables {
         let Some(request) = request else {
             return match completion {
                 Completion::Move { id, page, to, .. } => self.queue_move(*id, *page, *to),
-                Completion::Freed { pages } => self.check_freed(pages),
+                Completion::Freed { pages } => {
+                    self.check_freed(pages)?;
+                    self.forget_carried(pages);
+                    Ok(())
+                }
                 other => Err(Error::Invalid(format!(
                     "request {}: {other:?} responds to a request, and none is given",
                     id.0
@@ -914,10 +971,20 @@ impl BlockTables {
         for page in block {
             check_page(page)?;
             if self.reaches(page) {
-                kept.push(*page);
+                kept.push(self.current(*page));
             }
         }
         Ok(kept)
+    }
+
+    /// Where `page`, as a completion names it, lies now: the place a move the rank carried out
+    /// took it to while the pool still named the old one, else the page itself (module
+    /// documentation, "Moves carried out before the pool learns of their end").
+    fn current(&self, page: Page) -> Page {
+        self.carried
+            .get(&(page.arena, page.offset))
+            .copied()
+            .unwrap_or(page)
     }
 
     fn check_group(&self, group: GroupId) -> Result<()> {
@@ -1009,6 +1076,19 @@ impl BlockTables {
             ))),
             None => Ok(()),
         }
+    }
+
+    /// Forgets the new places of the moved pages among `pages`, which the pool states free: no
+    /// completion names them as their blocks' any more, and the pool may place them again. A new
+    /// place the pool frees as well leaves with them.
+    fn forget_carried(&mut self, pages: &[Page]) {
+        if self.carried.is_empty() {
+            return;
+        }
+        let freed: HashSet<(u32, u64)> =
+            pages.iter().map(|page| (page.arena, page.offset)).collect();
+        self.carried
+            .retain(|from, to| !freed.contains(from) && !freed.contains(&(to.arena, to.offset)));
     }
 
     /// Queues the move `id` of `page` to `to`: a move to a tier, which no device copy reaches,
@@ -1105,6 +1185,9 @@ impl BlockTables {
     ) -> Result<()> {
         self.check_group(group)?;
         let (from, to) = split_units(from, to, keys).unwrap_or_default();
+        // A page a move the rank carried out took elsewhere is read and written at its new place.
+        let from: Vec<Page> = from.into_iter().map(|page| self.current(page)).collect();
+        let to: Vec<Page> = to.into_iter().map(|page| self.current(page)).collect();
         let (from, to) = (from.as_slice(), to.as_slice());
         if keys == 0
             || from.is_empty()

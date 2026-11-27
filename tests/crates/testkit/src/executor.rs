@@ -113,6 +113,10 @@ struct Tables {
     /// The moves the pool asked for that no batch has carried out yet, as a rank's tables hold
     /// them until the next batch it runs (`BlockTables::start_moves`).
     moves: Vec<(u64, Page, Location)>,
+    /// By page `(arena, offset)`, the new place a carried-out move took it to, until the pool
+    /// states the old place free: an entry that a completion the pool wrote before it took the
+    /// `Moved` gives names the new place, as a rank's tables enter it (`BlockTables::moved`).
+    carried: HashMap<(u32, u64), Page>,
 }
 
 struct State {
@@ -645,6 +649,12 @@ impl State {
                     .filter(|(_, entry)| entry.pages.iter().any(|page| pages.contains(page)))
                     .map(|(place, _)| *place)
                     .collect::<Vec<_>>();
+                // The old places freed, no completion names them as their blocks' any more.
+                tables.carried.retain(|from, to| {
+                    !pages
+                        .iter()
+                        .any(|page| (page.arena, page.offset) == *from || page == to)
+                });
                 for place in named {
                     self.violate(format!(
                         "group {} is told the pages of entry {place:?} are free while it names them",
@@ -791,6 +801,12 @@ impl Executor for FakeExecutor {
                         }
                     }
                 }
+                for carried in tables.carried.values_mut() {
+                    if *carried == page {
+                        *carried = to;
+                    }
+                }
+                tables.carried.insert((page.arena, page.offset), to);
             }
             moved.push(Request::Moved {
                 id,
@@ -886,6 +902,13 @@ impl Executor for FakeExecutor {
                         group.0
                     ));
                 }
+                let pages = pages
+                    .into_iter()
+                    .map(|page| {
+                        let place = (page.arena, page.offset);
+                        tables.carried.get(&place).copied().unwrap_or(page)
+                    })
+                    .collect();
                 let entry = Entry {
                     pages,
                     writable,

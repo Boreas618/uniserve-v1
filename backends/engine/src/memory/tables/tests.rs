@@ -288,6 +288,118 @@ fn a_move_repoints_every_entry_of_its_page_once_carried_out() {
     assert!(tables.map(u32::MAX, RequestId(0), None, &named).is_err());
 }
 
+/// The pool repoints a moved block only once it takes the move's `Moved`, so a pin and a store's
+/// copy it answered before then name the page's old place, and may reach the table after the
+/// worker carried the move out: their entry and their copy take the new place. The `Freed` of
+/// the old place that follows the `Moved` then frees a page no entry names, and once it is free
+/// a completion that names it again names a page the pool placed anew.
+#[test]
+fn a_completion_the_pool_wrote_before_a_carried_move_ended_names_the_new_place() {
+    let mut tables = tables();
+    attach(&mut tables, 1, 3);
+    attach(&mut tables, 2, 4);
+    let shared = kv_block(ARENA, 1 << 20);
+    let pin = |owner: u64| Request::Pin {
+        owner: OwnerId(owner),
+        class: KV,
+        at: 0,
+        keys: keys(1),
+    };
+    let pinned = Completion::Pinned {
+        blocks: vec![shared.clone()],
+        host: 0,
+    };
+    tables.map(3, RequestId(2), Some(&pin(1)), &pinned).unwrap();
+
+    // The worker carries the move of the block's first page out with its next batch.
+    let to = page(ARENA, 3 << 20, 4096);
+    let moved = Completion::Move {
+        id: 5,
+        page: shared[0],
+        to: Location::Page(to),
+        after: vec![],
+    };
+    tables.map(u32::MAX, RequestId(0), None, &moved).unwrap();
+    let moves = tables.start_moves(u64::MAX);
+    tables.moved(&moves[0], true);
+    assert_eq!(tables.pages(3, KV, 0), [to, shared[1]]);
+
+    // Owner 2's pin and a store, answered before the pool took the `Moved`, name the old place.
+    tables.map(4, RequestId(6), Some(&pin(2)), &pinned).unwrap();
+    assert_eq!(tables.pages(4, KV, 0), [to, shared[1]]);
+    let store = Request::Store {
+        group: GROUP,
+        keys: keys(1),
+        tier: storage::runtime::Medium::Host,
+    };
+    let stored = Completion::Copy {
+        group: GROUP,
+        keys: keys(1),
+        from: shared.clone(),
+        to: vec![page(HOST, 0, 8192)],
+        encodings: None,
+        parts: Vec::new(),
+    };
+    tables
+        .map(u32::MAX, RequestId(7), Some(&store), &stored)
+        .unwrap();
+    let copy = tables.start_copy().unwrap();
+    assert_eq!(copy.pages[0].0, to);
+    assert_eq!(copy.pages[1].0, shared[1]);
+
+    // The pool took the `Moved` and frees the old place, which no entry names.
+    let freed = Completion::Freed {
+        pages: vec![shared[0]],
+    };
+    tables.map(u32::MAX, RequestId(0), None, &freed).unwrap();
+    let named = Completion::Freed { pages: vec![to] };
+    assert!(tables.map(u32::MAX, RequestId(0), None, &named).is_err());
+
+    // Placed anew under another owner's block, the old place is named as it is.
+    attach(&mut tables, 3, 5);
+    place(&mut tables, (3, 5), vec![(KV, 0, shared.clone())]).unwrap();
+    assert_eq!(tables.pages(5, KV, 0), shared);
+}
+
+/// A copy queued before a move of the page it reads was carried out reads the page's new place
+/// when a later batch starts it.
+#[test]
+fn a_copy_queued_before_a_carried_move_reads_the_new_place() {
+    let mut tables = tables();
+    let block = kv_block(ARENA, 1 << 20);
+    let store = Request::Store {
+        group: GROUP,
+        keys: keys(1),
+        tier: storage::runtime::Medium::Host,
+    };
+    let stored = Completion::Copy {
+        group: GROUP,
+        keys: keys(1),
+        from: block.clone(),
+        to: vec![page(HOST, 0, 8192)],
+        encodings: None,
+        parts: Vec::new(),
+    };
+    tables
+        .map(u32::MAX, RequestId(7), Some(&store), &stored)
+        .unwrap();
+
+    let to = page(ARENA, 3 << 20, 4096);
+    let moved = Completion::Move {
+        id: 5,
+        page: block[1],
+        to: Location::Page(to),
+        after: vec![],
+    };
+    tables.map(u32::MAX, RequestId(0), None, &moved).unwrap();
+    let moves = tables.start_moves(u64::MAX);
+    tables.moved(&moves[0], true);
+
+    let copy = tables.start_copy().unwrap();
+    assert_eq!(copy.pages[0].0, block[0]);
+    assert_eq!(copy.pages[1].0, to);
+}
+
 /// Moves start in the order asked, as many as the copy budget admits together, a larger one
 /// alone; a move to a tier is one the rank cannot carry out.
 #[test]
