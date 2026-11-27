@@ -1189,6 +1189,11 @@ impl Harness {
     /// # Panics
     ///
     /// When `done` does not hold after `steps` steps.
+    /// Advances the time the scheduler reads its bounds on by `by`, beside the steps' own.
+    pub(crate) fn advance(&self, by: Duration) {
+        self.clock.advance(by);
+    }
+
     pub(crate) fn run_until(&mut self, steps: u64, mut done: impl FnMut(&mut Self) -> bool) -> u64 {
         for taken in 0..steps {
             if done(self) {

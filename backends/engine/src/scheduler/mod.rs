@@ -205,6 +205,9 @@ pub struct Scheduler {
     /// The machine's `Import` of each owner whose import the pool has not answered: P/D's
     /// borrower.
     importing: HashMap<OwnerId, evoserve_core::serving::Import>,
+    /// The bound of each import in `importing`, on the scheduler's clock: an import past it is
+    /// given up, and its request computes its prompt here ([`Scheduler::give_up_late_imports`]).
+    import_bounds: HashMap<OwnerId, Instant>,
     /// The transports the session's Storage Server crosses hosts by in a handoff, the first
     /// preferred, as it stated them when the session opened (`storage_config.handoff_transports`):
     /// an import reads the lent pages over the first.
@@ -645,6 +648,7 @@ impl Scheduler {
             next_owner: (rank << 48) + 1,
             lending: HashMap::new(),
             importing: HashMap::new(),
+            import_bounds: HashMap::new(),
             transports: opened.transports.clone(),
             session: opened.session,
             moving: HashMap::new(),
@@ -1006,6 +1010,12 @@ impl Scheduler {
         self.seen = self.pair.queue().signals();
         self.expire_bounds();
 
+        // The bounds of the copies under way are read on the scheduler's clock.
+        self.pair.set_bounds(
+            self.clock.now(),
+            self.config.prefetch_timeout_base,
+            self.config.prefetch_timeout_per_ki_token,
+        );
         loop {
             let response = match self.pair.next_completion(self.executor.as_ref()) {
                 Ok(Some(response)) => response,
@@ -1022,6 +1032,13 @@ impl Scheduler {
                 return false;
             }
         }
+
+        // A copy past its bound is given up through its group's workers: the request it holds
+        // computes those tokens, or migrates, as the copy's failed answer then decides.
+        if self.pair.give_up_late_copies() > 0 {
+            self.pair.flush(self.executor.as_ref());
+        }
+        self.give_up_late_imports();
 
         // The machine's time: a drain's deadline is stated on the same clock.
         self.take(Input::Tick {
@@ -1098,6 +1115,12 @@ impl Scheduler {
         // A row the pool withholds is set aside once the open answer waited a step for it.
         if let Some(due) = self.withheld_due() {
             deadline = deadline.min(due);
+        }
+        // A copy or an import past its bound is given up.
+        let imports = self.import_bounds.values().min().copied();
+        if let Some(due) = self.pair.copy_due().into_iter().chain(imports).min() {
+            let left = due.saturating_duration_since(self.clock.now());
+            deadline = deadline.min(Instant::now() + left);
         }
         deadline
     }
