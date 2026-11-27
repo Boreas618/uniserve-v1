@@ -28,9 +28,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <memory>
 #include <mutex>
-#include <unordered_map>
 #else
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -737,213 +735,6 @@ static_assert(offsetof(evoserve_expert_up_call, error) == 160,
               "evoserve_expert_up_call::error offset must match metadata.json");
 
 namespace {
-
-// Packs raw UE8M0 expert up/gate scales `[held, 2*inter, depth/32]` into contiguous 512-byte
-// 1D-TMA slabs `[held, 2*(inter/128) + has_half, depth/128, 512]` matching `tcgen05.cp.32x128b`.
-// Executed once per `(device, layer)` during eager warmup (`!capturing`) before graph capture.
-__global__ void __launch_bounds__(256) pack_up_scales_kernel(
-    const uint8_t* __restrict__ up_raw,
-    uint8_t* __restrict__ up_pack,
-    int64_t inter,
-    int64_t depth_s) {
-  __shared__ __align__(128) uint8_t s_buf[128 * 160];
-  const int tid = threadIdx.x;
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-  const int full_n = static_cast<int>(inter >> 7);
-  const int has_half = static_cast<int>((inter >> 6) & 1);
-  const int pack_tiles = 2 * full_n + has_half;
-  const int k_slabs = static_cast<int>(depth_s >> 2);
-  const int uks = static_cast<int>(depth_s);
-
-  const int tile_idx = static_cast<int>(blockIdx.x);
-  const int e = tile_idx / pack_tiles;
-  const int p = tile_idx - e * pack_tiles;
-
-  const uint8_t* e_src = up_raw + static_cast<int64_t>(e) * (2 * inter) * depth_s;
-  uint8_t* dst =
-      up_pack + (static_cast<int64_t>(e) * pack_tiles + p) * static_cast<int64_t>(k_slabs) * 512;
-
-  const bool is_half = (has_half != 0) && (p == 2 * full_n);
-  if (!is_half) {
-    const int r0 = (p < full_n) ? (p * 128) : (static_cast<int>(inter) + (p - full_n) * 128);
-    const uint8_t* src = e_src + static_cast<int64_t>(r0) * depth_s;
-    for (int k0 = 0; k0 < uks; k0 += 160) {
-      const int kc = (uks - k0 < 160) ? (uks - k0) : 160;
-      const int total_b = 128 * kc;
-      if (k0 == 0 && kc == uks && ((total_b & 15) == 0) &&
-          ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u)) {
-        for (int i = tid * 16; i < total_b; i += 256 * 16) {
-          *reinterpret_cast<uint4*>(s_buf + i) = __ldg(reinterpret_cast<const uint4*>(src + i));
-        }
-      } else {
-        for (int idx = tid * 4; idx < total_b; idx += 256 * 4) {
-          const int r = idx / kc;
-          const int c = idx - r * kc;
-          *reinterpret_cast<uint32_t*>(s_buf + idx) = __ldg(reinterpret_cast<const uint32_t*>(
-              src + static_cast<int64_t>(r) * uks + k0 + c));
-        }
-      }
-      __syncthreads();
-      const int slabs_c = kc >> 2;
-      const int ks_base = k0 >> 2;
-      for (int ks = warp; ks < slabs_c; ks += 8) {
-        uint4 v;
-        v.x = *reinterpret_cast<const uint32_t*>(s_buf + (0 + lane) * kc + ks * 4);
-        v.y = *reinterpret_cast<const uint32_t*>(s_buf + (32 + lane) * kc + ks * 4);
-        v.z = *reinterpret_cast<const uint32_t*>(s_buf + (64 + lane) * kc + ks * 4);
-        v.w = *reinterpret_cast<const uint32_t*>(s_buf + (96 + lane) * kc + ks * 4);
-        reinterpret_cast<uint4*>(dst + static_cast<int64_t>(ks_base + ks) * 512)[lane] = v;
-      }
-      __syncthreads();
-    }
-  } else {
-    const uint8_t* sg = e_src + static_cast<int64_t>(full_n * 128) * depth_s;
-    const uint8_t* su = e_src + static_cast<int64_t>(inter + full_n * 128) * depth_s;
-    for (int k0 = 0; k0 < uks; k0 += 160) {
-      const int kc = (uks - k0 < 160) ? (uks - k0) : 160;
-      const int half_b = 64 * kc;
-      if (k0 == 0 && kc == uks && ((half_b & 15) == 0) &&
-          ((reinterpret_cast<uintptr_t>(sg) & 15u) == 0u) &&
-          ((reinterpret_cast<uintptr_t>(su) & 15u) == 0u)) {
-        for (int i = tid * 16; i < half_b; i += 256 * 16) {
-          *reinterpret_cast<uint4*>(s_buf + i) = __ldg(reinterpret_cast<const uint4*>(sg + i));
-          *reinterpret_cast<uint4*>(s_buf + half_b + i) =
-              __ldg(reinterpret_cast<const uint4*>(su + i));
-        }
-      } else {
-        for (int idx = tid * 4; idx < half_b; idx += 256 * 4) {
-          const int r = idx / kc;
-          const int c = idx - r * kc;
-          *reinterpret_cast<uint32_t*>(s_buf + idx) = __ldg(reinterpret_cast<const uint32_t*>(
-              sg + static_cast<int64_t>(r) * uks + k0 + c));
-          *reinterpret_cast<uint32_t*>(s_buf + half_b + idx) =
-              __ldg(reinterpret_cast<const uint32_t*>(
-                  su + static_cast<int64_t>(r) * uks + k0 + c));
-        }
-      }
-      __syncthreads();
-      const int slabs_c = kc >> 2;
-      const int ks_base = k0 >> 2;
-      for (int ks = warp; ks < slabs_c; ks += 8) {
-        uint4 v;
-        v.x = *reinterpret_cast<const uint32_t*>(s_buf + (0 + lane) * kc + ks * 4);
-        v.y = *reinterpret_cast<const uint32_t*>(s_buf + (32 + lane) * kc + ks * 4);
-        v.z = *reinterpret_cast<const uint32_t*>(s_buf + half_b + (0 + lane) * kc + ks * 4);
-        v.w = *reinterpret_cast<const uint32_t*>(s_buf + half_b + (32 + lane) * kc + ks * 4);
-        reinterpret_cast<uint4*>(dst + static_cast<int64_t>(ks_base + ks) * 512)[lane] = v;
-      }
-      __syncthreads();
-    }
-  }
-}
-
-struct UpScaleKey {
-  const void* ws_raw;
-  int64_t held;
-  int64_t inter;
-  int64_t depth;
-
-  bool operator==(const UpScaleKey& o) const {
-    return ws_raw == o.ws_raw && held == o.held && inter == o.inter && depth == o.depth;
-  }
-};
-
-struct UpScaleKeyHash {
-  size_t operator()(const UpScaleKey& k) const {
-    size_t h = reinterpret_cast<uintptr_t>(k.ws_raw);
-    const int64_t vals[] = {k.held, k.inter, k.depth};
-    for (int64_t v : vals) {
-      h ^= static_cast<size_t>(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-    }
-    return h;
-  }
-};
-
-struct CachedUpScale {
-  int device = -1;
-  void* ptr = nullptr;
-
-  ~CachedUpScale() {
-    if (ptr != nullptr) {
-      int prev = -1;
-      const bool switched =
-          (device >= 0 && cudaGetDevice(&prev) == cudaSuccess && prev != device);
-      if (switched) {
-        (void)cudaSetDevice(device);
-      }
-      (void)cudaFree(ptr);
-      if (switched) {
-        (void)cudaSetDevice(prev);
-      }
-    }
-  }
-};
-
-// Per-device cache of 1D-TMA pre-packed `ExpertUp` weight scales (`0` new `Weights` opens,
-// automatically reclaimed via `~CachedUpScale` when EvoServe unloads a superseded generation `.so`
-// via `dlclose`). Never allocates during CUDA graph capture and preserves `>= 2 GiB` unmanaged HBM
-// headroom for graph captures and double-buffered hot updates, falling back cleanly to raw scales.
-class DeviceUpScaleCache {
- public:
-  const uint8_t* get_or_build(
-      int device,
-      const void* ws_raw,
-      int64_t held,
-      int64_t inter,
-      int64_t depth,
-      cudaStream_t stream) {
-    const UpScaleKey key{ws_raw, held, inter, depth};
-    std::lock_guard<std::mutex> guard(mu_);
-    auto it = entries_.find(key);
-    if (it != entries_.end()) {
-      return static_cast<const uint8_t*>(it->second->ptr);
-    }
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
-      return nullptr;
-    }
-    const int64_t full_n = inter >> 7;
-    const int64_t has_half = (inter >> 6) & 1;
-    const int64_t pack_tiles = 2 * full_n + has_half;
-    const int64_t k_slabs = depth >> 7;
-    const size_t bytes =
-        static_cast<size_t>(held) * static_cast<size_t>(pack_tiles) *
-        static_cast<size_t>(k_slabs) * 512u;
-    size_t free_b = 0;
-    size_t total_b = 0;
-    constexpr size_t kMinFreeHeadroom = 2ULL << 30;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < bytes + kMinFreeHeadroom) {
-      return nullptr;
-    }
-    auto entry = std::make_unique<CachedUpScale>();
-    entry->device = device;
-    if (cudaMalloc(&entry->ptr, bytes) != cudaSuccess) {
-      return nullptr;
-    }
-    const unsigned grid = static_cast<unsigned>(held * pack_tiles);
-    pack_up_scales_kernel<<<grid, 256, 0, stream>>>(
-        static_cast<const uint8_t*>(ws_raw),
-        static_cast<uint8_t*>(entry->ptr),
-        inter,
-        depth >> 5);
-    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) {
-      return nullptr;
-    }
-    const uint8_t* out = static_cast<const uint8_t*>(entry->ptr);
-    entries_.emplace(key, std::move(entry));
-    return out;
-  }
-
- private:
-  std::mutex mu_;
-  std::unordered_map<UpScaleKey, std::unique_ptr<CachedUpScale>, UpScaleKeyHash> entries_;
-};
-
-DeviceUpScaleCache& up_scale_cache(int device) {
-  static DeviceUpScaleCache caches[kMaxDevices];
-  return caches[device];
-}
 
 int up_device_sms(int device) {
   static std::atomic<int> cached_sms[kMaxDevices];
@@ -2674,14 +2465,14 @@ extern "C" int32_t evoserve_launch(evoserve_expert_up_call* call, void* raw_stre
     }
   }
 
-  const uint8_t* ws_pack = up_scale_cache(device).get_or_build(
-      device, call->ws_raw_ptr, call->held, call->inter, call->depth, stream);
-  const bool packed = (ws_pack != nullptr);
-  const uint8_t* ws_ptr = packed ? ws_pack : static_cast<const uint8_t*>(call->ws_raw_ptr);
+  // The raw UE8M0 up/gate scales `[held, 2*inter, depth/32]` of the checkpoint, read in place:
+  // the module keeps no device memory of its own (a 1D-TMA pre-packed copy would be a layout of
+  // the weights the loader produces).
+  const uint8_t* ws_ptr = static_cast<const uint8_t*>(call->ws_raw_ptr);
   const int sms = up_device_sms(device);
   const int64_t raw_cap_16 = static_cast<int64_t>(2 * sms);
   const unsigned gemm_grid_16 = static_cast<unsigned>(
-      packed ? call->grid_blocks : ((call->grid_blocks < raw_cap_16) ? call->grid_blocks : raw_cap_16));
+      (call->grid_blocks < raw_cap_16) ? call->grid_blocks : raw_cap_16);
 
   const float limit = bits_to_f32(call->limit_bits);
   cudaError_t err = cudaSuccess;
@@ -2689,62 +2480,32 @@ extern "C" int32_t evoserve_launch(evoserve_expert_up_call* call, void* raw_stre
     if (call->block_m != 16) {
       return fail_up(call, "expert_up_native: direct mode requires block_m == 16");
     }
-    if (packed) {
-      constexpr size_t kSmem = expert_up_smem_bytes<2, 16>();
-      auto k_dir = expert_up_direct_kernel<EVOSERVE_TOP, 16, 2, 3, 1, true>;
-      err = ensure_smem(state, 6, k_dir, kSmem);
-      if (err == cudaSuccess) {
-        err = launch_pdl(
-            k_dir,
-            dim3(gemm_grid_16, 1, 1),
-            224,
-            kSmem,
-            stream,
-            w128_tmap,
-            w64_tmap,
-            static_cast<const uint8_t*>(call->codes_ptr),
-            static_cast<const uint8_t*>(call->scales_ptr),
-            static_cast<const int32_t*>(call->aligned_ptr),
-            static_cast<const int32_t*>(call->routes_ptr),
-            ws_ptr,
-            static_cast<uint8_t*>(call->h_codes_ptr),
-            static_cast<uint8_t*>(call->h_scales_ptr),
-            static_cast<float*>(nullptr),
-            call->inter,
-            call->depth,
-            limit,
-            call->held,
-            call->capacity,
-            call->num_tiles);
-      }
-    } else {
-      constexpr size_t kSmem = expert_up_smem_bytes<3, 16>();
-      auto k_dir = expert_up_direct_kernel<EVOSERVE_TOP, 16, 3, 2, 1, false>;
-      err = ensure_smem(state, 0, k_dir, kSmem);
-      if (err == cudaSuccess) {
-        err = launch_pdl(
-            k_dir,
-            dim3(gemm_grid_16, 1, 1),
-            224,
-            kSmem,
-            stream,
-            w128_tmap,
-            w64_tmap,
-            static_cast<const uint8_t*>(call->codes_ptr),
-            static_cast<const uint8_t*>(call->scales_ptr),
-            static_cast<const int32_t*>(call->aligned_ptr),
-            static_cast<const int32_t*>(call->routes_ptr),
-            ws_ptr,
-            static_cast<uint8_t*>(call->h_codes_ptr),
-            static_cast<uint8_t*>(call->h_scales_ptr),
-            static_cast<float*>(nullptr),
-            call->inter,
-            call->depth,
-            limit,
-            call->held,
-            call->capacity,
-            call->num_tiles);
-      }
+    constexpr size_t kSmem = expert_up_smem_bytes<3, 16>();
+    auto k_dir = expert_up_direct_kernel<EVOSERVE_TOP, 16, 3, 2, 1, false>;
+    err = ensure_smem(state, 0, k_dir, kSmem);
+    if (err == cudaSuccess) {
+      err = launch_pdl(
+          k_dir,
+          dim3(gemm_grid_16, 1, 1),
+          224,
+          kSmem,
+          stream,
+          w128_tmap,
+          w64_tmap,
+          static_cast<const uint8_t*>(call->codes_ptr),
+          static_cast<const uint8_t*>(call->scales_ptr),
+          static_cast<const int32_t*>(call->aligned_ptr),
+          static_cast<const int32_t*>(call->routes_ptr),
+          ws_ptr,
+          static_cast<uint8_t*>(call->h_codes_ptr),
+          static_cast<uint8_t*>(call->h_scales_ptr),
+          static_cast<float*>(nullptr),
+          call->inter,
+          call->depth,
+          limit,
+          call->held,
+          call->capacity,
+          call->num_tiles);
     }
   } else if (call->mode == 1) {
     if (call->block_m != 16 || call->scratch0_ptr == nullptr) {
@@ -2756,40 +2517,21 @@ extern "C" int32_t evoserve_launch(evoserve_expert_up_call* call, void* raw_stre
     const int64_t red_cap = static_cast<int64_t>(6 * sms);
     const unsigned red_grid = static_cast<unsigned>(
         (call->capacity < red_cap) ? call->capacity : red_cap);
-    if (packed) {
-      switch (call->split_k) {
-        case 2:
-          err = launch_direct_sk_pair<2, 3, 2, true>(
-              state, 7, call, w128_tmap, w64_tmap, ws_ptr, gemm_grid_16, red_grid, limit, stream);
-          break;
-        case 4:
-          err = launch_direct_sk_pair<2, 3, 4, true>(
-              state, 8, call, w128_tmap, w64_tmap, ws_ptr, gemm_grid_16, red_grid, limit, stream);
-          break;
-        case 8:
-          err = launch_direct_sk_pair<2, 3, 8, true>(
-              state, 9, call, w128_tmap, w64_tmap, ws_ptr, gemm_grid_16, red_grid, limit, stream);
-          break;
-        default:
-          return fail_up(call, "expert_up_native: unsupported split_k (expected 2, 4, or 8)");
-      }
-    } else {
-      switch (call->split_k) {
-        case 2:
-          err = launch_direct_sk_pair<3, 2, 2, false>(
-              state, 1, call, w128_tmap, w64_tmap, ws_ptr, gemm_grid_16, red_grid, limit, stream);
-          break;
-        case 4:
-          err = launch_direct_sk_pair<3, 2, 4, false>(
-              state, 2, call, w128_tmap, w64_tmap, ws_ptr, gemm_grid_16, red_grid, limit, stream);
-          break;
-        case 8:
-          err = launch_direct_sk_pair<3, 2, 8, false>(
-              state, 3, call, w128_tmap, w64_tmap, ws_ptr, gemm_grid_16, red_grid, limit, stream);
-          break;
-        default:
-          return fail_up(call, "expert_up_native: unsupported split_k (expected 2, 4, or 8)");
-      }
+    switch (call->split_k) {
+      case 2:
+        err = launch_direct_sk_pair<3, 2, 2, false>(
+            state, 1, call, w128_tmap, w64_tmap, ws_ptr, gemm_grid_16, red_grid, limit, stream);
+        break;
+      case 4:
+        err = launch_direct_sk_pair<3, 2, 4, false>(
+            state, 2, call, w128_tmap, w64_tmap, ws_ptr, gemm_grid_16, red_grid, limit, stream);
+        break;
+      case 8:
+        err = launch_direct_sk_pair<3, 2, 8, false>(
+            state, 3, call, w128_tmap, w64_tmap, ws_ptr, gemm_grid_16, red_grid, limit, stream);
+        break;
+      default:
+        return fail_up(call, "expert_up_native: unsupported split_k (expected 2, 4, or 8)");
     }
   } else if (call->mode == 2) {
     if (call->scratch0_ptr == nullptr || call->scratch1_ptr == nullptr) {
@@ -2813,22 +2555,12 @@ extern "C" int32_t evoserve_launch(evoserve_expert_up_call* call, void* raw_stre
       return fail_up(call, "expert_up_native: cuTensorMapEncodeTiled failed for g_codes");
     }
     if (call->block_m == 16) {
-      if (packed) {
-        err = launch_gather_up_pair<16, 2, 3, true>(
-            state, 10, call, w128_tmap, w64_tmap, a_tmap, ws_ptr, gemm_grid_16, limit, stream);
-      } else {
-        err = launch_gather_up_pair<16, 3, 2, false>(
-            state, 4, call, w128_tmap, w64_tmap, a_tmap, ws_ptr, gemm_grid_16, limit, stream);
-      }
+      err = launch_gather_up_pair<16, 3, 2, false>(
+          state, 4, call, w128_tmap, w64_tmap, a_tmap, ws_ptr, gemm_grid_16, limit, stream);
     } else {
       const unsigned up_grid_32 = static_cast<unsigned>(call->grid_blocks);
-      if (packed) {
-        err = launch_gather_up_pair<32, 4, 1, true>(
-            state, 11, call, w128_tmap, w64_tmap, a_tmap, ws_ptr, up_grid_32, limit, stream);
-      } else {
-        err = launch_gather_up_pair<32, 4, 1, false>(
-            state, 5, call, w128_tmap, w64_tmap, a_tmap, ws_ptr, up_grid_32, limit, stream);
-      }
+      err = launch_gather_up_pair<32, 4, 1, false>(
+          state, 5, call, w128_tmap, w64_tmap, a_tmap, ws_ptr, up_grid_32, limit, stream);
     }
   } else {
     return fail_up(call, "expert_up_native: mode must be 0, 1, or 2");
