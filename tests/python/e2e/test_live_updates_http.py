@@ -2023,6 +2023,13 @@ def test_step_options_change_with_no_new_process(deployments: Deployments):
 #: The drafts a verification of the speculating deployment carries at most.
 SPECULATED_DRAFTS = 3
 
+#: The responses of each prompt the speculation case serves before its first
+#: update, which every later response of the prompt holds to: enough that a
+#: token a flat position ranks in a quarter of the serving's responses (the
+#: lighthouse prompt's ' John', on main and engine-half alike) is ranked by
+#: one of them all but surely (0.75 ** 24 < 0.1%).
+REFERENCE_RESPONSES = 24
+
 #: The relative logit difference past which the sandbox refuses a generation
 #: whatever its distributions: the documented default of
 #: ``worker_config.shadow.logit_ceiling``, which a kernel generation case's
@@ -2127,6 +2134,28 @@ class _Loop:
                 self.responses[prompt].append(chat.ranked_tokens(response))
                 self.completed += 1
                 self._progress.notify_all()
+
+    def served_each(self, count: int) -> None:
+        """Wait until the loop kept `count` responses of every prompt, or one
+        request failed.
+        """  # noqa: D205
+        with self._progress:
+            self._progress.wait_for(
+                lambda: (
+                    bool(self.failures)
+                    or all(
+                        len(kept) >= count for kept in self.responses.values()
+                    )
+                )
+            )
+
+    def counts(self) -> dict[str, int]:
+        """How many responses of each prompt the loop has kept so far."""
+        with self._progress:
+            return {
+                prompt: len(responses)
+                for prompt, responses in self.responses.items()
+            }
 
     def stop(self) -> None:
         """End the loop once every request in flight responded."""
@@ -2336,8 +2365,26 @@ def test_speculation_turns_on_and_off_in_place_under_requests(
     beside the serving shape and handed each slot's next token at the switch.
     It commits, and the package then states no drafts again, a generation
     that commits as well and releases those pages. No request fails,
-    requests keep completing after each commit, and every response of a
-    prompt holds to its first by vLLM's near-tie rule.
+    requests keep completing after each commit, and a switch changes no
+    response beyond the serving's own batch variance: every response kept
+    after the first update began holds, by vLLM's near-tie rule with its top
+    5 tokens, to some response of its prompt served before the update
+    (:data:`REFERENCE_RESPONSES` of each, :func:`chat.assert_close_to_any`).
+    Where it first differs from all of them, some such response with the
+    same prefix ranks its token among its 5, and it ranks that response's
+    token among its own.
+
+    The reference is that set rather than the prompt's first response because
+    greedy responses of one prompt differ with the batch they are served in,
+    without any update, on main and engine-half alike: over 100 s of this
+    closed loop at 0 drafts with no update, 14.6% (main) and 13.9%
+    (engine-half) of the responses differ from their prompt's first, and
+    over the positions they share the 5 ranked tokens' log probabilities
+    move by up to 2.0 and 2.1 nats (the 99th percentile 1.375 on both; the
+    chosen token's by at most 0.40). At a flat position (the lighthouse
+    prompt's token 27, six names within 0.8 nats) a token's membership in
+    the top 5 changes from response to response, so a single response
+    cannot stand for the serving's variance there.
     """  # noqa: D205
     name = "qwen36-live-drafts"
     serving = {
@@ -2353,8 +2400,12 @@ def test_speculation_turns_on_and_off_in_place_under_requests(
     ) as server:
         assert server.package is not None
         loop = _Loop(server.base_url, name, GENERATION_PROMPTS)
+        # Each prompt's responses served before the first update: the
+        # serving's own batch variance, which every later response holds to.
+        references: dict[str, int] = {}
         try:
-            loop.served(len(GENERATION_PROMPTS))
+            loop.served_each(REFERENCE_RESPONSES)
+            references = loop.counts()
             for drafts in (SPECULATED_DRAFTS, 0):
                 current = admin.current(server).config
                 packages.write(
@@ -2378,7 +2429,8 @@ def test_speculation_turns_on_and_off_in_place_under_requests(
 
     assert not loop.failures, loop.failures
     for prompt, responses in loop.responses.items():
-        for index, response in enumerate(responses[1:], start=1):
-            chat.assert_logprobs_close(
-                responses[0], response, f"{prompt!r} {index}"
+        served = references[prompt]
+        for index, response in enumerate(responses[served:], start=served):
+            chat.assert_close_to_any(
+                responses[:served], response, f"{prompt!r} {index}"
             )
