@@ -61,3 +61,8 @@ manual_checked_ops = "allow"
 manual_swap = "allow"
 single_match = "allow"
 collapsible_match = "allow"
+
+# The arena ledger's per-input CPU cost on a full arena (`cargo bench -p evoserve-core --bench ledger`).
+[[bench]]
+name = "ledger"
+harness = false
