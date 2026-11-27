@@ -468,9 +468,9 @@ impl Attention {
 
     /// Attention over pre-quantized `(x_codes, x_scales)` alongside BF16 `x`, returning this TP
     /// rank's pre-allreduce BF16 output so the caller can fuse `AllReduce` into hyper-connection
-    /// post+reduce+norm+quant. Invokes `before_out` right before `wo_b` (after `wo_a`) so an
-    /// overlapped spread stream joins before `wo_b` without breaking the `wo_b` -> Lamport PDL
-    /// dependency edge.
+    /// post+reduce+norm+quant. Invokes `before_out` right before `wo_b` (after `wo_a`) so a
+    /// spread started beside the forward is waited for before `wo_b` without breaking the
+    /// `wo_b` -> Lamport PDL dependency edge.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_quantized_local<F>(
         &self,
@@ -565,8 +565,9 @@ impl Attention {
         let mut query = if let (Some(indexer), Some(source)) = (&self.indexer, self.source) {
             // On indexer layers, hand `compressor` + `projections` and the `Attention::wq_b`
             // closure into `Indexer::select` so non-TMEM `Compress` + `weights_proj` overlap
-            // `SliceSwizzledScales + indexer.wq_b + RopeHeadsIndex` on `attn_aux`, and non-TMEM
-            // `SelectTopk*` overlaps main-stream `Attention::wq_b` (0 concurrent TMEM).
+            // `SliceSwizzledScales + indexer.wq_b + RopeHeadsIndex`, started beside the forward,
+            // and non-TMEM `SelectTopk*` overlaps the forward's `Attention::wq_b` (0 concurrent
+            // TMEM).
             let comp_proj = compressor
                 .as_ref()
                 .zip(projections.as_ref())
@@ -1108,8 +1109,8 @@ impl Indexer {
         };
 
         // Fast single-chunk block-max path (100% of decode/verify BS=1..64 at 128K): overlap
-        // non-TMEM `SelectTopkFullBlkmax` on `attn_aux` with main-stream `Attention::wq_b`, and on
-        // sharded layer 20 overlap non-TMEM `SelectCandidateBlocksBlkmax` with
+        // non-TMEM `SelectTopkFullBlkmax`, started beside the forward, with `Attention::wq_b`, and
+        // on sharded layer 20 overlap non-TMEM `SelectCandidateBlocksBlkmax` with
         // `lamport_all_gather_i32`.
         if use_blkmax
             && shard_len > 0

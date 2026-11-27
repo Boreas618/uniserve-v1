@@ -552,8 +552,8 @@ impl Experts {
             router.map(Started::wait).transpose()?;
             drop(logits);
             shared_ready = Some((sh_codes, sh_scales));
-            if let Some(join_spread) = before_combine.take() {
-                join_spread()?;
+            if let Some(wait_spread) = before_combine.take() {
+                wait_spread()?;
             }
         } else if let (true, Some((su_w, su_s, _, _))) = (overlap_route_align, shared_fused) {
             // BS=32/64 hybrid (`65 <= tokens <= 256`, when the started shared expert is not
@@ -615,9 +615,9 @@ impl Experts {
             drop(logits);
             shared_ready = Some((sh_codes, sh_scales));
             if tokens <= 128
-                && let Some(join_spread) = before_combine.take()
+                && let Some(wait_spread) = before_combine.take()
             {
-                join_spread()?;
+                wait_spread()?;
             }
         } else {
             let mut logits = Tensor::temporary(&[tokens, experts], DType::F32);
@@ -681,8 +681,8 @@ impl Experts {
         })?;
 
         if use_down_accum && let Some((su_w, su_s, _, _)) = shared_fused {
-            if let Some(join_spread) = before_combine.take() {
-                join_spread()?;
+            if let Some(wait_spread) = before_combine.take() {
+                wait_spread()?;
             }
             // Waiting consumes the launch, whose borrow of `down_buffers` ends there.
             let mut accum_f32 = if down_started.map(Started::wait).transpose()?.is_some() {
@@ -771,8 +771,8 @@ impl Experts {
                 && x.dtype() == DType::Bf16
                 && supports_sm100_moe(held, hidden, intermediate, grouping.tile)
             {
-                if let Some(join_spread) = before_combine.take() {
-                    join_spread()?;
+                if let Some(wait_spread) = before_combine.take() {
+                    wait_spread()?;
                 }
                 if self.reduces && hidden == 5120 {
                     let mut skip_out = Tensor::temporary(&[1], DType::Bf16);
@@ -805,9 +805,9 @@ impl Experts {
             }
             shared_out_ready = Some(shared_out);
             if tokens <= 32
-                && let Some(join_spread) = before_combine.take()
+                && let Some(wait_spread) = before_combine.take()
             {
-                join_spread()?;
+                wait_spread()?;
             }
         }
 
@@ -821,8 +821,8 @@ impl Experts {
             out: &mut products,
         })?;
         drop((h_codes, h_scales, aligned));
-        if let Some(join_spread) = before_combine.take() {
-            join_spread()?;
+        if let Some(wait_spread) = before_combine.take() {
+            wait_spread()?;
         }
 
         let mut out = x.like();
