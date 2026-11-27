@@ -334,7 +334,7 @@ impl Attention {
         // the first row of its request's rings clamped to a row of the arena, which a token of no
         // page reads and never keeps.
         let position = &columns.position;
-        let token = position.constant(&(0..tokens as i32).collect::<Vec<_>>(), &[tokens])?;
+        let token = position.arange(tokens, DType::I32)?;
         let constant = |value: usize| int(value as i64, position);
         let key_start = key_first.scalar(Maximum, 0.0)?;
         let coordinate_start = coordinate_first.scalar(Maximum, 0.0)?;
@@ -508,12 +508,12 @@ impl Attention {
 
         // The tokens of the selected groups, in rank order; a token that sees fewer groups than
         // it may keep names none past them.
-        let rank = position.constant(
-            &(0..kept_groups as i32).collect::<Vec<_>>(),
-            &[1, kept_groups, 1],
-        )?;
-        let member_of =
-            position.constant(&(0..ratio as i32).collect::<Vec<_>>(), &[1, 1, ratio])?;
+        let rank = position
+            .arange(kept_groups, DType::I32)?
+            .reshape(&[1, kept_groups, 1])?;
+        let member_of = position
+            .arange(ratio, DType::I32)?
+            .reshape(&[1, 1, ratio])?;
         let selected = visible
             .scalar(Minimum, kept_groups as f32)?
             .reshape(&[tokens, 1, 1])?;
@@ -534,10 +534,7 @@ impl Attention {
 
         // The token's own unfinished group: the positions from its first token to the token's.
         let tail = position
-            .constant(
-                &(0..ratio as i32 - 1).collect::<Vec<_>>(),
-                &[1, ratio - 1, 1],
-            )?
+            .arange(ratio - 1, DType::I32)?
             .reshape(&[1, ratio - 1])?;
         let tail_tokens = visible
             .binary(&ratio_i, Mul)?
