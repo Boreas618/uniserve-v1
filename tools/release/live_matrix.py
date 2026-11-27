@@ -108,7 +108,7 @@ HOST_LOCKS = Path(
 
 #: The checkpoints whose load counts as large (above about 100 GB of host
 #: memory at its start): their deployments take the host lock exclusively.
-LARGE_LOADS = ("Qwen3.6", "Flash-Next", "qwen4_exp", "DeepSeek-V4")
+LARGE_LOADS = ("Qwen3.6", "Flash-Next", "DeepSeek-V4")
 
 #: A deployment's peak host memory while it loads and switches, in GB: the
 #: checkpoint read through the page cache, the engines' processes, the host
