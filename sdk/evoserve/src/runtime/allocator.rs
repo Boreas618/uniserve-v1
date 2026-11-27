@@ -32,6 +32,14 @@
 //! ([`FETCH_MAX_PAGES`]), and each batch the call reads re-arms its budget: the budget bounds what
 //! an allocator does per batch of pages it learns, not per arena, and the call that learns an
 //! arena of any size runs within it as long as its work per page stays within the batch's share.
+//!
+//! An allocator indexes an arena's bytes as well as its pages: the call that first names an
+//! arena, or first names it after its bytes changed (a target's arena grows as its device's quota
+//! gives it room, and shrinks to make room), may build or rebuild an index over the whole arena,
+//! and a migration may rank every place of every arena. The base gives such a call fuel for that
+//! work as it does for the items it names: an arena counts one item for every [`GRANULARITY`]
+//! bytes of it, in a call that names it for the first time at its bytes (counted at the larger of
+//! its bytes before and after a change), and in every `migrate`.
 
 use serde::{Deserialize, Serialize};
 
@@ -186,6 +194,15 @@ pub fn arenas() -> Vec<Arena> {
 /// to receive and record one (about 1,400: 33,772,179 for the 24,576 pages of a full 3 GiB arena
 /// of 128 KiB pages, measured through the built-in packages' module).
 pub const FETCH_MAX_PAGES: usize = 1024;
+
+// NAME-PENDING: `GRANULARITY`; CUDA's allocation granularity (`cuMemGetAllocationGranularity`).
+/// The driver's allocation granularity on Hopper and Blackwell: the quantum an arena's bytes
+/// change by when its device's quota changes, and the measure of the arena an allocator's call is
+/// given fuel to index. A call that names an arena its instance has not named at its current
+/// bytes, and every `migrate`, counts one item of work for every this many bytes of the arena
+/// beside the demands or pages it names, so an allocator whose index costs a bounded number of
+/// instructions per granule (re)builds it within its call's fuel at any arena size.
+pub const GRANULARITY: u64 = 2 << 20;
 
 /// The pages the base holds in arena `arena`, by offset: every page placed there and not yet
 /// given to [`Allocator::deallocate`], whichever allocator instance placed it, both places of a

@@ -39,11 +39,22 @@
 //! prompts of many thousands of tokens names thousands of demands, and requests that end together
 //! give back thousands of pages, so a fixed budget per call would fault the allocator under a
 //! load it serves; the budget per item keeps every call bounded.
+//!
+//! An arena is work for a call as well (`evoserve::allocator::GRANULARITY`): an instance may
+//! index an arena's bytes the first time it names it, and rebuild that index the first time it
+//! names it after its bytes changed, which a target's arena does every few hundred milliseconds
+//! as its device's quota gives it room. Such a call counts one item for each granule of the arena
+//! (of the larger of its bytes before and after the change), and a `migrate`, which may rank
+//! every place of every arena, counts every arena's granules each time. A call then has fuel for
+//! the work its arenas ask of it as well as its items, whatever the arena's size, and one that
+//! names arenas the instance indexed at their bytes is given fuel for its items alone.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use evoserve::allocator::{Arena, Demand, FETCH_MAX_PAGES, Location, Medium, Move, Page};
+use evoserve::allocator::{
+    Arena, Demand, FETCH_MAX_PAGES, GRANULARITY, Location, Medium, Move, Page,
+};
 use evoserve::objects::{AllocatorHostObject, ClockObject, RequestStoreObject};
 use evoserve::request::{Request as View, RequestId as ViewId};
 use proto::request::RequestId;
@@ -60,7 +71,7 @@ const KEY: &str = "allocator";
 
 // NAME-PENDING: `CALL_ITEMS`; the batch size of a fetch (`FETCH FORWARD n`,
 // `evoserve::allocator::FETCH_MAX_PAGES`).
-/// The items (demands, or pages) a call is given one schedule's fuel for
+/// The items (demands, pages, or an arena's granules) a call is given one schedule's fuel for
 /// (`scheduler_config.schedule_fuel`). At the 10,000,000 instructions of the default, a call's
 /// share is about 19,500 an item, four times the most the built-in `slab` spends on one through
 /// the built-in packages' module over an 87.5 GB arena of Qwen3.6-35B-A3B's pages (about 5,000 a
@@ -163,6 +174,10 @@ pub(super) struct Allocator {
     /// Whether the serving instance was called since it was made: it may have learned the pages
     /// of the arenas it named, which a later statement of the pool's may change.
     called: bool,
+    /// The bytes, as stated to it, at which the serving instance was last given fuel to index
+    /// each arena a call named: a call that names an arena at other bytes, or one not here, is
+    /// given fuel for the arena's granules again. Empty for an instance not yet called.
+    indexed: BTreeMap<u32, u64>,
 }
 
 impl Allocator {
@@ -200,6 +215,7 @@ impl Allocator {
             tiers: Vec::new(),
             fell_back: false,
             called: false,
+            indexed: BTreeMap::new(),
         })
     }
 
@@ -318,6 +334,7 @@ impl Allocator {
                     self.fuel,
                 )?;
                 self.called = false;
+                self.indexed.clear();
             }
         }
         let asked: Vec<Demand> = demands
@@ -386,7 +403,14 @@ impl Allocator {
             }
         }
         let items = pages.len();
-        match self.call::<_, ()>(evoserve::abi::allocator::DEALLOCATE, &(pages,), items) {
+        let named: BTreeSet<u32> = pages.iter().map(|page| page.arena).collect();
+        let deallocated = self.call::<_, ()>(
+            evoserve::abi::allocator::DEALLOCATE,
+            &(pages,),
+            items,
+            Some(&named),
+        );
+        match deallocated {
             Ok(()) => Ok(Vec::new()),
             Err(fault) if !self.fell_back => {
                 tracing::warn!(%fault, method = "deallocate", items, "the deployment's allocator faulted: the built-in one answers");
@@ -463,6 +487,7 @@ impl Allocator {
                 evoserve::abi::allocator::MIGRATE,
                 &(demands.to_vec(),),
                 items,
+                None,
             )?;
             let moves = moves
                 .into_iter()
@@ -470,10 +495,12 @@ impl Allocator {
                 .collect::<Result<Vec<_>, Fault>>()?;
             return Ok(Asked::Moves(moves));
         }
+        let named: BTreeSet<u32> = demands.iter().map(|demand| demand.arena).collect();
         let offsets: Vec<Option<u64>> = self.call(
             evoserve::abi::allocator::ALLOCATE,
             &(demands.to_vec(),),
             demands.len(),
+            Some(&named),
         )?;
         if offsets.len() != demands.len() {
             return Err(Fault::Illegal(format!(
@@ -503,14 +530,17 @@ impl Allocator {
         Ok((wire_page(&moved.page), to))
     }
 
-    /// Method `method` of the serving instance on `arguments`, which name `items` items of work,
-    /// under a share of its mount point and one fuel for every [`CALL_ITEMS`] of them; its
-    /// failure, or a reply that does not decode, is the instance's fault.
+    /// Method `method` of the serving instance on `arguments`, which name `items` items of work
+    /// and the arenas `named` (every arena when `None`, as a migration may move a page of any),
+    /// under a share of its mount point and one fuel for every [`CALL_ITEMS`] of its items and
+    /// the granules of the arenas it may index ([`Self::arena_items`]); its failure, or a reply
+    /// that does not decode, is the instance's fault.
     fn call<A: serde::Serialize, R: serde::de::DeserializeOwned>(
         &mut self,
         method: u32,
         arguments: &A,
         items: usize,
+        named: Option<&BTreeSet<u32>>,
     ) -> Result<R, Fault> {
         let input =
             evoserve::abi::encode(arguments).map_err(|error| Fault::Illegal(error.to_string()))?;
@@ -518,13 +548,40 @@ impl Allocator {
         // Every call reads the held places from the start of its own reach.
         lock(&self.host.0).fetched.clear();
         self.called = true;
-        let budgets = (items as u64).div_ceil(CALL_ITEMS).max(1);
+        let items = (items as u64).saturating_add(self.arena_items(named));
+        let budgets = items.div_ceil(CALL_ITEMS).max(1);
         self.registry.set_fuel(self.fuel.saturating_mul(budgets));
         let output = self.registry.lease(INTERFACE, KEY, method, &input);
         self.registry.set_fuel(self.fuel);
 
         let output = output.map_err(Fault::Package)?;
         evoserve::abi::decode(&output).map_err(|error| Fault::Illegal(error.to_string()))
+    }
+
+    /// The items of work the arenas a call names ask of it: one for every [`GRANULARITY`] bytes
+    /// of each arena the instance may index in it. Those are the arenas of `named` the instance
+    /// was not yet given fuel to index at the bytes the host states now, each counted at the
+    /// larger of those bytes and the bytes it was last indexed at (a shrink walks the granules
+    /// it gives up); and when `named` is `None` (a migration, which may rank every place of
+    /// every arena) every arena, each time. Each arena counted is recorded at its bytes now.
+    fn arena_items(&mut self, named: Option<&BTreeSet<u32>>) -> u64 {
+        let places = lock(&self.host.0);
+        let mut items: u64 = 0;
+        for arena in &places.arenas {
+            if named.is_some_and(|named| !named.contains(&arena.index)) {
+                continue;
+            }
+
+            let bytes = places.quota(arena);
+            let indexed = self.indexed.insert(arena.index, bytes);
+            if named.is_some() && indexed == Some(bytes) {
+                continue;
+            }
+            let reach = bytes.max(indexed.unwrap_or(0));
+            items = items.saturating_add(reach.div_ceil(GRANULARITY));
+        }
+
+        items
     }
 
     /// The built-in allocator answers from now on: a fresh instance of the built-in packages'
@@ -534,6 +591,7 @@ impl Allocator {
         self.module = None;
         self.fell_back = true;
         self.called = false;
+        self.indexed.clear();
         Ok(())
     }
 }
@@ -798,5 +856,62 @@ mod tests {
 
         assert!(answers.is_empty(), "no new instance answers: {answers:?}");
         assert!(!allocator.fell_back);
+    }
+
+    /// A target's arena on one GPU of a TP4 deployment of Qwen3.6-35B-A3B grows after the epoch
+    /// switch as the device's quota gives it room: a grant of 512 slabs (256 segments of 4 MiB)
+    /// every few hundred milliseconds, from 1,538 slabs to 64,000 (134 GB), while requests
+    /// decode, each grant followed by a call that places one request's 60 recurrent-state pages.
+    /// The call after a grant that takes the arena past a power of two of slabs rebuilds the
+    /// built-in allocator's index of each page size over the whole arena, some millions of
+    /// instructions at 32,768 slabs and more at 65,536, whatever the call's items; it is given
+    /// fuel for the arena's granules, and the built-in allocator answers every call. So does the
+    /// allocator of a relaunched engine, whose first call indexes the whole grown arena.
+    #[test]
+    fn an_arena_that_grows_to_its_full_size_is_placed_in_after_every_grant() {
+        const START: u64 = 1_538;
+        const GRANT: u64 = 512;
+        const FULL: u64 = 64_000;
+        const SLAB: u64 = 2 * MIB;
+
+        // Two running requests of two blocks: a page of each size the requests hold.
+        let mut allocator = built_in(START * SLAB);
+        let first = allocator
+            .answer((1, false), &qwen36_request(1, 2), Some(Vec::new()), |_| {
+                None
+            })
+            .expect("the built-in allocator answers");
+        assert!(offsets(first).iter().all(Option::is_some));
+
+        let mut slabs = START;
+        let mut question = 1;
+        while slabs < FULL {
+            slabs = (slabs + GRANT).min(FULL);
+            allocator.resized(0, slabs * SLAB);
+
+            question += 1;
+            let states = &qwen36_request(question, 0);
+            let answers = allocator
+                .answer((question, false), states, None, |_| None)
+                .expect("the built-in allocator answers");
+            let fell_back = answers
+                .iter()
+                .any(|answer| matches!(answer, runtime::Request::Instance));
+            assert!(
+                !fell_back,
+                "the allocator faulted on the call after the grant to {slabs} slabs"
+            );
+            assert!(offsets(answers).iter().all(Option::is_some));
+        }
+        assert!(!allocator.fell_back);
+
+        // A relaunched engine's allocator names the grown arena for the first time.
+        let mut relaunched = built_in(FULL * SLAB);
+        let answers = relaunched
+            .answer((1, false), &qwen36_request(1, 2), Some(Vec::new()), |_| {
+                None
+            })
+            .expect("the relaunched engine's allocator answers");
+        assert!(offsets(answers).iter().all(Option::is_some));
     }
 }
