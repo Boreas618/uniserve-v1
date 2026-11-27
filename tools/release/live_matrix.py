@@ -599,6 +599,65 @@ class Settings:
     cache: Path
 
 
+def gpu_processes(peer: str | None, gpus: list[int]) -> list[str]:
+    """The compute processes on this host's (or `peer`'s) GPUs `gpus`, as
+    ``gpu <index>: pid <pid> <command>``.
+    """  # noqa: D205
+    script = (
+        "nvidia-smi --query-gpu=index,uuid --format=csv,noheader; echo --; "
+        "nvidia-smi --query-compute-apps=gpu_uuid,pid --format=csv,noheader"
+    )
+    argv = ["bash", "-c", script]
+    if peer is not None:
+        argv = ["ssh", "-o", "BatchMode=yes", peer, script]
+    listed = subprocess.run(
+        argv, capture_output=True, text=True, check=True
+    ).stdout
+    devices, _, apps = listed.partition("--")
+    index_of = {
+        uuid.strip(): int(index)
+        for index, uuid in (
+            line.split(",") for line in devices.split("\n") if "," in line
+        )
+    }
+    found = []
+    for line in apps.split("\n"):
+        if "," not in line:
+            continue
+        uuid, pid = (part.strip() for part in line.split(","))
+        if index_of.get(uuid) in gpus:
+            command = subprocess.run(
+                (["ssh", "-o", "BatchMode=yes", peer] if peer else [])
+                + ["ps", "-o", "args=", "-p", pid],
+                capture_output=True,
+                text=True,
+                check=False,
+            ).stdout.strip()
+            host = peer or os.uname().nodename
+            found.append(
+                f"{host} gpu {index_of[uuid]}: pid {pid} {command[:120]}"
+            )
+    return found
+
+
+def start_failure(log: Path) -> str | None:
+    """The reason the deployment's log states it did not come up (the
+    daemon's ``did not come up`` line, else its first error), without the
+    terminal colours.
+    """  # noqa: D205
+    if not log.exists():
+        return None
+    lines = [
+        COLOURS.sub("", line)
+        for line in log.read_text(errors="replace").splitlines()
+    ]
+    for needle in ("did not come up", " ERROR "):
+        for line in lines:
+            if needle in line:
+                return line[:3000]
+    return None
+
+
 def available_gb(peer: str | None = None) -> tuple[int, int]:
     """MemAvailable and the root disk's available space of this host or
     `peer`, in GB.
@@ -1575,6 +1634,29 @@ def run(arguments: argparse.Namespace) -> int:
                 )
             )
 
+        # A lock file binds only the cases that take it: a process another
+        # deployment left on a GPU (a server whose case ended without
+        # stopping it) holds the GPU without its lock, and the deployment's
+        # start would fail claiming it. The run ends at once naming it.
+        occupied = gpu_processes(None, gpus)
+        if hosts.peer is not None:
+            occupied += gpu_processes(hosts.peer, peer_gpus)
+        if occupied:
+            failure = (
+                "GPUs this run holds the locks of run other processes: "
+                + ("; ".join(occupied))
+            )
+            record(
+                cells_path,
+                {
+                    "cell": plan.cells[0].name,
+                    "status": "failed",
+                    "first_error": failure,
+                },
+            )
+            print(failure, file=sys.stderr, flush=True)
+            return 2
+
         # Every Transfer Server copies by a calibration of its host's GPUs at
         # one path (a two-host plan's on both hosts, with NIXL's READs),
         # named by the GPUs it measures.
@@ -1651,19 +1733,22 @@ def run(arguments: argparse.Namespace) -> int:
         try:
             server.wait("serving", START_S)
         except (RuntimeError, TimeoutError) as error:
+            reason = start_failure(out / "leader.log") or str(error)[-3000:]
             record(
                 cells_path,
-                {
-                    "cell": first.name,
-                    "status": "failed",
-                    "first_error": str(error)[-3000:],
-                },
+                {"cell": first.name, "status": "failed", "first_error": reason},
+            )
+            print(
+                f"the deployment did not start: {reason}",
+                file=sys.stderr,
+                flush=True,
             )
             return 1
         start_s = time.monotonic() - started
 
         reference = None
         previous = None
+        failed = False
         for index, cell in enumerate(plan.cells):
             entry: dict[str, Any] = {
                 "cell": cell.name,
@@ -1848,7 +1933,10 @@ def run(arguments: argparse.Namespace) -> int:
                 ),
                 flush=True,
             )
-    return 0
+            failed |= entry.get("status") == "failed"
+    # A run whose deployment served but some cell failed ends with 3, so a
+    # chain of runs states it.
+    return 3 if failed else 0
 
 
 def record(path: Path, entry: dict) -> None:
