@@ -363,3 +363,73 @@ fn a_release_behind_an_unanswered_growth_reaches_the_pool_after_it() {
         }
     }
 }
+
+/// Serves token requests `1..=count`, request `id` of `5 + id` prompt tokens and 30 generated
+/// ones, the later ones arriving `stagger` steps apart, on a speculating deployment with a host
+/// tier whose drafter gets `right` drafts right. The device holds the group's batches: it lands
+/// the oldest whenever it holds three, and every `pace` steps. Each step checks A1 to A4. Fails
+/// unless every request ended at its length.
+///
+/// The tokens are not held to the model's: this suite's drafter reads where a row samples from
+/// the row's draw, the host's expectation, which for a row launched behind a verification still
+/// on the device assumes that verification commits every position it verifies; the device
+/// continues from what it committed.
+fn serve_behind_stores(count: u64, stagger: u64, pace: u64, right: usize) {
+    let mut harness = Deployment::tokens()
+        .speculative(3)
+        .verifying()
+        .host(256)
+        .build();
+    drafter(&harness, right);
+    harness.fake.hold();
+
+    let mut ids: Vec<RequestId> = Vec::new();
+    let mut taken: Vec<usize> = Vec::new();
+    for step in 0..600 {
+        for id in 1..=count {
+            if step == (id - 1) * stagger {
+                ids.push(harness.submit(token(id, 5 + id as u32, 30)));
+                taken.push(0);
+            }
+        }
+        harness.step();
+        if harness.fake.held() >= 3 || step % pace == pace - 1 {
+            harness.fake.release(1);
+        }
+        // The consumer takes every event as it is sent.
+        for (index, id) in ids.iter().enumerate() {
+            let sent = harness.events(*id).len();
+            harness.apply(Message::Consumed(*id, (sent - taken[index]) as u32));
+            taken[index] = sent;
+        }
+        if ids.len() as u64 == count && ids.iter().all(|id| harness.terminal(*id).is_some()) {
+            break;
+        }
+    }
+
+    assert_eq!(ids.len() as u64, count);
+    for id in ids {
+        assert!(
+            matches!(harness.terminal(id), Some(Event::Finished { .. })),
+            "request {}: {}",
+            id.0,
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(id).len(), 30, "request {}", id.0);
+    }
+}
+
+/// A verification launched while the one before it is on the device states where the device
+/// is expected to write it as its batch leaves the group's queue, not as it was launched. Behind
+/// the batches that carry the host tier's store copies of the blocks its request filled, the
+/// batch waits while the verification before it lands with drafts rejected: the landing takes
+/// it back to the committed positions and releases the block past what it then reserves, whose
+/// release the workers' tables apply before the batch reaches them. The batch writes only blocks
+/// its request holds (A4), and every request reaches its length.
+#[test]
+fn a_verification_kept_behind_store_copies_while_the_one_before_it_lands_writes_the_blocks_it_holds()
+ {
+    for (count, stagger, pace, right) in [(2, 0, 4, 1), (3, 2, 5, 0), (3, 0, 5, 1), (4, 3, 4, 1)] {
+        serve_behind_stores(count, stagger, pace, right);
+    }
+}

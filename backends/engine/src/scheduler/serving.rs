@@ -98,6 +98,13 @@ pub(super) struct Launched {
     parts: usize,
 }
 
+impl Launched {
+    /// The machine's launch: its step and rows.
+    pub(super) fn launch(&self) -> &Launch {
+        &self.launch
+    }
+}
+
 /// A `Publish` whose commits the pool has not all answered: its token, and per block its owner,
 /// class, index, key and the identity the pool's answer gave it (`Some(None)`: not published).
 pub(super) struct Publishing {
@@ -1429,8 +1436,9 @@ impl Scheduler {
             self.groups[index].queued.push_back(batch);
             submitted += 1;
         }
-        self.submit_queued(index);
 
+        // The launch is kept before its batches leave the queue: a batch's rows are stated again
+        // from its launched rows as it leaves (`Scheduler::restate`).
         let launched = Launched {
             launch,
             outcomes,
@@ -1441,6 +1449,7 @@ impl Scheduler {
         } else {
             self.launched.insert(key, launched);
         }
+        self.submit_queued(index);
     }
 
     /// Gives group `group`'s workers a batch of no rows to carry out the moves the last step
@@ -1515,11 +1524,26 @@ impl Scheduler {
             let Some(group) = self.groups.get_mut(index) else {
                 return;
             };
-            let Some(batch) = group.queued.pop_front() else {
+            let Some(mut batch) = group.queued.pop_front() else {
                 return;
             };
             group.in_flight += 1;
+
+            // The releases stated so far reach the workers' tables before the batch, and a row
+            // that continues from the device is stated where the machine expects it now: a
+            // landing while the batch waited may have taken its request's later steps back and
+            // released the blocks past them (`Scheduler::restate`).
             self.pair.flush(self.executor.as_ref());
+            if let Some((key, positions)) = self.batches.get(&batch.id)
+                && let Some(launched) = self.launched.get(key)
+            {
+                let step = launched.launch.step();
+                let rows: Vec<LaunchRow> = positions
+                    .iter()
+                    .filter_map(|&position| launched.launch.rows().get(position).cloned())
+                    .collect();
+                self.restate(&mut batch, step, &rows);
+            }
             self.executor.submit(batch);
         }
     }
