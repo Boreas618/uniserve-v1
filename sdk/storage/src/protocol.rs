@@ -214,8 +214,11 @@ use crate::runtime::{Open, Opened};
 /// bytes ([`Lent::pages`]), which a page of an arena region needs, lying inside a unit. In
 /// version 42 a rank's place of an arena region states the ranges of the model's axes its pages
 /// hold ([`UnitLayout::arena`]), by which a handoff reshards an arena page between replicas of
-/// other tensor-parallel layouts. No earlier version is spoken.
-pub const VERSIONS: service::Versions = service::Versions::new(39, 42);
+/// other tensor-parallel layouts. In version 43 the Transfer Server reports the creating handles
+/// of freed storage it released ([`Request::Released`]), and a request whose handling freed
+/// such storage is responded once they are released, so its storage has left the GPU. No earlier
+/// version is spoken.
+pub const VERSIONS: service::Versions = service::Versions::new(39, 43);
 
 /// The bytes of a peer's live exposures on one host beyond which the peer exposes nothing more
 /// until one of them ends, unless it has none live ([`Request::Expose`]): the bound of the
@@ -530,6 +533,12 @@ pub enum Request {
         fabric: Option<FabricHandle>,
         failure: Option<String>,
     },
+    /// From the Transfer Server (version 43): it released the creating handle of each of
+    /// `storages`, which [`Event::StorageReleased`] named, or holds none of it, so nothing of this
+    /// process keeps their storage on its GPU any more. The server responds to the request whose
+    /// handling freed them once every one of them is released. Responded with
+    /// [`Response::Noted`].
+    Released { storages: Vec<u64> },
     /// From an engine's main process, a [`Role::Head`] of the epoch the
     /// layout states, connected on the host: open the engine's session with
     /// the buffer pool of its deployment, one of
@@ -972,7 +981,8 @@ pub enum Event {
     AllocationReleased { allocation: Allocation },
     /// To the Transfer Server: the server freed the ledger's storage `storage`, which this
     /// Transfer Server created with a fabric handle ([`Event::Allocate`]): it releases the
-    /// creating handle, after which the fabric handle imports no more. Unlike
+    /// creating handle at once, after which the fabric handle imports no more and the storage
+    /// leaves the GPU, and reports it ([`Request::Released`], version 43). Unlike
     /// [`Event::AllocationReleased`], which a storage the server still retains is given back by
     /// too, it names only storage the server freed.
     StorageReleased { storage: u64 },

@@ -1507,6 +1507,74 @@ pub(crate) mod device {
         assert_eq!(device_bytes(destination), zeros);
     }
 
+    /// A worker that gives its device storage back finds the storage's memory free on its GPU
+    /// once its release is responded, as a KV cache's give-back before a wake requires: the
+    /// Transfer Server that created the storage holds a creating handle of it where the GPU makes
+    /// fabric-exportable storage, and the server responds to the release only once that handle
+    /// is released too. Many storages of 8 GiB in all are given back at once, as a sleeping
+    /// engine gives back its cache's segments, so that a release which went on after the
+    /// response is seen.
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn a_released_storage_has_left_its_gpu_when_the_release_is_responded() {
+        /// The storages given back together, each `PARTS` allocation granularities long: 8 GiB
+        /// of the 2 MiB granularity of a GB200.
+        const STORAGES: usize = 256;
+        const PARTS: u64 = 16;
+
+        let server = serving(Gpus::Visible);
+        let nvml = Nvml::init().unwrap();
+        let [first] = gpus::<1>();
+        let gpu = first.uuid().unwrap().0;
+
+        let mut head = head(&server.socket);
+        let claim = head
+            .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
+            .unwrap();
+        let mut worker = worker(&server.socket, scope("text", 0), 1, claim);
+        let bytes = DeviceAllocation::granularity(first).unwrap() as u64 * PARTS;
+
+        // The worker creates the storages through the server and retains them by a tensor each;
+        // it maps none of them, so the server's retention and the Transfer Server's creating
+        // handles alone hold their memory.
+        let mut numbers = Vec::with_capacity(STORAGES);
+        let mut tensors = Vec::with_capacity(STORAGES);
+        for index in 0..STORAGES {
+            let location = Location::Device { gpu };
+            let (number, _, descriptor) = worker.allocate(location, bytes, None).unwrap();
+            drop(descriptor);
+            numbers.push(number);
+
+            let mut name = [0_u8; 32];
+            name[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            let storage = u32::try_from(index).unwrap();
+            tensors.push(tensor(
+                ::storage::Key(name),
+                "cache",
+                storage,
+                0,
+                Sharing::Private,
+            ));
+        }
+        let tensors = crate::server::wholes(tensors, |_| bytes);
+        worker.put(numbers, tensors).unwrap();
+
+        let held = nvml.memory_info(first).unwrap().free;
+        let released = worker.retain(Vec::new(), Vec::new()).unwrap();
+        let free = nvml.memory_info(first).unwrap().free;
+
+        assert_eq!(released, STORAGES as u64);
+        // Nothing else allocates on the GPU meanwhile, so its free memory grew by at least what
+        // the worker gave back.
+        let given_back = bytes * STORAGES as u64;
+        assert!(
+            free >= held + given_back,
+            "{given_back} bytes were given back, but the GPU's free memory grew by {} bytes \
+             by the release's response",
+            free.saturating_sub(held)
+        );
+    }
+
     /// The weights reserved on `gpu` in `head`'s quota of it: each entry's
     /// epochs and bytes, sorted.
     fn weights_on(head: &mut ::storage::Client, gpu: [u8; 16]) -> Vec<(Vec<u64>, u64)> {

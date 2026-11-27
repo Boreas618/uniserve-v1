@@ -76,6 +76,10 @@
 //! descriptor and keeps the creating handle until the server frees the
 //! storage ([`Event::StorageReleased`]), so another host's Transfer Server
 //! copies the storage over the fabric rather than READ it. The creating
+//! handle holds the storage's device memory, so it is released at once when
+//! the server frees the storage, and the release reported
+//! ([`Request::Released`]): the request that freed the storage is responded
+//! only then. The creating
 //! handle holds no GPU context: the driver keeps the allocation and its
 //! fabric export while this process holds no context on the GPU, and NVML
 //! lists it on no GPU meanwhile. Its fabric handles end with the process,
@@ -262,6 +266,7 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
         contexts: Arc::clone(&contexts),
         allocations: HashMap::new(),
         created: HashMap::new(),
+        released: Vec::new(),
         helpers: Helpers {
             sender,
             wake,
@@ -318,6 +323,14 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
         while let Some((event, descriptors)) = client.next_event() {
             server.handle(event, descriptors);
         }
+        // A server of a version before 43 waits for no report of the release.
+        if !server.released.is_empty() && client.version() >= 43 {
+            let released = Request::Released {
+                storages: std::mem::take(&mut server.released),
+            };
+            server.send(&mut client, &released)?;
+        }
+        server.released.clear();
         while let Ok(done) = server.finished.try_recv() {
             if let Some((report, descriptor)) = server.finish(done) {
                 server.send_with(&mut client, &report, descriptor.as_ref())?;
@@ -506,6 +519,10 @@ struct TransferServer {
     /// a fabric handle, by the ledger's storage number, until the server
     /// frees the storage: each keeps its fabric handle importable.
     created: HashMap<u64, PhysicalAllocation>,
+    /// The storages [`Event::StorageReleased`] named since the last report, whose creating
+    /// handles are released (or were never held here): reported together
+    /// ([`Request::Released`]) once the events at hand are taken.
+    released: Vec<u64>,
     threads: CopyThreads,
     /// The NIXL agent of the path between hosts, which the copy threads and the
     /// helpers share.
@@ -650,8 +667,15 @@ impl TransferServer {
             Event::StorageReleased { storage } => {
                 // Its fabric handle imports no more once the creating handle is released; an
                 // import another host made holds its own reference, which the server's
-                // exposure of the storage answers for.
-                self.created.remove(&storage);
+                // exposure of the storage answers for. The handle is released here rather than
+                // by the reclaimer, so the report below states storage that has left the GPU: the
+                // request that freed it is responded only then.
+                if let Some(created) = self.created.remove(&storage)
+                    && let Err(error) = created.release()
+                {
+                    tracing::warn!(storage, %error, "releasing a freed storage's creating handle failed");
+                }
+                self.released.push(storage);
             }
             Event::Task {
                 task,

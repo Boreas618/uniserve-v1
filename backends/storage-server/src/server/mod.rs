@@ -827,13 +827,27 @@ impl Server {
                 return;
             };
             let started = std::time::Instant::now();
+            // The storages this request frees are collected apart from those of a request whose
+            // handling serves this one's queue (a device allocation's end serves the worker's).
+            let outer = self.transfers.freeing.replace(Vec::new());
             let result = self.handle((id, request_id), &request, descriptors);
+            let freeing = std::mem::replace(&mut self.transfers.freeing, outer).unwrap_or_default();
             let handled = started.elapsed();
             if self.trace.on() {
                 let status = self.trace.status(&result);
                 self.trace_request(id, &request, status);
             }
             match result {
+                // A request that freed storage whose creating handle the Transfer Server holds is
+                // responded once that storage left its GPU. The Transfer Server's own reports
+                // are never held: its report of the release would queue behind them.
+                Ok(Handling::Response(reply, storages))
+                    if !freeing.is_empty() && self.transfers.client != Some(id) =>
+                {
+                    self.respond_once_released((id, request_id), (reply, storages), freeing);
+                    self.send_events();
+                    return;
+                }
                 Ok(Handling::Response(reply, storages)) => {
                     self.respond(id, request_id, reply, &storages);
                     self.send_events();
@@ -1161,6 +1175,10 @@ impl Server {
             ) => {
                 let descriptor = descriptors.into_iter().next();
                 self.allocated(*request, (*bytes, *fabric), failure.as_deref(), descriptor);
+                Ok(Handling::Response(Response::Noted, Vec::new()))
+            }
+            (Request::Released { storages }, Role::Transfer) => {
+                self.released(storages);
                 Ok(Handling::Response(Response::Noted, Vec::new()))
             }
             (Request::Usage { gpus }, role) => {
