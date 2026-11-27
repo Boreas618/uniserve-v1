@@ -216,9 +216,9 @@ impl BlockEvent {
 }
 
 impl Scheduler {
-    /// Whether the scheduler states its blocks' changes: only when the deployment publishes KV
-    /// events (`kv_events_config.endpoint`) and a probe attached to `kv.block_event`, so a
-    /// deployment that publishes none spends nothing on them.
+    /// Whether the scheduler states its blocks' changes: only when the deployment states
+    /// `kv_events_config.endpoint` and a probe attached to `kv.block_event`, so a deployment
+    /// that asks for no KV events spends nothing on them.
     pub(super) fn block_events_observed(&self) -> bool {
         self.kv_events && crate::probes::attached(crate::probes::BLOCK_EVENT)
     }
