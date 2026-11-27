@@ -1455,11 +1455,16 @@ impl ExclusiveStorage for StorageClient {
         if releases.is_empty() || segments.is_empty() {
             return Ok(());
         }
+        let began = std::time::Instant::now();
         let mut state = lock(&self.state);
+        let locked = began.elapsed();
         let mut given = BTreeSet::new();
+        let mut unmapping = std::time::Duration::ZERO;
         for &(config, storage) in releases {
             let gpu = state.gpu(config.device)?;
+            let unmapped = std::time::Instant::now();
             storage.release_segments(segments)?;
+            unmapping += unmapped.elapsed();
             for &index in segments {
                 let key = self.part_key(config.name, &config.parts[index], &gpu)?;
                 state.taken.remove(&key);
@@ -1467,7 +1472,20 @@ impl ExclusiveStorage for StorageClient {
             }
         }
 
-        self.release_keys(&mut state, &given, "giving back segments")
+        let retaining = std::time::Instant::now();
+        let released = self.release_keys(&mut state, &given, "giving back segments");
+        // The stages of a give-back: the wait for the client's lock, the driver's unmaps and
+        // releases of the mapped parts, and the Storage Server's retain of the keys kept, which
+        // frees the parts given back there.
+        tracing::info!(
+            segments = segments.len(),
+            planes = releases.len(),
+            lock_ms = locked.as_millis() as u64,
+            unmap_ms = unmapping.as_millis() as u64,
+            retain_ms = retaining.elapsed().as_millis() as u64,
+            "the stages of a give-back of segments"
+        );
+        released
     }
 
     /// Creates the parts `segments` again, as segments of the rank's own, and publishes them.
