@@ -136,6 +136,16 @@ WARMUP = 2
 #: its kernels' compilation and its graphs' capture, and the peer's join.
 START_S = 3600.0
 
+#: The workload variants a cell runs (`Cell.load`): the fixed one every
+#: comparison uses, and one sized to a deployment that holds two requests at
+#: once (Qwen3.8 Flash Next on one GPU, whose weights leave its KV cache 351
+#: pages), so that each update lands while requests run: (streams, requests a
+#: repetition, repetitions, output tokens).
+LOADS = {
+    "fixed": (CONCURRENCY, REQUESTS, REPETITIONS, OUTPUT_TOKENS),
+    "tp1-capacity-load": (2, 2, 3, 256),
+}
+
 #: How long one update command may run before it is interrupted, in seconds.
 UPDATE_S = 3600.0
 
@@ -315,6 +325,7 @@ class Cell:
     options: Mapping[str, Any] = dataclasses.field(default_factory=dict)
     rollback: bool = False
     pending: str | None = None
+    load: str = "fixed"
 
     def config(self, hosts: Hosts) -> dict:
         """The cell's options over a plan's base options."""
@@ -502,13 +513,27 @@ PLANS: dict[str, Plan] = {
     # no GPU holds a second epoch's share beside it: its one-GPU cells run on
     # a deployment of their own, its moves start from two ranks, and every
     # deployment holds 0.85 of each GPU.
+    # Its one GPU holds two requests at once (351 KV pages beside the
+    # weights): the fixed workload takes about 40 minutes a cell there, so
+    # the updates are measured under the capacity load, which keeps requests
+    # in flight across each of them.
     "flash-next-tp1-host": Plan(
         FLASH_NEXT,
         (
-            Cell("tp1", tensor(1)),
-            Cell("schedule-swap", tensor(1), main="priority"),
-            Cell("kernel-update", tensor(1), main="kernel"),
-            Cell("kernel-revert", tensor(1)),
+            Cell("tp1", tensor(1), load="tp1-capacity-load"),
+            Cell(
+                "schedule-swap",
+                tensor(1),
+                main="priority",
+                load="tp1-capacity-load",
+            ),
+            Cell(
+                "kernel-update",
+                tensor(1),
+                main="kernel",
+                load="tp1-capacity-load",
+            ),
+            Cell("kernel-revert", tensor(1), load="tp1-capacity-load"),
         ),
         options=FLASH_SHARE,
     ),
@@ -1061,14 +1086,14 @@ def percentile(values: list[float], fraction: float) -> float | None:
 
 
 async def stream_one(
-    client: httpx.AsyncClient, base_url: str, prompt: str
+    client: httpx.AsyncClient, base_url: str, prompt: str, tokens: int
 ) -> dict:
     """One streamed request of the workload: its arrival times and usage."""
     request = chat.stream_options(
         {
             "model": SERVED,
             "messages": [{"role": "user", "content": prompt}],
-            "max_completion_tokens": OUTPUT_TOKENS,
+            "max_completion_tokens": tokens,
             "ignore_eos": True,
             **chat.GREEDY,
             **chat.NO_THINKING,
@@ -1097,30 +1122,36 @@ async def stream_one(
     return {"arrivals": arrivals, "latency": end, "usage": usage}
 
 
-async def repetition(base_url: str, prompts: list[str]) -> dict:
-    """One closed-loop repetition of `prompts` over the streams."""
+async def repetition(
+    base_url: str, prompts: list[str], streams: int, tokens: int
+) -> dict:
+    """One closed-loop repetition of `prompts` over `streams` streams, each
+    request generating `tokens` tokens.
+    """  # noqa: D205
     queue: asyncio.Queue[str] = asyncio.Queue()
     for prompt in prompts:
         queue.put_nowait(prompt)
     results: list[dict] = []
-    limits = httpx.Limits(max_connections=CONCURRENCY * 2)
+    limits = httpx.Limits(max_connections=streams * 2)
     async with httpx.AsyncClient(timeout=1800, limits=limits) as client:
 
         async def worker() -> None:
             while not queue.empty():
                 prompt = queue.get_nowait()
-                results.append(await stream_one(client, base_url, prompt))
+                results.append(
+                    await stream_one(client, base_url, prompt, tokens)
+                )
 
         began = time.time()
         start = time.perf_counter()
-        await asyncio.gather(*(worker() for _ in range(CONCURRENCY)))
+        await asyncio.gather(*(worker() for _ in range(streams)))
         wall = time.perf_counter() - start
     # The wall-clock span, to set a slow repetition beside the deployment's
     # log.
     return {"wall_s": wall, "began": began, "requests": results}
 
 
-def workload(base_url: str, rows_path: Path) -> dict:
+def workload(base_url: str, rows_path: Path, load: str = "fixed") -> dict:
     """The cell's workload: warm-up, then :data:`REPETITIONS` repetitions over
     distinct rows, reduced to throughput per repetition and latency
     percentiles over every request.
@@ -1129,11 +1160,16 @@ def workload(base_url: str, rows_path: Path) -> dict:
         json.loads(line)["prompt"]
         for line in rows_path.read_text().splitlines()
     ]
-    asyncio.run(repetition(base_url, rows[1000 : 1000 + WARMUP]))
+    streams, requests, count, tokens = LOADS[load]
+    asyncio.run(
+        repetition(base_url, rows[1000 : 1000 + WARMUP], streams, tokens)
+    )
     repetitions = []
-    for index in range(REPETITIONS):
-        chosen = rows[index * REQUESTS : (index + 1) * REQUESTS]
-        repetitions.append(asyncio.run(repetition(base_url, chosen)))
+    for index in range(count):
+        chosen = rows[index * requests : (index + 1) * requests]
+        repetitions.append(
+            asyncio.run(repetition(base_url, chosen, streams, tokens))
+        )
 
     ttft, tpot, itl, throughput, prompt_tokens, output_tokens = (
         [],
@@ -1187,6 +1223,7 @@ def workload(base_url: str, rows_path: Path) -> dict:
         "tpot_ms": spread(tpot, 1e3),
         "itl_ms": spread(itl, 1e3),
         "requests": len(ttft),
+        "load": load,
         "prompt_tokens": statistics.median(prompt_tokens)
         if prompt_tokens
         else None,
@@ -1737,11 +1774,21 @@ def run(arguments: argparse.Namespace) -> int:
                 imports_before = (
                     imports(server) if served.main == "disaggregation" else None
                 )
-                if cell.name in arguments.no_workload:
-                    entry["performance"] = None
-                    entry["workload"] = "not run (--no-workload)"
-                else:
-                    entry["performance"] = workload(server.base_url, rows_path)
+                entry["workload"] = dict(
+                    zip(
+                        (
+                            "load",
+                            "streams",
+                            "requests",
+                            "repetitions",
+                            "tokens",
+                        ),
+                        (served.load, *LOADS[served.load]),
+                    )
+                )
+                entry["performance"] = workload(
+                    server.base_url, rows_path, served.load
+                )
                 failure = versus_previous or versus_reference
                 if imports_before is not None:
                     # A handoff whose import fails computes its prompt again
@@ -1982,14 +2029,6 @@ def main() -> int:
         action="store_true",
         help="wait until the GPU locks of this host (and the peer) are all "
         "free at once",
-    )
-    running.add_argument(
-        "--no-workload",
-        type=lambda value: set(value.split(",")),
-        default=set(),
-        help="cells whose workload is not run, comma-separated: a cell "
-        "that measures an update alone on a deployment whose workload "
-        "another cell measured",
     )
     running.add_argument(
         "--cells",
