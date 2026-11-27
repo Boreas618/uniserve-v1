@@ -14,11 +14,18 @@
 //! DeepSeek-V4.1's custom Blackwell `sm_100a` fused Sinkhorn/RMSNorm/MXFP8 kernels.
 
 use layers::nn::{HyperStreams, RmsNorm, SinkhornConfig};
+use layers::ops::{AllReduce, AllReduceArgs};
 use layers::prelude::*;
 
 use crate::kernels::{
-    HcExpand, HcExpandArgs, HcPost, HcPostArgs, HcPostReduceNormQuant, HcPostReduceNormQuantArgs,
-    HcReduce, HcReduceArgs, HcReduceNormQuant, HcReduceNormQuantArgs, HcSpread, HcSpreadArgs,
+    AllReduceHcPost, AllReduceHcPostArgs, AllReduceHcPostReduceNorm,
+    AllReduceHcPostReduceNormArgs, AllReduceHcPostReduceNormQuant,
+    AllReduceHcPostReduceNormQuantArgs, DsparkReduceArgmax, DsparkReduceArgmaxArgs, HcExpand,
+    HcExpandArgs, HcPost, HcPostArgs, HcPostReduceNormQuant, HcPostReduceNormQuantArgs, HcReduce,
+    HcReduceArgs, HcReduceNormQuant, HcReduceNormQuantArgs, HcSpread, HcSpreadArgs,
+    HcSpreadOverlap, HcSpreadOverlapArgs, LamportAllGatherI32, LamportAllGatherI32Args,
+    LamportAllReduce, LamportAllReduceArgs, LamportReduceArgmax, LamportReduceArgmaxArgs,
+    lamport_hc_fits, narrow_spread_split, spread_is_overlapped,
 };
 use crate::linear::quantize;
 
@@ -57,6 +64,7 @@ impl Connection {
 /// hc) · hc]`.
 pub struct Spread {
     weights: Tensor,
+    partial: Option<Tensor>,
 }
 
 /// Pre-normalized BF16 sublayer input alongside its per-32 MXFP8 `(codes, scales)`.
@@ -86,8 +94,36 @@ impl Streams {
     }
 
     /// The weights `connection` computes from the streams `h` `[tokens, hc, hidden]`.
+    ///
+    /// On Blackwell, a decode's few rows fork the mix and Sinkhorn kernels onto an auxiliary
+    /// stream ([`Streams::join_spread`] orders the main stream after them); every other shape
+    /// computes them in place.
     pub fn spread(&self, connection: &Connection, h: &Tensor) -> Result<Spread> {
         let mut weights = Tensor::temporary(&[h.len(), connection.weight.len()], DType::F32);
+        let width = connection.weight.width();
+        let mixes = connection.weight.len();
+        if spread_is_overlapped(h.len(), width, mixes, h, &connection.weight)? {
+            let padded = mixes.next_power_of_two().max(16) + 1;
+            let (runs, _) = narrow_spread_split(h.len(), width)?;
+            let mut partial = Tensor::temporary(&[runs, h.len(), padded], DType::F32);
+            call::<HcSpreadOverlap>(HcSpreadOverlapArgs {
+                x: h,
+                weight: &connection.weight,
+                scale: &connection.scale,
+                base: &connection.base,
+                iterations: self.config.iterations,
+                norm_eps: self.config.norm_eps,
+                eps: self.config.eps,
+                phase: 0,
+                partial: &mut partial,
+                out: &mut weights,
+            })?;
+            return Ok(Spread {
+                weights,
+                partial: Some(partial),
+            });
+        }
+
         call::<HcSpread>(HcSpreadArgs {
             x: h,
             weight: &connection.weight,
@@ -98,7 +134,35 @@ impl Streams {
             eps: self.config.eps,
             out: &mut weights,
         })?;
-        Ok(Spread { weights })
+        Ok(Spread {
+            weights,
+            partial: None,
+        })
+    }
+
+    /// Orders the main stream after `spread`'s auxiliary-stream kernels, so `spread`'s weights
+    /// may be read from here on.
+    pub fn join_spread(
+        &self,
+        connection: &Connection,
+        h: &Tensor,
+        spread: &mut Spread,
+    ) -> Result<()> {
+        let Some(partial) = spread.partial.as_mut() else {
+            return Ok(());
+        };
+        call::<HcSpreadOverlap>(HcSpreadOverlapArgs {
+            x: h,
+            weight: &connection.weight,
+            scale: &connection.scale,
+            base: &connection.base,
+            iterations: self.config.iterations,
+            norm_eps: self.config.norm_eps,
+            eps: self.config.eps,
+            phase: 1,
+            partial,
+            out: &mut spread.weights,
+        })
     }
 
     /// A sublayer's input from the streams `h` `[tokens, hc, hidden]`, weighted by `pre`'s
@@ -124,11 +188,36 @@ impl Streams {
         pre: Option<&Spread>,
         norm: &RmsNorm,
     ) -> Result<(Tensor, Tensor, Tensor)> {
+        self.read_norm_quant_opts(h, pre, norm, false, false)
+    }
+
+    /// Variant of [`Self::read_norm_quant`] with optional `skip_x_out` (elides dead BF16 `x_out`
+    /// stores) and `swizzle_scales` (emits 1D NVIDIA `128x4 VEC32_UE8M0` scales with `127u`
+    /// padding rows for single-group `Mxfp8Gemm`).
+    pub fn read_norm_quant_opts(
+        &self,
+        h: &Tensor,
+        pre: Option<&Spread>,
+        norm: &RmsNorm,
+        skip_x_out: bool,
+        swizzle_scales: bool,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
         let (tokens, width) = (h.len(), h.width());
         if self.config.streams.streams == 4 && width == 5120 && h.dtype() == DType::Bf16 {
-            let mut x = Tensor::temporary(&[tokens, width], DType::Bf16);
+            let mut x = if skip_x_out {
+                Tensor::temporary(&[1], DType::Bf16)
+            } else {
+                Tensor::temporary(&[tokens, width], DType::Bf16)
+            };
             let mut codes = Tensor::temporary(&[tokens, width], DType::Fp8);
-            let mut scales = Tensor::temporary(&[tokens, width / 32], DType::U8);
+            let mut scales = if swizzle_scales {
+                Tensor::temporary(
+                    &[tokens.next_multiple_of(128) * (width / 32).next_multiple_of(4)],
+                    DType::U8,
+                )
+            } else {
+                Tensor::temporary(&[tokens, width / 32], DType::U8)
+            };
             // The first sublayer has no spread and reads the first stream alone.
             call::<HcReduceNormQuant>(HcReduceNormQuantArgs {
                 h,
@@ -174,18 +263,50 @@ impl Streams {
         spread: &Spread,
         norm: &RmsNorm,
     ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
+        self.write_and_read_norm_quant_opts(f, h, spread, norm, false, false)
+    }
+
+    /// Variant of [`Self::write_and_read_norm_quant`] with optional `skip_x_out` and
+    /// `swizzle_scales`. Converts FP32 `f` to BF16 before launching the fused kernel when `hc == 4`
+    /// and `hidden == 5120` so TP1 and `tokens > 2457` paths stay single-launch.
+    pub fn write_and_read_norm_quant_opts(
+        &self,
+        f: &Tensor,
+        h: &Tensor,
+        spread: &Spread,
+        norm: &RmsNorm,
+        skip_x_out: bool,
+        swizzle_scales: bool,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
         let (tokens, width) = (h.len(), h.width());
         if self.config.streams.streams == 4
             && width == 5120
-            && f.dtype() == DType::Bf16
+            && matches!(f.dtype(), DType::Bf16 | DType::F32)
             && h.dtype() == DType::Bf16
         {
+            let cast_f = if f.dtype() == DType::F32 {
+                Some(f.to_dtype(DType::Bf16)?)
+            } else {
+                None
+            };
+            let f_bf16 = cast_f.as_ref().unwrap_or(f);
             let mut h_out = h.like();
-            let mut x_out = Tensor::temporary(&[tokens, width], DType::Bf16);
+            let mut x_out = if skip_x_out {
+                Tensor::temporary(&[1], DType::Bf16)
+            } else {
+                Tensor::temporary(&[tokens, width], DType::Bf16)
+            };
             let mut codes = Tensor::temporary(&[tokens, width], DType::Fp8);
-            let mut scales = Tensor::temporary(&[tokens, width / 32], DType::U8);
+            let mut scales = if swizzle_scales {
+                Tensor::temporary(
+                    &[tokens.next_multiple_of(128) * (width / 32).next_multiple_of(4)],
+                    DType::U8,
+                )
+            } else {
+                Tensor::temporary(&[tokens, width / 32], DType::U8)
+            };
             call::<HcPostReduceNormQuant>(HcPostReduceNormQuantArgs {
-                f,
+                f: f_bf16,
                 residual: h,
                 weights: &spread.weights,
                 gamma: norm.weight(),
@@ -199,7 +320,244 @@ impl Streams {
         }
 
         let h_out = self.write(f, h, spread)?;
-        let (x_out, codes, scales) = self.read_norm_quant(&h_out, Some(spread), norm)?;
+        let (x_out, codes, scales) =
+            self.read_norm_quant_opts(&h_out, Some(spread), norm, skip_x_out, swizzle_scales)?;
         Ok((h_out, x_out, codes, scales))
     }
+
+    /// Fused `AllReduce + hc_post + hc_reduce + rms_norm + quantize` over a rank-local sublayer
+    /// output `f` `[tokens, hidden]` BF16 or FP32:
+    /// - When `reduces` is true and the batch fits the NVSwitch Multimem fused HC window
+    ///   (`hc == 4`, `hidden == 5120`, BF16 multicast payload `<= 24 MiB`), launches
+    ///   [`AllReduceHcPostReduceNormQuant`] (0-barrier 3-ring Lamport for small payloads,
+    ///   single-launch fused 2-shot for large batches and prefill).
+    /// - Otherwise reduces `f` in place via `layers::ops::AllReduce` and runs
+    ///   [`Self::write_and_read_norm_quant`].
+    pub fn all_reduce_write_and_read_norm_quant(
+        &self,
+        f: &mut Tensor,
+        h: &Tensor,
+        spread: &Spread,
+        norm: &RmsNorm,
+        reduces: bool,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
+        self.all_reduce_write_and_read_norm_quant_opts(f, h, spread, norm, reduces, false, false)
+    }
+
+    /// Variant of [`Self::all_reduce_write_and_read_norm_quant`] with optional output layout flags
+    /// for callers that do not consume BF16 `x_out` (`skip_x_out = true`) or feed `codes`/`scales`
+    /// straight into single-group `Mxfp8Gemm` (`swizzle_scales = true`, emitting 1D NVIDIA `128x4`
+    /// `VEC32_UE8M0` scales with `127u` padding rows).
+    #[allow(clippy::too_many_arguments)]
+    pub fn all_reduce_write_and_read_norm_quant_opts(
+        &self,
+        f: &mut Tensor,
+        h: &Tensor,
+        spread: &Spread,
+        norm: &RmsNorm,
+        reduces: bool,
+        skip_x_out: bool,
+        swizzle_scales: bool,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
+        if !reduces {
+            return self.write_and_read_norm_quant_opts(
+                f,
+                h,
+                spread,
+                norm,
+                skip_x_out,
+                swizzle_scales,
+            );
+        }
+        let (tokens, width) = (h.len(), h.width());
+        if self.config.streams.streams == 4
+            && width == 5120
+            && matches!(f.dtype(), DType::Bf16 | DType::F32)
+            && h.dtype() == DType::Bf16
+            && lamport_hc_fits(Axis::Tensor, tokens, width)?
+        {
+            let mut h_out = h.like();
+            let mut x_out = if skip_x_out {
+                Tensor::temporary(&[1], DType::Bf16)
+            } else {
+                Tensor::temporary(&[tokens, width], DType::Bf16)
+            };
+            let mut codes = Tensor::temporary(&[tokens, width], DType::Fp8);
+            let mut scales = if swizzle_scales {
+                Tensor::temporary(
+                    &[tokens.next_multiple_of(128) * (width / 32).next_multiple_of(4)],
+                    DType::U8,
+                )
+            } else {
+                Tensor::temporary(&[tokens, width / 32], DType::U8)
+            };
+            call::<AllReduceHcPostReduceNormQuant>(AllReduceHcPostReduceNormQuantArgs {
+                axis: Axis::Tensor.code() as usize,
+                f,
+                residual: h,
+                weights: &spread.weights,
+                gamma: norm.weight(),
+                eps: norm.eps(),
+                h_out: &mut h_out,
+                x_out: &mut x_out,
+                codes: &mut codes,
+                scales: &mut scales,
+            })?;
+            return Ok((h_out, x_out, codes, scales));
+        }
+
+        if f.dtype() == DType::F32 {
+            let mut bf16 = f.to_dtype(DType::Bf16)?;
+            call::<AllReduce>(AllReduceArgs {
+                axis: Axis::Tensor.code() as usize,
+                x: &mut bf16,
+            })?;
+            return self.write_and_read_norm_quant_opts(
+                &bf16,
+                h,
+                spread,
+                norm,
+                skip_x_out,
+                swizzle_scales,
+            );
+        }
+        call::<AllReduce>(AllReduceArgs {
+            axis: Axis::Tensor.code() as usize,
+            x: f,
+        })?;
+        self.write_and_read_norm_quant_opts(f, h, spread, norm, skip_x_out, swizzle_scales)
+    }
+
+    /// Fused `AllReduce + hc_post` over a rank-local sublayer output `f` `[tokens, hidden]` BF16
+    /// or FP32 (used immediately before Engram layers that consume `h_out` directly without
+    /// norm+quant).
+    pub fn all_reduce_write(
+        &self,
+        f: &mut Tensor,
+        h: &Tensor,
+        spread: &Spread,
+        reduces: bool,
+    ) -> Result<Tensor> {
+        if !reduces {
+            return self.write(f, h, spread);
+        }
+        let (tokens, width) = (h.len(), h.width());
+        if self.config.streams.streams == 4
+            && width == 5120
+            && matches!(f.dtype(), DType::Bf16 | DType::F32)
+            && h.dtype() == DType::Bf16
+            && lamport_hc_fits(Axis::Tensor, tokens, width)?
+        {
+            let mut h_out = h.like();
+            call::<AllReduceHcPost>(AllReduceHcPostArgs {
+                axis: Axis::Tensor.code() as usize,
+                f,
+                residual: h,
+                weights: &spread.weights,
+                h_out: &mut h_out,
+            })?;
+            return Ok(h_out);
+        }
+
+        if f.dtype() == DType::F32 {
+            let mut bf16 = f.to_dtype(DType::Bf16)?;
+            lamport_all_reduce(&mut bf16)?;
+            return self.write(&bf16, h, spread);
+        }
+        lamport_all_reduce(f)?;
+        self.write(f, h, spread)
+    }
+
+    /// Fused `AllReduce + hc_post + hc_reduce + rms_norm` over the final block's rank-local FFN
+    /// output `f` `[tokens, hidden]` BF16 or FP32, skipping the dead `[tokens, hc, hidden]` `h_out`
+    /// write.
+    pub fn all_reduce_write_and_read_norm(
+        &self,
+        f: &mut Tensor,
+        h: &Tensor,
+        spread: &Spread,
+        norm: &RmsNorm,
+        reduces: bool,
+    ) -> Result<Tensor> {
+        if !reduces {
+            let h_out = self.write(f, h, spread)?;
+            let x = self.read(&h_out, Some(spread))?;
+            return norm.forward(&x);
+        }
+        let (tokens, width) = (h.len(), h.width());
+        if self.config.streams.streams == 4
+            && width == 5120
+            && matches!(f.dtype(), DType::Bf16 | DType::F32)
+            && h.dtype() == DType::Bf16
+            && lamport_hc_fits(Axis::Tensor, tokens, width)?
+        {
+            let mut x_out = Tensor::temporary(&[tokens, width], DType::Bf16);
+            call::<AllReduceHcPostReduceNorm>(AllReduceHcPostReduceNormArgs {
+                axis: Axis::Tensor.code() as usize,
+                f,
+                residual: h,
+                weights: &spread.weights,
+                gamma: norm.weight(),
+                eps: norm.eps(),
+                x_out: &mut x_out,
+            })?;
+            return Ok(x_out);
+        }
+
+        let h_out = if f.dtype() == DType::F32 {
+            let mut bf16 = f.to_dtype(DType::Bf16)?;
+            lamport_all_reduce(&mut bf16)?;
+            self.write(&bf16, h, spread)?
+        } else {
+            lamport_all_reduce(f)?;
+            self.write(f, h, spread)?
+        };
+        let x = self.read(&h_out, Some(spread))?;
+        norm.forward(&x)
+    }
+}
+
+/// In-place BF16 tensor-parallel all-reduce through the zero-barrier 3-ring NVSwitch Multimem
+/// Lamport data ring when the multicast window fits, falling back to `layers::ops::AllReduce`.
+pub fn lamport_all_reduce(x: &mut Tensor) -> Result<()> {
+    call::<LamportAllReduce>(LamportAllReduceArgs {
+        axis: Axis::Tensor.code() as usize,
+        x,
+    })
+}
+
+/// Zero-barrier 3-ring NVSwitch Multimem Lamport tensor-parallel all-gather for `I32` index
+/// tensors (valid indices `>= -1` never collide with data-ring sentinel `0x80008000`), falling
+/// back to `collective::all_gather` when the multicast window does not fit.
+pub fn lamport_all_gather_i32(local: &Tensor, out: &mut Tensor) -> Result<()> {
+    call::<LamportAllGatherI32>(LamportAllGatherI32Args {
+        axis: Axis::Tensor.code() as usize,
+        local,
+        out,
+    })
+}
+
+/// Distributed greedy argmax reduction over rank-local `[rows, 2]` I32 `(f32_bits, global_idx)`
+/// pairs through the dedicated zero-barrier 3-ring NVSwitch Multimem Lamport argmax ring when
+/// `ranks > 1` and the multicast window fits, falling back to `all_gather` + `DsparkReduceArgmax`.
+pub fn lamport_reduce_argmax(local_best: &Tensor, ranks: usize, vocab: usize) -> Result<Tensor> {
+    let rows = local_best.len();
+    let mut out_tok = Tensor::temporary(&[rows], DType::U32);
+    if ranks <= 1 {
+        call::<DsparkReduceArgmax>(DsparkReduceArgmaxArgs {
+            all_best: local_best,
+            out_tok: &mut out_tok,
+            ranks: 1,
+            vocab,
+        })?;
+    } else {
+        call::<LamportReduceArgmax>(LamportReduceArgmaxArgs {
+            axis: Axis::Tensor.code() as usize,
+            local_best,
+            ranks,
+            vocab,
+            out_tok: &mut out_tok,
+        })?;
+    }
+    Ok(out_tok)
 }

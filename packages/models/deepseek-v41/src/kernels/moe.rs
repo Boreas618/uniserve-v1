@@ -16,6 +16,29 @@ const MOE_SM100: Source = Source::Cuda {
     module: "moe_sm100_build",
 };
 
+/// Standalone zero-VRAM 1D-TMA `ExpertDownAccum` module, kept separate from [`MOE_SM100`] so its
+/// build digest never invalidates the frozen `expert_up_native` packed-scale cache across hot
+/// updates.
+const MOE_DN_SM100: Source = Source::Cuda {
+    files: &[
+        evoserve::kernel_file!("moe_dn_sm100_build.py", "moe_dn_sm100_build.py"),
+        evoserve::kernel_file!("moe_dn_sm100.cu", "moe_dn_sm100.cu"),
+    ],
+    module: "moe_dn_sm100_build",
+};
+
+/// Standalone zero-VRAM `SharedUpSwigluQuant` module (`0 B` static SMEM, warp-coalesced `w_scale`
+/// preload, and optional 1D `128x4 VEC32_UE8M0` pre-swizzled `h_scales` output), kept separate
+/// from [`MOE_SM100`] so `expert_up_native`'s packed-scale cache stays untouched across hot
+/// updates.
+const MOE_SHARED_UP_SM100: Source = Source::Cuda {
+    files: &[
+        evoserve::kernel_file!("moe_shared_up_sm100_build.py", "moe_shared_up_sm100_build.py"),
+        evoserve::kernel_file!("moe_shared_up_sm100.cu", "moe_shared_up_sm100.cu"),
+    ],
+    module: "moe_shared_up_sm100_build",
+};
+
 /// Compiles and launches one cubin from [`MOE_SM100`] over `grid`.
 fn launch_moe_cuda(
     constants: &[Constant],
@@ -71,6 +94,7 @@ impl Kernel<Route> for RouteKernel {
                 ("PADDED", Value::from(experts.next_power_of_two())),
                 ("TOP", Value::from(top)),
                 ("LANES", Value::from(top.next_power_of_two())),
+                ("PDL", Value::Bool(true)),
                 warps(4),
             ],
             [tokens, 1, 1],
@@ -277,10 +301,16 @@ fn expert_gemm(a: ExpertGemm<'_>) -> Result<()> {
     )
 }
 
-/// Launches the Blackwell `sm_100a` `tcgen05` `ExpertUp` cubin directly over raw UE8M0 scales:
-/// - `tokens <= 8, tile == 16` (BS=1): 7-warp direct-A-load `SPLIT_K=2` + SwiGLU-quant reduce.
-/// - `8 < tokens <= 256, tile == 16` (BS=8..32): 7-warp direct-A-load `SPLIT_K=1` (zero `gather_a`).
-/// - `tokens > 256` or prefill (`tile == 32`): `gather_a_sm100` + 6-warp persistent `expert_up_sm100`.
+/// Launches the Blackwell `sm_100a` native `tcgen05` `ExpertUp` library (`cuda.native`,
+/// host-encoded `__grid_constant__ CUtensorMap`, per-device 1D-TMA pre-packed UE8M0 scale cache
+/// with automatic raw-scale fallback):
+/// - Mode 1 (`tile == 16`, `tokens <= 32`, divisible `depth / 128`): 3-CTA/SM `S2C3` 7-warp
+///   direct-A-load depth-split (`split_k = 8` when `base_ctas * 8 <= max_ctas`, else `split_k = 4`
+///   matching L2-cold GB200 sweeps at BS=1..8) + persistent SwiGLU-quant reduce.
+/// - Mode 0 (`tile == 16` and `tokens * depth <= 4 MiB`): 3-CTA/SM `S2C3` 7-warp direct-A-load
+///   `SPLIT_K=1` with 1-thread 1D-TMA weight scales and pre-wait L1-pinned `x_codes`.
+/// - Mode 2 (`tokens * depth > 4 MiB` or prefill `tile == 32`): fused host launch of
+///   `gather_a_sm100` + 6-warp persistent `expert_up_sm100` (1D-TMA packed weight scales).
 #[allow(clippy::too_many_arguments)]
 fn launch_sm100_expert_up(
     codes: &Tensor,
@@ -301,148 +331,133 @@ fn launch_sm100_expert_up(
     let held = up_gate.len();
     let n_tiles = width.div_ceil(128);
     let sms = device_sms()?;
-    let (stages, min_ctas, max_ctas) = if grouping.tile == 32 {
-        (4, 1, sms)
+    let max_ctas = if grouping.tile == 32 {
+        sms
+    } else if (65..=256).contains(&tokens) {
+        // Reserve exact `20` Wave-1 CTA slots for concurrent `<= 20`-CTA `tcgen05` `SharedOverlap`
+        // (`Up+Down` at BS=32 `65..=128` and `Down`-only at BS=64 `129..=256`; `59,392 B` SMEM,
+        // `72r`/`48r`, `128` TMEM cols, `MaxShared` `228 KiB`) on `shared_aux` (`424 + 20 = 444
+        // = 3 * 148` on GB200). Strict `4 * 59,392 = 237,568 B > 233,472 B` enforces `<= 3 CTAs/SM`
+        // (`<= 384/512` TMEM cols) across every `(s, u, d)` tuple with `S2C3`.
+        (3 * sms).saturating_sub(20).max(sms)
     } else {
-        (3, 2, 2 * sms)
+        3 * sms
     };
-
-    if tokens <= 8 && grouping.tile == 16 && depth >= 256 {
-        const SPLIT_K: usize = 2;
-        let grid_blocks = (grouping.tiles * n_tiles * SPLIT_K).clamp(1, max_ctas);
-        let mut part = Tensor::temporary(&[SPLIT_K, grouping.capacity, 2 * width], DType::F32);
-        let mut tmap_ws = Tensor::temporary(&[(grid_blocks + 1) * 256], DType::U8);
-        launch_moe_cuda(
-            &[
-                ("kernel", Value::Text("expert_up_direct_sk_sm100")),
-                ("top", Value::from(top)),
-                ("block_m", Value::from(grouping.tile)),
-                ("stages", Value::Integer(stages)),
-                ("min_ctas", Value::Integer(min_ctas)),
-                ("split_k", Value::from(SPLIT_K)),
-            ],
-            [grid_blocks, 1, 1],
-            &mut [
-                Arg::Read(codes),
-                Arg::Read(scales),
-                Arg::Read(aligned),
-                Arg::Read(up_gate),
-                Arg::Read(ws_raw),
-                Arg::Write(&mut part),
-                Arg::Write(&mut tmap_ws),
-                Arg::from(width),
-                Arg::from(depth),
-                Arg::from(held),
-                Arg::from(grouping.capacity),
-                Arg::from(grouping.tiles),
-            ],
-        )?;
-        return launch_moe_cuda(
-            &[
-                ("kernel", Value::Text("expert_up_sk_reduce_sm100")),
-                ("top", Value::from(top)),
-                ("block_m", Value::from(grouping.tile)),
-                ("split_k", Value::from(SPLIT_K)),
-            ],
-            [grouping.capacity, 1, 1],
-            &mut [
-                Arg::Read(&part),
-                Arg::Read(aligned),
-                Arg::Read(routes),
-                Arg::Write(h_codes),
-                Arg::Write(h_scales),
-                Arg::from(width),
-                Arg::from(limit),
-                Arg::from(held),
-                Arg::from(grouping.capacity),
-            ],
-        );
-    }
-
-    let grid_blocks = (grouping.tiles * n_tiles).clamp(1, max_ctas);
-    if tokens <= 256 && grouping.tile == 16 {
-        let mut tmap_ws = Tensor::temporary(&[(grid_blocks + 1) * 256], DType::U8);
-        return launch_moe_cuda(
-            &[
-                ("kernel", Value::Text("expert_up_direct_sm100")),
-                ("top", Value::from(top)),
-                ("block_m", Value::from(grouping.tile)),
-                ("stages", Value::Integer(stages)),
-                ("min_ctas", Value::Integer(min_ctas)),
-            ],
-            [grid_blocks, 1, 1],
-            &mut [
-                Arg::Read(codes),
-                Arg::Read(scales),
-                Arg::Read(aligned),
-                Arg::Read(routes),
-                Arg::Read(up_gate),
-                Arg::Read(ws_raw),
-                Arg::Write(h_codes),
-                Arg::Write(h_scales),
-                Arg::Write(&mut tmap_ws),
-                Arg::from(width),
-                Arg::from(depth),
-                Arg::from(limit),
-                Arg::from(held),
-                Arg::from(grouping.capacity),
-                Arg::from(grouping.tiles),
-            ],
-        );
-    }
-
-    let mut g_codes = Tensor::temporary(&[grouping.capacity, depth], DType::Fp8);
-    let mut g_scales = Tensor::temporary(&[grouping.capacity, depth / 32], DType::U8);
-    launch_moe_cuda(
+    let base_ctas = grouping.tiles * n_tiles;
+    let k_slabs = depth / 128;
+    let limit_bits = i64::from(limit.to_bits());
+    let module = compute::module(
+        MOE_SM100,
         &[
-            ("kernel", Value::Text("gather_a_sm100")),
+            ("kernel", Value::Text("expert_up_native")),
             ("top", Value::from(top)),
-            ("block_m", Value::from(grouping.tile)),
-        ],
-        [grouping.tiles, 1, 1],
-        &mut [
-            Arg::Read(codes),
-            Arg::Read(scales),
-            Arg::Read(aligned),
-            Arg::Write(&mut g_codes),
-            Arg::Write(&mut g_scales),
-            Arg::from(depth),
-            Arg::from(held),
-            Arg::from(grouping.capacity),
         ],
     )?;
 
-    let mut tmap_ws = Tensor::temporary(&[(grid_blocks + 1) * 384], DType::U8);
-    launch_moe_cuda(
-        &[
-            ("kernel", Value::Text("expert_up_sm100")),
-            ("top", Value::from(top)),
-            ("block_m", Value::from(grouping.tile)),
-            ("stages", Value::Integer(stages)),
-            ("min_ctas", Value::Integer(min_ctas)),
-        ],
-        [grid_blocks, 1, 1],
-        &mut [
-            Arg::Read(&g_codes),
-            Arg::Read(&g_scales),
+    let split_k = if grouping.tile == 16 && tokens <= 32 && k_slabs >= 2 {
+        // At 3 CTAs/SM (`max_ctas = 3 * sms = 444` on GB200), low-to-mid batch sizes (`tokens <=
+        // 32`, i.e. BS=1..8) have `< 2` full waves of `N`-tiles (`120..775` live tasks), creating
+        // severe wave-tail idle time without K-splitting while live `part` writes stay L2-resident
+        // (`<= 3.5 MiB` at BS=8 because empty padding slots are skipped). `split_k = 8` fills 1
+        // wave on DSpark BS=1 (`tokens = 3`); `split_k = 4` matches L2-cold GB200 sweeps across
+        // BS=1..8.
+        if base_ctas * 8 <= max_ctas && k_slabs.is_multiple_of(8) {
+            8usize
+        } else if k_slabs.is_multiple_of(4) {
+            4usize
+        } else if k_slabs.is_multiple_of(2) {
+            2usize
+        } else {
+            1usize
+        }
+    } else {
+        1usize
+    };
+
+    if split_k > 1 {
+        let grid_blocks = (base_ctas * split_k).clamp(1, max_ctas);
+        let mut part = Tensor::temporary(&[split_k, grouping.capacity, 2 * width], DType::F32);
+        let mut args = [
+            Arg::Read(codes),
+            Arg::Read(scales),
             Arg::Read(aligned),
             Arg::Read(routes),
             Arg::Read(up_gate),
             Arg::Read(ws_raw),
             Arg::Write(h_codes),
             Arg::Write(h_scales),
-            Arg::Write(&mut tmap_ws),
+            Arg::Write(&mut part),
+            Arg::from(0i64),
             Arg::from(width),
             Arg::from(depth),
-            Arg::from(limit),
+            Arg::from(limit_bits),
             Arg::from(held),
             Arg::from(grouping.capacity),
             Arg::from(grouping.tiles),
-        ],
-    )
+            Arg::from(grouping.tile),
+            Arg::from(split_k),
+            Arg::from(grid_blocks),
+            Arg::from(1i64),
+        ];
+        return compute::launch(&module, Grid::linear(1), &mut args);
+    }
+
+    let grid_blocks = base_ctas.clamp(1, max_ctas);
+    if grouping.tile == 16 && tokens * depth <= 4 * 1024 * 1024 {
+        let mut args = [
+            Arg::Read(codes),
+            Arg::Read(scales),
+            Arg::Read(aligned),
+            Arg::Read(routes),
+            Arg::Read(up_gate),
+            Arg::Read(ws_raw),
+            Arg::Write(h_codes),
+            Arg::Write(h_scales),
+            Arg::from(0i64),
+            Arg::from(0i64),
+            Arg::from(width),
+            Arg::from(depth),
+            Arg::from(limit_bits),
+            Arg::from(held),
+            Arg::from(grouping.capacity),
+            Arg::from(grouping.tiles),
+            Arg::from(grouping.tile),
+            Arg::from(1i64),
+            Arg::from(grid_blocks),
+            Arg::from(0i64),
+        ];
+        return compute::launch(&module, Grid::linear(1), &mut args);
+    }
+
+    let mut g_codes = Tensor::temporary(&[grouping.capacity, depth], DType::Fp8);
+    let mut g_scales = Tensor::temporary(&[grouping.capacity, depth / 32], DType::U8);
+    let mut args = [
+        Arg::Read(codes),
+        Arg::Read(scales),
+        Arg::Read(aligned),
+        Arg::Read(routes),
+        Arg::Read(up_gate),
+        Arg::Read(ws_raw),
+        Arg::Write(h_codes),
+        Arg::Write(h_scales),
+        Arg::Write(&mut g_codes),
+        Arg::Write(&mut g_scales),
+        Arg::from(width),
+        Arg::from(depth),
+        Arg::from(limit_bits),
+        Arg::from(held),
+        Arg::from(grouping.capacity),
+        Arg::from(grouping.tiles),
+        Arg::from(grouping.tile),
+        Arg::from(1i64),
+        Arg::from(grid_blocks),
+        Arg::from(2i64),
+    ];
+    compute::launch(&module, Grid::linear(1), &mut args)
 }
 
-/// Launches the Blackwell `sm_100a` `tcgen05` `ExpertDown` cubin (`N=256`, raw `ws_raw` scales).
+/// Launches the Blackwell `sm_100a` native `tcgen05` `ExpertDown` library (`N=256`, raw `ws_raw`
+/// scales, host-encoded `__grid_constant__ CUtensorMap`, zero `tmap_ws` workspace).
 fn launch_sm100_expert_down(
     h_codes: &Tensor,
     h_scales: &Tensor,
@@ -455,36 +470,29 @@ fn launch_sm100_expert_down(
     let (width, depth) = (out.width(), h_codes.width());
     let held = down.len();
     let sms = device_sms()?;
-    let (stages, min_ctas, max_ctas) = if grouping.tile == 32 {
-        (4, 1, sms)
-    } else {
-        (3, 2, 2 * sms)
-    };
+    let max_ctas = if grouping.tile == 32 { sms } else { 2 * sms };
     let grid_blocks = (grouping.tiles * (width / 256)).clamp(1, max_ctas);
-    let mut tmap_ws = Tensor::temporary(&[(grid_blocks + 1) * 256], DType::U8);
-    launch_moe_cuda(
-        &[
-            ("kernel", Value::Text("expert_dn_sm100")),
-            ("block_m", Value::from(grouping.tile)),
-            ("stages", Value::Integer(stages)),
-            ("min_ctas", Value::Integer(min_ctas)),
-        ],
-        [grid_blocks, 1, 1],
-        &mut [
-            Arg::Read(h_codes),
-            Arg::Read(h_scales),
-            Arg::Read(aligned),
-            Arg::Read(down),
-            Arg::Read(ws_raw),
-            Arg::Write(out),
-            Arg::Write(&mut tmap_ws),
-            Arg::from(width),
-            Arg::from(depth),
-            Arg::from(held),
-            Arg::from(grouping.capacity),
-            Arg::from(grouping.tiles),
-        ],
-    )
+    let module = compute::module(MOE_SM100, &[("kernel", Value::Text("expert_dn_native"))])?;
+    let mut args = [
+        Arg::Read(h_codes),
+        Arg::Read(h_scales),
+        Arg::Read(aligned),
+        Arg::Read(down),
+        Arg::Read(ws_raw),
+        Arg::from(0i64),
+        Arg::Write(out),
+        Arg::from(width),
+        Arg::from(depth),
+        Arg::from(held),
+        Arg::from(grouping.capacity),
+        Arg::from(grouping.tiles),
+        Arg::from(grouping.tile),
+        Arg::from(grid_blocks),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+    ];
+    compute::launch(&module, Grid::linear(1), &mut args)
 }
 
 struct ExpertUpKernel;
@@ -594,6 +602,71 @@ impl Kernel<ExpertDown> for ExpertDownKernel {
 }
 
 operator! {
+    /// Hardware `REDG.E.ADD.F32x4` variant of [`ExpertDown`]: runs 5-stage 2-CTA/SM `S5C2` `N=128`
+    /// `tcgen05` routed down projection directly into L2-hot FP32 `accum` `[tokens, width]`
+    /// (seeded with shared-expert output), then converts `accum` into BF16 `out` — eliminating
+    /// `[tokens * top, width]` BF16 `products` and standalone combine at high BS.
+    ExpertDownAccum, ExpertDownAccumArgs = "expert_down_accum" {
+        h_codes: read,
+        h_scales: read,
+        aligned: read,
+        down: read,
+        scale: read,
+        top: integer,
+        accum: write,
+        out: write,
+    }
+}
+
+struct ExpertDownAccumKernel;
+
+impl Kernel<ExpertDownAccum> for ExpertDownAccumKernel {
+    fn launch(&self, a: ExpertDownAccumArgs<'_>) -> Result<()> {
+        let tokens = a.accum.len();
+        if tokens == 0 {
+            return Ok(());
+        }
+        let (width, depth) = (a.accum.width(), a.h_codes.width());
+        // A 1-element `out` sentinel selects native `mode = 2` (skip `cast_f32_to_bf16_kernel`),
+        // leaving the accumulated FP32 `[tokens, width]` tensor in `accum` for direct F32
+        // `AllReduceHcPost*` (`kFlagInputF32`).
+        let skip_cast = a.out.shape().len() == 1 && a.out.len() == 1;
+        let held = a.down.len();
+        let grouping = Grouping::new(tokens * a.top, held);
+        let sms = device_sms()?;
+        let grid_blocks = (grouping.tiles * (width / 128)).clamp(1, 3 * sms);
+        let module = compute::module(
+            MOE_DN_SM100,
+            &[("kernel", Value::Text("expert_dn_accum_native"))],
+        )?;
+        let mut args = [
+            Arg::Read(a.h_codes),
+            Arg::Read(a.h_scales),
+            Arg::Read(a.aligned),
+            Arg::Read(a.down),
+            Arg::Read(a.scale),
+            Arg::Write(&mut *a.accum),
+            if skip_cast {
+                Arg::from(0i64)
+            } else {
+                Arg::Write(a.out)
+            },
+            Arg::from(width),
+            Arg::from(depth),
+            Arg::from(held),
+            Arg::from(grouping.capacity),
+            Arg::from(grouping.tiles),
+            Arg::from(grouping.tile),
+            Arg::from(grid_blocks),
+            Arg::from(a.top),
+            Arg::from(tokens),
+            Arg::from(if skip_cast { 2i64 } else { 1i64 }),
+        ];
+        compute::launch(&module, Grid::linear(1), &mut args)
+    }
+}
+
+operator! {
     /// Fused Blackwell `sm_100a` `tcgen05` MXFP8 shared-expert up/gate projection + bounded
     /// SwiGLU + per-32 E4M3 quantization: outputs `(h_codes, h_scales)` `[rows, inter]`.
     SharedUpSwigluQuant, SharedUpSwigluQuantArgs = "shared_up_swiglu_quant_sm100" {
@@ -617,86 +690,90 @@ impl Kernel<SharedUpSwigluQuant> for SharedUpSwigluQuantKernel {
         }
         let depth = a.codes.width();
         let inter = a.h_codes.width();
+        let swizzle_scales = a.h_scales.shape().len() == 1;
+        if swizzle_scales {
+            let expected = rows.next_multiple_of(128) * (inter / 32).next_multiple_of(4);
+            if a.h_scales.len() != expected || a.h_scales.dtype() != DType::U8 {
+                return Err(Error::new(format!(
+                    "shared_up_swiglu_quant_sm100: 1D swizzled h_scales shape {:?} ({}), expected [{expected}] (u8)",
+                    a.h_scales.shape(),
+                    a.h_scales.dtype().name(),
+                )));
+            }
+        }
         let n_tiles = inter / 64;
-        let max_ctas = 3 * device_sms()?;
+        let sms = device_sms()?;
+        let max_ctas = 3 * sms;
 
-        if rows <= 512 && depth >= 256 {
-            let bm = if rows <= 8 {
-                8
-            } else if rows <= 32 {
-                32
-            } else {
-                64
-            };
-            let target_splits = if rows <= 256 { 8 } else { 4 };
+        // Match `bm` to row count (avoiding wasted padding at `rows <= 16` and using `bm = 64`
+        // for `rows > 64` so BS=32/64 run 144 CTAs at 1 CTA/SM with `76.9 KiB` SMEM — halving
+        // weight TMA traffic vs `bm = 32` and leaving `>150 KiB` SMEM free for concurrent
+        // `router_aux`), splitting K up to 8 while `base_ctas < sms`.
+        let bm = if rows <= 8 {
+            8
+        } else if rows <= 16 {
+            16
+        } else if rows <= 64 {
+            32
+        } else {
+            64
+        };
+        let tiles_m = rows.div_ceil(bm);
+        let base_ctas = n_tiles * tiles_m;
+        let limit_bits = i64::from(a.limit.to_bits());
+        let swizzle_flag = i64::from(swizzle_scales);
+        let module = compute::module(
+            MOE_SHARED_UP_SM100,
+            &[("kernel", Value::Text("shared_up_native"))],
+        )?;
+
+        if base_ctas < sms && depth >= 256 {
+            let target_splits = (sms / base_ctas).clamp(2, 8);
             let chunk_k = (depth / 128).div_ceil(target_splits) * 128;
             let splits = depth.div_ceil(chunk_k);
-            let tiles_m = rows.div_ceil(bm);
-            let grid_blocks = (n_tiles * tiles_m * splits).clamp(1, max_ctas);
+            let grid_blocks = (base_ctas * splits).clamp(1, max_ctas);
             let mut part = Tensor::temporary(&[splits, rows, 2 * inter], DType::F32);
-            let mut tmap_ws = Tensor::temporary(&[(grid_blocks + 1) * 256], DType::U8);
-
-            launch_moe_cuda(
-                &[
-                    ("kernel", Value::Text("shared_up_sk_sm100")),
-                    ("bm", Value::from(bm)),
-                    ("stages", Value::Integer(3)),
-                ],
-                [grid_blocks, 1, 1],
-                &mut [
-                    Arg::Read(a.codes),
-                    Arg::Read(a.scales),
-                    Arg::Read(a.weight),
-                    Arg::Read(a.w_scale),
-                    Arg::Write(&mut part),
-                    Arg::Write(&mut tmap_ws),
-                    Arg::from(rows),
-                    Arg::from(inter),
-                    Arg::from(depth),
-                    Arg::from(splits),
-                    Arg::from(chunk_k),
-                ],
-            )?;
-            return launch_moe_cuda(
-                &[("kernel", Value::Text("shared_swiglu_quant_reduce_sm100"))],
-                [rows, 1, 1],
-                &mut [
-                    Arg::Read(&part),
-                    Arg::Write(a.h_codes),
-                    Arg::Write(a.h_scales),
-                    Arg::from(rows),
-                    Arg::from(inter),
-                    Arg::from(a.limit),
-                    Arg::from(splits),
-                ],
-            );
-        }
-
-        let bm = 64usize;
-        let tiles_m = rows.div_ceil(bm);
-        let grid_blocks = (n_tiles * tiles_m).clamp(1, max_ctas);
-        let mut tmap_ws = Tensor::temporary(&[(grid_blocks + 1) * 256], DType::U8);
-        launch_moe_cuda(
-            &[
-                ("kernel", Value::Text("shared_up_swiglu_quant_sm100")),
-                ("bm", Value::from(bm)),
-                ("stages", Value::Integer(3)),
-            ],
-            [grid_blocks, 1, 1],
-            &mut [
+            let mut args = [
                 Arg::Read(a.codes),
                 Arg::Read(a.scales),
                 Arg::Read(a.weight),
                 Arg::Read(a.w_scale),
                 Arg::Write(a.h_codes),
                 Arg::Write(a.h_scales),
-                Arg::Write(&mut tmap_ws),
+                Arg::Write(&mut part),
                 Arg::from(rows),
                 Arg::from(inter),
                 Arg::from(depth),
-                Arg::from(a.limit),
-            ],
-        )
+                Arg::from(limit_bits),
+                Arg::from(splits),
+                Arg::from(chunk_k),
+                Arg::from(bm),
+                Arg::from(grid_blocks),
+                Arg::from(swizzle_flag),
+            ];
+            return compute::launch(&module, Grid::linear(1), &mut args);
+        }
+
+        let grid_blocks = base_ctas.clamp(1, max_ctas);
+        let mut args = [
+            Arg::Read(a.codes),
+            Arg::Read(a.scales),
+            Arg::Read(a.weight),
+            Arg::Read(a.w_scale),
+            Arg::Write(a.h_codes),
+            Arg::Write(a.h_scales),
+            Arg::from(0i64),
+            Arg::from(rows),
+            Arg::from(inter),
+            Arg::from(depth),
+            Arg::from(limit_bits),
+            Arg::from(1i64),
+            Arg::from(depth),
+            Arg::from(bm),
+            Arg::from(grid_blocks),
+            Arg::from(swizzle_flag),
+        ];
+        compute::launch(&module, Grid::linear(1), &mut args)
     }
 }
 
@@ -734,29 +811,27 @@ impl Kernel<SharedDownCombine> for SharedDownCombineKernel {
         let n_tiles = width / 128;
         let tiles_m = rows.div_ceil(bm);
         let grid_blocks = (n_tiles * tiles_m).clamp(1, 3 * device_sms()?);
-        let mut tmap_ws = Tensor::temporary(&[(grid_blocks + 1) * 256], DType::U8);
-
-        launch_moe_cuda(
+        let module = compute::module(
+            MOE_SM100,
             &[
-                ("kernel", Value::Text("shared_down_combine_sm100")),
-                ("bm", Value::from(bm)),
-                ("stages", Value::Integer(3)),
+                ("kernel", Value::Text("shared_dn_native")),
                 ("top", Value::from(a.top)),
             ],
-            [grid_blocks, 1, 1],
-            &mut [
-                Arg::Read(a.h_codes),
-                Arg::Read(a.h_scales),
-                Arg::Read(a.weight),
-                Arg::Read(a.w_scale),
-                Arg::Read(a.products),
-                Arg::Write(a.out),
-                Arg::Write(&mut tmap_ws),
-                Arg::from(rows),
-                Arg::from(width),
-                Arg::from(depth),
-            ],
-        )
+        )?;
+        let mut args = [
+            Arg::Read(a.h_codes),
+            Arg::Read(a.h_scales),
+            Arg::Read(a.weight),
+            Arg::Read(a.w_scale),
+            Arg::Read(a.products),
+            Arg::Write(a.out),
+            Arg::from(rows),
+            Arg::from(width),
+            Arg::from(depth),
+            Arg::from(bm),
+            Arg::from(grid_blocks),
+        ];
+        compute::launch(&module, Grid::linear(1), &mut args)
     }
 }
 
@@ -809,6 +884,7 @@ pub(super) fn register() {
     register::kernel::<Align>("", AlignKernel);
     register::kernel::<ExpertUp>("", ExpertUpKernel);
     register::kernel::<ExpertDown>("", ExpertDownKernel);
+    register::kernel::<ExpertDownAccum>("", ExpertDownAccumKernel);
     register::kernel::<SharedUpSwigluQuant>("", SharedUpSwigluQuantKernel);
     register::kernel::<SharedDownCombine>("", SharedDownCombineKernel);
     register::kernel::<Combine>("", CombineKernel);

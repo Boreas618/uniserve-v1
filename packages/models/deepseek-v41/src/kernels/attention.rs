@@ -142,10 +142,12 @@ impl Kernel<Attend> for AttendKernel {
             let width = a.win_plane.width();
             let page_size = a.win_plane.shape()[1];
             let pitch = a.place.tables.width();
-            let page_stride = shared_stride(&[a.win_plane, a.src_plane])?;
-            let use_h32 = heads == 32 && tokens >= 9;
+            let use_g4 = heads == 16 && (topk == 0 || topk == 512) && tokens >= 256;
+            let use_h32 = !use_g4 && heads == 32 && tokens >= 9;
             let parts = if topk == 0 {
                 1
+            } else if use_g4 {
+                if tokens.div_ceil(4) * 2 <= sms { 2 } else { 1 }
             } else if use_h32 {
                 if tokens <= 32 {
                     4
@@ -167,15 +169,20 @@ impl Kernel<Attend> for AttendKernel {
             };
             let mut partial = match parts {
                 1 => Tensor::temporary(&[1], DType::F32),
-                _ => Tensor::temporary(&[tokens, heads, parts, dim + 2], DType::F32),
+                // 16B-aligned stride (`dim + 4 = 516` floats) for vectorized `float4` partial IO.
+                _ => Tensor::temporary(&[tokens, heads, parts, dim + 4], DType::F32),
             };
             let list_arg = if topk == 0 { a.place.positions } else { a.list };
-            let kernel_name = if use_h32 {
+            let kernel_name = if use_g4 {
+                "attend_g4_k64_cuda"
+            } else if use_h32 {
                 "attend_h32_cuda"
             } else {
-                "attend_cuda"
+                "attend_h16_8w_cuda"
             };
-            let grid_blocks = if use_h32 {
+            let grid_blocks = if use_g4 {
+                [(tokens.div_ceil(4) * parts).min(sms), 1, 1]
+            } else if use_h32 {
                 [(tokens * parts).min(2 * sms), 1, 1]
             } else {
                 [tokens, heads / 16, parts]
@@ -210,7 +217,7 @@ impl Kernel<Attend> for AttendKernel {
                 Arg::from(tokens),
                 Arg::from(width),
                 Arg::from(pitch),
-                Arg::from(page_stride),
+                Arg::from(shared_stride(&[a.win_plane, a.src_plane])?),
                 Arg::from(a.window),
                 Arg::from(entry),
                 Arg::from(a.scale),
@@ -441,141 +448,287 @@ impl Op for AttendInvQuant {
     }
 }
 
-struct AttendInvQuantKernel;
+/// Fused forward Q partial-RoPE + attention + inverse partial-RoPE + per-32 MXFP8 quantization.
+/// Eliminates the standalone `RopeHeads` launch and BF16 query round-trip on Blackwell `sm_100a`.
+pub struct AttendRopeInvQuant;
 
-impl Kernel<AttendInvQuant> for AttendInvQuantKernel {
-    fn launch(&self, a: AttendInvQuantArgs<'_>) -> Result<()> {
-        let shape = a.query.shape();
-        let (tokens, heads, dim) = (shape[0], shape[1], shape[2]);
+impl Op for AttendRopeInvQuant {
+    const NAME: &'static str = "attend_rope_inv_quant";
+    type Args<'a> = AttendInvQuantArgs<'a>;
+
+    fn arguments<'a>(a: &'a mut AttendInvQuantArgs<'_>) -> Vec<Arg<'a>> {
+        AttendInvQuant::arguments(a)
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<AttendInvQuantArgs<'a>> {
+        AttendInvQuant::from_arguments(arguments)
+    }
+}
+
+/// Standalone once-per-indexer 4-token selection deduplication (`dsv41_dedup_selection_g4_cuda`):
+/// emits deterministic `meta[num_groups, 16]` and pre-resolved `(held_slot << 4) | vmask`
+/// `upack[num_groups, 2048]` shared by all layers consuming that indexer selection.
+pub struct DedupSelectionG4;
+
+/// The arguments of [`DedupSelectionG4`].
+pub struct DedupSelectionG4Args<'a> {
+    pub list: &'a Tensor,
+    pub place: Place<'a>,
+    pub window: usize,
+    pub ratio: usize,
+    pub page_size: usize,
+    pub meta: &'a mut Tensor,
+    pub upack: &'a mut Tensor,
+}
+
+impl Op for DedupSelectionG4 {
+    const NAME: &'static str = "dedup_selection_g4";
+    type Args<'a> = DedupSelectionG4Args<'a>;
+
+    fn arguments<'a>(a: &'a mut DedupSelectionG4Args<'_>) -> Vec<Arg<'a>> {
+        let mut arguments = vec![Arg::Read(a.list)];
+        arguments.extend(a.place.arguments());
+        arguments.extend([
+            Arg::from(a.window),
+            Arg::from(a.ratio),
+            Arg::from(a.page_size),
+            Arg::Write(a.meta),
+            Arg::Write(a.upack),
+        ]);
+        arguments
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<DedupSelectionG4Args<'a>> {
+        let [
+            list,
+            tables,
+            slots,
+            positions,
+            offsets,
+            window,
+            ratio,
+            page_size,
+            meta,
+            upack,
+        ] = listed(Self::NAME, arguments)?;
+        Ok(DedupSelectionG4Args {
+            list: list.read()?,
+            place: Place::from_arguments([tables, slots, positions, offsets])?,
+            window: window.integer()?,
+            ratio: ratio.integer()?,
+            page_size: page_size.integer()?,
+            meta: meta.write()?,
+            upack: upack.write()?,
+        })
+    }
+}
+
+/// The arguments of [`AttendRopeInvQuantDedup`].
+pub struct AttendRopeInvQuantDedupArgs<'a> {
+    pub attend: AttendInvQuantArgs<'a>,
+    pub dedup_meta: &'a Tensor,
+    pub dedup_upack: &'a Tensor,
+}
+
+/// Fused forward Q partial-RoPE + 4-token request-grouped sparse attention consuming pre-deduped
+/// `(dedup_meta, dedup_upack)` + inverse partial-RoPE + per-32 MXFP8 quantization.
+pub struct AttendRopeInvQuantDedup;
+
+impl Op for AttendRopeInvQuantDedup {
+    const NAME: &'static str = "attend_rope_inv_quant_dedup";
+    type Args<'a> = AttendRopeInvQuantDedupArgs<'a>;
+
+    fn arguments<'a>(a: &'a mut AttendRopeInvQuantDedupArgs<'_>) -> Vec<Arg<'a>> {
+        let mut arguments = AttendInvQuant::arguments(&mut a.attend);
+        arguments.extend([Arg::Read(a.dedup_meta), Arg::Read(a.dedup_upack)]);
+        arguments
+    }
+
+    fn from_arguments<'a>(mut arguments: Vec<Arg<'a>>) -> Result<AttendRopeInvQuantDedupArgs<'a>> {
+        let len = arguments.len();
+        let (Some(dedup_upack), Some(dedup_meta)) = (arguments.pop(), arguments.pop()) else {
+            return Err(evoserve::Error::new(format!(
+                "{} takes 29 arguments, got {len}",
+                Self::NAME
+            )));
+        };
+        if arguments.len() != 27 {
+            return Err(evoserve::Error::new(format!(
+                "{} takes 29 arguments, got {len}",
+                Self::NAME
+            )));
+        }
+        Ok(AttendRopeInvQuantDedupArgs {
+            attend: AttendInvQuant::from_arguments(arguments)?,
+            dedup_meta: dedup_meta.read()?,
+            dedup_upack: dedup_upack.read()?,
+        })
+    }
+}
+
+struct AttendInvQuantKernel;
+struct AttendRopeInvQuantKernel;
+struct DedupSelectionG4Kernel;
+struct AttendRopeInvQuantDedupKernel;
+
+impl Kernel<DedupSelectionG4> for DedupSelectionG4Kernel {
+    fn launch(&self, a: DedupSelectionG4Args<'_>) -> Result<()> {
+        let tokens = a.list.len();
         if tokens == 0 {
             return Ok(());
         }
-        let (topk, ratio, entry) = match a.source {
-            Some(source) => (a.list.width(), source.ratio, source.entry_off),
-            None => (0, 1, 0),
-        };
-        let rope_dim = 2 * a.rotation.freq.len();
+        let topk = a.list.width();
+        let requests = a.place.offsets.len() - 1;
+        let pitch = a.place.tables.width();
+        let num_groups = tokens.div_ceil(4);
+        let module = compute::module(
+            ATTEND_SM100,
+            &[
+                ("kernel", Value::Text("dedup_selection_g4_cuda")),
+                ("WINDOW", Value::from(a.window)),
+                ("TOPK", Value::from(topk)),
+                ("RATIO", Value::from(a.ratio)),
+                ("PAGE", Value::from(a.page_size)),
+            ],
+        )?;
+        let mut args = vec![
+            Arg::Read(a.list),
+            Arg::Read(a.place.tables),
+            Arg::Read(a.place.slots),
+            Arg::Read(a.place.positions),
+            Arg::Read(a.place.offsets),
+            Arg::Write(a.meta),
+            Arg::Write(a.upack),
+            Arg::from(requests),
+            Arg::from(tokens),
+            Arg::from(pitch),
+        ];
+        compute::launch(
+            &module,
+            Grid {
+                blocks: [num_groups, 1, 1],
+            },
+            &mut args,
+        )
+    }
+}
 
-        if is_sm100()?
-            && dim == 512
-            && heads.is_multiple_of(16)
-            && rope_dim == 64
-            && a.query.dtype() == DType::Bf16
-            && (topk == 0 || topk.is_multiple_of(64))
-        {
-            let sms = device_sms()?;
-            let requests = a.place.offsets.len() - 1;
-            let width = a.win_plane.width();
-            let page_size = a.win_plane.shape()[1];
-            let pitch = a.place.tables.width();
-            let page_stride = shared_stride(&[a.win_plane, a.src_plane])?;
-            let use_h32 = heads == 32 && tokens >= 9;
-            let parts = if topk == 0 {
-                1
-            } else if use_h32 {
-                if tokens <= 32 {
-                    4
-                } else if tokens <= 64 {
-                    2
-                } else {
-                    1
-                }
-            } else if tokens <= 4 {
-                10
-            } else if tokens <= 32 {
-                5
-            } else if tokens <= 64 {
+fn launch_attend_inv_quant(
+    a: AttendInvQuantArgs<'_>,
+    rope_q: bool,
+    dedup: Option<(&Tensor, &Tensor)>,
+) -> Result<()> {
+    let shape = a.query.shape();
+    let (tokens, heads, dim) = (shape[0], shape[1], shape[2]);
+    if tokens == 0 {
+        return Ok(());
+    }
+    let (topk, ratio, entry) = match a.source {
+        Some(source) => (a.list.width(), source.ratio, source.entry_off),
+        None => (0, 1, 0),
+    };
+    let rope_dim = 2 * a.rotation.freq.len();
+
+    if is_sm100()?
+        && dim == 512
+        && heads.is_multiple_of(16)
+        && rope_dim == 64
+        && a.query.dtype() == DType::Bf16
+        && (topk == 0 || topk.is_multiple_of(64))
+    {
+        let sms = device_sms()?;
+        let requests = a.place.offsets.len() - 1;
+        let width = a.win_plane.width();
+        let page_size = a.win_plane.shape()[1];
+        let pitch = a.place.tables.width();
+        // Dispatch 4-token request-grouped `attend_g4_k64_cuda` at `tokens >= 256` (BS>=64 verify
+        // & prefill) for both sparse (`topk == 512`) and window-only (`topk == 0`) layers, keeping
+        // `h16_8w` (2 CTAs/SM, 256 CTAs at BS=32) for BS=1..32 (`tokens <= 128`) where 32 CTAs of
+        // `g4_k64` under-fills 148 SMs. When `num_groups * 2 <= sms` (e.g. BS=64: 64 groups ->
+        // 128 CTAs = 86.5% SM util), cluster-fused `parts=2` halves per-CTA KV/epilogue work
+        // (including splitting the 3 window blocks 2+1 for `topk == 0`), while large prefill
+        // (`num_groups * 2 > sms`) stays `parts=1`.
+        let use_g4 = heads == 16 && (topk == 0 || topk == 512) && tokens >= 256;
+        let prededup = if use_g4 && topk == 512 { dedup } else { None };
+        let use_h32 = !rope_q && !use_g4 && heads == 32 && tokens >= 9;
+        let parts = if use_g4 {
+            if tokens.div_ceil(4) * 2 <= sms { 2 } else { 1 }
+        } else if topk == 0 {
+            1
+        } else if use_h32 {
+            if tokens <= 32 {
                 4
-            } else if tokens <= 128 {
+            } else if tokens <= 64 {
                 2
             } else {
                 1
-            };
-            let list_arg = if topk == 0 { a.place.positions } else { a.list };
-            let kernel_name = if use_h32 {
-                "attend_h32_cuda"
-            } else {
-                "attend_cuda"
-            };
-            let grid_blocks = if use_h32 {
-                [(tokens * parts).min(2 * sms), 1, 1]
-            } else {
-                [tokens, heads / 16, parts]
-            };
-            let (factor, low, high) = a.rotation.yarn.unwrap_or((1.0, 0.0, 1.0));
-            let has_yarn = a.rotation.yarn.is_some();
-
-            if parts == 1 {
-                let mut partial = Tensor::temporary(&[1], DType::F32);
-                let module = compute::module(
-                    ATTEND_SM100,
-                    &[
-                        ("kernel", Value::Text(kernel_name)),
-                        ("HEADS", Value::from(heads)),
-                        ("DIM", Value::from(dim)),
-                        ("WINDOW", Value::from(a.positions)),
-                        ("TOPK", Value::from(topk)),
-                        ("RATIO", Value::from(ratio)),
-                        ("PARTS", Value::from(parts)),
-                        ("PAGE", Value::from(page_size)),
-                        ("YARN", Value::Bool(has_yarn)),
-                        ("FUSE_QUANT", Value::Bool(true)),
-                    ],
-                )?;
-                let mut args = vec![
-                    Arg::Read(a.query),
-                    Arg::Read(list_arg),
-                    Arg::Read(a.win_plane),
-                    Arg::Read(a.src_plane),
-                    Arg::Read(a.place.tables),
-                    Arg::Read(a.place.slots),
-                    Arg::Read(a.sink),
-                    Arg::Read(a.place.positions),
-                    Arg::Read(a.place.offsets),
-                    Arg::Read(a.rotation.freq),
-                    Arg::Write(a.codes),
-                    Arg::Write(a.scales),
-                    Arg::Write(&mut partial),
-                    Arg::from(requests),
-                    Arg::from(tokens),
-                    Arg::from(width),
-                    Arg::from(pitch),
-                    Arg::from(page_stride),
-                    Arg::from(a.window),
-                    Arg::from(entry),
-                    Arg::from(a.scale),
-                    Arg::from(factor),
-                    Arg::from(low),
-                    Arg::from(high),
-                ];
-                return compute::launch(
-                    &module,
-                    Grid {
-                        blocks: grid_blocks,
-                    },
-                    &mut args,
-                );
             }
+        } else if tokens <= 4 {
+            10
+        } else if tokens <= 32 {
+            5
+        } else if tokens <= 64 {
+            4
+        } else if tokens <= 128 {
+            2
+        } else {
+            1
+        };
+        let list_arg = if topk == 0 { a.place.positions } else { a.list };
+        let kernel_name = if use_g4 {
+            "attend_g4_k64_cuda"
+        } else if use_h32 {
+            "attend_h32_cuda"
+        } else {
+            "attend_h16_8w_cuda"
+        };
+        // Fuse split-K reduction + inverse RoPE + MXFP8 quantization directly in Blackwell
+        // thread-block cluster DSMEM (`num_ctas = parts`) for `heads == 16` when `parts` is 2
+        // (`g4_k64` at BS=64, `h16_8w` at BS=32) or 4 (`h16_8w` at BS=16), eliminating both the
+        // `[tokens, 16, parts, 516]` FP32 partial HBM round-trip and the second reducer launch.
+        let cluster_reduce = heads == 16
+            && ((use_g4 && parts == 2) || (!use_g4 && !use_h32 && (parts == 2 || parts == 4)));
+        let grid_blocks = if use_g4 {
+            let cap = if cluster_reduce { sms & !1 } else { sms };
+            [(tokens.div_ceil(4) * parts).min(cap), 1, 1]
+        } else if use_h32 {
+            [(tokens * parts).min(2 * sms), 1, 1]
+        } else if cluster_reduce {
+            [tokens * parts, 1, 1]
+        } else {
+            [tokens, heads / 16, parts]
+        };
+        let (factor, low, high) = a.rotation.yarn.unwrap_or((1.0, 0.0, 1.0));
+        let has_yarn = a.rotation.yarn.is_some();
 
-            let mut dummy_out = Tensor::temporary(&[1], DType::Bf16);
-            let mut partial = Tensor::temporary(&[tokens, heads, parts, dim + 2], DType::F32);
-            let module = compute::module(
-                ATTEND_SM100,
-                &[
-                    ("kernel", Value::Text(kernel_name)),
-                    ("HEADS", Value::from(heads)),
-                    ("DIM", Value::from(dim)),
-                    ("WINDOW", Value::from(a.positions)),
-                    ("TOPK", Value::from(topk)),
-                    ("RATIO", Value::from(ratio)),
-                    ("PARTS", Value::from(parts)),
-                    ("PAGE", Value::from(page_size)),
-                    ("FUSE_QUANT", Value::Bool(false)),
-                ],
-            )?;
-            let mut args = vec![
-                Arg::Read(a.query),
-                Arg::Read(list_arg),
+        if parts == 1 || cluster_reduce {
+            let mut partial = Tensor::temporary(&[1], DType::F32);
+            let mut fields = vec![
+                ("kernel", Value::Text(kernel_name)),
+                ("HEADS", Value::from(heads)),
+                ("DIM", Value::from(dim)),
+                ("WINDOW", Value::from(a.positions)),
+                ("TOPK", Value::from(topk)),
+                ("RATIO", Value::from(ratio)),
+                ("PARTS", Value::from(parts)),
+                ("PAGE", Value::from(page_size)),
+                ("YARN", Value::Bool(has_yarn)),
+                ("FUSE_QUANT", Value::Bool(true)),
+                ("ROPE_Q", Value::Bool(rope_q)),
+            ];
+            if use_g4 {
+                fields.push(("PREDEDUP", Value::Bool(prededup.is_some())));
+            }
+            if cluster_reduce {
+                fields.push(("CLUSTER_REDUCE", Value::Bool(true)));
+            }
+            let module = compute::module(ATTEND_SM100, &fields)?;
+            let mut args = vec![Arg::Read(a.query), Arg::Read(list_arg)];
+            if let Some((dedup_meta, dedup_upack)) = prededup {
+                args.push(Arg::Read(dedup_meta));
+                args.push(Arg::Read(dedup_upack));
+            }
+            args.extend([
                 Arg::Read(a.win_plane),
                 Arg::Read(a.src_plane),
                 Arg::Read(a.place.tables),
@@ -583,80 +736,180 @@ impl Kernel<AttendInvQuant> for AttendInvQuantKernel {
                 Arg::Read(a.sink),
                 Arg::Read(a.place.positions),
                 Arg::Read(a.place.offsets),
-                Arg::Write(&mut dummy_out),
+                Arg::Read(a.rotation.freq),
+                Arg::Write(a.codes),
+                Arg::Write(a.scales),
                 Arg::Write(&mut partial),
                 Arg::from(requests),
                 Arg::from(tokens),
                 Arg::from(width),
                 Arg::from(pitch),
-                Arg::from(page_stride),
+                Arg::from(shared_stride(&[a.win_plane, a.src_plane])?),
                 Arg::from(a.window),
                 Arg::from(entry),
                 Arg::from(a.scale),
-            ];
-            compute::launch(
+                Arg::from(factor),
+                Arg::from(low),
+                Arg::from(high),
+            ]);
+            return compute::launch(
                 &module,
                 Grid {
                     blocks: grid_blocks,
                 },
                 &mut args,
-            )?;
-
-            let reduce_mod = compute::module(
-                ATTEND_SM100,
-                &[
-                    ("kernel", Value::Text("attend_reduce_inv_quant_cuda")),
-                    ("HEADS", Value::from(heads)),
-                    ("DIM", Value::from(dim)),
-                    ("PARTS", Value::from(parts)),
-                    ("YARN", Value::Bool(has_yarn)),
-                ],
-            )?;
-            let mut rargs = vec![
-                Arg::Read(&partial),
-                Arg::Read(a.sink),
-                Arg::Read(a.place.positions),
-                Arg::Read(a.rotation.freq),
-                Arg::Write(a.codes),
-                Arg::Write(a.scales),
-                Arg::from(factor),
-                Arg::from(low),
-                Arg::from(high),
-            ];
-            return compute::launch(
-                &reduce_mod,
-                Grid {
-                    blocks: [tokens, heads, 1],
-                },
-                &mut rargs,
             );
         }
 
-        let mut attended = a.query.like();
-        AttendKernel.launch(AttendArgs {
-            query: a.query,
-            list: a.list,
-            win_plane: a.win_plane,
-            src_plane: a.src_plane,
-            place: a.place,
-            sink: a.sink,
-            window: a.window,
-            positions: a.positions,
-            source: a.source,
-            scale: a.scale,
-            out: &mut attended,
-        })?;
-        RopeHeadsInvQuantKernel.launch(RopeHeadsInvQuantArgs {
-            x: &attended,
-            positions: a.place.positions,
-            rotation: a.rotation,
-            codes: a.codes,
-            scales: a.scales,
-        })
+        let mut dummy_out = Tensor::temporary(&[1], DType::Bf16);
+        // 16B-aligned stride (`dim + 4 = 516` floats) enables `STG.E.128`/`LDG.E.128` partial IO.
+        let mut partial = Tensor::temporary(&[tokens, heads, parts, dim + 4], DType::F32);
+        let mut fields = vec![
+            ("kernel", Value::Text(kernel_name)),
+            ("HEADS", Value::from(heads)),
+            ("DIM", Value::from(dim)),
+            ("WINDOW", Value::from(a.positions)),
+            ("TOPK", Value::from(topk)),
+            ("RATIO", Value::from(ratio)),
+            ("PARTS", Value::from(parts)),
+            ("PAGE", Value::from(page_size)),
+            ("YARN", Value::Bool(has_yarn)),
+            ("FUSE_QUANT", Value::Bool(false)),
+            ("ROPE_Q", Value::Bool(rope_q)),
+        ];
+        if use_g4 {
+            fields.push(("PREDEDUP", Value::Bool(prededup.is_some())));
+        }
+        let module = compute::module(ATTEND_SM100, &fields)?;
+        let mut args = vec![Arg::Read(a.query), Arg::Read(list_arg)];
+        if let Some((dedup_meta, dedup_upack)) = prededup {
+            args.push(Arg::Read(dedup_meta));
+            args.push(Arg::Read(dedup_upack));
+        }
+        args.extend([
+            Arg::Read(a.win_plane),
+            Arg::Read(a.src_plane),
+            Arg::Read(a.place.tables),
+            Arg::Read(a.place.slots),
+            Arg::Read(a.sink),
+            Arg::Read(a.place.positions),
+            Arg::Read(a.place.offsets),
+        ]);
+        if rope_q {
+            args.push(Arg::Read(a.rotation.freq));
+        }
+        args.extend([
+            Arg::Write(&mut dummy_out),
+            Arg::Write(&mut partial),
+            Arg::from(requests),
+            Arg::from(tokens),
+            Arg::from(width),
+            Arg::from(pitch),
+            Arg::from(shared_stride(&[a.win_plane, a.src_plane])?),
+            Arg::from(a.window),
+            Arg::from(entry),
+            Arg::from(a.scale),
+        ]);
+        if rope_q {
+            args.extend([Arg::from(factor), Arg::from(low), Arg::from(high)]);
+        }
+        compute::launch(
+            &module,
+            Grid {
+                blocks: grid_blocks,
+            },
+            &mut args,
+        )?;
+
+        // When `tokens` covers at least half the SMs with 16-warp CTAs (`heads == 16`), use the
+        // 1-CTA/token fused reducer (16x fewer CTAs & `dsv41_sincosf` calls, `STG.E.128` output).
+        let use_tok_reduce = heads == 16 && tokens * 2 >= sms;
+        let (reduce_kernel, reduce_grid) = if use_tok_reduce {
+            ("attend_reduce_inv_quant_tok_cuda", [tokens, 1, 1])
+        } else {
+            ("attend_reduce_inv_quant_cuda", [tokens, heads, 1])
+        };
+        let reduce_mod = compute::module(
+            ATTEND_SM100,
+            &[
+                ("kernel", Value::Text(reduce_kernel)),
+                ("HEADS", Value::from(heads)),
+                ("DIM", Value::from(dim)),
+                ("PARTS", Value::from(parts)),
+                ("YARN", Value::Bool(has_yarn)),
+            ],
+        )?;
+        let mut rargs = vec![
+            Arg::Read(&partial),
+            Arg::Read(a.sink),
+            Arg::Read(a.place.positions),
+            Arg::Read(a.rotation.freq),
+            Arg::Write(a.codes),
+            Arg::Write(a.scales),
+            Arg::from(factor),
+            Arg::from(low),
+            Arg::from(high),
+        ];
+        return compute::launch(
+            &reduce_mod,
+            Grid {
+                blocks: reduce_grid,
+            },
+            &mut rargs,
+        );
+    }
+
+    if rope_q {
+        return Err(evoserve::Error::new(
+            "attend_rope_inv_quant requires sm_100+ with head_dim=512, rope_dim=64, heads%16==0",
+        ));
+    }
+
+    let mut attended = a.query.like();
+    AttendKernel.launch(AttendArgs {
+        query: a.query,
+        list: a.list,
+        win_plane: a.win_plane,
+        src_plane: a.src_plane,
+        place: a.place,
+        sink: a.sink,
+        window: a.window,
+        positions: a.positions,
+        source: a.source,
+        scale: a.scale,
+        out: &mut attended,
+    })?;
+    RopeHeadsInvQuantKernel.launch(RopeHeadsInvQuantArgs {
+        x: &attended,
+        positions: a.place.positions,
+        rotation: a.rotation,
+        codes: a.codes,
+        scales: a.scales,
+    })
+}
+
+impl Kernel<AttendInvQuant> for AttendInvQuantKernel {
+    fn launch(&self, a: AttendInvQuantArgs<'_>) -> Result<()> {
+        launch_attend_inv_quant(a, false, None)
+    }
+}
+
+impl Kernel<AttendRopeInvQuant> for AttendRopeInvQuantKernel {
+    fn launch(&self, a: AttendInvQuantArgs<'_>) -> Result<()> {
+        launch_attend_inv_quant(a, true, None)
+    }
+}
+
+impl Kernel<AttendRopeInvQuantDedup> for AttendRopeInvQuantDedupKernel {
+    fn launch(&self, a: AttendRopeInvQuantDedupArgs<'_>) -> Result<()> {
+        launch_attend_inv_quant(a.attend, true, Some((a.dedup_meta, a.dedup_upack)))
     }
 }
 
 pub(super) fn register() {
     register::kernel::<Attend>("", AttendKernel);
     register::kernel::<AttendInvQuant>("", AttendInvQuantKernel);
+    register::kernel::<AttendRopeInvQuant>("", AttendRopeInvQuantKernel);
+    register::kernel::<DedupSelectionG4>("", DedupSelectionG4Kernel);
+    register::kernel::<AttendRopeInvQuantDedup>("", AttendRopeInvQuantDedupKernel);
 }

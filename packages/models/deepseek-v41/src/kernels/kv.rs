@@ -1,12 +1,12 @@
 //! Compact 16-plane KV context descriptors (`SourceRows`, `Place`), key commit, and compression.
 
-use evoserve::compute::{Arg, Constant, Value};
+use evoserve::compute::{self, Arg, Constant, Grid, Value};
 use evoserve::kernel::{Kernel, Op, listed};
-use evoserve::tensor::Tensor;
+use evoserve::tensor::{DType, Tensor};
 use evoserve::{Result, register};
 
 use super::rope::Rotation;
-use super::{Param, launch, request_lanes, warps};
+use super::{HC_ROPE_QUANT_SM100, Param, is_sm100, launch, request_lanes, warps};
 
 /// Where a compressing source's values lie across the 16-plane compact context layout.
 #[derive(Clone, Copy, Debug)]
@@ -360,9 +360,67 @@ impl Kernel<Compress> for CompressKernel {
         if tokens == 0 {
             return Ok(());
         }
+        let source = a.source;
+        if is_sm100()?
+            && matches!(source.ratio, 1 | 2)
+            && dim == 512
+            && a.wk.len() == 128
+            && a.rotation.freq.len() == 32
+            && a.projections.dtype() == DType::F32
+            && a.norm.dtype() == DType::Bf16
+            && a.wk.dtype() == DType::Bf16
+            && a.k_norm.dtype() == DType::Bf16
+            && a.rotation.freq.dtype() == DType::F32
+            && a.src_plane.dtype() == DType::Bf16
+            && a.pool_kv_plane.dtype() == DType::Bf16
+            && a.pool_sc_plane.dtype() == DType::Bf16
+        {
+            let requests = a.place.offsets.len() - 1;
+            let width = a.src_plane.width();
+            let pitch = a.place.tables.width();
+            let page_size = a.src_plane.shape()[1];
+            let page_stride = page_stride(a.src_plane)?;
+            let (factor, low, high) = a.rotation.yarn.unwrap_or((1.0, 0.0, 1.0));
+            let module = compute::module(
+                HC_ROPE_QUANT_SM100,
+                &[
+                    ("kernel", Value::Text("compress_sm100")),
+                    ("ratio", Value::from(source.ratio)),
+                    ("proj", Value::from(a.projections.width())),
+                    ("yarn", Value::Bool(a.rotation.yarn.is_some())),
+                ],
+            )?;
+            let mut args = vec![
+                Arg::Read(a.projections),
+                Arg::Read(a.norm),
+                Arg::Read(a.wk),
+                Arg::Read(a.k_norm),
+                Arg::Read(a.rotation.freq),
+                Arg::Write(a.src_plane),
+                Arg::Read(a.pool_kv_plane),
+                Arg::Read(a.pool_sc_plane),
+                Arg::Read(a.place.tables),
+                Arg::Read(a.place.slots),
+                Arg::Read(a.place.positions),
+                Arg::Read(a.place.offsets),
+                Arg::from(requests),
+                Arg::from(tokens),
+                Arg::from(width),
+                Arg::from(pitch),
+                Arg::from(page_size),
+                Arg::from(page_stride),
+                Arg::from(source.entry_off),
+                Arg::from(source.key_off),
+                Arg::from(a.eps),
+                Arg::from(factor),
+                Arg::from(low),
+                Arg::from(high),
+            ];
+            return compute::launch(&module, Grid::linear(tokens), &mut args);
+        }
+
         let [page, lanes] = a.place.constants(a.src_plane);
         let sizes = a.place.sizes(a.src_plane)?;
-        let source = a.source;
 
         let mut params = vec![
             Param::Read("proj_ptr", a.projections),
