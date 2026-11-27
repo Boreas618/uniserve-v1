@@ -536,6 +536,65 @@ mod tests {
         assert_eq!(engine.max_num_batched_tokens, None);
     }
 
+    /// An expert union of schedulers lies on one host: one whose one-rank groups span two hosts is
+    /// refused naming both, the same union on one host's GPUs resolves, and dedicated expert
+    /// workers on another host than the attention ranks resolve.
+    #[test]
+    fn an_expert_union_of_schedulers_lies_on_one_host() {
+        let union = |placements: &[&str]| {
+            let groups: String = placements
+                .iter()
+                .enumerate()
+                .map(|(index, ranks)| {
+                    format!(
+                        "[[worker_groups]]\nid = \"model-{index}\"\nranks = [\"{ranks}\"]\n\
+                         queue_depth = 2\n[worker_groups.blocks.model]\n"
+                    )
+                })
+                .collect();
+            package(&format!(
+                "hosts = [\"host-0\", \"host-1\"]\ndata_parallel_size = {}\n\
+                 [admin_config]\njoin = 29731\n\
+                 [moe_config]\nexpert_parallel = true\n{groups}",
+                placements.len()
+            ))
+        };
+
+        let error = lowered(&union(&[
+            "host-0/cuda:0",
+            "host-0/cuda:1",
+            "host-1/cuda:0",
+            "host-1/cuda:1",
+        ]))
+        .expect_err("a union over two hosts resolved");
+        let reason = format!("{error:#}");
+        assert!(
+            reason.contains("host-0, host-1") && reason.contains("one host"),
+            "{reason}"
+        );
+
+        let (_, engine) = lowered(&union(&[
+            "host-1/cuda:0",
+            "host-1/cuda:1",
+            "host-1/cuda:2",
+            "host-1/cuda:3",
+        ]))
+        .unwrap();
+        assert!(engine.expert_union());
+
+        let (_, dedicated) = lowered(&package(
+            "hosts = [\"host-0\", \"host-1\"]\n\
+             [admin_config]\njoin = 29731\n\
+             [moe_config]\nexpert_parallel = true\n\
+             [[worker_groups]]\nid = \"attention\"\nranks = [\"host-0/cuda:0-1\"]\nqueue_depth = 2\n\
+             [worker_groups.blocks.model]\ntensor_parallel_size = 2\n\
+             [[worker_groups]]\nid = \"experts\"\nrole = \"experts\"\nranks = [\"host-1/cuda:0-1\"]\n\
+             queue_depth = 2\n",
+        ))
+        .unwrap();
+        assert!(dedicated.expert_union());
+    }
+
     /// Every egress entry is one dialable address: `<host>:<port>` with a port from 1 to 65535,
     /// or `unix:` and an absolute path; the allowlist is empty unless stated.
     #[test]
