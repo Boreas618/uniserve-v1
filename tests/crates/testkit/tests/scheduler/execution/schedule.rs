@@ -55,6 +55,39 @@ pub(crate) fn ranked() -> registry::Module {
     registry::Module::new(bytes).expect("the module compiles")
 }
 
+/// The module of the deployment `tests/deployments/reclaim`, whose schedule is the package
+/// `reclaim` (`packages/schedules/reclaim`), built once for wasm32 with the cargo that runs the
+/// suite.
+pub(crate) fn reclaim() -> registry::Module {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+
+    let bytes = BYTES.get_or_init(|| {
+        let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("deployments");
+        // The test deployments are a workspace of their own beside this suite's crate.
+        let manifest =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../deployments/Cargo.toml");
+        let build = Command::new(env!("CARGO"))
+            .args(["build", "--release", "--offline", "--quiet"])
+            .args(["--target", "wasm32-unknown-unknown"])
+            .args(["--package", "deployment-reclaim"])
+            .arg("--manifest-path")
+            .arg(&manifest)
+            .arg("--target-dir")
+            .arg(&target)
+            .output()
+            .expect("cargo runs");
+        assert!(
+            build.status.success(),
+            "building the deployment: {}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+
+        std::fs::read(target.join("wasm32-unknown-unknown/release/deployment-reclaim.wasm"))
+            .expect("the build wrote the module")
+    });
+    registry::Module::new(bytes).expect("the module compiles")
+}
+
 /// Which of `low` (priority 5) and `high` (priority 1), submitted together in that order to a
 /// deployment whose steps hold one request, the serving schedule's `pick` serves first: `low` by
 /// arrival, `high` by priority.

@@ -41,7 +41,7 @@
 //! `Prefetch`). A request's input images are inputs of its arrival, whose blocks each step that
 //! reaches them encodes before its forward ([`super::images`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
@@ -593,10 +593,14 @@ impl Scheduler {
     }
 
     /// Lends the machine's decision to the schedule's `pick`: the ready requests, each on its home
-    /// group, and the groups with room, within the step's budget. The machine checks the answer
-    /// (each request on its group, within its stated positions and the budget) and refuses one
-    /// outside the interface as the schedule's fault; an accepted answer's reservations leave as
-    /// `Grow`s.
+    /// group, then the preempted ones as waiting requests, and the groups with room, each with
+    /// the positions a request can take there ([`Scheduler::room_positions`]), within the step's
+    /// budget. The machine checks the answer for the ready requests (each request on its group,
+    /// within its stated positions and the budget) and refuses one outside the interface as the
+    /// schedule's fault; an accepted answer's reservations leave as `Grow`s. The preempted
+    /// requests the answer names are admitted again in the order it names them
+    /// ([`Scheduler::readmit`]) and compute from the next step on: the schedule orders their
+    /// admission as it orders any waiting request's.
     pub(super) fn decide(&mut self) {
         if self.paused || self.serving.deciding() {
             return;
@@ -615,7 +619,14 @@ impl Scheduler {
         // A request is judged for starvation only while it is ready and a group has room.
         self.passed_over
             .retain(|request, _| !groups.is_empty() && requests.contains(&request.0));
-        if requests.is_empty() || groups.is_empty() {
+        // The requests the scheduler preempted that wait still: one that ended meanwhile (a
+        // cancellation, a drain) is forgotten.
+        let waiting: HashSet<u64> = self.serving.preempted().into_iter().collect();
+        self.preempted
+            .retain(|request| waiting.contains(&request.0));
+        let mut preempted: Vec<u64> = self.preempted.iter().map(|request| request.0).collect();
+        preempted.sort_unstable();
+        if (requests.is_empty() && preempted.is_empty()) || groups.is_empty() {
             return;
         }
         let reached = |serving: &evoserve_core::serving::Serving, id: u64| {
@@ -643,7 +654,7 @@ impl Scheduler {
             .collect();
         let frees: HashMap<u32, u32> = groups
             .iter()
-            .map(|&group| (group, self.free_positions(group as usize)))
+            .map(|&group| (group, self.room_positions(group as usize)))
             .collect();
         // A request whose positions are being copied to another group is lent to no decision
         // until the copy ends.
@@ -653,10 +664,16 @@ impl Scheduler {
             .filter(|(_, entry)| entry.moving)
             .map(|(id, _)| id.0)
             .collect();
+        let preempted: Vec<u64> = preempted
+            .into_iter()
+            .filter(|id| !moving.contains(id))
+            .collect();
 
         let schedule = &mut self.schedule;
         let mut fault = None;
         let mut moves: Vec<(u64, u32)> = Vec::new();
+        // The preempted requests the answer names, in the order it names them.
+        let mut admitted: Vec<RequestId> = Vec::new();
         let started = Instant::now();
         let (first_batch, called) = (self.next_batch, service::span::now());
         self.serving.decide(|requests, groups| {
@@ -666,9 +683,14 @@ impl Scheduler {
                 .collect();
             let groups = split(groups);
             let number = |group: u32| groups.iter().position(|(_, id)| *id == group);
+            // The ready requests at their positions, then the preempted ones after them, holding
+            // no group: each waits to be admitted again, and the schedule names it as it names
+            // any waiting request.
+            let ready = requests.len();
             let views: Vec<View> = requests
                 .iter()
                 .map(|(_, id)| View::new(ViewId(*id), homes.get(id).and_then(|home| number(*home))))
+                .chain(preempted.iter().map(|&id| View::new(ViewId(id), None)))
                 .collect();
             let lent: Vec<Group> = groups
                 .iter()
@@ -684,6 +706,21 @@ impl Scheduler {
                 .collect();
             match schedule.pick(views, lent, budget) {
                 Ok(answered) => {
+                    // A work naming a preempted request admits it again rather than computing a
+                    // step of the machine's: it leaves the answer, and the request is resumed on
+                    // its own group, whichever group the work names, once the answer is accepted.
+                    let answered: Vec<(usize, Vec<(usize, NonZeroU32)>)> = answered
+                        .into_iter()
+                        .map(|(group, work)| {
+                            let (work, waiting): (Vec<_>, Vec<_>) =
+                                work.into_iter().partition(|(request, _)| *request < ready);
+                            let named = waiting.into_iter().filter_map(|(request, _)| {
+                                preempted.get(request - ready).copied().map(RequestId)
+                            });
+                            admitted.extend(named);
+                            (group, work)
+                        })
+                        .collect();
                     // A request the answer places on another group than its own moves there
                     // first (`Input::MoveGroup`, two phases): this step forms none of its work,
                     // and its later steps run on that group.
@@ -719,6 +756,10 @@ impl Scheduler {
         });
         self.ledger.add(super::cost::Operation::Decide, 1, started);
         let answered = service::span::now();
+        // The machine refuses an answer outside the interface whole, as the schedule's fault
+        // (`Output::Fault`, counted when performed): the admissions it named are refused with it.
+        let refusals = self.stats.schedule_refusals;
+        let accepted = fault.is_none();
         match fault {
             Some(fault) => self.schedule_failed(fault),
             None => self.schedule.decided(),
@@ -726,6 +767,9 @@ impl Scheduler {
         self.perform();
         self.answer_opened();
         super::spans::scheduled(first_batch..self.next_batch, called, answered);
+        if accepted && self.stats.schedule_refusals == refusals {
+            self.readmit(admitted);
+        }
 
         // A request the decision reserved positions for (or admitted) made progress; one it
         // passed over keeps the instant since which every decision has.
@@ -784,6 +828,16 @@ impl Scheduler {
         let (held, size) = self.allocator.usage(self.arena(arena));
         let blocks = size.saturating_sub(held) / bytes.max(1);
         u32::try_from(blocks.saturating_mul(u64::from(positions))).unwrap_or(u32::MAX)
+    }
+
+    /// The positions a request can take on group `index`: those its device memory still holds
+    /// ([`Scheduler::free_positions`]) and those of the published blocks no running request of
+    /// the group holds ([`Scheduler::unheld_positions`]). A shortage gives such a block up before
+    /// any request gives way ([`Scheduler::relieve`]), so a cache full of blocks no request reads
+    /// still has room for the next request. What `pick` is lent as each group's free positions.
+    fn room_positions(&self, index: usize) -> u32 {
+        let unheld = u32::try_from(self.unheld_positions(index)).unwrap_or(u32::MAX);
+        self.free_positions(index).saturating_add(unheld)
     }
 
     /// The first appended context class: its number, its positions per block and its bytes per
@@ -2648,9 +2702,9 @@ impl Scheduler {
     }
 
     /// Starts the waiting loads in the machine's order while the next one's group has room for
-    /// its request's record ([`Scheduler::load_room_free`]), or holds no running request and no
-    /// load under way; the first that does not start waits, and those behind it with it, as
-    /// preempted requests resume ([`Scheduler::resume_preempted`]).
+    /// its request's record ([`Scheduler::spare_positions`]), or holds no running request and
+    /// no load under way; the first that does not start waits, and those behind it with it, as
+    /// preempted requests resume ([`Scheduler::readmit`]).
     ///
     /// A request waiting for its loads holds the pages placed for them while it is no running
     /// request. Loads started side by side into room for one of them would each hold part of
@@ -2685,7 +2739,7 @@ impl Scheduler {
                 || self.homes.iter().any(|(request, group)| {
                     *group == home && self.serving.view(request.0).is_some()
                 });
-            if busy && self.load_room_free(home) < self.waiting_record(id) {
+            if busy && self.spare_positions(home) < self.waiting_record(id) {
                 return;
             }
             let Some(load) = self.loads_waiting.pop_front() else {
@@ -2774,11 +2828,12 @@ impl Scheduler {
         self.record_len(id.0).max(prompt)
     }
 
-    /// The positions of group `index` a load may start into: those free or held by published
-    /// blocks no running request holds, less those its running requests are still to take
+    /// The positions of group `index` a waiting request may start into, a load or a preempted
+    /// request's resumption: those free or held by published blocks no running request holds
+    /// ([`Scheduler::room_positions`]), less those its running requests are still to take
     /// ([`Scheduler::promised`]) and those of the records of the requests loading there that
     /// their loads have not placed.
-    fn load_room_free(&self, index: usize) -> usize {
+    fn spare_positions(&self, index: usize) -> usize {
         let block = self.block_size.max(1);
         let loading: usize = self
             .loading_in(index)
@@ -2788,8 +2843,7 @@ impl Scheduler {
                     .saturating_sub(self.load_placed(loading).saturating_mul(block))
             })
             .sum();
-        (self.free_positions(index) as usize)
-            .saturating_add(self.unheld_positions(index))
+        (self.room_positions(index) as usize)
             .saturating_sub(self.promised(index))
             .saturating_sub(loading)
     }
@@ -3823,8 +3877,9 @@ impl Scheduler {
     /// (`Serving::preemptible`) and the published blocks, names what gives way, in its order,
     /// until the blocks they free cover the shortage: a block is offered to the machine
     /// (`Input::Reclaim`, granted when no request of the group holds it), a request is
-    /// preempted (`Input::Preempt`), giving every position it holds back, and resumed once its
-    /// group has room again ([`Scheduler::resume_preempted`]).
+    /// preempted (`Input::Preempt`), giving every position it holds back, and waits to be
+    /// admitted again by a decision that names it, once its group has room
+    /// ([`Scheduler::readmit`]).
     ///
     /// `answer` names what the pool answered the request's `Grow` with (`Shortage`, or a
     /// refusal for size), which the shortage's record states.
@@ -4368,43 +4423,47 @@ impl Scheduler {
     }
 
     /// Preempts request `id`: the machine takes every position it holds back (its cells
-    /// released to the pool) and it waits, its slot and entry kept, until it is resumed. An
-    /// answer held about it is dropped: the machine answers no question about a preempted
-    /// request.
+    /// released to the pool) and it waits, its slot and entry kept, until a decision admits it
+    /// again ([`Scheduler::readmit`]). An answer held about it is dropped: the machine answers no
+    /// question about a preempted request.
     fn preempt(&mut self, id: RequestId) {
         if let Some(entry) = self.cache.get_mut(&id) {
             entry.held = None;
         }
         self.take(Input::Preempt { request: id.0 });
         if self.serving.preempted().contains(&id.0) {
-            self.preempted.push_back(id);
+            self.preempted.insert(id);
             self.count_preempted();
         }
     }
 
-    /// Resumes the preempted requests in the order they were preempted, while the group of the
-    /// next has room for its whole record, free or held by published blocks, beyond the room the
-    /// group's other running requests are still to take; the first that does not fit waits, and
-    /// those behind it with it.
+    /// Resumes the preempted requests a decision's answer `named`, in the order it named them,
+    /// each on its own group, while that group has room for its whole record, free or held by
+    /// published blocks no running request holds, beyond the room the group's other running
+    /// requests and loads under way are still to take ([`Scheduler::spare_positions`], the rule
+    /// a waiting load starts by); the first that does not fit waits,
+    /// and those named after it with it, as the base admits waiting requests "until the first
+    /// whose memory it cannot place" (`Schedule::pick`). The schedule's order is the order of
+    /// admission: one that gives way lowest priority first and admits highest priority first
+    /// resumes a request given up for its low priority after every request of higher priority
+    /// that waits with it.
     ///
     /// The room a resumed request is promised is the room it finds: the scheduler's machine
     /// assumes that a resumed request eventually gets the positions it computes again (its
     /// progress obligation), and two requests resumed into room only one of them fits would
     /// each fall short, give way to the other and be resumed again, for ever. So a request is
-    /// resumed only into what the running requests of its group, those resumed in this pass
-    /// among them, do not still need: the positions of their records they have not reserved,
-    /// and those their `Grow`s reserved that the pool has not placed yet. With nothing else
-    /// running there, the head request resumes whenever its record alone fits, so the rule
+    /// resumed only into what the running requests of its group, those resumed before it among
+    /// them, and its loads under way do not still need: the positions of their records they have
+    /// not reserved or loaded, and those their `Grow`s reserved that the pool has not placed yet.
+    /// With nothing else running
+    /// there, the first request named resumes whenever its record alone fits, so the rule
     /// trades no livelock for starvation.
-    pub(super) fn resume_preempted(&mut self) {
-        while let Some(&id) = self.preempted.front() {
-            if !self.serving.preempted().contains(&id.0) {
-                // It ended while it waited (a cancellation, a drain).
-                self.preempted.pop_front();
+    pub(super) fn readmit(&mut self, named: Vec<RequestId>) {
+        for id in named {
+            if !self.preempted.contains(&id) || !self.serving.preempted().contains(&id.0) {
                 continue;
             }
             let Some(&home) = self.homes.get(&id) else {
-                self.preempted.pop_front();
                 continue;
             };
             // A reservation of it withdrawn before the pool answered its `Grow` waits for that
@@ -4412,36 +4471,43 @@ impl Scheduler {
             if self.serving.unanswered(id.0) {
                 return;
             }
-            let record = self.record_len(id.0);
-            // No resumption in a step whose decision found its group short (vLLM admits no
-            // waiting request in a step that preempted); the published blocks no request holds
-            // give way to its pages (a short `Grow` reclaims them, [`Scheduler::relieve`]).
+            // No resumption on a group short since the last decision (vLLM admits no waiting
+            // request in a step that preempted): the published blocks no request holds give way
+            // to the short request's pages first (a short `Grow` reclaims them,
+            // [`Scheduler::relieve`]).
             if self.shortages.contains(&home) {
                 return;
             }
-            let room = (self.free_positions(home) as usize)
-                .saturating_add(self.unheld_positions(home))
-                .saturating_sub(self.promised(home));
-            if room < record {
+            if self.spare_positions(home) < self.waiting_record(id) {
                 return;
             }
-            self.preempted.pop_front();
+            self.preempted.remove(&id);
             self.take(Input::Resume { request: id.0 });
             self.perform();
         }
     }
 
     /// The positions of the published blocks no running request of group `index` holds: room
-    /// a shortage there reclaims ([`Scheduler::relieve`]).
+    /// a shortage there reclaims ([`Scheduler::relieve`]). Counted in the blocks of the first
+    /// appended context, as [`Scheduler::free_positions`] counts the free room, of the blocks the
+    /// group knows and the pool has named (one it has not is still being published).
     fn unheld_positions(&self, index: usize) -> usize {
+        let Some((class, positions, _)) = self.first_class() else {
+            return 0;
+        };
         let holders = self.holders(index);
         let unheld = self
-            .blocks
-            .keys
-            .values()
-            .filter(|(key, _)| !holders.contains_key(&key.0))
+            .serving
+            .contexts()
+            .shared_blocks(index)
+            .into_iter()
+            .filter(|(digest, shared)| {
+                shared.id.is_some()
+                    && self.contexts.get(shared.ctx) == Some(&class)
+                    && !holders.contains_key(&digest.0)
+            })
             .count();
-        unheld.saturating_mul(self.block_size)
+        unheld.saturating_mul(positions as usize)
     }
 
     /// The positions of request `request`'s record: its prompt and the tokens it generated.

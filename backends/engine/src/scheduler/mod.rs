@@ -314,11 +314,13 @@ pub struct Scheduler {
     /// The sliding window of each context, in positions (0 for a context that keeps every
     /// position), by the context's index in the machine's declarations.
     windows: Vec<usize>,
-    /// The requests the scheduler preempted, in the order it did: each is resumed, in this order,
-    /// once its group has room for its record.
-    preempted: VecDeque<RequestId>,
-    /// The groups a reservation found short since the last resumption check: none of their
-    /// preempted requests resumes before the next.
+    /// The requests the scheduler preempted, for room or by a replacement of the declarations,
+    /// and has not admitted again: each is lent to the decisions as a waiting request until one
+    /// names it while its group has room ([`Scheduler::readmit`]). An arrival whose admission
+    /// waits (for its map or its host loads) waits in the machine too, and is not one of them.
+    preempted: HashSet<RequestId>,
+    /// The groups a reservation found short since the last decision: none of their preempted
+    /// requests resumes at the next ([`Scheduler::readmit`]).
     shortages: std::collections::HashSet<usize>,
     /// The groups the last step passed moves to, each with the group's batches submitted then:
     /// a group that forms no batch in the next step is given one of no rows to carry them
@@ -641,7 +643,7 @@ impl Scheduler {
             relist: false,
             demoting: None,
             windows,
-            preempted: VecDeque::new(),
+            preempted: HashSet::new(),
             shortages: std::collections::HashSet::new(),
             carriers: Vec::new(),
             layout_classes: layout.classes.clone(),
@@ -1055,15 +1057,18 @@ impl Scheduler {
         if !self.paused {
             self.step += 1;
             self.preempt_yielding();
-            self.resume_preempted();
+            // The loads that wait and the preempted requests the decision names start, in turn,
+            // into the room their groups' running requests and loads under way leave
+            // ([`Scheduler::spare_positions`]); neither on a group a shortage found short since
+            // the last round, whose shortages end with the decision.
             self.start_loads();
-            self.shortages.clear();
             self.admit();
             let picked = Self::picks_observed().then(registry::clock::now);
             self.decide();
             if let Some(start) = picked {
                 self.close_pick(start);
             }
+            self.shortages.clear();
             self.defer_withheld();
         }
         let formed = self.submitted() > submitted;
@@ -1329,9 +1334,11 @@ impl Scheduler {
     /// machine's declarations are replaced (`Input::Replace`), which renames every key it states
     /// so that no block computed under the earlier numerics is mapped again: the answer whose
     /// placements a pause held back is withdrawn whole first (none of its steps launched), and
-    /// so are the rows set aside from earlier answers; every running request is preempted by the replacement, and each is resumed in turn and
-    /// computes its record again. A refused replacement would leave blocks of other numerics mappable, so it
-    /// fails the scheduler.
+    /// so are the rows set aside from earlier answers; every running request is preempted by the
+    /// replacement, and each is resumed at once, while its group has room for its record
+    /// ([`Scheduler::readmit`]), and computes its record again; one without room waits to be
+    /// admitted again by a decision, as a request preempted for room does. A refused replacement
+    /// would leave blocks of other numerics mappable, so it fails the scheduler.
     fn renumber(&mut self, numerics: Numerics) {
         if self.numerics == numerics {
             return;
@@ -1354,6 +1361,7 @@ impl Scheduler {
         }
         self.perform();
 
+        let waiting: HashSet<u64> = self.serving.preempted().into_iter().collect();
         let refused = self.serving.refusals();
         self.take(Input::Replace {
             decls: None,
@@ -1367,13 +1375,16 @@ impl Scheduler {
             ));
         }
         self.perform();
-        for request in self.serving.preempted() {
-            let id = RequestId(request);
-            if !self.preempted.contains(&id) {
-                self.preempted.push_back(id);
-            }
-        }
-        self.resume_preempted();
+        // The requests the replacement preempted ran a moment ago: they continue in slot order.
+        let replaced: Vec<RequestId> = self
+            .serving
+            .preempted()
+            .into_iter()
+            .filter(|request| !waiting.contains(request))
+            .map(RequestId)
+            .collect();
+        self.preempted.extend(replaced.iter().copied());
+        self.readmit(replaced);
     }
 
     /// `Demote`: every published block the host tier does not hold yet (one the write policy

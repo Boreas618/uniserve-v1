@@ -893,16 +893,26 @@ impl Scheduler {
             let view = self.serving.view(id.0);
             let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
             let prompt = count(entry.prompt.len());
-            let (computed, in_flight, generated) = view.map_or((0, 0, 0), |view| {
-                (
+            // A preempted request holds no position: admitted again, it computes its whole record,
+            // the tokens it generated included, before it samples on.
+            let record = self
+                .serving
+                .requests()
+                .get(id.0)
+                .filter(|_| self.preempted.contains(id));
+            let (computed, in_flight, generated) = match (view, record) {
+                (Some(view), _) => (
                     count(view.computed),
                     count(view.in_flight),
                     count(view.generated),
-                )
-            });
-            let pending = match view {
-                Some(_) => self.serving.stated(id.0).unwrap_or(0),
-                None => prompt,
+                ),
+                (None, Some(record)) => (0, 0, count(record.generated.len())),
+                (None, None) => (0, 0, 0),
+            };
+            let pending = match (view, record) {
+                (Some(_), _) => self.serving.stated(id.0).unwrap_or(0),
+                (None, Some(record)) => count(record.prompt.len() + record.generated.len()),
+                (None, None) => prompt,
             };
             inputs.fields.insert(
                 id.0,
