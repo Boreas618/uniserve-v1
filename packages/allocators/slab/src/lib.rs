@@ -43,6 +43,14 @@
 //!   the free slabs outside it, which tells exactly whether its trial would fail; when no such
 //!   window can fit, the migration knows it without judging any. Any other window's trial whose
 //!   pages do not all find a slot is undone from a record of what it changed.
+//!
+//! The indexes cover the arena's slabs, so they are built when a call first names an arena,
+//! extended when its bytes change, and rebuilt whole when the arena grows past a power of two of
+//! slabs (a size's tree of maxima doubles), and a migration ranks the windows of the arena's
+//! slabs: work that grows with the arena, which the base gives a call fuel for by the arena's
+//! granules ([`allocator::GRANULARITY`], one per slab). Through the built-in packages' module a
+//! call that rebuilds them over 16,385 slabs of three page sizes takes about 7.1 million
+//! instructions, some 430 a slab, far within a granule's share of a call's fuel.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -51,8 +59,9 @@ use std::ops::Range;
 use evoserve::allocator::{self, Allocator, Arena, Demand, Location, Move, Page};
 
 /// Bytes of a slab: the driver's allocation granularity on Hopper and Blackwell, so a slab is
-/// also the quantum the arena grows and shrinks by when the device's quota changes.
-pub const SLAB: u64 = 2 << 20;
+/// also the quantum the arena grows and shrinks by when the device's quota changes, and the
+/// granule a call is given fuel for the arena's indexes by.
+pub const SLAB: u64 = allocator::GRANULARITY;
 
 /// The slabs of the run of `size`-byte slots: the fewest, from those `size` needs, whose bytes
 /// it divides to within 1/64.
