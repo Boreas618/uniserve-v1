@@ -45,7 +45,7 @@ mod types;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
@@ -76,6 +76,43 @@ use serving::{Blocks, Launched, Moving, Pinning, Publishing};
 pub(crate) use types::Budget;
 use types::Relay;
 pub use types::{Bounded, Ceilings, Error, Executor, GraphLimits, Message, Output, ceilings};
+
+/// The time the scheduler's own bounds are read on: the bound of a placement the pool withholds
+/// ([`Scheduler::defer_withheld`]). A serving scheduler reads the wall clock; a scheduler driven
+/// step by step, as a test harness drives it, reads a time its driver advances
+/// ([`Clock::driven`]), so its decisions do not depend on how fast the host runs it.
+#[derive(Clone, Debug, Default)]
+pub struct Clock {
+    /// The driven time: its start and the nanoseconds advanced since; `None` for the wall clock.
+    driven: Option<(Instant, Arc<std::sync::atomic::AtomicU64>)>,
+}
+
+impl Clock {
+    /// A clock its holder advances ([`Clock::advance`]), starting now.
+    pub fn driven() -> Self {
+        Self {
+            driven: Some((Instant::now(), Arc::default())),
+        }
+    }
+
+    /// Advances a driven clock by `by`; the wall clock advances by itself.
+    pub fn advance(&self, by: Duration) {
+        if let Some((_, nanos)) = &self.driven {
+            let by = u64::try_from(by.as_nanos()).unwrap_or(u64::MAX);
+            nanos.fetch_add(by, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The time now.
+    pub fn now(&self) -> Instant {
+        match &self.driven {
+            Some((start, nanos)) => {
+                *start + Duration::from_nanos(nanos.load(std::sync::atomic::Ordering::Relaxed))
+            }
+            None => Instant::now(),
+        }
+    }
+}
 
 /// The bytes of a record's length word in a ring of a queue pair (`storage::queue`): a ring of
 /// `max_record()` bytes of record holds that many more.
@@ -153,6 +190,11 @@ pub struct Scheduler {
     functions: Vec<String>,
     /// The machine's reservations the pool has not answered, by the owner whose pages they grow.
     growing: HashMap<OwnerId, Grow>,
+    /// When the open answer's reservations were asked of the pool, while an answer is open: a
+    /// row the pool has not placed one step later is set aside ([`Scheduler::defer_withheld`]).
+    answer_asked: Option<Instant>,
+    /// The time the scheduler's bounds are read on ([`Clock`]).
+    clock: Clock,
     /// The `Migratable` terminal of each request that left while commits of its owner were on
     /// their way to the buffer pool, sent once the last of them completed
     /// ([`Scheduler::send_migrations`]): the daemon admits the request on the engine that serves
@@ -563,6 +605,8 @@ impl Scheduler {
             homes: HashMap::new(),
             functions: Vec::new(),
             growing: HashMap::new(),
+            answer_asked: None,
+            clock: Clock::default(),
             migrations: HashMap::new(),
             deferred_places: Vec::new(),
             launched: HashMap::new(),
@@ -998,6 +1042,7 @@ impl Scheduler {
             if let Some(start) = picked {
                 self.close_pick(start);
             }
+            self.defer_withheld();
         }
         let formed = self.submitted() > submitted;
 
@@ -1048,6 +1093,10 @@ impl Scheduler {
         }
         // A bound still owed is answered at its deadline.
         if let Some(due) = self.bounds_due() {
+            deadline = deadline.min(due);
+        }
+        // A row the pool withholds is set aside once the open answer waited a step for it.
+        if let Some(due) = self.withheld_due() {
             deadline = deadline.min(due);
         }
         deadline
@@ -1509,7 +1558,7 @@ impl Scheduler {
             Input::Tick { .. } => cost::Operation::Tick,
             Input::Reclaim { .. } => cost::Operation::Reclaim,
             Input::Nexted(_) => cost::Operation::Answer,
-            Input::Grown(_) => cost::Operation::Grown,
+            Input::Grown(_) | Input::Defer { .. } => cost::Operation::Grown,
             Input::Finished(_) => cost::Operation::Finish,
             Input::Learned(_) | Input::Listed(_) => cost::Operation::Learn,
             Input::Preempt { .. } => cost::Operation::Preempt,

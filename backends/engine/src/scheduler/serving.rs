@@ -43,7 +43,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU32;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use evoserve::request::{Request as View, RequestId as ViewId};
 use evoserve::schedule::{Block, BlockId, Group, Shortage};
@@ -510,6 +510,77 @@ impl Scheduler {
 
 /// The step's decision (SD §3.4).
 impl Scheduler {
+    /// How long a row of the open answer may wait for the pool's placement before it is set
+    /// aside: one measured step (the longest the served shapes measured), at least a
+    /// millisecond.
+    fn withheld_bound(&self) -> Duration {
+        let micros = self
+            .step_times
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(1_000);
+        Duration::from_micros(micros)
+    }
+
+    /// When the open answer's withheld rows are due to be set aside, on the wall clock the loop
+    /// waits on; `None` while no answer is open or the scheduler is paused.
+    pub(super) fn withheld_due(&self) -> Option<Instant> {
+        if self.paused {
+            return None;
+        }
+        let left = self.answer_asked.map(|asked| {
+            (asked + self.withheld_bound()).saturating_duration_since(self.clock.now())
+        })?;
+        Some(Instant::now() + left)
+    }
+
+    /// Reads the scheduler's bounds on `clock` from now on.
+    pub fn set_clock(&mut self, clock: super::Clock) {
+        self.clock = clock;
+    }
+
+    /// Sets aside each row of the open answer the pool has not placed one step after the
+    /// answer's reservations were asked, while another row of it is placed (`Input::Defer`): the
+    /// placed rows launch without waiting for a placement the pool withholds, and a row set aside
+    /// launches once placed, at a later decision. An answer none of whose rows is placed, such as
+    /// an answer of one row, waits for the pool. The machine sets each row aside once.
+    pub(super) fn defer_withheld(&mut self) {
+        if !self.serving.deciding() {
+            self.answer_asked = None;
+            return;
+        }
+        let now = self.clock.now();
+        let Some(asked) = self.answer_asked else {
+            self.answer_asked = Some(now);
+            return;
+        };
+        if self.paused || now.duration_since(asked) < self.withheld_bound() {
+            return;
+        }
+        let rows = self.serving.open_rows();
+        if !rows.iter().any(|(_, placed)| *placed) {
+            return;
+        }
+        for (request, placed) in rows {
+            if !placed {
+                tracing::debug!(request, "a withheld row is set aside from the open answer");
+                self.take(Input::Defer { request });
+            }
+        }
+        self.perform();
+        if !self.serving.deciding() {
+            self.answer_asked = None;
+        }
+    }
+
+    /// Stamps the answer a decision just opened with the time its reservations were asked; the
+    /// bound of its withheld placements runs from it ([`Scheduler::defer_withheld`]).
+    fn answer_opened(&mut self) {
+        self.answer_asked = self.serving.deciding().then(|| self.clock.now());
+    }
+
     /// Lends the machine's decision to the schedule's `pick`: the ready requests, each on its home
     /// group, and the groups with room, within the step's budget. The machine checks the answer
     /// (each request on its group, within its stated positions and the budget) and refuses one
@@ -521,6 +592,14 @@ impl Scheduler {
         }
         self.take(Input::Tick { now: self.step });
         self.perform();
+        // The rows set aside that the pool placed since launch first, as the open answer of this
+        // decision; the schedule is asked once no answer waits.
+        self.serving.rejoin();
+        self.perform();
+        if self.serving.deciding() {
+            self.answer_opened();
+            return;
+        }
         let (requests, groups) = self.serving.candidates();
         // A request is judged for starvation only while it is ready and a group has room.
         self.passed_over
@@ -634,6 +713,7 @@ impl Scheduler {
             None => self.schedule.decided(),
         }
         self.perform();
+        self.answer_opened();
         super::spans::scheduled(first_batch..self.next_batch, called, answered);
 
         // A request the decision reserved positions for (or admitted) made progress; one it

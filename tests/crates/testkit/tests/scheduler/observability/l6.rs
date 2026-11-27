@@ -1,5 +1,6 @@
 //! L6 (SD §10; the architecture documentation): the scheduler over a buffer pool whose completions
-//! are delayed and reordered. Every request ends, with every token it may generate.
+//! are delayed, reordered and withheld. Every request ends, with every token it may generate; a
+//! request whose placement the pool withholds is left out of the steps while the others run.
 //!
 //! Each case runs a mixed load of token requests of several lengths under one pace of the buffer
 //! pool, on two groups that prefill in chunks beside the decodes, with or without speculation,
@@ -9,7 +10,7 @@
 use std::collections::HashSet;
 
 use proto::request::{Event, FinishReason, RequestId};
-use storage::runtime::Completion;
+use storage::runtime::{Completion, Request};
 
 use crate::harness::{Deployment, Harness, chat_image, token};
 
@@ -20,6 +21,9 @@ enum Pace {
     Delayed(u64),
     /// Completions are held over windows of this many steps, then written in reverse.
     Reordered(u64),
+    /// The placements of one running request's `Grow`s are withheld until it has been left out
+    /// of the steps while the others ran ([`withhold_placements`]), then released.
+    Withheld,
 }
 
 /// The load: token requests of several prompt and output lengths, each with the tokens it may
@@ -30,6 +34,9 @@ const TOKENS: [(u64, u32, usize); 5] =
 /// The chat image request of the cases with images: its id, its prompt's tokens, its image's
 /// rows and the tokens it may generate.
 const CHAT: (u64, u32, u32, usize) = (6, 12, 6, 8);
+
+/// The request whose placements are withheld: a long one.
+const STARVED: RequestId = RequestId(4);
 
 /// The steps a case may take: far more than the load needs at any pace.
 const STEPS: u64 = 2_000;
@@ -62,6 +69,7 @@ fn run(deployment: Deployment, pace: Pace, images: bool) -> Run {
     match pace {
         Pace::Delayed(steps) => harness.pool.delay(steps),
         Pace::Reordered(steps) => harness.reorder(Some(steps)),
+        Pace::Withheld => {}
     }
 
     let mut ids: Vec<RequestId> = TOKENS
@@ -72,6 +80,9 @@ fn run(deployment: Deployment, pace: Pace, images: bool) -> Run {
         let (id, prompt, rows, max) = CHAT;
         ids.push(harness.submit(chat_image(id, prompt, rows, max)));
     }
+    if let Pace::Withheld = pace {
+        withhold_placements(&mut harness);
+    }
     for _ in 0..STEPS {
         let ended = ids.iter().all(|id| harness.terminal(*id).is_some());
         if ended && harness.held() == 0 {
@@ -81,6 +92,57 @@ fn run(deployment: Deployment, pace: Pace, images: bool) -> Run {
     }
     harness.settle(1);
     Run { harness, ids }
+}
+
+/// Withholds the placements of [`STARVED`]'s `Grow`s once it decodes, until the steps left it out
+/// for ten steps in a row while the other requests ran, then releases them. The steps go on while
+/// the placement is withheld: its row is set aside from the open answer one measured step after
+/// the answer's reservations were asked (`Input::Defer`), and the other rows launch.
+fn withhold_placements(harness: &mut Harness) {
+    let decodes = |harness: &Harness| {
+        harness
+            .batches_of(STARVED)
+            .iter()
+            .any(|batch| matches!(batch.function.as_ref(), "decode" | "verify"))
+    };
+    for _ in 0..STEPS {
+        if decodes(harness) {
+            break;
+        }
+        harness.step();
+    }
+    assert!(decodes(harness), "request {} never decoded", STARVED.0);
+    let group = harness.batches_of(STARVED).last().unwrap().group;
+    let owner = harness.owner(STARVED, group).unwrap();
+    harness.pool.withhold(move |request, completion| {
+        matches!(request, Request::Grow { items, .. } if items.iter().any(|(of, _)| *of == owner))
+            && matches!(completion, Completion::Place { .. })
+    });
+
+    let mut left_out = 0;
+    let mut others = 0;
+    for _ in 0..STEPS {
+        let before = harness.batches().len();
+        harness.step();
+        let formed = harness.batches().split_off(before);
+        let carries = |id: RequestId| formed.iter().any(|batch| batch.requests.contains(&id));
+        if !carries(STARVED) && harness.pool.withheld() > 0 {
+            left_out += 1;
+            others += u64::from(formed.iter().any(|batch| !batch.requests.is_empty()));
+        } else {
+            left_out = 0;
+        }
+        if left_out >= 10 && others > 0 {
+            break;
+        }
+    }
+    assert!(left_out >= 10, "request {} was not left out", STARVED.0);
+    assert!(
+        others > 0,
+        "no other request ran while its placement was withheld"
+    );
+    assert!(harness.terminal(STARVED).is_none());
+    harness.pool.release();
 }
 
 /// What every pace must show: every request ended by its own end, with every token it may
@@ -160,4 +222,21 @@ fn reordered_completions_end_every_request_with_a_chat_image() {
 #[test]
 fn delayed_completions_under_speculation_end_every_request_with_a_chat_image() {
     ended(run(deployment(2, true), Pace::Delayed(6), true));
+}
+
+#[test]
+fn withheld_placements_leave_their_request_out_while_the_others_run_and_every_request_ends() {
+    ended(run(deployment(0, false), Pace::Withheld, false));
+}
+
+/// The rows set aside under speculation keep their reservations whole, drafts and verification
+/// width included, and launch as reserved once placed.
+#[test]
+fn withheld_placements_under_speculation_leave_their_request_out_and_every_request_ends() {
+    ended(run(deployment(2, false), Pace::Withheld, false));
+}
+
+#[test]
+fn withheld_placements_under_speculation_with_a_chat_image_and_every_request_ends() {
+    ended(run(deployment(2, true), Pace::Withheld, true));
 }

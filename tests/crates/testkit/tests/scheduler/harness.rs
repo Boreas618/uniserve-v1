@@ -34,7 +34,7 @@ use crossbeam_channel::{Receiver, unbounded};
 use engine::batch::Capacity;
 use engine::batch::cache::ContextPolicy;
 use engine::batch::{Batch, BatchOutput, CallOutput, CallStatus, ErrorCode, Shape, StepMode};
-use engine::scheduler::{GraphLimits, Message, Output, Scheduler};
+use engine::scheduler::{Clock, GraphLimits, Message, Output, Scheduler};
 use proto::config::{
     BlockConfig, KvCacheConfig, SchedulerConfig, Tuning, WorkerGroupConfig, WorkerGroupId,
     WorkerGroupRole, WorkerRank,
@@ -443,8 +443,13 @@ impl Deployment {
                 .unwrap_or_else(|refusal| panic!("the scheduler opens no media model: {refusal}"));
         }
 
+        // The scheduler reads its bounds on the harness's time, a fixed step per step, so its
+        // decisions do not depend on how fast the host runs the case.
+        let clock = Clock::driven();
+        scheduler.set_clock(clock.clone());
         let mut harness = Harness {
             scheduler,
+            clock,
             tuning,
             pool,
             fake,
@@ -1005,10 +1010,17 @@ fn drafts_of(batch: &Batch, index: usize) -> Vec<u32> {
         .collect()
 }
 
+/// The harness's time of one step: a tenth of the scheduler's floor of a withheld placement's
+/// bound (a millisecond), so a placement the pool gives a few turns late launches with its answer
+/// and one it withholds for ten steps is set aside.
+const STEP_TIME: Duration = Duration::from_micros(100);
+
 /// The scheduler of a [`Deployment`], the fake executors of its groups, the buffer pool, and the
 /// record of everything the scheduler reported.
 pub(crate) struct Harness {
     pub(crate) scheduler: Scheduler,
+    /// The time the scheduler reads its bounds on, advanced [`STEP_TIME`] each step.
+    clock: Clock,
     /// The step values the scheduler reads at every step, as its engine shares them.
     tuning: Arc<ArcSwap<Tuning>>,
     pub(crate) pool: InProcessPool,
@@ -1119,6 +1131,7 @@ impl Harness {
 
     /// Runs only `self.scheduler.step()` and drains output channel (for per-step timing).
     pub(crate) fn scheduler_step_only(&mut self) -> bool {
+        self.clock.advance(STEP_TIME);
         let formed = self.scheduler.step();
         self.steps += 1;
         self.record.extend(self.outputs.try_iter());
@@ -1138,6 +1151,7 @@ impl Harness {
         while let Ok(message) = self.inbox.try_recv() {
             self.scheduler.apply(message);
         }
+        self.clock.advance(STEP_TIME);
         let formed = self.scheduler.step();
         self.steps += 1;
         self.record.extend(self.outputs.try_iter());
