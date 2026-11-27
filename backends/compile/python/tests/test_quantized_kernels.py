@@ -1678,6 +1678,115 @@ def test_nvfp4_fused_moe_is_the_routed_sum_of_the_encoded_products(
     assert_within(out, reference, bound, route.live_rows)
 
 
+#: The multiple the routed products' layouts pad an expert's width to
+#: (``Nvfp4FusedMoe::UP_GATE``, ``DOWN``): its gated rows to whole 128-row
+#: tiles, its contraction to whole 64-element atoms of block scales.
+WIDTH_MULTIPLE = 64
+
+
+def padded(stack: torch.Tensor, extent: int, axis: int) -> torch.Tensor:
+    """``stack`` extended with zeros along ``axis`` to ``extent`` entries:
+    ``Padding``'s rows (``axis`` 1) or columns (``axis`` 2) of each matrix.
+    """  # noqa: D205
+    shape = list(stack.shape)
+    shape[axis] = extent
+    out = stack.new_zeros(shape)
+    out.narrow(axis, 0, stack.shape[axis]).copy_(stack)
+    return out
+
+
+def rank_stacks(up_gate: Stack, down: Stack, columns: range):
+    """A tensor-split rank's share ``columns`` of every expert's width, as the
+    layer loads it: the arranged ``nvfp4_fused_moe`` stacks, the share's up
+    and gate rows ordered and padded to a multiple of 64 rows a half as
+    ``Nvfp4FusedMoe::UP_GATE`` and ``DOWN`` arrange them (zero rows after the
+    shuffled rows, zero columns after each down row; the block scales' 128x4
+    tiles pad them alike), and the share's decoded ``(up_gate, down)``.
+    """  # noqa: D205
+    width = up_gate.values.shape[1] // 2
+    share = slice(columns.start, columns.stop)
+    gate = slice(width + columns.start, width + columns.stop)
+    whole = -(-len(columns) // WIDTH_MULTIPLE) * WIDTH_MULTIPLE
+
+    def halves(stack):
+        return torch.cat((stack[:, share], stack[:, gate]), dim=1)
+
+    codes = slice(columns.start // 2, columns.stop // 2)
+    blocks = slice(columns.start // 16, columns.stop // 16)
+    stacks = (
+        padded(arranged(halves(up_gate.values), True), 2 * whole, 1),
+        torch.stack(
+            [swizzle(one) for one in arranged(halves(up_gate.scales), True)]
+        ),
+        up_gate.scale,
+        padded(arranged(down.values[:, :, codes], False), whole // 2, 2),
+        torch.stack(
+            [swizzle(one) for one in arranged(down.scales[:, :, blocks], False)]
+        ),
+        down.scale[0].contiguous(),
+    )
+    return stacks, (halves(up_gate.decoded), down.decoded[:, :, share])
+
+
+@pytest.mark.parametrize("step", ["decode", "prefill"])
+def test_nvfp4_fused_moe_of_a_tensor_split_sums_to_the_unsplit_experts(
+    workspace, step
+):
+    torch.manual_seed(9)
+    tokens, top, live = STEPS[step]
+    # Eight held experts of 640 columns over 256 features split over four
+    # ranks of 160 columns (Qwen3.8 Flash Next's experts at a tensor split of
+    # four): a share of no multiple of 64, which each rank's layouts pad to
+    # 192 columns. Every rank's experts share each expert's tensor scales and
+    # the block's two activation scales.
+    held, width, k, window, ranks = 8, 640, 256, (16, 8, 8), 4
+    route = routing(tokens, top, window, live)
+    up_gate = nvfp4_stack(normal(held, 2 * width, k, scale=0.05).float(), 2)
+    down = nvfp4_stack(normal(held, k, width, scale=0.05).float(), 1)
+    hidden = normal(tokens, k)
+    hidden_scale = scalar(hidden.float().abs().max().item() / NVFP4_RANGE)
+    x = nvfp4_encode(hidden, hidden_scale).decoded()
+    gated_scale = gated_amax(x, up_gate, hidden_scale, route) / NVFP4_RANGE
+    up_scale, gate_scale = up_gate.scale
+    alphas = (
+        (hidden_scale * up_scale) / gated_scale,
+        hidden_scale * gate_scale,
+        gated_scale * down.scale[0],
+    )
+
+    # The ranks' outputs, summed as the tensor group's all-reduce sums them,
+    # each within its bound of its share's formula: the sum lies within the
+    # bounds' sum of the shares' formulas, which are the unsplit formula's
+    # terms up to the order of its FP32 sums, which its own bound covers.
+    share = width // ranks
+    out = torch.zeros(tokens, k, device="cuda")
+    bound = torch.zeros_like(out)
+    for rank in range(ranks):
+        stacks, decoded = rank_stacks(
+            up_gate, down, range(rank * share, (rank + 1) * share)
+        )
+        scales = (hidden_scale, gated_scale)
+        out += nvfp4_fused_moe(
+            workspace, hidden, scales, stacks, route, "silu"
+        ).float()
+        _, rank_bound = routed_reference(
+            x, decoded, alphas, route, "silu", torch.bfloat16, True
+        )
+        bound += rank_bound
+
+    reference, unsplit_bound = routed_reference(
+        x,
+        (up_gate.decoded, down.decoded),
+        alphas,
+        route,
+        "silu",
+        torch.bfloat16,
+        True,
+    )
+    torch.cuda.synchronize()
+    assert_within(out, reference, bound + unsplit_bound, route.live_rows)
+
+
 #: The weight-only stacks: NVFP4 (blocks of 1 x 16) and FP8 scaled by blocks
 #: of 128 x 128, the latter in FP16 rows with the tanh GELU.
 PACKINGS = {

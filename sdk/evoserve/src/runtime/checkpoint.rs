@@ -114,14 +114,16 @@ pub type Selection<'a> = &'a [(usize, &'a [Range<usize>])];
 /// function of the checkpoint's bytes alone: every rank, start and model generation that reads
 /// the same entries in the same layout maps one copy of them.
 ///
-/// A layout is two transforms of each matrix of the read (its last two axes, every leading axis
-/// a stack of them, such as experts), applied in order: the order its rows are stored in
-/// ([`Rows`]), then how the elements of the rows are stored ([`Tiles`]). The kernels a layout
-/// serves are trtllm-gen's and CUTLASS's, and each transform is a step of FlashInfer's weight
-/// preparation for them.
+/// A layout is three transforms of each matrix of the read (its last two axes, every leading
+/// axis a stack of them, such as experts), applied in order: the order its rows are stored in
+/// ([`Rows`]), the zeros that extend it to whole multiples of its kernel's tiles ([`Padding`]),
+/// then how the elements of the rows are stored ([`Tiles`]). The kernels a layout serves are
+/// trtllm-gen's and CUTLASS's, and each transform is a step of FlashInfer's weight preparation
+/// for them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Layout {
     pub rows: Rows,
+    pub padding: Padding,
     pub tiles: Tiles,
 }
 
@@ -148,7 +150,8 @@ pub enum Tiles {
     RowMajor,
     /// The contraction (the columns) in blocks of 64 elements stored block after block
     /// (`convert_to_block_layout`, trtllm-gen's `MatrixLayout::BlockMajorK`): `[rows, columns]`
-    /// is held as `[columns / 64, rows, 64]`. Columns are a multiple of 64.
+    /// is held as `[columns / 64, rows, 64]`. Columns, padded ([`Padding`]), are a multiple of
+    /// 64.
     BlockMajorK,
     /// The 128x4 scale-factor atom block-scaled tensor cores read a matrix of E4M3 block scales
     /// in (CUTLASS's and trtllm-gen's `SfLayout::R128c4`, `block_scale_interleave`): rows
@@ -158,27 +161,82 @@ pub enum Tiles {
     Swizzled,
 }
 
+/// The multiples a matrix's rows and columns are extended to with zeros, after its rows are
+/// ordered: rows past the matrix's own after its last one, columns past them at the end of each
+/// row. A kernel that tiles both axes without bounds reads a matrix so, so every tile it reads
+/// lies inside the matrix and a product over the zeros adds nothing: the 128-row weight tiles
+/// and 64-element contraction steps of trtllm-gen's routed products read an expert of any width
+/// a tensor split leaves a rank.
+///
+/// A gated matrix ([`Rows::Shuffled`] with `gated`) extended by `2 · p` rows holds each of its
+/// two halves extended by `p` zero rows, interleaved and shuffled as the rows are: its interleaved
+/// rows fill whole blocks of 32, so the zero rows' interleaving and shuffle keep them past every
+/// row of the matrix (FlashInfer's padding of each half of an expert's gate and up rows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Padding {
+    pub rows: u32,
+    pub columns: u32,
+}
+
+impl Padding {
+    /// No padding: every extent is a multiple of one.
+    pub const NONE: Self = Self {
+        rows: 1,
+        columns: 1,
+    };
+
+    /// The extents of a matrix of `rows` by `columns` extended to whole multiples of the
+    /// padding's (a multiple of zero pads as one does).
+    pub fn whole(self, (rows, columns): (usize, usize)) -> (usize, usize) {
+        let whole =
+            |extent: usize, multiple: u32| extent.next_multiple_of(multiple.max(1) as usize);
+        (whole(rows, self.rows), whole(columns, self.columns))
+    }
+}
+
+impl Default for Padding {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
 impl Layout {
     /// The checkpoint's own arrangement.
     pub const ROW_MAJOR: Self = Self {
         rows: Rows::Stored,
+        padding: Padding::NONE,
         tiles: Tiles::RowMajor,
     };
 
-    /// The layout of `tiles` over rows in `rows`.
+    /// The layout of `tiles` over rows in `rows`, unpadded.
     pub const fn new(rows: Rows, tiles: Tiles) -> Self {
-        Self { rows, tiles }
+        Self {
+            rows,
+            padding: Padding::NONE,
+            tiles,
+        }
     }
 
-    /// The extents a read of logical extents `dims` is held in: the 128x4 scale tiles pad the
-    /// last two axes, every other layout keeps them.
+    /// The same layout with each matrix extended with zeros to whole multiples of `rows` rows and
+    /// `columns` columns ([`Padding`]).
+    pub const fn padded(self, rows: u32, columns: u32) -> Self {
+        Self {
+            padding: Padding { rows, columns },
+            ..self
+        }
+    }
+
+    /// The extents a read of logical extents `dims` is held in: the last two axes extended to
+    /// the padding's multiples, then to the 128x4 scale tiles' for [`Tiles::Swizzled`]; every
+    /// other axis kept.
     pub fn extents(self, dims: &[usize]) -> Vec<usize> {
         let mut held = dims.to_vec();
-        if self.tiles == Tiles::Swizzled
-            && let [.., rows, columns] = held.as_mut_slice()
-        {
-            *rows = rows.div_ceil(128) * 128;
-            *columns = columns.div_ceil(4) * 4;
+        if let [.., rows, columns] = held.as_mut_slice() {
+            (*rows, *columns) = self.padding.whole((*rows, *columns));
+            if self.tiles == Tiles::Swizzled {
+                *rows = rows.div_ceil(128) * 128;
+                *columns = columns.div_ceil(4) * 4;
+            }
         }
         held
     }
@@ -186,8 +244,9 @@ impl Layout {
 
 impl std::fmt::Display for Layout {
     /// The layout's stable name, which retained storage keeps a weight's bytes under: the
-    /// checkpoint's arrangement is `row_major`, trtllm-gen's BF16 expert stacks are
-    /// `up_gate_block_k` and `down_block_k`, and every other layout names its two transforms.
+    /// checkpoint's arrangement is `row_major`, a layout names its row order and its tiles
+    /// (`down_swizzled_128x4`), and a padded one ends with its multiples: trtllm-gen's BF16
+    /// expert stacks are `up_gate_block_k_padded_128x1` and `down_block_k_padded_1x64`.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let rows = match self.rows {
             Rows::Stored => "",
@@ -200,8 +259,12 @@ impl std::fmt::Display for Layout {
             Tiles::Swizzled => "swizzled_128x4",
         };
         match rows {
-            "" => formatter.write_str(tiles),
-            rows => write!(formatter, "{rows}_{tiles}"),
+            "" => formatter.write_str(tiles)?,
+            rows => write!(formatter, "{rows}_{tiles}")?,
+        }
+        match self.padding {
+            Padding::NONE => Ok(()),
+            Padding { rows, columns } => write!(formatter, "_padded_{rows}x{columns}"),
         }
     }
 }
