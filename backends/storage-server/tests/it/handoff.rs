@@ -9,7 +9,7 @@
 mod device {
     use std::path::Path;
 
-    use ::storage::protocol::{Location, UnitLayout};
+    use ::storage::protocol::Location;
     use ::storage::runtime::{Completion, Lender, OwnerId, Request};
     use ::storage::{Claim, Claimant, Sharing};
     use platform::{DeviceAllocation, DeviceId};
@@ -18,8 +18,8 @@ mod device {
         Running, engine_head, key, memfd, peer_head, scope, tensor, transfer_child, whole,
     };
     use crate::sessions::{
-        HEADS, KV, Scheduler, attach_decode, imported_units, kv_bytes, kv_layout, kv_runs, layout,
-        lend_pages, lend_two_pages, rank, write_pages,
+        HEADS, KV, Scheduler, attach_decode, imported_units, kv_bytes, layout, lend_pages,
+        lend_two_pages, place_kv, rank, write_pages,
     };
     use crate::transfer::device::{Created, device_bytes, gpus, publish_device, record, upload};
     use crate::transfer::{Paths, calibration, read, transfer_pid};
@@ -28,10 +28,13 @@ mod device {
     /// A server whose Transfer Server copies on every GPU the driver shows and crosses to other
     /// servers' storage over each of `crossing`, at the rates the calibration step timed for it;
     /// with `reachable`, other hosts reach it at this host's name. The servers' records go to the
-    /// case's output, filtered by `RUST_LOG`.
+    /// case's output, filtered by `RUST_LOG`, or warnings and errors without it: a pool request
+    /// that fails is answered `Failed` alone, and the server's warning states why.
     fn gpu_server(crossing: &[Transport], reachable: bool) -> Running {
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
         let _ = tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_env_filter(filter)
             .with_writer(std::io::stderr)
             .try_init();
         let paths = Paths {
@@ -81,16 +84,13 @@ mod device {
         let location = Location::Device {
             gpu: gpu.uuid().unwrap().0,
         };
-        let layout: Option<UnitLayout> = Some(kv_layout(offset, heads));
-        client
-            .place(
-                "units".into(),
-                memory.into(),
-                part,
-                kv_runs(key(name), heads, location),
-                layout,
-            )
-            .unwrap();
+        place_kv(
+            &mut client,
+            (group, memory, part),
+            key(name),
+            (offset, heads),
+            location,
+        );
         DeviceRank {
             _client: client,
             storage,

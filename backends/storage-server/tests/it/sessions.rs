@@ -879,6 +879,28 @@ pub(crate) fn kv_bytes(heads: u32) -> u64 {
     2 * u64::from(CELLS) * plane(heads) + 2 * u64::from(CELLS)
 }
 
+/// Places the units of `rank` of `group`, held in the tensor `key` at `location`, as part
+/// `part` of its group's `memory`, holding `heads` heads from `offset` ([`kv_runs`],
+/// [`kv_layout`]). The units lie in the group's arena of epoch 0, the region [`layout`] opens
+/// for the group: an import plans its copies from the ranks placed in the region its pages
+/// lie in, so a rank placed in any other region leaves the import without a side.
+pub(crate) fn place_kv(
+    rank: &mut Client,
+    (group, memory, part): (&str, &str, u32),
+    key: Key,
+    (offset, heads): (u32, u32),
+    location: Location,
+) {
+    rank.place(
+        arena(group, 0),
+        memory.into(),
+        part,
+        kv_runs(key, heads, location),
+        Some(kv_layout(offset, heads)),
+    )
+    .unwrap();
+}
+
 /// The byte of plane `plane` (keys or values) of page `page`, token `token`, head `head`.
 pub(crate) fn kv_byte(page: u32, plane: u32, token: u32, head: u32, byte: u32) -> u8 {
     (page * 37 + plane * 19 + token * 7 + head * 5 + byte + 1) as u8
@@ -920,15 +942,13 @@ pub(crate) fn handoff_ranks(socket: &Path, claim: Claim) -> [(Client, OwnedFd); 
                 .put_whole(vec![values], &[(host(kv_bytes(heads)), storage.as_fd())])
                 .unwrap()
                 .remove(0);
-            let layout = Some(kv_layout(offset, heads));
-            rank.place(
-                arena(group, 0),
-                memory.into(),
-                part,
-                kv_runs(key(name), heads, Location::Host { numa_node: None }),
-                layout,
-            )
-            .unwrap();
+            place_kv(
+                &mut rank,
+                (group, memory, part),
+                key(name),
+                (offset, heads),
+                Location::Host { numa_node: None },
+            );
             (rank, OwnedFd::from(storage))
         };
     [
@@ -1134,14 +1154,13 @@ fn an_import_copies_a_lent_recurrent_state_block_unit_by_unit() {
             .put_whole(vec![values], &[(host(kv_bytes(1)), storage.as_fd())])
             .unwrap()
             .remove(0);
-        rank.place(
-            arena(group, 0),
-            memory.into(),
-            part,
-            kv_runs(key(name), 1, Location::Host { numa_node: None }),
-            Some(kv_layout(part, 1)),
-        )
-        .unwrap();
+        place_kv(
+            &mut rank,
+            (group, memory, part),
+            key(name),
+            (part, 1),
+            Location::Host { numa_node: None },
+        );
         (rank, OwnedFd::from(storage))
     };
     let lenders = [
