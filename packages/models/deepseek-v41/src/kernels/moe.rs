@@ -16,9 +16,8 @@ const MOE_SM100: Source = Source::Cuda {
     module: "moe_sm100_build",
 };
 
-/// Standalone zero-VRAM 1D-TMA `ExpertDownAccum` module, kept separate from [`MOE_SM100`] so its
-/// build digest never invalidates the frozen `expert_up_native` packed-scale cache across hot
-/// updates.
+/// Standalone zero-VRAM 1D-TMA `ExpertDownAccum` module, kept separate from [`MOE_SM100`] so a
+/// change of one compiles the other's module again neither.
 const MOE_DN_SM100: Source = Source::Cuda {
     files: &[
         evoserve::kernel_file!("moe_dn_sm100_build.py", "moe_dn_sm100_build.py"),
