@@ -706,9 +706,12 @@ impl Scheduler {
     /// ([`Scheduler::readmit`]), and the arrivals it names enter the machine in that order on the
     /// groups it names ([`Scheduler::enter_named`]); both compute from the next step on: the
     /// schedule orders their admission as it orders any waiting request's.
-    pub(super) fn decide(&mut self) {
+    ///
+    /// Whether the schedule was asked: a step that has nothing to decide, or whose machine still
+    /// waits for an earlier answer, asks it nothing.
+    pub(super) fn decide(&mut self) -> bool {
         if self.paused || self.serving.deciding() {
-            return;
+            return false;
         }
         self.take(Input::Tick { now: self.step });
         self.perform();
@@ -718,7 +721,7 @@ impl Scheduler {
         self.perform();
         if self.serving.deciding() {
             self.answer_opened();
-            return;
+            return false;
         }
         let (requests, groups) = self.serving.candidates();
         // A request is judged for starvation only while it is ready and a group has room.
@@ -741,7 +744,7 @@ impl Scheduler {
         };
         if (requests.is_empty() && preempted.is_empty() && arrivals.is_empty()) || groups.is_empty()
         {
-            return;
+            return false;
         }
         let reached = |serving: &evoserve_core::serving::Serving, id: u64| {
             serving
@@ -793,7 +796,10 @@ impl Scheduler {
         let mut entering: Vec<(RequestId, usize)> = Vec::new();
         let started = Instant::now();
         let (first_batch, called) = (self.next_batch, service::span::now());
+        // The machine lends a decision only while no earlier answer waits.
+        let mut asked = false;
         self.serving.decide(|requests, groups| {
+            asked = true;
             let requests: Vec<_> = split(requests)
                 .into_iter()
                 .filter(|(_, id)| !moving.contains(id))
@@ -920,6 +926,7 @@ impl Scheduler {
                 self.perform();
             }
         }
+        asked
     }
 
     /// The starvation bound (`starvation_timeout`): a ready request every decision has passed

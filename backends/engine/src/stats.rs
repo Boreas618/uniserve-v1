@@ -7,6 +7,7 @@
 //! ([`objects`]): the base's clock, the log, outbound connections, and these.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -153,10 +154,11 @@ fn written() -> &'static Mutex<Vec<Sample>> {
     WRITTEN.get_or_init(Mutex::default)
 }
 
-/// Holds `samples`, written by the process's packages, for the next report.
+/// Holds `samples`, written by the process's packages, for the next report; a value beyond
+/// [`WRITTEN`] is dropped, counted ([`VALUES_DROPPED`]).
 pub(crate) fn write(samples: impl IntoIterator<Item = Sample>) {
     let mut written = lock(written());
-    let mut dropped = 0usize;
+    let mut dropped = 0u64;
     for sample in samples {
         if written.len() < WRITTEN {
             written.push(sample);
@@ -164,17 +166,109 @@ pub(crate) fn write(samples: impl IntoIterator<Item = Sample>) {
             dropped += 1;
         }
     }
-    if dropped > 0 {
-        tracing::debug!(
-            dropped,
-            "no report took the packages' metrics: values are dropped"
-        );
-    }
+    drop(written);
+    VALUES_DROPPED.add(dropped);
 }
 
-/// The metric values the process's packages wrote since the last take.
+/// Holds `samples`, what the probes wrote observing requests' spans (`Handler::respond`), for the
+/// next report, beyond [`WRITTEN`] too: each request's observations reach the daemon once. They
+/// are bounded by the requests a scheduler serves, whose reports take them every period.
+pub(crate) fn write_requests(samples: impl IntoIterator<Item = Sample>) {
+    lock(written()).extend(samples);
+}
+
+/// The metric values the process's packages wrote since the last take, with what the process
+/// dropped of its observations since then ([`Dropped`]), as counters.
 pub(crate) fn take() -> Vec<Sample> {
-    std::mem::take(&mut *lock(written()))
+    let mut taken = std::mem::take(&mut *lock(written()));
+    taken.extend(
+        [&SPANS_DROPPED, &VALUES_DROPPED]
+            .into_iter()
+            .filter_map(Dropped::sample),
+    );
+    taken
+}
+
+/// How long the log goes without a line about a kind of drop: one line states every drop of its
+/// period.
+const DROPS_LOGGED: Duration = Duration::from_secs(10);
+
+/// The probe spans the process dropped: step spans beyond the probe thread's step lane
+/// (`crate::probes`), and spans closed before a probe runtime loaded.
+pub(crate) static SPANS_DROPPED: Dropped = Dropped::new(
+    "evoserve_probe_spans_dropped_total",
+    "the probe thread is behind: probe spans were dropped",
+);
+
+/// The metric values the process dropped: values written beyond [`WRITTEN`] while no report
+/// took them.
+pub(crate) static VALUES_DROPPED: Dropped = Dropped::new(
+    "evoserve_metric_values_dropped_total",
+    "no report took the packages' metrics: metric values were dropped",
+);
+
+/// Observations the process dropped by design, which nothing loses silently: each is counted,
+/// leaves as a counter with the next report ([`take`]), and is stated in the log as a warning, one
+/// line per [`DROPS_LOGGED`] at most.
+pub(crate) struct Dropped {
+    /// The counter's name.
+    name: &'static str,
+    /// The log line's message.
+    message: &'static str,
+    /// Dropped since the last report took them.
+    unreported: AtomicU64,
+    /// Dropped since the last log line.
+    unlogged: AtomicU64,
+    /// When the last line was logged, nanoseconds since the UNIX epoch; 0 before the first.
+    logged_at: AtomicU64,
+}
+
+impl Dropped {
+    pub(crate) const fn new(name: &'static str, message: &'static str) -> Self {
+        Self {
+            name,
+            message,
+            unreported: AtomicU64::new(0),
+            unlogged: AtomicU64::new(0),
+            logged_at: AtomicU64::new(0),
+        }
+    }
+
+    /// Counts `count` more dropped, and logs every drop not yet logged once the last line is
+    /// [`DROPS_LOGGED`] old.
+    pub(crate) fn add(&self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        self.unreported.fetch_add(count, Ordering::Relaxed);
+        self.unlogged.fetch_add(count, Ordering::Relaxed);
+
+        let now = registry::clock::now();
+        let last = self.logged_at.load(Ordering::Relaxed);
+        let period = u64::try_from(DROPS_LOGGED.as_nanos()).unwrap_or(u64::MAX);
+        let due = last == 0 || now.saturating_sub(last) >= period;
+        // One caller logs a period's line: the one that moves the stamp.
+        if due
+            && self
+                .logged_at
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            let dropped = self.unlogged.swap(0, Ordering::Relaxed);
+            tracing::warn!(dropped, "{}", self.message);
+        }
+    }
+
+    /// The counter of the drops since the last report, `None` when there were none.
+    pub(crate) fn sample(&self) -> Option<Sample> {
+        let dropped = self.unreported.swap(0, Ordering::Relaxed);
+        (dropped > 0).then(|| Sample {
+            kind: registry::Kind::Counter,
+            name: self.name.to_owned(),
+            labels: Vec::new(),
+            value: dropped as f64,
+        })
+    }
 }
 
 /// The sink of every host of the process but the probes', whose values [`write`] holds.
