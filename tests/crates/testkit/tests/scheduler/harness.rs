@@ -39,7 +39,7 @@ use proto::config::{
     BlockConfig, KvCacheConfig, SchedulerConfig, Tuning, WorkerGroupConfig, WorkerGroupId,
     WorkerGroupRole, WorkerRank,
 };
-use proto::report::SchedulerStats;
+use proto::report::{ForwardStats, SchedulerStats, StreamTime};
 use proto::request::{
     Event, FinishReason, GenerationFeatures, GenerationLimits, GenerationRequest, ImageEncoder,
     ImageEncoderInput, ImageInput, MigrationCause, RejectionKind, RequestId,
@@ -927,6 +927,9 @@ struct Rule {
     text: HashMap<RequestId, VecDeque<u32>>,
     /// Per request, the failure every later call of it returns.
     failing: HashMap<RequestId, (ErrorCode, Option<String>)>,
+    /// The microseconds of copy-stream time each batch's workers observe, when a case states
+    /// them ([`Harness::observe_copies`]).
+    copy_us: Option<u64>,
 }
 
 /// A batch's output: the fake's rule, with each call of a failing request failed, the tokens a
@@ -935,6 +938,16 @@ struct Rule {
 fn respond(rule: &Mutex<Rule>, batch: &Batch) -> Result<BatchOutput, engine::Error> {
     let mut output = output_of(batch, None);
     let mut rule = lock(rule);
+    if let Some(us) = rule.copy_us {
+        let copy = StreamTime {
+            stream: "copy".to_owned(),
+            state: "busy".to_owned(),
+        };
+        output.forward_stats = Some(ForwardStats {
+            stream_us: BTreeMap::from([(copy, us)]),
+            ..ForwardStats::default()
+        });
+    }
     let token = matches!(batch.function.as_ref(), "prefill" | "decode" | "verify");
 
     for (index, call) in output.calls.iter_mut().enumerate() {
@@ -1267,6 +1280,12 @@ impl Harness {
     pub(crate) fn sample(&self, id: RequestId, tokens: &[u32]) {
         let mut rule = lock(&self.rule);
         rule.text.entry(id).or_default().extend(tokens);
+    }
+
+    /// Every later batch's workers observe `us` microseconds of the copy stream's busy time, as
+    /// a rank reports the host tier's copies it ran with the batch (`ForwardStats::stream_us`).
+    pub(crate) fn observe_copies(&self, us: u64) {
+        lock(&self.rule).copy_us = Some(us);
     }
 
     /// Fails every later call of request `id` with `code` and, for an input error, the message

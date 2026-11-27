@@ -119,8 +119,16 @@ impl Scheduler {
         add(&mut stats.batch_tokens, tokens);
         add(&mut stats.worker_exec_us, timing.device_us);
         add(&mut stats.batch_roundtrip_us, roundtrip);
+        self.count_observed(output);
+    }
+
+    /// Joins what the workers observed while they ran a batch to the interval: its forwards'
+    /// counters and the device time of their streams, the host tier's copy streams among them.
+    /// A batch that carries copies alone ([`Scheduler::carry`]) computes nothing and returns no
+    /// credit, but the copies it ran are observed with its output and with no other.
+    pub(super) fn count_observed(&mut self, output: &BatchOutput) {
         if let Some(forward) = &output.forward_stats {
-            stats
+            self.stats
                 .worker_forward_stats
                 .get_or_insert_with(ForwardStats::default)
                 .merge(forward);
