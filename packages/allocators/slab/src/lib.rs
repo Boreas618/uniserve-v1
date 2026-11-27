@@ -48,8 +48,10 @@
 //! extended when its bytes change, and rebuilt whole when the arena grows past a power of two of
 //! slabs (a size's tree of maxima doubles), and a migration ranks the windows of the arena's
 //! slabs: work that grows with the arena, which the base gives a call fuel for by the arena's
-//! granules ([`allocator::GRANULARITY`], one per slab). Through the built-in packages' module a
-//! call that rebuilds them over 16,385 slabs of three page sizes takes about 7.1 million
+//! granules ([`allocator::GRANULARITY`], one per slab). The base gives that fuel to the first call
+//! that names an arena at its bytes, so each call brings the index of every arena it names up to
+//! date before anything else, whether or not it then places there. Through the built-in packages'
+//! module a call that rebuilds them over 16,385 slabs of three page sizes takes about 7.1 million
 //! instructions, some 430 a slab, far within a granule's share of a call's fuel.
 
 use std::cmp::Reverse;
@@ -1029,9 +1031,22 @@ impl Slabs {
         }
     }
 
-    /// Reads the arenas' bytes now, at the start of a call.
-    fn read_arenas(&mut self) {
+    /// Starts a call that names the arenas `named` (by its demands or pages): reads the arenas'
+    /// bytes now, and brings the mirror of each arena named up to them. The base gives the call
+    /// that first names an arena at its bytes fuel for that arena's index, and no later call, so
+    /// the index is made or resized here even when the call then places nothing there (an
+    /// optional page not kept, a migration that ends before it reaches the arena).
+    fn begin(&mut self, named: impl IntoIterator<Item = u32>) {
         self.arenas = allocator::arenas();
+
+        // A call names a few arenas, each for many of its demands or pages.
+        let mut synced: Vec<u32> = Vec::new();
+        for arena in named {
+            if !synced.contains(&arena) {
+                synced.push(arena);
+                self.mirror(arena);
+            }
+        }
     }
 
     /// The mirror of `arena`, made from the arena's bytes and the pages the base holds there
@@ -1073,7 +1088,7 @@ impl Slabs {
 
 impl Allocator for Slabs {
     fn allocate(&mut self, demands: &[Demand]) -> Vec<Option<u64>> {
-        self.read_arenas();
+        self.begin(demands.iter().map(|demand| demand.arena));
         demands
             .iter()
             .map(|demand| {
@@ -1092,14 +1107,14 @@ impl Allocator for Slabs {
     }
 
     fn deallocate(&mut self, pages: &[Page]) {
-        self.read_arenas();
+        self.begin(pages.iter().map(|page| page.arena));
         for page in pages {
             self.mirror(page.arena).release(page);
         }
     }
 
     fn migrate(&mut self, unplaced: &[Demand]) -> Vec<Move> {
-        self.read_arenas();
+        self.begin(unplaced.iter().map(|demand| demand.arena));
 
         // One new run for every `slots` pages of a size that found none, in each arena.
         let mut sizes: BTreeMap<(u32, u64), u64> = BTreeMap::new();

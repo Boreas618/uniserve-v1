@@ -45,7 +45,11 @@
 //! names it after its bytes changed, which a target's arena does every few hundred milliseconds
 //! as its device's quota gives it room. Such a call counts one item for each granule of the arena
 //! (of the larger of its bytes before and after the change), and a `migrate`, which may rank
-//! every place of every arena, counts every arena's granules each time. A call then has fuel for
+//! every place of every arena, counts every arena's granules each time. A call names an arena by
+//! a demand or a page there; the instance brings its index of each arena a call names up to the
+//! arena's bytes within that call, so only those arenas count as indexed afterwards. The
+//! `migrate(&[])` the pool asks at the end of every step names none, and the call that next
+//! places in an arena that grew is still given fuel for its granules. A call then has fuel for
 //! the work its arenas ask of it as well as its items, whatever the arena's size, and one that
 //! names arenas the instance indexed at their bytes is given fuel for its items alone.
 
@@ -175,8 +179,9 @@ pub(super) struct Allocator {
     /// of the arenas it named, which a later statement of the pool's may change.
     called: bool,
     /// The bytes, as stated to it, at which the serving instance was last given fuel to index
-    /// each arena a call named: a call that names an arena at other bytes, or one not here, is
-    /// given fuel for the arena's granules again. Empty for an instance not yet called.
+    /// each arena a call named by a demand or a page: a call that names an arena at other bytes,
+    /// or one not here, is given fuel for the arena's granules again. Empty for an instance not
+    /// yet called.
     indexed: BTreeMap<u32, u64>,
 }
 
@@ -408,7 +413,7 @@ impl Allocator {
             evoserve::abi::allocator::DEALLOCATE,
             &(pages,),
             items,
-            Some(&named),
+            (&named, false),
         );
         match deallocated {
             Ok(()) => Ok(Vec::new()),
@@ -480,14 +485,16 @@ impl Allocator {
     /// allows: an offset per demand; a move of a held page to a place in an arena or a tier the
     /// deployment registered.
     fn ask(&mut self, demands: &[Demand], migrate: bool) -> Result<Asked, Fault> {
+        let named: BTreeSet<u32> = demands.iter().map(|demand| demand.arena).collect();
         if migrate {
-            // A migration may move any page held, so every one of them is work it is asked.
+            // A migration may move any page held, and rank every place of every arena, so every
+            // page held and every arena's granules are work it is asked.
             let items = demands.len() + lock(&self.host.0).held.len();
             let moves: Vec<Move> = self.call(
                 evoserve::abi::allocator::MIGRATE,
                 &(demands.to_vec(),),
                 items,
-                None,
+                (&named, true),
             )?;
             let moves = moves
                 .into_iter()
@@ -495,12 +502,11 @@ impl Allocator {
                 .collect::<Result<Vec<_>, Fault>>()?;
             return Ok(Asked::Moves(moves));
         }
-        let named: BTreeSet<u32> = demands.iter().map(|demand| demand.arena).collect();
         let offsets: Vec<Option<u64>> = self.call(
             evoserve::abi::allocator::ALLOCATE,
             &(demands.to_vec(),),
             demands.len(),
-            Some(&named),
+            (&named, false),
         )?;
         if offsets.len() != demands.len() {
             return Err(Fault::Illegal(format!(
@@ -531,16 +537,17 @@ impl Allocator {
     }
 
     /// Method `method` of the serving instance on `arguments`, which name `items` items of work
-    /// and the arenas `named` (every arena when `None`, as a migration may move a page of any),
-    /// under a share of its mount point and one fuel for every [`CALL_ITEMS`] of its items and
-    /// the granules of the arenas it may index ([`Self::arena_items`]); its failure, or a reply
-    /// that does not decode, is the instance's fault.
+    /// and, by their demands or pages, the arenas `named` (with `every`, a migration, which may
+    /// rank the places of every arena), under a share of its mount point and one fuel for every
+    /// [`CALL_ITEMS`] of its items and the granules of the arenas it may index
+    /// ([`Self::arena_items`]); its failure, or a reply that does not decode, is the instance's
+    /// fault.
     fn call<A: serde::Serialize, R: serde::de::DeserializeOwned>(
         &mut self,
         method: u32,
         arguments: &A,
         items: usize,
-        named: Option<&BTreeSet<u32>>,
+        (named, every): (&BTreeSet<u32>, bool),
     ) -> Result<R, Fault> {
         let input =
             evoserve::abi::encode(arguments).map_err(|error| Fault::Illegal(error.to_string()))?;
@@ -548,7 +555,7 @@ impl Allocator {
         // Every call reads the held places from the start of its own reach.
         lock(&self.host.0).fetched.clear();
         self.called = true;
-        let items = (items as u64).saturating_add(self.arena_items(named));
+        let items = (items as u64).saturating_add(self.arena_items(named, every));
         let budgets = items.div_ceil(CALL_ITEMS).max(1);
         self.registry.set_fuel(self.fuel.saturating_mul(budgets));
         let output = self.registry.lease(INTERFACE, KEY, method, &input);
@@ -562,23 +569,31 @@ impl Allocator {
     /// of each arena the instance may index in it. Those are the arenas of `named` the instance
     /// was not yet given fuel to index at the bytes the host states now, each counted at the
     /// larger of those bytes and the bytes it was last indexed at (a shrink walks the granules
-    /// it gives up); and when `named` is `None` (a migration, which may rank every place of
-    /// every arena) every arena, each time. Each arena counted is recorded at its bytes now.
-    fn arena_items(&mut self, named: Option<&BTreeSet<u32>>) -> u64 {
+    /// it gives up); and with `every` (a migration, which may rank every place of every arena)
+    /// every arena, each time.
+    ///
+    /// Only the arenas of `named` are recorded at their bytes now: the instance brings its index
+    /// of an arena a call names up to its bytes within that call (`evoserve::allocator`), and
+    /// fuel given once for that work is not given again. A migration's count of the arenas it
+    /// does not name is fuel for its ranking alone: the pool asks `migrate(&[])` at the end of
+    /// every step, which names no arena and indexes none, so recording the arenas it counts
+    /// would leave the call that next places in an arena that grew without fuel for the index
+    /// it rebuilds there.
+    fn arena_items(&mut self, named: &BTreeSet<u32>, every: bool) -> u64 {
         let places = lock(&self.host.0);
         let mut items: u64 = 0;
         for arena in &places.arenas {
-            if named.is_some_and(|named| !named.contains(&arena.index)) {
-                continue;
-            }
-
             let bytes = places.quota(arena);
-            let indexed = self.indexed.insert(arena.index, bytes);
-            if named.is_some() && indexed == Some(bytes) {
-                continue;
+            let (indexed, counted) = if named.contains(&arena.index) {
+                let indexed = self.indexed.insert(arena.index, bytes);
+                (indexed, every || indexed != Some(bytes))
+            } else {
+                (self.indexed.get(&arena.index).copied(), every)
+            };
+            if counted {
+                let reach = bytes.max(indexed.unwrap_or(0));
+                items = items.saturating_add(reach.div_ceil(GRANULARITY));
             }
-            let reach = bytes.max(indexed.unwrap_or(0));
-            items = items.saturating_add(reach.div_ceil(GRANULARITY));
         }
 
         items
@@ -861,12 +876,15 @@ mod tests {
     /// A target's arena on one GPU of a TP4 deployment of Qwen3.6-35B-A3B grows after the epoch
     /// switch as the device's quota gives it room: a grant of 512 slabs (256 segments of 4 MiB)
     /// every few hundred milliseconds, from 1,538 slabs to 64,000 (134 GB), while requests
-    /// decode, each grant followed by a call that places one request's 60 recurrent-state pages.
-    /// The call after a grant that takes the arena past a power of two of slabs rebuilds the
-    /// built-in allocator's index of each page size over the whole arena, some millions of
-    /// instructions at 32,768 slabs and more at 65,536, whatever the call's items; it is given
-    /// fuel for the arena's granules, and the built-in allocator answers every call. So does the
-    /// allocator of a relaunched engine, whose first call indexes the whole grown arena.
+    /// decode. After each grant a step ends, at which the pool asks `migrate(&[])` for the moves
+    /// the allocator wants on its own, and then a call places one request's 60 recurrent-state
+    /// pages. The first call that places in the arena after a grant that takes it past a power of
+    /// two of slabs rebuilds the built-in allocator's index of each page size over the whole
+    /// arena, some millions of instructions at 32,768 slabs and more at 65,536, whatever the
+    /// call's items; the `migrate(&[])` before it names no arena and indexes none, so the call
+    /// that places is still given fuel for the arena's granules, and the built-in allocator
+    /// answers every call. So does the allocator of a relaunched engine, whose first call indexes
+    /// the whole grown arena.
     #[test]
     fn an_arena_that_grows_to_its_full_size_is_placed_in_after_every_grant() {
         const START: u64 = 1_538;
@@ -888,6 +906,17 @@ mod tests {
         while slabs < FULL {
             slabs = (slabs + GRANT).min(FULL);
             allocator.resized(0, slabs * SLAB);
+
+            // The step that ends after the grant: the pool asks for the moves the allocator
+            // wants on its own, and the built-in allocator wants none.
+            question += 1;
+            let answers = allocator
+                .answer((question, true), &[], None, |_| None)
+                .expect("the built-in allocator answers");
+            assert!(
+                matches!(answers.as_slice(), [runtime::Request::Answer { moves, .. }] if moves.is_empty()),
+                "no move, and no new instance, after the grant to {slabs} slabs: {answers:?}"
+            );
 
             question += 1;
             let states = &qwen36_request(question, 0);

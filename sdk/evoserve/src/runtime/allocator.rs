@@ -39,7 +39,12 @@
 //! and a migration may rank every place of every arena. The base gives such a call fuel for that
 //! work as it does for the items it names: an arena counts one item for every [`GRANULARITY`]
 //! bytes of it, in a call that names it for the first time at its bytes (counted at the larger of
-//! its bytes before and after a change), and in every `migrate`.
+//! its bytes before and after a change), and in every `migrate`. A call names an arena by a
+//! demand or a page there, and the base gives fuel for an arena's index once, to the first call
+//! that names it at its bytes: an allocator brings its index of every arena a call names up to
+//! the arena's bytes within that call, even when it then places nothing there, for no later call
+//! is given that fuel again. A `migrate`'s count of the arenas it does not name is fuel for its
+//! ranking alone, which leaves each to be counted in the next call that names it.
 
 use serde::{Deserialize, Serialize};
 
@@ -201,7 +206,8 @@ pub const FETCH_MAX_PAGES: usize = 1024;
 /// given fuel to index. A call that names an arena its instance has not named at its current
 /// bytes, and every `migrate`, counts one item of work for every this many bytes of the arena
 /// beside the demands or pages it names, so an allocator whose index costs a bounded number of
-/// instructions per granule (re)builds it within its call's fuel at any arena size.
+/// instructions per granule (re)builds it within its call's fuel at any arena size, as long as it
+/// does so in the call that names the arena.
 pub const GRANULARITY: u64 = 2 << 20;
 
 /// The pages the base holds in arena `arena`, by offset: every page placed there and not yet
