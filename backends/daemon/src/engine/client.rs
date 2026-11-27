@@ -2714,11 +2714,14 @@ mod tests {
         stream.cancel();
         while stream.recv().await.is_some() {}
         drop(stream);
-        drop(client);
+        // The link stays open until the engine has read every command: the engine answers the
+        // cancellation with an event, and an engine whose link this client already closed fails
+        // that write and reads nothing after it, however many commands the client sent first.
         let commands = commands_until(
             &engine,
             |kind| matches!(kind, wire::command::Kind::Consumed(consumed) if consumed.events == tokens as u64 + 1),
         );
+        drop(client);
         let cancelled = commands
             .iter()
             .position(|kind| matches!(kind, wire::command::Kind::Cancel(_)))
