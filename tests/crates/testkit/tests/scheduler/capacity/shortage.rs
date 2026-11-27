@@ -11,11 +11,12 @@
 //! every page it holds, and resumed once its group has room for its record, which it computes
 //! again before it samples on.
 
+use engine::batch::cache::ContextPolicy;
 use proto::request::FinishReason;
 use storage::Key;
 use storage::runtime::{Completion, Request};
 
-use crate::harness::{A, Deployment, Harness, token};
+use crate::harness::{A, BLOCK, Deployment, Harness, token};
 
 /// The keys of every `Evict` the buffer pool took, in order.
 fn evicted(harness: &Harness) -> Vec<Key> {
@@ -550,4 +551,86 @@ fn preempted_requests_continue_in_the_schedule_s_order_lowest_priority_last() {
         Some(&ids[2]),
         "finished {order:?} after {preempted} preemptions"
     );
+}
+
+/// The `Grow`s the buffer pool answered `Shortage`.
+fn shortages(harness: &Harness) -> usize {
+    let responses = harness.responses().into_iter();
+    responses
+        .filter(|response| {
+            matches!(
+                response,
+                (Request::Grow { .. }, Completion::Shortage { .. })
+            )
+        })
+        .count()
+}
+
+/// Fills the arena with the published blocks of `count` requests of 27 prompt positions and one
+/// output token, seven blocks each, which no request holds once they ended.
+fn fill_with_unheld_blocks(harness: &mut Harness, count: u64) {
+    let ids: Vec<_> = (1..=count)
+        .map(|id| harness.submit(token(id, 27, 1)))
+        .collect();
+    harness.run_until(500, |harness| {
+        ids.iter().all(|id| harness.terminal(*id).is_some())
+    });
+    for id in ids {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+    }
+    harness.settle(100);
+}
+
+/// A shortage's relief frees what the step lacks and the room one step of the group takes
+/// beside it (its tokens' blocks and a block per running request, SD §4.5): a request decoding
+/// through an arena that unheld cached blocks fill is short once, not at every block it
+/// crosses, and runs to its end.
+#[test]
+fn a_decode_through_a_cache_full_of_unheld_blocks_is_short_once() {
+    // 32 blocks of four positions: four ended requests leave 28 published, four are free. The
+    // decoding request reaches 44 positions (eleven blocks), seven past the free ones; one
+    // relief frees its block and a step's 64 tokens (16 blocks) beside it.
+    let mut harness = Deployment::tokens().kv_units(32).build();
+    fill_with_unheld_blocks(&mut harness, 4);
+    assert_eq!(shortages(&harness), 0);
+
+    let decoding = harness.submit(token(9, 4, 40));
+    harness.run_until(800, |harness| harness.terminal(decoding).is_some());
+
+    assert!(
+        harness.finished_with(decoding, FinishReason::MaxTokens),
+        "{}",
+        harness.summary()
+    );
+    assert_eq!(harness.tokens(decoding).len(), 40);
+    assert_eq!(shortages(&harness), 1, "{}", harness.summary());
+}
+
+/// A model with a recurrent state places, at each block a decode crosses, the appended block
+/// and the checkpoint the step writes: the relief counts the bytes of both, so a request
+/// decoding through an arena that unheld cached blocks and checkpoints fill is short once.
+#[test]
+fn a_recurrent_decode_through_a_cache_full_of_unheld_blocks_is_short_once() {
+    let recurrent = [
+        (ContextPolicy::append(), BLOCK),
+        (ContextPolicy::overwrite(), BLOCK),
+    ];
+    let mut harness = Deployment::tokens().cache(&recurrent).kv_units(48).build();
+    fill_with_unheld_blocks(&mut harness, 4);
+    assert_eq!(shortages(&harness), 0);
+
+    let decoding = harness.submit(token(9, 4, 40));
+    harness.run_until(800, |harness| harness.terminal(decoding).is_some());
+
+    assert!(
+        harness.finished_with(decoding, FinishReason::MaxTokens),
+        "{}",
+        harness.summary()
+    );
+    assert_eq!(harness.tokens(decoding).len(), 40);
+    assert_eq!(shortages(&harness), 1, "{}", harness.summary());
 }
