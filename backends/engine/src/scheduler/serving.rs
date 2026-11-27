@@ -131,6 +131,14 @@ pub(super) struct Loading {
     /// The blocks, by index into `blocks`, whose load the pool found no room for: each is asked
     /// again once room returns ([`Scheduler::load_room`]).
     short: Vec<usize>,
+    /// Whether the load gives way to its group's shortage ([`Scheduler::yield_load`]): its
+    /// short blocks are not asked again, and once the blocks in flight are answered every page
+    /// it loaded is given back and it waits to start again ([`Scheduler::withdraw_load`]).
+    yielding: bool,
+    /// The blocks, by index into `blocks`, the pool answered `Loaded` without a copy: the
+    /// group's device holds the key already, and the owner's pages do not. The machine learns
+    /// them as loaded, and the admission's map pins them as any shared block it finds.
+    unfilled: Vec<usize>,
 }
 
 /// A request's move to another group (`Migrate`) under way: the pool lends its old owner, the
@@ -2631,20 +2639,64 @@ impl Scheduler {
 
     /// `Load`: the host tier's blocks a waiting request's start reaches are copied into its
     /// owner's pages at their positions, a `Load` per block; once every one is answered the
-    /// machine learns the identities of those loaded (`Load::loaded`), counted as host hits, and
-    /// admits the request, whose map finds those positions filled.
+    /// machine learns the identities of those loaded (`Load::loaded`) and admits the request,
+    /// whose map finds those positions filled. The load waits its turn behind the loads the
+    /// machine gave before it ([`Scheduler::start_loads`]).
     fn load(&mut self, load: Load) {
-        let id = RequestId(load.request());
-        let owner = self
-            .cache
-            .get(&id)
-            .and_then(|entry| entry.owner)
-            .map(|(owner, _)| owner);
-        let Some(owner) = owner else {
-            self.take(load.loaded(Vec::new()));
-            self.perform();
-            return;
-        };
+        self.loads_waiting.push_back(load);
+        self.start_loads();
+    }
+
+    /// Starts the waiting loads in the machine's order while the next one's group has room for
+    /// its request's record ([`Scheduler::load_room_free`]), or holds no running request and no
+    /// load under way; the first that does not start waits, and those behind it with it, as
+    /// preempted requests resume ([`Scheduler::resume_preempted`]).
+    ///
+    /// A request waiting for its loads holds the pages placed for them while it is no running
+    /// request. Loads started side by side into room for one of them would each hold part of
+    /// it, and a load that finds a running request holding the room would take it from a
+    /// request that runs. So a load starts only into the room its group's running requests and
+    /// loads under way do not still need; a load short of room anyway (a running request grew
+    /// into it) gives way to its group's shortage in the schedule's order like a running request
+    /// ([`Scheduler::relieve`]).
+    pub(super) fn start_loads(&mut self) {
+        while let Some(load) = self.loads_waiting.front() {
+            let id = RequestId(load.request());
+            let owner = self
+                .cache
+                .get(&id)
+                .and_then(|entry| entry.owner)
+                .map(|(owner, _)| owner);
+            let home = self.homes.get(&id).copied();
+            let (Some(owner), Some(home)) = (owner, home) else {
+                // The request has no owner to load into: nothing is loaded.
+                let Some(load) = self.loads_waiting.pop_front() else {
+                    break;
+                };
+                self.take(load.loaded(Vec::new()));
+                self.perform();
+                continue;
+            };
+            // No load starts in a step whose decision found its group short.
+            if self.shortages.contains(&home) {
+                return;
+            }
+            let busy = self.loading_in(home).next().is_some()
+                || self.homes.iter().any(|(request, group)| {
+                    *group == home && self.serving.view(request.0).is_some()
+                });
+            if busy && self.load_room_free(home) < self.waiting_record(id) {
+                return;
+            }
+            let Some(load) = self.loads_waiting.pop_front() else {
+                break;
+            };
+            self.begin_load(load, owner);
+        }
+    }
+
+    /// Asks the pool for every block of `load` into `owner`'s pages.
+    fn begin_load(&mut self, load: Load, owner: OwnerId) {
         let mut blocks = Vec::new();
         for (context, index, digest) in load.blocks() {
             let Some(&class) = self.contexts.get(*context) else {
@@ -2670,23 +2722,122 @@ impl Scheduler {
             owner,
             blocks,
             short: Vec::new(),
+            yielding: false,
+            unfilled: Vec::new(),
         });
+    }
+
+    /// The loads under way into requests of group `index`.
+    fn loading_in(&self, index: usize) -> impl Iterator<Item = &Loading> {
+        self.loading.iter().filter(move |loading| {
+            self.homes.get(&RequestId(loading.load.request())) == Some(&index)
+        })
+    }
+
+    /// The blocks of `loading` whose pages the pool placed, in its deepest class: those loaded
+    /// into the owner's pages and those whose copy is under way. Every appended context's
+    /// blocks cover the same positions.
+    fn load_placed(&self, loading: &Loading) -> usize {
+        let copying: Vec<(u8, u32)> = self
+            .load_copies
+            .values()
+            .filter(|(owner, ..)| *owner == loading.owner)
+            .map(|(_, class, at)| (*class, *at))
+            .collect();
+        let mut per_class: HashMap<u8, usize> = HashMap::new();
+        for (index, (class, at, _, ok)) in loading.blocks.iter().enumerate() {
+            let placed = match ok {
+                Some(ok) => *ok && !loading.unfilled.contains(&index),
+                None => copying.contains(&(*class, *at)),
+            };
+            if placed {
+                *per_class.entry(*class).or_default() += 1;
+            }
+        }
+        per_class.values().copied().max().unwrap_or(0)
+    }
+
+    /// The blocks of `loading` the pool has not placed, in its deepest class: what the load
+    /// still lacks, those found short and those not answered yet alike.
+    fn load_lacks(&self, loading: &Loading) -> usize {
+        let mut per_class: HashMap<u8, usize> = HashMap::new();
+        for (class, ..) in &loading.blocks {
+            *per_class.entry(*class).or_default() += 1;
+        }
+        let blocks = per_class.values().copied().max().unwrap_or(0);
+        blocks.saturating_sub(self.load_placed(loading))
+    }
+
+    /// The positions of waiting request `id`'s record: its prompt and the tokens it generated.
+    fn waiting_record(&self, id: RequestId) -> usize {
+        let prompt = self.cache.get(&id).map_or(0, |entry| entry.prompt.len());
+        self.record_len(id.0).max(prompt)
+    }
+
+    /// The positions of group `index` a load may start into: those free or held by published
+    /// blocks no running request holds, less those its running requests are still to take
+    /// ([`Scheduler::promised`]) and those of the records of the requests loading there that
+    /// their loads have not placed.
+    fn load_room_free(&self, index: usize) -> usize {
+        let block = self.block_size.max(1);
+        let loading: usize = self
+            .loading_in(index)
+            .map(|loading| {
+                let id = RequestId(loading.load.request());
+                self.waiting_record(id)
+                    .saturating_sub(self.load_placed(loading).saturating_mul(block))
+            })
+            .sum();
+        (self.free_positions(index) as usize)
+            .saturating_add(self.unheld_positions(index))
+            .saturating_sub(self.promised(index))
+            .saturating_sub(loading)
+    }
+
+    /// The load of request `id` gives way to its group's shortage: its blocks the pool found no
+    /// room for are not asked again, and once those in flight are answered every block it
+    /// loaded is given back and the load waits to start again ([`Scheduler::withdraw_load`]).
+    fn yield_load(&mut self, id: RequestId) {
+        let Some(position) = self
+            .loading
+            .iter()
+            .position(|loading| RequestId(loading.load.request()) == id)
+        else {
+            return;
+        };
+        let loading = &mut self.loading[position];
+        loading.yielding = true;
+        for index in std::mem::take(&mut loading.short) {
+            if let Some(block) = loading.blocks.get_mut(index) {
+                block.3 = Some(false);
+            }
+        }
+        if self.loading[position]
+            .blocks
+            .iter()
+            .all(|block| block.3.is_some())
+        {
+            self.finish_load(position);
+        }
     }
 
     /// The pool found no room for the pages of `owner`'s block at `(class, at)` that a `Load`
     /// fills. The block waits, unanswered, while the request's group is relieved as for a
     /// prompt's reservation through the load's last block ([`Scheduler::relieve`]: cached
-    /// blocks no request holds are reclaimed first): a load is the prompt's own positions,
-    /// whose pages the request takes either way, and loading every block the host holds keeps
-    /// what the request finds cached independent of the device's occupancy.
+    /// blocks no request holds are reclaimed first, and the group's requests, this one among
+    /// them, give way in the schedule's order): a load is the prompt's own positions, whose
+    /// pages the request takes either way, and loading every block the host holds keeps what
+    /// the request finds cached independent of the device's occupancy. A block of a load that
+    /// gives way is not loaded.
     fn load_short(&mut self, owner: OwnerId, class: u8, at: u32) {
-        let Some(loading) = self
+        let Some(position) = self
             .loading
-            .iter_mut()
-            .find(|loading| loading.owner == owner)
+            .iter()
+            .position(|loading| loading.owner == owner)
         else {
             return;
         };
+        let loading = &mut self.loading[position];
         let Some(index) = loading
             .blocks
             .iter()
@@ -2694,8 +2845,22 @@ impl Scheduler {
         else {
             return;
         };
+        if loading.yielding {
+            loading.blocks[index].3 = Some(false);
+            if loading.blocks.iter().all(|block| block.3.is_some()) {
+                self.finish_load(position);
+            }
+            return;
+        }
+        // The load's blocks the pool finds short in one turn are relieved once, for all it
+        // lacks: the relief asked for the first frees the room the next ones wait for, until
+        // they are asked again ([`Scheduler::load_room`]).
+        let relieved = !loading.short.is_empty();
         if !loading.short.contains(&index) {
             loading.short.push(index);
+        }
+        if relieved {
+            return;
         }
         let id = RequestId(loading.load.request());
         let last = loading
@@ -2733,12 +2898,15 @@ impl Scheduler {
         for load in loads {
             self.pair.submit(load);
         }
+        self.start_loads();
     }
 
-    /// The pool's answer to a block's `Load` of `owner`, at `(class, at)`: loaded (`ok`) or not.
-    /// A `Load` whose blocks are all answered gives the machine the identities of those loaded,
-    /// in its order, up to the first not loaded.
-    fn loaded(&mut self, owner: OwnerId, class: u8, at: u32, ok: bool) {
+    /// The pool's answer to a block's `Load` of `owner`, at `(class, at)`: loaded (`Some`), the
+    /// owner's pages filled with it (`Some(true)`) or the device holding it already
+    /// (`Some(false)`), or not loaded (`None`). A `Load` whose blocks are all answered ends
+    /// ([`Scheduler::finish_load`]).
+    fn loaded(&mut self, owner: OwnerId, class: u8, at: u32, loaded: Option<bool>) {
+        let ok = loaded.is_some();
         let Some(position) = self.loading.iter().position(|loading| {
             loading.owner == owner
                 && loading
@@ -2749,45 +2917,116 @@ impl Scheduler {
             return;
         };
         let loading = &mut self.loading[position];
-        if let Some(block) = loading
+        if let Some(index) = loading
             .blocks
-            .iter_mut()
-            .find(|block| block.0 == class && block.1 == at && block.3.is_none())
+            .iter()
+            .position(|block| block.0 == class && block.1 == at && block.3.is_none())
         {
-            block.3 = Some(ok);
+            loading.blocks[index].3 = Some(ok);
+            if loaded == Some(false) {
+                loading.unfilled.push(index);
+            }
         }
         if loading.blocks.iter().any(|block| block.3.is_none()) {
+            return;
+        }
+        self.finish_load(position);
+    }
+
+    /// Ends the load at `position` of [`Scheduler::loading`], every block of which the pool
+    /// answered: the machine learns the identities of the blocks loaded, in the load's order up
+    /// to the first not loaded (`Load::loaded`), and admits the request, whose map finds those
+    /// positions filled. A block loaded past that one is a page of the owner the machine never
+    /// learns: the owner releases it and the pool evicts its copy, so that no page holds room
+    /// that nothing names. Then the loads waiting behind may start.
+    fn finish_load(&mut self, position: usize) {
+        if self.loading[position].yielding {
+            self.withdraw_load(position);
             return;
         }
         let loading = self.loading.remove(position);
         let id = RequestId(loading.load.request());
         let mut ids = Vec::new();
         let mut filled = Vec::new();
-        for (class, at, key, ok) in &loading.blocks {
-            if *ok != Some(true) {
-                break;
+        let mut stray = Vec::new();
+        // Past the first block not loaded, the machine learns none.
+        let mut past = false;
+        for (index, (class, at, key, ok)) in loading.blocks.iter().enumerate() {
+            let held = !loading.unfilled.contains(&index);
+            match (*ok == Some(true), past) {
+                (true, false) => {
+                    ids.push(self.blocks.identity(*key));
+                    if held {
+                        filled.push((*class, *at));
+                    }
+                }
+                (true, true) if held => stray.push((*class, *at, *key)),
+                (true, true) => {}
+                (false, _) => past = true,
             }
-            ids.push(self.blocks.identity(*key));
-            filled.push((*class, *at));
+        }
+        for (class, at, key) in &stray {
+            self.pair.submit(runtime::Request::Release {
+                owner: loading.owner,
+                class: *class,
+                at: *at,
+                count: 1,
+                after: Vec::new(),
+            });
+            self.pair
+                .submit(runtime::Request::Evict { keys: vec![*key] });
         }
         // The prompt's tokens the loads cover, each once: a block of every appended context
         // covers the same positions, so the context that loaded the most blocks counts them.
+        // A request's host hit is counted once, as its hit is: a request preempted and
+        // resumed, which loads again what the device gave up meanwhile, finds no new one.
         let mut per_class: HashMap<u8, usize> = HashMap::new();
         for (class, _) in &filled {
             *per_class.entry(*class).or_default() += 1;
         }
         let deepest = per_class.values().copied().max().unwrap_or(0);
-        let tokens = (deepest * self.block_size) as u64;
-        self.stats.prefix_cache_stats.host_hits = self
-            .stats
-            .prefix_cache_stats
-            .host_hits
-            .saturating_add(tokens);
+        let tokens = u32::try_from(deepest * self.block_size).unwrap_or(u32::MAX);
         if let Some(entry) = self.cache.get_mut(&id) {
             entry.loaded.extend(filled);
+            if entry.hosted == 0 {
+                entry.hosted = tokens;
+                self.stats.prefix_cache_stats.host_hits = self
+                    .stats
+                    .prefix_cache_stats
+                    .host_hits
+                    .saturating_add(u64::from(tokens));
+            }
         }
         self.take(loading.load.loaded(ids));
         self.perform();
+        // The loads waiting behind this one may start now that it holds no room unfilled.
+        self.start_loads();
+    }
+
+    /// Ends the load at `position` of [`Scheduler::loading`] that gave way
+    /// ([`Scheduler::yield_load`]), every block of which the pool answered, without its
+    /// request learning anything: the owner releases every block loaded and the pool evicts
+    /// its copy, so the room returns to the group's shortage, and the load waits again at the
+    /// head of the loads not started; it starts again once its group has room for its request
+    /// ([`Scheduler::start_loads`]). Its request still waits, holding no position, and is
+    /// admitted once with the whole of what the host holds for it.
+    fn withdraw_load(&mut self, position: usize) {
+        let loading = self.loading.remove(position);
+        for (index, (class, at, key, ok)) in loading.blocks.iter().enumerate() {
+            if *ok != Some(true) || loading.unfilled.contains(&index) {
+                continue;
+            }
+            self.pair.submit(runtime::Request::Release {
+                owner: loading.owner,
+                class: *class,
+                at: *at,
+                count: 1,
+                after: Vec::new(),
+            });
+            self.pair
+                .submit(runtime::Request::Evict { keys: vec![*key] });
+        }
+        self.loads_waiting.push_front(loading.load);
     }
 
     /// `Forget`: the request's owner is detached and its entry leaves. Its home group holds the
@@ -2800,9 +3039,12 @@ impl Scheduler {
             self.unhold(home);
             return;
         };
-        // A load under way into the owner ends with it: the machine forgot the request.
+        // A load under way into the owner, or waiting to start, ends with it: the machine
+        // forgot the request.
         self.loading
             .retain(|loading| RequestId(loading.load.request()) != id);
+        self.loads_waiting
+            .retain(|load| RequestId(load.request()) != id);
         // An owner a lend took is the lend's: the pool releases it once its importer returns
         // it or its lease passes.
         match entry.owner {
@@ -2959,7 +3201,7 @@ impl Scheduler {
                     owner, class, at, ..
                 }),
                 Completion::Loaded,
-            ) => self.loaded(*owner, *class, *at, true),
+            ) => self.loaded(*owner, *class, *at, Some(false)),
             (
                 Some(runtime::Request::Load {
                     owner, class, at, ..
@@ -2971,7 +3213,7 @@ impl Scheduler {
                     owner, class, at, ..
                 }),
                 Completion::Refused { .. } | Completion::Done,
-            ) => self.loaded(*owner, *class, *at, false),
+            ) => self.loaded(*owner, *class, *at, None),
             (Some(runtime::Request::Evict { .. }), Completion::Evicted { keys })
                 if !keys.is_empty() =>
             {
@@ -2990,7 +3232,7 @@ impl Scheduler {
             {
                 if let Some((owner, class, at)) = self.load_copies.remove(&copy.0) {
                     let ok = matches!(completion, Completion::Loaded | Completion::Duplicate);
-                    self.loaded(owner, class, at, ok);
+                    self.loaded(owner, class, at, ok.then_some(true));
                 }
             }
             (Some(runtime::Request::Store { keys, .. }), Completion::Copy { group, .. }) => {
@@ -3617,29 +3859,56 @@ impl Scheduler {
         }
 
         let block = self.block_size.max(1);
+        // The group's loads under way: each request loading there, the blocks its pages hold
+        // and whether it gives way already ([`Scheduler::yield_load`]).
+        let loads: HashMap<RequestId, (usize, bool)> = self
+            .loading_in(index)
+            .map(|loading| {
+                let request = RequestId(loading.load.request());
+                (request, (self.load_placed(loading), loading.yielding))
+            })
+            .collect();
         // The blocks the step lacks: those of its first appended context through `top`, less
-        // what the request holds there already.
+        // what the request holds there already; a load lacks the blocks the pool found no room
+        // for.
         let held = self.serving.view(id.0).map_or(0, |view| view.computed);
-        let needed = top.div_ceil(block).saturating_sub(held / block).max(1);
+        let needed = match self
+            .loading
+            .iter()
+            .find(|loading| RequestId(loading.load.request()) == id)
+        {
+            Some(loading) => self.load_lacks(loading).max(1),
+            None => top.div_ceil(block).saturating_sub(held / block).max(1),
+        };
         let blocks_of = |request: u64| {
             self.serving
                 .view(request)
                 .map_or(0, |view| view.computed.div_ceil(block))
         };
-        // The requests already giving way free their blocks once their steps end: the request
-        // waits for them rather than take more victims than its step lacks.
+        // The requests already giving way free their blocks once their steps end, and the
+        // loads giving way once their copies in flight end: the request waits for them rather
+        // than take more victims than its step lacks.
         let mut freed: usize = self
             .yielding
             .iter()
             .filter(|request| self.homes.get(request) == Some(&index))
             .map(|request| blocks_of(request.0))
-            .sum();
+            .sum::<usize>()
+            + loads
+                .values()
+                .filter(|(_, yielding)| *yielding)
+                .map(|(placed, _)| *placed)
+                .sum::<usize>();
         if freed >= needed {
             return;
         }
         // Every running request of the group can give way, the short one too unless it runs
         // alone there (its own pages are all it would free): one with a step in flight is
-        // preempted once that step ends ([`Scheduler::preempt_yielding`]).
+        // preempted once that step ends ([`Scheduler::preempt_yielding`]). So can each request
+        // loading there, ranked by the schedule as any request: a load holds the pages placed
+        // for it while its request is no running one, and loads that each held part of the
+        // room would otherwise wait for one another for ever, or a load would take the room of
+        // a request that runs ahead of it in the schedule's order.
         let alone = self.groups.get(index).is_some_and(|group| group.held <= 1);
         // While the group's arena has growth outstanding, the growth brings the room: no running
         // request gives way for it, only cached blocks no request holds.
@@ -3658,6 +3927,14 @@ impl Scheduler {
             })
             .map(|(request, _)| (*request, blocks_of(request.0)))
             .collect();
+        lent.extend(
+            loads
+                .iter()
+                .filter(|(request, (_, yielding))| {
+                    !growing && !*yielding && !(alone && **request == id)
+                })
+                .map(|(request, (placed, _))| (*request, *placed)),
+        );
         lent.sort_unstable_by_key(|(request, _)| request.0);
         let holders = self.holders(index);
         let blocks: Vec<(usize, Block)> = self
@@ -3742,7 +4019,10 @@ impl Scheduler {
                 }
                 Ok(position) => {
                     if let Some(&(request, blocks)) = lent.get(position) {
-                        if self.serving.preemptible().contains(&request.0) {
+                        if loads.contains_key(&request) {
+                            self.yield_load(request);
+                            yielding = true;
+                        } else if self.serving.preemptible().contains(&request.0) {
                             self.preempt(request);
                             preempted = true;
                         } else {
@@ -4103,16 +4383,8 @@ impl Scheduler {
             if self.shortages.contains(&home) {
                 return;
             }
-            let holders = self.holders(home);
-            let unheld = self
-                .blocks
-                .keys
-                .values()
-                .filter(|(key, _)| !holders.contains_key(&key.0))
-                .count();
-            let cached = unheld.saturating_mul(self.block_size);
             let room = (self.free_positions(home) as usize)
-                .saturating_add(cached)
+                .saturating_add(self.unheld_positions(home))
                 .saturating_sub(self.promised(home));
             if room < record {
                 return;
@@ -4121,6 +4393,19 @@ impl Scheduler {
             self.take(Input::Resume { request: id.0 });
             self.perform();
         }
+    }
+
+    /// The positions of the published blocks no running request of group `index` holds: room
+    /// a shortage there reclaims ([`Scheduler::relieve`]).
+    fn unheld_positions(&self, index: usize) -> usize {
+        let holders = self.holders(index);
+        let unheld = self
+            .blocks
+            .keys
+            .values()
+            .filter(|(key, _)| !holders.contains_key(&key.0))
+            .count();
+        unheld.saturating_mul(self.block_size)
     }
 
     /// The positions of request `request`'s record: its prompt and the tokens it generated.

@@ -294,6 +294,9 @@ pub struct Scheduler {
     vanished: HashSet<usize>,
     /// The machine's `Load`s whose blocks the pool has not all answered.
     loading: Vec<serving::Loading>,
+    /// The machine's `Load`s not yet asked of the pool, in the order the machine gave them:
+    /// each starts once its group has room for its request ([`Scheduler::start_loads`]).
+    loads_waiting: VecDeque<evoserve_core::serving::Load>,
     /// The owner and position each host-tier load's copy fills, by the number of its `Load`:
     /// the copy's `Finish` names that number.
     load_copies: HashMap<u64, (OwnerId, u8, u32)>,
@@ -631,6 +634,7 @@ impl Scheduler {
             mapping_pins: HashSet::new(),
             unpinned: HashMap::new(),
             vanished: HashSet::new(),
+            loads_waiting: VecDeque::new(),
             loading: Vec::new(),
             load_copies: HashMap::new(),
             listed_once: false,
@@ -1052,6 +1056,7 @@ impl Scheduler {
             self.step += 1;
             self.preempt_yielding();
             self.resume_preempted();
+            self.start_loads();
             self.shortages.clear();
             self.admit();
             let picked = Self::picks_observed().then(registry::clock::now);

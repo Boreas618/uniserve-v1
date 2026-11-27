@@ -19,7 +19,7 @@ use proto::request::{FinishReason, GenerationRequest, RequestId};
 use storage::Key;
 use storage::runtime::{Completion, GroupId, Medium, OwnerId, Request};
 
-use crate::harness::{A, BLOCK, Deployment, Harness, row_positions, sharing, token};
+use crate::harness::{A, BLOCK, Deployment, Harness, prompt, row_positions, sharing, token};
 
 /// A sliding window of eight tokens, two blocks.
 const WINDOW: ContextPolicy = ContextPolicy::windowed(8);
@@ -384,6 +384,98 @@ fn a_host_load_short_of_room_loads_every_block_once_room_returns() {
     assert!(harness.finished_with(reader, FinishReason::MaxTokens));
     assert_eq!(first_written(&harness, reader), Some(12));
     assert_eq!(hits(&mut harness), (12, 12));
+}
+
+/// Requests whose host hits together take more units than the device has all end, each reading
+/// its prefix from the host once (SD §4.4 "Pins, loads, clones and prefetches"). A request
+/// waiting for its loads holds the pages placed for them: loads started side by side into room
+/// for one of them would each hold part of it and wait for the rest for ever, and a load that
+/// made a request already running on its loaded blocks give way would have that request load
+/// them again. A load starts once the room its group's running and loading requests leave holds
+/// its request's record, and a load short of room gives way to its group's shortage in the
+/// schedule's order, as a running request does.
+///
+/// Four prompts of 31 full blocks each leave their blocks on the host and none on the device,
+/// then each is asked again with a tail of three more blocks, all four at once: the device's 64
+/// units hold one such request and not two.
+#[test]
+fn host_hits_beyond_what_the_device_has_free_are_loaded_in_turn_and_all_end() {
+    host_hits_beyond_the_device(64, 31, 12);
+}
+
+/// As [`host_hits_beyond_what_the_device_has_free_are_loaded_in_turn_and_all_end`], at the size
+/// of a GPU deployment's arena: four requests each find 255 blocks on the host, and the
+/// device's 512 units hold one such request with its tail and not two.
+#[test]
+fn host_hits_of_requests_each_beyond_half_the_device_are_loaded_in_turn_and_all_end() {
+    host_hits_beyond_the_device(512, 255, 40);
+}
+
+/// Four prompts of `blocks` full blocks each (and two tokens more) are computed one after the
+/// other on a device of `units` units with a host tier, which stores every block; a flush
+/// evicts their device copies. Then each is asked again with `tail` more tokens, all four at
+/// once. Each ends, read its `blocks` blocks from the host and was counted once.
+fn host_hits_beyond_the_device(units: u32, blocks: u32, tail: u32) {
+    let mut harness = Deployment::tokens()
+        .kv_units(units)
+        .host(units * 4)
+        .batch(8, 32)
+        .chunk(32)
+        .build();
+    let steps = u64::from(blocks) * 16;
+    let hit = blocks * BLOCK;
+    let tail = prompt(9, tail);
+    let asked = |turn: u64, tail: &[u32]| -> Vec<u32> {
+        prompt(turn, hit + 2)
+            .into_iter()
+            .chain(tail.iter().copied())
+            .chain([7])
+            .collect()
+    };
+    for turn in 1..=4 {
+        let mut request = token(turn, 1, 1);
+        request.prompt_token_ids = asked(turn, &[]);
+        let id = harness.submit(request);
+        harness.run_until(steps, |harness| harness.terminal(id).is_some());
+    }
+    // Every full block of the four prompts reaches the host; then none is left on the device.
+    let stored = 4 * blocks as usize;
+    harness.run_until(steps, |harness| on_the_host(harness).len() == stored);
+    let (reply, flushed) = crossbeam_channel::bounded(1);
+    harness.apply(Message::Flush(reply));
+    harness.run_until(10, |_| flushed.try_recv().is_ok());
+    harness.settle(50);
+    let before = hits(&mut harness);
+
+    let ids: Vec<RequestId> = (1..=4)
+        .map(|turn| {
+            let mut request = token(10 + turn, 1, 1);
+            request.prompt_token_ids = asked(turn, &tail);
+            harness.submit(request)
+        })
+        .collect();
+    harness.settle(steps * 8);
+
+    for id in &ids {
+        assert!(
+            harness.finished_with(*id, FinishReason::MaxTokens),
+            "{:?}",
+            harness.events(*id)
+        );
+        assert_eq!(
+            first_written(&harness, *id),
+            Some(hit as i32),
+            "it read {blocks} blocks"
+        );
+    }
+    let (found, host) = hits(&mut harness);
+    let read = 4 * u64::from(hit);
+    assert_eq!((found - before.0, host - before.1), (read, read));
+    let refused = harness.responses().into_iter().any(|(request, response)| {
+        matches!(request, Request::Load { .. })
+            && matches!(response, Completion::Refused { .. } | Completion::Failed)
+    });
+    assert!(!refused, "no load was refused");
 }
 
 /// A deployment of `kv` device blocks with a host tier where request 1, of a prompt of 13
