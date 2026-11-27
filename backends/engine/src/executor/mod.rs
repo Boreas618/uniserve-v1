@@ -16,7 +16,8 @@
 //!   (`worker::Error::finished`), sent the same way, so the scheduler learns that those copies
 //!   ended instead of giving them up at its bound;
 //! - the requests of a stamp arrive as one `Message::Submit` once every rank of the group has
-//!   applied them to its device block tables, each with the group's stamp;
+//!   applied them to its device block tables, each with the group's stamp, without waiting for
+//!   the outputs of the group's batches passed before them (below);
 //! - a map sends nothing. A map or a stamp that fails leaves the group's device block tables
 //!   without what the scheduler counts on: its failure arrives as `Message::Failed`, in its place
 //!   among the group's messages, and the scheduler fails at once (SD §3.7).
@@ -24,12 +25,24 @@
 //! ## Threads and state
 //!
 //! The scheduler's thread calls `submit`, `map` and `stamp`, which hand the job to the node's
-//! route and never wait for it. Each worker group of the scheduler has one waiter thread, which
-//! takes the group's submissions in the order they were passed and blocks on each in turn until
-//! it completes. The workers complete a group's jobs in that order, so a waiter never waits
-//! behind a job that ended after a later one, and since it is the only thread that sends its
-//! group's messages, they arrive in the order the group's jobs were done. Nothing runs on a
-//! worker's thread: a waker would run there, and may only signal.
+//! route and never wait for it. Each worker group of the scheduler has two waiter threads, each
+//! of which takes its submissions in the order they were passed and blocks on each in turn until
+//! it completes:
+//!
+//! - the job waiter takes the group's batches and maps. The workers complete these in that
+//!   order, so it never waits behind a job that ended after a later one, and the batches'
+//!   outputs and their copies' `Finish`es arrive in the order the batches were passed;
+//! - the stamp waiter takes the group's stamps, which the workers complete in their order too.
+//!   A worker applies a stamp as soon as it takes it, while a batch it launched before still
+//!   computes (`Runner::start`), and stamps it with that batch's number: the buffer pool applies
+//!   a stamped request only once the group's `completed` word has passed its stamp, so its
+//!   return waits for no batch's output. A step's `Commit`, and the `Grow` its owner submitted
+//!   behind it, thus reach the pool while the group's next batch still runs, and that `Grow`'s
+//!   placement is there when the batch ends: a long prompt's next chunk, and a decode step whose
+//!   requests crossed a block boundary in the step before, are placed without waiting for the
+//!   output of the batch on the device.
+//!
+//! Nothing runs on a worker's thread: a waker would run there, and may only signal.
 //!
 //! [`WorkerExecutor`] owns the waiters: dropping it closes their channels and joins them once the
 //! submissions they hold have completed. The node's route is shared with the control thread and
@@ -59,11 +72,18 @@ pub(crate) struct WorkerExecutor {
     /// The route of each worker group's jobs to its ranks: shared with the control thread and
     /// the node's other schedulers.
     route: Arc<Route>,
-    /// Per worker group of the scheduler, in the order given: the group and the channel of its
-    /// waiter.
-    waiters: Vec<(GroupId, Sender<Wait>)>,
+    /// Per worker group of the scheduler, in the order given: the group and the channels of its
+    /// waiters.
+    waiters: Vec<(GroupId, Waiters)>,
     /// The waiters' threads, joined when the executor is dropped.
     threads: Vec<JoinHandle<()>>,
+}
+
+/// The channels of one worker group's waiters (module documentation): its batches and maps, and
+/// its stamps.
+struct Waiters {
+    jobs: Sender<Wait>,
+    stamps: Sender<Wait>,
 }
 
 /// One submission a group's waiter waits for, in the order the job was passed to the group's
@@ -82,8 +102,8 @@ enum Wait {
 
 impl WorkerExecutor {
     /// The executor of a scheduler whose worker groups are `groups`, over `route`, the node's,
-    /// with one waiter thread per group, which sends what the group's ranks return to the
-    /// scheduler's channel `inbox`.
+    /// with two waiter threads per group (module documentation), which send what the group's
+    /// ranks return to the scheduler's channel `inbox`.
     ///
     /// A job of a group that is not one of `groups` is refused without reaching the route: it
     /// holds other schedulers' groups too.
@@ -115,22 +135,35 @@ impl WorkerExecutor {
             threads: Vec::with_capacity(groups.len()),
         };
         for &group in groups {
-            let (waits, waiting) = crossbeam_channel::unbounded();
-            let inbox = inbox.clone();
-
-            let thread = std::thread::Builder::new()
-                .name(format!("group-{}", group.0))
-                .spawn(move || wait(group, &waiting, &inbox))
-                .map_err(|error| {
-                    Error::Executor(format!(
-                        "the waiter of worker group {} did not start: {error}",
-                        group.0
-                    ))
-                })?;
-            built.waiters.push((group, waits));
-            built.threads.push(thread);
+            let jobs = built.waiter(group, format!("group-{}", group.0), &inbox)?;
+            let stamps = built.waiter(group, format!("group-{}-stamps", group.0), &inbox)?;
+            built.waiters.push((group, Waiters { jobs, stamps }));
         }
         Ok(built)
+    }
+
+    /// Starts a waiter of `group` on a thread named `name`, kept for `Drop` to join, and returns
+    /// its channel.
+    fn waiter(
+        &mut self,
+        group: GroupId,
+        name: String,
+        inbox: &Sender<Message>,
+    ) -> Result<Sender<Wait>, Error> {
+        let (waits, waiting) = crossbeam_channel::unbounded();
+        let inbox = inbox.clone();
+
+        let thread = std::thread::Builder::new()
+            .name(name)
+            .spawn(move || wait(group, &waiting, &inbox))
+            .map_err(|error| {
+                Error::Executor(format!(
+                    "a waiter of worker group {} did not start: {error}",
+                    group.0
+                ))
+            })?;
+        self.threads.push(thread);
+        Ok(waits)
     }
 
     /// Hands a job of `group` to the route through `hand`, unless `group` is not one of the
@@ -150,9 +183,10 @@ impl WorkerExecutor {
         )))
     }
 
-    /// Gives `wait` to the waiter of `group`. A job of a group that is not the scheduler's was
-    /// refused, and its refusal reaches the scheduler through the first group's waiter, since
-    /// no group's order binds it.
+    /// Gives `wait` to the waiter of `group` that takes it: a stamp to the stamp waiter, any other
+    /// job to the job waiter. A job of a group that is not the scheduler's was refused, and its
+    /// refusal reaches the scheduler through the first group's waiters, since no group's order
+    /// binds it.
     fn send(&self, group: GroupId, wait: Wait) {
         let waiter = self
             .waiters
@@ -162,8 +196,13 @@ impl WorkerExecutor {
 
         // A waiter ends only once its channel is closed, which `Drop` alone does: the send
         // fails only for a waiter that ended abnormally, whose own end is reported there.
-        if let Some((_, waits)) = waiter
-            && waits.send(wait).is_err()
+        if let Some((_, waiters)) = waiter
+            && match wait {
+                Wait::Stamp(_) => &waiters.stamps,
+                Wait::Batch(..) | Wait::Map(..) => &waiters.jobs,
+            }
+            .send(wait)
+            .is_err()
         {
             tracing::error!(group = group.0, "a worker group's waiter has ended");
         }
@@ -217,9 +256,9 @@ impl Drop for WorkerExecutor {
     }
 }
 
-/// The waiter of worker group `group`: waits for each of the group's submissions in the order
-/// they were passed and sends the scheduler what each returns ([`Wait`]), until its channel is
-/// closed and empty. A map or a stamp that failed is sent as `Message::Failed`, and the
+/// A waiter of worker group `group`: waits for each submission of its channel in the order they
+/// were passed and sends the scheduler what each returns ([`Wait`]), until its channel is closed
+/// and empty. A map or a stamp that failed is sent as `Message::Failed`, and the
 /// scheduler stops on it.
 fn wait(group: GroupId, waits: &Receiver<Wait>, inbox: &Sender<Message>) {
     // A scheduler that stopped reads nothing more: what it is sent then is dropped.

@@ -42,6 +42,13 @@ fn page((region, first, units): (u8, u32, u32)) -> runtime::Page {
 /// The batch the runners fail.
 const FAILING: u64 = 13;
 
+/// The batch whose work runs on beyond its runner's `start`, as a device step a worker issues and
+/// does not wait for: it ends once its test calls the waker the runner holds in [`HELD`].
+const RUNNING: u64 = 17;
+
+/// The wakers that end batch [`RUNNING`]'s work, one per rank that started it.
+static HELD: std::sync::Mutex<Vec<crate::error::Waker>> = std::sync::Mutex::new(Vec::new());
+
 /// A decode runner that holds no device and no model: every call of a batch samples the batch's
 /// number, and a copy is issued with the batch.
 struct Stub {
@@ -80,6 +87,22 @@ impl Runner for Stub {
 
     fn prepare_inputs(&mut self, batch: &Batch, _: &BlockTables) -> crate::worker::Result<Bucket> {
         Ok(Bucket::decode(batch.shape.rows, batch.shape.mode.greedy))
+    }
+
+    /// Batch [`RUNNING`]'s work runs on until its test ends it; every other batch's runs in
+    /// `execute`.
+    fn start(
+        &mut self,
+        batch: &Arc<Batch>,
+        _: &BlockTables,
+        _: &mut Vec<Arc<crate::runner::CopyWait>>,
+        resume: crate::error::Waker,
+    ) -> crate::worker::Result<bool> {
+        if batch.id.0 != RUNNING {
+            return Ok(false);
+        }
+        HELD.lock().unwrap().push(resume);
+        Ok(true)
     }
 
     fn execute(&mut self, batch: &Batch, _: &BlockTables) -> crate::worker::Result<BatchOutput> {
@@ -315,14 +338,93 @@ fn a_stamped_request_returns_as_submit_with_the_last_batch_its_group_launched() 
     groups.submit(decode(1, 1));
     groups.stamp(GROUP, vec![release(Vec::new())]);
 
+    // The batch's output and the stamped release, which do not wait for each other.
     let sent = sent(groups, &messages);
-    let [Message::Output(batch, Ok(_)), Message::Submit(stamped)] = sent.as_slice() else {
-        panic!("the batch's output, then the stamped release: {sent:?}");
-    };
-    assert_eq!(batch.id, BatchId(1));
+    let outputs: Vec<BatchId> = sent
+        .iter()
+        .filter_map(|message| match message {
+            Message::Output(batch, Ok(_)) => Some(batch.id),
+            _ => None,
+        })
+        .collect();
+    let stamped: Vec<&Vec<Request>> = sent
+        .iter()
+        .filter_map(|message| match message {
+            Message::Submit(stamped) => Some(stamped),
+            _ => None,
+        })
+        .collect();
+    assert_eq!((outputs.len(), stamped.len()), (1, 1), "{sent:?}");
+    assert_eq!(outputs[0], BatchId(1));
 
     // The group's first batch is number 1, and it was launched when the release was applied.
+    assert_eq!(stamped[0], &[release(vec![(GROUP, 1)])]);
+}
+
+/// A stamp returns once its group's ranks applied it, while a batch of the group passed before it
+/// still runs on the device: it carries that batch's number, which the buffer pool waits for, so
+/// its return waits for no output. A long prompt's next chunk, and a decode step after its
+/// request's block boundary, are placed by a `Grow` that waits behind its owner's stamped `Commit`
+/// (`scheduler::queue`), so a stamp held until the running batch's output idles the device.
+#[test]
+fn a_stamp_returns_while_a_batch_its_group_launched_before_it_still_runs() {
+    let (groups, messages) = served(1);
+    let release = |after| Request::Release {
+        owner: OwnerId(1),
+        class: 0,
+        at: 0,
+        count: 1,
+        after,
+    };
+
+    // Owner 1 in slot 2 with a block at position 0.
+    groups.map(
+        GROUP,
+        2,
+        runtime::RequestId(1),
+        Some(Request::Attach {
+            owner: OwnerId(1),
+            group: GROUP,
+        }),
+        Completion::Attached { slot: 2 },
+    );
+    groups.map(
+        GROUP,
+        2,
+        runtime::RequestId(2),
+        Some(Request::Grow {
+            group: GROUP,
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 1)])],
+        }),
+        Completion::Place {
+            owner: OwnerId(1),
+            through: 1,
+            blocks: vec![(0, 0, vec![page((DEVICE, 7, 1))])],
+        },
+    );
+
+    // Batch RUNNING is the group's first, and its work runs on.
+    groups.submit(decode(RUNNING, 1));
+    groups.stamp(GROUP, vec![release(Vec::new())]);
+
+    let first = messages.recv_timeout(LONG);
+
+    // The batch's work ends, whatever came first, so that the executor's waiters can end.
+    for resume in HELD.lock().unwrap().drain(..) {
+        resume();
+    }
+    let Ok(Message::Submit(stamped)) = &first else {
+        panic!("the stamped release while the batch runs: {first:?}");
+    };
     assert_eq!(stamped, &[release(vec![(GROUP, 1)])]);
+
+    // The batch's output follows.
+    let sent = sent(groups, &messages);
+    let [Message::Output(batch, Ok(_))] = sent.as_slice() else {
+        panic!("the running batch's output: {sent:?}");
+    };
+    assert_eq!(batch.id, BatchId(RUNNING));
 }
 
 #[test]
