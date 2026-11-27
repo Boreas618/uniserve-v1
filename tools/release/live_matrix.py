@@ -1847,6 +1847,16 @@ def run(arguments: argparse.Namespace) -> int:
                         )[:3000],
                     )
                     record(cells_path, entry)
+                    print(
+                        json.dumps(
+                            {
+                                key: entry.get(key)
+                                for key in ("cell", "status", "first_error")
+                            }
+                        ),
+                        flush=True,
+                    )
+                    failed = True
                     continue
             served = plan.cells[index - 1] if cell.rollback else cell
             entry["config"] = {
