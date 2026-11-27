@@ -473,6 +473,7 @@ mod tests {
                 quantized,
                 index_bytes: 0,
             }],
+            arena: Vec::new(),
         }
     }
 

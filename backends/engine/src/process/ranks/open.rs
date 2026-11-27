@@ -554,12 +554,16 @@ pub(crate) fn bind(
             continue;
         };
 
-        // The rank's part of its scheduler's arena in its group's memory. A page of it is bytes
-        // of the arena, which no unit layout reshards between replicas.
+        // The rank's part of its scheduler's arena in its group's memory, with the ranges of the
+        // model's axes its pages hold, by which a handoff reshards them between replicas of
+        // other tensor-parallel layouts.
         let part = rank.model_runner.part();
         let region = layout.regions[usize::from(kv)].name.clone();
-        let runs = unit_runs(service::lock(&text.cache).plane_runs());
-        stated((region.clone(), group.memory.clone(), part, runs, None))?;
+        let (runs, pages) = {
+            let cache = service::lock(&text.cache);
+            (unit_runs(cache.plane_runs()), cache.unit_layout())
+        };
+        stated((region.clone(), group.memory.clone(), part, runs, pages))?;
         // The runs follow the segments the arena holds: a release or a creation of segments
         // states them again where they were stated (`WeightBinding::place_units`,
         // `WeightBinding::place_peers`).

@@ -87,6 +87,7 @@
 //!   report, keeps its blocks held for as long as this process serves, and
 //!   across its execs.
 
+mod arena;
 mod handoff;
 mod hosts;
 mod imports;

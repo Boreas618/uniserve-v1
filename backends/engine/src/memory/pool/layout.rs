@@ -28,7 +28,16 @@
 //! (`evoserve::context::Context::encoded`, whose kernels address it by its declared widths),
 //! keep the type the model declared. Every field of an overwritten context keeps its declared
 //! type.
+//!
+//! A field the model splits over the tensor-parallel group (`evoserve::context::Context::shard`)
+//! is described by the ranges of the model's axes its bytes hold ([`CacheLayout::arena`]): a
+//! part's rows are its entries times the extents of the entry's dimensions before the split one,
+//! and each row concatenates the field's slices, an entry of a slice being the extents after
+//! the split dimension in the stored element type. A handoff reshards a page between replicas of
+//! other layouts by it.
 
+use evoserve::context::Shard;
+use storage::protocol::{ArenaClass, ArenaPage, AxisRange, PagePart};
 use tensor::DType;
 
 use crate::batch::cache::ContextPolicy;
@@ -66,6 +75,8 @@ pub struct Part {
     pub offset: u64,
     /// The bytes of the block's entries of the field.
     pub bytes: u64,
+    /// How the field is split over the tensor-parallel group, as the model declared it.
+    pub shard: Option<Shard>,
 }
 
 impl Part {
@@ -77,6 +88,17 @@ impl Part {
     /// Whether the field is stored in E4M3, divided by one F32 scale per page.
     pub fn scaled(&self) -> bool {
         self.dtype == DType::F8E4M3
+    }
+
+    /// The ranges of the model's axes the part holds in a page of `positions` positions; `None`
+    /// for a field the model states no split of.
+    pub fn described(&self, positions: u32) -> Option<PagePart> {
+        let entries = self.entries(positions) as u64;
+        described(&self.dims, self.dtype, entries, self.shard.as_ref()?).map(|part| PagePart {
+            offset: self.offset,
+            scaled: self.scaled(),
+            ..part
+        })
     }
 }
 
@@ -111,6 +133,16 @@ pub struct StatePage {
     pub bytes: u64,
     /// The alignment it lies at ([`align_of`]).
     pub align: u64,
+    /// How the field is split over the tensor-parallel group, as the model declared it.
+    pub shard: Option<Shard>,
+}
+
+impl StatePage {
+    /// The ranges of the model's axes the page holds, one state from its first byte; `None` for
+    /// a field the model states no split of.
+    pub fn described(&self) -> Option<PagePart> {
+        described(&self.field.dims, self.field.dtype, 1, self.shard.as_ref()?)
+    }
 }
 
 /// An overwritten context's pages: one page per layer and field, which one block of the context
@@ -210,7 +242,18 @@ impl CacheLayout {
                 let layers = context
                     .fields
                     .iter()
-                    .map(|layer| layer.iter().map(state_page).collect::<Result<Vec<_>>>())
+                    .map(|layer| {
+                        layer
+                            .iter()
+                            .enumerate()
+                            .map(|(index, field)| {
+                                state_page(
+                                    field,
+                                    context.shards.get(index).and_then(Option::as_ref),
+                                )
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 let overwritten = Overwritten {
                     name: context.name.clone(),
@@ -280,6 +323,46 @@ impl CacheLayout {
                 Class::Overwritten(overwritten) => Some((class as u8, overwritten)),
                 Class::Appended(_) => None,
             })
+    }
+
+    /// Per class whose every field the model splits over the tensor-parallel group, the ranges
+    /// of the model's axes each page of a block holds, in the order [`Class::pages`] states the
+    /// pages (`storage::protocol::UnitLayout::arena`). A class of a field the model states no
+    /// split of is left out: its pages move only between replicas of one layout.
+    pub fn arena(&self) -> Vec<ArenaClass> {
+        self.classes
+            .iter()
+            .enumerate()
+            .filter_map(|(class, layout)| {
+                let pages = match layout {
+                    Class::Appended(appended) => {
+                        let parts = appended
+                            .parts
+                            .iter()
+                            .map(|part| part.described(self.positions))
+                            .collect::<Option<Vec<_>>>()?;
+                        let page = ArenaPage {
+                            bytes: appended.bytes,
+                            parts,
+                        };
+                        vec![page; appended.layers as usize]
+                    }
+                    Class::Overwritten(overwritten) => overwritten
+                        .pages()
+                        .map(|page| {
+                            Some(ArenaPage {
+                                bytes: page.bytes,
+                                parts: vec![page.described()?],
+                            })
+                        })
+                        .collect::<Option<Vec<_>>>()?,
+                };
+                Some(ArenaClass {
+                    class: u8::try_from(class).ok()?,
+                    pages,
+                })
+            })
+            .collect()
     }
 
     /// The bytes one request's state takes over every overwritten context: the pages of one
@@ -448,8 +531,39 @@ fn policy(context: &ContextLayout) -> ContextPolicy {
     policy.after(context.after)
 }
 
-/// The page of one state of `field`.
-fn state_page(field: &StateField) -> Result<StatePage> {
+/// The rows `entries` entries of a field of `dims` in `dtype` take when split as `shard` states,
+/// from byte 0 of their part, unscaled: an entry's dimensions before the split one times the
+/// entries, each row the shard's slices in order, an entry of a slice the extents after the split
+/// dimension. `None` for an element type of no whole-byte width or a shard of a dimension the
+/// field lacks.
+fn described(dims: &[usize], dtype: DType, entries: u64, shard: &Shard) -> Option<PagePart> {
+    let element = ops::abi::bytes(dtype)?;
+    let (before, after) = (dims.get(..shard.dim)?, dims.get(shard.dim + 1..)?);
+    let rows = entries * before.iter().product::<usize>() as u64;
+    let element = element * after.iter().product::<usize>() as u64;
+    let ranges = shard
+        .slices
+        .iter()
+        .enumerate()
+        .map(|(axis, slice)| AxisRange {
+            axis: axis as u32,
+            extent: slice.extent as u64,
+            start: slice.start as u64,
+            count: slice.count as u64,
+            element,
+        })
+        .collect();
+
+    Some(PagePart {
+        offset: 0,
+        rows,
+        ranges,
+        scaled: false,
+    })
+}
+
+/// The page of one state of `field`, split over the tensor-parallel group as `shard` states.
+fn state_page(field: &StateField, shard: Option<&Shard>) -> Result<StatePage> {
     let state = field.bytes()?;
     if state == 0 {
         return Err(Error::Invalid(format!(
@@ -463,6 +577,7 @@ fn state_page(field: &StateField) -> Result<StatePage> {
         field: field.clone(),
         bytes,
         align: align_of(bytes),
+        shard: shard.cloned(),
     })
 }
 
@@ -513,6 +628,7 @@ fn appended(context: &ContextLayout, positions: u32, stored: DType) -> Result<Ap
             every,
             offset,
             bytes,
+            shard: context.shards.get(index).cloned().flatten(),
         });
         offset = (offset + bytes).next_multiple_of(PART_ALIGN);
     }
@@ -592,6 +708,106 @@ mod tests {
         assert_eq!((index.offset, index.bytes), (6144, 800));
         assert_eq!(appended.bytes, 7168);
         assert_eq!(appended.align, 1024);
+    }
+
+    /// A field the model splits over the tensor-parallel group is described by the ranges of
+    /// the model's axes its rows hold: an attention plane's row is a position's slice of heads,
+    /// each a head's elements in the stored type (FP8 marked as scaled); a convolution window's
+    /// row is an input's three channel slices; a delta rule's matrices one row of the rank's
+    /// heads. A context of a field the model does not split describes no page.
+    #[test]
+    fn a_split_field_is_described_by_its_rows_and_ranges_of_the_model_s_axes() {
+        use evoserve::context::Slice;
+
+        let slice = |extent, start, count| Slice {
+            extent,
+            start,
+            count,
+        };
+        let range = |axis, extent, start, count, element| AxisRange {
+            axis,
+            extent,
+            start,
+            count,
+            element,
+        };
+        let heads = slice(8, 2, 2);
+        let shard = |dim, slices: &[Slice]| {
+            Some(Shard {
+                dim,
+                slices: slices.to_vec(),
+            })
+        };
+        let attention = keys_values(2, 2, 64).shards(vec![shard(0, &[heads]); 2]);
+        let recurrent = ContextLayout::overwritten(
+            "gdn",
+            0,
+            vec![
+                vec![
+                    field("conv", DType::BF16, &[3, 100]),
+                    field("matrix", DType::F32, &[2, 128, 128]),
+                ];
+                2
+            ],
+        )
+        .shards(vec![
+            shard(
+                1,
+                &[slice(40, 20, 20), slice(40, 20, 20), slice(120, 60, 60)],
+            ),
+            shard(0, &[slice(4, 2, 2)]),
+        ]);
+        let unsplit =
+            ContextLayout::overwritten("ple", 0, vec![vec![field("conv", DType::BF16, &[3, 100])]]);
+
+        let layout = CacheLayout::new(&[attention, recurrent, unsplit], 16, DType::F8E4M3).unwrap();
+        let arena = layout.arena();
+
+        assert_eq!(
+            arena.iter().map(|class| class.class).collect::<Vec<_>>(),
+            [0, 1]
+        );
+        // Two layers' pages, each sixteen positions of two E4M3 heads of 64 elements a plane.
+        let plane = |offset| PagePart {
+            offset,
+            rows: 16,
+            ranges: vec![range(0, 8, 2, 2, 64)],
+            scaled: true,
+        };
+        let page = ArenaPage {
+            bytes: 4096,
+            parts: vec![plane(0), plane(2048)],
+        };
+        assert_eq!(arena[0].pages, vec![page; 2]);
+
+        // A layer's window then its matrices, layer after layer.
+        let window = ArenaPage {
+            bytes: 768,
+            parts: vec![PagePart {
+                offset: 0,
+                rows: 3,
+                ranges: vec![
+                    range(0, 40, 20, 20, 2),
+                    range(1, 40, 20, 20, 2),
+                    range(2, 120, 60, 60, 2),
+                ],
+                scaled: false,
+            }],
+        };
+        let matrices = ArenaPage {
+            bytes: 131_072,
+            parts: vec![PagePart {
+                offset: 0,
+                rows: 1,
+                ranges: vec![range(0, 4, 2, 2, 128 * 128 * 4)],
+                scaled: false,
+            }],
+        };
+        assert_eq!(
+            arena[1].pages,
+            vec![window.clone(), matrices.clone(), window, matrices]
+        );
+        assert_eq!(arena[1].pages[0].parts[0].row_bytes(), 200);
     }
 
     /// An overwritten context keeps one page per layer and field, each rounded to 256 bytes, and

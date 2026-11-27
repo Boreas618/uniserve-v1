@@ -222,7 +222,7 @@ impl WeightBinding {
                     placement.memory.clone(),
                     placement.part,
                     runs,
-                    None,
+                    cache.unit_layout(),
                 );
                 Some((endpoint, place))
             })
@@ -747,7 +747,8 @@ impl WeightBinding {
 }
 
 /// States again, at the rank's Storage Server, where its part of the units of `cache`'s arena
-/// lies: the runs of the segments the arena holds now, under the placement the rank's open made
+/// lies: the runs of the segments the arena holds now, with its pages' layout
+/// (`KvCacheMemory::unit_layout`), under the placement the rank's open made
 /// (`KvCacheMemory::placement`). The server resolves a lent unit through the runs a rank placed,
 /// so they follow every release and creation of segments. A peer's rank, whose units the
 /// scheduler node states, or a rank whose arena is not retained at a Storage Server, places
@@ -757,7 +758,7 @@ impl WeightBinding {
 ///
 /// The server's refusal or the connection's failure.
 fn place_units(client: &StorageClient, cache: &Mutex<KvCacheMemory>) -> Result<()> {
-    let (placement, runs) = {
+    let (placement, runs, layout) = {
         let cache = lock(cache);
         // A peer's rank's units are stated by the scheduler node ([`WeightBinding::place_peers`]).
         let Some(placement) = cache
@@ -767,7 +768,11 @@ fn place_units(client: &StorageClient, cache: &Mutex<KvCacheMemory>) -> Result<(
         else {
             return Ok(());
         };
-        (placement, unit_runs(cache.plane_runs()))
+        (
+            placement,
+            unit_runs(cache.plane_runs()),
+            cache.unit_layout(),
+        )
     };
     client
         .place(
@@ -775,7 +780,7 @@ fn place_units(client: &StorageClient, cache: &Mutex<KvCacheMemory>) -> Result<(
             &placement.memory,
             placement.part,
             &runs,
-            None,
+            layout,
         )
         .map_err(|error| {
             Error::Invariant(format!(

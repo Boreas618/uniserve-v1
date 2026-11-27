@@ -394,15 +394,82 @@ pub mod planes {
     }
 }
 
-/// How one rank lays out its part of a KV region's units ([`Request::Place`]): what a handoff
-/// between replicas of two layouts reshards a page's heads by. Layer `k` of a page, in a
-/// class's column order, lies in column `k % columns` of the page's unit `k / columns`.
+/// How one rank lays out its part of a KV region ([`Request::Place`]): what a handoff between
+/// replicas of two layouts reshards a page by. Of a region of whole-unit pages, `classes` states
+/// each class's heads: layer `k` of a page, in a class's column order, lies in column
+/// `k % columns` of the page's unit `k / columns`. Of a device arena, whose pages lie inside
+/// units at offsets their allocator chose, `arena` states each class's pages by the ranges of
+/// the model's axes their bytes hold (from version 42).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnitLayout {
     /// Columns of one unit.
     pub columns: u32,
     /// Per class whose pages lie in the region, how a page of it lies on this rank.
     pub classes: Vec<PageLayout>,
+    /// Per class of the arena whose every page the rank describes, how the axes the model splits
+    /// over the tensor-parallel group lie in its pages; a class it does not describe moves only
+    /// between replicas of one layout.
+    #[serde(default)]
+    pub arena: Vec<ArenaClass>,
+}
+
+/// The pages of one block of an arena class on one rank, in the order the session's class states
+/// them (`runtime::Class::pages`): an appended context's one per layer, an overwritten context's
+/// one per layer and field, a layer's fields in their declaration order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArenaClass {
+    /// The class, as the session's layout numbers it.
+    pub class: u8,
+    pub pages: Vec<ArenaPage>,
+}
+
+/// One page of an arena class on one rank: its bytes, as its allocator places them, and the
+/// parts of them that hold the model's fields. Bytes no part holds are padding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArenaPage {
+    pub bytes: u64,
+    pub parts: Vec<PagePart>,
+}
+
+/// One field's part of an arena page: `rows` rows of the field from byte `offset` of the page,
+/// row after row, each row the concatenation of `ranges` (a key/value plane's row is one
+/// position's heads; a convolution window's row is one input's query, key and value channels).
+/// A row's bytes are its ranges' bytes, and the part's are `rows` times them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PagePart {
+    pub offset: u64,
+    pub rows: u64,
+    pub ranges: Vec<AxisRange>,
+    /// Whether the part stores FP8 values divided by one scale of the page, which the engine
+    /// keeps outside the page's bytes.
+    pub scaled: bool,
+}
+
+impl PagePart {
+    /// The bytes of one row: its ranges'.
+    pub fn row_bytes(&self) -> u64 {
+        self.ranges.iter().map(AxisRange::bytes).sum()
+    }
+}
+
+/// A range of one global axis that a row of a page part holds: entries `start .. start + count`
+/// of the axis of `extent` entries, each of `element` bytes, in order. The axis is the `axis`-th
+/// that the field's rows concatenate: two ranks' ranges of one field, axis and extent are
+/// ranges of the same axis, and entries two ranks both hold have the same values on both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AxisRange {
+    pub axis: u32,
+    pub extent: u64,
+    pub start: u64,
+    pub count: u64,
+    pub element: u64,
+}
+
+impl AxisRange {
+    /// The bytes of the range in one row.
+    pub fn bytes(&self) -> u64 {
+        self.count * self.element
+    }
 }
 
 /// How one rank holds a page of one attention class.

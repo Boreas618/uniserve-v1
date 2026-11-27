@@ -807,6 +807,7 @@ impl Client {
         runs: Vec<UnitRun>,
         layout: Option<UnitLayout>,
     ) -> Result<()> {
+        let layout = self.agreed_layout(layout);
         let request = Request::Place {
             region,
             memory,
@@ -818,6 +819,18 @@ impl Client {
             Response::Placed => Ok(()),
             other => Err(unexpected("place", &other)),
         }
+    }
+
+    /// `layout` as the connection's agreed version states it: the description of an arena's
+    /// pages ([`UnitLayout::arena`]) only from version 42, which added it.
+    fn agreed_layout(&self, layout: Option<UnitLayout>) -> Option<UnitLayout> {
+        layout.map(|layout| match self.version {
+            ..42 => UnitLayout {
+                arena: Vec::new(),
+                ..layout
+            },
+            _ => layout,
+        })
     }
 
     /// See [`Request::PlaceRemote`]: where part `part` of the units of the
@@ -832,6 +845,7 @@ impl Client {
         runs: Vec<UnitRun>,
         layout: Option<UnitLayout>,
     ) -> Result<()> {
+        let layout = self.agreed_layout(layout);
         let request = Request::PlaceRemote {
             region,
             memory,

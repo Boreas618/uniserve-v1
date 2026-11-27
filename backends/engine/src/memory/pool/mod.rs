@@ -640,6 +640,20 @@ impl KvCacheMemory {
         self.placement.as_ref()
     }
 
+    /// How the rank's part of the arena lays out the pages of its classes, as every place of it
+    /// states it (`storage::protocol::Request::Place`): the ranges of the model's axes each page
+    /// of a class the model splits over the tensor-parallel group holds, by which a handoff
+    /// reshards its pages between replicas of other layouts. `None` for an arena of no such
+    /// class, whose pages move only between replicas of one layout.
+    pub(crate) fn unit_layout(&self) -> Option<::storage::protocol::UnitLayout> {
+        let arena = self.config.layout.arena();
+        (!arena.is_empty()).then(|| ::storage::protocol::UnitLayout {
+            columns: 1,
+            classes: Vec::new(),
+            arena,
+        })
+    }
+
     /// Whether `region` is memory of the arena, as [`Self::set_regions`] stated it: the arena
     /// or a class's host region.
     pub(crate) fn holds(&self, region: u8) -> bool {
