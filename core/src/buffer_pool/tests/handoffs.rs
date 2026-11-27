@@ -30,10 +30,12 @@ fn a_lend_takes_effect_at_its_stamps_and_its_return_releases_the_owner() {
     assert_eq!(fixture.response(lend), Some(Completion::Done));
     assert_eq!(fixture.free(UNITS), before - 2, "the lent blocks stay");
 
-    // The importer's return releases the owner as a detach does.
+    // The importer's return releases the owner as a detach does, and the queue pair that lent
+    // it is told, under request number 0.
     assert!(fixture.pool.give_back(SERVING, OwnerId(1)));
     fixture.checked();
     assert_eq!(fixture.free(UNITS), before);
+    assert_eq!(fixture.drain_completions(), [returned(1)]);
     assert!(
         !fixture.pool.give_back(SERVING, OwnerId(1)),
         "a lend ends once"
@@ -61,6 +63,18 @@ fn a_lend_whose_lease_passes_releases_its_owner() {
     fixture.checked();
     assert_eq!(fixture.free(UNITS), before);
     assert_eq!(fixture.pool.next_deadline(), None);
+    assert_eq!(fixture.drain_completions(), [returned(1)]);
+}
+
+/// The completion that tells the lending queue pair the lend of its owner `owner` ended.
+fn returned(owner: u64) -> (QueueId, RequestId, Completion) {
+    (
+        QUEUE,
+        RequestId(0),
+        Completion::Returned {
+            owner: OwnerId(owner),
+        },
+    )
 }
 
 #[test]
@@ -140,6 +154,7 @@ fn an_import_whose_executor_is_lost_fails_and_holds_its_blocks_until_its_end() {
     assert_eq!(drain_started(&mut fixture.pool), [(QUEUE, id)]);
     assert!(fixture.pool.give_back(SERVING, OwnerId(1)));
     assert_eq!(fixture.free(UNITS), before - 4);
+    assert_eq!(fixture.drain_completions(), [returned(1)]);
 
     fixture.pool.lost((QUEUE, id));
     fixture.checked();
@@ -416,6 +431,7 @@ fn the_machine_asks_a_revocation_and_takes_its_answer() {
     );
     drain(&mut fixture.pool);
     assert!(fixture.pool.give_back(SERVING, OwnerId(1)));
+    assert_eq!(fixture.drain_completions(), [returned(1)]);
     Machine::take(&mut fixture.pool, PoolInput::BorrowerGone { peer: 3 });
     let mut outputs = drain(&mut fixture.pool);
     let Some(PoolOutput::Revoke(revoke)) = outputs.pop() else {

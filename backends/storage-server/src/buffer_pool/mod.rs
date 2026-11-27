@@ -287,7 +287,12 @@ mod image_tests {
         ));
         restored.check().unwrap();
 
+        // The image keeps the queue pair that lent owner 1, which the lend's end is told to.
         assert!(restored.give_back(1, OwnerId(1)));
+        assert_eq!(
+            restored.next_completion(),
+            Some((q, RequestId(0), Completion::Returned { owner: OwnerId(1) }))
+        );
         restored.ended((q, RequestId(5)), true);
         restored.check().unwrap();
         assert!(matches!(

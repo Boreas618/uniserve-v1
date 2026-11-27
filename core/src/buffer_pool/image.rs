@@ -396,7 +396,9 @@ pub struct PoolImage {
     pub started: Vec<(QueueId, u64)>,
     pub stopped: Vec<(QueueId, u64)>,
     pub holds: Vec<(u64, Vec<u32>)>,
-    pub lends: Vec<(ClientId, u64, u64)>,
+    /// Each lend as its session, owner, end of lease and the number of the queue pair that lent
+    /// it.
+    pub lends: Vec<(ClientId, u64, u64, u16)>,
     pub imports: Vec<(QueueId, u64, ImageImport)>,
     pub borrows: Vec<(u64, ClientId, u64, Vec<u32>)>,
     /// The ledger of every queue pair that owns arenas.
@@ -561,7 +563,7 @@ pub ghost struct PoolState {
     pub started: Seq<(QueueId, RequestId)>,
     pub stopped: Seq<(QueueId, RequestId)>,
     pub holds: Map<u64, Seq<usize>>,
-    pub lends: Map<(ClientId, OwnerId), u64>,
+    pub lends: Map<(ClientId, OwnerId), (u64, u16)>,
     pub imports: Map<(QueueId, RequestId), ImportState>,
     pub borrows: Map<(u64, ClientId, OwnerId), Seq<usize>>,
     pub traces: Map<(QueueId, RequestId), u64>,
@@ -856,8 +858,8 @@ impl PoolImage {
         self.holds@.map_values(|h: (u64, Vec<u32>)| (h.0, ids_of(h.1@)))
     }
 
-    pub open(crate) spec fn lends_pairs(&self) -> Seq<((ClientId, OwnerId), u64)> {
-        self.lends@.map_values(|l: (ClientId, u64, u64)| ((l.0, OwnerId(l.1)), l.2))
+    pub open(crate) spec fn lends_pairs(&self) -> Seq<((ClientId, OwnerId), (u64, u16))> {
+        self.lends@.map_values(|l: (ClientId, u64, u64, u16)| ((l.0, OwnerId(l.1)), (l.2, l.3)))
     }
 
     pub open(crate) spec fn imports_pairs(&self) -> Seq<((QueueId, RequestId), ImportState)> {
@@ -2597,12 +2599,12 @@ fn holds_from_image(image: &PoolImage, blocks: usize) -> (res: Result<DenseMap<u
     Ok(map)
 }
 
-fn lends_from_image(image: &PoolImage) -> (res: DenseMap<(ClientId, OwnerId), u64>)
+fn lends_from_image(image: &PoolImage) -> (res: DenseMap<(ClientId, OwnerId), (u64, u16)>)
     ensures
         res.wf(),
         res.map_view() == pairs_map(image.lends_pairs()),
 {
-    let mut map: DenseMap<(ClientId, OwnerId), u64> = DenseMap::new();
+    let mut map: DenseMap<(ClientId, OwnerId), (u64, u16)> = DenseMap::new();
     let mut i: usize = 0;
     while i < image.lends.len()
         invariant
@@ -2611,8 +2613,8 @@ fn lends_from_image(image: &PoolImage) -> (res: DenseMap<(ClientId, OwnerId), u6
             map.map_view() =~= pairs_map(image.lends_pairs().subrange(0, i as int)),
         decreases image.lends@.len() - i,
     {
-        let (client, owner, lease) = image.lends[i];
-        let _ = map.insert((client, OwnerId(owner)), lease);
+        let (client, owner, lease, queue) = image.lends[i];
+        let _ = map.insert((client, OwnerId(owner)), (lease, queue));
         proof {
             lemma_pairs_map_push(image.lends_pairs(), i as int);
         }
@@ -3564,9 +3566,12 @@ impl BufferPool {
             })
             .collect();
 
-        let mut lends: Vec<(ClientId, u64, u64)> =
-            self.lends.iter().map(|((c, o), d)| (*c, o.0, *d)).collect();
-        lends.sort_unstable_by_key(|&(c, o, _)| (c, o));
+        let mut lends: Vec<(ClientId, u64, u64, u16)> = self
+            .lends
+            .iter()
+            .map(|((c, o), (d, q))| (*c, o.0, *d, *q))
+            .collect();
+        lends.sort_unstable_by_key(|&(c, o, ..)| (c, o));
 
         Ok(PoolImage {
             classes: self

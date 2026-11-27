@@ -4,10 +4,12 @@
 //! - **`Lend`.** Once the stamps of the batches that may still write the owner's blocks are
 //!   reached, the owner is lent: it takes no other request, its blocks stay as they are, and an
 //!   import may read them. The lend ends when the importer returns it ([`BufferPool::give_back`])
-//!   or its lease passes, and the owner is then released as a `Detach` releases it. A lend's
-//!   end never frees a block something still reads: an import of this pool holds what its
-//!   copies read, and a borrow of another host's server holds the lent blocks under its
-//!   connection ([`BufferPool::borrow`]) until it returns them (R9).
+//!   or its lease passes, and the owner is then released as a `Detach` releases it; the queue
+//!   pair that lent it is told ([`Completion::Returned`]), so that a draining scheduler can wait
+//!   for its lends to end before its session closes. A lend's end never frees a block something
+//!   still reads: an import of this pool holds what its copies read, and a borrow of another
+//!   host's server holds the lent blocks under its connection ([`BufferPool::borrow`]) until it
+//!   returns them (R9).
 //! - **Revocation.** The borrow's connection is not the path that host's reads take: its
 //!   Transfer Server READs the lent blocks over connections and RDMA registrations of its own,
 //!   and this host's Transfer Server may copy them for it. A connection that closes therefore
@@ -224,14 +226,15 @@ impl BufferPool {
         let client = queue.0;
         if self.owners_find(client, owner).is_some() {
             let deadline = sat_add_u64(self.now, lease);
-            self.lends_insert(client, owner, deadline);
+            self.lends_insert(queue, owner, deadline);
         }
         self.complete(queue, request, Completion::Done);
     }
 
     /// The lend of the owner `owner` of `client` ends: the owner is released as a `Detach`
-    /// releases it, every stamp it waited for being reached. What still reads its blocks keeps
-    /// them (R9). Returns whether such a lend stood.
+    /// releases it, every stamp it waited for being reached, and the queue pair that lent it is
+    /// told so ([`Completion::Returned`], under request number 0). What still reads its blocks
+    /// keeps them (R9). Returns whether such a lend stood.
     pub fn give_back(&mut self, client: ClientId, owner: OwnerId) -> (changed: bool)
         requires
             old(self).inv(),
@@ -241,9 +244,10 @@ impl BufferPool {
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
     {
-        if !self.lends_remove(client, owner) {
-            return false;
-        }
+        let lender = match self.lends_remove(client, owner) {
+            Some(queue) => queue,
+            None => return false,
+        };
         self.orphan(client, owner);
         if let Some(found) = self.owners_remove(client, owner) {
             let blocks = self.disown_owner(found);
@@ -263,6 +267,7 @@ impl BufferPool {
         }
         self.sweep();
         self.settle();
+        self.complete(lender, RequestId(0), Completion::Returned { owner });
         true
     }
 
@@ -286,7 +291,7 @@ impl BufferPool {
                 0 <= i <= self.lends.keys_spec().len(),
             decreases self.lends.keys_spec().len() - i,
         {
-            if *self.lends.val_at(i) <= now {
+            if self.lends.val_at(i).0 <= now {
                 due.push(*self.lends.key_at(i));
             }
             i = i + 1;
@@ -349,7 +354,7 @@ impl BufferPool {
                 0 <= i <= self.lends.keys_spec().len(),
             decreases self.lends.keys_spec().len() - i,
         {
-            let d = *self.lends.val_at(i);
+            let d = self.lends.val_at(i).0;
             best = match best {
                 Some(b) if b <= d => Some(b),
                 _ => Some(d),

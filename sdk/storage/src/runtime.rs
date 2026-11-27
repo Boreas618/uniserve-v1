@@ -376,6 +376,7 @@ mod tests {
             Completion::Shortage {
                 owner: Some(OwnerId(3)),
             },
+            Completion::Returned { owner: OwnerId(3) },
         ];
 
         for completion in &completions {

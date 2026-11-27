@@ -257,8 +257,8 @@ impl Scheduler {
     }
 
     /// Serves `received` when the pool addressed it to the allocator: each page asked for is
-    /// placed by [`FirstFit`], no move is asked on the allocator's own, and the places freed
-    /// are taken back. A completion of a request is returned.
+    /// placed by [`FirstFit`], no move is asked on the allocator's own, the places freed are
+    /// taken back, and a lend's end is taken as read. A completion of a request is returned.
     fn serve(&mut self, received: (RequestId, Completion)) -> Option<(RequestId, Completion)> {
         match received {
             (
@@ -292,6 +292,9 @@ impl Scheduler {
                 self.allocator.free(&pages);
                 None
             }
+            // A lend of this queue pair ended (its importer gave it back or its lease passed):
+            // a notice to the lender, which only a draining scheduler waits on.
+            (RequestId(0), Completion::Returned { .. }) => None,
             completion => Some(completion),
         }
     }

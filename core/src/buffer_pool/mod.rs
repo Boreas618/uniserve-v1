@@ -964,8 +964,10 @@ pub struct BufferPool {
     pub(crate) stopped: Queue<(QueueId, RequestId)>,
     /// The host copies each move of the KV program holds while it reads them.
     pub(crate) holds: DenseMap<u64, Vec<BlockId>>,
-    /// The lent owners, each with the end of its lease.
-    pub(crate) lends: DenseMap<(ClientId, OwnerId), u64>,
+    /// The lent owners, each with the end of its lease and the number, in its session, of the
+    /// queue pair whose `Lend` took effect, which the lend's end is told to
+    /// ([`Completion::Returned`]).
+    pub(crate) lends: DenseMap<(ClientId, OwnerId), (u64, u16)>,
     /// What each import keeps until its task starts and ends.
     pub(crate) imports: DenseMap<(QueueId, RequestId), lends::Import>,
     /// The blocks of a lend another host's Storage Server borrowed.
@@ -3328,7 +3330,7 @@ impl BufferPool {
         self.lends.find(&(client, owner))
     }
 
-    pub(crate) fn lends_insert(&mut self, client: ClientId, owner: OwnerId, deadline: u64)
+    pub(crate) fn lends_insert(&mut self, queue: QueueId, owner: OwnerId, deadline: u64)
         requires
             old(self).inv(),
         ensures
@@ -3338,10 +3340,12 @@ impl BufferPool {
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
     {
-        let _ = self.lends.insert((client, owner), deadline);
+        let _ = self.lends.insert((queue.0, owner), (deadline, queue.1));
     }
 
-    pub(crate) fn lends_remove(&mut self, client: ClientId, owner: OwnerId) -> bool
+    /// Removes the lend of `client`'s owner `owner`; returns the queue pair that lent it, if
+    /// one did.
+    pub(crate) fn lends_remove(&mut self, client: ClientId, owner: OwnerId) -> Option<QueueId>
         requires
             old(self).inv(),
         ensures
@@ -3351,7 +3355,10 @@ impl BufferPool {
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
     {
-        self.lends.remove(&(client, owner)).is_some()
+        match self.lends.remove(&(client, owner)) {
+            Some((_, queue)) => Some((client, queue)),
+            None => None,
+        }
     }
 
     pub(crate) fn lends_remove_client(&mut self, client: ClientId)
@@ -3364,7 +3371,7 @@ impl BufferPool {
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
     {
-        let mut kept: DenseMap<(ClientId, OwnerId), u64> = DenseMap::new();
+        let mut kept: DenseMap<(ClientId, OwnerId), (u64, u16)> = DenseMap::new();
         let mut i: usize = 0;
         while i < self.lends.len()
             invariant
