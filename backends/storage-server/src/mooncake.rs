@@ -238,6 +238,7 @@ pub fn run(channel: service::Connection, settings: &Settings) -> Result<(), Erro
                 | Event::Allocation { .. }
                 | Event::AllocationReleased { .. }
                 | Event::StorageReleased { .. }
+                | Event::StoragesReleased { .. }
                 | Event::Task { .. }
                 | Event::Cancel { .. }
                 | Event::Throttle { .. }

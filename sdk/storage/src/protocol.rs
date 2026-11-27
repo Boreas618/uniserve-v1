@@ -214,10 +214,11 @@ use crate::runtime::{Open, Opened};
 /// bytes ([`Lent::pages`]), which a page of an arena region needs, lying inside a unit. In
 /// version 42 a rank's place of an arena region states the ranges of the model's axes its pages
 /// hold ([`UnitLayout::arena`]), by which a handoff reshards an arena page between replicas of
-/// other tensor-parallel layouts. In version 43 the Transfer Server reports the creating handles
-/// of freed storage it released ([`Request::Released`]), and a request whose handling freed
-/// such storage is responded once they are released, so its storage has left the GPU. No earlier
-/// version is spoken.
+/// other tensor-parallel layouts. In version 43 the server names the storages one request freed
+/// in one event ([`Event::StoragesReleased`]), the Transfer Server reports the creating handles
+/// it released ([`Request::Released`]), and a request whose handling freed such storage is
+/// responded once they are released, so its storage has left the GPU. No earlier version is
+/// spoken.
 pub const VERSIONS: service::Versions = service::Versions::new(39, 43);
 
 /// The bytes of a peer's live exposures on one host beyond which the peer exposes nothing more
@@ -534,7 +535,7 @@ pub enum Request {
         failure: Option<String>,
     },
     /// From the Transfer Server (version 43): it released the creating handle of each of
-    /// `storages`, which [`Event::StorageReleased`] named, or holds none of it, so nothing of this
+    /// `storages`, which [`Event::StoragesReleased`] named, or holds none of it, so nothing of this
     /// process keeps their storage on its GPU any more. The server responds to the request whose
     /// handling freed them once every one of them is released. Responded with
     /// [`Response::Noted`].
@@ -979,13 +980,19 @@ pub enum Event {
     /// To the Transfer Server: the server released the allocation; it
     /// unmaps it once no task copies it.
     AllocationReleased { allocation: Allocation },
-    /// To the Transfer Server: the server freed the ledger's storage `storage`, which this
-    /// Transfer Server created with a fabric handle ([`Event::Allocate`]): it releases the
-    /// creating handle at once, after which the fabric handle imports no more and the storage
-    /// leaves the GPU, and reports it ([`Request::Released`], version 43). Unlike
+    /// To the Transfer Server of a version before 43: the server freed the ledger's storage
+    /// `storage`, which this Transfer Server created with a fabric handle ([`Event::Allocate`]):
+    /// it releases the creating handle, after which the fabric handle imports no more. Unlike
     /// [`Event::AllocationReleased`], which a storage the server still retains is given back by
     /// too, it names only storage the server freed.
     StorageReleased { storage: u64 },
+    /// To the Transfer Server (version 43): the server freed the ledger's `storages`, which this
+    /// Transfer Server created with fabric handles ([`Event::Allocate`]), all those one request
+    /// freed together: it releases their creating handles, after which their fabric handles
+    /// import no more and their storage leaves the GPU, and reports them
+    /// ([`Request::Released`]). It names only storage the server freed, as
+    /// [`Event::StorageReleased`] does.
+    StoragesReleased { storages: Vec<u64> },
     /// To the Transfer Server: copy `moves` as task `task` at `priority`,
     /// and report with [`Request::Copied`].
     Task {
