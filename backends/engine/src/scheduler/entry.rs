@@ -109,6 +109,9 @@ pub(super) struct Entry {
     /// The `(class, position)` of the blocks the host tier's loads put in the owner's pages
     /// before its admission: its admission's map pins none of them again.
     pub(super) loaded: Vec<(u8, u32)>,
+    /// The prompt's tokens its first load from the host tier put in its pages, each once over
+    /// its contexts: its host hit, counted once as its hit is; 0 before any load.
+    pub(super) hosted: u32,
     /// Its `Pin`s and clones submitted whose answers have not been read: the executor's tables
     /// do not hold the blocks they map yet, so no batch of it reaches the executor until they
     /// are read ([`super::Scheduler::submit_queued`]).
@@ -176,6 +179,7 @@ impl Entry {
             missed: false,
             missing: Vec::new(),
             loaded: Vec::new(),
+            hosted: 0,
             unanswered: 0,
             checkpoints: std::collections::BTreeSet::new(),
             media: None,
