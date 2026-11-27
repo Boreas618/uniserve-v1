@@ -197,9 +197,20 @@ impl Scheduler {
         let input = &entry.input;
 
         // The record's tokens: its prompt, then what it generated here. A resumed request's
-        // rows stage its whole record from the host, the generated tokens among them.
-        let mut written: Vec<u32> = record.prompt.clone();
-        written.extend_from_slice(&record.generated);
+        // rows stage its whole record from the host, the generated tokens among them. Read in
+        // place: a row reads a chunk, one token or the history before it, never the whole record,
+        // which a long context makes as large as its prompt (a 125k-token prompt is 500 KB a row).
+        let (prompt, generated_here) = (&record.prompt, &record.generated);
+        let written = |position: usize| -> Option<u32> {
+            match position.checked_sub(prompt.len()) {
+                None => prompt.get(position).copied(),
+                Some(after) => generated_here.get(after).copied(),
+            }
+        };
+        let written_range = |from: usize, to: usize| -> Option<Vec<u32>> {
+            (from <= to).then_some(())?;
+            (from..to).map(written).collect()
+        };
 
         let start = match row.staged {
             Some(_) => row.base,
@@ -210,7 +221,7 @@ impl Scheduler {
         let (ids, rotary): (Vec<i32>, Vec<i32>) = match row.staged {
             // A prompt chunk stages its tokens at their positions.
             Some((from, to)) => {
-                let tokens = written.get(from..to)?;
+                let tokens = written_range(from, to)?;
                 let ids = tokens
                     .iter()
                     .map(|token| i32::try_from(*token).ok())
@@ -247,17 +258,17 @@ impl Scheduler {
             Some((from, to)) if input.sampling.prompt_logprobs_requested() => (from..to)
                 .map(|position| {
                     let next = if entry.images.is_empty() {
-                        input.prompt_token_ids.get(position + 1)
+                        input.prompt_token_ids.get(position + 1).copied()
                     } else if position + 1 < text_end
                         && !in_block(position)
                         && !in_block(position + 1)
                     {
-                        written.get(position + 1)
+                        written(position + 1)
                     } else {
                         None
                     };
                     match next {
-                        Some(&token) if position >= entry.scored => {
+                        Some(token) if position >= entry.scored => {
                             i32::try_from(token).unwrap_or(-1)
                         }
                         _ => -1,
@@ -270,9 +281,8 @@ impl Scheduler {
         // A chunk that does not end the prompt states the prompt's token after it, which a
         // context whose positions depend on the input after them embeds at its last position.
         let following = match row.staged {
-            Some((_, to)) if !row.samples => written
-                .get(to)
-                .and_then(|token| i32::try_from(*token).ok())
+            Some((_, to)) if !row.samples => written(to)
+                .and_then(|token| i32::try_from(token).ok())
                 .unwrap_or(-1),
             _ => -1,
         };
@@ -312,9 +322,9 @@ impl Scheduler {
             None
         } else {
             let history = capacity.token_history as usize;
-            let mut before = written.clone();
-            before.truncate(start);
-            let context = before[before.len().saturating_sub(history)..].to_vec();
+            // The `history` tokens before the row's start, of those the record holds.
+            let held = start.min(prompt.len() + generated_here.len());
+            let context = written_range(held.saturating_sub(history), held)?;
             let bias: BTreeMap<u32, f32> = input.sampling.logit_bias.iter().copied().collect();
             let mut allowed = input.sampling.allowed_token_ids.clone();
             if let Some(allowed) = &mut allowed {
