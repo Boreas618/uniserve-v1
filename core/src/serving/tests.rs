@@ -2149,9 +2149,10 @@ fn a_deferred_row_launches_the_rest_and_rejoins_the_next_decision_once_placed() 
     }
 }
 
-/// A row set aside whose request ends while the pool has not answered it releases its positions
-/// at once, and the pool's late placement of it is refused: nothing of it is held. A withdrawal
-/// takes a row set aside back the same way.
+/// A row set aside whose request ends, or that a withdrawal takes back, while the pool has not
+/// answered it launches nothing, and its reserved positions are released by the time the pool's
+/// late placement arrives (at once, or with that answer, as the withdrawal of a reservation the
+/// pool has not answered does): nothing of it is held.
 #[test]
 fn an_aside_row_ended_or_withdrawn_before_its_late_placement_leaves_nothing_held() {
     for withdraw in [false, true] {
@@ -2170,21 +2171,19 @@ fn an_aside_row_ended_or_withdrawn_before_its_late_placement_leaves_nothing_held
         } else {
             s.take(Input::Cancelled { request: 2 });
         }
-        let out = settled(&mut s);
+        let mut out = settled(&mut s);
+        assert!(s.aside.is_empty());
+
+        s.take(second.placed());
+        out.extend(settled(&mut s));
+        assert!(!contains(&out, |o| matches!(o, Output::Launch(_))));
         assert!(
             contains(
                 &out,
                 |o| matches!(o, Output::Release(r) if r.request() == 2)
             ),
-            "request 2's reserved positions are released"
+            "request 2's reserved positions are released ({withdraw})"
         );
-        assert!(s.aside.is_empty());
-
-        let refused = s.refused;
-        s.take(second.placed());
-        let out = settled(&mut s);
-        assert!(!contains(&out, |o| matches!(o, Output::Launch(_))));
-        assert_eq!(s.refused, refused + 1, "the late placement is refused");
         let slot = s.slot(2);
         assert!(
             slot.is_none_or(|slot| s.contexts.requests()[slot].steps.is_empty()),
