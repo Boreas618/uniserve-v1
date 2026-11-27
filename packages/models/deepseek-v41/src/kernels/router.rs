@@ -18,10 +18,24 @@ const ROUTER_OVERLAP_SM100: Source = Source::Cuda {
     module: "router_overlap_build",
 };
 
-/// The FP32 elements of the split-K gate's partials (`phase = 4`, `kMaxPartialFloats` of
+/// The FP32 elements of the router's split-K partials (`kMaxPartialFloats` of
 /// `router_overlap_sm100.cu`): a step whose `tokens · experts` (experts padded to 128) exceed it
-/// takes no split-K gate.
+/// takes no split-K gate (`phase = 4`).
 pub const ROUTER_PARTIALS: usize = 524_288;
+
+/// The U32 arrival counters of the router's split-K kernels (`kCounters`).
+pub const ROUTER_COUNTERS: usize = 64;
+
+/// The split-K scratch of one router call, or of a `phase = 4` gate and the `phase = 5` reduce
+/// started after it, which read the same partials: `(partials, counters)`, temporaries of the
+/// launching forward. The module zeroes the counters on the stream of each launch that arrives
+/// on them.
+pub fn router_scratch() -> (Tensor, Tensor) {
+    (
+        Tensor::temporary(&[ROUTER_PARTIALS], DType::F32),
+        Tensor::temporary(&[ROUTER_COUNTERS], DType::U32),
+    )
+}
 
 operator! {
     /// Overlapped non-TMEM MoE router: computes FP32 `logits = x · weightᵀ`, selects top-k experts
@@ -44,6 +58,8 @@ operator! {
         logits: write,
         routes: write,
         aligned: write,
+        partials: write,
+        counters: write,
         first: integer,
         held: integer,
         scale: float,
@@ -68,6 +84,8 @@ fn router_call(a: RouterOverlapArgs<'_>, phase: usize) -> Option<Vec<Arg<'_>>> {
         Arg::Write(a.logits),
         Arg::Write(a.routes),
         Arg::Write(a.aligned),
+        Arg::Write(a.partials),
+        Arg::Write(a.counters),
         Arg::from(tokens),
         Arg::from(hidden),
         Arg::from(experts),

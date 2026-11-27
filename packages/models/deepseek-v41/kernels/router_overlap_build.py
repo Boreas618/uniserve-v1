@@ -30,6 +30,8 @@ def compile(request):
             "logits": "*fp32",
             "routes": "*i32",
             "aligned": "*i32",
+            "partials": "*fp32",
+            "counters": "*u32",
             "tokens": "i64",
             "hidden": "i64",
             "experts": "i64",

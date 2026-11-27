@@ -27,6 +27,7 @@ def compile(request):
             "out_ptr": "*u8",
             "out_scales_ptr": "*u8",
             "part_ptr": "*fp32",
+            "tile_cnt_ptr": "*u32",
             "rows": "i64",
             "width": "i64",
             "depth": "i64",

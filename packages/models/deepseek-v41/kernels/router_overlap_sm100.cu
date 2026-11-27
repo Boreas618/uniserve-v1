@@ -40,7 +40,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
-#include <unordered_map>
 
 // Call ABI matching `router_overlap_build.py` `metadata.json`.
 typedef struct evoserve_router_overlap_call {
@@ -50,6 +49,8 @@ typedef struct evoserve_router_overlap_call {
   float* logits;          // *fp32  [tokens, experts]
   int32_t* routes;        // *i32   [tokens, 2 * top]
   int32_t* aligned;       // *i32   [held + capacity + block_count]
+  float* partials;        // *fp32  [kMaxPartialFloats] split-K partials, the caller's scratch
+  uint32_t* counters;     // *u32   [kCounters] CTA arrival counters, the caller's scratch
   int64_t tokens;         // i64
   int64_t hidden;         // i64
   int64_t experts;        // i64
@@ -64,11 +65,11 @@ typedef struct evoserve_router_overlap_call {
   char error[512];
 } evoserve_router_overlap_call;
 
-static_assert(offsetof(evoserve_router_overlap_call, scale) == 128,
+static_assert(offsetof(evoserve_router_overlap_call, scale) == 144,
               "scale offset must match router_overlap_build.py");
-static_assert(offsetof(evoserve_router_overlap_call, error) == 132,
+static_assert(offsetof(evoserve_router_overlap_call, error) == 148,
               "error offset must match router_overlap_build.py");
-static_assert(sizeof(evoserve_router_overlap_call) == 648,
+static_assert(sizeof(evoserve_router_overlap_call) == 664,
               "call struct size must match router_overlap_build.py");
 
 namespace {
@@ -86,80 +87,16 @@ namespace {
 #endif
 
 constexpr size_t kMaxPartialFloats = 524288;  // 2.0 MiB L2-resident split-K partial scratch.
+constexpr size_t kCounters = 64;              // The counters' words (256 B).
 
+// The split-K scratch of one launch: the launching forward's memory (the call's `partials` and
+// `counters`), so two forwards computing at once (serving and a rehearsal, a paired forward)
+// never share partials or arrival counters. The counters are zeroed on the launch's stream
+// before its kernels; the kernels reset the ones they use when they finish.
 struct RouterDeviceScratch {
-  float* partials = nullptr;     // [kMaxPartialFloats] FP32 split-K partials (2.0 MiB / device)
-  uint32_t* done_cnt = nullptr;  // [2] U32 self-resetting CTA arrival counters
+  float* partials = nullptr;     // [kMaxPartialFloats] FP32 split-K partials
+  uint32_t* done_cnt = nullptr;  // [kCounters] U32 CTA arrival counters
 };
-
-// Per-device L2-resident split-K scratch registry (`2.0 MiB` once per GPU, never per-stream).
-// Uses `cudaStreamCaptureModeRelaxed` + a transient uncaptured non-blocking init stream so
-// one-time initialization succeeds cleanly even when the first call after hot-reload occurs
-// inside CUDA graph capture; falls back cleanly to non-split-K if allocation fails.
-class RouterDeviceScratchRegistry {
- public:
-  bool get_or_create(int device, RouterDeviceScratch* out) {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      auto it = scratch_.find(device);
-      if (it != scratch_.end()) {
-        *out = it->second;
-        return true;
-      }
-    }
-
-    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-    const bool exchanged = (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
-
-    RouterDeviceScratch s{};
-    cudaStream_t init_stream = nullptr;
-    const bool ok =
-        cudaMalloc(&s.partials, kMaxPartialFloats * sizeof(float)) == cudaSuccess &&
-        cudaMalloc(&s.done_cnt, 256) == cudaSuccess &&
-        cudaStreamCreateWithFlags(&init_stream, cudaStreamNonBlocking) == cudaSuccess &&
-        cudaMemsetAsync(s.done_cnt, 0, 256, init_stream) == cudaSuccess &&
-        cudaStreamSynchronize(init_stream) == cudaSuccess;
-    if (init_stream != nullptr) {
-      cudaStreamDestroy(init_stream);
-    }
-    if (!ok) {
-      if (s.done_cnt != nullptr) cudaFree(s.done_cnt);
-      if (s.partials != nullptr) cudaFree(s.partials);
-      // Clear any sticky error so the capturing stream stays healthy for fallback.
-      (void)cudaGetLastError();
-      if (exchanged) {
-        (void)cudaThreadExchangeStreamCaptureMode(&mode);
-      }
-      return false;
-    }
-    if (exchanged) {
-      (void)cudaThreadExchangeStreamCaptureMode(&mode);
-    }
-
-    std::lock_guard<std::mutex> lock(mu_);
-    auto [it, inserted] = scratch_.emplace(device, s);
-    if (!inserted) {
-      cudaStreamCaptureMode free_mode = cudaStreamCaptureModeRelaxed;
-      const bool free_ex = (cudaThreadExchangeStreamCaptureMode(&free_mode) == cudaSuccess);
-      cudaFree(s.done_cnt);
-      cudaFree(s.partials);
-      if (free_ex) {
-        (void)cudaThreadExchangeStreamCaptureMode(&free_mode);
-      }
-    }
-    *out = it->second;
-    return true;
-  }
-
- private:
-  std::mutex mu_;
-  std::unordered_map<int, RouterDeviceScratch> scratch_;
-};
-
-RouterDeviceScratchRegistry& router_scratch_registry() {
-  static RouterDeviceScratchRegistry instance;
-  return instance;
-}
 
 int32_t fail(char* error, size_t bytes, const char* message) {
   std::snprintf(error, bytes, "%s", message);
@@ -4265,9 +4202,17 @@ extern "C" int32_t evoserve_launch(evoserve_router_overlap_call* call, void* raw
   if (cudaGetDevice(&device) != cudaSuccess) {
     return fail(call->error, sizeof(call->error), "router_overlap_sm100 cannot read CUDA device");
   }
-  RouterDeviceScratch scratch{};
-  const bool has_scratch = router_scratch_registry().get_or_create(device, &scratch);
-  const RouterDeviceScratch* scratch_ptr = has_scratch ? &scratch : nullptr;
+  if (call->partials == nullptr || call->counters == nullptr) {
+    return fail(call->error, sizeof(call->error), "router_overlap_sm100 takes no split-K scratch");
+  }
+  RouterDeviceScratch scratch{call->partials, call->counters};
+  const RouterDeviceScratch* scratch_ptr = &scratch;
+  // Every phase but the gate (4), whose reduce (5) zeroes them on its own stream, may arrive
+  // on the counters.
+  if (call->phase != 4 &&
+      cudaMemsetAsync(call->counters, 0, kCounters * sizeof(uint32_t), stream) != cudaSuccess) {
+    return fail(call->error, sizeof(call->error), "router_overlap_sm100 cannot zero its counters");
+  }
 
   if (call->phase == 0 || call->phase == 3) {
     const cudaError_t status =
@@ -4284,8 +4229,7 @@ extern "C" int32_t evoserve_launch(evoserve_router_overlap_call* call, void* raw
     int32_t splits = 0;
     int32_t n_pad = 0;
     cudaError_t tc_err = cudaSuccess;
-    if (!has_scratch || scratch.done_cnt == nullptr ||
-        !launch_gate_tcgen05_sk(call, scratch_ptr, device, stream, &splits, &n_pad, &tc_err)) {
+    if (!launch_gate_tcgen05_sk(call, scratch_ptr, device, stream, &splits, &n_pad, &tc_err)) {
       return fail(call->error, sizeof(call->error),
                   "router_overlap_sm100 phase=4 cannot launch its split-K gate");
     }
@@ -4299,8 +4243,7 @@ extern "C" int32_t evoserve_launch(evoserve_router_overlap_call* call, void* raw
     int32_t splits = 0;
     int32_t n_pad = 0;
     int32_t slabs_per_split = 0;
-    if (!has_scratch || scratch.done_cnt == nullptr ||
-        !gate_sk_split(call, &splits, &n_pad, &slabs_per_split)) {
+    if (!gate_sk_split(call, &splits, &n_pad, &slabs_per_split)) {
       return fail(call->error, sizeof(call->error),
                   "router_overlap_sm100 phase=5 follows no split-K gate");
     }
