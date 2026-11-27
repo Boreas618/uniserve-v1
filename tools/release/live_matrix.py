@@ -912,9 +912,42 @@ class Background:
                     "itl_max_ms": ms(max(spans, default=None)),
                     "ttft_near_max_ms": ms(max(near, default=None)),
                     "ttft_near_p99_ms": ms(percentile(near, 0.99)),
+                    "longest": longest(self.requests, began),
                 }
             )
         return result
+
+
+#: How many of the longest gaps around a switch a cell records.
+LONGEST = 8
+
+
+def longest(requests: list[dict], began: float) -> list[dict]:
+    """The longest gaps of the requests within :data:`SWITCH_WINDOW_S` of a
+    switch that began at `began`, each with its wall-clock span, whether it
+    is a first token's wait (TTFT) or a gap between chunks, and whether its
+    request began before the switch (on the side the switch moves from), so
+    a stall can be set beside the engines' states and the deployment's log.
+    """  # noqa: D205
+    found = []
+    for request in requests:
+        moments = [request["start"], *request["arrivals"]]
+        for index, (a, b) in enumerate(zip(moments, moments[1:])):
+            if (
+                began - SWITCH_WINDOW_S <= b
+                and a <= began + 3 * SWITCH_WINDOW_S
+            ):
+                found.append(
+                    {
+                        "from": a,
+                        "to": b,
+                        "ms": (b - a) * 1e3,
+                        "first_token": index == 0,
+                        "request_began_before_switch": request["start"] < began,
+                    }
+                )
+    found.sort(key=lambda gap: gap["ms"], reverse=True)
+    return found[:LONGEST]
 
 
 def percentile(values: list[float], fraction: float) -> float | None:
@@ -1176,6 +1209,27 @@ def wait_for_end(
                 }
         time.sleep(0.5)
     return None
+
+
+def engine_states(server: Server, since: float) -> list[dict]:
+    """Every replica engine's lifecycle change since the wall-clock moment
+    `since` (``log`` events of source ``engine``), with the daemon's time:
+    when the target served and the previous side drained, to set the
+    clients' stalls beside.
+    """  # noqa: D205
+    try:
+        changed = admin.logs(server, "engine", after=int(since * 1e9))
+    except AssertionError:
+        return []
+    return [
+        {
+            "time_s": event.time / 1e9,
+            "replica": event.labels.get("replica"),
+            "from": event.fields.get("from"),
+            "to": event.fields.get("to"),
+        }
+        for event in changed
+    ]
 
 
 def update_phases(server: Server, revision: int) -> list[dict]:
@@ -1501,6 +1555,7 @@ def run(arguments: argparse.Namespace) -> int:
                     "ended": ended,
                     "interrupted_at": applied["interrupted_at"],
                     "breakdown": breakdown(out / "leader.log", log_offset),
+                    "engine_states": engine_states(server, applied_at),
                 }
                 (out / f"{cell.name}.update.log").write_text(
                     "\n".join(applied["output"]) + "\n"
