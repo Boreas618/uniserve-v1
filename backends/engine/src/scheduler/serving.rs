@@ -1689,13 +1689,45 @@ impl Scheduler {
             .iter()
             .map(|row| RequestId(row.request))
             .collect();
-        let outcomes = launched
+        let outcomes: Vec<RowOutcome> = launched
             .outcomes
             .into_iter()
             .map(|outcome| outcome.unwrap_or(RowOutcome::Failed))
             .collect();
+        // The prompt chunks that computed and sampled nothing: each through the end of the
+        // positions it staged.
+        let chunks: Vec<(RequestId, usize)> = launched
+            .launch
+            .rows()
+            .iter()
+            .zip(&outcomes)
+            .filter_map(|(row, outcome)| match (row.staged, outcome) {
+                (Some((_, to)), RowOutcome::Done { tokens, .. }) if tokens.is_empty() => {
+                    Some((RequestId(row.request), to))
+                }
+                _ => None,
+            })
+            .collect();
         self.take(launched.launch.finished(outcomes));
         self.perform();
+        // A chunk that samples nothing states the position its request's contexts reached, which
+        // the daemon keeps in the request's record (`Event::Commit`); a chunk that samples states
+        // its position by its token. Only what the machine committed is stated: a request that
+        // ended with the landing is told nothing more.
+        for (id, to) in chunks {
+            let reached = self
+                .serving
+                .view(id.0)
+                .is_some_and(|view| view.computed >= to);
+            if reached && let Ok(num_computed_tokens) = u32::try_from(to) {
+                self.send_event(
+                    id,
+                    Event::Commit {
+                        num_computed_tokens,
+                    },
+                );
+            }
+        }
         // Scores of tokens the machine did not commit (past a stop) are not sent; an answer held
         // until a step of the request ended is given now.
         for id in requests {

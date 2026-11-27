@@ -148,6 +148,40 @@ fn only_the_chunk_that_ends_the_prompt_samples() {
     assert_eq!(harness.batches_of_function(id, "decode").len(), 2);
 }
 
+/// A prompt chunk that samples nothing states the position its request's contexts reached
+/// (`Event::Commit`), which the daemon keeps in the request's record so that a continuation
+/// states how far its previous life computed; the chunk that ends the prompt states its position
+/// by its token instead. The positions are stated in order, before the first token.
+#[test]
+fn a_chunk_that_samples_nothing_states_the_position_it_committed() {
+    let mut harness = Deployment::tokens().chunk(8).build();
+    let id = harness.submit(token(1, 20, 2));
+    harness.settle(100);
+
+    let events = harness.events(id);
+    let commits: Vec<(usize, u32)> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(at, event)| match event {
+            Event::Commit {
+                num_computed_tokens,
+            } => Some((at, *num_computed_tokens)),
+            _ => None,
+        })
+        .collect();
+    let positions: Vec<u32> = commits.iter().map(|(_, position)| *position).collect();
+    assert_eq!(positions, [8, 16], "{events:?}");
+    let first_token = events
+        .iter()
+        .position(|event| matches!(event, Event::TextToken { .. }))
+        .unwrap();
+    assert!(
+        commits.iter().all(|(at, _)| *at < first_token),
+        "{events:?}"
+    );
+    assert_eq!(harness.tokens(id).len(), 2);
+}
+
 /// A request that asks for prompt scores reads no cached prefix: though its prompt's blocks are
 /// cached, it computes the prompt from position 0 and is sent the scores of every position but
 /// the first (vLLM skips reading the prefix cache for a request with `prompt_logprobs`).
