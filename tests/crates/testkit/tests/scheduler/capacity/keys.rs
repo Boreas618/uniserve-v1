@@ -15,7 +15,7 @@ use engine::batch::cache::ContextPolicy;
 use engine::scheduler::Message;
 use proto::request::{Event, FinishReason, GenerationRequest, MigrationCause, RequestId};
 use storage::Key;
-use storage::runtime::{Completion, OwnerId, Request};
+use storage::runtime::{Cause, Completion, OwnerId, Request};
 
 use crate::harness::{A, BLOCK, Deployment, Harness, prompt, row_positions, token};
 
@@ -556,12 +556,70 @@ fn a_resumed_request_clones_the_partial_last_block_its_predecessor_left() {
     assert_eq!(harness.tokens(id).len(), 20, "it continues its budget");
 }
 
-/// A clone whose copy the group's workers have not finished by its bound (the prefetch timeouts
-/// of the block it moves) is given up through the group (`Finish { ok: false }`), and its
-/// request, whose prefix lacks the positions the clone should have filled, ends as migratable,
-/// to compute them where the daemon submits it again (`kv_cache_config.prefetch_timeout_base`).
+/// The second life of request `id`, resumed with the tokens it `generated` before, until it
+/// ends: its events from that life on, and the requests the pool took meanwhile.
+fn resume(harness: &mut Harness, id: RequestId, generated: Vec<u32>) -> (Vec<Event>, Vec<Request>) {
+    let lives = harness.events(id).len();
+    let taken = harness.taken().len();
+    let mut resumed = token(1, 6, 20);
+    resumed.generated_token_ids = generated;
+    harness.submit(resumed);
+    harness.run_until(300, |harness| {
+        let events = harness.events(id);
+        events.len() > lives
+            && matches!(
+                events.last(),
+                Some(Event::Finished { .. } | Event::Migratable { .. })
+            )
+    });
+    let events = harness.events(id).split_off(lives);
+    let requests = harness.taken().split_off(taken);
+    (events, requests)
+}
+
+/// A clone the pool refuses for its key (the tail the request it continues kept is gone) is a
+/// miss: the resumed request is admitted again without the tail, computes the tail's positions
+/// from the end of its full blocks on this engine, asks for the tail once, and runs on to its
+/// budget (SD §3.5 `Refused`, §4.4 "The hit"; a pin's blocks another session evicted are a miss
+/// alike).
 #[test]
-fn a_clone_past_its_bound_is_given_up_and_its_request_migrates() {
+fn a_clone_refused_for_its_key_is_a_miss_the_request_computes() {
+    let mut harness = Deployment::tokens().build();
+    let id = harness.submit(token(1, 6, 20));
+    let (_, generated, written) = migrate(&mut harness, id, 5);
+    let full = written / BLOCK * BLOCK;
+    harness.run(5);
+    harness
+        .pool
+        .refuse(|request| matches!(request, Request::Clone { .. }).then_some(Cause::Key));
+
+    let skip = harness.batches().len();
+    let (events, requests) = resume(&mut harness, id, generated);
+    assert!(
+        matches!(events.last(), Some(Event::Finished { .. })),
+        "{events:?}"
+    );
+    let clones = requests
+        .iter()
+        .filter(|request| matches!(request, Request::Clone { .. }))
+        .count();
+    assert_eq!(clones, 1, "the tail is asked for once");
+    let prefills = harness
+        .batches()
+        .into_iter()
+        .skip(skip)
+        .filter(|batch| batch.function == "prefill" && batch.requests.contains(&id));
+    let starts: Vec<i32> = prefills.map(|batch| row_positions(&batch, id)[0]).collect();
+    assert_eq!(starts.first(), Some(&(full as i32)), "{starts:?}");
+    assert_eq!(harness.tokens(id).len(), 20, "it continues its budget");
+}
+
+/// A clone whose copy the group's workers have not finished by its bound (the prefetch timeouts
+/// of the block it moves) is given up through the group (`Finish { ok: false }`); its tail is a
+/// miss the request computes on this engine, and it runs on to its budget
+/// (`kv_cache_config.prefetch_timeout_base`; SD §4.4 "The bound of a copy").
+#[test]
+fn a_clone_given_up_at_its_bound_is_a_miss_the_request_computes() {
     let mut harness = Deployment::tokens().build();
     let id = harness.submit(token(1, 6, 20));
     let (_, generated, _) = migrate(&mut harness, id, 5);
@@ -569,9 +627,10 @@ fn a_clone_past_its_bound_is_given_up_and_its_request_migrates() {
 
     // The group's batches stay on the device: the clone's copy does not finish.
     harness.fake.hold();
+    let lives = harness.events(id).len();
+    let skip = harness.taken().len();
     let mut resumed = token(1, 6, 20);
     resumed.generated_token_ids = generated;
-    let skip = harness.taken().len();
     harness.submit(resumed);
     harness.run_until(30, |harness| {
         read_requests(harness, skip)
@@ -579,7 +638,7 @@ fn a_clone_past_its_bound_is_given_up_and_its_request_migrates() {
             .any(|request| matches!(request, Request::Clone { .. }))
     });
     harness.run(5);
-    assert!(harness.terminal(id).is_none());
+    assert_eq!(harness.events(id).len(), lives + 1, "only its admission");
 
     harness.advance(proto::config::DEFAULT_PREFETCH_TIMEOUT_BASE * 2);
     harness.run(5);
@@ -590,16 +649,15 @@ fn a_clone_past_its_bound_is_given_up_and_its_request_migrates() {
         .any(|request| matches!(request, Request::Finish { ok: false, .. }));
     assert!(given_up, "the copy is given up through its group");
     harness.fake.resume();
-    harness.run_until(50, |harness| harness.terminal(id).is_some());
+    harness.run_until(300, |harness| {
+        matches!(harness.events(id).last(), Some(Event::Finished { .. }))
+    });
+    let events = harness.events(id).split_off(lives);
     assert!(
-        matches!(
-            harness.terminal(id),
-            Some(Event::Migratable {
-                cause: MigrationCause::Transfer,
-                ..
-            })
-        ),
-        "{:?}",
-        harness.events(id)
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::Migratable { .. })),
+        "{events:?}"
     );
+    assert_eq!(harness.tokens(id).len(), 20, "it continues its budget");
 }

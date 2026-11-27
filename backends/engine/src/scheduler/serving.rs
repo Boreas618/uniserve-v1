@@ -3379,10 +3379,17 @@ impl Scheduler {
     /// `number`) with the copy its workers carry out with the next batch of the copy's group
     /// (a batch of no rows when the group forms none: the request it fills forms no step
     /// meanwhile), and their `Finish` of that copy with `Cloned` once the owner's pages hold the
-    /// tail; the request forms steps from then on. A refusal, or a copy that failed or was given
-    /// up at its bound, leaves its prefix without the positions the machine counts as computed,
-    /// and the request ends as migratable, to compute its prefix where the daemon submits it
-    /// again (in place recompute comes later).
+    /// tail; the request forms steps from then on.
+    ///
+    /// A refusal (the pool no longer holds the tail under its key), or a copy that failed or was
+    /// given up at its bound, leaves the request's prefix without the positions the machine
+    /// mapped there: the tail is a miss, as a block another session evicted is for a pin
+    /// ([`Scheduler::map_settled`]). The request, which formed no step meanwhile, is preempted,
+    /// the machine forgets the tail (keeping its host copy when the tier holds one), and the
+    /// request is resumed from the blocks its group still caches, computing the tail's positions
+    /// again on this engine. A refused tail took no page of the owner's, so its positions are
+    /// not released. Only a request the machine cannot preempt, or a tail it does not know,
+    /// ends as migratable, to compute its prefix where the daemon submits it again.
     pub(super) fn copied(
         &mut self,
         number: runtime::RequestId,
@@ -3390,28 +3397,46 @@ impl Scheduler {
         completion: &Completion,
     ) {
         self.store_copied(number, request, completion);
-        let (owner, failed) = match (request, completion) {
-            (Some(runtime::Request::Clone { owner, .. }), Completion::Copy { group, .. }) => {
-                self.cloning.insert(number.0, *owner);
+        let (tail, refused, failed) = match (request, completion) {
+            (
+                Some(runtime::Request::Clone {
+                    owner,
+                    class,
+                    at,
+                    key,
+                }),
+                Completion::Copy { group, .. },
+            ) => {
+                self.cloning.insert(number.0, (*owner, *class, *at, *key));
                 self.carry(*group);
                 return;
             }
-            (Some(runtime::Request::Clone { owner, .. }), Completion::Refused { cause }) => (
-                *owner,
+            (
+                Some(runtime::Request::Clone {
+                    owner,
+                    class,
+                    at,
+                    key,
+                }),
+                Completion::Refused { cause },
+            ) => (
+                (*owner, *class, *at, *key),
+                true,
                 Some(format!(
                     "the buffer pool refused the request's tail: {cause:?}"
                 )),
             ),
             (Some(runtime::Request::Finish { copy, .. }), completion) => {
-                let Some(owner) = self.cloning.remove(&copy.0) else {
+                let Some(tail) = self.cloning.remove(&copy.0) else {
                     return;
                 };
                 let failed = (*completion != Completion::Cloned)
                     .then(|| format!("the copy of the request's tail ended {completion:?}"));
-                (owner, failed)
+                (tail, false, failed)
             }
             _ => return,
         };
+        let (owner, class, at, key) = tail;
         let Some(id) = self.request_of(owner) else {
             return;
         };
@@ -3420,16 +3445,35 @@ impl Scheduler {
             entry.unanswered = entry.unanswered.saturating_sub(1);
             entry.pins > 0
         });
-        match failed {
-            // The request's prefix lacks the positions the clone should have filled: it ends as
-            // migratable, and the daemon submits it again, to compute its prefix where it then
-            // runs (a clone's copy given up at its bound among them).
-            Some(message) => {
+        let Some(message) = failed else {
+            if !held {
+                self.release_held(id);
+            }
+            return;
+        };
+
+        // The tail is a miss the request computes here, settled with the rest of its map.
+        let block = self.blocks.ids.get(&key).copied();
+        let missed = self.cache.get(&id).is_some_and(|entry| entry.missed);
+        match block {
+            Some(block) if !missed && self.serving.preemptible().contains(&id.0) => {
+                tracing::warn!(
+                    request = id.0,
+                    %message,
+                    "a request's tail is a miss: it computes the tail again"
+                );
+                // A refused clone took no page at the tail's position; a copy given up holds
+                // the page it was filling, which the preemption releases.
+                let unpinned = if refused { at.saturating_add(1) } else { at };
+                if let Some(entry) = self.cache.get_mut(&id) {
+                    entry.missing.push((class, at, unpinned, vec![block]));
+                }
+                self.map_settled(owner);
+            }
+            _ => {
                 self.migrate_away(id, message);
                 self.perform();
             }
-            None if !held => self.release_held(id),
-            None => {}
         }
     }
 
