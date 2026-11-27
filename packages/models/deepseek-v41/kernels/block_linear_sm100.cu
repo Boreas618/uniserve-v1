@@ -48,6 +48,9 @@ typedef struct evoserve_block_linear_call {
   void* out_ptr;
   void* out_scales_ptr;
   float* part_ptr;
+  // `[kMaxStreamTiles]` U32 split-K arrival counters of op 3, the caller's scratch: zeroed on the
+  // launch's stream before the kernel, so concurrent launches never share them.
+  uint32_t* tile_cnt_ptr;
   int64_t rows;
   int64_t width;
   int64_t depth;
@@ -63,9 +66,9 @@ typedef struct evoserve_block_linear_call {
   char error[512];
 } evoserve_block_linear_call;
 
-static_assert(sizeof(evoserve_block_linear_call) == 664,
+static_assert(sizeof(evoserve_block_linear_call) == 672,
               "evoserve_block_linear_call size must match block_linear_sm100_build.py");
-static_assert(offsetof(evoserve_block_linear_call, error) == 152,
+static_assert(offsetof(evoserve_block_linear_call, error) == 160,
               "evoserve_block_linear_call::error offset must match metadata.json");
 
 namespace {
@@ -1317,7 +1320,6 @@ __global__ void __launch_bounds__(K_WARPS * 32) mxfp8_stream_linear_sm100(
 struct DeviceState {
   std::mutex init_mu;
   std::atomic<bool> smem_ready[kNumKernelSlots];
-  std::atomic<uint32_t*> tile_cnt{nullptr};
 
   DeviceState() {
     for (int i = 0; i < kNumKernelSlots; ++i) {
@@ -1334,54 +1336,6 @@ DeviceState& device_state(int device) {
 int32_t fail(evoserve_block_linear_call* call, const char* msg) {
   std::snprintf(call->error, sizeof(call->error), "%s", msg);
   return 1;
-}
-
-// Allocates and zeroes the single per-device 4 KiB self-resetting split-K arrival counter buffer
-// (`kMaxStreamTiles * 4 B`) once outside CUDA graph capture.
-uint32_t* ensure_tile_cnt(DeviceState& state) {
-  uint32_t* existing = state.tile_cnt.load(std::memory_order_acquire);
-  if (existing != nullptr) {
-    return existing;
-  }
-  std::lock_guard<std::mutex> lock(state.init_mu);
-  existing = state.tile_cnt.load(std::memory_order_relaxed);
-  if (existing != nullptr) {
-    return existing;
-  }
-
-  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-  const bool swapped = (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
-
-  uint32_t* ptr = nullptr;
-  cudaStream_t init_stream = nullptr;
-  const size_t bytes = static_cast<size_t>(kMaxStreamTiles) * sizeof(uint32_t);
-  cudaError_t err = cudaMalloc(reinterpret_cast<void**>(&ptr), bytes);
-  if (err == cudaSuccess) {
-    err = cudaStreamCreateWithFlags(&init_stream, cudaStreamNonBlocking);
-  }
-  if (err == cudaSuccess) {
-    err = cudaMemsetAsync(ptr, 0, bytes, init_stream);
-  }
-  if (err == cudaSuccess) {
-    err = cudaStreamSynchronize(init_stream);
-  }
-  if (init_stream != nullptr) {
-    cudaStreamDestroy(init_stream);
-  }
-  if (err != cudaSuccess) {
-    if (ptr != nullptr) {
-      cudaFree(ptr);
-      ptr = nullptr;
-    }
-    (void)cudaGetLastError();
-  } else {
-    state.tile_cnt.store(ptr, std::memory_order_release);
-  }
-
-  if (swapped) {
-    cudaThreadExchangeStreamCaptureMode(&mode);
-  }
-  return ptr;
 }
 
 template <typename KernelFn>
@@ -1592,12 +1546,14 @@ extern "C" int32_t evoserve_launch(evoserve_block_linear_call* call, void* raw_s
           call->s_pitch, call->out_pitch, static_cast<int64_t>(1));
       return (err == cudaSuccess) ? 0 : fail(call, cudaGetErrorString(err));
     }
-    if (call->part_ptr == nullptr || n_tiles > kMaxStreamTiles) {
-      return fail(call, "block_linear_sm100: op=3 split-K requires valid part_ptr and n_tiles<=1024");
+    if (call->part_ptr == nullptr || call->tile_cnt_ptr == nullptr || n_tiles > kMaxStreamTiles) {
+      return fail(call,
+                  "block_linear_sm100: op=3 split-K requires part_ptr, tile_cnt_ptr and n_tiles<=1024");
     }
-    uint32_t* tile_cnt = ensure_tile_cnt(state);
-    if (tile_cnt == nullptr) {
-      return fail(call, "block_linear_sm100: failed to allocate 4 KiB split-K tile_cnt buffer");
+    uint32_t* tile_cnt = call->tile_cnt_ptr;
+    if (cudaMemsetAsync(tile_cnt, 0, static_cast<size_t>(n_tiles) * sizeof(uint32_t), stream) !=
+        cudaSuccess) {
+      return fail(call, "block_linear_sm100: cannot zero the split-K tile counters");
     }
     const cudaError_t err = launch_pdl(
         mxfp8_stream_linear_sm100<2, 4, true>,

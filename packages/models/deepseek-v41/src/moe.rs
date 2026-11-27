@@ -31,7 +31,7 @@ use crate::kernels::{
     SharedUpSwigluQuantArgs, SwigluQuant, SwigluQuantArgs, router_is_overlapped,
     router_route_align_is_overlapped, shared_down_is_overlapped, shared_is_overlapped,
     supports_sm100_moe,
-    ROUTER_PARTIALS, start_router, start_shared_down, start_shared_expert,
+    ROUTER_PARTIALS, router_scratch, start_router, start_shared_down, start_shared_expert,
 };
 use crate::linear::BlockScaled;
 
@@ -459,6 +459,7 @@ impl Experts {
                     // Synchronous PDL `gate + route + align` on the main stream (uses main-stream
                     // 2D-TMA `tcgen05` W128xX32 split-K `gate` when `tokens > 64`).
                     let mut logits = Tensor::temporary(&[tokens, experts], DType::F32);
+                    let (mut partials, mut counters) = router_scratch();
                     call::<RouterOverlap>(RouterOverlapArgs {
                         x,
                         weight: &self.gate,
@@ -466,6 +467,8 @@ impl Experts {
                         logits: &mut logits,
                         routes,
                         aligned,
+                        partials: &mut partials,
+                        counters: &mut counters,
                         first: self.held.start,
                         held,
                         scale: self.scale,
@@ -520,6 +523,7 @@ impl Experts {
             // Fallback when the router runs started beside the forward while the forward runs
             // TMEM `SharedUpSwigluQuant` concurrently.
             let mut logits = Tensor::temporary(&[tokens, experts], DType::F32);
+            let (mut partials, mut counters) = router_scratch();
             let router = start_router(RouterOverlapArgs {
                 x,
                 weight: &self.gate,
@@ -527,6 +531,8 @@ impl Experts {
                 logits: &mut logits,
                 routes: &mut routes,
                 aligned: &mut aligned,
+                partials: &mut partials,
+                counters: &mut counters,
                 first: self.held.start,
                 held,
                 scale: self.scale,
@@ -554,8 +560,10 @@ impl Experts {
             // active): run main-stream PDL 2D-TMA `tcgen05` (`W128xX32`) split-K `gate`
             // (`phase = 4`, zero TMEM beside the forward) directly into L2-resident partials,
             // then start the non-TMEM 1-launch `route_align_sk` (`phase = 5`) beside TMEM
-            // `SharedUpSwigluQuant` on the forward's stream.
+            // `SharedUpSwigluQuant` on the forward's stream. The gate and the reduce read the same
+            // split-K scratch.
             let mut logits = Tensor::temporary(&[tokens, experts], DType::F32);
+            let (mut partials, mut counters) = router_scratch();
             let split_gate = x.dtype() == DType::Bf16
                 && self.gate.dtype() == DType::Bf16
                 && hidden.is_multiple_of(64)
@@ -568,6 +576,8 @@ impl Experts {
                     logits: &mut logits,
                     routes: &mut routes,
                     aligned: &mut aligned,
+                    partials: &mut partials,
+                    counters: &mut counters,
                     first: self.held.start,
                     held,
                     scale: self.scale,
@@ -583,6 +593,8 @@ impl Experts {
                 logits: &mut logits,
                 routes: &mut routes,
                 aligned: &mut aligned,
+                partials: &mut partials,
+                counters: &mut counters,
                 first: self.held.start,
                 held,
                 scale: self.scale,

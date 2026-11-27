@@ -261,6 +261,8 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
                     Some(p) => Arg::Write(p),
                     None => Arg::from(0i64),
                 },
+                // No stream split-K (op 3): no tile counters.
+                Arg::from(0i64),
                 Arg::from(rows),
                 Arg::from(columns),
                 Arg::from(depth),
@@ -524,6 +526,8 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
                 Some(p) => Arg::Write(p),
                 None => Arg::from(0i64),
             },
+            // No stream split-K (op 3): no tile counters.
+            Arg::from(0i64),
             Arg::from(rows),
             Arg::from(columns),
             Arg::from(depth),
