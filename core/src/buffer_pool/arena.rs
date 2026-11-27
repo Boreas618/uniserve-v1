@@ -215,6 +215,10 @@ use crate::storage::{GroupId, Medium, OwnerId};
 
 use super::{BlockId, ClientId, QueueId};
 
+mod extents;
+
+pub use extents::Extents;
+
 verus! {
 
 // ---------------------------------------------------------------------------------------------
@@ -350,7 +354,7 @@ pub struct Arena {
     /// The queue pair whose allocator answers for the arena.
     owner: QueueId,
     /// Every range a live page, a retired page or a move's destination holds, by offset.
-    held: Vec<Held>,
+    held: Extents,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -561,31 +565,6 @@ fn fits(s: &Vec<Held>, offset: u64, bytes: u64) -> (ok: bool)
     left && right
 }
 
-/// The index of the range that starts at `offset`, if one does.
-fn find(s: &Vec<Held>, offset: u64) -> (res: Option<usize>)
-    requires
-        ordered(s@),
-    ensures
-        match res {
-            Some(i) => i < s@.len() && s@[i as int].offset == offset,
-            None => forall|k: int| 0 <= k < s@.len() ==> (#[trigger] s@[k]).offset != offset,
-        },
-{
-    let idx = lower(s, offset);
-    if idx < s.len() && s[idx].offset == offset {
-        Some(idx)
-    } else {
-        proof {
-            assert forall|k: int| 0 <= k < s@.len() implies (#[trigger] s@[k]).offset != offset by {
-                if k > idx as int {
-                    lemma_ordered_before(s@, idx as int, k);
-                }
-            };
-        }
-        None
-    }
-}
-
 proof fn lemma_contains_insert(s: Seq<Held>, idx: int, e: Held, x: Held)
     requires
         0 <= idx <= s.len(),
@@ -669,111 +648,6 @@ fn insert(s: &mut Vec<Held>, e: Held)
             lemma_contains_insert(pre, idx as int, e, x);
         };
     }
-}
-
-/// Merges two ordered sequences whose ranges are pairwise apart into one ordered sequence of
-/// their ranges.
-fn merge(a: &Vec<Held>, b: &Vec<Held>) -> (m: Vec<Held>)
-    requires
-        ordered(a@),
-        ordered(b@),
-        apart_all(a@, b@),
-    ensures
-        ordered(m@),
-        forall|x: Held| m@.contains(x) <==> (a@.contains(x) || b@.contains(x)),
-{
-    let mut m: Vec<Held> = Vec::new();
-    let mut i: usize = 0;
-    let mut j: usize = 0;
-    while i < a.len() || j < b.len()
-        invariant
-            i <= a@.len(),
-            j <= b@.len(),
-            ordered(a@),
-            ordered(b@),
-            apart_all(a@, b@),
-            ordered(m@),
-            forall|x: Held|
-                m@.contains(x) <==> (a@.subrange(0, i as int).contains(x) || b@.subrange(0, j as int).contains(x)),
-            forall|k: int| 0 <= k < m@.len() ==> {
-                &&& (i < a@.len() ==> held_end(#[trigger] m@[k]) <= a@[i as int].offset as int)
-                &&& (j < b@.len() ==> held_end(m@[k]) <= b@[j as int].offset as int)
-            },
-        decreases a@.len() + b@.len() - i - j,
-    {
-        let take_a = j >= b.len() || (i < a.len() && a[i].offset < b[j].offset);
-        let ghost pre_m = m@;
-        let e = if take_a { a[i] } else { b[j] };
-        proof {
-            // `e` ends before the next candidate of both sequences.
-            if take_a {
-                assert(a@[i as int].bytes > 0);
-                if i + 1 < a@.len() {
-                    lemma_ordered_before(a@, i as int, i as int + 1);
-                }
-                if j < b@.len() {
-                    assert(apart(a@[i as int], b@[j as int].offset as int, b@[j as int].bytes as int));
-                    assert(b@[j as int].bytes > 0);
-                }
-            } else {
-                assert(b@[j as int].bytes > 0);
-                if j + 1 < b@.len() {
-                    lemma_ordered_before(b@, j as int, j as int + 1);
-                }
-                if i < a@.len() {
-                    assert(apart(a@[i as int], b@[j as int].offset as int, b@[j as int].bytes as int));
-                    assert(a@[i as int].bytes > 0);
-                }
-            }
-        }
-        m.push(e);
-        if take_a {
-            proof {
-                assert(a@.subrange(0, i as int + 1) =~= a@.subrange(0, i as int).push(a@[i as int]));
-                assert forall|x: Held| m@.contains(x) <==> (a@.subrange(0, i as int + 1).contains(x) || b@.subrange(0, j as int).contains(x)) by {
-                    vstd::seq_lib::lemma_seq_contains_after_push(pre_m, e, x);
-                    vstd::seq_lib::lemma_seq_contains_after_push(a@.subrange(0, i as int), a@[i as int], x);
-                };
-                assert forall|k: int| 0 <= k < m@.len() implies {
-                    &&& (i + 1 < a@.len() ==> held_end(#[trigger] m@[k]) <= a@[i as int + 1].offset as int)
-                    &&& (j < b@.len() ==> held_end(m@[k]) <= b@[j as int].offset as int)
-                } by {
-                    if k < pre_m.len() {
-                        assert(m@[k] == pre_m[k]);
-                        if i + 1 < a@.len() {
-                            lemma_ordered_before(a@, i as int, i as int + 1);
-                        }
-                    }
-                };
-            }
-            i = i + 1;
-        } else {
-            proof {
-                assert(b@.subrange(0, j as int + 1) =~= b@.subrange(0, j as int).push(b@[j as int]));
-                assert forall|x: Held| m@.contains(x) <==> (a@.subrange(0, i as int).contains(x) || b@.subrange(0, j as int + 1).contains(x)) by {
-                    vstd::seq_lib::lemma_seq_contains_after_push(pre_m, e, x);
-                    vstd::seq_lib::lemma_seq_contains_after_push(b@.subrange(0, j as int), b@[j as int], x);
-                };
-                assert forall|k: int| 0 <= k < m@.len() implies {
-                    &&& (i < a@.len() ==> held_end(#[trigger] m@[k]) <= a@[i as int].offset as int)
-                    &&& (j + 1 < b@.len() ==> held_end(m@[k]) <= b@[j as int + 1].offset as int)
-                } by {
-                    if k < pre_m.len() {
-                        assert(m@[k] == pre_m[k]);
-                        if j + 1 < b@.len() {
-                            lemma_ordered_before(b@, j as int, j as int + 1);
-                        }
-                    }
-                };
-            }
-            j = j + 1;
-        }
-    }
-    proof {
-        assert(a@.subrange(0, i as int) =~= a@);
-        assert(b@.subrange(0, j as int) =~= b@);
-    }
-    m
 }
 
 /// Whether `h` is retired under one of the retirements `due`.
@@ -949,121 +823,6 @@ proof fn lemma_ordered_distinct(s: Seq<Held>, i: int, j: int)
     } else {
         lemma_ordered_before(s, j, i);
     }
-}
-
-/// Gives the range at `k` the hold `hold`, at its place.
-fn set_hold(s: &mut Vec<Held>, k: usize, hold: Hold)
-    requires
-        ordered(old(s)@),
-        k < old(s)@.len(),
-    ensures
-        final(s)@ == old(s)@.update(
-            k as int,
-            Held { offset: old(s)@[k as int].offset, bytes: old(s)@[k as int].bytes, align: old(s)@[k as int].align, hold },
-        ),
-        ordered(final(s)@),
-        forall|bytes: u64| bounded(old(s)@, bytes) ==> bounded(final(s)@, bytes),
-        forall|x: Held| #[trigger] final(s)@.contains(x) <==> ((old(s)@.contains(x) && x != old(s)@[k as int]) || x == final(s)@[k as int]),
-{
-    let e = s[k];
-    let ghost pre = s@;
-    s.set(k, Held { offset: e.offset, bytes: e.bytes, align: e.align, hold });
-    proof {
-        let t = s@;
-        assert forall|i: int, j: int| #![trigger t[i], t[j]] 0 <= i < j < t.len() implies held_end(t[i]) <= t[j].offset as int by {
-            lemma_ordered_before(pre, i, j);
-        };
-        assert forall|bytes: u64| bounded(pre, bytes) implies bounded(t, bytes) by {
-            assert forall|i: int| 0 <= i < t.len() implies within(#[trigger] t[i], bytes) by {
-                assert(within(pre[i], bytes));
-            };
-        };
-        assert forall|x: Held| #[trigger] t.contains(x) <==> ((pre.contains(x) && x != pre[k as int]) || x == t[k as int]) by {
-            if t.contains(x) {
-                let i = choose|i: int| 0 <= i < t.len() && t[i] == x;
-                if i != k as int {
-                    assert(pre[i] == x);
-                    lemma_ordered_distinct(pre, i, k as int);
-                }
-            }
-            if pre.contains(x) && x != pre[k as int] {
-                let i = choose|i: int| 0 <= i < pre.len() && pre[i] == x;
-                assert(t[i] == x);
-            }
-            if x == t[k as int] {
-                assert(t.contains(t[k as int]));
-            }
-        };
-    }
-}
-
-/// Takes the range at `k` out; its bytes are free in what is left.
-fn remove_at(s: &mut Vec<Held>, k: usize) -> (gone: Held)
-    requires
-        ordered(old(s)@),
-        k < old(s)@.len(),
-    ensures
-        gone == old(s)@[k as int],
-        ordered(final(s)@),
-        forall|bytes: u64| bounded(old(s)@, bytes) ==> bounded(final(s)@, bytes),
-        forall|x: Held| #[trigger] final(s)@.contains(x) <==> (old(s)@.contains(x) && x != gone),
-        free_in(final(s)@, gone.offset as int, gone.bytes as int),
-{
-    let ghost pre = s@;
-    let gone = s.remove(k);
-    proof {
-        let t = s@;
-        pre.remove_ensures(k as int);
-        assert(t == pre.remove(k as int));
-        assert forall|i: int| 0 <= i < t.len() implies (#[trigger] t[i]).bytes > 0 by {
-            if i < k as int {
-                assert(t[i] == pre[i]);
-            } else {
-                assert(t[i] == pre[i + 1]);
-            }
-        };
-        assert forall|i: int, j: int| #![trigger t[i], t[j]] 0 <= i < j < t.len() implies held_end(t[i]) <= t[j].offset as int by {
-            let pi = if i < k as int { i } else { i + 1 };
-            let pj = if j < k as int { j } else { j + 1 };
-            assert(t[i] == pre[pi] && t[j] == pre[pj]);
-            lemma_ordered_before(pre, pi, pj);
-        };
-        assert forall|bytes: u64| bounded(pre, bytes) implies bounded(t, bytes) by {
-            assert forall|i: int| 0 <= i < t.len() implies within(#[trigger] t[i], bytes) by {
-                if i < k as int {
-                    assert(t[i] == pre[i]);
-                } else {
-                    assert(t[i] == pre[i + 1]);
-                }
-            };
-        };
-        assert forall|x: Held| #[trigger] t.contains(x) <==> (pre.contains(x) && x != gone) by {
-            if t.contains(x) {
-                let i = choose|i: int| 0 <= i < t.len() && t[i] == x;
-                let pi = if i < k as int { i } else { i + 1 };
-                assert(pre[pi] == x);
-                lemma_ordered_distinct(pre, pi, k as int);
-            }
-            if pre.contains(x) && x != gone {
-                let i = choose|i: int| 0 <= i < pre.len() && pre[i] == x;
-                if i < k as int {
-                    assert(t[i] == x);
-                } else {
-                    assert(i != k as int);
-                    assert(t[i - 1] == x);
-                }
-            }
-        };
-        assert forall|y: Held| t.contains(y) implies pre.contains(y) && y.offset != gone.offset by {
-            let i = choose|i: int| 0 <= i < t.len() && t[i] == y;
-            let pi = if i < k as int { i } else { i + 1 };
-            assert(pre[pi] == y);
-            lemma_ordered_distinct(pre, pi, k as int);
-        };
-        assert(pre.contains(gone));
-        lemma_free_without(pre, t, gone);
-    }
-    gone
 }
 
 /// Appends `src` to `dst`.
@@ -1663,11 +1422,11 @@ impl Arena {
     }
 
     /// Every held range, in order of offset.
-    pub fn held(&self) -> (held: &[Held])
+    pub fn held(&self) -> (held: Vec<Held>)
         ensures
-            held@ == self.view().held,
+            ordered(self.view().held) ==> held@ == self.view().held,
     {
-        self.held.as_slice()
+        self.held.to_vec()
     }
 }
 
@@ -2444,33 +2203,6 @@ proof fn lemma_arena_unique(v: ArenasView, a: int, b: int, index: u32)
     }
 }
 
-/// The byte after the last range of an ordered sequence: no range reaches past it, and the last
-/// range ends at it unless the sequence is empty.
-fn reach(s: &Vec<Held>) -> (end: u64)
-    requires
-        ordered(s@),
-        forall|i: int| 0 <= i < s@.len() ==> held_end(#[trigger] s@[i]) <= u64::MAX as int,
-    ensures
-        within_end(s@, end),
-        s@.len() == 0 ==> end == 0,
-        s@.len() > 0 ==> end as int == held_end(s@[s@.len() - 1]),
-{
-    if s.len() == 0 {
-        return 0;
-    }
-    let last = s[s.len() - 1];
-    proof {
-        let n = s@.len() as int;
-        assert forall|i: int| 0 <= i < n implies held_end(#[trigger] s@[i]) <= held_end(s@[n - 1]) by {
-            if i < n - 1 {
-                lemma_ordered_before(s@, i, n - 1);
-            }
-        };
-        assert(held_end(last) <= u64::MAX as int);
-    }
-    last.offset + last.bytes
-}
-
 fn position(arenas: &Vec<Arena>, index: u32) -> (res: Option<usize>)
     ensures
         match res {
@@ -2870,7 +2602,7 @@ impl Arenas {
             if position(&out, index).is_some() {
                 return None;
             }
-            out.push(Arena { index, medium, bytes, owner, held: Vec::new() });
+            out.push(Arena { index, medium, bytes, owner, held: Extents::new() });
             i = i + 1;
         }
         let m = Arenas {
@@ -2953,7 +2685,7 @@ impl Arenas {
                 0 <= a <= self.arenas@.len(),
             decreases self.arenas@.len() - a,
         {
-            if self.arenas[a].held.len() > 0 {
+            if !self.arenas[a].held.is_empty() {
                 return false;
             }
             a = a + 1;
@@ -2986,7 +2718,7 @@ impl Arenas {
                         assert(within(h[i], v.arenas[p as int].bytes));
                     };
                 }
-                Some(reach(&self.arenas[p].held))
+                Some(self.arenas[p].held.end())
             },
             None => None,
         }
@@ -3003,12 +2735,10 @@ impl Arenas {
         };
         proof {
             assert(self.arenas@[p as int].view() == self.view().arenas[p as int]);
+            assert(arena_wf(self.view().arenas[p as int].held, self.view().arenas[p as int].bytes));
         }
-        match find(&self.arenas[p].held, page.offset) {
-            Some(k) => {
-                let h = self.arenas[p].held[k];
-                h.bytes == page.bytes && hold_is_live(h.hold, block)
-            },
+        match self.arenas[p].held.find(page.offset) {
+            Some(h) => h.bytes == page.bytes && hold_is_live(h.hold, block),
             None => false,
         }
     }
@@ -3131,13 +2861,14 @@ impl Arenas {
         while a < self.arenas.len()
             decreases self.arenas@.len() - a,
         {
+            let held = self.arenas[a].held.to_vec();
             let mut k: usize = 0;
-            while k < self.arenas[a].held.len()
+            while k < held.len()
                 invariant
                     a < self.arenas@.len(),
-                decreases self.arenas@[a as int].held@.len() - k,
+                decreases held@.len() - k,
             {
-                pages.push(page_of_exec(self.arenas[a].index, self.arenas[a].held[k]));
+                pages.push(page_of_exec(self.arenas[a].index, held[k]));
                 k = k + 1;
             }
             a = a + 1;
@@ -6693,13 +6424,19 @@ impl Arenas {
             let mut ok = false;
             let ghost cur = self.view();
             if let Some(a) = position(&self.arenas, p.arena) {
-                if let Some(k) = find(&self.arenas[a].held, p.offset) {
-                    let e = self.arenas[a].held[k];
+                proof {
+                    // Releasing changes holds alone: the ranges keep their places, and I1.
+                    assert(self.arenas@[a as int].view() == cur.arenas[a as int]);
+                    lemma_same_places(pre.arenas[a as int].held, cur.arenas[a as int].held, pre.arenas[a as int].bytes);
+                }
+                let found = self.arenas[a].held.find(p.offset);
+                let ghost k = extents::place(cur.arenas[a as int].held, p.offset);
+                if let Some(e) = found {
                     if e.bytes == p.bytes && hold_is_live(e.hold, block) {
                         proof {
-                            assert(cur.arenas[a as int].held[k as int] == e);
+                            assert(cur.arenas[a as int].held[k] == e);
                             // A live range is still the one the arena held before the step.
-                            assert(cur.arenas[a as int].held[k as int] == pre.arenas[a as int].held[k as int]);
+                            assert(cur.arenas[a as int].held[k] == pre.arenas[a as int].held[k]);
                             assert(p == page_of(pre.arenas[a as int].index, e));
                         }
                         match self.flight_from(p) {
@@ -6711,7 +6448,7 @@ impl Arenas {
                                         // The move's block is the block whose live page `p` is.
                                         assert(spec_flights_wf(pre));
                                         assert(holds(pre, fl.from, Hold::Live(fl.block)));
-                                        lemma_holds_at(pre, fl.from, Hold::Live(fl.block), a as int, k as int);
+                                        lemma_holds_at(pre, fl.from, Hold::Live(fl.block), a as int, k);
                                         assert(pages@[i as int] == p);
                                     }
                                     self.flights[j].released = Some(copy_stamps(&after));
@@ -6722,8 +6459,7 @@ impl Arenas {
                                 }
                             },
                             None => {
-                                let r = Held { offset: e.offset, bytes: e.bytes, align: e.align, hold: Hold::Retired { retirement: rid } };
-                                self.arenas[a].held.set(k, r);
+                                self.arenas[a].held.set_hold(p.offset, Ghost(k), Hold::Retired { retirement: rid });
                                 ok = true;
                                 proof {
                                     assert(pages@[i as int] == p);
@@ -6735,7 +6471,7 @@ impl Arenas {
                                         assert(moving_from(cur, p));
                                     }
                                     assert(!moving_from(pre, p));
-                                    lemma_released_set(pre, cur, self.view(), block, pages@, after@, rid, a as int, k as int);
+                                    lemma_released_set(pre, cur, self.view(), block, pages@, after@, rid, a as int, k);
                                 }
                             },
                         }
@@ -6852,12 +6588,11 @@ impl Arenas {
                 assert(arena_wf(pre.arenas[a as int].held, pre.arenas[a as int].bytes));
             }
             let index = self.arenas[a].index;
-            let t = compact(&self.arenas[a].held, due, index, &mut freed);
-            let ghost kept = t@;
+            self.arenas[a].held.compact(due, index, &mut freed);
+            let ghost kept = self.arenas@[a as int].held@;
             proof {
                 lemma_bounded_cover(kept, pre.arenas[a as int].held, pre.arenas[a as int].held, pre.arenas[a as int].bytes);
             }
-            self.arenas[a].held = t;
             proof {
                 let next = self.view();
                 assert(next.arenas[a as int].held == kept);
@@ -7106,16 +6841,16 @@ impl Arenas {
     }
 
     /// The position of the range the arenas hold at the page `p` as `hold`.
-    fn locate(&self, p: Page, Ghost(hold): Ghost<Hold>) -> (res: (usize, usize))
+    fn locate(&self, p: Page, Ghost(hold): Ghost<Hold>) -> (a: usize)
         requires
             spec_arenas_wf(self.view()),
             holds(self.view(), p, hold),
         ensures
-            at_arena(self.view(), res.0 as int, p.arena),
-            res.1 < self.view().arenas[res.0 as int].held.len(),
-            self.view().arenas[res.0 as int].held[res.1 as int].offset == p.offset,
-            self.view().arenas[res.0 as int].held[res.1 as int].bytes == p.bytes,
-            self.view().arenas[res.0 as int].held[res.1 as int].hold == hold,
+            at_arena(self.view(), a as int, p.arena),
+            0 <= extents::place(self.view().arenas[a as int].held, p.offset) < self.view().arenas[a as int].held.len(),
+            self.view().arenas[a as int].held[extents::place(self.view().arenas[a as int].held, p.offset)].offset == p.offset,
+            self.view().arenas[a as int].held[extents::place(self.view().arenas[a as int].held, p.offset)].bytes == p.bytes,
+            self.view().arenas[a as int].held[extents::place(self.view().arenas[a as int].held, p.offset)].hold == hold,
     {
         let ghost v = self.view();
         let ghost w = choose|a: int, k: int|
@@ -7129,7 +6864,7 @@ impl Arenas {
                     assert(self.arenas@[w.0].view() == v.arenas[w.0]);
                     assert(false);
                 }
-                return (0, 0);
+                return 0;
             },
         };
         proof {
@@ -7137,51 +6872,41 @@ impl Arenas {
             lemma_arena_unique(v, w.0, a as int, p.arena);
             assert(arena_wf(v.arenas[a as int].held, v.arenas[a as int].bytes));
         }
-        let k = match find(&self.arenas[a].held, p.offset) {
-            Some(k) => k,
-            None => {
-                proof {
-                    assert(v.arenas[w.0].held[w.1].offset == p.offset);
-                    assert(false);
-                }
-                return (0, 0);
-            },
-        };
         proof {
-            lemma_ordered_unique(v.arenas[a as int].held, k as int, w.1);
+            extents::lemma_place(v.arenas[a as int].held, w.1);
         }
-        (a, k)
+        a
     }
 
     /// The places of a move's source, and of its destination when in an arena (else the
     /// source's again), which the invariant holds for a move in flight.
-    fn end_places(&self, fl: &Flight) -> (res: (usize, usize, usize, usize))
+    fn end_places(&self, fl: &Flight) -> (res: (usize, usize))
         requires
             spec_arenas_wf(self.view()),
             holds(self.view(), fl.from, Hold::Live(fl.block)),
             is_page(fl.to) ==> holds(self.view(), page_in(fl.to), Hold::Moving { move_id: fl.id }),
         ensures
             at_arena(self.view(), res.0 as int, fl.from.arena),
-            res.1 < self.view().arenas[res.0 as int].held.len(),
-            self.view().arenas[res.0 as int].held[res.1 as int].offset == fl.from.offset,
-            self.view().arenas[res.0 as int].held[res.1 as int].bytes == fl.from.bytes,
-            self.view().arenas[res.0 as int].held[res.1 as int].hold == Hold::Live(fl.block),
+            0 <= extents::place(self.view().arenas[res.0 as int].held, fl.from.offset) < self.view().arenas[res.0 as int].held.len(),
+            self.view().arenas[res.0 as int].held[extents::place(self.view().arenas[res.0 as int].held, fl.from.offset)].offset == fl.from.offset,
+            self.view().arenas[res.0 as int].held[extents::place(self.view().arenas[res.0 as int].held, fl.from.offset)].bytes == fl.from.bytes,
+            self.view().arenas[res.0 as int].held[extents::place(self.view().arenas[res.0 as int].held, fl.from.offset)].hold == Hold::Live(fl.block),
             is_page(fl.to) ==> {
-                &&& at_arena(self.view(), res.2 as int, page_in(fl.to).arena)
-                &&& res.3 < self.view().arenas[res.2 as int].held.len()
-                &&& self.view().arenas[res.2 as int].held[res.3 as int].offset == page_in(fl.to).offset
-                &&& self.view().arenas[res.2 as int].held[res.3 as int].bytes == page_in(fl.to).bytes
-                &&& self.view().arenas[res.2 as int].held[res.3 as int].hold == Hold::Moving { move_id: fl.id }
+                &&& at_arena(self.view(), res.1 as int, page_in(fl.to).arena)
+                &&& 0 <= extents::place(self.view().arenas[res.1 as int].held, page_in(fl.to).offset) < self.view().arenas[res.1 as int].held.len()
+                &&& self.view().arenas[res.1 as int].held[extents::place(self.view().arenas[res.1 as int].held, page_in(fl.to).offset)].offset == page_in(fl.to).offset
+                &&& self.view().arenas[res.1 as int].held[extents::place(self.view().arenas[res.1 as int].held, page_in(fl.to).offset)].bytes == page_in(fl.to).bytes
+                &&& self.view().arenas[res.1 as int].held[extents::place(self.view().arenas[res.1 as int].held, page_in(fl.to).offset)].hold == Hold::Moving { move_id: fl.id }
             },
-            !is_page(fl.to) ==> res.2 == res.0 && res.3 == res.1,
+            !is_page(fl.to) ==> res.1 == res.0,
     {
-        let (sa, sk) = self.locate(fl.from, Ghost(Hold::Live(fl.block)));
+        let sa = self.locate(fl.from, Ghost(Hold::Live(fl.block)));
         match fl.to {
             Location::Page(q) => {
-                let (da, dk) = self.locate(q, Ghost(Hold::Moving { move_id: fl.id }));
-                (sa, sk, da, dk)
+                let da = self.locate(q, Ghost(Hold::Moving { move_id: fl.id }));
+                (sa, da)
             },
-            Location::Tier(_) => (sa, sk, sa, sk),
+            Location::Tier(_) => (sa, sa),
         }
     }
 
@@ -7230,14 +6955,19 @@ impl Arenas {
                 Location::Tier(_) => {},
             }
         }
-        let (sa, sk, da, dk) = self.end_places(&fl);
-        let ghost src = self.arenas@[sa as int].held@[sk as int];
-        let ghost dst = self.arenas@[da as int].held@[dk as int];
+        let (sa, da) = self.end_places(&fl);
+        let ghost sk = extents::place(v0.arenas[sa as int].held, fl.from.offset);
+        let ghost dk = match fl.to {
+            Location::Page(q) => extents::place(v0.arenas[da as int].held, q.offset),
+            Location::Tier(_) => sk,
+        };
+        let ghost src = self.arenas@[sa as int].held@[sk];
+        let ghost dst = self.arenas@[da as int].held@[dk];
         proof {
-            assert(pre.arenas[sa as int].held[sk as int] == src);
+            assert(pre.arenas[sa as int].held[sk] == src);
             assert(pre.arenas[sa as int].held.contains(src));
             if is_page(fl.to) {
-                assert(pre.arenas[da as int].held[dk as int] == dst);
+                assert(pre.arenas[da as int].held[dk] == dst);
                 assert(pre.arenas[da as int].held.contains(dst));
             }
         }
@@ -7247,7 +6977,10 @@ impl Arenas {
                 append_stamps(&mut readers, rs);
             }
             self.retirements.push(Retirement { id: fl.id, readers });
-            set_hold(&mut self.arenas[sa].held, sk, Hold::Retired { retirement: fl.id });
+            proof {
+                assert(arena_wf(v0.arenas[sa as int].held, v0.arenas[sa as int].bytes));
+            }
+            self.arenas[sa].held.set_hold(fl.from.offset, Ghost(sk), Hold::Retired { retirement: fl.id });
         }
         let ghost v1 = self.view();
         let mut pages: Vec<Page> = Vec::new();
@@ -7255,16 +6988,16 @@ impl Arenas {
             Location::Page(q) => {
                 proof {
                     // The destination is not the source: their holds differ.
-                    assert(v1.arenas[da as int].held[dk as int] == dst);
+                    assert(v1.arenas[da as int].held[dk] == dst);
                     assert(v1.arenas[da as int].held.contains(dst));
                 }
                 if !fin.ok {
-                    remove_at(&mut self.arenas[da].held, dk);
+                    self.arenas[da].held.remove(q.offset, Ghost(dk));
                     pages.push(q);
                 } else if fl.released.is_none() {
-                    set_hold(&mut self.arenas[da].held, dk, Hold::Live(fl.block));
+                    self.arenas[da].held.set_hold(q.offset, Ghost(dk), Hold::Live(fl.block));
                 } else {
-                    set_hold(&mut self.arenas[da].held, dk, Hold::Retired { retirement: fl.id });
+                    self.arenas[da].held.set_hold(q.offset, Ghost(dk), Hold::Retired { retirement: fl.id });
                 }
             },
             Location::Tier(_) => {},
@@ -7330,11 +7063,12 @@ impl Arenas {
             assert(self.arenas@[a as int].view() == v.arenas[a as int]);
             assert(arena_wf(v.arenas[a as int].held, v.arenas[a as int].bytes));
         }
-        let k = match find(&self.arenas[a].held, page.offset) {
-            Some(k) => k,
+        let found = self.arenas[a].held.find(page.offset);
+        let ghost k = extents::place(v.arenas[a as int].held, page.offset);
+        let e = match found {
+            Some(e) => e,
             None => return None,
         };
-        let e = self.arenas[a].held[k];
         if e.bytes != page.bytes {
             return None;
         }
@@ -7351,7 +7085,7 @@ impl Arenas {
             return None;
         }
         proof {
-            assert(v.arenas[a as int].held[k as int] == e);
+            assert(v.arenas[a as int].held[k] == e);
             assert(at_arena(v, a as int, page.arena));
             assert(holds(v, page, Hold::Live(block)));
             assert(within(e, v.arenas[a as int].bytes));
@@ -7371,7 +7105,7 @@ impl Arenas {
                 if q.bytes != page.bytes || q.bytes > bytes || q.offset > bytes - q.bytes || q.offset % e.align != 0 {
                     return None;
                 }
-                if !fits(&self.arenas[qa].held, q.offset, q.bytes) {
+                if !self.arenas[qa].held.fits(q.offset, q.bytes) {
                     return None;
                 }
                 Some((block, e.align, qa))
@@ -7446,8 +7180,7 @@ impl Arenas {
                     let fid = self.next_id;
                     match to {
                         Location::Page(q) => {
-                            insert(
-                                &mut self.arenas[qa].held,
+                            self.arenas[qa].held.insert(
                                 Held { offset: q.offset, bytes: q.bytes, align, hold: Hold::Moving { move_id: fid } },
                             );
                         },
@@ -7542,7 +7275,7 @@ impl Arenas {
         if d.bytes == 0 || d.align == 0 || d.bytes > bytes || o > bytes - d.bytes || o % d.align != 0 {
             return None;
         }
-        if !fits(&self.arenas[p].held, o, d.bytes) || !fits(&temp[p], o, d.bytes) || !fits(&undone[p], o, d.bytes) {
+        if !self.arenas[p].held.fits(o, d.bytes) || !fits(&temp[p], o, d.bytes) || !fits(&undone[p], o, d.bytes) {
             return None;
         }
         if !run_apart(run, p, o, d.bytes) {
@@ -7853,15 +7586,24 @@ impl Arenas {
                 assert(cur.arenas[p as int] == pre.arenas[p as int]);
                 assert(arena_wf(pre.arenas[p as int].held, pre.arenas[p as int].bytes));
             }
-            let m = merge(&self.arenas[p].held, &temp[p]);
-            let ghost mv = m@;
+            let ghost h0 = self.arenas@[p as int].held@;
             proof {
+                assert(self.arenas@[p as int].view() == cur.arenas[p as int]);
+                assert(h0 == pre.arenas[p as int].held);
+            }
+            let ghost tp = temp@[p as int]@;
+            self.arenas[p].held.merge(&temp[p]);
+            let ghost mv = self.arenas@[p as int].held@;
+            proof {
+                assert(tp == temp@[p as int]@);
+                assert forall|x: Held| #[trigger] mv.contains(x) <==> (h0.contains(x) || temp@[p as int]@.contains(x)) by {};
                 lemma_bounded_cover(mv, pre.arenas[p as int].held, temp@[p as int]@, pre.arenas[p as int].bytes);
             }
-            self.arenas[p].held = m;
             proof {
                 let next = self.view();
                 assert(next.arenas[p as int].held == mv);
+                assert forall|x: Held| #[trigger] next.arenas[p as int].held.contains(x) <==> (pre.arenas[p as int].held.contains(x)
+                    || temp@[p as int]@.contains(x)) by {};
                 assert forall|b: int| 0 <= b < pre.arenas.len() && b != p implies #[trigger] next.arenas[b] == cur.arenas[b] by {};
             }
             p = p + 1;
@@ -8007,7 +7749,7 @@ impl Arenas {
                     assert(within(h[i], pre.arenas[p as int].bytes));
                 };
             }
-            let end = reach(&self.arenas[p].held);
+            let end = self.arenas[p].held.end();
             if end <= bytes {
                 self.arenas[p].bytes = bytes;
             }
@@ -8088,6 +7830,7 @@ impl Arenas {
             invariant
                 0 <= a <= self.arenas@.len(),
                 v == self.view(),
+                spec_arenas_wf(v),
                 v.arenas.len() == self.arenas@.len(),
                 forall|x: int, k: int|
                     #![trigger v.arenas[x].held[k]]
@@ -8099,15 +7842,17 @@ impl Arenas {
         {
             proof {
                 assert(self.arenas@[a as int].view() == v.arenas[a as int]);
+                assert(arena_wf(v.arenas[a as int].held, v.arenas[a as int].bytes));
             }
+            let held = self.arenas[a].held.to_vec();
             let mut k: usize = 0;
-            while k < self.arenas[a].held.len()
+            while k < held.len()
                 invariant
                     0 <= a < self.arenas@.len(),
-                    0 <= k <= self.arenas@[a as int].held@.len(),
+                    0 <= k <= held@.len(),
                     v == self.view(),
                     v.arenas.len() == self.arenas@.len(),
-                    v.arenas[a as int].held == self.arenas@[a as int].held@,
+                    v.arenas[a as int].held == held@,
                     forall|x: int, j: int|
                         #![trigger v.arenas[x].held[j]]
                         0 <= x < a && 0 <= j < v.arenas[x].held.len() ==> match v.arenas[x].held[j].hold {
@@ -8119,10 +7864,10 @@ impl Arenas {
                             Hold::Live(b) => blocks@.contains(b),
                             _ => true,
                         },
-                decreases self.arenas@[a as int].held@.len() - k,
+                decreases held@.len() - k,
             {
                 let ghost before = blocks@;
-                if let Hold::Live(b) = self.arenas[a].held[k].hold {
+                if let Hold::Live(b) = held[k].hold {
                     blocks.push(b);
                     proof {
                         assert(blocks@[before.len() as int] == b);
@@ -8511,30 +8256,6 @@ fn held_wf(s: &Vec<Held>, bytes: u64) -> (ok: bool)
     true
 }
 
-fn copy_held(s: &Vec<Held>) -> (t: Vec<Held>)
-    ensures
-        t@ == s@,
-{
-    let mut t: Vec<Held> = Vec::new();
-    let mut i: usize = 0;
-    while i < s.len()
-        invariant
-            0 <= i <= s@.len(),
-            t@ == s@.subrange(0, i as int),
-        decreases s@.len() - i,
-    {
-        t.push(s[i]);
-        proof {
-            assert(s@.subrange(0, i + 1) =~= s@.subrange(0, i as int).push(s@[i as int]));
-        }
-        i = i + 1;
-    }
-    proof {
-        assert(s@.subrange(0, s@.len() as int) =~= s@);
-    }
-    t
-}
-
 fn copy_ids(s: &Vec<u64>) -> (t: Vec<u64>)
     ensures
         t@ == s@,
@@ -8673,7 +8394,7 @@ impl Arenas {
                 medium: stated.medium,
                 bytes: stated.bytes,
                 owner,
-                held: copy_held(&stated.held),
+                held: Extents::from_vec(&stated.held),
             });
             a = a + 1;
         }
@@ -8909,14 +8630,15 @@ impl Arenas {
         };
         proof {
             assert(self.view().arenas[a as int] == self.arenas@[a as int].view());
+            assert(arena_wf(self.view().arenas[a as int].held, self.view().arenas[a as int].bytes));
         }
-        match find(&self.arenas[a].held, p.offset) {
-            Some(k) => {
-                let h = self.arenas[a].held[k];
+        let found = self.arenas[a].held.find(p.offset);
+        match found {
+            Some(h) => {
                 if h.bytes == p.bytes && hold_eq(h.hold, hold) {
                     proof {
                         let v = self.view();
-                        assert(v.arenas[a as int].held[k as int] == h);
+                        assert(v.arenas[a as int].held[extents::place(v.arenas[a as int].held, p.offset)] == h);
                         assert(at_arena(v, a as int, p.arena));
                     }
                     true
@@ -9015,6 +8737,8 @@ impl Arenas {
     /// Whether every retired range waits for a retirement that exists and every moving range is
     /// the destination of a move in flight ([`spec_holds_wf`]).
     fn holds_known(&self) -> (ok: bool)
+        requires
+            spec_arenas_wf(self.view()),
         ensures
             ok ==> spec_holds_wf(self.view()),
     {
@@ -9022,21 +8746,23 @@ impl Arenas {
         while a < self.arenas.len()
             invariant
                 0 <= a <= self.arenas@.len(),
+                spec_arenas_wf(self.view()),
                 forall|x: int, k: int|
                     #![trigger self.view().arenas[x].held[k]]
                     0 <= x < a && 0 <= k < self.view().arenas[x].held.len() ==> hold_known(self.view(), x, k),
             decreases self.arenas@.len() - a,
         {
             let index = self.arenas[a].index;
-            let held = &self.arenas[a].held;
             proof {
                 assert(self.view().arenas[a as int] == self.arenas@[a as int].view());
+                assert(arena_wf(self.view().arenas[a as int].held, self.view().arenas[a as int].bytes));
             }
+            let held = self.arenas[a].held.to_vec();
             let mut k: usize = 0;
             while k < held.len()
                 invariant
                     0 <= a < self.arenas@.len(),
-                    held == &self.arenas@[a as int].held,
+                    held@ == self.arenas@[a as int].held@,
                     index == self.arenas@[a as int].index,
                     self.view().arenas[a as int] == self.arenas@[a as int].view(),
                     0 <= k <= held@.len(),
@@ -9098,7 +8824,7 @@ impl Arenas {
                     index: arena.index,
                     medium: arena.medium,
                     bytes: arena.bytes,
-                    held: arena.held.clone(),
+                    held: arena.held.to_vec(),
                 })
                 .collect(),
             completed: self.completed.clone(),
