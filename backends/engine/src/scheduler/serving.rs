@@ -427,7 +427,7 @@ impl Scheduler {
                 home: u32::try_from(home).unwrap_or(u32::MAX),
                 params: Vec::new(),
                 inputs,
-                salt: salt(input),
+                salt: salt(&self.key_root(home), input),
                 // A request whose policy reads no cache, or one that scores its prompt (every
                 // prompt position must be computed to score it), maps no cached prefix.
                 skip_reading_prefix_cache: !input.cache.read
@@ -451,6 +451,29 @@ impl Scheduler {
             self.take(Input::Arrived(arrival));
             self.perform();
         }
+    }
+
+    /// The root of the keys of a request homed on group `index`: the page seed of each of the
+    /// group's cache classes (the weights of every rank and the class's page layout,
+    /// `Capacity::seeds`), bound to the numerics the batches compute with now
+    /// ([`crate::batch::numerics::Numerics::key`]), in class order.
+    ///
+    /// The machine's keys cover its version and the request's salt, and its version starts
+    /// over in every engine process, while the buffer pool and its host tier outlive the
+    /// process: rooting the salt here is what keeps a block that other weights, another layout
+    /// or other kernels computed from being found by another epoch sharing the pool's regions.
+    /// Within one process a change of numerics renames every key by the machine's version
+    /// (`Input::Replace`, [`Scheduler::renumber`]).
+    fn key_root(&self, index: usize) -> [u8; 32] {
+        let mut root = storage::key::Digest::new(b"evoserve-block-root");
+        let seeds = &self.groups[index].capacity.seeds;
+        root.number(seeds.len() as u64);
+        for seed in seeds {
+            root.bytes(&self.numerics.key(seed).0);
+        }
+        // A group that states no seed is still keyed by the numerics alone.
+        root.bytes(&self.numerics.0.0);
+        root.finish()
     }
 
     /// The requests a group holds at once: its slots, within the deployment's running requests.
@@ -688,15 +711,14 @@ impl Scheduler {
     }
 }
 
-/// The isolation key a request's blocks are named under (`Arrival::salt`): its client's cache
-/// isolation key and the weight adapter it computes under, so that requests of different
-/// tenants, or of different adapters, never share a cached block. Empty for a request of neither,
-/// whose blocks every such request shares.
-fn salt(input: &proto::request::GenerationRequest) -> Vec<u8> {
-    if input.cache.isolation_key.is_none() && input.adapter == 0 {
-        return Vec::new();
-    }
-    let mut salt = Vec::with_capacity(13);
+/// The isolation key a request's blocks are named under (`Arrival::salt`): `root`, what the
+/// bytes of its blocks follow from besides its tokens ([`Scheduler::key_root`]), then its
+/// client's cache isolation key and the weight adapter it computes under. Every key the machine
+/// names covers it, so a block computed by other weights, in another page layout or by other
+/// kernels is never found, nor one of another tenant or another adapter.
+fn salt(root: &[u8; 32], input: &proto::request::GenerationRequest) -> Vec<u8> {
+    let mut salt = Vec::with_capacity(root.len() + 18);
+    salt.extend_from_slice(root);
     if let Some(key) = input.cache.isolation_key {
         salt.push(1);
         salt.extend_from_slice(&key.to_le_bytes());
