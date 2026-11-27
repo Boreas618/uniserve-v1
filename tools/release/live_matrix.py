@@ -979,10 +979,13 @@ async def repetition(base_url: str, prompts: list[str]) -> dict:
                 prompt = queue.get_nowait()
                 results.append(await stream_one(client, base_url, prompt))
 
+        began = time.time()
         start = time.perf_counter()
         await asyncio.gather(*(worker() for _ in range(CONCURRENCY)))
         wall = time.perf_counter() - start
-    return {"wall_s": wall, "requests": results}
+    # The wall-clock span, to set a slow repetition beside the deployment's
+    # log.
+    return {"wall_s": wall, "began": began, "requests": results}
 
 
 def workload(base_url: str, rows_path: Path) -> dict:
@@ -1043,6 +1046,10 @@ def workload(base_url: str, rows_path: Path) -> dict:
             "min": min(throughput),
             "max": max(throughput),
             "each": throughput,
+            "spans": [
+                [done["began"], done["began"] + done["wall_s"]]
+                for done in repetitions
+            ],
         },
         "ttft_ms": spread(ttft, 1e3),
         "tpot_ms": spread(tpot, 1e3),
