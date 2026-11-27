@@ -40,16 +40,16 @@ own, so a case states them in the package it starts with.
   serving as its model package, gains the kernel package
   ``chunked-rms-norm`` while requests run; the sandbox computes its probe
   steps with the generation within the deployment's shadow bounds, the update
-  commits, and every response holds to its prompt's first by vLLM's
-  near-tie rule.
+  commits, and every response holds by vLLM's near-tie rule to the
+  responses of its prompt served before the update.
 - Speculation turns on and off in place: Qwen3.6 without drafts states
   three drafts and then none again while requests run, each a generation
-  that commits, with no request failed and every response held to its
-  prompt's first. The case covers a drafter of a model that keeps a
-  recurrent state only: no checkpoint the cases serve pairs a drafter
-  with a model that keeps none, and such a model's generation differs
-  only in taking no token pages: the wider slot table it takes is the
-  one Qwen3.6's takes too.
+  that commits, with no request failed and every response held to the
+  responses of its prompt served before the first update. The case covers
+  a drafter of a model that keeps a recurrent state only: no checkpoint
+  the cases serve pairs a drafter with a model that keeps none, and such a
+  model's generation differs only in taking no token pages: the wider slot
+  table it takes is the one Qwen3.6's takes too.
 """
 
 from __future__ import annotations
@@ -2023,8 +2023,10 @@ def test_step_options_change_with_no_new_process(deployments: Deployments):
 #: The drafts a verification of the speculating deployment carries at most.
 SPECULATED_DRAFTS = 3
 
-#: The responses of each prompt the speculation case serves before its first
-#: update, which every later response of the prompt holds to: enough that a
+#: The responses of each prompt a closed-loop case (a kernel generation's, the
+#: speculation toggle's) serves before its first update, which every later
+#: response of the prompt holds to by vLLM's near-tie rule: the serving's own
+#: batch variance, which no single response stands for. Enough that a
 #: token a flat position ranks in a quarter of the serving's responses (the
 #: lighthouse prompt's ' John', on main and engine-half alike) is ranked by
 #: one of them all but surely (0.75 ** 24 < 0.1%).
@@ -2179,8 +2181,10 @@ def _kernel_generation(
     Holds what every such update states: it is a generation the engine's
     shadow sandbox verified within the deployment's shadow bounds, it
     commits, no request fails, requests keep completing on the new kernel
-    after the commit, and every response of a prompt holds to its first by
-    vLLM's near-tie rule. Returns the update's record.
+    after the commit, and every response kept after the update began holds,
+    by vLLM's near-tie rule with its top 5 tokens, to the
+    :data:`REFERENCE_RESPONSES` responses of its prompt served before it
+    (:func:`chat.assert_close_to_any`). Returns the update's record.
     """  # noqa: D205
     package, crate = model
     serving = {
@@ -2195,8 +2199,12 @@ def _kernel_generation(
     ) as server:
         assert server.package is not None
         loop = _Loop(server.base_url, name, GENERATION_PROMPTS)
+        # Each prompt's responses served before the update: the serving's own
+        # batch variance, which every later response holds to.
+        references: dict[str, int] = {}
         try:
-            loop.served(len(GENERATION_PROMPTS))
+            loop.served_each(REFERENCE_RESPONSES)
+            references = loop.counts()
 
             # The next package: the same options, the kernel package among
             # its dependencies and registered beside the model.
@@ -2236,13 +2244,15 @@ def _kernel_generation(
     assert record["effect"] == "generation", record
     assert loop.completed >= committed + len(GENERATION_PROMPTS)
 
-    # Every response of a prompt is its first one's greedy response up to the
-    # near-tie rule: the batches a closed loop forms differ in rows, and
-    # buckets of other rows reduce in another order.
+    # Every response kept after the update began is a greedy response of its
+    # prompt as the serving gave them before it, up to the near-tie rule: the
+    # batches a closed loop forms differ in rows, and buckets of other rows
+    # reduce in another order, so the reference is the set of them.
     for prompt, responses in loop.responses.items():
-        for index, response in enumerate(responses[1:], start=1):
-            chat.assert_logprobs_close(
-                responses[0], response, f"{prompt!r} {index}"
+        served = references[prompt]
+        for index, response in enumerate(responses[served:], start=served):
+            chat.assert_close_to_any(
+                responses[:served], response, f"{prompt!r} {index}"
             )
 
     # The sandbox verified the generation once and passed it.
@@ -2267,8 +2277,8 @@ def test_a_speculating_deployments_kernel_generation_is_verified_and_commits(
     call of the model. The sandbox computes its probe steps with the
     generation within the deployment's shadow bounds; the update commits,
     no request fails, requests keep completing on the new kernel, and every
-    response of a prompt, before, across and after the switch, holds to its
-    first by vLLM's near-tie rule.
+    response of a prompt kept across and after the switch holds by vLLM's
+    near-tie rule to the responses of its prompt served before the update.
     """  # noqa: D205
     name = "qwen36-live-speculating"
     options = merged(
@@ -2295,8 +2305,9 @@ def test_a_recurrent_deployments_kernel_generation_is_verified_and_commits(
     ``chunked-rms-norm``. The sandbox advances the recurrent states of its
     own probe requests through its prompts and decodes with the generation,
     within the deployment's shadow bounds; the update commits, no request fails,
-    requests keep completing on the new kernel, and every response of a
-    prompt holds to its first by vLLM's near-tie rule.
+    requests keep completing on the new kernel, and every response kept
+    after the update began holds by vLLM's near-tie rule to the responses of
+    its prompt served before it.
     """  # noqa: D205
     name = "qwen36-live-recurrent"
     options = merged(
@@ -2324,8 +2335,9 @@ def test_a_kernel_generation_of_a_model_that_opens_with_device_kernels_commits(
     kernel package ``chunked-rms-norm``, a generation of other modules, whose
     model the sandbox opens over the serving weights; the sandbox passes it
     within the deployment's shadow bounds, the update commits, no request
-    fails, requests keep completing on the new kernel, and every response of
-    a prompt holds to its first by vLLM's near-tie rule.
+    fails, requests keep completing on the new kernel, and every response
+    kept after the update began holds by vLLM's near-tie rule to the
+    responses of its prompt served before it.
 
     The checkpoint's weights take about 120 GB of a GB200's memory: the
     deployment holds 0.85 of it and sizes its arena from what the weights
