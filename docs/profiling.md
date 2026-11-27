@@ -164,6 +164,8 @@ Every request has a timeline of its own: the stages it passes through in the dae
 | | `admit` | request | The admission: from the request leaving the waiting queue for a group's slot, its owner attached at the buffer pool, until the serving machine admitted it |
 | | `schedule` | batch | The call of the schedule's `pick` in the step that decided the batch |
 | | `batch` | batch | The batch's formation from the decision's launch; each traced request in it writes a membership record |
+| | `place` | batch | The step's placement, before its formation: from the decision asking the buffer pool for the pages its rows write until the pool placed every one and the step launched |
+| | `grow` | request | One growth of the request's pages for a step: from its reservation's `Grow` until the pool's placement or shortage of it was read |
 | worker | `copy_in` | batch | The batch's columns, slots and inputs, up to the replay |
 | | `launch` | batch | The replay of its graph |
 | | `copy_out` | batch | From the issue of its outputs' copy until the host holds them |

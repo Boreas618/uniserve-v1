@@ -179,6 +179,12 @@ stages! {
     Schedule = 34, "schedule", Scheduler, Batch;
     /// The scheduler formed the batch; each member's [`Mark::Member`] record joins it.
     Batch = 35, "batch", Scheduler, Batch;
+    /// The step's placement, before its formation: from the step's decision asking the buffer
+    /// pool for the pages its rows write until the pool placed every one and the step launched.
+    Place = 36, "place", Scheduler, Batch;
+    /// One request's growth for a step: from its reservation's `Grow` until the pool's placement
+    /// or shortage of it was read.
+    Grow = 37, "grow", Scheduler, Request;
     /// The worker copied the batch's inputs from the host to the device.
     CopyIn = 64, "copy_in", Worker, Batch;
     /// The worker launched the batch's graph or its eager forward.

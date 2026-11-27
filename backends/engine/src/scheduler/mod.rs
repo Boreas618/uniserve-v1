@@ -202,9 +202,15 @@ pub struct Scheduler {
     functions: Vec<String>,
     /// The machine's reservations the pool has not answered, by the owner whose pages they grow.
     growing: HashMap<OwnerId, Grow>,
+    /// When each owner's reservation in `growing` was asked of the pool, in nanoseconds of
+    /// `service::span::now`: the start of its request's `grow` timeline stage.
+    grow_asked: HashMap<OwnerId, u64>,
     /// When the open answer's reservations were asked of the pool, while an answer is open: a
     /// row the pool has not placed one step later is set aside ([`Scheduler::defer_withheld`]).
     answer_asked: Option<Instant>,
+    /// The same instant in nanoseconds of `service::span::now`: the start of the `place` stage of
+    /// each batch the answer launches.
+    answer_asked_ns: u64,
     /// The time the scheduler's bounds are read on ([`Clock`]).
     clock: Clock,
     /// The `Migratable` terminal of each request that left while commits of its owner were on
@@ -650,7 +656,9 @@ impl Scheduler {
             homes: HashMap::new(),
             functions: Vec::new(),
             growing: HashMap::new(),
+            grow_asked: HashMap::new(),
             answer_asked: None,
+            answer_asked_ns: 0,
             clock: Clock::default(),
             migrations: HashMap::new(),
             deferred_places: Vec::new(),
@@ -913,10 +921,7 @@ impl Scheduler {
                 // The drain ends every bound: the epoch's memory is given back or handed on.
                 self.end_bounds(None);
                 let deadline = deadline.map(registry::clock::at);
-                self.take(Input::Drain {
-                    deadline,
-                    lend,
-                });
+                self.take(Input::Drain { deadline, lend });
                 self.perform();
                 self.give_back();
                 self.respond_to_drain();
