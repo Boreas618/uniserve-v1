@@ -770,6 +770,13 @@ impl Graphs {
     /// and the kernels only they held, once the device has passed the last batch that replayed
     /// one.
     ///
+    /// The released graphs and buffers go to the process's reclaimer (`platform::reclaim`), and
+    /// the commit does not wait for it: the reclaimer serves every device of the process, and a
+    /// release on another rank's device may synchronize that device (`cuMemFree`), whose next
+    /// batch's collectives wait for this rank's. The process flushes the
+    /// releases and trims the devices' graph memory at a boundary where no rank has a
+    /// collective in flight (`generation::reclaim_at_boundary`).
+    ///
     /// # Errors
     ///
     /// When `number` is not serving on trial, or the device cannot be waited for.
@@ -821,10 +828,6 @@ impl Graphs {
         // The last reference to the kept generation's kernels that no graph holds drops here.
         state.update = Update::Steady;
         drop(state);
-        let _ = platform::reclaim::flush();
-        if let Some(cuda) = &self.device {
-            let _ = cuda.stream.device().trim_graph_memory();
-        }
         Ok(())
     }
 
@@ -832,7 +835,8 @@ impl Graphs {
     /// kept graphs again from the next batch on and its graphs are released; on trial, the kept
     /// generation serves again from the next batch on and the rolled-back generation's graphs
     /// are released. A graph is released once the device has passed the last batch that
-    /// replayed it.
+    /// replayed it, through the process's reclaimer, which the rollback does not wait for (as
+    /// [`Graphs::commit`]).
     ///
     /// # Errors
     ///
@@ -854,10 +858,6 @@ impl Graphs {
             .graphs
             .retain(|(_, generation), _| *generation != number);
         drop(state);
-        let _ = platform::reclaim::flush();
-        if let Some(cuda) = &self.device {
-            let _ = cuda.stream.device().trim_graph_memory();
-        }
         Ok(())
     }
 

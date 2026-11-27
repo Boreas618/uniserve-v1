@@ -913,6 +913,49 @@ fn a_rollback_on_trial_serves_the_kept_generation_again() {
     assert!(runner.graphs.rollback(2).is_err());
 }
 
+/// A release the process's reclaimer runs (`platform::reclaim`) that blocks until `go` is sent,
+/// as a `cuMemFree` on a device whose collective waits for another rank does, or for a bound
+/// that ends the test either way; `done` is set once it returned.
+fn blocked_release() -> (std::sync::mpsc::Sender<()>, Arc<AtomicBool>) {
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let done = Arc::new(AtomicBool::new(false));
+    let returned = Arc::clone(&done);
+    platform::reclaim::defer(move || {
+        let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
+        returned.store(true, Ordering::Release);
+        Ok(())
+    });
+    (go, done)
+}
+
+/// A rank's commit and rollback end without waiting for the process's reclaimer, whose queue
+/// holds the releases of every rank of the process: a release that waits for another rank's
+/// device, whose collective waits for this rank's next batch, would otherwise hold the rank in
+/// its commit for good.
+#[test]
+fn a_commit_or_rollback_does_not_wait_for_the_process_s_deferred_releases() {
+    let (runner, serving) = captured();
+    let next = replacing(&runner, &serving, 2, "elementwise_binary");
+    prepared(&runner, &serving, &next);
+    runner.graphs.switch(2).unwrap();
+
+    let (go, released) = blocked_release();
+    runner.graphs.commit(2).unwrap();
+    assert!(!released.load(Ordering::Acquire));
+    go.send(()).unwrap();
+    assert_eq!(runner.graphs.generation(), 2);
+
+    let later = replacing(&runner, &next, 3, "elementwise_binary");
+    prepared(&runner, &next, &later);
+    runner.graphs.switch(3).unwrap();
+
+    let (go, released) = blocked_release();
+    runner.graphs.rollback(3).unwrap();
+    assert!(!released.load(Ordering::Acquire));
+    go.send(()).unwrap();
+    assert_eq!(runner.graphs.generation(), 2);
+}
+
 #[test]
 fn a_prepared_generation_is_rolled_back_without_touching_the_serving_one() {
     let (runner, serving) = captured();
