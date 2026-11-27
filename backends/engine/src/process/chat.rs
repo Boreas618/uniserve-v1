@@ -1598,8 +1598,9 @@ impl ChatEngine {
                     }
 
                     // Close one coalesced `Handler::respond` probe span (`TTFT` / `ITL`) per step,
-                    // on the probe thread, so the response never waits on probe work: the first
-                    // token's span as every later one. The span holds the times its tokens
+                    // on the probe thread's request lane, which observes every such span once, so
+                    // the response never waits on probe work: the first token's span as every
+                    // later one. The span holds the times its tokens
                     // reached the handler, so what the probes measure does not depend on when
                     // the probe thread closes it; its samples reach the daemon with the
                     // scheduler's next statistics.

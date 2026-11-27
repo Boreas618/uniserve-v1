@@ -210,14 +210,14 @@ pub(crate) fn close_respond_span_sync(span: RespondSpan) -> Vec<wire::ProbeSampl
         .collect()
 }
 
-/// Closes one `Handler::respond` probe span of a request's tokens asynchronously on the engine's
-/// probe thread, so no response waits for probe work; its samples flush to the daemon on the
-/// next metrics tick.
+/// Closes one `Handler::respond` probe span of a request's tokens on the engine's probe thread
+/// without waiting for it, so no response waits for probe work: the probe thread observes every
+/// such span ([`crate::probes::close_request`]), and its samples leave with the next report.
 pub(crate) fn close_respond_span_async(span: RespondSpan) {
     if !crate::probes::attached("Handler::respond") {
         return;
     }
-    crate::probes::close(build_respond_closed(span));
+    crate::probes::close_request(build_respond_closed(span));
 }
 
 fn build_respond_closed(span: RespondSpan) -> registry::Closed {
@@ -267,7 +267,7 @@ fn emit_respond_spans_for_outputs(request: &Request, outputs: &[Output]) {
 
     if !token_ids.is_empty() {
         let generated = u32::try_from(token_ids.len()).unwrap_or(u32::MAX);
-        crate::probes::close(build_respond_closed(RespondSpan {
+        crate::probes::close_request(build_respond_closed(RespondSpan {
             request_id,
             priority: 0,
             arrived_at: now,
@@ -282,7 +282,7 @@ fn emit_respond_spans_for_outputs(request: &Request, outputs: &[Output]) {
     }
 
     if let Some(usage) = finished_usage {
-        crate::probes::close(build_respond_closed(RespondSpan {
+        crate::probes::close_request(build_respond_closed(RespondSpan {
             request_id,
             priority: 0,
             arrived_at: now,

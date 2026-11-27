@@ -1112,9 +1112,13 @@ impl Scheduler {
             // the last round, whose shortages end with the decision.
             self.start_loads();
             self.admit();
+            // A `Schedule::pick` span is a call of the schedule's pick: a step that asked the
+            // schedule nothing closes none.
             let picked = Self::picks_observed().then(registry::clock::now);
-            self.decide();
-            if let Some(start) = picked {
+            let asked = self.decide();
+            if let Some(start) = picked
+                && asked
+            {
                 self.close_pick(start);
             }
             self.shortages.clear();
