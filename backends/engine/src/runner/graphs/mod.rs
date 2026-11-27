@@ -352,6 +352,9 @@ impl Graphs {
             let graphs = Self::meta(kernels, self.inputs);
             self.apply_splits(&graphs)?;
             graphs.adopt_profiles(&self.profiles());
+            graphs
+                .preparing
+                .set_expert_load(self.preparing.expert_load());
             return Ok(graphs);
         };
 
@@ -377,6 +380,11 @@ impl Graphs {
         self.apply_splits(&graphs)?;
         // A capture beside these graphs is checked against the launches their profile states.
         graphs.adopt_profiles(&self.profiles());
+        // Their launching context lends the load as it stands (`Context::beside`); their meta
+        // forwards lend the same.
+        graphs
+            .preparing
+            .set_expert_load(self.preparing.expert_load());
         Ok(graphs)
     }
 
@@ -837,6 +845,11 @@ impl Graphs {
         };
         context.set_axes(self.splits()?)?;
         context.set_kernels(Arc::clone(kernels));
+        // The forward reads the expert load the graphs' captures counted into
+        // ([`Graphs::lend_expert_load`]), so a routed layer's launch fingerprints as the captured
+        // one does: a rank that counts the load (a tensor group's first) and one that counts none
+        // examine a generation alike.
+        context.set_expert_load(self.preparing.expert_load());
         let (table, prints, copies, shadow) = self.meta_forward(&context, runner, bucket, true)?;
         let written = context.take_written_layouts();
         self.keep_profile(bucket, &table, &copies, shadow);

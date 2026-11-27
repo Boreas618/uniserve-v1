@@ -7,7 +7,7 @@ use std::sync::Arc;
 use ops::allocator::ALIGNMENT;
 use ops::breaks::BREAK;
 use ops::collective::Meet;
-use ops::moe::ExchangeTransport;
+use ops::moe::{ExchangeTransport, ExpertLoad};
 use ops::{Context, Generation, Group};
 use platform::{DeviceAllocation, DeviceRange, Event, Stream};
 use proto::report::KernelLaunch;
@@ -471,9 +471,24 @@ impl Graphs {
         };
 
         let (counters, load) = Counters::new(layers, &cuda.stream)?;
-        cuda.launching.set_expert_load(Some(load));
+        self.lend_expert_load(load);
         *cuda.load.borrow_mut() = Some(counters);
         Ok(())
+    }
+
+    /// Lends `load` to the forwards of these graphs: those the launching context issues and
+    /// captures, and the meta forwards that state a bucket's launches and their fingerprints
+    /// ([`Graphs::forward_launches`], the captures of graphs that hold no device). The counters'
+    /// addresses are operands of every routed layer's launch, so a meta forward that lent no load
+    /// would state launches other than the graphs captured, and a generation would capture again
+    /// every bucket on the rank that counts the load, and none on the ranks of its group that
+    /// count none. The caller keeps the counters valid for as long as a graph captured under them
+    /// replays ([`Graphs::set_expert_load`]).
+    pub(crate) fn lend_expert_load(&self, load: ExpertLoad) {
+        if let Some(cuda) = &self.device {
+            cuda.launching.set_expert_load(Some(load.clone()));
+        }
+        self.preparing.set_expert_load(Some(load));
     }
 
     /// The tokens each routed layer's experts took in the serving forwards these graphs issued
