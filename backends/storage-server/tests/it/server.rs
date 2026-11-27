@@ -30,15 +30,17 @@ pub(crate) fn helper() -> Program {
     .unwrap()
 }
 
-/// The Transfer Server a test's server runs from the helper, with the default settings' options
-/// and `calibration`, which states the GPUs it copies on.
-pub(crate) fn transfer_child(calibration: storage_server::transfer::Calibration) -> Children {
-    let settings = ::storage::ServerSettings::default();
+/// The Transfer Server a test's server runs from the helper, with the options of the server's
+/// `settings` and `calibration`, which states the GPUs it copies on.
+pub(crate) fn transfer_child(
+    settings: &::storage::ServerSettings,
+    calibration: storage_server::transfer::Calibration,
+) -> Children {
     Children {
         program: helper(),
         connector: None,
         transfer: Some(storage_server::transfer::Options::of(
-            &settings,
+            settings,
             Some(calibration),
         )),
     }
@@ -64,10 +66,9 @@ impl Running {
         Self::serving(0, |_| {}, children)
     }
 
-    /// A server that runs `children` and accepts other hosts on every address of this host,
-    /// which they reach at this host's name ([`Running::tcp`]).
-    pub(crate) fn reachable(children: Option<Children>) -> Self {
-        let settings = ::storage::Settings::default();
+    /// A server that serves with `settings`, runs `children` and accepts other hosts on every
+    /// address of this host, which they reach at this host's name ([`Running::tcp`]).
+    pub(crate) fn reachable(settings: ::storage::Settings, children: Option<Children>) -> Self {
         Self::listening(settings, |_| {}, children, "0.0.0.0:0")
     }
 

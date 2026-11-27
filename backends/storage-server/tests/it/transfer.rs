@@ -118,7 +118,8 @@ pub(crate) fn serving_configured(
         gpus: matches!(gpus, Gpus::Visible),
         ..Paths::HOST
     };
-    let server = Running::configured_with(configure, Some(transfer_child(calibration(paths))));
+    let children = transfer_child(&::storage::ServerSettings::default(), calibration(paths));
+    let server = Running::configured_with(configure, Some(children));
     transfer_pid(&server.socket, None);
     server
 }
@@ -1837,7 +1838,8 @@ pub(crate) mod device {
             fabric: true,
             ..Paths::HOST
         };
-        let server = Running::with_children(Some(transfer_child(calibration(paths))));
+        let children = transfer_child(&::storage::ServerSettings::default(), calibration(paths));
+        let server = Running::with_children(Some(children));
         super::transfer_pid(&server.socket, None);
         let mut head = head(&server.socket);
         let claim = head

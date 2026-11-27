@@ -26,8 +26,9 @@ mod device {
     use evoserve::kv::Transport;
 
     /// A server whose Transfer Server copies on every GPU the driver shows and crosses to other
-    /// servers' storage over each of `crossing`, at the rates the calibration step timed for it;
-    /// with `reachable`, other hosts reach it at this host's name. The servers' records go to the
+    /// servers' storage over each of `crossing`, at the rates the calibration step timed for it,
+    /// and whose settings list `crossing` as its handoff transports, which an import across
+    /// servers must take; with `reachable`, other hosts reach it at this host's name. The servers' records go to the
     /// case's output, filtered by `RUST_LOG`, or warnings and errors without it: a pool request
     /// that fails is answered `Failed` alone, and the server's warning states why.
     fn gpu_server(crossing: &[Transport], reachable: bool) -> Running {
@@ -43,11 +44,18 @@ mod device {
             fabric: false,
             mooncake: crossing.contains(&Transport::Mooncake),
         };
-        let children = Some(transfer_child(calibration(paths)));
+        let settings = ::storage::Settings {
+            server: ::storage::ServerSettings {
+                handoff_transports: crossing.to_vec(),
+                ..::storage::ServerSettings::default()
+            },
+            connector: None,
+        };
+        let children = Some(transfer_child(&settings.server, calibration(paths)));
         let server = if reachable {
-            Running::reachable(children)
+            Running::reachable(settings, children)
         } else {
-            Running::with_children(children)
+            Running::with_settings_and_children(settings, children)
         };
         transfer_pid(&server.socket, None);
         server
