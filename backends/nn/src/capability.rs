@@ -97,8 +97,8 @@ pub struct TokenBatch {
     /// the model's [`crate::family::TokenHistory::fill`] where the request has no earlier
     /// token, `width` being the model's [`crate::family::TokenHistory::width`]. Present exactly
     /// when `token_ids` is: a row's first tokens read ids the batch does not hold, which
-    /// execution reads from the request's token ids as it reads positions. It is an input,
-    /// It is an input,
+    /// execution reads from the request's token ids as it reads positions. A verification
+    /// batch may instead lend `[tokens, width]`, the ids before each packed token. It is an input,
     /// not state: nothing is kept, checkpointed or committed for it.
     pub token_history: Option<Tensor>,
     /// `[state rows + 1]` U32: the packed offsets of each **state row**'s tokens, for a batch of
@@ -321,14 +321,14 @@ impl TokenBatch {
             (Some(ids), Some(history))
                 if ids.dims() == [tokens]
                     && ids.dtype() == DType::U32
-                    && matches!(history.dims(), &[held, width] if held == rows && width > 0)
+                    && matches!(history.dims(), &[held, width] if (held == rows || held == tokens) && width > 0)
                     && history.dtype() == DType::U32 => {}
             (ids, history) => {
                 return Err(Error::shape(
                     OWNER,
                     format!(
                         "token_ids is {:?} and token_history {:?}: [{tokens}] u32 and \
-                         [{rows}, width] u32 expected, both or neither",
+                         [{rows}|{tokens}, width] u32 expected, both or neither",
                         ids.as_ref().map(Tensor::dims),
                         history.as_ref().map(Tensor::dims)
                     ),
