@@ -403,10 +403,12 @@ pub enum Output {
         released: Vec<(usize, usize)>,
     },
     /// Steps of `request` withdrawn (`Withdraw` or `Short`). `released` names the cells whose
-    /// pages the buffer pool holds for the request, which it releases. `dropped` names the cells
-    /// only a reservation the pool could not place reserved (`Short`): the pool already gave
-    /// their blocks up when it answered short, so nothing of them is released (empty for
-    /// `Withdraw`, whose reservation the pool's table holds until it answers).
+    /// pages the buffer pool holds for the request whatever it answers, which it releases.
+    /// `dropped` names the cells only a reservation the pool has not placed reserved: of a
+    /// `Short`, the pool already gave their blocks up when it answered short, so nothing of them
+    /// is released; of a `Withdraw` of an unplaced step, the pool holds them until it answers the
+    /// reservation's `Grow`, so they are released only once that answer states them placed
+    /// (empty when the withdrawn step was placed).
     Withdrawn {
         request: usize,
         steps: usize,

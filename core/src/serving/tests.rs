@@ -402,60 +402,141 @@ fn an_answer_launches_once_a_request_ending_under_it_leaves_its_other_reservatio
     assert!(!s.deciding());
 }
 
-/// The open answer is withdrawn whole: its placed reservation and its unplaced one leave, their
-/// positions are released, nothing launches, the next decision is lent, and the pool's later
-/// placement of the withdrawn reservation is refused; with no open answer, a withdrawal is
-/// refused.
+/// The cells of every `Release` of `request` among `outputs`.
+fn released_of(outputs: &[Output], request: RequestId) -> Vec<(usize, usize)> {
+    let mut cells: Vec<(usize, usize)> = outputs
+        .iter()
+        .filter_map(|output| match output {
+            Output::Release(release) if release.request() == request => {
+                Some(release.cells().clone())
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    cells.sort();
+    cells
+}
+
+/// The open answer is withdrawn whole and launches nothing. Its placed reservation's positions
+/// are released at once. Its unplaced one's are not: the pool holds the blocks of a `Grow` from
+/// the moment it takes it, and gives them up if it answers short, so a `Release` before its
+/// answer could name positions it no longer holds. The request is no candidate of a decision,
+/// and is not resumed, until that answer arrives. Answered placed, the positions are released
+/// then; answered short, nothing is released. Either way the request is asked its next step
+/// again and is a candidate once the model answers. With no open answer, a withdrawal is refused.
 #[test]
-fn a_withdrawn_answer_launches_nothing_and_releases_every_reservation() {
+fn a_withdrawn_answer_releases_an_unplaced_reservation_only_once_the_pool_answers_it_placed() {
+    for answered_placed in [true, false] {
+        let mut s = serving(2);
+        let out = arrive(&mut s, 1, &[1, 2, 3, 4, 5], 8);
+        let _ = answer_next(&mut s, out, 5);
+        let out = arrive(&mut s, 2, &[11, 12, 13, 14, 15, 16], 8);
+        let _ = answer_next(&mut s, out, 6);
+        let out = decide(&mut s, &[(1, 5), (2, 6)]);
+        let mut grows: Vec<Grow> = out
+            .into_iter()
+            .filter_map(|output| match output {
+                Output::Grow(grow) => Some(grow),
+                _ => None,
+            })
+            .collect();
+        let second = grows.pop().expect("request 2's reservation");
+        let first = grows.pop().expect("request 1's reservation");
+        s.take(first.placed());
+        let _ = settled(&mut s);
+
+        s.take(Input::Withdraw);
+        let out = settled(&mut s);
+        assert!(!contains(&out, |o| matches!(o, Output::Launch(_))));
+        assert!(!s.deciding());
+        // Request 1's placed reservation: positions 0 .. 5, in blocks of `B` (4) positions.
+        assert_eq!(released_of(&out, 1), vec![(0, 0), (0, 1)]);
+        // Request 2's unplaced one: nothing yet, and no decision takes it until the pool answers.
+        assert_eq!(released_of(&out, 2), Vec::<(usize, usize)>::new());
+        assert_eq!(s.candidates().0, vec![1]);
+        assert!(s.unanswered(2));
+        assert!(!s.unanswered(1));
+        assert_eq!(s.contexts.requests()[0].steps.len(), 0);
+        assert_eq!(s.contexts.requests()[1].steps.len(), 0);
+
+        let refused = s.refused;
+        s.take(if answered_placed {
+            second.placed()
+        } else {
+            second.short()
+        });
+        let out = settled(&mut s);
+        assert_eq!(s.refused, refused, "the pool's answer is taken");
+        assert!(!contains(&out, |o| matches!(o, Output::Launch(_))));
+        // Request 2's reservation: positions 0 .. 6.
+        let expected = if answered_placed {
+            vec![(0, 0), (0, 1)]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(released_of(&out, 2), expected, "placed: {answered_placed}");
+        assert!(!s.unanswered(2));
+        // The request is asked its next step again, and is a candidate once the model answers.
+        assert!(contains(
+            &out,
+            |o| matches!(o, Output::Next(n) if n.request() == 2)
+        ));
+        let _ = answer_next(&mut s, out, 6);
+        let mut candidates = s.candidates().0;
+        candidates.sort();
+        assert_eq!(candidates, vec![1, 2]);
+
+        s.take(Input::Withdraw);
+        assert_eq!(s.refused, refused + 1, "no answer is open");
+    }
+}
+
+/// A preempted request whose withdrawn reservation the pool has not answered is not resumed: the
+/// answer may still change what the pool holds at the positions an admission maps. Once it
+/// arrives the request resumes.
+#[test]
+fn a_request_resumes_only_once_the_pool_answered_its_withdrawn_reservation() {
     let mut s = serving(2);
     let out = arrive(&mut s, 1, &[1, 2, 3, 4, 5], 8);
     let _ = answer_next(&mut s, out, 5);
-    let out = arrive(&mut s, 2, &[11, 12, 13, 14, 15, 16], 8);
-    let _ = answer_next(&mut s, out, 6);
-    let out = decide(&mut s, &[(1, 5), (2, 6)]);
-    let mut grows: Vec<Grow> = out
+    let out = decide(&mut s, &[(1, 5)]);
+    let grow = out
         .into_iter()
-        .filter_map(|output| match output {
+        .find_map(|output| match output {
             Output::Grow(grow) => Some(grow),
             _ => None,
         })
-        .collect();
-    let second = grows.pop().expect("request 2's reservation");
-    let first = grows.pop().expect("request 1's reservation");
-    s.take(first.placed());
-    let _ = settled(&mut s);
-
+        .expect("request 1's reservation");
     s.take(Input::Withdraw);
-    let out = settled(&mut s);
-    assert!(!contains(&out, |o| matches!(o, Output::Launch(_))));
-    for request in [1, 2] {
-        assert!(contains(
-            &out,
-            |o| matches!(o, Output::Release(r) if r.request() == request)
-        ));
-    }
-    assert!(!s.deciding());
-    assert_eq!(s.contexts.requests()[0].steps.len(), 0);
-    assert_eq!(s.contexts.requests()[1].steps.len(), 0);
+    let _ = settled(&mut s);
+    s.take(Input::Preempt { request: 1 });
+    let _ = settled(&mut s);
+    assert_eq!(s.preempted(), vec![1]);
 
     let refused = s.refused;
-    s.take(second.placed());
+    s.take(Input::Resume { request: 1 });
     let out = settled(&mut s);
-    assert!(!contains(&out, |o| matches!(o, Output::Launch(_))));
     assert_eq!(
         s.refused,
         refused + 1,
-        "the withdrawn reservation's placement is refused"
+        "the resumption waits for the pool's answer"
     );
-    s.take(Input::Withdraw);
-    assert_eq!(s.refused, refused + 2, "no answer is open");
+    assert!(!contains(&out, |o| matches!(o, Output::Map(_))));
+
+    s.take(grow.short());
+    let _ = settled(&mut s);
+    s.take(Input::Resume { request: 1 });
+    let out = settled(&mut s);
+    assert_eq!(s.refused, refused + 1);
+    assert!(contains(&out, |o| matches!(o, Output::Map(_))));
 }
 
-/// An invalidation takes back every answer that has not launched: the open answer leaves whole
-/// (its reservation released), a request answered but not picked is asked again too, neither is a
-/// candidate of a decision until the model answers anew, and the step that then launches carries
-/// the function of the new answer.
+/// An invalidation takes back every answer that has not launched: the open answer leaves whole,
+/// a request answered but not picked is asked again at once, and the request whose reservation
+/// waits at the pool is asked again once the pool answers it (its positions released then, as
+/// the pool placed them). Neither is a candidate of a decision until the model answers anew, and
+/// the step that then launches carries the function of the new answer.
 #[test]
 fn an_invalidated_answer_launches_only_with_the_models_new_answer() {
     let mut s = serving(2);
@@ -464,16 +545,31 @@ fn an_invalidated_answer_launches_only_with_the_models_new_answer() {
     let out = arrive(&mut s, 2, &[11, 12, 13, 14, 15, 16], 8);
     let _ = answer_next(&mut s, out, 6);
     let out = decide_on(&mut s, 0, &[(1, 5)]);
-    assert!(contains(&out, |o| matches!(o, Output::Grow(_))));
+    let grow = out
+        .into_iter()
+        .find_map(|output| match output {
+            Output::Grow(grow) => Some(grow),
+            _ => None,
+        })
+        .expect("request 1's reservation");
     assert!(s.deciding());
 
     s.take(Input::Invalidate);
-    let out = settled(&mut s);
+    let mut out = settled(&mut s);
     assert!(!contains(&out, |o| matches!(o, Output::Launch(_))));
+    assert!(!contains(&out, |o| matches!(o, Output::Release(_))));
+    assert!(!s.deciding());
+    assert!(s.candidates().0.is_empty(), "no answer stands");
+
+    // The pool places request 1's withdrawn reservation: its positions are released, and it is
+    // asked again too.
+    s.take(grow.placed());
+    let answered = settled(&mut s);
     assert!(contains(
-        &out,
+        &answered,
         |o| matches!(o, Output::Release(r) if r.request() == 1)
     ));
+    out.extend(answered);
     let mut asked: Vec<RequestId> = out
         .iter()
         .filter_map(|output| match output {
@@ -483,7 +579,6 @@ fn an_invalidated_answer_launches_only_with_the_models_new_answer() {
         .collect();
     asked.sort_unstable();
     assert_eq!(asked, vec![1, 2]);
-    assert!(!s.deciding());
     assert!(s.candidates().0.is_empty(), "no answer stands");
 
     for output in out {

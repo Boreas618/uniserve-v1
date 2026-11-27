@@ -1496,11 +1496,13 @@ spec fn table_freed(
 }
 
 /// The position in context `c` of `s` from which `Trim(r, keep)` on `p` hands the cells it
-/// empties to `dropped` rather than `released`: for a `Short` (`split`), the lowest watermark of
-/// the steps it drops; otherwise past every position, so every emptied cell is released.
+/// empties to `dropped` rather than `released`: when it drops a reservation the pool has not
+/// placed (`split`: a `Short`, or a `Withdraw` of an unplaced step), the lowest watermark of the
+/// unplaced steps (`spec_short_mark`); otherwise past every position, so every emptied cell is
+/// released.
 spec fn trim_mark(s: Contexts, p: Request, keep: int, split: bool, c: int) -> int {
     if split {
-        spec_low_mark(p.steps@, keep, p.steps@.len() as int, s.decls@[c].ahead as nat)
+        spec_short_mark(s, p, c)
     } else {
         usize::MAX as int
     }
@@ -1857,10 +1859,12 @@ fn release_table(
 /// reservation's end is released (its contents go). Visits only the blocks between the kept
 /// reservation's end and the old one's, past which the request holds no private block.
 ///
-/// Returns the cells emptied as `(released, dropped)`. For a `Short` (`split`), whose dropped
-/// steps the pool has not placed, a cell of a block starting at or past the lowest watermark of
-/// those steps (`trim_mark`) only they made private, and the pool already gave it up: it is
-/// `dropped`, and every other one `released`. Otherwise every cell emptied is `released`.
+/// Returns the cells emptied as `(released, dropped)`. When `split` (the trim drops a reservation
+/// the pool has not placed: a `Short`, or a `Withdraw` of an unplaced step), a cell of a block
+/// starting at or past the lowest watermark of the unplaced steps (`trim_mark`) only those
+/// reservations made private: the pool holds it only until it answers their `Grow`, and gives it
+/// up if it answers short, so it is `dropped`, and every other one `released`. Otherwise every
+/// cell emptied is `released`.
 fn trim_request(
     req: &mut Request,
     keep: usize,
@@ -1880,8 +1884,7 @@ fn trim_request(
         b == s.block_size,
         ni == s.num_indices,
         keep <= old(req).steps@.len(),
-        split ==> keep < old(req).steps@.len(),
-        split ==> forall|j: int| keep <= j < old(req).steps@.len() ==> !(#[trigger] old(req).steps@[j]).placed,
+        split ==> spec_placed_count(old(req).steps@) < old(req).steps@.len(),
     ensures
         spec_trim(s, *old(req), *final(req), keep as int),
         forall|x: (usize, usize)| #[trigger] res.0@.contains(x) <==> {
@@ -1912,8 +1915,9 @@ fn trim_request(
         by {
             assert(s.decl_ok(s.decls@[c]));
         };
-        // Every step a `Short` drops is an unplaced reservation within the length limit.
-        assert forall|j: int| split && keep <= j < p.steps@.len() implies
+        // Every step past the placed prefix is an unplaced reservation within the length limit.
+        lemma_placed_count_props(p.steps@);
+        assert forall|j: int| spec_placed_count(p.steps@) as int <= j < p.steps@.len() implies
             (#[trigger] p.steps@[j]).bound <= p.steps@[j].asked && p.steps@[j].asked <= s.max_len
         by {
             assert(step_entry(s, p, j));
@@ -1925,8 +1929,9 @@ fn trim_request(
     let kept_upper = upper_through(req, keep);
     let upper = upper_through(req, count);
 
-    // Each context's mark: the lowest watermark of the dropped steps for a `Short`, else past
-    // every position.
+    // Each context's mark: the lowest watermark of the unplaced steps when the trim drops one,
+    // else past every position. The unplaced steps follow the placed prefix.
+    let unplaced = placed_count(&req.steps);
     let mut marks: Vec<usize> = Vec::new();
     let mut c: usize = 0;
     while c < decls.len()
@@ -1935,8 +1940,9 @@ fn trim_request(
             marks@.len() == c,
             decls@ == s.decls@,
             *req == p,
-            split ==> keep < p.steps@.len(),
-            split ==> forall|j: int| keep <= j < p.steps@.len() ==>
+            unplaced as nat == spec_placed_count(p.steps@),
+            split ==> (unplaced as int) < p.steps@.len(),
+            forall|j: int| unplaced <= j < p.steps@.len() ==>
                 (#[trigger] p.steps@[j]).bound <= p.steps@[j].asked && p.steps@[j].asked <= s.max_len,
             s.config_wf(),
             forall|c2: int| 0 <= c2 < c ==> #[trigger] marks@[c2] as int == trim_mark(s, p, keep as int, split, c2),
@@ -1946,7 +1952,7 @@ fn trim_request(
             proof {
                 assert(s.decl_ok(s.decls@[c as int]));
             }
-            low_mark(&req.steps, keep, decls[c].ahead, Ghost(s.max_len))
+            low_mark(&req.steps, unplaced, decls[c].ahead, Ghost(s.max_len))
         } else {
             usize::MAX
         };
@@ -2298,9 +2304,13 @@ impl Contexts {
     }
 
     /// `Input::Withdraw`: running request `request`'s newest step, which has not run, is
-    /// dropped, and every private block past the reservation of the steps that stay is
-    /// released. Emits `Withdrawn` with the cells released; an input with no step, or whose
-    /// newest step ran, is rejected and changes nothing else.
+    /// dropped, and every private block past the reservation of the steps that stay is emptied.
+    /// Emits `Withdrawn` with the cells emptied. Of a placed step every one is `released`: the
+    /// pool holds them. Of a step the pool has not placed, the cells only the unplaced
+    /// reservations made private (at or past `spec_short_mark`) are `dropped`: the pool holds
+    /// them until it answers the reservation's `Grow`, and gives them up if it answers short, so
+    /// the caller releases them only once that answer states them placed. An input with no step,
+    /// or whose newest step ran, is rejected and changes nothing else.
     pub(crate) fn withdraw(&mut self, request: usize)
         requires
             old(self).wf(),
@@ -2324,13 +2334,26 @@ impl Contexts {
             self.emit(Output::Rejected { reason: "withdraw: the newest step ran" });
             return;
         }
+        // The placed steps form a prefix: the newest step is unplaced exactly when some step is.
+        let unplaced = !self.reqs[request].steps[count - 1].placed;
+        proof {
+            lemma_step_inv(pre);
+            assert(step_body(pre, pre.reqs@[request as int]));
+            lemma_placed_count_props(pre.reqs@[request as int].steps@);
+            if unplaced {
+                let steps = pre.reqs@[request as int].steps@;
+                if spec_placed_count(steps) >= steps.len() {
+                    assert(steps[count - 1].placed);
+                }
+            }
+        }
 
         let mut req = vacant_request();
         self.reqs.set_and_swap(request, &mut req);
         let (released, dropped) = trim_request(
             &mut req,
             count - 1,
-            false,
+            unplaced,
             &self.decls,
             self.block_size,
             self.num_indices,
@@ -2338,6 +2361,25 @@ impl Contexts {
             Ghost(request as int),
         );
         self.reqs.set_and_swap(request, &mut req);
+
+        // `Withdrawn` releases only the cells the pool holds whatever it answers, and drops the
+        // others, which only an unplaced reservation made private.
+        proof {
+            let p = pre.reqs@[request as int];
+            assert forall|x: (usize, usize)| #[trigger] released@.contains(x) implies
+                !unplaced || (x.1 as int) * (self.block_size as int) < spec_short_mark(pre, p, x.0 as int)
+            by {};
+            // Of a placed step the mark lies past every block: no cell is dropped.
+            assert forall|x: (usize, usize)| #[trigger] dropped@.contains(x) implies
+                unplaced && (x.1 as int) * (self.block_size as int) >= spec_short_mark(pre, p, x.0 as int)
+            by {
+                if !unplaced {
+                    lemma_mul_le(x.1 as int, pre.num_indices as int - 1, pre.block_size as int);
+                    assert((pre.num_indices as int - 1) * (pre.block_size as int)
+                        == (pre.num_indices as int) * (pre.block_size as int) - (pre.block_size as int)) by (nonlinear_arith);
+                }
+            };
+        }
 
         proof {
             assert(spec_withdraw(pre, *self, request)) by {

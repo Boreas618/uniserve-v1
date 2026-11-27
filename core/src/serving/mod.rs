@@ -42,8 +42,9 @@
 //!   one reserves each work's positions in `Contexts`, and each reservation is asked of the
 //!   buffer pool ([`Grow`]). Nothing launches yet.
 //! - **Placement**: the pool answers each [`Grow`] with [`Grow::placed`] or [`Grow::short`]. A
-//!   short reservation's step is dropped and its positions released ([`Release`]); the request
-//!   stays ready, with the positions the model stated. Once every remaining reservation is
+//!   short reservation's step is dropped; the pool gave up the blocks only it reserved, and the
+//!   positions the pool still holds past the steps that stay are released ([`Release`]); the
+//!   request stays ready, with the positions the model stated. Once every remaining reservation is
 //!   placed, the scheduler launches the answer, `Requests` records each work's step in flight,
 //!   and each group's batch leaves as a [`Launch`]: a `Launch` exists only after the core
 //!   accepted its step and the pool placed every position it writes.
@@ -399,16 +400,20 @@ pub enum Input {
     /// The scheduler admits requests again; a deadline of a drain no longer applies.
     Uncordon,
     /// The open answer is withdrawn whole: every reservation it holds, placed or not, is
-    /// withdrawn (its positions released) and nothing of it launches; each of its requests is
-    /// asked again. With no open answer it is refused. A scheduler whose pause must leave no
-    /// answer open (a change of declarations at the pause's boundary) gives it.
+    /// withdrawn and nothing of it launches; each of its requests is asked again. A placed
+    /// reservation's positions are released at once. Of one the pool has not answered, the
+    /// positions only it reserved are released once the pool answers its [`Grow`] placed, and
+    /// forgotten if it answers short; until then its request takes no step and is not resumed.
+    /// With no open answer it is refused. A scheduler whose pause must leave no answer open (a
+    /// change of declarations at the pause's boundary) gives it.
     Withdraw,
     /// What the model answered stands no more: the deployment's batch functions or the positions
     /// a step of each may carry changed at a step boundary (a kernel generation's graphs). The
     /// open answer, if any, is withdrawn whole as by [`Input::Withdraw`], and every running
     /// request with no question open, no reservation and no copy between hosts is asked again,
     /// the scheduler holding no positions for it until the model answers. A question still open
-    /// keeps waiting for its answer, which the model gives over what it serves then. A scheduler
+    /// keeps waiting for its answer, which the model gives over what it serves then. A request
+    /// whose withdrawn reservation awaits the pool's answer is asked again once it arrives. A scheduler
     /// gives it at the boundary that changes its graphs, so that no answer given before launches
     /// after it.
     Invalidate,
@@ -1189,6 +1194,25 @@ pub(crate) struct Entry {
     /// A copy of the request's positions between hosts the pool performs ([`Lend`],
     /// [`Import`]), until its end arrives.
     pub(crate) handoff: Option<Handoff>,
+    /// A reservation of the request withdrawn before the pool answered its [`Grow`], until that
+    /// answer arrives.
+    pub(crate) unanswered: Option<Unanswered>,
+}
+
+/// A withdrawn reservation whose [`Grow`] the pool has not answered. The pool holds the blocks
+/// of a `Grow` in the request's table from the moment it takes it, and gives them up if it
+/// answers short: the cells only that reservation reserved are released once the answer states
+/// them placed, and forgotten if it states the reservation short. Until then the request takes
+/// no step (the scheduler holds no position for it and the model's answers state none),
+/// resumption, move or copy between hosts, whose positions the answer could still change. With
+/// the answer the model is asked again for its next step, over the functions served then.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Unanswered {
+    /// The position through which the reservation asked for pages (its [`Grow`]'s `top`), which
+    /// the pool's answer names.
+    pub(crate) through: usize,
+    /// The `(context, index)` cells only the reservation reserved.
+    pub(crate) cells: Vec<(usize, usize)>,
 }
 
 /// A copy of a request's positions between hosts (P/D disaggregation).

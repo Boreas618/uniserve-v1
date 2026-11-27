@@ -536,7 +536,7 @@ fn ahead_reserves_past_the_bound_until_no_step_stays() {
 }
 
 #[test]
-fn withdraw_and_short_release_their_reservations() {
+fn withdraw_and_short_release_only_the_reservations_the_pool_placed() {
     let mut m = Contexts::new(2, 16, 4, 2, vec![mtp()], 1);
     let a = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6, 7]);
     admit_request(&mut m, a);
@@ -544,17 +544,18 @@ fn withdraw_and_short_release_their_reservations() {
     pick(&mut m, a, 2);
     assert_eq!(cell(&m, a, 0, 2), Cell::Own);
 
-    // Withdrawing the newest step releases what it alone reserved, whether or not the pool
-    // placed it (its table holds the blocks of a reservation it has not answered); the first
-    // keeps its drafter's position 2 (cell 1).
+    // Withdrawing the newest step, which the pool has not placed, empties what it alone
+    // reserved; the first keeps its drafter's position 2 (cell 1). Cell 2 only an unplaced
+    // reservation made private: the pool holds it until it answers that reservation's `Grow`,
+    // and gives it up if it answers short, so it is dropped, not released.
     let out = take(&mut m, Input::Withdraw { request: a });
     assert_eq!(
         out,
         vec![Output::Withdrawn {
             request: a,
             steps: 1,
-            released: vec![(0, 2)],
-            dropped: Vec::new(),
+            released: Vec::new(),
+            dropped: vec![(0, 2)],
         }]
     );
     assert_eq!((m.in_flight(a), m.upper(a)), (1, 2));
@@ -583,8 +584,21 @@ fn withdraw_and_short_release_their_reservations() {
     assert!(refused(&take(&mut m, Input::Withdraw { request: a })));
     commit(&mut m, a, Vec::new());
 
-    // Withdrawing the only step releases its whole reservation, the drafter's included.
+    // Withdrawing the only step, unplaced, drops its whole reservation, the drafter's
+    // included; withdrawing it once placed releases the same cells.
     pick(&mut m, a, 2);
+    let out = take(&mut m, Input::Withdraw { request: a });
+    assert_eq!(
+        out,
+        vec![Output::Withdrawn {
+            request: a,
+            steps: 1,
+            released: Vec::new(),
+            dropped: vec![(0, 1), (0, 2)],
+        }]
+    );
+    let placed = pick(&mut m, a, 2);
+    place(&mut m, a, placed);
     let out = take(&mut m, Input::Withdraw { request: a });
     assert_eq!(
         out,

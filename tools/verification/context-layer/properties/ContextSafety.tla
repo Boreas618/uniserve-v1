@@ -52,8 +52,9 @@
 (*                  request's positions                                    *)
 (*   C19 ShortHeld the private blocks of a request at or past the lowest   *)
 (*                  watermark of its unplaced reservations are those they  *)
-(*                  made private: a shortage releases only blocks the pool *)
-(*                  holds and drops, unreleased, the ones it gave up       *)
+(*                  made private: a shortage or a withdrawal releases only *)
+(*                  blocks the pool holds and drops, unreleased, the ones  *)
+(*                  only an unplaced reservation made private              *)
 (***************************************************************************)
 EXTENDS Contexts
 
@@ -218,6 +219,15 @@ ShortReleasesHeld ==
           Short(r) =>
               /\ \A x \in ShortReleased(r) : ~UnplacedGrew(r, x[1], x[2])
               /\ \A x \in ShortDropped(r) : UnplacedGrew(r, x[1], x[2])]_vars
+
+\* C19: a withdrawal hands the pool back at once only blocks the pool holds
+\* whatever it answers, and leaves to the pool's answer only blocks an
+\* unplaced reservation made private.
+WithdrawReleasesHeld ==
+    [][\A r \in Requests :
+          Withdraw(r) =>
+              /\ \A x \in WithdrawReleased(r) : ~UnplacedGrew(r, x[1], x[2])
+              /\ \A x \in WithdrawDropped(r) : UnplacedGrew(r, x[1], x[2])]_vars
 
 HandoffKeeps ==
     [][\A r \in Requests :
