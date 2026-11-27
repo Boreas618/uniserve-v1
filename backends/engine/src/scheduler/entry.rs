@@ -46,6 +46,12 @@ pub(super) struct Entry {
     pub(super) seen: bool,
     /// The positions its admission found cached (`Map::prefix`).
     pub(super) cached: u32,
+    /// Whether its commits publish the blocks they fill (`Arrival::no_write` negated): its cache
+    /// policy writes, narrowed at its admission to whether the deployment then caches prefixes
+    /// (`kv_cache.prefix_caching`). A request that publishes nothing takes no checkpoint of its
+    /// overwritten contexts either, so every page it needs follows from this as the machine
+    /// holds it.
+    pub(super) writes: bool,
     /// The checkpoint of its overwritten contexts to restore before its first row, by its
     /// position in the request's state table, when its admission mapped a cached prefix.
     pub(super) restore: Option<u32>,
@@ -147,6 +153,7 @@ impl Entry {
         }
         let mut prompt = input.prompt_token_ids.clone();
         prompt.extend_from_slice(&input.generated_token_ids);
+        let writes = input.cache.write;
         Self {
             input,
             prompt,
@@ -157,6 +164,7 @@ impl Entry {
             owner: None,
             seen: false,
             cached: 0,
+            writes,
             restore: None,
             scored: 0,
             credit: window,

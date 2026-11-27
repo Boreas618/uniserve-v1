@@ -294,6 +294,36 @@ fn a_request_that_reads_nothing_pins_nothing_and_one_that_writes_nothing_commits
     assert_eq!(harness.tokens(RequestId(3)).len(), 12);
 }
 
+/// A deployment that caches no prefixes (`kv_cache.prefix_caching = false`) neither writes nor
+/// reads them, whatever the requests' cache policies say: a request commits no block, and a
+/// request of the same prompt maps no cached prefix and computes its prompt from position 0.
+/// Switched on again, the requests admitted from then on commit their blocks (SD §4.3
+/// "Reading", "Writing").
+#[test]
+fn a_deployment_that_caches_no_prefixes_commits_and_maps_no_block() {
+    let mut harness = Deployment::tokens().build();
+    harness.tune(|tuning| tuning.prefix_caching = false);
+    harness.step();
+
+    let first = served(&mut harness, token(1, 13, 4));
+    assert!(commits(&harness, first).is_empty());
+
+    let mut same = token(2, 13, 4);
+    same.prompt_token_ids = prompt(1, 13);
+    let skip = (harness.batches().len(), harness.taken().len());
+    let same = harness.submit(same);
+    harness.settle(100);
+    assert!(pins(&harness, skip.1).is_empty());
+    assert_eq!(cached(&harness, same), 0);
+    assert_eq!(first_written(&harness, same, skip.0), 0);
+    assert_eq!(harness.tokens(same).len(), 4);
+
+    harness.tune(|tuning| tuning.prefix_caching = true);
+    harness.step();
+    let cached_again = served(&mut harness, token(3, 13, 4));
+    assert_eq!(commits(&harness, cached_again).len(), 4);
+}
+
 /// A resumed request's prompt holds the tokens it generated before: its admission pins the
 /// blocks the request it continues committed over its prompt and those tokens, its prefill
 /// starts after them, and it generates the rest of its budget (SD §4.3: "the chain of a resumed
