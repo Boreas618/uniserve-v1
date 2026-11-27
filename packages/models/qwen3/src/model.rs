@@ -34,6 +34,16 @@ impl FeedForward {
     }
 }
 
+/// The attention heads of every layer of the model `config` states, whole.
+fn heads(config: &Config) -> Heads {
+    Heads {
+        heads: config.num_attention_heads,
+        kv_heads: config.num_key_value_heads,
+        head_dim: config.head_dim,
+        max_kv_len: config.max_position_embeddings,
+    }
+}
+
 /// One decoder layer.
 struct DecoderLayer {
     input_layernorm: RmsNorm,
@@ -48,12 +58,7 @@ impl DecoderLayer {
             1 => Parallel::None,
             _ => Parallel::Column(mesh.tensor),
         };
-        let heads = Heads {
-            heads: config.num_attention_heads,
-            kv_heads: config.num_key_value_heads,
-            head_dim: config.head_dim,
-            max_kv_len: config.max_position_embeddings,
-        };
+        let heads = heads(config);
         // A member of a sequence split attends its share of the heads of every row.
         let self_attn = match mesh.sequence.parts {
             1 => Attention::new(
@@ -203,14 +208,15 @@ impl Model for Qwen3 {
             true => weights.at("embed_tokens"),
             false => checkpoint.weights(dtype).at("lm_head"),
         };
-        // The key/value heads the rank's attention projects: its block of them under the split
-        // its layers divide heads by, the sequence axis's in a Ulysses group, the tensor axis's
-        // otherwise (`DecoderLayer::new`).
+        // The key/value heads the rank's attention projects under the split its layers divide
+        // heads by, the sequence axis's in a Ulysses group, the tensor axis's otherwise
+        // (`DecoderLayer::new`): its block of them, or the one head it shares with the ranks
+        // that replicate it when the split outnumbers them.
         let heads_split = match mesh.sequence.parts {
             1 => mesh.tensor,
             _ => mesh.sequence,
         };
-        let kv_heads = Slice::of(heads_split, config.num_key_value_heads);
+        let kv_heads = heads(&config).kv_slice(heads_split)?;
 
         Ok(Self {
             lm_head: Head::vocab_parallel(

@@ -28,10 +28,11 @@
 //! Over a tensor split a rank holds its share of the query heads with their gates and of
 //! `o_proj`'s columns, whose partial products the group sums, and the key/value heads its query
 //! heads read: its share of them, or, when the split exceeds them, the one head its consecutive
-//! ranks share (`Split::over`). The indexer is replicated: every rank selects the same tokens.
+//! ranks share (`layers::nn::kv_split`). The indexer is replicated: every rank selects the same
+//! tokens.
 
 use evoserve::context;
-use layers::nn::{Linear, Partial, Rotary, RowLinear, centred_rms_norm as norm};
+use layers::nn::{Linear, Partial, Rotary, RowLinear, centred_rms_norm as norm, kv_split};
 use layers::ops::{
     ActAndMul, ActAndMulArgs, ApplyRotaryEmb, ApplyRotaryEmbArgs, INDEX_KEYS, IndexPut,
     IndexPutArgs, IndexScores, IndexScoresArgs, IndexedAttention, IndexedAttentionArgs, KvWrite,
@@ -95,13 +96,14 @@ impl Attention {
 
         let tensor = mesh.tensor;
         let parts = tensor.parts as usize;
-        if !config.num_attention_heads.is_multiple_of(parts) {
-            return Err(Error::new(format!(
-                "a tensor split of {parts} does not divide {} query heads",
-                config.num_attention_heads
-            )));
-        }
-        let kv = tensor.over(config.num_key_value_heads)?;
+        // Each rank projects its block of the query heads and the key/value heads they read: a
+        // block of them, or the one head it shares with consecutive ranks when the split
+        // outnumbers them.
+        let kv = kv_split(
+            tensor,
+            config.num_attention_heads,
+            config.num_key_value_heads,
+        )?;
         let column = |split: Split| match split.parts {
             1 => Parallel::None,
             _ => Parallel::Column(split),

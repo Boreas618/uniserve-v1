@@ -501,6 +501,62 @@ fn the_qwen3_package_profiles_every_rank_of_every_split() {
     assert_splits_profile(QWEN3_30B_A3B, "qwen3", SPLITS, &[]);
 }
 
+/// Qwen3-30B-A3B split 8 ways, more ranks than its 4 key/value heads, along the tensor axis and
+/// along a Ulysses sequence split under either projection: every rank opens through the Qwen3
+/// package and profiles, each holding its 4 of the 32 query heads and the one key/value head they
+/// read, which it shares with the consecutive rank beside it (rank `r` keeps head `r / 2`), as
+/// its context's keys and values declare.
+#[test]
+#[ignore = "reads the Hugging Face release Qwen/Qwen3-30B-A3B and builds a package for wasm32"]
+fn the_qwen3_package_replicates_key_value_heads_over_a_larger_split() {
+    use evoserve::context::Slice;
+
+    let shapes: [Shape; 3] = [
+        ("tensor split of 8", tensor_rank, 8),
+        ("sequence split of 8 gathering rows", sequence_gather_rank, 8),
+        (
+            "sequence split of 8 exchanging projections",
+            sequence_exchange_rank,
+            8,
+        ),
+    ];
+    for (shape, placed, ranks) in shapes {
+        for rank in 0..ranks {
+            let what = format!("{QWEN3_30B_A3B} {shape}, rank {rank}");
+            let split = placed(ranks, rank);
+            let model = loaded(QWEN3_30B_A3B, Some("qwen3"), &split)
+                .unwrap_or_else(|error| panic!("{what}: {error}"));
+
+            let held = Slice {
+                extent: 4,
+                start: rank as usize / 2,
+                count: 1,
+            };
+            let contexts = model.contexts();
+            let kv = contexts
+                .iter()
+                .find(|context| context.is_paged())
+                .unwrap_or_else(|| panic!("{what}: no appended context"));
+            for shard in &kv.shards {
+                let shard = shard
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{what}: a field of no split"));
+                assert_eq!(
+                    (shard.dim, shard.slices.as_slice()),
+                    (0, &[held][..]),
+                    "{what}"
+                );
+            }
+
+            let axis = [split.tensor, split.sequence.split]
+                .into_iter()
+                .find(|axis| axis.size() > 1)
+                .expect("a split axis");
+            assert_rank_profiles(&what, &model, &[axis], None);
+        }
+    }
+}
+
 /// Every rank of every split of Qwen3.6-35B-A3B profiles through the Qwen3.6 package: the tensor
 /// splits of 2 and 4 (its two key/value heads replicated at 4), with whole experts or split ones;
 /// it refuses the pipeline that does not divide its 40 layers evenly by kind, and every sequence

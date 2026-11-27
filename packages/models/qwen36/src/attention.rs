@@ -12,7 +12,7 @@
 use layers::quantization::Quantization;
 use std::ops::Range;
 
-use layers::nn::{Heads, Linear, Partial, RmsNorm, RowLinear};
+use layers::nn::{Heads, Linear, Partial, RmsNorm, RowLinear, kv_split};
 use layers::ops::{
     DEFAULT_SPAN, GatedScatter, GatedScatterArgs, RopeKvStage, RopeKvStageArgs, StagedAttention,
     StagedAttentionArgs,
@@ -48,8 +48,8 @@ impl GatedAttention {
     /// tensor axis of `mesh`: each rank projects its block of the query heads with their gates
     /// and the key and value heads they read, and the output projection sums the ranks' heads.
     /// A rank's key and value heads are its block of them, or, when the split exceeds them, the
-    /// one head its consecutive ranks share ([`Split::over`]), as vLLM's and SGLang's attention
-    /// replicates them.
+    /// one head its consecutive ranks share ([`kv_split`]), as vLLM's and SGLang's
+    /// attention replicates them.
     ///
     /// # Errors
     ///
@@ -64,19 +64,10 @@ impl GatedAttention {
         eps: f32,
     ) -> Result<Self> {
         let tensor = mesh.tensor;
-        let parts = tensor.parts.max(1) as usize;
-        if !heads.heads.is_multiple_of(parts) {
-            return Err(Error::new(format!(
-                "a tensor split of {parts} does not divide {} query heads",
-                heads.heads
-            )));
-        }
-        let kv = tensor.over(heads.kv_heads)?;
+        let kv = kv_split(tensor, heads.heads, heads.kv_heads)?;
 
         let head_dim = heads.head_dim;
         let full_query = heads.heads * head_dim;
-        let local_heads = heads.heads / parts;
-        let local_kv_heads = heads.kv_heads / kv.parts as usize;
 
         // De-interleave `q_proj` (`[q_0, g_0, q_1, g_1, ...]`) at load time and concatenate
         // `[Q | Gate | K | V]` along axis 0 into a single fused input projection.
@@ -102,11 +93,7 @@ impl GatedAttention {
             ],
         )?;
 
-        let heads = Heads {
-            heads: local_heads,
-            kv_heads: local_kv_heads,
-            ..heads
-        };
+        let heads = heads.split(tensor)?;
 
         Ok(Self {
             qkv_gate,

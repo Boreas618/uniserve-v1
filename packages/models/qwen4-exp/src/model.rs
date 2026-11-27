@@ -1,7 +1,7 @@
 //! The model: open, declare, next, forward.
 
 use layers::nn::{
-    Embedding, GatedDeltaNet, Head, Linear, Mlp, Moe, Rotary, Routing, SparseMoe, sample,
+    Embedding, GatedDeltaNet, Head, Linear, Mlp, Moe, Rotary, Routing, SparseMoe, kv_split, sample,
     token_history,
 };
 use layers::prelude::*;
@@ -428,8 +428,13 @@ impl Model for Qwen4Exp {
         // The key/value heads a rank holds: its share, or the one head its consecutive ranks
         // share when the split exceeds them. The gated delta layers' state is the rank's share
         // of their heads; the PLE windows and the rings are every rank's whole.
-        let kv_heads =
-            text.num_key_value_heads / mesh.tensor.over(text.num_key_value_heads)?.parts as usize;
+        let kv_heads = text.num_key_value_heads
+            / kv_split(
+                mesh.tensor,
+                text.num_attention_heads,
+                text.num_key_value_heads,
+            )?
+            .parts as usize;
 
         Ok(Self {
             hyper_connection_mixer: HyperConnection::new(
