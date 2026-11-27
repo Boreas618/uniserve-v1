@@ -4120,10 +4120,7 @@ impl Scheduler {
         // The bytes per arena a running request's pages hold through its computed positions.
         let held_bytes = |request: RequestId| {
             let computed = self.serving.view(request.0).map_or(0, |view| view.computed);
-            let writes = self
-                .cache
-                .get(&request)
-                .is_none_or(|entry| entry.input.cache.write);
+            let writes = self.cache.get(&request).is_none_or(|entry| entry.writes);
             self.needs(index, computed, writes).unwrap_or_default()
         };
         // The requests already giving way free their pages once their steps end, and the loads
