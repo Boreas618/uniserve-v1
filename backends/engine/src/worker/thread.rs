@@ -234,7 +234,7 @@ impl Thread {
                     tracing::warn!(
                         device = ?self.device,
                         %error,
-                        in_flight = self.queue.performing().as_deref().unwrap_or_default(),
+                        in_flight = self.queue.turn().as_deref().unwrap_or_default(),
                         "a worker's job failed"
                     );
                     self.queue.complete(submission, Err(error));
