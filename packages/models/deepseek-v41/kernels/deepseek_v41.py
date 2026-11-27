@@ -28,6 +28,7 @@ side.
 
 import triton
 import triton.language as tl
+from evoserve_kernels import dependent_launch
 
 # The largest finite E4M3 value, the bound an activation is quantized against.
 FP8_MAX = tl.constexpr(448.0)
@@ -458,6 +459,7 @@ def route(
     PADDED: tl.constexpr,  # noqa: N803
     TOP: tl.constexpr,  # noqa: N803
     LANES: tl.constexpr,  # noqa: N803
+    PDL: tl.constexpr,  # noqa: N803
 ):
     """One token's routes: its experts and their weights.
 
@@ -468,6 +470,8 @@ def route(
     its weights' FP32 bits. ``PADDED`` is ``EXPERTS`` rounded up to a power
     of two.
     """
+    # The router logits come from the grid before this one.
+    dependent_launch.prologue(PDL)
     token = tl.program_id(0).to(tl.int64)
     experts = tl.arange(0, PADDED)
     real = experts < EXPERTS
@@ -2335,6 +2339,7 @@ def engram_hash(
     LAYERS: tl.constexpr,  # noqa: N803
     NGRAM: tl.constexpr,  # noqa: N803
     HEADS: tl.constexpr,  # noqa: N803
+    PER_TOKEN_HISTORY: tl.constexpr,  # noqa: N803
     REQUESTS: tl.constexpr,  # noqa: N803
 ):
     """Each token's engram table rows: the hashes of the n-grams ending at it.
@@ -2346,18 +2351,32 @@ def engram_hash(
     running value is the ``n + 1``-gram's hash, taken modulo each head's
     prime (``primes`` ``[LAYERS, NGRAM - 1, HEADS]``) and offset to its range
     of the table (``starts`` ``[LAYERS, (NGRAM - 1) · HEADS]``). ``out``
-    ``[tokens, LAYERS, (NGRAM - 1) · HEADS]`` I32. The ids before the
-    request's first position of the step are its ``history`` row
-    (``[requests, NGRAM - 1]`` U32, oldest first, the pad token's before the
-    sequence).
+    ``[tokens, LAYERS, (NGRAM - 1) · HEADS]`` I32. When ``PER_TOKEN_HISTORY``
+    is true (decode and speculative verification), ``history`` is
+    ``[tokens, NGRAM - 1]`` U32 giving the exact preceding ids for each token;
+    otherwise it is ``[requests, NGRAM - 1]`` U32 before each request's first
+    position of the step (oldest first, pad before the sequence).
     """
     token = tl.program_id(0).to(tl.int32)
     max_tok = (tokens - 1).to(tl.int32)
-    if requests == tokens:
-        off_t = tl.load(offsets_ptr + token).to(tl.int32)
-        if off_t == token:
-            request = token
-            start = token
+    if PER_TOKEN_HISTORY:
+        history = history_ptr + token.to(tl.int64) * (NGRAM - 1)
+        position = 0
+        first = 0
+    else:
+        if requests == tokens:
+            off_t = tl.load(offsets_ptr + token).to(tl.int32)
+            if off_t == token:
+                request = token
+                start = token
+            else:
+                request = _request(offsets_ptr, requests, token, REQUESTS).to(
+                    tl.int32
+                )
+                start = tl.minimum(
+                    tl.maximum(tl.load(offsets_ptr + request).to(tl.int32), 0),
+                    max_tok,
+                ).to(tl.int32)
         else:
             request = _request(offsets_ptr, requests, token, REQUESTS).to(
                 tl.int32
@@ -2366,15 +2385,9 @@ def engram_hash(
                 tl.maximum(tl.load(offsets_ptr + request).to(tl.int32), 0),
                 max_tok,
             ).to(tl.int32)
-    else:
-        request = _request(offsets_ptr, requests, token, REQUESTS).to(tl.int32)
-        start = tl.minimum(
-            tl.maximum(tl.load(offsets_ptr + request).to(tl.int32), 0),
-            max_tok,
-        ).to(tl.int32)
-    position = tl.maximum(tl.load(positions_ptr + token).to(tl.int32), 0)
-    first = tl.load(positions_ptr + start).to(tl.int32)
-    history = history_ptr + request.to(tl.int64) * (NGRAM - 1)
+        position = tl.maximum(tl.load(positions_ptr + token).to(tl.int32), 0)
+        first = tl.load(positions_ptr + start).to(tl.int32)
+        history = history_ptr + request.to(tl.int64) * (NGRAM - 1)
     cols: tl.constexpr = (NGRAM - 1) * HEADS
     heads = tl.arange(0, HEADS)
 
@@ -2389,6 +2402,7 @@ def engram_hash(
             0,
             vocabulary,
             NGRAM,
+            PER_TOKEN_HISTORY,
         ) * _multiplier(multipliers_ptr, layer * NGRAM)
         for shift in tl.static_range(1, NGRAM):
             normalized = _normalized(
@@ -2401,6 +2415,7 @@ def engram_hash(
                 shift,
                 vocabulary,
                 NGRAM,
+                PER_TOKEN_HISTORY,
             )
             rolling = rolling ^ (
                 normalized * _multiplier(multipliers_ptr, layer * NGRAM + shift)
@@ -2428,19 +2443,27 @@ def _normalized(
     shift,
     vocabulary,
     NGRAM: tl.constexpr,  # noqa: N803
+    PER_TOKEN_HISTORY: tl.constexpr,  # noqa: N803
 ):  # noqa: N803, E501
     """The normalized id ``shift`` positions before a token's.
 
-    From the step's ids at or after the request's first position of the
-    step, else from the request's history row, whose last id is the one
-    before that first position.
+    When ``PER_TOKEN_HISTORY`` is true, ``shift == 0`` reads ``ids[token]``
+    and ``shift >= 1`` reads ``history[NGRAM - 1 - shift]`` directly.
+    Otherwise, reads from the step's ids at or after the request's first
+    position of the step, else from the request's history row.
     """
-    source = position - shift
-    in_step = source >= first
-    back = tl.minimum(tl.maximum(first - source, 1), NGRAM - 1)
-    stepped = tl.load(ids_ptr + tl.maximum(token - shift, 0)).to(tl.int64)
-    earlier = tl.load(history + (NGRAM - 1) - back).to(tl.int64)
-    id = tl.where(in_step, stepped, earlier)
+    if PER_TOKEN_HISTORY:
+        if shift == 0:
+            id = tl.load(ids_ptr + token).to(tl.int64)
+        else:
+            id = tl.load(history + (NGRAM - 1) - shift).to(tl.int64)
+    else:
+        source = position - shift
+        in_step = source >= first
+        back = tl.minimum(tl.maximum(first - source, 1), NGRAM - 1)
+        stepped = tl.load(ids_ptr + tl.maximum(token - shift, 0)).to(tl.int64)
+        earlier = tl.load(history + (NGRAM - 1) - back).to(tl.int64)
+        id = tl.where(in_step, stepped, earlier)
     return tl.load(map_ptr + tl.where((id >= 0) & (id < vocabulary), id, 0)).to(
         tl.int64
     )

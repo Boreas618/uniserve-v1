@@ -413,7 +413,8 @@ __global__ void __launch_bounds__(256) compress_aux_sm100(
 
   ATTN_OVL_PDL_WAIT();
 
-  const bool writes = (ovl_ld_i32(slots_ptr + tok_i32) >= 0);
+  const int32_t slot = ovl_ld_i32(slots_ptr + tok_i32);
+  const bool writes = (slot >= 0);
   const int32_t position = max(ovl_ld_i32(positions_ptr + tok_i32), 0);
   const bool active = writes && (((position + 1) % RATIO) == 0);
   if (!active) {
@@ -430,12 +431,13 @@ __global__ void __launch_bounds__(256) compress_aux_sm100(
                               ? tok_i32
                               : ovl_find_request_i32(offsets_ptr, req_i32, tok_i32);
       const int32_t pg_sz = static_cast<int32_t>(page_size);
-      const int32_t own_pg_idx = (pg_sz == 64) ? (position >> 6) : (position / pg_sz);
-      const int32_t own_pg_off = (pg_sz == 64) ? (position & 63) : (position % pg_sz);
-      const int32_t own_pg = ovl_ld_i32(tables_ptr + static_cast<int64_t>(req) * pitch + own_pg_idx);
       // Element offsets of the rows in each plane: the planes are fields of the context's pages
       // in the device arena, whose pages lie `page_stride` elements apart, a page's rows `width`.
-      s_own_idx = static_cast<int64_t>(own_pg) * page_stride + static_cast<int64_t>(own_pg_off) * width;
+      // The group's entry is written at its last position's cache slot (`page · page_size +
+      // offset`), the base's slot of that position where its block is writable; only the group's
+      // earlier member is read through the table.
+      s_own_idx = static_cast<int64_t>(slot / pg_sz) * page_stride +
+                  static_cast<int64_t>(slot % pg_sz) * width;
       if constexpr (RATIO == 2) {
         const int32_t pos0 = position - 1;
         const int32_t pg0_idx = (pg_sz == 64) ? (pos0 >> 6) : (pos0 / pg_sz);
