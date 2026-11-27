@@ -1080,14 +1080,14 @@ impl Scheduler {
     /// Takes back every answer of the model that has not launched, at a boundary that changed
     /// the functions the groups serve or the positions a step of each carries (a generation's
     /// graphs, [`Scheduler::set_graphs`]): an answer given before names a function or a width
-    /// the groups' graphs may no longer hold. The machine withdraws its open answer, the
-    /// placements a pause held back for it included, and asks every request again
-    /// (`Input::Invalidate`); a held answer is formed again over the groups' graphs now, and the
-    /// questions are answered over them.
+    /// the groups' graphs may no longer hold. The machine withdraws its open answer and asks
+    /// every request again (`Input::Invalidate`); a held answer is formed again over the groups'
+    /// graphs now, and the questions are answered over them. The placements a pause held back
+    /// for the withdrawn answer are given to the machine after it: it saw those reservations
+    /// unplaced, so it keeps their cells until the pool's answer, then releases them and asks
+    /// their requests again.
     pub(super) fn invalidate_answers(&mut self) {
-        // The open answer's placements the pause held back: the withdrawal releases their
-        // reservations, so no placement of them is given to the machine at `Resume`.
-        self.deferred_places.clear();
+        let placed = std::mem::take(&mut self.deferred_places);
 
         let held: Vec<RequestId> = self
             .cache
@@ -1109,6 +1109,9 @@ impl Scheduler {
         }
 
         self.take(Input::Invalidate);
+        for grow in placed {
+            self.take(grow.placed());
+        }
         self.perform();
     }
 
@@ -3956,6 +3959,11 @@ impl Scheduler {
                 self.preempted.pop_front();
                 continue;
             };
+            // A reservation of it withdrawn before the pool answered its `Grow` waits for that
+            // answer, which may still change what the pool holds at its positions.
+            if self.serving.unanswered(id.0) {
+                return;
+            }
             let record = self.record_len(id.0);
             // No resumption in a step whose decision found its group short (vLLM admits no
             // waiting request in a step that preempted); the published blocks no request holds

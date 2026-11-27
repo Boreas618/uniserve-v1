@@ -736,30 +736,46 @@ Short(r) ==
     /\ seen' = seen \cup {"short"}
     /\ UNCHANGED <<phase, rec, n, grp, live, lval, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
 
-\* What `Short(r)` hands back to the pool. The pool gave up the blocks of the
-\* reservations it could not place when it answered short; every other
-\* private block it holds. Below the lowest watermark of the dropped steps
-\* (a commit between two reservations can lower a later one's) the base
+\* What a trim that keeps the steps `keep` hands back to the pool. The pool
+\* holds the blocks of a reservation from the moment it takes it until it
+\* answers, and gives them up when it answers short; every other private block
+\* it holds whatever it answers. Below the lowest watermark of the unplaced
+\* steps (a commit between two reservations can lower a later one's) the base
 \* releases the private blocks past the kept reservation; at or past it, the
-\* blocks only a dropped reservation made private, which it drops without a
-\* release. `ShortReleasesUnplaced` releases every block past the kept
-\* reservation, those the pool gave up included.
-ShortKept(r) == SubSeq(steps[r], 1, Least(Placing(r)) - 1)
-ShortGone(r, c, k) ==
+\* blocks only an unplaced reservation made private, which it drops without a
+\* release (the caller releases them once the pool states them placed, and
+\* forgets them if it states them short). With every step placed, it releases
+\* every one. `loose` releases every block past the kept reservation, those
+\* only an unplaced reservation made private included.
+TrimGone(r, keep, c, k) ==
     /\ c \in Appended
     /\ tab[r][c][k] = Own
-    /\ (k - 1) * B >= n[r] + SumBounds(ShortKept(r)) + (IF ShortKept(r) # <<>> THEN Ahead[c] ELSE 0)
+    /\ (k - 1) * B >= n[r] + SumBounds(keep) + (IF keep # <<>> THEN Ahead[c] ELSE 0)
 ShortMark(r, c) == Least({steps[r][i].watermark[c] : i \in Placing(r)})
-ShortReleased(r) ==
+PoolHolds(r, c, k) == Placing(r) = {} \/ (k - 1) * B < ShortMark(r, c)
+TrimReleased(r, keep, loose) ==
     {x \in Contexts \X Indices :
-        /\ ShortGone(r, x[1], x[2])
-        /\ \/ (x[2] - 1) * B < ShortMark(r, x[1])
-           \/ "ShortReleasesUnplaced" \in Hazards}
-ShortDropped(r) ==
+        /\ TrimGone(r, keep, x[1], x[2])
+        /\ PoolHolds(r, x[1], x[2]) \/ loose}
+TrimDropped(r, keep, loose) ==
     {x \in Contexts \X Indices :
-        /\ ShortGone(r, x[1], x[2])
-        /\ (x[2] - 1) * B >= ShortMark(r, x[1])
-        /\ "ShortReleasesUnplaced" \notin Hazards}
+        /\ TrimGone(r, keep, x[1], x[2])
+        /\ ~PoolHolds(r, x[1], x[2])
+        /\ ~loose}
+
+\* What `Short(r)` hands back: the pool answered short, so it gave up what it
+\* dropped. `ShortReleasesUnplaced` releases those blocks too.
+ShortKept(r) == SubSeq(steps[r], 1, Least(Placing(r)) - 1)
+ShortReleased(r) == TrimReleased(r, ShortKept(r), "ShortReleasesUnplaced" \in Hazards)
+ShortDropped(r) == TrimDropped(r, ShortKept(r), "ShortReleasesUnplaced" \in Hazards)
+
+\* What `Withdraw(r)` hands back: the pool has not answered an unplaced
+\* reservation, so what it dropped waits for that answer.
+\* `WithdrawReleasesUnplaced` releases those blocks at once, which the pool
+\* refuses when it already answered short.
+WithdrawKept(r) == SubSeq(steps[r], 1, Len(steps[r]) - 1)
+WithdrawReleased(r) == TrimReleased(r, WithdrawKept(r), "WithdrawReleasesUnplaced" \in Hazards)
+WithdrawDropped(r) == TrimDropped(r, WithdrawKept(r), "WithdrawReleasesUnplaced" \in Hazards)
 
 (***************************************************************************)
 (* What else happens to a request's contexts.                              *)

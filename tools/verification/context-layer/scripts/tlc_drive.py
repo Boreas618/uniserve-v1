@@ -1323,8 +1323,13 @@ impl Driver {
             }
             "Withdraw" => {
                 let (r, s) = (r.unwrap(), s.unwrap());
-                let released = self.emptied(pre, post, r);
-                let dropped = Vec::new();
+                // What the unplaced reservations grew waits for the pool's answer: those cells
+                // are dropped, every other one emptied is released (all of them when every step
+                // is placed).
+                let unplaced = pre.steps[r].iter().position(|t| !t.placed).unwrap_or(pre.steps[r].len());
+                let grown = |c: usize, k: usize| pre.steps[r][unplaced..].iter().any(|t| t.grew[c].contains(&k));
+                let (dropped, released): (Vec<_>, Vec<_>) =
+                    self.emptied(pre, post, r).into_iter().partition(|(c, k)| grown(*c, *k));
                 self.expect(Input::Withdraw { request: s }, vec![Output::Withdrawn { request: s, steps: 1, released, dropped }], ctx);
                 self.asked[r].pop();
             }

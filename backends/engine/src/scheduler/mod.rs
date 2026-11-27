@@ -1262,10 +1262,16 @@ impl Scheduler {
         self.numerics = numerics;
         // The open answer leaves whole: some of its reservations may have been placed before the
         // pause and given to the machine, others after it and held back, and shorting the latter
-        // alone would leave the former all placed and launch them under the old numerics.
-        self.deferred_places.clear();
+        // alone would leave the former all placed and launch them under the old numerics. The
+        // machine keeps the cells only a withdrawn reservation it saw unplaced reserved until the
+        // pool's answer, so the placements held back are given to it after the withdrawal: the
+        // pool holds their blocks, which it then releases.
+        let placed = std::mem::take(&mut self.deferred_places);
         if self.serving.deciding() {
             self.take(Input::Withdraw);
+        }
+        for grow in placed {
+            self.take(grow.placed());
         }
         self.perform();
 

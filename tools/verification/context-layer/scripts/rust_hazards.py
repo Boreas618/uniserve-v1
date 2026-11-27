@@ -386,6 +386,23 @@ HAZARDS: tuple[Hazard, ...] = (
         verus=("contexts::ops_reserve", "*Contexts::short"),
     ),
     Hazard(
+        name="WithdrawReleasesUnplaced",
+        prop="WithdrawReleasesHeld",
+        # A withdrawal of a reservation the pool has not placed releases only
+        # the blocks below the lowest watermark of the unplaced steps, which the
+        # pool holds whatever it answers; the others wait for its answer.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_reserve.rs",
+                old="""            count - 1,
+            unplaced,""",
+                new="""            count - 1,
+            false,""",
+            ),
+        ),
+        verus=("contexts::ops_reserve", "*Contexts::withdraw"),
+    ),
+    Hazard(
         name="ForgetRunning",
         prop="Released",
         # Only an ended request's slot is forgotten.
