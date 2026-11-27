@@ -1890,9 +1890,16 @@ impl Session {
                 .cloned()
                 .collect();
             let loaded = self.compile_and_load(rank.device, &missing)?;
+            // The serving modules a replaced key names are no launch's of the candidate's: it
+            // holds them no more, so a commit leaves them to the release of unused modules.
+            let launched = super::generation::sourced_modules(&serving, &replaced);
+            let superseded: Vec<&compile::Key> = serving.difference(&launched).collect();
             candidates.push(Candidate {
-                kernels: Arc::new(next.with_modules(loaded)),
-                keys: rank.keys.clone(),
+                kernels: Arc::new(
+                    next.without_modules(superseded.iter().copied())
+                        .with_modules(loaded),
+                ),
+                keys: relabeled(&rank.keys, &replaced),
                 changed: replaced_paths(&rank.keys, &replaced),
                 replacement: None,
             });
@@ -1970,14 +1977,25 @@ impl Session {
         let wanted = crate::modules::kernels::module_keys(&keys)
             .map_err(|error| Failure::clean(format!("reading the candidate's keys: {error:#}")))?;
         let missing: BTreeSet<compile::Key> = wanted
-            .into_iter()
+            .iter()
             .filter(|key| rank.kernels.module(key).is_none())
+            .cloned()
             .collect();
         let loaded = self.compile_and_load(rank.device, &missing)?;
+        // The candidate's model launches exactly what its opening and its profile reached: it
+        // holds no other module of the serving generation, so a commit leaves those to the
+        // release of unused modules.
+        let unreached: Vec<compile::Key> = rank
+            .kernels
+            .module_keys()
+            .filter(|key| !wanted.contains(*key))
+            .cloned()
+            .collect();
         let kernels = Arc::new(
             rank.kernels
                 .next(generation)
                 .with_sources(Arc::clone(sources))
+                .without_modules(&unreached)
                 .with_modules(loaded),
         );
 
@@ -3087,6 +3105,28 @@ fn replaced_paths(keys: &Keys, replaced: &BTreeMap<compile::Key, compile::Key>) 
         .filter_map(|(_, entry)| entry.split(' ').next().map(str::to_owned))
         .collect::<BTreeSet<_>>()
         .into_iter()
+        .collect()
+}
+
+/// The launch entries of `keys` as a generation of other kernel sources launches them: every
+/// module key of an entry that `replaced` maps named by the key it maps to. What a committed
+/// candidate of other sources serves, so a later candidate keys its replacements, a revert
+/// among them, against the modules the committed one holds.
+fn relabeled(keys: &Keys, replaced: &BTreeMap<compile::Key, compile::Key>) -> Keys {
+    keys.iter()
+        .map(|(operator, entry)| {
+            let entry = entry
+                .split(' ')
+                .map(|word| {
+                    compile::Key::parse(word)
+                        .ok()
+                        .and_then(|key| replaced.get(&key))
+                        .map_or_else(|| word.to_owned(), |key| key.as_str().to_owned())
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            (operator.clone(), entry)
+        })
         .collect()
 }
 

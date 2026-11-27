@@ -118,6 +118,17 @@ impl Generation {
         self
     }
 
+    /// This generation without the modules of `keys`: what a successor made with [`Self::next`]
+    /// drops of its predecessor's modules once none of its launches reaches them, so a superseded
+    /// module is not kept loaded by every later generation.
+    #[must_use]
+    pub fn without_modules<'k>(mut self, keys: impl IntoIterator<Item = &'k Key>) -> Self {
+        for key in keys {
+            self.modules.remove(key);
+        }
+        self
+    }
+
     /// Computes the compile-cache key of `source` with `constants` for this generation's build.
     pub(crate) fn module_key<S: AsRef<str>, F: AsRef<[compile::File<S>]>>(
         &self,
@@ -296,7 +307,8 @@ impl Generation {
     }
 
     /// The generation numbered `number` with this one's build, sources, and modules: what an
-    /// update adds its modules to ([`Self::with_modules`]).
+    /// update adds its modules to ([`Self::with_modules`]) and drops the ones it supersedes from
+    /// ([`Self::without_modules`]).
     pub fn next(&self, number: u64) -> Generation {
         Generation {
             number,

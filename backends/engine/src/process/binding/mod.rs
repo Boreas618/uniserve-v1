@@ -1184,6 +1184,40 @@ impl WeightBinding {
             .collect()
     }
 
+    /// Each device on which this process now holds more beside its pools and the Storage
+    /// Server's storages than its ranks reserved there as their warm process
+    /// ([`Self::reserve_serving`]), with the bytes it holds and the bytes reserved: device memory
+    /// the GPU's quota does not count, which the process grew into after its ranks reserved, such
+    /// as kernel modules a generation loaded. Measured as the reservation was ([`measure`]), so
+    /// the caller measures at a quiescent batch boundary once deferred releases are flushed. None
+    /// before the ranks reserved, when no reservation states a budget.
+    ///
+    /// # Errors
+    ///
+    /// When NVML cannot state the process's storage on a device.
+    pub(crate) fn exceeding_reservation(&self) -> Result<Vec<(DeviceId, u64, u64)>> {
+        // The reservation of a device is its first rank's figure: the others reserve none there.
+        let mut reserved: BTreeMap<DeviceId, u64> = BTreeMap::new();
+        for (device, process) in self.warm_processes() {
+            *reserved.entry(device).or_default() += process;
+        }
+        if reserved.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let nvml = Nvml::init()?;
+        let devices = self.device_pools();
+        let mut exceeding = Vec::new();
+        for (device, reservation) in reserved {
+            let (pools, unattributed) = devices.get(&device).cloned().unwrap_or_default();
+            let process = measure(&nvml, device, &pools, unattributed)?;
+            if process > reservation {
+                exceeding.push((device, process, reservation));
+            }
+        }
+        Ok(exceeding)
+    }
+
     /// States `reservation` as `rank`'s process in its GPU's quota.
     fn reserve(&self, rank: &Rank, reservation: &Reservation) -> Result<()> {
         let total = rank.device.memory_info()?.total;
