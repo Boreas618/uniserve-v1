@@ -205,9 +205,16 @@ pub struct Scheduler {
     /// The machine's `Import` of each owner whose import the pool has not answered: P/D's
     /// borrower.
     importing: HashMap<OwnerId, evoserve_core::serving::Import>,
-    /// The bound of each import in `importing`, on the scheduler's clock: an import past it is
-    /// given up, and its request computes its prompt here ([`Scheduler::give_up_late_imports`]).
+    /// The bound of each import in `importing` the pool took, on the scheduler's clock: an
+    /// import past it is given up, and its request computes its prompt here
+    /// ([`Scheduler::give_up_late_imports`]). It times the copy alone: it starts once the import
+    /// is submitted into room its group's arenas hold.
     import_bounds: HashMap<OwnerId, Instant>,
+    /// The request of each import in `importing`, by owner, with its group's index, the
+    /// positions `top` it fills, and whether the pool took it: one not submitted waits for its
+    /// group's arenas to hold its pages (an arena's growth outstanding, a release) with no bound
+    /// running, and one the pool answers short waits again ([`Scheduler::submit_roomed_imports`]).
+    import_rooms: HashMap<OwnerId, (runtime::Request, usize, usize, bool)>,
     /// The transports the session's Storage Server crosses hosts by in a handoff, the first
     /// preferred, as it stated them when the session opened (`storage_config.handoff_transports`):
     /// an import reads the lent pages over the first.
@@ -655,6 +662,7 @@ impl Scheduler {
             lending: HashMap::new(),
             importing: HashMap::new(),
             import_bounds: HashMap::new(),
+            import_rooms: HashMap::new(),
             transports: opened.transports.clone(),
             session: opened.session,
             moving: HashMap::new(),
@@ -1044,6 +1052,8 @@ impl Scheduler {
         if self.pair.give_up_late_copies() > 0 {
             self.pair.flush(self.executor.as_ref());
         }
+        // An import waiting for room is submitted once its group's arenas hold its pages.
+        self.submit_roomed_imports();
         self.give_up_late_imports();
 
         // The machine's time: a drain's deadline is stated on the same clock.

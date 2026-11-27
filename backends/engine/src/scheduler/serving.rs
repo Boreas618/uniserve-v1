@@ -2380,7 +2380,7 @@ impl Scheduler {
             transport = ?runtime::transport_from_code(transport),
             "a handoff's import starts"
         );
-        self.pair.submit(runtime::Request::Import {
+        let request = runtime::Request::Import {
             owner,
             tables,
             lender: runtime::Lender {
@@ -2392,12 +2392,69 @@ impl Scheduler {
             push: false,
             transport,
             trace,
-        });
-        // The import's bound: as a copy of the positions it moves.
-        let tokens = u32::try_from(top.saturating_sub(base)).unwrap_or(u32::MAX);
-        let bound = self.clock.now() + self.config.copy_timeout(tokens);
-        self.import_bounds.insert(owner, bound);
+        };
+        let index = import.group() as usize;
         self.importing.insert(owner, import);
+        self.import_rooms.insert(owner, (request, index, top, false));
+        self.submit_roomed_imports();
+    }
+
+    /// Submits each import waiting for room whose group's arenas hold its pages now, and starts
+    /// its bound then: the bound times the copy of the positions it moves, never the wait for the
+    /// room its pages are placed in (a promoted target's arena growing into its predecessor's
+    /// memory, a release of another request's pages). An import whose pages its group's arenas
+    /// cannot hold even at the size their regions are numbered to, or one waiting while the
+    /// scheduler drains, is given up: its request computes its prompt here.
+    pub(super) fn submit_roomed_imports(&mut self) {
+        let waiting: Vec<(OwnerId, usize, usize)> = self
+            .import_rooms
+            .iter()
+            .filter(|(_, (_, _, _, submitted))| !submitted)
+            .map(|(owner, (_, index, top, _))| (*owner, *index, *top))
+            .collect();
+        for (owner, index, top) in waiting {
+            let never = !self.numbered_holds(index, top, true) || self.draining.is_some();
+            if never {
+                self.import_rooms.remove(&owner);
+                if let Some(import) = self.importing.remove(&owner) {
+                    tracing::warn!(
+                        request = import.request(),
+                        "no room will hold the pages of an import: the request computes its \
+                         prompt here"
+                    );
+                    self.count_import(None);
+                    self.take(import.failed());
+                    self.perform();
+                }
+                continue;
+            }
+            if !self.free_holds(index, top, true) {
+                continue;
+            }
+            let Some((request, _, _, submitted)) = self.import_rooms.get_mut(&owner) else {
+                continue;
+            };
+            *submitted = true;
+            self.pair.submit(request.clone());
+            // The import's bound: as a copy of the positions it moves.
+            if let Some(import) = self.importing.get(&owner) {
+                let (base, top) = import.positions();
+                let tokens = u32::try_from(top.saturating_sub(base)).unwrap_or(u32::MAX);
+                let bound = self.clock.now() + self.config.copy_timeout(tokens);
+                self.import_bounds.insert(owner, bound);
+            }
+        }
+    }
+
+    /// The pool answered the import of `owner` short of room for its pages, which it gave up
+    /// whole: the import waits for the room again, its bound stopped, and is submitted anew once
+    /// its group's arenas hold its pages ([`Scheduler::submit_roomed_imports`]).
+    fn import_short(&mut self, owner: OwnerId) {
+        self.import_bounds.remove(&owner);
+        if let Some((_, _, _, submitted)) = self.import_rooms.get_mut(&owner) {
+            *submitted = false;
+        }
+        self.submit_roomed_imports();
     }
 
     /// Gives up every import past its bound: its request ends as migratable, and the daemon
@@ -2414,6 +2471,7 @@ impl Scheduler {
             .collect();
         for owner in late {
             self.import_bounds.remove(&owner);
+            self.import_rooms.remove(&owner);
             if let Some(import) = self.importing.remove(&owner) {
                 self.count_import(None);
                 let id = RequestId(import.request());
@@ -3695,6 +3753,7 @@ impl Scheduler {
             }
             (runtime::Request::Import { owner, tables, .. }, Completion::Imported { .. }) => {
                 self.import_bounds.remove(owner);
+                self.import_rooms.remove(owner);
                 if let Some(import) = self.importing.remove(owner) {
                     let id = RequestId(import.request());
                     let (_, top) = import.positions();
@@ -3738,11 +3797,19 @@ impl Scheduler {
                     tracing::warn!(?request, "the buffer pool refused a request");
                 }
             }
+            // The pool found no room for the import's pages and gave it up whole: it waits for
+            // the room again rather than fail, since what holds it off is room, not the copy.
+            (runtime::Request::Import { owner, .. }, Completion::Shortage { .. })
+                if self.importing.contains_key(owner) =>
+            {
+                self.import_short(*owner);
+            }
             (
                 runtime::Request::Import { owner, .. },
                 Completion::Failed | Completion::Refused { .. },
             ) => {
                 self.import_bounds.remove(owner);
+                self.import_rooms.remove(owner);
                 if let Some(import) = self.importing.remove(owner) {
                     tracing::warn!(
                         request = import.request(),

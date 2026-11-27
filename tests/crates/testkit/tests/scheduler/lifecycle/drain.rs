@@ -860,3 +860,76 @@ fn an_import_past_its_bound_is_given_up_and_its_request_migrates() {
         .count();
     assert_eq!(entered, 0, "the late import's pages are entered nowhere");
 }
+
+/// P/D: the import's bound times the copy, not the wait for room. A continuation whose group's
+/// arena cannot hold the imported pages now, with growth outstanding (a promoted target growing
+/// into its predecessor's memory), waits for the room past the import's bound without giving the
+/// import up, and once the arena grew its import lands and the request runs on from the lent
+/// positions, computing none of them here.
+#[test]
+fn an_import_waiting_for_room_past_its_bound_lands_once_the_arena_grew() {
+    // Ten blocks: more than the room the arena keeps beside the lender's blocks below.
+    const PROMPT: u32 = 10 * BLOCK;
+    let mut harness = Deployment::tokens().build();
+    let mut request = token(1, PROMPT, BUDGET);
+    request.transfer = true;
+    // Nothing is published under keys, so the continuation finds the lent positions only by
+    // importing them.
+    request.cache.write = false;
+    let id = harness.submit(request.clone());
+    harness.run_until(50, |harness| harness.terminal(id).is_some());
+    let Some(Event::Migratable {
+        lend: Some(lend), ..
+    }) = harness.terminal(id)
+    else {
+        panic!("{:?}", harness.events(id));
+    };
+    let generated = harness.tokens(id);
+
+    // The arena keeps little more than the lent blocks, and grows later.
+    let kv = harness.region("kv-0");
+    let reached = harness.resize("kv-0", 12);
+    assert!(reached < 2 * 10, "the arena keeps less than two records: {reached}");
+    harness.apply(Message::Growing(kv, Some(256)));
+
+    let mut continuation = request;
+    continuation.transfer = false;
+    continuation.lend = Some(lend);
+    continuation.generated_token_ids = generated;
+    harness.submit(continuation);
+    harness.run(20);
+    harness.advance(proto::config::DEFAULT_PREFETCH_TIMEOUT_BASE * 4);
+    harness.run(20);
+    let migrated = |harness: &mut Harness| {
+        harness
+            .events(id)
+            .iter()
+            .filter(|event| matches!(event, Event::Migratable { .. }))
+            .count()
+            > 1
+    };
+    assert!(
+        !migrated(&mut harness),
+        "the import was given up while it waited for room: {:?}",
+        harness.events(id)
+    );
+
+    assert_eq!(harness.resize("kv-0", 256), 256);
+    harness.apply(Message::Growing(kv, None));
+    harness.run_until(200, |harness| {
+        harness.finished_with(id, FinishReason::MaxTokens) || migrated(harness)
+    });
+    assert!(
+        harness.finished_with(id, FinishReason::MaxTokens),
+        "{:?}",
+        harness.events(id)
+    );
+    assert!(
+        harness
+            .taken()
+            .iter()
+            .any(|request| matches!(request, Request::Import { .. })),
+        "the continuation imported the lent positions"
+    );
+    assert_eq!(harness.failure(), None);
+}
