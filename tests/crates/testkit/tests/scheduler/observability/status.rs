@@ -5,18 +5,25 @@
 //! (§3.8, §7.6).
 //!
 //! What a request's status is reaches the daemon as its events: `Scheduled` when it leaves the
-//! waiting queue, its tokens while it runs, and one terminal event when it ends, after which
-//! nothing more is sent for it.
+//! waiting queue, its tokens while it runs (each with its scores when the request asks for
+//! them), and one terminal event when it ends, after which nothing more is sent for it.
 
-use engine::batch::ErrorCode;
+use std::sync::Arc;
+
+use engine::batch::{Batch, ErrorCode};
 use engine::scheduler::{Message, Output};
-use proto::request::{Event, FinishReason, RejectionKind, RequestId, StopReason};
+use proto::request::{Event, FinishReason, RejectionKind, RequestId, StopReason, TokenLogprob};
+use testkit::executor::output_of;
 
 use crate::harness::{Deployment, EOS, Harness, chat_image, token};
 
 /// Tokens a case scripts: below the fake's sampled window, above every prompt's ids.
 const FIRST: u32 = 950;
 const SECOND: u32 = 951;
+
+/// Candidates a case's workers score beside the sampled token: tokens no request samples.
+const OTHER: u32 = 970;
+const THIRD: u32 = 971;
 
 /// Request `id`'s events as its life: `Scheduled` first (queued no later than scheduled), then
 /// only its tokens, then its terminal event last. Returns its tokens and its terminal event.
@@ -88,6 +95,123 @@ fn an_end_of_sequence_token_finishes_the_request_without_being_sent() {
         format!("{terminal:?}"),
         finished(FinishReason::Eos, None, 10, 3)
     );
+}
+
+/// Under `ignore_eos` an end-of-sequence token is a generated token like any other: it is sent,
+/// with its score when the request asks for scores, and the request runs to its limit; the one
+/// that reaches the limit is sent before the request finishes, so every token the usage counts
+/// is streamed (vLLM's `ignore_eos`; SD §7.2 "Stop conditions").
+#[test]
+fn an_end_of_sequence_token_is_sent_and_counted_under_ignore_eos() {
+    let mut harness = Deployment::tokens().build();
+    let mut request = token(1, 10, 3);
+    request.sampling.ignore_eos = true;
+    request.sampling.return_logprobs = true;
+    let id = harness.submit(request);
+    harness.sample(id, &[EOS, FIRST, EOS]);
+    harness.settle(100);
+
+    let events = harness.events(id);
+    let sent: Vec<(u32, Option<f32>)> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::TextToken { id, logprob } => Some((*id, *logprob)),
+            _ => None,
+        })
+        .collect();
+    let score = Some(testkit::text::LOGPROB);
+    assert_eq!(sent, [(EOS, score), (FIRST, score), (EOS, score)]);
+    let terminal = events.last().unwrap();
+    assert_eq!(
+        format!("{terminal:?}"),
+        finished(FinishReason::MaxTokens, None, 10, 3)
+    );
+}
+
+/// A token's scores reach the request that asked for them: the token is sent with its own score,
+/// then its candidates, cut to the token itself and the most likely others the request asked for,
+/// each once. A request beside it that asks for no scores is sent its tokens alone, though the
+/// workers scored them (SD §7.2 "Logprobs"; vLLM's `logprobs`).
+#[test]
+fn a_token_carries_the_scores_its_request_asked_for_and_no_other() {
+    let entry = |token_id, logprob| TokenLogprob {
+        token_id,
+        logprob,
+        rank: 1,
+    };
+    let mut harness = Deployment::tokens().build();
+
+    // The workers score every token they sample with a candidate list that names the token,
+    // another, the token again and a third.
+    let scores = move |batch: &Batch| {
+        let mut output = output_of(batch, None);
+        for call in &mut output.calls {
+            call.token_logprobs = call
+                .tokens
+                .iter()
+                .map(|token| {
+                    vec![
+                        entry(*token, -0.5),
+                        entry(OTHER, -0.75),
+                        entry(*token, -0.5),
+                        entry(THIRD, -2.0),
+                    ]
+                })
+                .collect();
+        }
+        Ok(output)
+    };
+    let _responses = harness.fake.clone().with_output(Arc::new(scores));
+
+    let mut asking = token(1, 10, 3);
+    asking.sampling.n_logprobs = 1;
+    let asking = harness.submit(asking);
+    let silent = harness.submit(token(2, 10, 3));
+    harness.settle(100);
+
+    // Each token of the asking request: its own score, then itself and the one other candidate
+    // it asked for.
+    let tokens = harness.tokens(asking);
+    assert_eq!(tokens.len(), 3);
+    // Events compare by their debug form: a score is a float, and `Event` states no equality.
+    let expected: Vec<String> = tokens
+        .iter()
+        .flat_map(|token| {
+            [
+                Event::TextToken {
+                    id: *token,
+                    logprob: Some(-0.5),
+                },
+                Event::TokenLogprobs {
+                    id: *token,
+                    candidates: vec![entry(*token, -0.5), entry(OTHER, -0.75)],
+                },
+            ]
+        })
+        .map(|event| format!("{event:?}"))
+        .collect();
+    let events = harness.events(asking);
+    let scored: Vec<String> = events
+        .into_iter()
+        .filter(|event| matches!(event, Event::TextToken { .. } | Event::TokenLogprobs { .. }))
+        .map(|event| format!("{event:?}"))
+        .collect();
+    assert_eq!(scored, expected);
+
+    // The silent request is sent its tokens alone.
+    let (silent_tokens, _) = lifecycle(&harness, silent);
+    assert_eq!(silent_tokens.len(), 3);
+    let unscored = harness.events(silent).into_iter().all(|event| {
+        !matches!(
+            event,
+            Event::TokenLogprobs { .. }
+                | Event::TextToken {
+                    logprob: Some(_),
+                    ..
+                }
+        )
+    });
+    assert!(unscored, "{:?}", harness.events(silent));
 }
 
 /// The events one batch's output produces reach the engine together, as one `Output::Events`

@@ -305,6 +305,67 @@ fn a_new_slot_starts_its_requests_history_bias_and_context() {
     assert!(batches[1..].iter().all(|batch| batch.new_slots.is_empty()));
 }
 
+/// One batch is served by one mode: greedily only while every row that samples is greedy (a
+/// temperature of zero, no penalty, no bias, no ban), with a draw as soon as one row draws. A
+/// batch flags the rows of a request with a bias and only those; a batch whose rows have none
+/// states no bias column (SD §3.4 `seal`; §2.3 `Columns::biased`).
+#[test]
+fn a_batch_is_greedy_only_while_no_row_draws_and_flags_its_biased_rows_alone() {
+    // Two greedy requests: every batch of theirs is greedy and states no bias.
+    let mut harness = Deployment::tokens().build();
+    let first = harness.submit(token(1, 6, 3));
+    let second = harness.submit(token(2, 8, 3));
+    harness.settle(100);
+    for batch in harness.batches_of(first) {
+        assert!(batch.requests.contains(&second), "{:?}", batch.requests);
+        let greedy = match batch.function.as_ref() {
+            "prefill" => StepMode::PREFILL_GREEDY,
+            _ => StepMode::DECODE_GREEDY,
+        };
+        assert_eq!(batch.shape.mode, greedy, "{}", batch.function);
+        assert!(batch.columns.biased.is_empty());
+    }
+
+    // A request with a logit bias beside a greedy one: its row draws, so every batch of the two
+    // draws, and only its row is flagged.
+    let mut harness = Deployment::tokens().build();
+    let greedy = harness.submit(token(1, 6, 3));
+    let mut request = token(2, 8, 3);
+    request.sampling.logit_bias = vec![(1300, 1.0)];
+    let biased = harness.submit(request);
+    harness.settle(100);
+    for batch in harness.batches_of(greedy) {
+        assert_eq!(batch.requests, [greedy, biased]);
+        let drawn = match batch.function.as_ref() {
+            "prefill" => StepMode::PREFILL_OUTPUT,
+            _ => StepMode::DECODE_SAMPLED,
+        };
+        assert_eq!(batch.shape.mode, drawn, "{}", batch.function);
+        assert_eq!(batch.columns.biased, [false, true]);
+    }
+}
+
+/// A chunk that does not end its prompt states the prompt token after it, which a model whose
+/// context reads ahead of its positions embeds at the chunk's last one; the chunk that ends the
+/// prompt states none, its own sample coming next (SD §3.4 `push_token_rows`: `following`).
+#[test]
+fn a_chunk_that_does_not_end_its_prompt_states_the_prompt_token_after_it() {
+    let mut harness = Deployment::tokens().chunk(8).build();
+    let id = harness.submit(token(1, 20, 2));
+    harness.settle(100);
+
+    let tokens = prompt(1, 20);
+    let following: Vec<i32> = harness
+        .batches_of_function(id, "prefill")
+        .iter()
+        .map(|batch| {
+            let row = batch.requests.iter().position(|of| *of == id).unwrap();
+            batch.columns.following.get(row).copied().unwrap_or(-1)
+        })
+        .collect();
+    assert_eq!(following, [tokens[8] as i32, tokens[16] as i32, -1]);
+}
+
 /// A model with a recurrent state decodes a request past its prompt to its length, every
 /// overwritten context snapshotted: a decode step inside a block crosses no boundary and takes no
 /// snapshot.

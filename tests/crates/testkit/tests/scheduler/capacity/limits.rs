@@ -468,3 +468,88 @@ fn step_values_take_effect_at_the_next_step() {
         assert_eq!(harness.tokens(id).len(), 4, "{}", harness.summary());
     }
 }
+
+/// A kernel generation's graphs bound the steps from the boundary that installs them on
+/// (`Message::SetGraphs`): every batch formed after it fits their shapes, and a request asking
+/// for more candidates a position than they compute is rejected at its arrival while one within
+/// them is served; the serving graphs, given back, bound the steps again as before (the
+/// generation's `max_logprobs` and buckets; the architecture's kernel generations).
+#[test]
+fn a_generation_s_graphs_bound_the_steps_from_the_next_one_on() {
+    const ROWS: u32 = 2;
+    const TOKENS: u32 = 16;
+
+    let serving = Deployment::tokens();
+    let mut harness = serving.clone().build();
+    let switch = |harness: &mut Harness, graphs: engine::scheduler::GraphLimits| {
+        let (reply, paused) = crossbeam_channel::bounded(1);
+        harness.apply(Message::Pause(reply));
+        harness.run_until(40, |_| !paused.is_empty());
+        let (reply, switched) = crossbeam_channel::bounded(1);
+        harness.apply(Message::SetGraphs(std::sync::Arc::new(graphs), reply));
+        switched.try_recv().unwrap();
+        harness.apply(Message::Resume);
+    };
+    let asking = |id: u64, candidates: u32| {
+        let mut request = token(id, 6, 2);
+        request.sampling.n_logprobs = candidates;
+        request
+    };
+    let ids: Vec<RequestId> = (1..=6)
+        .map(|id| harness.submit(token(id, 10, 12)))
+        .collect();
+    harness.run_until(50, |harness| harness.tokens(ids[0]).len() >= 2);
+
+    // The generation captures steps of two rows and sixteen prefill tokens, and three
+    // candidates a position.
+    let mut generation = Deployment::tokens().batch(ROWS, TOKENS).graphs();
+    generation.max_logprobs = 3;
+    switch(&mut harness, generation);
+    let formed = harness.batches().len();
+    let beyond = harness.submit(asking(7, 4));
+    let within = harness.submit(asking(8, 3));
+    let long = harness.submit(token(9, 40, 2));
+    harness.settle(400);
+
+    let Some((RejectionKind::Invalid, message)) = rejection(&harness, beyond) else {
+        panic!("{:?}", harness.events(beyond));
+    };
+    assert!(message.contains("logprobs"), "{message}");
+    for id in ids.iter().chain([&within, &long]) {
+        assert!(
+            matches!(harness.terminal(*id), Some(Event::Finished { .. })),
+            "{:?}",
+            harness.events(*id)
+        );
+    }
+    let after = harness.batches().split_off(formed);
+    assert!(!after.is_empty());
+    for batch in &after {
+        assert!(
+            batch.shape.rows <= ROWS && batch.shape.tokens <= TOKENS,
+            "{} of {} rows and {} tokens",
+            batch.function,
+            batch.shape.rows,
+            batch.shape.tokens
+        );
+    }
+
+    // The serving graphs again: a request of four candidates is served, and steps carry more
+    // than two rows.
+    switch(&mut harness, serving.graphs());
+    let formed = harness.batches().len();
+    let served: Vec<RequestId> = (10..=13).map(|id| harness.submit(asking(id, 4))).collect();
+    harness.settle(400);
+    for id in &served {
+        assert!(
+            matches!(harness.terminal(*id), Some(Event::Finished { .. })),
+            "{:?}",
+            harness.events(*id)
+        );
+    }
+    let widest = harness.batches()[formed..]
+        .iter()
+        .map(|batch| batch.shape.rows)
+        .max();
+    assert!(widest > Some(ROWS), "{widest:?}");
+}
