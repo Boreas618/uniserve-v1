@@ -13,7 +13,7 @@ publish = false
 # runs on. This crate depends on no workspace crate and links no CUDA.
 [dependencies]
 libc.workspace = true
-# Files mapped read-only (`Mapping`), such as a checkpoint's shards, which a loader reads in place.
+# Files mapped read-only (`Mapping`), such as a checkpoint's shards, whose headers a loader parses.
 memmap2.workspace = true
 # The MessagePack codec of the protocols whose messages are serde types (`msgpack`).
 rmp-serde.workspace = true

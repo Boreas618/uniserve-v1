@@ -574,30 +574,9 @@ impl<'a> WeightLoader<'a> {
         spans_in(source, key, &|name| checkpoint.tensor(name))
     }
 
-    /// The payload bytes of `spans`, concatenated in order.
-    ///
-    /// Consecutive spans of one tensor are read in one [`Checkpoint::payload`] call, so a strided
-    /// shard of an adapter-fused tensor, one span a row, reads the adapter's factors once.
+    /// The payload bytes of `spans`, concatenated in order ([`Checkpoint::gather`]).
     pub(crate) fn gather(&self, spans: &[Span<'_>]) -> Result<Vec<u8>> {
-        let total = spans.iter().map(|(_, range)| range.len()).sum();
-        let mut gathered = Vec::with_capacity(total);
-        let mut at = 0;
-
-        while at < spans.len() {
-            let location = spans[at].0;
-            let run = spans[at..]
-                .iter()
-                .take_while(|(other, _)| std::ptr::eq(*other, location))
-                .count();
-            let ranges = spans[at..at + run]
-                .iter()
-                .map(|(_, range)| (range.start, range.end))
-                .collect::<Vec<_>>();
-
-            gathered.extend(self.checkpoint.payload(location, &ranges)?);
-            at += run;
-        }
-        Ok(gathered)
+        self.checkpoint.gather(spans)
     }
 }
 
