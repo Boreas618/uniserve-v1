@@ -9,6 +9,13 @@
 //! values only state where the scheduler expects it to start. The workers find every page through
 //! their device tables, which the pool's placements entered before the launch (E1).
 //!
+//! A continued row's expected positions are stated again when its batch leaves the group's queue
+//! for the executor ([`Scheduler::restate`]): a batch can wait there behind others while an
+//! earlier step of its request lands with drafts rejected, and that landing takes the later steps
+//! back and releases the blocks past what they then reserve, which the workers' tables give up
+//! before the batch reaches them. The positions stated at the launch would name those blocks;
+//! those stated at the submission lie within what the request still holds (A4).
+//!
 //! What a row reads of the request is immutable (its sampling parameters, its prompt) or the
 //! machine's record (the tokens `Requests` committed, for the bans and the penalties' history).
 //!
@@ -89,6 +96,96 @@ impl Scheduler {
         Ok(batch)
     }
 
+    /// Where a row of request `row.request`'s step continued from the device is expected to
+    /// start: past the positions the machine counts committed and the bounds of the request's
+    /// launched steps before it that the machine still counts in flight, those launched at a step
+    /// below `step` (every launched step when `step` is `None`: the row's own launch is not kept
+    /// yet). A request's steps launch in the order the machine picked them, so these are the
+    /// steps the device runs before the row, and the device writes the row from the slot's
+    /// progress they leave.
+    ///
+    /// A landing that commits fewer positions than a step's bound takes every later step back
+    /// by the difference, so the base the machine picked the row's step at may have passed where
+    /// the device writes it. The expected positions are those the machine's reservation keeps for
+    /// the step now: below the reach of every later step's reservation, some of which may not
+    /// be placed yet, and within what the step's own placement covered (`base + bound`).
+    fn continued_start(&self, row: &LaunchRow, step: Option<u64>) -> usize {
+        let Some(view) = self.serving.view(row.request) else {
+            return row.base;
+        };
+        let before: usize = self
+            .launched
+            .values()
+            .filter(|launched| step.is_none_or(|step| launched.launch().step() < step))
+            .flat_map(|launched| launched.launch().rows())
+            .filter(|launched| launched.request == row.request)
+            .map(|launched| launched.bound)
+            .sum();
+        view.computed.saturating_add(before).min(row.base)
+    }
+
+    /// States again, from the machine's view now, the expected positions of each row of `batch`
+    /// that continues from the device ([`Scheduler::continued_start`]): its tokens' cache and
+    /// rotary positions, its sequence length and the position its draw is addressed at. `rows`
+    /// are the launched rows of the batch's calls, in their order, launched at the machine's
+    /// step `step`. A staged row, whose positions are its prompt's, is left as it is, and so is a
+    /// batch whose calls `rows` does not describe (a carrier of no rows, a media batch).
+    ///
+    /// The scheduler calls it as the batch leaves the group's queue for the executor (module
+    /// documentation): every release the machine stated before is stamped into the workers'
+    /// tables ahead of the batch, and every later one behind it.
+    pub(super) fn restate(&self, batch: &mut Batch, step: u64, rows: &[LaunchRow]) {
+        let columns = &mut batch.columns;
+        if columns.rows.calls.len() != rows.len() || columns.draws.len() != rows.len() {
+            return;
+        }
+        for (call, row) in columns.rows.calls.iter().zip(rows) {
+            if row.staged.is_some() {
+                continue;
+            }
+            let Some(entry) = self.cache.get(&RequestId(row.request)) else {
+                continue;
+            };
+            let index = call.rows.start as usize;
+            let span = columns
+                .rows
+                .query_offsets
+                .get(index)
+                .zip(columns.rows.query_offsets.get(index + 1))
+                .and_then(|(first, last)| {
+                    Some(usize::try_from(*first).ok()?..usize::try_from(*last).ok()?)
+                })
+                .filter(|span| {
+                    span.len() == row.bound && span.end <= columns.rows.cache_positions.len()
+                });
+            let Some(span) = span else {
+                continue;
+            };
+
+            let start = self.continued_start(row, Some(step));
+            let end = start + row.bound;
+            let stated = (start..end)
+                .map(|position| {
+                    Some((
+                        i32::try_from(position).ok()?,
+                        rotary(&entry.images, position)?,
+                    ))
+                })
+                .collect::<Option<Vec<_>>>();
+            let (Some(stated), Ok(seq_len), Ok(draw)) =
+                (stated, i32::try_from(end), u64::try_from(end))
+            else {
+                continue;
+            };
+            for (token, (cache, rotary)) in span.zip(stated) {
+                columns.rows.cache_positions[token] = cache;
+                columns.rows.positions[token] = rotary;
+            }
+            columns.rows.seq_lens[index] = seq_len;
+            columns.draws[index].position = draw;
+        }
+    }
+
     /// Appends `row` to `batch`; `None`, with the batch unchanged, when the row cannot be stated.
     fn append_row(&self, batch: &mut Batch, row: &LaunchRow) -> Option<()> {
         let id = RequestId(row.request);
@@ -104,27 +201,12 @@ impl Scheduler {
         let mut written: Vec<u32> = record.prompt.clone();
         written.extend_from_slice(&record.generated);
 
-        // A row continued from the device starts where the request's progress stands when it
-        // runs: past the positions the machine counts committed and on the device before it.
-        // The machine states the base it picked the step at, which a verification picked
-        // before an earlier one landed with drafts rejected has passed: the landing takes the
-        // later steps back to the committed positions, and the device writes from there.
         let start = match row.staged {
             Some(_) => row.base,
-            None => self.serving.view(row.request).map_or(row.base, |view| {
-                let progress = view.computed.saturating_add(view.in_flight);
-                progress.saturating_sub(row.bound).min(row.base)
-            }),
+            None => self.continued_start(row, None),
         };
         let end = start.checked_add(row.bound)?;
-        // A position's rotary position: its own, or its logical place among the request's images.
-        let rotary_of = |position: usize| {
-            if entry.images.is_empty() {
-                i32::try_from(position).ok()
-            } else {
-                i32::try_from(images::rotary(&entry.images, position)).ok()
-            }
-        };
+        let rotary_of = |position: usize| rotary(&entry.images, position);
         let (ids, rotary): (Vec<i32>, Vec<i32>) = match row.staged {
             // A prompt chunk stages its tokens at their positions.
             Some((from, to)) => {
@@ -499,4 +581,14 @@ fn put<T: Clone + PartialEq>(column: &mut Vec<T>, before: usize, values: Vec<T>,
     }
     column.resize(before, absent);
     column.extend(values);
+}
+
+/// A position's rotary position: its own, or its logical place among the request's images
+/// (`images`, the request's image blocks).
+fn rotary(images: &[images::ImageBlock], position: usize) -> Option<i32> {
+    if images.is_empty() {
+        i32::try_from(position).ok()
+    } else {
+        i32::try_from(images::rotary(images, position)).ok()
+    }
 }
