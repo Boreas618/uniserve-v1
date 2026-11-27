@@ -1819,6 +1819,28 @@ impl Scheduler {
             Some(entry) => std::mem::take(&mut entry.loaded),
             None => Vec::new(),
         };
+        // A block a load put in the owner's pages that the map does not reach (a block of the
+        // prefix before it left the device while the load waited, so the prefix ends short of
+        // it) is a position the request computes and writes: the owner gives the loaded block
+        // back, which stays cached under its key, before its first step grows over that
+        // position, so the step's `Grow` places a page of its own there and no write lands in
+        // the loaded block (A4).
+        let mapped: Vec<(u8, u32)> = blocks
+            .iter()
+            .filter_map(|(context, index, _)| {
+                let class = *self.contexts.get(*context)?;
+                Some((class, self.position(class, *index)))
+            })
+            .collect();
+        for &(class, at) in loaded.iter().filter(|block| !mapped.contains(block)) {
+            self.pair.submit(runtime::Request::Release {
+                owner,
+                class,
+                at,
+                count: 1,
+                after: Vec::new(),
+            });
+        }
         for (context, index, key) in blocks {
             let Some(&class) = self.contexts.get(context) else {
                 continue;

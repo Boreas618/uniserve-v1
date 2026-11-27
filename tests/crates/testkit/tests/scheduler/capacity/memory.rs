@@ -918,3 +918,57 @@ fn a_commit_of_a_block_the_pool_no_longer_holds_publishes_the_request_s_own_copy
     let (hit, _) = hits(&mut serving);
     assert_eq!(hit - before.0, 16, "{}", serving.summary());
 }
+
+
+/// A block the host tier's load put in a waiting request's pages, which its admission's map does
+/// not reach, is a position the request computes: the blocks of the prefix before it left the
+/// device while the load waited, so the prefix ends short of it. The request writes only pages
+/// it holds writable (A4, checked at each step) and ends with its tokens (SD §4.4 "Pins, loads,
+/// clones and prefetches").
+///
+/// Request 1's prompt of three full blocks reaches the host, and a flush evicts its device
+/// copies; request 3, of its first two blocks, loads those two back to the device, where they
+/// stay cached once it ends. Request 2, of request 1's prompt again, finds those two on the
+/// device and loads the third from the host; while that load waits, a flush evicts the two.
+#[test]
+fn a_loaded_block_past_where_the_prefix_ends_is_given_back_before_it_is_computed() {
+    let mut harness = Deployment::tokens().host(256).build();
+    let first = harness.submit(token(1, 14, 1));
+    harness.run_until(200, |harness| harness.terminal(first).is_some());
+    harness.run_until(200, |harness| on_the_host(harness).len() == 3);
+    flush(&mut harness);
+
+    let prefix = harness.submit(sharing(3, 1, 9, 1));
+    harness.run_until(200, |harness| harness.terminal(prefix).is_some());
+    harness.settle(50);
+
+    // The third block's load waits while the two before it leave the device.
+    harness
+        .pool
+        .withhold(|request, _| matches!(request, Request::Load { .. }));
+    let reader = harness.submit(sharing(2, 1, 14, 2));
+    harness.run_until(50, |harness| harness.pool.withheld() > 0);
+    flush(&mut harness);
+    harness.pool.release();
+    harness.run_until(400, |harness| harness.terminal(reader).is_some());
+
+    assert!(
+        harness.finished_with(reader, FinishReason::MaxTokens),
+        "{:?}",
+        harness.events(reader)
+    );
+    let loads = harness
+        .taken()
+        .into_iter()
+        .filter(|request| matches!(request, Request::Load { at: 2, .. }))
+        .count();
+    assert!(loads > 0, "the third block was loaded from the host");
+    assert_eq!(first_written(&harness, reader), Some(0), "the prefix ended short");
+}
+
+/// Sends `Flush` and steps until it is replied to.
+fn flush(harness: &mut Harness) {
+    let (reply, flushed) = crossbeam_channel::bounded(1);
+    harness.apply(Message::Flush(reply));
+    harness.run_until(10, |_| flushed.try_recv().is_ok());
+}
