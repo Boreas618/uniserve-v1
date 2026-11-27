@@ -9,7 +9,7 @@ use engine::batch::{Batch, StepMode};
 use proto::request::{Event, FinishReason, RequestId};
 
 use crate::harness::{
-    BOS, Deployment, EOS, Harness, chat_image, prompt, row_positions, row_span, token,
+    BLOCK, BOS, Deployment, EOS, Harness, chat_image, prompt, row_positions, row_span, token,
 };
 
 /// Tokens a case scripts: below the fake's sampled window, above every prompt's ids.
@@ -413,4 +413,30 @@ fn a_context_that_ends_with_an_image_samples_nothing_and_decodes_from_the_first_
         panic!("{:?}", harness.events(id));
     };
     assert_eq!((reason, completion_tokens), (FinishReason::MaxTokens, 3));
+}
+
+/// A prompt chunk's end commits every block the chunk filled, each stamped by the workers before
+/// it reaches the buffer pool, and the owner's next `Grow` waits behind those stamps. A stamp is a
+/// round trip through the group's workers, so a chunk's commits take one together: the stamps a
+/// long prompt asks for grow with its batches, not with its blocks (a 125k-token prompt's chunk of
+/// 8,192 tokens fills 256 blocks of each appended context).
+#[test]
+fn a_long_prompt_s_chunk_commits_its_blocks_in_one_stamp() {
+    let mut harness = Deployment::tokens().chunk(16 * BLOCK).build();
+    let long = harness.submit(token(1, 64 * BLOCK, 2));
+    harness.settle(400);
+    assert!(
+        harness.finished_with(long, FinishReason::MaxTokens),
+        "{:?}",
+        harness.events(long)
+    );
+    let batches = harness.batches_of(long).len();
+    assert_eq!(harness.batches_of_function(long, "prefill").len(), 4);
+
+    // One stamp at each batch's end, and one as the request ends.
+    let calls = harness.fake.stamp_calls();
+    assert!(
+        calls <= batches + 1,
+        "{calls} stamps for {batches} batches of a prompt of 64 blocks"
+    );
 }

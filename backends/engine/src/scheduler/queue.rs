@@ -12,7 +12,12 @@
 //!   device tables of the owner's group, which stamps it with the sequence of the last batch the
 //!   group launched ([`Executor::stamp`]); it is written once the stamped copy returns
 //!   ([`Pair::stamped`]). Every later request of the same owner waits behind it, so the pool
-//!   takes one owner's requests in the order the machine stated them.
+//!   takes one owner's requests in the order the machine stated them; a later request the
+//!   workers stamp too goes to its own stamp at once while nothing else waits behind the owner's
+//!   last, since a group's stamps return in the order they were asked. A step's end thus stamps
+//!   the commits and releases of its blocks together, in one call per group, rather than one
+//!   round trip through the workers each: a long prompt's chunk commits hundreds of blocks, and
+//!   its owner's next `Grow` waits behind them.
 //! - **Growth before release**: a `Release` or `Lend` of an owner one of whose `Grow`s is
 //!   unanswered waits, with every later request of the owner, until that `Grow`'s completion was
 //!   read ([`Pair::post`]). The pool takes a `Grow` across its allocator's questions and may take
@@ -38,7 +43,7 @@
 //!   enters none of those positions, which the owner no longer holds: the rest of it is entered
 //!   ([`Pair::map`]).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use storage::QueuePair;
@@ -82,7 +87,7 @@ pub(super) struct Pair {
     /// Requests waiting to be written, in order.
     held: Vec<runtime::Request>,
     /// Requests passed to the executor for a stamp, by the number they wait under.
-    stamping: HashMap<u64, Stamping>,
+    stamping: BTreeMap<u64, Stamping>,
     /// Requests queued for each group's stamp, passed to the executor in one call per group
     /// before any `map`, after every message and at the end of every step ([`Pair::flush`]).
     pending_stamps: Vec<(GroupId, Vec<runtime::Request>)>,
@@ -174,7 +179,7 @@ impl Pair {
         Self {
             queue,
             held: Vec::new(),
-            stamping: HashMap::new(),
+            stamping: BTreeMap::new(),
             pending_stamps: Vec::new(),
             outstanding: HashMap::new(),
             next_submission: 1,
@@ -403,19 +408,23 @@ impl Pair {
     /// Queues `request` of `owner` on `group`, which waits for none of the owner's growth: behind
     /// the owner's request being stamped, for its own stamp, or to be written.
     fn enqueue_after_growth(&mut self, request: runtime::Request, owner: OwnerId, group: GroupId) {
-        if let Some(key) = self.latest_stamping(owner)
-            && let Some(waiting) = self.stamping.get_mut(&key)
-        {
-            waiting.following.push(request);
-            return;
-        }
-        if matches!(
+        let stamped = matches!(
             request,
             runtime::Request::Release { .. }
                 | runtime::Request::Commit { .. }
                 | runtime::Request::Lend { .. }
                 | runtime::Request::Detach { .. }
-        ) {
+        );
+        if let Some(key) = self.latest_stamping(owner)
+            && let Some(waiting) = self.stamping.get_mut(&key)
+            // A stamped request behind a stamp nothing else waits for is stamped after it by the
+            // same group, whose stamps return in order: it waits for no return.
+            && !(stamped && waiting.following.is_empty())
+        {
+            waiting.following.push(request);
+            return;
+        }
+        if stamped {
             self.hand(Some(owner), group, request);
             return;
         }
@@ -476,13 +485,14 @@ impl Pair {
         }
     }
 
-    /// The key of the latest request of `owner` being stamped.
+    /// The key of the latest request of `owner` being stamped: the last owner's in key order,
+    /// usually the last key of all.
     fn latest_stamping(&self, owner: OwnerId) -> Option<u64> {
         self.stamping
             .iter()
-            .filter(|(_, waiting)| waiting.owner == Some(owner))
+            .rev()
+            .find(|(_, waiting)| waiting.owner == Some(owner))
             .map(|(key, _)| *key)
-            .max()
     }
 
     /// Queues `request` for `group`'s stamp and keeps it until the stamped copy returns.
@@ -517,12 +527,13 @@ impl Pair {
             let stamps = stamps_of(&mut request)
                 .map(std::mem::take)
                 .unwrap_or_default();
+            // The earliest stamp asked for the request: stamps return in the order they were asked,
+            // so it is usually the first key, however many a step's end asked for.
             let key = self
                 .stamping
                 .iter()
-                .filter(|(_, waiting)| same_ignoring_stamps(&waiting.request, &request))
-                .map(|(key, _)| *key)
-                .min();
+                .find(|(_, waiting)| same_ignoring_stamps(&waiting.request, &request))
+                .map(|(key, _)| *key);
             let Some(key) = key else {
                 if let Some(after) = stamps_of(&mut request) {
                     *after = stamps;

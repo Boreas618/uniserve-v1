@@ -146,6 +146,8 @@ struct State {
     submitted: Vec<Batch>,
     mapped: Vec<(GroupId, u32, runtime::RequestId, Request, Completion)>,
     stamps: Vec<(GroupId, Request)>,
+    /// The calls of `stamp`: each a round trip through a group's workers.
+    stamp_calls: usize,
     /// Stamps not yet seen in the submission queue: the group and the request without stamps.
     unchecked: Vec<(GroupId, Request)>,
     /// What the buffer pool took and wrote, by request number.
@@ -182,6 +184,7 @@ impl FakeExecutor {
             submitted: Vec::new(),
             mapped: Vec::new(),
             stamps: Vec::new(),
+            stamp_calls: 0,
             unchecked: Vec::new(),
             requests: HashMap::new(),
             responses: HashMap::new(),
@@ -329,6 +332,12 @@ impl FakeExecutor {
     /// each copy a group ran.
     pub fn stamps(&self) -> Vec<(GroupId, Request)> {
         self.lock().stamps.clone()
+    }
+
+    /// How many times the scheduler asked a group for a stamp ([`Executor::stamp`]): each ask is
+    /// a round trip through the group's workers before what it stamps reaches the buffer pool.
+    pub fn stamp_calls(&self) -> usize {
+        self.lock().stamp_calls
     }
 
     /// The entries of `group`'s tables.
@@ -884,6 +893,7 @@ impl Executor for FakeExecutor {
 
     fn stamp(&self, group: GroupId, requests: Vec<Request>) {
         let mut state = self.lock();
+        state.stamp_calls += 1;
         let mut stamped = Vec::with_capacity(requests.len());
         for mut request in requests {
             let Some(tables) = state.groups.get_mut(&group) else {
