@@ -104,9 +104,13 @@ def test_a_tensor_group_of_four_replicates_two_kv_heads(
 def test_a_tensor_group_larger_than_the_kv_heads_generates_the_divided_outputs(
     deployments: Deployments, peer_host: RemoteHost
 ):
+    # Both groups hold whole experts, 32 and 16 a rank, so that the groups
+    # differ by their attention's split alone: an eighth of an expert's 768
+    # intermediate features is no whole block of the routed product.
     model = {
         "model": CHECKPOINTS["qwen3"].model,
         "served_model_name": SERVED_MODEL,
+        "moe_config": {"expert_parallel": True},
     }
 
     # The reference: four ranks of this host, one key/value head each.

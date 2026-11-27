@@ -505,15 +505,24 @@ fn the_qwen3_package_profiles_every_rank_of_every_split() {
 /// along a Ulysses sequence split under either projection: every rank opens through the Qwen3
 /// package and profiles, each holding its 4 of the 32 query heads and the one key/value head they
 /// read, which it shares with the consecutive rank beside it (rank `r` keeps head `r / 2`), as
-/// its context's keys and values declare.
+/// its context's keys and values declare. The tensor group holds whole experts: an eighth of an
+/// expert's 768 intermediate features is no whole block of the routed product's contraction.
 #[test]
 #[ignore = "reads the Hugging Face release Qwen/Qwen3-30B-A3B and builds a package for wasm32"]
 fn the_qwen3_package_replicates_key_value_heads_over_a_larger_split() {
     use evoserve::context::Slice;
 
     let shapes: [Shape; 3] = [
-        ("tensor split of 8", tensor_rank, 8),
-        ("sequence split of 8 gathering rows", sequence_gather_rank, 8),
+        (
+            "tensor split of 8 holding whole experts",
+            tensor_experts_rank,
+            8,
+        ),
+        (
+            "sequence split of 8 gathering rows",
+            sequence_gather_rank,
+            8,
+        ),
         (
             "sequence split of 8 exchanging projections",
             sequence_exchange_rank,
