@@ -205,11 +205,6 @@ pub struct Scheduler {
     /// The machine's `Import` of each owner whose import the pool has not answered: P/D's
     /// borrower.
     importing: HashMap<OwnerId, evoserve_core::serving::Import>,
-    /// The bound of each import in `importing` the pool took, on the scheduler's clock: an
-    /// import past it is given up, and its request computes its prompt here
-    /// ([`Scheduler::give_up_late_imports`]). It times the copy alone: it starts once the import
-    /// is submitted into room its group's arenas hold.
-    import_bounds: HashMap<OwnerId, Instant>,
     /// The request of each import in `importing`, by owner, with its group's index, the
     /// positions `top` it fills, and whether the pool took it: one not submitted waits for its
     /// group's arenas to hold its pages (an arena's growth outstanding, a release) with no bound
@@ -664,7 +659,6 @@ impl Scheduler {
             next_owner: (rank << 48) + 1,
             lending: HashMap::new(),
             importing: HashMap::new(),
-            import_bounds: HashMap::new(),
             import_rooms: HashMap::new(),
             transports: opened.transports.clone(),
             session: opened.session,
@@ -1058,7 +1052,6 @@ impl Scheduler {
         }
         // An import waiting for room is submitted once its group's arenas hold its pages.
         self.submit_roomed_imports();
-        self.give_up_late_imports();
 
         // The machine's time: a drain's deadline is stated on the same clock.
         self.take(Input::Tick {
@@ -1140,9 +1133,8 @@ impl Scheduler {
         if let Some(due) = self.withheld_due() {
             deadline = deadline.min(due);
         }
-        // A copy or an import past its bound is given up.
-        let imports = self.import_bounds.values().min().copied();
-        if let Some(due) = self.pair.copy_due().into_iter().chain(imports).min() {
+        // A copy past its bound is given up.
+        if let Some(due) = self.pair.copy_due() {
             let left = due.saturating_duration_since(self.clock.now());
             deadline = deadline.min(Instant::now() + left);
         }
