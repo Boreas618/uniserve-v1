@@ -212,10 +212,33 @@ pub(crate) proof fn lemma_conclude(pre: Serving, post: Serving, slot: int, id: R
         post.spec_link(slot, spec_lag(l, slot)),
     ensures
         post.spec_linked(l),
+        // The reservations agreement carries when the slot's reservation and copy between hosts
+        // and the rows waiting to launch are unchanged.
+        ({
+            &&& post.pending == pre.pending
+            &&& post.aside@ == pre.aside@
+            &&& post.entries@[slot].unwrap().reserved == pre.entries@[slot].unwrap().reserved
+            &&& post.entries@[slot].unwrap().handoff == pre.entries@[slot].unwrap().handoff
+            &&& spec_answered(pre, Seq::empty())
+        }) ==> spec_answered(post, Seq::empty()),
 {
     lemma_frame_links(pre, post, slot, id, l);
     lemma_frame_tables(pre, post, slot, id);
     lemma_relinked(post, l, slot);
+    if post.pending == pre.pending && post.aside@ == pre.aside@
+        && post.entries@[slot].unwrap().reserved == pre.entries@[slot].unwrap().reserved
+        && post.entries@[slot].unwrap().handoff == pre.entries@[slot].unwrap().handoff
+        && spec_answered(pre, Seq::empty())
+    {
+        assert forall|x: RequestId| post.ids.map_view().dom().contains(x) == pre.ids.map_view().dom().contains(x) by {
+            if x != id {
+                assert(post.ids.map_view().dom().contains(x) == pre.ids.map_view().dom().contains(x));
+            }
+        };
+        assert(post.ids.map_view() =~= pre.ids.map_view());
+        assert(spec_same_answers(pre, post));
+        lemma_same_answers(pre, post, Seq::empty());
+    }
 }
 
 /// The agreements of every slot but `slot` carry across a frame of `slot` that keeps request

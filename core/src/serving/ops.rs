@@ -87,7 +87,13 @@ proof fn lemma_same_links(pre: Serving, post: Serving, l: Set<int>)
         pre.spec_linked(l),
     ensures
         post.spec_linked(l),
+        // The reservations agreement carries when the rows waiting to launch are unchanged.
+        (post.pending == pre.pending && post.aside@ == pre.aside@ && spec_answered(pre, Seq::empty()))
+            ==> spec_answered(post, Seq::empty()),
 {
+    if post.pending == pre.pending && post.aside@ == pre.aside@ && spec_answered(pre, Seq::empty()) {
+        lemma_same_answers(pre, post, Seq::empty());
+    }
     assert forall|s: int| 0 <= s < post.entries@.len() implies #[trigger] post.spec_link(s, spec_lag(l, s)) by {
         assert(pre.spec_link(s, spec_lag(l, s)));
         match pre.entries@[s] {
@@ -111,7 +117,11 @@ proof fn lemma_same_marks(pre: Serving, post: Serving, l: Set<int>)
         pre.spec_linked(l),
     ensures
         post.spec_linked(l),
+        (spec_same_answers(pre, post) && spec_answered(pre, Seq::empty())) ==> spec_answered(post, Seq::empty()),
 {
+    if spec_same_answers(pre, post) && spec_answered(pre, Seq::empty()) {
+        lemma_same_answers(pre, post, Seq::empty());
+    }
     assert forall|s: int| 0 <= s < post.entries@.len() implies #[trigger] post.spec_link(s, spec_lag(l, s)) by {
         assert(pre.spec_link(s, spec_lag(l, s)));
         assert(post.entries@[s].is_some() == pre.entries@[s].is_some());
@@ -165,6 +175,7 @@ impl Serving {
             final(self).contexts == old(self).contexts,
             final(self).scheduler == old(self).scheduler,
             final(self).pending == old(self).pending,
+            final(self).aside@ == old(self).aside@,
             final(self).ids == old(self).ids,
             final(self).requests.max_in_flight_spec() == old(self).requests.max_in_flight_spec(),
     {
@@ -177,6 +188,7 @@ impl Serving {
                 self.contexts == old(self).contexts,
                 self.scheduler == old(self).scheduler,
                 self.pending == old(self).pending,
+                self.aside@ == old(self).aside@,
                 self.ids == old(self).ids,
                 self.requests.max_in_flight_spec() == old(self).requests.max_in_flight_spec(),
             decreases n - i,
@@ -209,6 +221,7 @@ impl Serving {
             final(self).contexts == old(self).contexts,
             final(self).requests == old(self).requests,
             final(self).pending == old(self).pending,
+            final(self).aside@ == old(self).aside@,
             final(self).ids == old(self).ids,
             final(self).scheduler.spec_question() == old(self).scheduler.spec_question(),
             Scheduler::spec_same_groups(old(self).scheduler, final(self).scheduler),
@@ -223,6 +236,7 @@ impl Serving {
                 self.contexts == old(self).contexts,
                 self.requests == old(self).requests,
                 self.pending == old(self).pending,
+                self.aside@ == old(self).aside@,
                 self.ids == old(self).ids,
                 self.scheduler.spec_question() == old(self).scheduler.spec_question(),
                 Scheduler::spec_same_groups(old(self).scheduler, self.scheduler),
@@ -264,6 +278,7 @@ impl Serving {
             final(self).requests == old(self).requests,
             final(self).scheduler == old(self).scheduler,
             final(self).pending == old(self).pending,
+            final(self).aside@ == old(self).aside@,
             final(self).ids == old(self).ids,
     {
         let mut drained = Drained { picked: Vec::new(), reclaimed: false, dropped: Vec::new() };
@@ -282,6 +297,7 @@ impl Serving {
                 self.requests == old(self).requests,
                 self.scheduler == old(self).scheduler,
                 self.pending == old(self).pending,
+                self.aside@ == old(self).aside@,
                 self.ids == old(self).ids,
             decreases n - i,
         {
@@ -373,6 +389,7 @@ impl Serving {
             final(self).wf(),
             Self::spec_same_machines(*old(self), *final(self)),
             spec_same_marks(*old(self), *final(self)),
+            spec_same_answers(*old(self), *final(self)),
     {
         match self.take_entry(slot) {
             Some(mut e) => {
@@ -393,6 +410,7 @@ impl Serving {
             final(self).wf(),
             Self::spec_same_machines(*old(self), *final(self)),
             spec_same_marks(*old(self), *final(self)),
+            spec_same_answers(*old(self), *final(self)),
     {
         match self.take_entry(slot) {
             Some(mut e) => {
@@ -515,6 +533,7 @@ impl Serving {
             final(self).wf(),
             Self::spec_same_machines(*old(self), *final(self)),
             spec_same_marks(*old(self), *final(self)),
+            spec_same_answers(*old(self), *final(self)),
             forall|l: Set<int>| old(self).spec_linked(l) ==> #[trigger] final(self).spec_linked(l),
     {
         if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
@@ -558,6 +577,7 @@ impl Serving {
             final(self).wf(),
             Self::spec_same_machines(*old(self), *final(self)),
             spec_same_marks(*old(self), *final(self)),
+            spec_same_answers(*old(self), *final(self)),
             forall|l: Set<int>| old(self).spec_linked(l) ==> #[trigger] final(self).spec_linked(l),
     {
         let ghost pre = *self;
@@ -1200,21 +1220,42 @@ impl Serving {
         }
     }
 
-    /// The pending answer forgets the reservation of `request`.
-    fn drop_planned(&mut self, request: RequestId)
+    /// The pending answer and the rows set aside forget the reservation of `request`. Returns
+    /// the positions the model stated for the request's next step when its row was set aside,
+    /// which the scheduler no longer holds.
+    fn drop_planned(&mut self, request: RequestId) -> (stated: Option<u32>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
             spec_same_links(*old(self), *final(self)),
     {
+        let _ = self.take_planned(request);
+        self.drop_aside(request)
+    }
+
+    /// Takes the row of `request` out of the pending answer: its work leaves its batch (a batch
+    /// left with no work leaves the answer), and its row leaves the answer's rows; an answer left
+    /// with no row is no longer open. Returns the work and the row taken, if the answer held them.
+    fn take_planned(&mut self, request: RequestId) -> (res: Option<(Work, Planned)>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_same_links(*old(self), *final(self)),
+            final(self).aside@ == old(self).aside@,
+            res matches Some((w, p)) ==> w.request == request && p.row.request == request,
+    {
         let (batches, planned) = match self.pending.take() {
             Some(p) => p,
-            None => return,
+            None => return None,
         };
+        let mut taken_work: Option<Work> = None;
         let mut kept_batches: Vec<Batch> = Vec::new();
         let mut batches = reversed(batches);
         while batches.len() > 0
+            invariant
+                taken_work matches Some(w) ==> w.request == request,
             decreases batches@.len(),
         {
             let batch = match batches.pop() {
@@ -1225,12 +1266,16 @@ impl Serving {
             let mut rest = reversed(batch.work);
             let mut work: Vec<Work> = Vec::new();
             while rest.len() > 0
+                invariant
+                    taken_work matches Some(w) ==> w.request == request,
                 decreases rest@.len(),
             {
                 match rest.pop() {
                     Some(w) => {
                         if w.request != request {
                             work.push(w);
+                        } else if taken_work.is_none() {
+                            taken_work = Some(w);
                         }
                     },
                     None => {},
@@ -1240,15 +1285,20 @@ impl Serving {
                 kept_batches.push(Batch { group, work });
             }
         }
+        let mut taken_row: Option<Planned> = None;
         let mut kept: Vec<Planned> = Vec::new();
         let mut planned = reversed(planned);
         while planned.len() > 0
+            invariant
+                taken_row matches Some(p) ==> p.row.request == request,
             decreases planned@.len(),
         {
             match planned.pop() {
                 Some(p) => {
                     if p.row.request != request {
                         kept.push(p);
+                    } else if taken_row.is_none() {
+                        taken_row = Some(p);
                     }
                 },
                 None => {},
@@ -1257,6 +1307,43 @@ impl Serving {
         if kept.len() > 0 {
             self.pending = Some((kept_batches, kept));
         }
+        match (taken_work, taken_row) {
+            (Some(w), Some(p)) => Some((w, p)),
+            _ => None,
+        }
+    }
+
+    /// The rows set aside forget the row of `request`, if they hold it; returns the positions
+    /// the model stated for the request's next step when it was set aside.
+    fn drop_aside(&mut self, request: RequestId) -> (stated: Option<u32>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_same_links(*old(self), *final(self)),
+            final(self).pending == old(self).pending,
+    {
+        let mut stated: Option<u32> = None;
+        let mut kept: Vec<(Work, Planned, u32)> = Vec::new();
+        let mut held: Vec<(Work, Planned, u32)> = Vec::new();
+        core::mem::swap(&mut held, &mut self.aside);
+        let mut aside = reversed(held);
+        while aside.len() > 0
+            decreases aside@.len(),
+        {
+            match aside.pop() {
+                Some(row) => {
+                    if row.1.row.request != request {
+                        kept.push(row);
+                    } else {
+                        stated = Some(row.2);
+                    }
+                },
+                None => {},
+            }
+        }
+        self.aside = kept;
+        stated
     }
 
     fn cancelled(&mut self, request: RequestId)
@@ -3460,9 +3547,14 @@ impl Serving {
             }
             if shorted {
                 let ghost before = *self;
-                self.drop_planned(request);
+                let stated = self.drop_planned(request);
                 proof {
                     lemma_same_links(before, *self, Set::empty());
+                }
+                // A row set aside left the scheduler without the request's stated positions:
+                // it holds them again, so the request stays ready, as any short row's does.
+                if let Some(stated) = stated {
+                    self.restate(slot, request, stated);
                 }
             } else {
                 let ghost before = *self;
@@ -3514,7 +3606,8 @@ impl Serving {
     }
 
     /// `Input::Withdraw`: the open answer leaves whole, each of its reservations withdrawn,
-    /// placed or not, and each of its requests asked again; nothing of it launches.
+    /// placed or not, and each of its requests asked again; nothing of it launches. The rows set
+    /// aside from an answer leave the same way.
     fn withdraw(&mut self)
         requires
             old(self).spec_inv(),
@@ -3522,18 +3615,22 @@ impl Serving {
             final(self).spec_inv(),
     {
         let ghost pre = *self;
-        let (_, planned) = match self.pending.take() {
-            Some(p) => p,
-            None => {
-                self.refuse();
-                proof {
-                    lemma_same_links(pre, *self, Set::empty());
-                }
-                return;
-            },
+        let planned = match self.pending.take() {
+            Some((_, planned)) => planned,
+            None => Vec::new(),
         };
+        let mut aside: Vec<(Work, Planned, u32)> = Vec::new();
+        core::mem::swap(&mut aside, &mut self.aside);
         proof {
             lemma_same_links(pre, *self, Set::empty());
+        }
+        if planned.len() == 0 && aside.len() == 0 {
+            let ghost taken = *self;
+            self.refuse();
+            proof {
+                lemma_same_links(taken, *self, Set::empty());
+            }
+            return;
         }
         let mut k: usize = 0;
         while k < planned.len()
@@ -3548,6 +3645,230 @@ impl Serving {
             }
             k += 1;
         }
+        let mut k: usize = 0;
+        while k < aside.len()
+            invariant
+                self.spec_inv(),
+            decreases aside@.len() - k,
+        {
+            self.withdraw_planned(&aside[k].1);
+            self.ask_next(aside[k].1.row.slot);
+            proof {
+                assert(self.spec_linked(Set::empty()));
+            }
+            k += 1;
+        }
+    }
+
+    /// `Input::Defer`: the row of `request` leaves the open answer, its reservation kept and its
+    /// `Grow` outstanding, and is set aside until the pool answers it ([`Serving::rejoin`]); the
+    /// rest of the answer launches without it once the pool placed the rest. Refused unless the
+    /// answer holds a reservation of `request` the pool has not placed and at least one other row.
+    fn defer(&mut self, request: RequestId)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        let rows = match &self.pending {
+            Some((_, planned)) => planned.len(),
+            None => 0,
+        };
+        let unplaced = match self.slot_of(request) {
+            Some(slot) => {
+                let ours = match &self.entries[slot] {
+                    Some(e) => e.id == request && e.reserved && e.ended.is_none(),
+                    None => false,
+                };
+                let steps = &self.contexts.reqs[slot].steps;
+                ours && steps.len() > 0 && !steps[steps.len() - 1].placed
+            },
+            None => false,
+        };
+        if rows < 2 || !unplaced {
+            self.refuse();
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+            return;
+        }
+        let stated = match self.scheduler.pending(request) {
+            Some(stated) => stated,
+            None => 0,
+        };
+        match self.take_planned(request) {
+            Some((work, row)) => {
+                let slot = row.row.slot;
+                self.aside.push((work, row, stated));
+                proof {
+                    lemma_same_links(pre, *self, Set::empty());
+                }
+                // While aside the scheduler holds no positions of the request: no decision
+                // picks it, as none picks a request whose row waits in the open answer.
+                self.restate(slot, request, 0);
+            },
+            None => {
+                self.refuse();
+                proof {
+                    lemma_same_links(pre, *self, Set::empty());
+                }
+            },
+        }
+    }
+
+    /// The scheduler holds `pending` positions as those the model stated for the next step of
+    /// `request`, the request in `slot` (`Demand`), which keeps the steps it counts in flight.
+    fn restate(&mut self, slot: usize, request: RequestId, pending: u32)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
+            return;
+        }
+        let ours = match &self.entries[slot] {
+            Some(e) => e.id == request && e.ended.is_none(),
+            None => false,
+        };
+        let runs = match self.contexts.reqs[slot].state {
+            RequestState::Running => true,
+            _ => false,
+        };
+        let held = match self.slot_of(request) {
+            Some(s) => s == slot,
+            None => false,
+        };
+        if !ours || !runs || !held || self.scheduler.pending(request).is_none() {
+            return;
+        }
+        let ghost before = *self;
+        self.scheduler.take(SchedInput::Demand { request, pending });
+        let ghost taken = self.scheduler;
+        let _ = self.drain_scheduler();
+        proof {
+            crate::scheduler::lemma_sched_step(before.scheduler, taken, SchedInput::Demand { request, pending });
+            assert forall|x: RequestId| x != request implies #[trigger] self.spec_scheduled(x) == before.spec_scheduled(x) by {};
+            lemma_sched_frame(before, *self, slot as int, request);
+            lemma_except(before, Set::empty(), slot as int);
+            assert(before.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+            let e = self.entries@[slot as int].unwrap();
+            let r = self.requests.records_spec()[request];
+            let c = self.contexts.reqs@[slot as int];
+            assert(spec_live(r, c, e, before.spec_scheduled(request), 0));
+            assert(spec_runs(r, c, e, before.spec_scheduled(request), 0));
+            assert(self.spec_scheduled(request) is Some);
+            assert(spec_count(self.spec_scheduled(request)) == spec_count(before.spec_scheduled(request)));
+            lemma_runs_recounted(r, c, e, before.spec_scheduled(request), 0, self.spec_scheduled(request), 0);
+            assert(spec_runs(r, c, e, self.spec_scheduled(request), 0));
+            assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+            lemma_conclude(before, *self, slot as int, request, Set::empty());
+        }
+    }
+
+    /// The rows set aside that the pool placed form the open answer, when none is open: their
+    /// works in batches by group, in the order they were set aside. The scheduler judges them as
+    /// they launch ([`Serving::try_launch`]). Rows the pool has not answered stay aside, and so
+    /// do placed rows whose batches the scheduler has no room for.
+    pub fn rejoin(&mut self)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        if self.pending.is_some() || self.aside.len() == 0 {
+            return;
+        }
+        let mut held: Vec<(Work, Planned, u32)> = Vec::new();
+        core::mem::swap(&mut held, &mut self.aside);
+        let mut rest = reversed(held);
+        let mut joined: Vec<(Work, Planned, u32)> = Vec::new();
+        let mut waiting: Vec<(Work, Planned, u32)> = Vec::new();
+        let mut batches: Vec<Batch> = Vec::new();
+        let mut planned: Vec<Planned> = Vec::new();
+        while rest.len() > 0
+            invariant
+                self.wf(),
+            decreases rest@.len(),
+        {
+            let (work, row, stated) = match rest.pop() {
+                Some(r) => r,
+                None => break,
+            };
+            let slot = row.row.slot;
+            let placed = slot < self.contexts.reqs.len() && self.contexts.reqs[slot].steps.len() > 0
+                && self.contexts.reqs[slot].steps[self.contexts.reqs[slot].steps.len() - 1].placed;
+            if placed {
+                // The row's work joins its group's batch, or opens one.
+                let mut at: Option<usize> = None;
+                let mut bi: usize = 0;
+                while bi < batches.len()
+                    invariant
+                        bi <= batches@.len(),
+                        at matches Some(i) ==> i < batches@.len(),
+                    decreases batches@.len() - bi,
+                {
+                    if at.is_none() && batches[bi].group == row.group {
+                        at = Some(bi);
+                    }
+                    bi += 1;
+                }
+                if let Some(i) = at {
+                    let mut batch = batches.remove(i);
+                    batch.work.push(work.clone());
+                    batches.insert(i, batch);
+                } else {
+                    let mut work_of: Vec<Work> = Vec::new();
+                    work_of.push(work.clone());
+                    batches.push(Batch { group: row.group, work: work_of });
+                }
+                planned.push(row.clone());
+                joined.push((work, row, stated));
+            } else {
+                waiting.push((work, row, stated));
+            }
+        }
+        if planned.len() > 0 && self.scheduler.formed(&batches) {
+            self.aside = waiting;
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+            // The scheduler holds each joined request's stated positions again, from which the
+            // launch takes the row's.
+            let mut k: usize = 0;
+            while k < joined.len()
+                invariant
+                    self.spec_inv(),
+                decreases joined@.len() - k,
+            {
+                self.restate(joined[k].1.row.slot, joined[k].1.row.request, joined[k].2);
+                k += 1;
+            }
+            let ghost restated = *self;
+            self.pending = Some((batches, planned));
+            proof {
+                lemma_same_links(restated, *self, Set::empty());
+            }
+        } else {
+            // No room for the placed rows' batches yet: every row stays aside, in its order.
+            let mut back = reversed(joined);
+            while back.len() > 0
+                decreases back@.len(),
+            {
+                match back.pop() {
+                    Some(r) => waiting.push(r),
+                    None => {},
+                }
+            }
+            self.aside = waiting;
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+        }
+        self.try_launch();
     }
 
     /// `Input::Invalidate`: no answer the model gave before stands. The open answer leaves whole
@@ -3558,7 +3879,7 @@ impl Serving {
         ensures
             final(self).spec_inv(),
     {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.aside.len() > 0 {
             self.withdraw();
         }
         let count = self.entries.len();
@@ -6253,6 +6574,7 @@ impl Machine for Serving {
             Input::Uncordon => self.uncordon(),
             Input::Withdraw => self.withdraw(),
             Input::Invalidate => self.invalidate(),
+            Input::Defer { request } => self.defer(request),
             Input::Migrated(migrated) => self.migrated(migrated),
             Input::Tick { now } => self.tick(now),
             Input::Reclaim { block } => self.reclaim(block),
@@ -6297,11 +6619,16 @@ impl Serving {
     /// ([`Scheduler::candidates`]). An answer the scheduler refuses leaves as its fault and
     /// changes nothing; an accepted one reserves its positions and asks the pool to place them,
     /// and its batches launch once every reservation is placed. While an answer waits for its
-    /// placements no other decision is lent.
+    /// placements no other decision is lent. The rows set aside from an earlier answer
+    /// ([`Input::Defer`]) that the pool placed since form the open answer first, before the
+    /// schedule is asked ([`Serving::rejoin`]).
     pub fn decide<F>(&mut self, decide: F)
     where
         F: for<'s> FnOnce(Candidates<'s, RequestId>, Candidates<'s, GroupId>) -> Answer<'s>,
     {
+        // The rows set aside that the pool placed since form the open answer first, so the
+        // schedule is asked only once no answer of an earlier decision waits.
+        self.rejoin();
         if self.pending.is_some() {
             return;
         }
@@ -6312,6 +6639,31 @@ impl Serving {
     /// Whether an accepted answer waits for the pool to place its reservations.
     pub fn deciding(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// The rows of the open answer, each request with whether the pool placed its reservation;
+    /// empty while no answer is open.
+    pub fn open_rows(&self) -> Vec<(RequestId, bool)> {
+        let Some((_, planned)) = &self.pending else {
+            return Vec::new();
+        };
+        planned
+            .iter()
+            .map(|p| {
+                let placed = self
+                    .contexts
+                    .reqs
+                    .get(p.row.slot)
+                    .and_then(|c| c.steps.last())
+                    .is_some_and(|step| step.placed);
+                (p.row.request, placed)
+            })
+            .collect()
+    }
+
+    /// The requests of the rows set aside from an answer ([`Input::Defer`]), in their order.
+    pub fn aside(&self) -> Vec<RequestId> {
+        self.aside.iter().map(|(_, p, _)| p.row.request).collect()
     }
 
     /// The candidates of the next step's decision: the ready requests and the groups with room.
@@ -6558,6 +6910,45 @@ impl Serving {
         }
         if self.ids.len() != held {
             return Err(format!("{} ids for {held} held requests", self.ids.len()));
+        }
+        self.check_answered()
+    }
+
+    /// The reservations agreement: a request holds a reservation of a step of its own exactly
+    /// when the open answer or the rows set aside hold its row, never both and never twice, and
+    /// every row there names a request `Serving` holds. An importing request's reservation is
+    /// the step another host computed ([`Handoff::Import`]), which no answer holds.
+    fn check_answered(&self) -> Result<(), String> {
+        let planned: &[Planned] = match &self.pending {
+            Some((_, planned)) => planned,
+            None => &[],
+        };
+        let rows = planned.iter().chain(self.aside.iter().map(|(_, row, _)| row));
+        let mut seen: Vec<RequestId> = Vec::new();
+        for row in rows {
+            let request = row.row.request;
+            if seen.contains(&request) {
+                return Err(format!("request {request} has two rows waiting to launch"));
+            }
+            seen.push(request);
+            let reserved = self
+                .ids
+                .get(&request)
+                .and_then(|&slot| self.entries.get(slot)?.as_ref())
+                .is_some_and(|e| e.reserved && e.handoff != Some(Handoff::Import));
+            if !reserved {
+                return Err(format!(
+                    "request {request} has a row waiting to launch and no reservation"
+                ));
+            }
+        }
+        for e in self.entries.iter().flatten() {
+            if e.reserved && e.handoff != Some(Handoff::Import) && !seen.contains(&e.id) {
+                return Err(format!(
+                    "request {} holds a reservation no row waits to launch",
+                    e.id
+                ));
+            }
         }
         Ok(())
     }

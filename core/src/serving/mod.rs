@@ -158,7 +158,7 @@ use crate::key::Key;
 use crate::machine::Machine;
 use crate::requests::{Input as ReqInput, Output as ReqOutput, RecordState, Requests, Stop, Token};
 use crate::scheduler::{
-    Batch, Budget, Input as SchedInput, Launch as SchedLaunch, Output as SchedOutput, Scheduler,
+    Batch, Budget, Input as SchedInput, Launch as SchedLaunch, Output as SchedOutput, Scheduler, Work,
 };
 
 verus! {
@@ -404,8 +404,9 @@ pub enum Input {
     /// reservation's positions are released at once. Of one the pool has not answered, the
     /// positions only it reserved are released once the pool answers its [`Grow`] placed, and
     /// forgotten if it answers short; until then its request takes no step and is not resumed.
-    /// With no open answer it is refused. A scheduler whose pause must leave no answer open (a
-    /// change of declarations at the pause's boundary) gives it.
+    /// The rows set aside from an answer ([`Input::Defer`]) are withdrawn the same way. With no
+    /// open answer and no row aside it is refused. A scheduler whose pause must leave no answer
+    /// open (a change of declarations at the pause's boundary) gives it.
     Withdraw,
     /// What the model answered stands no more: the deployment's batch functions or the positions
     /// a step of each may carry changed at a step boundary (a kernel generation's graphs). The
@@ -417,6 +418,16 @@ pub enum Input {
     /// gives it at the boundary that changes its graphs, so that no answer given before launches
     /// after it.
     Invalidate,
+    /// The open answer launches without the row of `request`, whose reservation the pool has not
+    /// placed yet: the row is set aside with its `Grow` outstanding and its reserved positions
+    /// kept, so the placed rows of the answer launch without waiting for it. Once the pool placed
+    /// it, the rows set aside form the open answer at the start of the next decision, before the
+    /// schedule is asked ([`Serving::decide`]); a row the pool answered short is dropped and its
+    /// request asked again, as for any reservation. Refused unless the answer holds an unplaced
+    /// reservation of `request` and at least one other row: a row is set aside once, and stays
+    /// aside until the pool answers it. A scheduler gives it when a placement is withheld longer
+    /// than the step it would delay.
+    Defer { request: RequestId },
     /// A request with no step in flight, no reservation and no row on the device moves to
     /// `group`: its later steps run there.
     MoveGroup { request: RequestId, group: GroupId },
@@ -1245,6 +1256,12 @@ pub struct Serving {
     /// The accepted answer whose reservations the pool has not all answered: its batches, and its
     /// works as their rows will launch.
     pub(crate) pending: Option<(Vec<Batch>, Vec<Planned>)>,
+    /// The rows set aside from an answer ([`Input::Defer`]): each one's work, as its batch named
+    /// it, its row, and the positions the model stated for the request's next step, which the
+    /// scheduler holds again as the row rejoins (it holds none meanwhile, so no decision picks the
+    /// request). Each keeps its reservation, whose `Grow` the pool has not answered when it is set
+    /// aside.
+    pub(crate) aside: Vec<(Work, Planned, u32)>,
     /// The overwritten contexts a commit snapshots at the block boundary it crosses.
     pub(crate) snapshots: Vec<usize>,
     /// The number the next question is put under.
@@ -1287,6 +1304,7 @@ impl Serving {
         &&& post.entries@ == pre.entries@
         &&& post.ids == pre.ids
         &&& post.pending == pre.pending
+        &&& post.aside@ == pre.aside@
         &&& post.snapshots@ == pre.snapshots@
     }
 
@@ -1335,6 +1353,7 @@ impl Serving {
         &&& post.scheduler == pre.scheduler
         &&& post.ids == pre.ids
         &&& post.pending == pre.pending
+        &&& post.aside@ == pre.aside@
         &&& post.snapshots@ == pre.snapshots@
     }
 
@@ -1577,6 +1596,7 @@ impl Serving {
             entries: Vec::new(),
             ids: DenseMap::new(),
             pending: None,
+            aside: Vec::new(),
             snapshots,
             asked: 0,
             cordoned: false,

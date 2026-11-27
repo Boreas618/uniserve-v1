@@ -234,11 +234,51 @@ impl Serving {
             ==> #[trigger] self.spec_link(s, spec_lag(lagged, s))
     }
 
-    /// The machine's invariant: every machine's own, and every agreement between them.
+    /// The machine's invariant: every machine's own, and every agreement between them. The
+    /// reservations agreement ([`spec_answered`]) is stated beside it and checked by
+    /// [`Serving::check`]; its proof over every input is still to come.
     pub open(crate) spec fn spec_inv(&self) -> bool {
         &&& self.wf()
         &&& self.spec_linked(Set::empty())
     }
+}
+
+/// The rows waiting to launch: the open answer's, then those set aside ([`Input::Defer`]), then
+/// `held`, the rows an input holds in hand while it reserves or launches them.
+pub(crate) open spec fn spec_rows(s: Serving, held: Seq<Planned>) -> Seq<Planned> {
+    let open = match s.pending {
+        Some(p) => p.1@,
+        None => Seq::<Planned>::empty(),
+    };
+    open + s.aside@.map_values(|a: (Work, Planned, u32)| a.1) + held
+}
+
+/// The reservations agreement: a request holds a reservation of a step of its own exactly when
+/// one row waiting to launch is its, in the open answer or set aside (or held in hand, `held`),
+/// never in both; every such row names a request `Serving` holds. An importing request's
+/// reservation is the step another host computed ([`Handoff::Import`]), which no row holds.
+pub(crate) open spec fn spec_answered(s: Serving, held: Seq<Planned>) -> bool {
+    let rows = spec_rows(s, held);
+    &&& forall|i: int, j: int| 0 <= i < j < rows.len()
+        ==> (#[trigger] rows[i]).row.request != (#[trigger] rows[j]).row.request
+    &&& forall|i: int| 0 <= i < rows.len() ==> spec_row_reserved(s, (#[trigger] rows[i]).row.request)
+    &&& forall|k: int| 0 <= k < s.entries@.len() && spec_own_reservation(#[trigger] s.entries@[k])
+        ==> exists|i: int| 0 <= i < rows.len() && (#[trigger] rows[i]).row.request == s.entries@[k].unwrap().id
+}
+
+/// `Serving` holds `id`, and its entry holds a reservation.
+pub(crate) open spec fn spec_row_reserved(s: Serving, id: RequestId) -> bool {
+    &&& s.ids.map_view().dom().contains(id)
+    &&& 0 <= s.ids.map_view()[id] < s.entries@.len()
+    &&& s.entries@[s.ids.map_view()[id] as int] is Some
+    &&& s.entries@[s.ids.map_view()[id] as int].unwrap().reserved
+}
+
+/// The entry holds a reservation of a step of its own: not the step of another host it imports.
+pub(crate) open spec fn spec_own_reservation(entry: Option<Entry>) -> bool {
+    &&& entry is Some
+    &&& entry.unwrap().reserved
+    &&& entry.unwrap().handoff != Some(Handoff::Import)
 }
 
 /// The agreements hold for every slot but `slot`, whose own may not hold.
@@ -390,5 +430,45 @@ pub(crate) proof fn lemma_all_placed(steps: Seq<crate::contexts::Step>)
         crate::contexts::spec_placed_count(steps) == steps.len(),
 {
 }
+
+/// What the reservations agreement reads of `post` is what it reads of `pre`: the same rows wait
+/// to launch, the same requests are held in the same slots, and each slot's entry has the same
+/// request, reservation and copy between hosts.
+pub(crate) open spec fn spec_same_answers(pre: Serving, post: Serving) -> bool {
+    &&& post.pending == pre.pending
+    &&& post.aside@ == pre.aside@
+    &&& post.ids.map_view() == pre.ids.map_view()
+    &&& post.entries@.len() == pre.entries@.len()
+    &&& forall|s: int| 0 <= s < pre.entries@.len() ==> {
+        &&& (#[trigger] post.entries@[s]).is_some() == pre.entries@[s].is_some()
+        &&& pre.entries@[s].is_some() ==> {
+            &&& post.entries@[s].unwrap().id == pre.entries@[s].unwrap().id
+            &&& post.entries@[s].unwrap().reserved == pre.entries@[s].unwrap().reserved
+            &&& post.entries@[s].unwrap().handoff == pre.entries@[s].unwrap().handoff
+        }
+    }
+}
+
+/// The reservations agreement holds after an input that changed nothing it reads.
+pub(crate) proof fn lemma_same_answers(pre: Serving, post: Serving, held: Seq<Planned>)
+    requires
+        spec_answered(pre, held),
+        spec_same_answers(pre, post),
+    ensures
+        spec_answered(post, held),
+{
+    assert(spec_rows(post, held) =~= spec_rows(pre, held));
+    let rows = spec_rows(post, held);
+    assert forall|i: int| 0 <= i < rows.len() implies spec_row_reserved(post, (#[trigger] rows[i]).row.request) by {
+        assert(spec_row_reserved(pre, rows[i].row.request));
+        let s = pre.ids.map_view()[rows[i].row.request];
+        assert(pre.entries@[s as int] is Some);
+    };
+    assert forall|k: int| 0 <= k < post.entries@.len() && spec_own_reservation(#[trigger] post.entries@[k])
+        implies exists|i: int| 0 <= i < rows.len() && (#[trigger] rows[i]).row.request == post.entries@[k].unwrap().id by {
+        assert(spec_own_reservation(pre.entries@[k]));
+    };
+}
+
 
 } // verus!

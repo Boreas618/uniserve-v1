@@ -2068,3 +2068,160 @@ fn a_recurrent_request_decodes_to_its_length_with_snapshots() {
     assert_eq!(tokens, [10, 11, 12, 13]);
     assert!(told(&all).contains(&(7, &Event::End(End::Stopped))));
 }
+
+/// Requests 1 and 2 decided together, and the pool's reservations of each, request 1's first.
+fn decided_pair(s: &mut Serving) -> (Grow, Grow) {
+    let out = arrive(s, 1, &[1, 2, 3, 4, 5], 2);
+    let _ = answer_next(s, out, 5);
+    let out = arrive(s, 2, &[11, 12, 13, 14, 15, 16], 2);
+    let _ = answer_next(s, out, 6);
+    let out = decide(s, &[(1, 5), (2, 6)]);
+    let mut grows: Vec<Grow> = out
+        .into_iter()
+        .filter_map(|output| match output {
+            Output::Grow(grow) => Some(grow),
+            _ => None,
+        })
+        .collect();
+    let second = grows.pop().expect("request 2's reservation");
+    let first = grows.pop().expect("request 1's reservation");
+    assert_eq!((first.request(), second.request()), (1, 2));
+    (first, second)
+}
+
+/// The requests of the rows of `launch`.
+fn rows_of(launch: &Launch) -> Vec<RequestId> {
+    launch.rows().iter().map(|row| row.request).collect()
+}
+
+/// A row whose placement the pool withholds is set aside: the placed rest of the answer launches
+/// at once, the next decision is lent, the late placement launches nothing by itself, and the
+/// row launches as the next decision's open answer, before the schedule is asked; both requests
+/// then run to their end and leave nothing held.
+#[test]
+fn a_deferred_row_launches_the_rest_and_rejoins_the_next_decision_once_placed() {
+    let mut s = serving(2);
+    let (first, second) = decided_pair(&mut s);
+    s.take(first.placed());
+    let out = settled(&mut s);
+    assert!(!contains(&out, |o| matches!(o, Output::Launch(_))));
+
+    s.take(Input::Defer { request: 2 });
+    let mut out = settled(&mut s);
+    let launched = launches(&mut out)
+        .pop_front()
+        .expect("request 1's step launches");
+    assert_eq!(rows_of(&launched), vec![1]);
+    assert!(!s.deciding());
+    assert_eq!(
+        s.contexts.requests()[1].steps.len(),
+        1,
+        "request 2 keeps its reservation"
+    );
+
+    // The placement arrives late: the row stays aside until a decision.
+    s.take(second.placed());
+    let out = settled(&mut s);
+    assert!(!contains(&out, |o| matches!(o, Output::Launch(_))));
+
+    // The next decision launches the row set aside before the schedule is asked, which then
+    // finds request 2 in flight, no candidate of its decision.
+    let mut lent: Vec<RequestId> = Vec::new();
+    s.decide(|requests, _| {
+        lent = requests.split().into_iter().map(|(_, id)| id).collect();
+        Vec::new()
+    });
+    let mut out = settled(&mut s);
+    assert!(!lent.contains(&2), "{lent:?}");
+    let rejoined = launches(&mut out)
+        .pop_front()
+        .expect("request 2's step launches");
+    assert_eq!(rows_of(&rejoined), vec![2]);
+
+    let _ = finish(&mut s, launched, &[&[6]]);
+    let _ = finish(&mut s, rejoined, &[&[17]]);
+    // Both steps ended: no reservation, no row and no step of either is left.
+    assert!(s.aside.is_empty() && s.pending.is_none());
+    for (_, slot) in s.held() {
+        let entry = s.entries[slot].as_ref().expect("held");
+        assert!(!entry.reserved && entry.rows == 0, "{entry:?}");
+        assert!(s.contexts.requests()[slot].steps.is_empty());
+    }
+}
+
+/// A row set aside whose request ends while the pool has not answered it releases its positions
+/// at once, and the pool's late placement of it is refused: nothing of it is held. A withdrawal
+/// takes a row set aside back the same way.
+#[test]
+fn an_aside_row_ended_or_withdrawn_before_its_late_placement_leaves_nothing_held() {
+    for withdraw in [false, true] {
+        let mut s = serving(2);
+        let (first, second) = decided_pair(&mut s);
+        s.take(first.placed());
+        let _ = settled(&mut s);
+        s.take(Input::Defer { request: 2 });
+        let mut out = settled(&mut s);
+        let launched = launches(&mut out)
+            .pop_front()
+            .expect("request 1's step launches");
+
+        if withdraw {
+            s.take(Input::Withdraw);
+        } else {
+            s.take(Input::Cancelled { request: 2 });
+        }
+        let out = settled(&mut s);
+        assert!(
+            contains(
+                &out,
+                |o| matches!(o, Output::Release(r) if r.request() == 2)
+            ),
+            "request 2's reserved positions are released"
+        );
+        assert!(s.aside.is_empty());
+
+        let refused = s.refused;
+        s.take(second.placed());
+        let out = settled(&mut s);
+        assert!(!contains(&out, |o| matches!(o, Output::Launch(_))));
+        assert_eq!(s.refused, refused + 1, "the late placement is refused");
+        let slot = s.slot(2);
+        assert!(
+            slot.is_none_or(|slot| s.contexts.requests()[slot].steps.is_empty()),
+            "request 2 holds no step"
+        );
+        let _ = finish(&mut s, launched, &[&[6]]);
+    }
+}
+
+/// A row is set aside only from an open answer of more than one row, while the pool has not
+/// placed it, and only once.
+#[test]
+fn a_row_is_set_aside_once_only_while_its_placement_is_outstanding_beside_another_row() {
+    let mut s = serving(2);
+    let out = arrive(&mut s, 1, &[1, 2, 3, 4, 5], 2);
+    let _ = answer_next(&mut s, out, 5);
+    let _ = decide(&mut s, &[(1, 5)]);
+    let refused = s.refused;
+    s.take(Input::Defer { request: 1 });
+    let _ = settled(&mut s);
+    assert_eq!(
+        s.refused,
+        refused + 1,
+        "an answer of one row sets nothing aside"
+    );
+
+    let mut s = serving(2);
+    let (first, _second) = decided_pair(&mut s);
+    s.take(first.placed());
+    let _ = settled(&mut s);
+    let refused = s.refused;
+    s.take(Input::Defer { request: 1 });
+    let _ = settled(&mut s);
+    assert_eq!(s.refused, refused + 1, "a placed row is not set aside");
+    s.take(Input::Defer { request: 2 });
+    let _ = settled(&mut s);
+    s.take(Input::Defer { request: 2 });
+    let _ = settled(&mut s);
+    assert_eq!(s.refused, refused + 2, "a row aside is not set aside again");
+}
