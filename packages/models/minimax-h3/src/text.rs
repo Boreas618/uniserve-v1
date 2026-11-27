@@ -16,7 +16,7 @@
 //! holds a run of placeholders for each, which the vision tower's merged rows replace before the
 //! first layer, its DeepStack features added to the first layers' outputs.
 
-use layers::nn::{Embedding, Linear, Mlp, Partial, RmsNorm, Rotary, RowLinear};
+use layers::nn::{Embedding, Heads, Linear, Mlp, Partial, RmsNorm, Rotary, RowLinear, kv_split};
 use layers::ops::{DenseAttentionVarlen, DenseAttentionVarlenArgs, QkNormRope, QkNormRopeArgs};
 use layers::prelude::*;
 use layers::quantization::Quantization;
@@ -146,18 +146,23 @@ impl TextEncoder {
     ) -> Result<Self> {
         let model = weights.at("model").at("language_model");
         let eps = config.eps;
-        let parts = tensor.parts as usize;
-        if !config.heads.is_multiple_of(parts) || !config.kv_heads.is_multiple_of(parts) {
-            return Err(Error::new(format!(
-                "a tensor split of {parts} does not divide the text encoder's {} query and {} \
-                 key/value heads",
-                config.heads, config.kv_heads
-            )));
-        }
-        let columns = match parts {
-            1 => Parallel::None,
-            _ => Parallel::Column(tensor),
+        // Each rank projects its block of the query heads and the key/value heads they read:
+        // a block of them, or the one head it shares with consecutive ranks when the split
+        // outnumbers them (`kv_split`).
+        let heads = Heads {
+            heads: config.heads,
+            kv_heads: config.kv_heads,
+            head_dim: config.head_dim,
+            max_kv_len: config.max_position_embeddings,
         };
+        let kv = kv_split(tensor, heads.heads, heads.kv_heads)
+            .map_err(|error| Error::new(format!("the text encoder's attention: {error}")))?;
+        let local = heads.split(tensor)?;
+        let column = |split: Split| match split.parts {
+            1 => Parallel::None,
+            _ => Parallel::Column(split),
+        };
+        let columns = column(tensor);
 
         let hidden = config.hidden_size;
         let query_width = config.heads * config.head_dim;
@@ -182,14 +187,14 @@ impl TextEncoder {
                             quantization,
                             hidden,
                             kv_width,
-                            columns,
+                            column(kv),
                         )?,
                         value: Linear::new(
                             attention.at("v_proj"),
                             quantization,
                             hidden,
                             kv_width,
-                            columns,
+                            column(kv),
                         )?,
                         output: RowLinear::new(
                             attention.at("o_proj"),
@@ -233,7 +238,7 @@ impl TextEncoder {
             )?,
             rotary: Rotary::interleaved(config.rope_theta, config.head_dim, &config.mrope_section)?,
             layers,
-            heads: (config.heads / parts, config.kv_heads / parts),
+            heads: (local.heads, local.kv_heads),
             config,
         })
     }

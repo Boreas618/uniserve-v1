@@ -632,22 +632,69 @@ pub struct Heads {
 }
 
 impl Heads {
-    /// This rank's share of the heads under `split`.
+    /// This rank's share of the heads under `split`: its block of the query heads, and the
+    /// key/value heads those queries read ([`kv_split`]), a block of them or the one head
+    /// several ranks share.
+    ///
+    /// # Errors
+    ///
+    /// As [`kv_split`].
     pub fn split(self, split: Split) -> Result<Self> {
-        let parts = split.parts.max(1) as usize;
-        if !self.heads.is_multiple_of(parts) || !self.kv_heads.is_multiple_of(parts) {
-            return Err(evoserve::Error::new(format!(
-                "a tensor split of {parts} does not divide {} query and {} key/value heads",
-                self.heads, self.kv_heads
-            )));
-        }
+        let kv = kv_split(split, self.heads, self.kv_heads)?;
 
         Ok(Self {
-            heads: self.heads / parts,
-            kv_heads: self.kv_heads / parts,
+            heads: self.heads / split.parts.max(1) as usize,
+            kv_heads: self.kv_heads / kv.parts as usize,
             ..self
         })
     }
+
+    /// The key/value heads of the layer that a rank of `split` holds, as its context declares
+    /// them ([`attention_context`]): its block of them, or the one head it shares with the
+    /// ranks that replicate it ([`kv_split`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`kv_split`].
+    pub fn kv_slice(self, split: Split) -> Result<Slice> {
+        let kv = kv_split(split, self.heads, self.kv_heads)?;
+        Ok(Slice::of(kv, self.kv_heads))
+    }
+}
+
+/// How an attention of `heads` query and `kv_heads` key/value heads splits them over the ranks
+/// of `split`: the split of the key/value heads, whose `Split::range` names a rank's heads.
+/// That is `split` itself when its parts divide the key/value heads, and when the parts
+/// outnumber them, each head held whole by `parts / kv_heads` consecutive ranks ([`Split::over`],
+/// vLLM's replicated key/value heads). The query heads are always divided, rank `index` holding
+/// block `index` of `parts`.
+///
+/// Either way a rank holds the key/value heads its block of the query heads reads under
+/// grouped-query attention, where query head `q` reads key/value head `q / (heads / kv_heads)`:
+/// rank `index`'s `heads / parts` query heads start at `index · heads / parts`, so they read the
+/// `max(1, kv_heads / parts)` heads from `⌊index · kv_heads / parts⌋`, which is the block
+/// `Split::over` gives it. Every attention that splits its heads over a tensor or sequence split
+/// takes its key/value heads from this rule.
+///
+/// # Errors
+///
+/// A split whose parts do not divide the query heads, or neither divide the key/value heads nor
+/// are a multiple of them; the message names both head counts.
+pub fn kv_split(split: Split, heads: usize, kv_heads: usize) -> Result<Split> {
+    let parts = split.parts.max(1) as usize;
+    if !heads.is_multiple_of(parts) {
+        return Err(evoserve::Error::new(format!(
+            "a split of {parts} ranks does not divide the {heads} query heads (of {kv_heads} \
+             key/value heads)"
+        )));
+    }
+
+    split.over(kv_heads).map_err(|_| {
+        evoserve::Error::new(format!(
+            "a split of {parts} ranks neither divides nor replicates the {kv_heads} key/value \
+             heads (of {heads} query heads)"
+        ))
+    })
 }
 
 /// The appended context `layers` attention layers keep on a rank that holds `heads` of their
@@ -655,7 +702,7 @@ impl Heads {
 /// ([`KEYS`], [`VALUES`]), `[heads.count, head_dim]` each, which [`PagedAttention`] writes and
 /// attends. Both are split over the tensor-parallel group by their heads (`Context::shard`):
 /// `heads` is the rank's slice of the layer's key/value heads, the one its projections compute,
-/// which other ranks also hold when the group outnumbers the heads (`Split::over`).
+/// which other ranks also hold when the group outnumbers the heads ([`kv_split`]).
 pub fn attention_context(layers: usize, heads: Slice, head_dim: usize, dtype: DType) -> Context {
     let entry = [heads.count, head_dim];
     Context::append(layers, &[(KEYS, dtype, &entry), (VALUES, dtype, &entry)])
@@ -675,10 +722,32 @@ pub struct Attention {
     scale: f32,
     sequence: Split,
     projection: Projection,
+    /// The members of the sequence split that share each key/value head when they outnumber
+    /// the heads ([`kv_split`]), one otherwise: an exchanging member repeats each head of
+    /// its rows' keys and values this many times, so that every member receives the head its
+    /// queries read.
+    kv_replicas: usize,
+}
+
+/// The column-parallel sharding of a projection whose output features `split` divides: the
+/// whole projection when the split has one part.
+fn columns(split: Split) -> Parallel {
+    match split.parts {
+        0 | 1 => Parallel::None,
+        _ => Parallel::Column(split),
+    }
 }
 
 impl Attention {
-    /// Attention over `hidden` features with full model head layout `heads`, sharded by `parallel`.
+    /// Attention over `hidden` features with full model head layout `heads`, sharded by
+    /// `parallel`: each rank projects its block of the query heads and the key/value heads they
+    /// read ([`kv_split`]), a block of them or, when the split outnumbers them, the one
+    /// head it shares with consecutive ranks; the output projection sums the ranks' heads.
+    ///
+    /// # Errors
+    ///
+    /// A split that does not divide the query heads, or neither divides nor replicates the
+    /// key/value heads; weights the checkpoint lacks.
     pub fn new(
         weights: Weights<'_>,
         quantization: &Quantization,
@@ -687,34 +756,61 @@ impl Attention {
         parallel: Parallel,
         eps: f32,
     ) -> Result<Self> {
-        let (split, tensor_split) = match parallel {
-            Parallel::Column(split) | Parallel::Row(split) => (Parallel::Column(split), split),
-            Parallel::None => (Parallel::None, Split::WHOLE),
+        let tensor = match parallel {
+            Parallel::Column(split) | Parallel::Row(split) => split,
+            Parallel::None => Split::WHOLE,
         };
+        let kv = kv_split(tensor, heads.heads, heads.kv_heads)?;
         let query_width = heads.heads * heads.head_dim;
         let kv_width = heads.kv_heads * heads.head_dim;
 
         Ok(Self {
-            query: Linear::new(weights.at("q_proj"), quantization, hidden, query_width, split)?,
-            key: Linear::new(weights.at("k_proj"), quantization, hidden, kv_width, split)?,
-            value: Linear::new(weights.at("v_proj"), quantization, hidden, kv_width, split)?,
+            query: Linear::new(
+                weights.at("q_proj"),
+                quantization,
+                hidden,
+                query_width,
+                columns(tensor),
+            )?,
+            key: Linear::new(
+                weights.at("k_proj"),
+                quantization,
+                hidden,
+                kv_width,
+                columns(kv),
+            )?,
+            value: Linear::new(
+                weights.at("v_proj"),
+                quantization,
+                hidden,
+                kv_width,
+                columns(kv),
+            )?,
             output: RowLinear::new(
                 weights.at("o_proj"),
                 quantization,
                 query_width,
                 hidden,
-                tensor_split,
+                tensor,
             )?,
             query_norm: RmsNorm::new(weights.at("q_norm"), heads.head_dim, eps)?,
             key_norm: RmsNorm::new(weights.at("k_norm"), heads.head_dim, eps)?,
-            heads: heads.split(tensor_split)?,
+            heads: heads.split(tensor)?,
             scale: 1.0 / (heads.head_dim as f32).sqrt(),
             sequence: Split::WHOLE,
             projection: Projection::Gather,
+            kv_replicas: 1,
         })
     }
 
-    /// Ulysses sequence-parallel attention over `hidden` features with full head layout `heads`.
+    /// Ulysses sequence-parallel attention over `hidden` features with full head layout `heads`:
+    /// each member of the sequence split attends its block of the query heads and the
+    /// key/value heads they read, as a rank of a tensor split of as many parts holds them
+    /// ([`Attention::new`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Attention::new`] for the sequence split.
     pub fn sequence(
         weights: Weights<'_>,
         quantization: &Quantization,
@@ -724,17 +820,38 @@ impl Attention {
         mesh: &DeviceMesh,
     ) -> Result<Self> {
         let split = mesh.sequence;
-        let projections = match mesh.projection {
-            Projection::Gather => Parallel::Column(split),
-            Projection::Exchange => Parallel::None,
+        let kv = kv_split(split, heads.heads, heads.kv_heads)?;
+        // A gathering member projects its own heads of every row; an exchanging member projects
+        // every head of its own rows.
+        let (query_columns, kv_columns) = match mesh.projection {
+            Projection::Gather => (columns(split), columns(kv)),
+            Projection::Exchange => (Parallel::None, Parallel::None),
         };
         let query_width = heads.heads * heads.head_dim;
         let kv_width = heads.kv_heads * heads.head_dim;
 
         Ok(Self {
-            query: Linear::new(weights.at("q_proj"), quantization, hidden, query_width, projections)?,
-            key: Linear::new(weights.at("k_proj"), quantization, hidden, kv_width, projections)?,
-            value: Linear::new(weights.at("v_proj"), quantization, hidden, kv_width, projections)?,
+            query: Linear::new(
+                weights.at("q_proj"),
+                quantization,
+                hidden,
+                query_width,
+                query_columns,
+            )?,
+            key: Linear::new(
+                weights.at("k_proj"),
+                quantization,
+                hidden,
+                kv_width,
+                kv_columns,
+            )?,
+            value: Linear::new(
+                weights.at("v_proj"),
+                quantization,
+                hidden,
+                kv_width,
+                kv_columns,
+            )?,
             output: RowLinear::new(
                 weights.at("o_proj"),
                 quantization,
@@ -748,6 +865,7 @@ impl Attention {
             scale: 1.0 / (heads.head_dim as f32).sqrt(),
             sequence: split,
             projection: mesh.projection,
+            kv_replicas: split.parts.max(1) as usize / kv.parts as usize,
         })
     }
 
@@ -828,8 +946,21 @@ impl Attention {
             }
             Projection::Exchange => {
                 let own = x.len();
-                let deliver = |projection: &Linear| -> Result<Tensor> {
-                    let projected = projection.forward(x)?;
+                let head_dim = self.heads.head_dim;
+                // Member `m` receives block `m` of each projection's features. A projection of
+                // fewer heads than members (replicated key/value heads) repeats each head for
+                // the `replicas` consecutive members that share it first, `[own, heads, head_dim]`
+                // → `[own, heads · replicas, head_dim]`, so block `m` is head `m / replicas`.
+                let deliver = |projection: &Linear, replicas: usize| -> Result<Tensor> {
+                    let mut projected = projection.forward(x)?;
+                    if replicas > 1 {
+                        let heads = projected.width() / head_dim;
+                        projected = projected
+                            .reshape(&[own, heads, 1, head_dim])?
+                            .broadcast_as(&[own, heads, replicas, head_dim])?
+                            .contiguous()?
+                            .reshape(&[own, heads * replicas * head_dim])?;
+                    }
                     let block = projected.width() / members;
                     let blocks = projected
                         .reshape(&[own, members, block])?
@@ -842,8 +973,11 @@ impl Attention {
                         .reshape(&[members * own, block])?
                         .narrow(0, 0, rows)
                 };
-                let [query, key, value] = projections.map(deliver);
-                Ok([query?, key?, value?])
+                Ok([
+                    deliver(&self.query, 1)?,
+                    deliver(&self.key, self.kv_replicas)?,
+                    deliver(&self.value, self.kv_replicas)?,
+                ])
             }
         }
     }
@@ -1096,4 +1230,170 @@ pub fn sample(logits: &Tensor, sampling: &Tensor) -> Result<Tensor> {
     })?;
 
     Ok(tokens)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The heads of a model of `heads` query and `kv_heads` key/value heads of 128 elements.
+    fn heads(heads: usize, kv_heads: usize) -> Heads {
+        Heads {
+            heads,
+            kv_heads,
+            head_dim: 128,
+            max_kv_len: 4096,
+        }
+    }
+
+    /// Rank `index` of a split of `parts`.
+    fn rank(parts: u32, index: u32) -> Split {
+        Split { parts, index }
+    }
+
+    /// The key/value heads the query heads of rank `index` of a split of `parts` read under the
+    /// whole model's grouped-query attention, where query head `q` reads key/value head
+    /// `q / (heads / kv_heads)`, and the rank's query heads are the block `index` of `parts`.
+    fn read_by_queries(model: Heads, parts: usize, index: usize) -> Vec<usize> {
+        let (local, group) = (model.heads / parts, model.heads / model.kv_heads);
+        let mut read: Vec<usize> = (index * local..(index + 1) * local)
+            .map(|query| query / group)
+            .collect();
+        read.dedup();
+        read
+    }
+
+    /// Qwen3-30B-A3B's 32 query and 4 key/value heads: a split that divides the key/value heads
+    /// gives each rank its block of them; a split of 8 or 16 holds each key/value head on 2 or 4
+    /// consecutive ranks, each rank keeping that one head.
+    #[test]
+    fn key_value_heads_are_divided_or_replicated_by_the_split() {
+        let model = heads(32, 4);
+        // Each rank's key/value heads, `(start, count)`, in rank order.
+        type Held = &'static [(usize, usize)];
+        let cases: [(u32, usize, Held); 4] = [
+            (1, 32, &[(0, 4)]),
+            (2, 16, &[(0, 2), (2, 2)]),
+            (4, 8, &[(0, 1), (1, 1), (2, 1), (3, 1)]),
+            (
+                8,
+                4,
+                &[
+                    (0, 1),
+                    (0, 1),
+                    (1, 1),
+                    (1, 1),
+                    (2, 1),
+                    (2, 1),
+                    (3, 1),
+                    (3, 1),
+                ],
+            ),
+        ];
+        for (parts, local_heads, held) in cases {
+            for (index, &(start, count)) in held.iter().enumerate() {
+                let split = rank(parts, index as u32);
+                let local = model.split(split).unwrap();
+                assert_eq!(
+                    (local.heads, local.kv_heads, local.head_dim),
+                    (local_heads, count, 128),
+                    "rank {index} of {parts}"
+                );
+                assert_eq!(
+                    model.kv_slice(split).unwrap(),
+                    Slice {
+                        extent: 4,
+                        start,
+                        count
+                    },
+                    "rank {index} of {parts}"
+                );
+            }
+        }
+
+        let sixteen = (0..16)
+            .map(|index| model.kv_slice(rank(16, index)).unwrap().start)
+            .collect::<Vec<_>>();
+        assert_eq!(sixteen, [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]);
+    }
+
+    /// Every rank of every split a model's heads admit holds exactly the key/value heads its
+    /// query heads read under the whole model's grouped-query attention, and as many as it
+    /// attends over: the mapping of a rank's local query heads to its local key/value heads is
+    /// the model's.
+    #[test]
+    fn a_rank_holds_the_key_value_heads_its_query_heads_read() {
+        for (query, kv) in [(32, 4), (4, 2), (64, 8), (16, 1), (40, 8), (12, 4)] {
+            let model = heads(query, kv);
+            for parts in (1..=query).filter(|parts| query.is_multiple_of(*parts)) {
+                let admitted = kv.is_multiple_of(parts) || parts.is_multiple_of(kv);
+                for index in 0..parts {
+                    let split = rank(parts as u32, index as u32);
+                    let what =
+                        format!("{query} query and {kv} key/value heads, rank {index} of {parts}");
+                    if !admitted {
+                        assert!(model.split(split).is_err(), "{what}");
+                        continue;
+                    }
+
+                    let slice = model.kv_slice(split).unwrap();
+                    let held: Vec<usize> = (slice.start..slice.start + slice.count).collect();
+                    assert_eq!(held, read_by_queries(model, parts, index), "{what}");
+
+                    // The rank's attention groups its local query heads over its local
+                    // key/value heads (local query `i` reads local head `i / (heads /
+                    // kv_heads)`), which must name the model's head for each of its queries.
+                    let local = model.split(split).unwrap();
+                    assert_eq!(local.kv_heads, slice.count, "{what}");
+                    let group = local.heads / local.kv_heads;
+                    for i in 0..local.heads {
+                        let global = (index * local.heads + i) / (query / kv);
+                        assert_eq!(slice.start + i / group, global, "{what}, local query {i}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A split that does not divide the query heads, or neither divides the key/value heads
+    /// nor is a multiple of them, is refused, naming both head counts.
+    #[test]
+    fn a_split_that_neither_divides_nor_replicates_the_heads_is_refused() {
+        let refusals = [
+            // 6 does not divide 32 query heads.
+            (
+                heads(32, 4),
+                6,
+                "does not divide the 32 query heads (of 4 key/value heads)",
+            ),
+            // 64 ranks outnumber the 32 query heads.
+            (
+                heads(32, 4),
+                64,
+                "does not divide the 32 query heads (of 4 key/value heads)",
+            ),
+            // 6 divides 24 query heads but neither divides 4 key/value heads nor is a multiple.
+            (
+                heads(24, 4),
+                6,
+                "neither divides nor replicates the 4 key/value heads (of 24 query heads)",
+            ),
+            (
+                heads(12, 6),
+                4,
+                "neither divides nor replicates the 6 key/value heads (of 12 query heads)",
+            ),
+        ];
+        for (model, parts, reason) in refusals {
+            for index in [0, parts - 1] {
+                let split = rank(parts, index);
+                let refused = model.split(split).unwrap_err().to_string();
+                assert!(
+                    refused.contains(&format!("a split of {parts} ranks {reason}")),
+                    "{refused}"
+                );
+                assert!(model.kv_slice(split).is_err(), "{parts} ranks");
+            }
+        }
+    }
 }

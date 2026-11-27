@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use layers::nn::{GatedDeltaConfig, Rotary};
+use layers::nn::{GatedDeltaConfig, Rotary, kv_split};
 use layers::quantization::Quantization;
 use layers::ops::axes;
 use serde::Deserialize;
@@ -163,11 +163,11 @@ impl TextConfig {
 
     /// The key/value heads a rank the mesh `mesh` places holds of an attention layer: its block
     /// of them, or the one head consecutive ranks share when the tensor split exceeds them
-    /// (`Split::over`), as its attention projects them; none for a split that neither divides
-    /// nor replicates them, which the layers refuse when they open.
+    /// (`layers::nn::kv_split`), as its attention projects them; none for a split the rule
+    /// refuses, which the layers refuse when they open.
     pub fn kv_heads(&self, mesh: &DeviceMesh) -> Slice {
         let total = self.num_key_value_heads;
-        mesh.tensor.over(total).map_or(
+        kv_split(mesh.tensor, self.num_attention_heads, total).map_or(
             Slice {
                 extent: total,
                 start: 0,
