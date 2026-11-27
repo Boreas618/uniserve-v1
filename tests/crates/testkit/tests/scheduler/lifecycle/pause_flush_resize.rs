@@ -671,3 +671,60 @@ fn a_bound_evicts_the_unheld_cached_blocks_as_it_begins() {
         other => panic!("{other:?}"),
     }
 }
+
+/// A cached block past a bound that every arriving request would map (a prompt prefix they all
+/// share) is let go while they keep arriving: a request admitted while the bound is outstanding
+/// reads no cached block and computes its prompt within the bound, and once the requests that held
+/// places as the bound began ended, the block is evicted and the bound reached. Every request runs
+/// to its end.
+#[test]
+fn a_bound_past_a_prefix_every_arrival_shares_is_reached_while_they_keep_arriving() {
+    let mut harness = Deployment::tokens().build();
+    // Cached blocks of prompts no later request shares fill the arena's low units: the bound's
+    // flush evicts them, and the room they leave within the bound serves the arrivals.
+    for id in 1..=8 {
+        harness.submit(token(id, 64, 1));
+        harness.settle(200);
+    }
+    // The shared prompt's blocks, published past them: the bound ends where they begin.
+    let skip = harness.responses().len();
+    harness.submit(sharing(100, 100, 64, 1));
+    harness.settle(200);
+    let first = placed(&mut harness, skip)
+        .iter()
+        .map(|page| page.offset)
+        .min()
+        .unwrap();
+    let units = u32::try_from(first / KV_UNIT).unwrap();
+
+    // Requests sharing the prompt run as the bound begins, mapping its blocks.
+    let mut sharers = Vec::new();
+    for id in 101..=103 {
+        sharers.push(harness.submit(sharing(id, 100, 64, 16)));
+        harness.run(2);
+    }
+    let replied = bound(
+        &mut harness,
+        units,
+        Instant::now() + Duration::from_secs(600),
+    );
+
+    // Requests sharing the prompt keep arriving, each before the one before it ended.
+    for id in 104..=140 {
+        if !replied.is_empty() {
+            break;
+        }
+        sharers.push(harness.submit(sharing(id, 100, 64, 16)));
+        harness.run(3);
+    }
+    match replied.try_recv() {
+        Ok(Bounded::Reached(reached)) => assert!(reached <= units, "{reached} > {units}"),
+        other => panic!("the bound was not reached while requests kept arriving: {other:?}"),
+    }
+
+    harness.settle(400);
+    for id in sharers {
+        assert!(harness.finished_with(id, FinishReason::MaxTokens), "{id:?}");
+        assert_eq!(harness.tokens(id).len(), 16);
+    }
+}
