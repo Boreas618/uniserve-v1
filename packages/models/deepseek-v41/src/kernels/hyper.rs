@@ -235,18 +235,78 @@ impl Kernel<HcReduce> for HcReduceKernel {
     }
 }
 
-operator! {
-    /// Fused `hc_reduce + rms_norm + quantize` for `hc = 4`, `dim = 5120`: produces both the BF16
-    /// normalized sublayer input `x_out` and its MXFP8 `(codes, scales)` in one `sm_100a` kernel.
-    HcReduceNormQuant, HcReduceNormQuantArgs = "hc_reduce_norm_quant" {
-        h: read,
-        weights: read,
-        gamma: read,
-        first: integer,
-        eps: float,
-        x_out: write,
-        codes: write,
-        scales: write,
+/// Fused `hc_reduce + rms_norm + quantize` for `hc = 4`, `dim = 5120`: produces both the BF16
+/// normalized sublayer input `x_out` and its MXFP8 `(codes, scales)` in one `sm_100a` kernel.
+pub struct HcReduceNormQuant;
+
+/// The arguments of [`HcReduceNormQuant`].
+pub struct HcReduceNormQuantArgs<'a> {
+    /// The streams `[tokens, hc, dim]` BF16.
+    pub h: &'a Tensor,
+    /// The `[tokens, 24]` FP32 spread whose `pre` weights the streams, or none for the first
+    /// sublayer, which reads the first stream alone.
+    pub weights: Option<&'a Tensor>,
+    pub gamma: &'a Tensor,
+    pub eps: f32,
+    pub x_out: &'a mut Tensor,
+    pub codes: &'a mut Tensor,
+    pub scales: &'a mut Tensor,
+}
+
+impl evoserve::kernel::Op for HcReduceNormQuant {
+    const NAME: &'static str = "hc_reduce_norm_quant";
+    type Args<'a> = HcReduceNormQuantArgs<'a>;
+
+    /// The base lists the weights as a count of none or one tensor, then the tensor, as the
+    /// SDK's optional operands are listed (`evoserve::primitives::Conv`'s bias).
+    fn arguments<'a>(arguments: &'a mut HcReduceNormQuantArgs<'_>) -> Vec<Arg<'a>> {
+        let mut listed = vec![
+            Arg::Read(arguments.h),
+            Arg::from(usize::from(arguments.weights.is_some())),
+        ];
+        listed.extend(arguments.weights.map(Arg::Read));
+        listed.extend([
+            Arg::Read(arguments.gamma),
+            Arg::from(arguments.eps),
+            Arg::Write(&mut *arguments.x_out),
+            Arg::Write(&mut *arguments.codes),
+            Arg::Write(&mut *arguments.scales),
+        ]);
+        listed
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<HcReduceNormQuantArgs<'a>> {
+        let malformed = || {
+            evoserve::Error::new(
+                "`hc_reduce_norm_quant` takes [h, n, weights…, gamma, eps, x_out, codes, scales]",
+            )
+        };
+        let mut listed = arguments.into_iter();
+        let mut next = || listed.next().ok_or_else(malformed);
+        let h = next()?.read()?;
+        let weights = match next()?.integer::<usize>()? {
+            0 => None,
+            1 => Some(next()?.read()?),
+            _ => return Err(malformed()),
+        };
+        let gamma = next()?.read()?;
+        let eps = next()?.float()?;
+        let x_out = next()?.write()?;
+        let codes = next()?.write()?;
+        let scales = next()?.write()?;
+        if next().is_ok() {
+            return Err(malformed());
+        }
+
+        Ok(HcReduceNormQuantArgs {
+            h,
+            weights,
+            gamma,
+            eps,
+            x_out,
+            codes,
+            scales,
+        })
     }
 }
 
@@ -262,14 +322,17 @@ impl Kernel<HcReduceNormQuant> for HcReduceNormQuantKernel {
             HC_ROPE_QUANT_SM100,
             &[("kernel", Value::Text("hc_reduce_rmsnorm_quant_sm100"))],
         )?;
+        // The first sublayer (`first`) reads no weights: the kernel's `*fp32` parameter is then a
+        // null pointer, which it never reads.
+        let first = usize::from(a.weights.is_none());
         let mut args = vec![
             Arg::Read(a.h),
-            Arg::Read(a.weights),
+            a.weights.map_or(Arg::from(0), Arg::Read),
             Arg::Read(a.gamma),
             Arg::Write(a.x_out),
             Arg::Write(a.codes),
             Arg::Write(a.scales),
-            Arg::from(a.first),
+            Arg::from(first),
             Arg::from(a.eps),
         ];
         compute::launch(&module, Grid::linear(tokens), &mut args)

@@ -129,11 +129,11 @@ impl Streams {
             let mut x = Tensor::temporary(&[tokens, width], DType::Bf16);
             let mut codes = Tensor::temporary(&[tokens, width], DType::Fp8);
             let mut scales = Tensor::temporary(&[tokens, width / 32], DType::U8);
+            // The first sublayer has no spread and reads the first stream alone.
             call::<HcReduceNormQuant>(HcReduceNormQuantArgs {
                 h,
-                weights: pre.map_or(h, |spread| &spread.weights),
+                weights: pre.map(|spread| &spread.weights),
                 gamma: norm.weight(),
-                first: usize::from(pre.is_none()),
                 eps: norm.eps(),
                 x_out: &mut x,
                 codes: &mut codes,
