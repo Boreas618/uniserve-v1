@@ -130,6 +130,9 @@ pub(crate) struct Deployment {
     /// The identity of the weights of the groups' vision encoder (`Capacity::encoder_identity`);
     /// empty unless a case states one.
     encoder_identity: String,
+    /// The name of the weights every rank serves, which the page seed of each cache class is
+    /// computed from (`Capacity::seeds`), as an engine's ranks key their pages by their weights.
+    weights: &'static str,
 }
 
 impl Deployment {
@@ -162,6 +165,7 @@ impl Deployment {
             beside: false,
             media: false,
             encoder_identity: String::new(),
+            weights: "testkit-weights",
         }
     }
 
@@ -281,6 +285,12 @@ impl Deployment {
     /// be copied to.
     pub(crate) fn host(mut self, units: u32) -> Self {
         self.host_units = units;
+        self
+    }
+
+    /// Ranks that serve the weights named `weights`, whose pages are keyed by them.
+    pub(crate) fn weights(mut self, weights: &'static str) -> Self {
+        self.weights = weights;
         self
     }
 
@@ -710,7 +720,11 @@ impl Deployment {
             } else {
                 Vec::new()
             },
-            seeds: Vec::new(),
+            seeds: if tokens || self.media {
+                self.seeds()
+            } else {
+                Vec::new()
+            },
             buckets: buckets.into(),
             max_model_len: 4096,
             bos_token_id: BOS,
@@ -729,6 +743,20 @@ impl Deployment {
             },
             call_window: 2,
         }
+    }
+
+    /// The page seed of each cache class: `storage::key::page_seed` of the class's page
+    /// identity, the digest of the deployment's weights and the class, as an engine's ranks
+    /// state them (`KvCacheMemory::page_identities`).
+    fn seeds(&self) -> Vec<storage::Key> {
+        (0..self.cache.len())
+            .map(|class| {
+                let mut identity = storage::key::Digest::new(b"testkit-page-identity");
+                identity.text(self.weights);
+                identity.number(class as u64);
+                storage::key::page_seed(&identity.key())
+            })
+            .collect()
     }
 
     /// What a kernel generation of this deployment's graphs bounds a serving scheduler to

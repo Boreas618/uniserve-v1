@@ -505,6 +505,38 @@ fn a_successor_finds_on_the_host_the_blocks_it_found_cached_once_they_leave_the_
     assert_eq!((hit - found.0, host - found.1), (12, 12));
 }
 
+/// A block belongs to the weights that computed it: a successor epoch of other weights, sharing
+/// the regions of the first, finds none of the first epoch's blocks of a prompt, on the device
+/// or on the host, and computes the prompt from its first position; once its flush evicted the
+/// device copies, a request of the same prompt loads from the host the blocks the successor
+/// computed itself.
+#[test]
+fn a_successor_of_other_weights_finds_none_of_the_blocks_of_the_first_weights() {
+    let mut first = Deployment::tokens().host(64).build();
+    let computed = first.submit(token(1, 13, 3));
+    first.settle(100);
+    let keys = keys_of(&commits(&first, first.owner(computed, A).unwrap()), 0);
+    let held = on_the_host(&first);
+    assert!(keys.iter().all(|key| held.contains(key)), "{held:?}");
+
+    let mut successor = first.succeed(Deployment::tokens().host(64).weights("other-weights"));
+    let cached = successor.submit(sharing(2, 1, 13, 2));
+    successor.run_until(200, |harness| harness.terminal(cached).is_some());
+    assert!(successor.finished_with(cached, FinishReason::MaxTokens));
+    assert_eq!(first_written(&successor, cached), Some(0));
+    assert_eq!(hits(&mut successor), (0, 0));
+
+    let (reply, flushed) = crossbeam_channel::bounded(1);
+    successor.apply(Message::Flush(reply));
+    successor.run_until(10, |_| flushed.try_recv().is_ok());
+    successor.settle(50);
+    let reader = successor.submit(sharing(3, 1, 13, 2));
+    successor.run_until(200, |harness| harness.terminal(reader).is_some());
+    assert!(successor.finished_with(reader, FinishReason::MaxTokens));
+    assert_eq!(first_written(&successor, reader), Some(12));
+    assert_eq!(hits(&mut successor), (12, 12));
+}
+
 /// A map of blocks another session evicted since this scheduler learned them is a miss, not an
 /// error (SD §4.4 "Pins, loads, clones and prefetches"): an epoch that computed and stored a
 /// prompt is rolled back to after the epoch beside it, sharing its regions, evicted the prompt's
