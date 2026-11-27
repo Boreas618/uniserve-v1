@@ -3,20 +3,30 @@
 from evoserve_compile import cuda
 
 
-def _attend_signature(fuse_quant: bool) -> dict[str, str]:
+def _attend_signature(
+    fuse_quant: bool, rope_q: bool = False, prededup: bool = False
+) -> dict[str, str]:
     sig = {
         "q_ptr": "*bf16",
         "list_ptr": "*i32",
-        "win_plane_ptr": "*bf16",
-        "src_plane_ptr": "*bf16",
-        "tables_ptr": "*i32",
-        "slots_ptr": "*i32",
-        "sink_ptr": "*fp32",
-        "positions_ptr": "*i32",
-        "offsets_ptr": "*i32",
     }
-    if fuse_quant:
+    if prededup:
+        sig["dedup_meta_ptr"] = "*i32"
+        sig["dedup_upack_ptr"] = "*u32"
+    sig.update(
+        {
+            "win_plane_ptr": "*bf16",
+            "src_plane_ptr": "*bf16",
+            "tables_ptr": "*i32",
+            "slots_ptr": "*i32",
+            "sink_ptr": "*fp32",
+            "positions_ptr": "*i32",
+            "offsets_ptr": "*i32",
+        }
+    )
+    if fuse_quant or rope_q:
         sig["freq_ptr"] = "*fp32"
+    if fuse_quant:
         sig["out_codes_ptr"] = "*fp8e4nv"
         sig["out_scales_ptr"] = "*u8"
     else:
@@ -34,7 +44,7 @@ def _attend_signature(fuse_quant: bool) -> dict[str, str]:
             "scale": "fp32",
         }
     )
-    if fuse_quant:
+    if fuse_quant or rope_q:
         sig["factor"] = "fp32"
         sig["low"] = "fp32"
         sig["high"] = "fp32"
@@ -47,6 +57,7 @@ def compile(request):
     source = request.package / "attend_sm100.cu"
     yarn = 1 if bool(request.fields.get("YARN", False)) else 0
     fuse_quant = bool(request.fields.get("FUSE_QUANT", False))
+    rope_q = bool(request.fields.get("ROPE_Q", False))
     base_defs = {
         "DSV41_HEADS": int(request.fields.get("HEADS", 32)),
         "DSV41_DIM": int(request.fields.get("DIM", 512)),
@@ -57,6 +68,7 @@ def compile(request):
         "DSV41_PAGE": int(request.fields.get("PAGE", 64)),
         "DSV41_YARN": yarn,
         "DSV41_FUSE_QUANT": 1 if fuse_quant else 0,
+        "DSV41_ROPE_Q": 1 if rope_q else 0,
     }
 
     if kernel == "attend_cuda":
@@ -76,8 +88,46 @@ def compile(request):
             cuda.Kernel(
                 "dsv41_attend_cuda",
                 4,
-                _attend_signature(fuse_quant),
+                _attend_signature(fuse_quant, rope_q),
                 shared=88576,
+                pdl=True,
+            ),
+        )
+        return
+
+    if kernel == "attend_h16_8w_cuda":
+        if not request.target.tensor_memory:
+            raise SystemExit(
+                f"attend_sm100 requires a Blackwell target with tcgen05 tensor "
+                f"memory, not {request.target.name}"
+            )
+        cluster_reduce = bool(request.fields.get("CLUSTER_REDUCE", False))
+        parts = base_defs["DSV41_PARTS"]
+        if cluster_reduce and (not fuse_quant or parts not in (2, 4)):
+            raise SystemExit(
+                "attend_h16_8w_cuda CLUSTER_REDUCE requires FUSE_QUANT=True "
+                f"and PARTS in (2, 4), got FUSE_QUANT={fuse_quant}, "
+                f"PARTS={parts}"
+            )
+        unit = cuda.Unit(
+            source=source,
+            standard="c++20",
+            definitions={
+                **base_defs,
+                "DSV41_CLUSTER_REDUCE": 1 if cluster_reduce else 0,
+                "EVOSERVE_KERNEL_ATTEND_H16_8W": 1,
+            },
+        )
+        cuda.cubin(
+            request,
+            unit,
+            cuda.Kernel(
+                "dsv41_attend_h16_8w_cuda",
+                8,
+                _attend_signature(fuse_quant, rope_q),
+                shared=88576,
+                pdl=True,
+                num_ctas=parts if cluster_reduce else 1,
             ),
         )
         return
@@ -105,25 +155,71 @@ def compile(request):
         )
         return
 
-    if kernel == "attend_g4_cuda":
+    if kernel == "attend_g4_k64_cuda":
         if not request.target.tensor_memory:
             raise SystemExit(
-                f"attend_sm100 requires a Blackwell target with tcgen05 tensor "
-                f"memory, not {request.target.name}"
+                f"attend_g4_k64_cuda requires a Blackwell target with tcgen05 "
+                f"tensor memory, not {request.target.name}"
+            )
+        prededup = bool(request.fields.get("PREDEDUP", False))
+        cluster_reduce = bool(request.fields.get("CLUSTER_REDUCE", False))
+        parts = base_defs["DSV41_PARTS"]
+        if cluster_reduce and (not fuse_quant or parts != 2):
+            raise SystemExit(
+                "attend_g4_k64_cuda CLUSTER_REDUCE requires FUSE_QUANT=True "
+                f"and PARTS=2, got FUSE_QUANT={fuse_quant}, PARTS={parts}"
             )
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={**base_defs, "EVOSERVE_KERNEL_ATTEND_G4": 1},
+            definitions={
+                **base_defs,
+                "DSV41_PREDEDUP": 1 if prededup else 0,
+                "DSV41_CLUSTER_REDUCE": 1 if cluster_reduce else 0,
+                "EVOSERVE_KERNEL_ATTEND_G4_K64": 1,
+            },
         )
         cuda.cubin(
             request,
             unit,
             cuda.Kernel(
-                "dsv41_attend_g4_cuda",
-                9,
-                _attend_signature(fuse_quant),
-                shared=221824,
+                "dsv41_attend_g4_k64_cuda",
+                12,
+                _attend_signature(fuse_quant, rope_q, prededup),
+                shared=231936,
+                pdl=True,
+                num_ctas=parts if cluster_reduce else 1,
+            ),
+        )
+        return
+
+    if kernel == "dedup_selection_g4_cuda":
+        unit = cuda.Unit(
+            source=source,
+            standard="c++20",
+            definitions={**base_defs, "EVOSERVE_KERNEL_DEDUP_G4": 1},
+        )
+        signature = {
+            "list_ptr": "*i32",
+            "tables_ptr": "*i32",
+            "slots_ptr": "*i32",
+            "positions_ptr": "*i32",
+            "offsets_ptr": "*i32",
+            "dedup_meta_ptr": "*i32",
+            "dedup_upack_ptr": "*u32",
+            "requests": "i64",
+            "tokens": "i64",
+            "pitch": "i64",
+        }
+        cuda.cubin(
+            request,
+            unit,
+            cuda.Kernel(
+                "dsv41_dedup_selection_g4_cuda",
+                16,
+                signature,
+                shared=32768,
+                pdl=True,
             ),
         )
         return
@@ -142,17 +238,31 @@ def compile(request):
         cuda.cubin(
             request,
             unit,
-            cuda.Kernel("dsv41_attend_reduce_cuda", 8, signature, shared=0),
+            cuda.Kernel(
+                "dsv41_attend_reduce_cuda",
+                8,
+                signature,
+                shared=0,
+                pdl=True,
+            ),
         )
         return
 
-    if kernel == "attend_reduce_inv_quant_cuda":
+    if kernel in (
+        "attend_reduce_inv_quant_cuda",
+        "attend_reduce_inv_quant_tok_cuda",
+    ):
+        is_tok = kernel == "attend_reduce_inv_quant_tok_cuda"
         unit = cuda.Unit(
             source=source,
             standard="c++20",
             definitions={
                 **base_defs,
-                "EVOSERVE_KERNEL_ATTEND_REDUCE_INV_QUANT": 1,
+                (
+                    "EVOSERVE_KERNEL_ATTEND_REDUCE_INV_QUANT_TOK"
+                    if is_tok
+                    else "EVOSERVE_KERNEL_ATTEND_REDUCE_INV_QUANT"
+                ): 1,
             },
         )
         signature = {
@@ -170,7 +280,15 @@ def compile(request):
             request,
             unit,
             cuda.Kernel(
-                "dsv41_attend_reduce_inv_quant_cuda", 2, signature, shared=0
+                (
+                    "dsv41_attend_reduce_inv_quant_tok_cuda"
+                    if is_tok
+                    else "dsv41_attend_reduce_inv_quant_cuda"
+                ),
+                16 if is_tok else 2,
+                signature,
+                shared=0,
+                pdl=True,
             ),
         )
         return
@@ -216,7 +334,11 @@ def compile(request):
             request,
             unit,
             cuda.Kernel(
-                "dspark_attend_inv_quant_sm100", 4, signature, shared=88576
+                "dspark_attend_inv_quant_sm100",
+                8,
+                signature,
+                shared=88576,
+                pdl=True,
             ),
         )
         return
