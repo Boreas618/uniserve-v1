@@ -53,13 +53,14 @@ pub struct Mtp {
 /// The draft cache of a 1-layer MTP drafter whose attention keeps `kv` (the key/value heads a
 /// rank holds, their width and element type), chaining `drafts` proposals a step
 /// ([`Mtp::context`]). A model whose checkpoint carries the drafter declares it whatever the
-/// drafts, zero among them, so the cache's layout is the same for every count and a kernel
-/// generation that starts speculating verifies over it; only the chain's reach past a step
-/// (`ahead`) follows the drafts.
+/// drafts, zero among them, as the draft cache (`Context::draft`), so the cache's layout is the
+/// same for every count and a kernel generation that starts speculating verifies over it; only
+/// the chain's reach past a step (`ahead`) follows the drafts.
 pub fn draft_context((kv_heads, head_dim, dtype): (usize, usize, DType), drafts: usize) -> Context {
     attention_context(1, kv_heads, head_dim, dtype)
         .ahead(drafts.saturating_sub(1))
         .after(1)
+        .draft()
 }
 
 impl Mtp {

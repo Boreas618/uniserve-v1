@@ -23,8 +23,11 @@
 //!
 //! A field an appended context keeps at every position is stored in the deployment's cache
 //! element type ([`CacheLayout::new`]'s `stored`), and in E4M3 with one F32 scale per page of the
-//! field ([`Part::scaled`]); a field kept once every several positions (an indexer's keys) keeps
-//! the type the model declared. Every field of an overwritten context keeps its declared type.
+//! field ([`Part::scaled`]); a field kept once every several positions (an indexer's keys), and
+//! every field of a context that holds the model's own encoding
+//! (`evoserve::context::Context::encoded`, whose kernels address it by its declared widths),
+//! keep the type the model declared. Every field of an overwritten context keeps its declared
+//! type.
 
 use tensor::DType;
 
@@ -464,7 +467,8 @@ fn state_page(field: &StateField) -> Result<StatePage> {
 }
 
 /// The pages of the appended context `context`: its first layer's fields, each from a multiple
-/// of [`PART_ALIGN`], a field kept at every position in `stored`.
+/// of [`PART_ALIGN`], a field kept at every position in `stored` unless the context holds the
+/// model's own encoding.
 fn appended(context: &ContextLayout, positions: u32, stored: DType) -> Result<Appended> {
     let layers = u32::try_from(context.fields.len()).unwrap_or(u32::MAX);
     let fields = context.fields.first().filter(|fields| !fields.is_empty());
@@ -486,7 +490,11 @@ fn appended(context: &ContextLayout, positions: u32, stored: DType) -> Result<Ap
                 field.name, context.name
             )));
         }
-        let dtype = if every == 1 { stored } else { field.dtype };
+        let dtype = if every == 1 && !context.encoded {
+            stored
+        } else {
+            field.dtype
+        };
         let element = ops::abi::bytes(dtype).ok_or_else(|| {
             Error::Invalid(format!(
                 "the field {} of {} holds {} elements, which have no whole-byte width",

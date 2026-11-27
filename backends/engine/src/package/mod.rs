@@ -778,8 +778,11 @@ fn forward_one_token(
 /// and `rows` the hidden rows the forward copied into a context, each by the context's name.
 ///
 /// - An appended context whose fields the forward's kernels borrow is kept in the pool's pages,
-///   laid out from the fields the model declared for each of its layers (`Context::append`);
-///   one whose fields only the draft borrows is the drafter's cache.
+///   laid out from the fields the model declared for each of its layers (`Context::append`). The
+///   model's draft cache (`Context::draft`) is kept in pages whether or not the probe drafted:
+///   only a forward that drafts writes it, and every count of drafts lays out one layout. A
+///   context that holds the model's own encoding (`Context::encoded`) keeps its fields' declared
+///   element types.
 /// - An appended context the forward copies its hidden rows into is the rows the runner keeps
 ///   of a step, which the next draft reads: a position is one row of them.
 /// - An overwritten context is a state a request keeps, written in place by every step, whose
@@ -806,15 +809,22 @@ fn layout(
         }
         // Only the keys a prefix chains name inputs after a position: an entry of any other
         // context that depends on the input after it would be published under a key that does
-        // not cover it. Such a context is a drafter's cache, kept in pages whether or not the
-        // probe drafted: a model whose checkpoint carries a drafter declares it whatever the
-        // drafts, so an epoch that does not speculate lays it out for a kernel generation that
-        // starts to.
-        let drafted = context.after_positions() > 0;
-        if drafted && (context.keyed_by_content() || !context.appends()) {
+        // not cover it.
+        let keyed_by_prefix = context.appends() && !context.keyed_by_content();
+        if context.after_positions() > 0 && !keyed_by_prefix {
             return Err(refused(format!(
                 "its context `{name}` depends on the input after its positions, which only an \
                  appended context of attention planes does"
+            )));
+        }
+        // A draft cache is kept in pages whether or not the probe drafted: a model whose
+        // checkpoint carries a drafter declares it whatever the drafts, so an epoch that does not
+        // speculate lays it out for a kernel generation that starts to.
+        let draft = context.is_draft();
+        if draft && !keyed_by_prefix {
+            return Err(refused(format!(
+                "its context `{name}` is a draft cache, which only an appended context keyed by \
+                 a request's prefix is"
             )));
         }
         let bytes = context.bytes();
@@ -829,7 +839,7 @@ fn layout(
             ContextLayout::content(name.clone(), bytes as u64, host::declared_fields(context))
         } else if !context.appends() {
             ContextLayout::overwritten(name.clone(), bytes as u64, overwritten(name, context)?)
-        } else if paged.contains(name) || drafted {
+        } else if paged.contains(name) || draft {
             let positions = |count: usize| {
                 u32::try_from(count).map_err(|_| {
                     refused(format!(
@@ -846,6 +856,7 @@ fn layout(
             )
             .ahead(positions(context.ahead_positions())?)
             .after(positions(context.after_positions())?)
+            .encoded(context.is_encoded())
             .strides(
                 context
                     .strides()
@@ -1843,23 +1854,26 @@ mod tests {
         assert!(backings[1].is_overwrite());
     }
 
-    /// A drafter's cache (an appended context whose entries depend on the input after their
-    /// positions) is laid out in pages of its declared planes whether or not the probe drafted,
-    /// as a model that carries a drafter declares it without speculating; the same layout as
-    /// when the probe's draft borrowed it.
+    /// A draft cache is laid out in pages of its declared planes whether or not the probe
+    /// drafted, as a model that carries a drafter declares it without speculating; the same
+    /// layout as when the probe's draft borrowed it. So is one whose entries depend on no input
+    /// after their positions (DeepSeek-V4.1's DSpark context) as well as one whose entries embed
+    /// the next token (Qwen3.6's MTP layer).
     #[test]
-    fn a_drafter_cache_is_laid_out_in_pages_whether_or_not_the_probe_drafted() {
-        let contexts = named(vec![
-            ("kv", attention(4, 8)),
-            ("gdn", gated_delta(3)),
-            ("mtp", attention(1, 8).after(1)),
-        ]);
-        let undrafted = layout(&paged(&["kv"]), &BTreeMap::new(), &contexts).unwrap();
-        let drafted = layout(&paged(&["kv", "mtp"]), &BTreeMap::new(), &contexts).unwrap();
+    fn a_draft_cache_is_laid_out_in_pages_whether_or_not_the_probe_drafted() {
+        for draft in [attention(1, 8).draft(), attention(1, 8).after(1).draft()] {
+            let contexts = named(vec![
+                ("kv", attention(4, 8)),
+                ("gdn", gated_delta(3)),
+                ("mtp", draft),
+            ]);
+            let undrafted = layout(&paged(&["kv"]), &BTreeMap::new(), &contexts).unwrap();
+            let drafted = layout(&paged(&["kv", "mtp"]), &BTreeMap::new(), &contexts).unwrap();
 
-        assert!(undrafted[2].is_paged());
-        assert_eq!(undrafted[2].layers(), 1);
-        assert_eq!(undrafted, drafted);
+            assert!(undrafted[2].is_paged());
+            assert_eq!(undrafted[2].layers(), 1);
+            assert_eq!(undrafted, drafted);
+        }
     }
 
     /// A model that takes images declares its encoder's output, appended fields keyed

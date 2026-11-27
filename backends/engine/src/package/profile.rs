@@ -807,6 +807,72 @@ fn the_deepseek_v41_package_profiles_every_tensor_rank() {
     }
 }
 
+/// The DeepSeek-V4.1 package lays out one arena whatever the drafts its rank opens it for: its
+/// DSpark draft cache (`drafter`, whose entries depend on no input after their positions) is
+/// kept in pages beside the target context at no drafts as at three, so a kernel generation that
+/// starts speculating finds its cache group in the layout the epoch laid out. Both contexts hold
+/// the model's own encoding in BF16 containers: a deployment that states an FP8 cache
+/// (`kv_cache_config.dtype`) is refused, naming the option.
+///
+/// Both epochs open one checkpoint, which must hold the drafter's `mtp.*` tensors for the
+/// three-draft rank to load: the directory `DSV41_DRAFTER_CHECKPOINT` names, or the
+/// deployment's.
+#[test]
+#[ignore = "reads a DeepSeek-V4.1 checkpoint that carries its drafter and builds a package for \
+            wasm32"]
+fn the_deepseek_v41_package_lays_out_its_draft_cache_whatever_the_drafts() {
+    use proto::request::PrefixCacheDtype;
+
+    let checkpoint = || match std::env::var("DSV41_DRAFTER_CHECKPOINT") {
+        Ok(directory) => nn::Checkpoint::shards(
+            &nn::Source::Local(directory.clone().into()),
+            nn::Library::Transformers,
+        )
+        .unwrap_or_else(|error| panic!("{directory}: {error}")),
+        Err(_) => deployment_checkpoint("deepseek-v41"),
+    };
+    let opened = |drafts: u32| {
+        let split = TextSplit {
+            drafter: drafts > 0,
+            draft_tokens: drafts,
+            ..tensor_rank(4, 0)
+        };
+        loaded_from(checkpoint(), Some("deepseek-v41"), &split)
+            .unwrap_or_else(|error| panic!("DeepSeek-V4.1 of {drafts} drafts: {error}"))
+    };
+    // The digest of the arena the rank lays out for `model`'s declarations: what names its
+    // device region, which an epoch's generations keep.
+    let laid = |model: &Model| {
+        let contexts = model.contexts();
+        let stored = crate::process::ranks::stored_type(&contexts, model.dtype(), None)
+            .expect("the cache's element type");
+        let layout = crate::memory::pool::CacheLayout::new(&contexts, PAGE_TOKENS, stored)
+            .expect("the arena's layout");
+        let mut digest = storage::key::Digest::new(b"layout");
+        layout.digest(&mut digest);
+        (contexts, digest.finish())
+    };
+
+    let (serving, serving_digest) = laid(&opened(0));
+    let (drafting, drafting_digest) = laid(&opened(DRAFTS));
+    assert_eq!(
+        context::all_pages(&serving),
+        [("rows", 1), ("drafter", 1)],
+        "the draft cache in pages without drafts"
+    );
+    assert_eq!(serving, drafting);
+    assert_eq!(serving_digest, drafting_digest);
+
+    let refusal = crate::process::ranks::stored_type(
+        &serving,
+        DType::BF16,
+        Some(PrefixCacheDtype::Float8E4m3Fn),
+    )
+    .expect_err("an FP8 cache over the model's own encoding")
+    .to_string();
+    assert!(refusal.contains("kv_cache_config.dtype"), "{refusal}");
+}
+
 /// A kernel package's calls name the modules they reach, as the built-in package's do: every
 /// `add_rms_norm` call of Qwen3-32B's forward, which `packages/chunked-rms-norm` computes in the
 /// deployment `tests/deployments/qwen3-chunked-norm`, is recorded under its path with the key of

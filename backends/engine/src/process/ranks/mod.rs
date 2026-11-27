@@ -23,5 +23,10 @@ pub(crate) use self::open::{
 };
 pub(crate) use self::text::Keys;
 
+/// The rule a rank's arena takes its cache element type by, which the package profile tests
+/// apply to the released packages' declarations.
+#[cfg(test)]
+pub(crate) use self::memory::stored_type;
+
 #[cfg(test)]
 pub(crate) mod tests;

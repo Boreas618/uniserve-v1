@@ -81,6 +81,10 @@ pub struct ContextLayout {
     /// attention planes whose model declares it (`evoserve::context::Context::after`); zero
     /// otherwise.
     pub after: u32,
+    /// Whether the fields hold the model's own encoding in their declared element types
+    /// (`evoserve::context::Context::encoded`): the arena stores them in those types, not in the
+    /// deployment's cache element type (`crate::memory::pool::layout`).
+    pub encoded: bool,
 }
 
 impl ContextLayout {
@@ -103,6 +107,7 @@ impl ContextLayout {
             ephemeral: false,
             ahead: 0,
             after: 0,
+            encoded: false,
         }
     }
 
@@ -123,6 +128,7 @@ impl ContextLayout {
             ephemeral: false,
             ahead: 0,
             after: 0,
+            encoded: false,
         }
     }
 
@@ -143,6 +149,7 @@ impl ContextLayout {
             ephemeral: false,
             ahead: 0,
             after: 0,
+            encoded: false,
         }
     }
 
@@ -159,6 +166,7 @@ impl ContextLayout {
             ephemeral: true,
             ahead: 0,
             after: 0,
+            encoded: false,
         }
     }
 
@@ -182,6 +190,14 @@ impl ContextLayout {
     #[must_use]
     pub fn after(mut self, positions: u32) -> Self {
         self.after = positions;
+        self
+    }
+
+    /// This appended context, its fields holding the model's own encoding in their declared
+    /// element types when `encoded` (`evoserve::context::Context::encoded`).
+    #[must_use]
+    pub fn encoded(mut self, encoded: bool) -> Self {
+        self.encoded = encoded;
         self
     }
 
