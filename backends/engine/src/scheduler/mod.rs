@@ -232,7 +232,7 @@ pub struct Scheduler {
     offers: Vec<(RequestId, usize, usize, storage::Key)>,
     /// Whether this pass stated a block's event, which a `flush` event then closes.
     block_events: bool,
-    /// Whether the deployment publishes KV events (`kv_events_config.endpoint`, a step value):
+    /// Whether the deployment asks for KV events (`kv_events_config.endpoint`, a step value):
     /// only then does the scheduler state its blocks' changes ([`Scheduler::block_events_observed`]).
     kv_events: bool,
     /// The runs of shared blocks maps named that wait for their keys' commits at the pool.
@@ -1020,7 +1020,7 @@ impl Scheduler {
 
     /// Takes the step values of `tuning` the scheduler keeps beside the step's budget: the report
     /// period, the schedule's fuel, which the allocator's calls share, and whether the deployment
-    /// publishes KV events.
+    /// asks for KV events.
     fn retune(&mut self, tuning: &Tuning) {
         self.kv_events = tuning.kv_events.endpoint.is_some();
         self.config.report_period = tuning.report_period;
