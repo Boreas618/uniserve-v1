@@ -999,6 +999,14 @@ fn launch_trtllm(
         _ => Phase::Decode,
     };
     let dtype = query.dtype();
+    // The page table goes to trtllm-gen's kernels as it is (`entry.cu`). An entry that names no
+    // page (`u32::MAX`, the arena's `NO_PAGE`) is -1 there; the kernels address pages through
+    // their tensor maps, whose out-of-bounds tiles read as zeros, so such an entry is never
+    // dereferenced: a probe of the BF16 prefill over arena-strided planes with -1 inside a row's
+    // keys ran clean under memcheck and read nothing before the arena. Its keys attend as zero
+    // vectors rather than as none, unlike the Triton programs, which skip them. Only a padding or
+    // idle row states keys past its named pages, and its output is discarded.
+    //
     // The generation kernels a decode runs take the causal mask whatever the call's: one query
     // token per row sees the same keys under either. Power-of-two pages >= 128 share the
     // dynamic-page cubins keyed by `mNumTokensPerPage = 128` while passing the actual `extents.page`
