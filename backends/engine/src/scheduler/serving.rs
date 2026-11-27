@@ -948,6 +948,7 @@ impl Scheduler {
                     let id = RequestId(emit.request());
                     match emit.into_event() {
                         Emitted::Tokens(tokens) => {
+                            self.count_committed(id, tokens.len());
                             if let Some(entry) = self.cache.get_mut(&id) {
                                 entry.generated.extend_from_slice(&tokens);
                                 entry.unsent.extend(tokens);

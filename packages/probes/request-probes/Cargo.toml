@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "The base's request probes, always attached: time to first token, inter-token latency, end-to-end and queue time, and token counts, under vLLM's metric names."
+description = "The base's request probes, always attached: time to first token, inter-token latency, end-to-end and queue time, and each request's token counts, under vLLM's metric names."
 
 [dependencies]
 evoserve.workspace = true

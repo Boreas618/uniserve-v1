@@ -379,6 +379,9 @@ pub struct Scheduler {
     /// While a batch's output is applied, the events it produced, which leave together.
     outbox: Option<Vec<(RequestId, Event)>>,
     stats: SchedulerStats,
+    /// The tokens committed since `stats` started counting, which leave as vLLM's token counters
+    /// (`stats::Committed`).
+    committed: stats::Committed,
     /// When `stats` started counting.
     published: Instant,
     /// The kernel and schedule generations batches are stamped with.
@@ -685,6 +688,7 @@ impl Scheduler {
             output,
             outbox: None,
             stats: stats::empty(),
+            committed: stats::Committed::default(),
             published: Instant::now(),
             generations,
             numerics,
