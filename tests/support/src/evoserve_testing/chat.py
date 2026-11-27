@@ -126,6 +126,62 @@ def assert_logprobs_close(
         return
 
 
+def assert_close_to_any(
+    references: Sequence[Sequence[tuple[str, set[str]]]],
+    actual: Sequence[tuple[str, set[str]]],
+    context: str,
+) -> None:
+    """Hold a greedy response to vLLM's ``check_logprobs_close`` rule against
+    a set of reference responses of the same prompt, the serving's own batch
+    variance.
+
+    `actual` agrees token for token with the reference that shares its
+    longest prefix. Where it first differs from every reference, it holds
+    when some reference with the same prefix ranks `actual`'s token among its
+    tokens there and `actual` ranks that reference's token among its own;
+    past that position the responses may differ. A response that is a prefix
+    of a reference, or extends one, holds.
+
+    Raises:
+        AssertionError: When no reference with `actual`'s prefix through its
+            first difference meets the rule there, naming the position and
+            the tokens each such reference ranked.
+    """  # noqa: D205
+    assert references, f"{context}: no reference response"
+
+    def shared(reference: Sequence[tuple[str, set[str]]]) -> int:
+        """The positions `reference` and `actual` agree on, from the first."""
+        count = 0
+        for (token, _), (other, _) in zip(reference, actual, strict=False):
+            if token != other:
+                break
+            count += 1
+        return count
+
+    position = max(shared(reference) for reference in references)
+    if position >= len(actual) or any(
+        shared(reference) == position == len(reference)
+        for reference in references
+    ):
+        return
+
+    # The references whose prefix is `actual`'s through `position` and that
+    # differ from it there: one of them must hold `actual` to vLLM's rule.
+    token, top = actual[position]
+    candidates = [
+        reference[position]
+        for reference in references
+        if shared(reference) == position and position < len(reference)
+    ]
+    assert any(
+        token in other_top and other in top for other, other_top in candidates
+    ), (
+        f"{context}: the response diverges from every reference at token "
+        f"{position}: {token!r}, ranking {sorted(top)}, against "
+        f"{[(other, sorted(other_top)) for other, other_top in candidates]}"
+    )
+
+
 def long_prompt(records: int) -> str:
     """A prompt of `records` numbered records (about 19 tokens each) and a
     question about them, whose prefix blocks a cache can hold and reuse.
