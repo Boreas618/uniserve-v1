@@ -528,7 +528,7 @@ pub struct SegmentedMapping {
 /// creator's device storage ([`created_bytes`]).
 ///
 /// Dropping queues `cuMemRelease`, which needs no current context, to the
-/// [`crate::reclaim`]er.
+/// [`crate::reclaim`]er; [`Self::release`] releases it at once.
 pub struct PhysicalAllocation {
     device: DeviceId,
     /// The creating handle; `None` once taken into a batched teardown
@@ -639,6 +639,33 @@ impl PhysicalAllocation {
     /// this value lives.
     pub fn fabric_handle(&self) -> Option<[u8; 64]> {
         self.fabric
+    }
+
+    /// Releases the creating handle on the calling thread (`cuMemRelease`)
+    /// rather than queueing it to the [`crate::reclaim`]er as a drop does:
+    /// once this returns, the allocation's physical storage has left the
+    /// device unless another handle, mapping or descriptor of it still lives
+    /// elsewhere. The calling thread must not be capturing a CUDA graph in
+    /// global mode.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the driver refuses the release; the handle is given up
+    /// either way.
+    pub fn release(mut self) -> Result<()> {
+        let (handle, bytes) = self.take_created();
+        let Some(handle) = handle else {
+            return Ok(());
+        };
+        let driver = driver()?;
+        // SAFETY: the creating handle is this value's own reference, taken out
+        // above so that the drop releases nothing more; `cuMemRelease` needs no
+        // current context.
+        let released = driver.check(unsafe { (driver.mem_release)(handle) }, "cuMemRelease");
+        // As in the drop, the count follows the release attempt so that it
+        // stays aligned with NVML.
+        count_created(self.device, bytes, false);
+        released
     }
 
     /// Takes the creating handle and its [`CREATED`] byte count out of this

@@ -426,17 +426,34 @@ impl WeightBinding {
     /// When a rank's quota or device cannot be read.
     pub(super) fn fitting_here(&self, groups: &[GroupId], region: u8) -> Result<Option<u32>> {
         let mut fitting: Option<u32> = None;
-        for (_, room, table, unit_bytes) in self.segment_facts(groups, region)? {
+        for (gpu, room, table, unit_bytes) in self.segment_facts(groups, region)? {
             // The bytes the next given-back segments take on this rank, the first of them first.
             let given_back = table.segments.iter().skip(table.held as usize);
             let mut bytes: u64 = 0;
             let mut fits: u32 = 0;
-            for segment in given_back {
+            for segment in given_back.clone() {
                 bytes = bytes.saturating_add(u64::from(segment.units).saturating_mul(unit_bytes));
                 if !room.holds(bytes, 0) {
                     break;
                 }
                 fits += 1;
+            }
+
+            // A rank that creates fewer than it gave back states what bounded it: its quota's
+            // room, or the device's free memory, which storage outside the quota takes.
+            let count = given_back.count();
+            if (fits as usize) < count {
+                tracing::info!(
+                    gpu = %platform::DeviceUuid(gpu),
+                    region,
+                    given_back = count,
+                    fits,
+                    quota = room.quota,
+                    quota_deficit = room.quota_deficit,
+                    free = room.free,
+                    elsewhere = room.elsewhere,
+                    "the rank's room holds fewer of the segments it gave back"
+                );
             }
             fitting = Some(fitting.map_or(fits, |fitting| fitting.min(fits)));
         }

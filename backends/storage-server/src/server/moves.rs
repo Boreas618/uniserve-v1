@@ -57,6 +57,9 @@ struct Moving {
     bytes: u64,
     /// Why the move failed, from the first copy that did.
     failure: Option<String>,
+    /// The storages its copies' ends freed whose creating handles the Transfer Server holds:
+    /// the head's response waits for their release ([`Server::respond_once_released`]).
+    freeing: Vec<u64>,
 }
 
 impl Moves {
@@ -140,6 +143,7 @@ impl Server {
                 storages: 0,
                 bytes: 0,
                 failure: None,
+                freeing: Vec::new(),
             },
         );
         tracing::info!(
@@ -320,6 +324,11 @@ impl Server {
             return;
         };
         moving.pending -= 1;
+        // The source an offload's copy left, freed by the ledger just now, is the move's to wait
+        // for, not the Transfer Server's report this end came in.
+        if let Some(freeing) = &mut self.transfers.freeing {
+            moving.freeing.append(freeing);
+        }
         match (answer, failure) {
             (_, Some(failure)) => {
                 moving.failure.get_or_insert(failure);
@@ -377,10 +386,13 @@ impl Server {
                 }
             }
         };
-        self.respond(moving.client, moving.request, reply, &[]);
-        if let Some(entry) = self.clients.get_mut(&moving.client) {
-            entry.held = false;
-        }
-        self.serve_queue(moving.client);
+        // The device storages an offload left leave their GPU once the Transfer Server released
+        // their creating handles, which the head's response waits for, as a worker's release
+        // does.
+        self.respond_once_released(
+            (moving.client, moving.request),
+            (reply, Vec::new()),
+            moving.freeing,
+        );
     }
 }
