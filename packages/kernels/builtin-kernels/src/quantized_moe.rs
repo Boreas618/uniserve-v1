@@ -174,11 +174,13 @@ impl Kernel<Nvfp4FusedMoe> for Nvfp4Experts {
         let width = gated / 2;
 
         // The products tile both stacks' rows (`2 · width` and `hidden`) by the MMA's 128 weight
-        // rows, and contract whole 128x4 scale atoms (64 elements) of `hidden` and `width`.
+        // rows, and contract whole 128x4 scale atoms (64 elements) of `hidden` and `width`. The
+        // stacks' layouts pad an expert's width to them (`Nvfp4FusedMoe::UP_GATE`, `DOWN`).
         if !(2 * width).is_multiple_of(TILE_COLUMNS) || !hidden.is_multiple_of(TILE_COLUMNS) {
             return Err(Error::new(format!(
                 "{NAME}: experts of {width} columns over {hidden} features; both stacks' rows \
-                 (2 · width and hidden) are whole {TILE_COLUMNS}-row tiles"
+                 (2 · width and hidden) are whole {TILE_COLUMNS}-row tiles, as the stacks' \
+                 layouts pad an expert's width"
             )));
         }
         let blocks = |rows: usize, columns: usize| [held, rows, columns / NVFP4_BLOCK];

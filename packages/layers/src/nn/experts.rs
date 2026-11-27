@@ -6,7 +6,10 @@
 //! dense block's stacks are matrices in the BF16 routed product's layout ([`FusedMoe`]); an
 //! encoded block's are its fields stacked expert by expert, each in the layout its product reads
 //! ([`Nvfp4FusedMoe`], [`DequantFusedMoe`]), with every expert's tensor scales beside them. The
-//! representation is the experts module's [`Scheme`], decided once at load.
+//! representation is the experts module's [`Scheme`], decided once at load. The layouts of the
+//! trtllm-gen products ([`FusedMoe`], [`Nvfp4FusedMoe`]) pad an expert's share of its width with
+//! zeros to their tiles as the base reads it, so the stacks of a rank of any tensor split hold
+//! whole tiles and the products' intermediate rows are as wide as the padded stacks.
 
 use std::ops::Range;
 
@@ -185,12 +188,12 @@ impl Held {
             }),
             Scheme::Nvfp4 => {
                 stack.whole(NVFP4_BLOCK)?;
-                let width = columns.len();
-                if !(2 * width).is_multiple_of(128) || !hidden.is_multiple_of(128) {
+                // The products tile the down stack's rows, the features, by 128. An expert's
+                // width needs no such multiple: its layouts pad it ([`Nvfp4FusedMoe::UP_GATE`]).
+                if !hidden.is_multiple_of(128) {
                     return Err(Error::new(format!(
-                        "NVFP4 routed experts require 2 * intermediate ({}) and hidden ({hidden}) \
-                         to be multiples of 128 on each rank",
-                        2 * width
+                        "NVFP4 routed experts read rows of {hidden} features, which are no whole \
+                         128-row tiles of their down stacks"
                     )));
                 }
                 let all: Vec<usize> = (0..vocabulary).collect();

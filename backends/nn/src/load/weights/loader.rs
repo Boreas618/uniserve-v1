@@ -920,18 +920,20 @@ pub fn check_arrange(tensor: &str, shape: &[usize], layout: Layout) -> Result<()
             format!("layout `{layout}` requires rows ({rows}) % 32 == 0"),
         ));
     }
-    if layout.tiles == Tiles::BlockMajorK && !cols.is_multiple_of(64) {
+    // The tiles arrange the padded matrix.
+    let (_, padded_cols) = layout.padding.whole((rows, cols));
+    if layout.tiles == Tiles::BlockMajorK && !padded_cols.is_multiple_of(64) {
         return Err(Error::weight(
             tensor,
-            format!("layout `{layout}` requires cols ({cols}) % 64 == 0"),
+            format!("layout `{layout}` requires cols ({padded_cols}) % 64 == 0"),
         ));
     }
     Ok(())
 }
 
 /// Arranges row-major tensor bytes of logical extents `shape` and element width `element` bytes
-/// into `layout` (`Rows` permutation followed by `Tiles` packing, parallelized across leading
-/// matrix stacks).
+/// into `layout` (`Rows` permutation, then `Padding` with zeros, then `Tiles` packing,
+/// parallelized across leading matrix stacks). The result holds [`Layout::extents`] of `shape`.
 pub fn arrange(bytes: &[u8], shape: &[usize], element: usize, layout: Layout) -> Result<Vec<u8>> {
     if element == 0 {
         return Err(Error::weight("", "arrange requires non-zero element width"));
@@ -997,35 +999,39 @@ pub fn arrange(bytes: &[u8], shape: &[usize], element: usize, layout: Layout) ->
         }
     };
 
-    // Step 2: apply tile layout per matrix, parallelizing across leading matrix stacks.
+    // Step 2: apply tile layout per matrix, parallelizing across leading matrix stacks. The
+    // padding's rows and columns are the zeros `out` starts as: each source row lands in the
+    // first `cols` columns of its destination row, and no source row lands past `rows`, so
+    // the tiles below place only the matrix's own elements.
     let src_matrix_bytes = rows * cols * element;
     let dst_matrix_bytes = held_bytes / matrices;
+    let (padded_rows, padded_cols) = layout.padding.whole((rows, cols));
     let mut out = vec![0u8; held_bytes];
 
     let arrange_matrix = |src: &[u8], dst: &mut [u8]| match layout.tiles {
         Tiles::RowMajor => {
-            let row_bytes = cols * element;
+            let (src_row_bytes, dst_row_bytes) = (cols * element, padded_cols * element);
             for (src_r, &dst_r) in dest_rows.iter().enumerate() {
-                dst[dst_r * row_bytes..(dst_r + 1) * row_bytes]
-                    .copy_from_slice(&src[src_r * row_bytes..(src_r + 1) * row_bytes]);
+                dst[dst_r * dst_row_bytes..dst_r * dst_row_bytes + src_row_bytes]
+                    .copy_from_slice(&src[src_r * src_row_bytes..(src_r + 1) * src_row_bytes]);
             }
         }
         Tiles::BlockMajorK => {
+            // `[padded_rows, padded_cols]` held as `[padded_cols / 64, padded_rows, 64]`: a
+            // source row fills its blocks' leading columns, the padding's blocks stay zero.
             const BLOCK_K: usize = 64;
-            let k_blocks = cols / BLOCK_K;
-            let block_bytes = BLOCK_K * element;
             let row_bytes = cols * element;
+            let block_bytes = BLOCK_K * element;
             for (src_r, &dst_r) in dest_rows.iter().enumerate() {
                 let src_row = &src[src_r * row_bytes..(src_r + 1) * row_bytes];
-                for kb in 0..k_blocks {
-                    let dst_off = (kb * rows + dst_r) * block_bytes;
-                    dst[dst_off..dst_off + block_bytes]
-                        .copy_from_slice(&src_row[kb * block_bytes..(kb + 1) * block_bytes]);
+                for (kb, block) in src_row.chunks(block_bytes).enumerate() {
+                    let dst_off = (kb * padded_rows + dst_r) * block_bytes;
+                    dst[dst_off..dst_off + block.len()].copy_from_slice(block);
                 }
             }
         }
         Tiles::Swizzled => {
-            let padded_cols = cols.div_ceil(4) * 4;
+            let padded_cols = padded_cols.div_ceil(4) * 4;
             for (src_r, &dst_r) in dest_rows.iter().enumerate() {
                 let tile_row = (dst_r / 128) * (128 * padded_cols)
                     + (dst_r % 32) * 16

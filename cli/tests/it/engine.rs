@@ -1289,10 +1289,8 @@ fn nccl_shared_memory(pid: u32) -> std::collections::BTreeSet<PathBuf> {
 ///
 /// The group shards the fixture's routed experts by expert parallelism, each rank holding two of
 /// the four whole experts at their full width (`docs/expert_parallelism.md`). A tensor split
-/// would give each rank half of every expert's 64 channels, and the BF16 routed product reads a
-/// rank's experts in trtllm-gen's `BlockMajorK` layout, whose contraction is whole blocks of 64
-/// (`FusedMoe::DOWN`, `down_block_k`): the fixture's widths are the smallest that layout holds
-/// whole, so a start of that split is refused at its load, on the meta device as on a GPU.
+/// would instead give each rank half of every expert's 64 channels, which the BF16 routed
+/// product's layout pads with zeros to a whole block of 64 (`FusedMoe::DOWN`).
 fn two_host_launch(directory: &Path, host: &str, world: World) -> EngineArgs {
     let mut launch = launch(directory);
     let group = WorkerGroupConfig::placed(

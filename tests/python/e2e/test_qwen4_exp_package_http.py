@@ -29,6 +29,13 @@ gated delta heads, of the shared expert, of the n-gram table's shards and of
 every expert's intermediate width, and an expert union of two one-rank
 schedulers, whose ranks each hold half of every layer's NVFP4 experts and
 exchange each token's routes in one launch.
+
+On four GPUs the built-in package serves the checkpoint in tensor splits of
+one, two and four ranks (:data:`TENSOR_SPLITS`). At four, each rank holds 160
+of every expert's 640 columns, which the NVFP4 routed products' layouts pad
+with zeros to 192; each split's responses are held to the unsplit one's and
+the two-rank split's by the near-tie rule (``tensor-<ranks>`` in the case's
+``responses.json``).
 """
 
 from __future__ import annotations
@@ -233,3 +240,54 @@ def test_the_qwen4_exp_package_responds_as_the_built_in_package_in_a_split(
     deployments: Deployments, repository: Path, split: str
 ):
     _compare(deployments, repository, {**options(), **SPLITS[split]})
+
+
+# The tensor splits the built-in package serves the checkpoint in on four
+# GPUs, by their ranks, with no expert parallelism: every rank holds its
+# share of every expert's width.
+TENSOR_SPLITS = (1, 2, 4)
+
+
+@pytest.mark.gpus(4)
+def test_the_qwen4_exp_tensor_split_of_four_responds_as_fewer_ranks(
+    deployments: Deployments,
+):
+    served = {}
+    for ranks in TENSOR_SPLITS:
+        config = {**options(), "tensor_parallel_size": ranks}
+        with deployments.serve(config, name=f"tensor-{ranks}") as server:
+            served[ranks] = responses(server.base_url)
+
+    (deployments.directory / "responses.json").write_text(
+        json.dumps(
+            {
+                f"tensor-{ranks}": {"responses": ranked, "scored": scored}
+                for ranks, (ranked, scored) in served.items()
+            },
+            default=sorted,
+            indent=1,
+        )
+    )
+    four, four_scored = served[4]
+    assert "Mercury" in _text(four[0]), _text(four[0])
+    assert "scatter" in _text(four[1]).lower(), _text(four[1])
+
+    for ranks in TENSOR_SPLITS[:-1]:
+        expected, expected_scored = served[ranks]
+        context = f"tensor split of 4 against {ranks}"
+        for index, (reference, actual) in enumerate(
+            zip(expected, four, strict=True)
+        ):
+            chat.assert_logprobs_close(
+                reference, actual, f"{context}, prompt {index}"
+            )
+        chat.assert_logprobs_close(
+            _prompt_ranked(expected_scored),
+            _prompt_ranked(four_scored),
+            f"{context}, the prompt",
+        )
+        chat.assert_logprobs_close(
+            chat.ranked_tokens(expected_scored),
+            chat.ranked_tokens(four_scored),
+            f"{context}, the scored response",
+        )

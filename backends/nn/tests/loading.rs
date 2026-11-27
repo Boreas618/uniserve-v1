@@ -972,6 +972,138 @@ fn weight_layout_arrange_covers_all_rows_and_tiles_combinations() {
     );
 }
 
+/// The rows `rows` of each `[rows, columns]` matrix of `bytes` (`element`-byte elements), each
+/// followed by `zeros` zero rows: a matrix's halves extended separately when `rows` is half of
+/// the matrix's rows.
+fn extend_rows(
+    bytes: &[u8],
+    (rows, columns): (usize, usize),
+    zeros: usize,
+    element: usize,
+) -> Vec<u8> {
+    let run = rows * columns * element;
+    bytes
+        .chunks(run)
+        .flat_map(|part| [part.to_vec(), vec![0; zeros * columns * element]])
+        .flatten()
+        .collect()
+}
+
+/// Each row of `columns` elements of `bytes` followed by `zeros` zero elements.
+fn extend_columns(bytes: &[u8], columns: usize, zeros: usize, element: usize) -> Vec<u8> {
+    bytes
+        .chunks(columns * element)
+        .flat_map(|row| [row.to_vec(), vec![0; zeros * element]])
+        .flatten()
+        .collect()
+}
+
+/// A padded layout extends each matrix with zeros after its rows are ordered and before its
+/// elements are tiled. A gated stack of experts whose width (48 rows a half) is no multiple of
+/// the routed products' 64 holds, padded to whole 128-row tiles, what FlashInfer prepares for
+/// such an expert: each half extended by 16 zero rows, then interleaved and shuffled. A down
+/// stack padded to whole 64-element blocks holds each row's elements, then zeros. The block
+/// scales' 128x4 tiles pad an unpadded stack as the codes' padding pads it. Aligned extents are
+/// held unchanged.
+#[test]
+fn a_padded_layout_extends_each_half_of_an_expert_and_each_row_with_zeros() {
+    let (experts, half, padded_half, features) = (2, 48, 64, 64);
+    for element in [1usize, 2] {
+        let pattern = |count: usize| -> Vec<u8> {
+            (0..count * element)
+                .map(|i| ((i * 131 + 17) % 251 + 1) as u8)
+                .collect()
+        };
+
+        // The gated stack: each expert's up rows, then its gate rows.
+        let up_gate = pattern(experts * 2 * half * features);
+        let halves = extend_rows(&up_gate, (half, features), padded_half - half, element);
+        for tiles in [Tiles::RowMajor, Tiles::BlockMajorK] {
+            let padded = Layout::new(Rows::Shuffled { gated: true }, tiles).padded(128, 1);
+            let shape = [experts, 2 * half, features];
+            assert_eq!(padded.extents(&shape), [experts, 2 * padded_half, features]);
+            assert_eq!(
+                arrange(&up_gate, &shape, element, padded).unwrap(),
+                arrange(
+                    &halves,
+                    &[experts, 2 * padded_half, features],
+                    element,
+                    Layout::new(Rows::Shuffled { gated: true }, tiles),
+                )
+                .unwrap(),
+                "{padded}, {element}-byte elements"
+            );
+        }
+        let scales = Layout::new(Rows::Shuffled { gated: true }, Tiles::Swizzled);
+        assert_eq!(
+            arrange(&up_gate, &[experts, 2 * half, features], element, scales).unwrap(),
+            arrange(
+                &halves,
+                &[experts, 2 * padded_half, features],
+                element,
+                scales
+            )
+            .unwrap(),
+            "{scales}, {element}-byte elements"
+        );
+
+        // The down stack: each expert's features over its width.
+        let (width, padded_width) = (40, 64);
+        let down = pattern(experts * features * width);
+        let rows = extend_columns(&down, width, padded_width - width, element);
+        for tiles in [Tiles::RowMajor, Tiles::BlockMajorK] {
+            let padded = Layout::new(Rows::Shuffled { gated: false }, tiles).padded(1, 64);
+            let shape = [experts, features, width];
+            assert_eq!(padded.extents(&shape), [experts, features, padded_width]);
+            assert_eq!(
+                arrange(&down, &shape, element, padded).unwrap(),
+                arrange(
+                    &rows,
+                    &[experts, features, padded_width],
+                    element,
+                    Layout::new(Rows::Shuffled { gated: false }, tiles),
+                )
+                .unwrap(),
+                "{padded}, {element}-byte elements"
+            );
+        }
+        // An expert of 160 columns has 10 blocks a row, its padding to 192 columns 12.
+        let scales = Layout::new(Rows::Shuffled { gated: false }, Tiles::Swizzled);
+        let (blocks, padded_blocks) = (10, 12);
+        let down_scales = pattern(experts * features * blocks);
+        assert_eq!(
+            arrange(&down_scales, &[experts, features, blocks], element, scales).unwrap(),
+            arrange(
+                &extend_columns(&down_scales, blocks, padded_blocks - blocks, element),
+                &[experts, features, padded_blocks],
+                element,
+                scales
+            )
+            .unwrap(),
+            "{scales}, {element}-byte elements"
+        );
+
+        // Aligned extents gain no zeros.
+        let aligned = Layout::new(Rows::Shuffled { gated: true }, Tiles::RowMajor);
+        assert_eq!(
+            arrange(
+                &halves,
+                &[experts, 2 * padded_half, features],
+                element,
+                aligned.padded(128, 1)
+            )
+            .unwrap(),
+            arrange(
+                &halves,
+                &[experts, 2 * padded_half, features],
+                element,
+                aligned
+            )
+            .unwrap()
+        );
+    }
+}
+
 /// Loading one tensor under distinct layouts publishes separate retained keys, returns padded
 /// extents for swizzled layouts, and agrees with a meta load on both extents and refusals.
 #[test]

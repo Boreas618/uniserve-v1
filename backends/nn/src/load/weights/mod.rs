@@ -6,6 +6,6 @@ mod store;
 pub use loader::{VarBuilder, WeightLoader, arrange, check_arrange, convert};
 pub(crate) use store::Span;
 pub use store::{
-    Layout, MetaWeights, PartBlock, Provenance, RetainedWeights, Rows, Tiles, WeightKey,
+    Layout, MetaWeights, Padding, PartBlock, Provenance, RetainedWeights, Rows, Tiles, WeightKey,
     WeightSource,
 };

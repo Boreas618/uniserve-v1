@@ -9,8 +9,8 @@
 //! ## The layout
 //!
 //! [`Layout`] is the reading operator's arrangement of the bytes, named by the operator and filed
-//! with the weight. The loader applies the requested row ordering ([`Rows`]) and tile arrangement
-//! ([`Tiles`]) once, before the bytes are published.
+//! with the weight. The loader applies the requested row ordering ([`Rows`]), zero padding
+//! ([`Padding`]) and tile arrangement ([`Tiles`]) once, before the bytes are published.
 //!
 //! ## The key
 //!
@@ -38,9 +38,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 
+pub use evoserve::checkpoint::{Layout, Padding, Rows, Tiles};
 use sha2::{Digest, Sha256};
 use tensor::{DType, Shape, Tensor};
-pub use evoserve::checkpoint::{Layout, Rows, Tiles};
 
 use super::super::shards::{FileIdentity, TensorLocation, numel};
 use crate::error::{Error, Result};

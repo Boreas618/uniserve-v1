@@ -84,16 +84,26 @@ impl Op for TopkSoftmax {
 /// first slot the stacks hold; `activation` the gate's ([`super::activation`]).
 /// `out` is `[tokens, hidden]`, written whole: a route whose slot this rank does not hold adds
 /// nothing, and a token none of whose routes it holds gets zeros.
+///
+/// The BF16 products tile each stack's weight rows by 128 and contract whole blocks of 64
+/// elements, so a stack holds whole tiles: an expert's width (the share of it a tensor split
+/// leaves a rank) is padded with zeros to a multiple of 64 as the layouts arrange it, and the
+/// stacks' `width` is the padded one. Its zero up and gate rows gate to `silu(0) · 0 = 0` and
+/// its zero down columns multiply those zeros, so the padding adds nothing to any route.
 pub struct FusedMoe;
 
 impl FusedMoe {
     /// The layout the operator reads a BF16 block's `up_gate` stack in: trtllm-gen's
     /// `BlockMajorK` arrangement of a gated first product, whose kernels compute the products
-    /// of every batch.
-    pub const UP_GATE: Layout = Layout::new(Rows::Shuffled { gated: true }, Tiles::BlockMajorK);
+    /// of every batch, each expert's `2 · width` rows padded to whole 128-row tiles (each half
+    /// to a multiple of 64 rows, [`evoserve::checkpoint::Padding`]).
+    pub const UP_GATE: Layout =
+        Layout::new(Rows::Shuffled { gated: true }, Tiles::BlockMajorK).padded(128, 1);
 
-    /// The layout the operator reads a BF16 block's `down` stack in.
-    pub const DOWN: Layout = Layout::new(Rows::Shuffled { gated: false }, Tiles::BlockMajorK);
+    /// The layout the operator reads a BF16 block's `down` stack in, each row padded to whole
+    /// blocks of 64 elements: the width [`Self::UP_GATE`]'s padding gives the gated rows.
+    pub const DOWN: Layout =
+        Layout::new(Rows::Shuffled { gated: false }, Tiles::BlockMajorK).padded(1, 64);
 }
 
 pub struct FusedMoeArgs<'a> {
