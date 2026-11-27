@@ -56,7 +56,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from evoserve_testing import admin, chat, client, updates
+from evoserve_testing import admin, chat, client, handoffs, updates
 from evoserve_testing.assets import CHECKPOINTS
 from evoserve_testing.deployments import Deployments, two_hosts
 from evoserve_testing.packages import merged
@@ -83,57 +83,17 @@ PROMPTS = (
     chat.long_prompt(40),
 )
 
-# Every deployment of the module serves these options: the divided
-# deployments capture the graphs the undivided one does, so that each replica
-# computes its part of a request as the undivided deployment computes it.
+# Every deployment of the module serves these options, the graphs every
+# handoff case captures (`evoserve_testing.handoffs.GRAPHS`) among them.
 OPTIONS: dict[str, Any] = {
     "model": CHECKPOINTS["qwen3"].model,
     "served_model_name": SERVED_MODEL,
-    "cuda_graph_config": {
-        "prefill_token_sizes": [1024],
-        "decode_batch_sizes": [1, 2, 4, 8],
-    },
+    **handoffs.GRAPHS,
 }
-
-# The decode replica's import counters: the imports responded ``Imported`` and
-# those responded ``Failed``.
-IMPORTS = "evoserve_request_imports_total"
-FAILED_IMPORTS = "evoserve_request_import_failures_total"
 
 # Each prompt's greedy tokens, each by its token id with no candidate ranked
 # (`evoserve_testing.chat.ranked_tokens`).
 Decoded = list[list[tuple[str, set[str]]]]
-
-# How long the scheduler's report may take to count the imports of the
-# requests a case responded, in seconds: thirty report periods
-# (``worker_config.report_period``, a second).
-REPORTED_S = 30
-
-
-#: The ``main`` of a deployment whose schedule is ``disaggregation``, and of
-#: one whose schedule is the built-in ``arrival``, which hands nothing off.
-DISAGGREGATED = "fn main() {\n    disaggregation::register();\n}\n"
-UNDIVIDED = "fn main() {\n    arrival::register();\n}\n"
-
-
-def _schedule(repository: Path) -> dict[str, Any]:
-    """The ``dependencies`` and ``main`` of a deployment crate whose
-    schedule is the package ``disaggregation``.
-    """  # noqa: D205
-    return {
-        "dependencies": {
-            "evoserve": {"path": str(repository / "sdk" / "evoserve")},
-            "disaggregation": {
-                "path": str(
-                    repository / "packages" / "schedules" / "disaggregation"
-                )
-            },
-            "arrival": {
-                "path": str(repository / "packages" / "schedules" / "arrival")
-            },
-        },
-        "main": DISAGGREGATED,
-    }
 
 
 def _split(decode_host: str | None) -> dict[str, Any]:
@@ -218,7 +178,7 @@ def _halve_slots(server: Server) -> None:
     """  # noqa: D205
     server.wait_until(
         lambda: all(_device_pages(server).values()),
-        REPORTED_S,
+        handoffs.REPORTED_S,
         "the replicas' caches were not reported",
     )
     before = _device_pages(server)
@@ -256,38 +216,6 @@ def _decoded(base_url: str) -> Decoded:
     ]
 
 
-def _failed_imports(server: Server, requests: int) -> float:
-    """The imports the decode replica responded as failed, once a report counts
-    at least `requests` imports, as many as the requests the case responded,
-    and states nothing running or waiting.
-
-    A failed import leaves its request to compute its prompt on the decode
-    replica, so its failure is counted before its response arrives. The
-    scheduler reports its statistics once a report period, and no event
-    announces a report, so the case reads the observation store until one
-    states the imports.
-    """  # noqa: D205
-
-    def reported() -> bool:
-        imported = admin.counter(server, IMPORTS) + admin.counter(
-            server, FAILED_IMPORTS
-        )
-        busy = sum(
-            sample.value
-            for name in (
-                "evoserve_scheduler_running_requests",
-                "evoserve_scheduler_waiting_requests",
-            )
-            for sample in admin.gauge(server, name)
-        )
-        return imported >= requests and busy == 0
-
-    server.wait_until(
-        reported, REPORTED_S, "the requests' imports were not reported"
-    )
-    return admin.counter(server, FAILED_IMPORTS)
-
-
 @pytest.fixture(scope="module")
 def reference(module_deployments: Deployments) -> Decoded:
     """Each prompt's greedy tokens on an undivided deployment of one GPU."""
@@ -303,10 +231,10 @@ def test_a_prefill_replica_hands_requests_off_to_a_decode_replica_on_one_host(
     with deployments.serve(
         merged(OPTIONS, _split(None)),
         calibration=deployments.calibration(),
-        **_schedule(repository),
+        **handoffs.schedule(repository),
     ) as server:
         decoded = _decoded(server.base_url)
-        failed = _failed_imports(server, len(PROMPTS))
+        failed = handoffs.failed_imports(server, len(PROMPTS))
 
     # A failed import leaves its request to compute its prompt on the decode
     # replica, whose tokens then differ: the imports are checked first, so a
@@ -329,7 +257,7 @@ def test_a_prefill_replica_hands_requests_off_to_a_decode_replica_across_hosts(
             merged(OPTIONS, _split(peer_host.name), two_hosts(peer_host)),
             serving=False,
             calibration=calibration,
-            **_schedule(repository),
+            **handoffs.schedule(repository),
         ) as server,
         deployments.follower(
             peer_host,
@@ -339,7 +267,7 @@ def test_a_prefill_replica_hands_requests_off_to_a_decode_replica_across_hosts(
         ),
     ):
         decoded = _decoded(server.base_url)
-        failed = _failed_imports(server, len(PROMPTS))
+        failed = handoffs.failed_imports(server, len(PROMPTS))
 
     # A failed import leaves its request to compute its prompt on the decode
     # replica, whose tokens then differ: the imports are checked first, so a
@@ -369,7 +297,7 @@ def test_replicas_over_two_hosts_import_from_the_segments_their_caches_grew(
             merged(OPTIONS, _spanning(peer_host.name), two_hosts(peer_host)),
             serving=False,
             calibration=calibration,
-            **_schedule(repository),
+            **handoffs.schedule(repository),
         ) as server,
         deployments.follower(
             peer_host,
@@ -380,7 +308,7 @@ def test_replicas_over_two_hosts_import_from_the_segments_their_caches_grew(
     ):
         _halve_slots(server)
         decoded = _decoded(server.base_url)
-        failed = _failed_imports(server, len(PROMPTS))
+        failed = handoffs.failed_imports(server, len(PROMPTS))
 
     assert failed == 0, "an import failed"
     assert decoded == reference
@@ -405,7 +333,7 @@ def test_requests_transfer_through_schedule_changes_and_an_epoch_change(
     with deployments.serve(
         merged(OPTIONS, _split(None), bounded),
         calibration=deployments.calibration(),
-        **_schedule(repository),
+        **handoffs.schedule(repository),
     ) as server:
         responded: list[Decoded] = []
         done = threading.Event()
@@ -419,7 +347,7 @@ def test_requests_transfer_through_schedule_changes_and_an_epoch_change(
         try:
             assert server.package is not None
             main = server.package / "src" / "main.rs"
-            for registered in (UNDIVIDED, DISAGGREGATED):
+            for registered in (handoffs.UNDIVIDED, handoffs.DISAGGREGATED):
                 main.write_text(registered)
                 admin.revision(admin.change(server, {}))
             epoch = updates.epoch_change(1)
@@ -427,7 +355,7 @@ def test_requests_transfer_through_schedule_changes_and_an_epoch_change(
         finally:
             done.set()
             asking.join()
-        failed = admin.counter(server, FAILED_IMPORTS)
+        failed = admin.counter(server, handoffs.FAILED_IMPORTS)
 
     assert responded, "no round of the prompts was responded to"
     assert failed == 0, "an import failed"
@@ -453,11 +381,11 @@ def test_handoffs_import_from_the_segments_an_epoch_s_cache_grew(
     with deployments.serve(
         merged(OPTIONS, _split(None)),
         calibration=deployments.calibration(),
-        **_schedule(repository),
+        **handoffs.schedule(repository),
     ) as server:
         _halve_slots(server)
         decoded = _decoded(server.base_url)
-        failed = _failed_imports(server, len(PROMPTS))
+        failed = handoffs.failed_imports(server, len(PROMPTS))
 
     assert failed == 0, "an import failed"
     assert decoded == reference
@@ -479,81 +407,17 @@ def test_requests_right_after_an_epoch_change_of_another_layout_all_finish(
     with deployments.serve(
         merged(OPTIONS, _split(None)),
         calibration=deployments.calibration(),
-        **_schedule(repository),
+        **handoffs.schedule(repository),
     ) as server:
         slots = admin.current(server).config.get("max_running_requests", 128)
         admin.revision(
             admin.change(server, {"max_running_requests": slots // 2})
         )
         decoded = _decoded(server.base_url)
-        failed = _failed_imports(server, len(PROMPTS))
+        failed = handoffs.failed_imports(server, len(PROMPTS))
 
     assert failed == 0, "an import failed"
     assert decoded == reference
-
-
-# The hybrid case's model and the prompts its handoffs carry: prompts of
-# several blocks, whose tokens past the last block boundary the decode replica
-# computes.
-HYBRID_MODEL = "qwen3.6-prefill-decode"
-HYBRID_OPTIONS: dict[str, Any] = {
-    **OPTIONS,
-    "model": CHECKPOINTS["qwen3.6"].model,
-    "served_model_name": HYBRID_MODEL,
-}
-HYBRID_PROMPTS = (
-    chat.long_prompt(12),
-    chat.long_prompt(25),
-    chat.long_prompt(40),
-)
-
-# The tokens the decode replica's batches computed, a counter of each
-# replica's scheduler reports.
-BATCH_TOKENS = "evoserve_batch_tokens_total"
-
-
-def _completions(base_url: str) -> list[dict[str, Any]]:
-    """Each hybrid prompt's greedy response, with the tokens ranked beside
-    each of its tokens.
-    """  # noqa: D205
-    return [
-        chat.complete(
-            base_url,
-            chat.body(
-                HYBRID_MODEL,
-                prompt,
-                MAX_TOKENS,
-                **chat.GREEDY,
-                **chat.NO_THINKING,
-                logprobs=True,
-                top_logprobs=5,
-            ),
-        )
-        for prompt in HYBRID_PROMPTS
-    ]
-
-
-def _ranked(base_url: str) -> list[list[tuple[str, set[str]]]]:
-    """Each hybrid prompt's greedy tokens with the tokens ranked beside them."""
-    return [chat.ranked_tokens(response) for response in _completions(base_url)]
-
-
-def _warmed_up(server: Server, replica: str) -> bool:
-    """Whether `replica`'s reports admitted a request (the engine's warm-up
-    is the first) and state none running or waiting since.
-    """  # noqa: D205
-    admitted = admin.counter(
-        server, "evoserve_scheduler_admitted_requests_total", replica=replica
-    )
-    busy = sum(
-        sample.value
-        for name in (
-            "evoserve_scheduler_running_requests",
-            "evoserve_scheduler_waiting_requests",
-        )
-        for sample in admin.gauge(server, name, replica=replica)
-    )
-    return admitted >= 1 and busy == 0
 
 
 @pytest.mark.model("qwen3.6")
@@ -561,38 +425,15 @@ def test_a_hybrid_model_is_transferred_without_computing_its_prompt(
     repository: Path,
     deployments: Deployments,
 ):
-    with deployments.serve(HYBRID_OPTIONS, name="hybrid-undivided") as server:
-        reference = _ranked(server.base_url)
+    with deployments.serve(
+        handoffs.HYBRID_OPTIONS, name="hybrid-undivided"
+    ) as server:
+        reference = handoffs.hybrid_ranked(server.base_url)
 
     with deployments.serve(
-        merged(HYBRID_OPTIONS, _split(None)),
+        merged(handoffs.HYBRID_OPTIONS, _split(None)),
         name="hybrid-split",
         calibration=deployments.calibration(),
-        **_schedule(repository),
+        **handoffs.schedule(repository),
     ) as server:
-        # The decode replica's warm-up request, which the engine serves and
-        # counts as any request (its prompt is computed there), has ended in
-        # a report before the case reads the replica's batch tokens.
-        server.wait_until(
-            lambda: _warmed_up(server, replica="1"),
-            REPORTED_S,
-            "the decode replica's warm-up was not reported",
-        )
-        before = admin.counter(server, BATCH_TOKENS, replica="1")
-        responses = _completions(server.base_url)
-        failed = _failed_imports(server, len(HYBRID_PROMPTS))
-        computed = admin.counter(server, BATCH_TOKENS, replica="1") - before
-
-    assert failed == 0
-    decoded = [chat.ranked_tokens(response) for response in responses]
-    pairs = zip(reference, decoded, strict=True)
-    for index, (expected, actual) in enumerate(pairs):
-        chat.assert_logprobs_close(expected, actual, f"prompt {index}")
-    # The decode replica computed none of the prompts: at most one position
-    # for each token the requests generated, a stop token included (the
-    # usage's completion tokens), the first of which the prefill replica
-    # sampled.
-    generated = sum(
-        response["usage"]["completion_tokens"] for response in responses
-    )
-    assert computed <= generated, (computed, generated)
+        handoffs.assert_transferred_without_prompt(server, reference)
