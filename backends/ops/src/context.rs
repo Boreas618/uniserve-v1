@@ -1951,11 +1951,18 @@ mod expert_load_tests {
 /// writes them there, and issues or records the copy as the module documentation states. An
 /// empty slice reserves nothing.
 ///
+/// An eager copy of a launching context that does not fit what is left of the input buffer is
+/// made in pieces ([`copy_in_pieces`]): the buffer's size bounds what one piece carries, not
+/// what a forward copies, so a forward's host values need not fit the buffer the profile sized.
+/// A captured copy, which a replay repeats from its place in the buffer, and a meta context's,
+/// which only measures, still take one place.
+///
 /// # Errors
 ///
 /// [`Error::NoContext`]; [`Error::NoInputBuffer`] under a context that launches and has no
-/// input buffer; [`Error::InputBufferExhausted`] when the lent memory cannot hold the bytes;
-/// [`Error::Platform`] when the stream cannot be queried or the copy issued.
+/// input buffer; [`Error::InputBufferExhausted`] when the lent memory cannot hold the bytes of
+/// a captured or measured copy; [`Error::Platform`] when the stream cannot be queried, waited
+/// for or the copy issued.
 ///
 /// # Safety
 ///
@@ -1981,7 +1988,19 @@ pub(crate) unsafe fn copy_to_device(address: u64, bytes: &[u8]) -> Result<()> {
             return Err(Error::NoInputBuffer);
         }
 
-        let offset = reserve(&mut state, length)?;
+        let offset = match reserve(&mut state, length) {
+            Ok(offset) => offset,
+            Err(exhausted) => {
+                return match (context.stream(), captured, state.input_memory) {
+                    (Some(stream), Some(false), Some(memory)) => {
+                        // SAFETY: the caller's obligations on `address` hold for every piece,
+                        // and `memory` is the lent buffer `set_input_buffer` states.
+                        unsafe { copy_in_pieces(&mut state, stream, memory, address, bytes) }
+                    }
+                    _ => Err(exhausted),
+                };
+            }
+        };
 
         // An eager launching forward issues its copies at once and leaves none for a replay.
         if captured != Some(false) {
@@ -2007,6 +2026,59 @@ pub(crate) unsafe fn copy_to_device(address: u64, bytes: &[u8]) -> Result<()> {
         // completed.
         unsafe { platform::memcpy_async(address, host, length as usize, stream) }?;
     }
+    Ok(())
+}
+
+/// Copies `bytes` to `address` on `stream` through the input buffer `memory` (its base and size),
+/// a piece of at most the buffer's size at a time from its start: the stream is waited for
+/// before a piece is written, so no copy still reads the bytes it overwrites, the copies this
+/// forward issued earlier included. The cursor is left past the last piece, which is still in
+/// flight. The buffer is the forward's alone ([`Context::set_input_buffer`]), and an eager
+/// forward's earlier copies were issued at once, so none of them reads the buffer afterwards.
+///
+/// # Safety
+///
+/// As [`copy_to_device`]: `address` is the first of `bytes.len()` device bytes that stay valid
+/// until the copies complete, and `memory` is the page-locked buffer lent to the context.
+unsafe fn copy_in_pieces(
+    state: &mut State,
+    stream: &Stream,
+    (base, capacity): (u64, u64),
+    address: u64,
+    bytes: &[u8],
+) -> Result<()> {
+    let piece = usize::try_from(capacity)
+        .unwrap_or(usize::MAX)
+        .min(bytes.len());
+    if piece == 0 {
+        return Err(Error::InputBufferExhausted {
+            needed: bytes.len() as u64,
+            at: 0,
+            capacity,
+        });
+    }
+
+    let mut written = 0;
+    for chunk in bytes.chunks(piece) {
+        // Every earlier copy out of the buffer has completed before its bytes are overwritten.
+        stream.synchronize()?;
+
+        // SAFETY: `chunk` is at most `capacity` bytes, written at the start of the lent buffer,
+        // which no copy reads any more; `chunk` holds exactly its own bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(chunk.as_ptr(), base as *mut u8, chunk.len());
+        }
+        // SAFETY: the source is the page-locked bytes just written, overwritten only after the
+        // stream is waited for again, and the caller keeps the destination valid.
+        unsafe { platform::memcpy_async(address + written as u64, base, chunk.len(), stream) }?;
+        written += chunk.len();
+    }
+
+    // The last piece is in flight from the buffer's start: later copies of the forward take
+    // places after it.
+    let last = (bytes.len() - 1) % piece + 1;
+    state.input_cursor = last as u64;
+    state.input_peak = state.input_peak.max(capacity.min(bytes.len() as u64));
     Ok(())
 }
 
