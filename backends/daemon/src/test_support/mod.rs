@@ -59,7 +59,8 @@ fn lowered(trace: u64) -> proto::request::Request {
     request
 }
 
-/// How often the controllers a scripted engine stands for are due ([`scripted_client`]).
+/// How often the controllers a scripted engine stands for are due, unless its test states
+/// another period ([`scripted_client`], [`scripted_client_with`]).
 pub(crate) const SCRIPTED_PERIOD: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Default test engine info.
@@ -194,13 +195,15 @@ pub(crate) fn scripted_client(
     epoch: u64,
     script: impl Fn(Arrival<'_>) -> Vec<Event> + Send + 'static,
 ) -> (EngineClient, ScriptedEngine) {
-    scripted_client_with(epoch, engine_info(), script)
+    scripted_client_with(epoch, engine_info(), SCRIPTED_PERIOD, script)
 }
 
-/// A client of a serving engine of epoch `epoch`, serving `info`, driven by `script`.
+/// A client of a serving engine of epoch `epoch`, serving `info`, whose controllers are due
+/// every `controller_period`, driven by `script`.
 pub(crate) fn scripted_client_with(
     epoch: u64,
     info: EngineInfo,
+    controller_period: std::time::Duration,
     script: impl Fn(Arrival<'_>) -> Vec<Event> + Send + 'static,
 ) -> (EngineClient, ScriptedEngine) {
     let (daemon, engine) = UnixStream::pair().expect("a socket pair");
@@ -620,7 +623,7 @@ pub(crate) fn scripted_client_with(
                         write(&mut engine, wire::from_engine::Kind::Operated(operated))
                     }
                     // The deployment's controllers this engine stands for are one, `stepping`, due
-                    // every `SCRIPTED_PERIOD`, which asks for one more running request for each
+                    // every `controller_period`, which asks for one more running request for each
                     // lifecycle event a call lends and answers nothing to a call that lends none.
                     Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
                         kind: Some(wire::engine_command::Kind::TuneControllers(tune)),
@@ -633,7 +636,8 @@ pub(crate) fn scripted_client_with(
                                 u32::try_from(tune.events.len()).unwrap_or(u32::MAX);
                             evoserve::abi::encode(&options).expect("the options encode")
                         });
-                        let period = u64::try_from(SCRIPTED_PERIOD.as_nanos()).unwrap_or(u64::MAX);
+                        let period =
+                            u64::try_from(controller_period.as_nanos()).unwrap_or(u64::MAX);
                         let decision = wire::ControllerDecision {
                             answers: vec![wire::ControllerAnswer {
                                 controller: "stepping".to_owned(),
