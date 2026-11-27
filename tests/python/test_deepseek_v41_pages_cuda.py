@@ -88,7 +88,10 @@ class Program:
                 self.definitions = definitions or {}
 
         class Kernel:
-            def __init__(self, name, warps, signature, shared=0) -> None:
+            # A build module may also state launch options (programmatic dependent launch, a
+            # cluster's CTAs): a cluster is compiled into the kernel, and a launch here has no
+            # predecessor to overlap, so they launch alike without them.
+            def __init__(self, name, warps, signature, shared=0, **options) -> None:
                 self.name, self.warps = name, warps
                 self.signature, self.shared = signature, shared
 
@@ -520,6 +523,8 @@ def test_candidate_indexer_reads_keys_through_the_page_stride(program) -> None:
             positions_ptr=positions,
             offsets_ptr=offsets,
             scores_ptr=scores,
+            q_offset=0,
+            q_count=tokens,
             requests=len(offsets) - 1,
             tokens=tokens,
             width=WIDTH,
