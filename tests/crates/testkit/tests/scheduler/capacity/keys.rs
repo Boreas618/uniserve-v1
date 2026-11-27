@@ -400,7 +400,7 @@ fn migrate(harness: &mut Harness, id: RequestId, tokens: usize) -> (OwnerId, Vec
         MigrationCause::Drain,
         Some(std::time::Instant::now()),
         false,
-        None,
+        false,
         reply,
     ));
     harness.run_until(50, |_| drained.try_recv().is_ok());

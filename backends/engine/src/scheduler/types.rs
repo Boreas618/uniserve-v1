@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender};
 use proto::config::{SchedulerConfig, Tuning};
@@ -184,14 +184,15 @@ pub enum Message {
     Resume,
     /// Admit nothing new; running requests end or migrate for the cause by the deadline, and with
     /// no deadline every request held runs to its end, the queued ones admitted in their turn;
-    /// with `true`, give device memory back by `Resize`. With the drain's span, a request still
-    /// running at the deadline migrates with a lend of its committed positions, whose lease that
-    /// span bounds, instead of being evicted. The reply is sent once no request remains.
+    /// with `true`, give device memory back by `Resize`. With the second `true`, a request still
+    /// running at the deadline migrates with a lend of its committed positions, for the KV
+    /// cache's lease, instead of being evicted. The reply is sent once no request remains and
+    /// every lend the drain made ended.
     Drain(
         MigrationCause,
         Option<Instant>,
         bool,
-        Option<Duration>,
+        bool,
         Sender<()>,
     ),
     /// What a schedule of this scheduler is instantiated over (`Preparation`): the reply,

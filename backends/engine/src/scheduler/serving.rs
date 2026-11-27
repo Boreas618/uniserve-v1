@@ -2343,12 +2343,10 @@ impl Scheduler {
             self.take(lend.refused());
             return;
         };
-        let span = self.draining.as_ref().and_then(|drain| drain.lend);
-        let lease = match span {
-            Some(span) if lend.drains() => self.config.lease.min(span),
-            _ => self.config.lease,
-        };
-        let lease = u64::try_from(lease.as_nanos()).unwrap_or(u64::MAX);
+        // A drain's lend has the KV cache's lease, as a P/D lend has: the continuation imports
+        // once the replica that serves next has room for its pages, which that replica's arena
+        // grows into only as this epoch gives its memory back.
+        let lease = u64::try_from(self.config.lease.as_nanos()).unwrap_or(u64::MAX);
         self.pair.submit(runtime::Request::Lend {
             owner,
             lease,
