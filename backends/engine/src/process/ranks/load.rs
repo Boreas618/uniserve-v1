@@ -1117,7 +1117,6 @@ fn load_rank(
             let store = Arc::new(WeightStore::new_readonly(Arc::clone(&client), device)?);
             let model = load_model_weights(
                 &model_runner,
-                meta.as_ref(),
                 store.as_ref(),
                 &experts,
                 (device, &kernels),
@@ -1233,7 +1232,6 @@ fn load_rank(
     }
     let model = load_model_weights(
         &model_runner,
-        meta.as_ref(),
         store.as_ref(),
         &experts,
         (device, &kernels),
@@ -1344,26 +1342,24 @@ fn load_rank(
     })
 }
 
-/// Loads `model_runner`'s model over `weights`, in `experts`' order. A model whose opening
-/// launches kernels (`PackageModel::open_keys`, such as packing scales) opens under a launching
-/// context of `kernels` on `device`, on a stream of its own that the load waits for.
+/// Loads `model_runner`'s model over `weights`, in `experts`' order, under a launching context
+/// of `kernels` on `device`, on a stream of its own that the load waits for. A model's opening
+/// may launch kernels that write the tables it allocates (packing a quantized weight's scales,
+/// a rotary table's frequencies): with no device context on the thread, `package::load` opens
+/// it under a recording meta context that launches nothing, and those tables would stay zero.
+/// Whether an opening launches kernels is not read from a meta load of the model: a meta load
+/// under a caller's recording context (the shadow sandbox's candidate, keyed by its sources)
+/// states no `PackageModel::open_keys`, though its device load launches them.
 ///
 /// # Errors
 ///
 /// What the load, a kernel it launches or the stream's synchronization fails with.
 pub(crate) fn load_model_weights(
     model_runner: &ModelRunner,
-    meta: &crate::package::PackageModel,
     weights: &dyn nn::RetainedWeights,
     experts: &ExpertOrder,
     (device, kernels): (DeviceId, &Arc<Generation>),
 ) -> Result<Arc<crate::package::PackageModel>> {
-    if meta.open_keys().is_empty() {
-        return model_runner
-            .load_text(weights, experts)
-            .context("loading the epoch's model");
-    }
-
     let stream = Stream::new(device).context("creating weight-load stream")?;
     let context = ops::Context::new(
         device.0 as usize,
