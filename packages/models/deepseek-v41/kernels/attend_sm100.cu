@@ -462,8 +462,10 @@ namespace {
       if (off < win_len) {
         int32_t src = win_start + off;
         int32_t pg = ld_g_i32(req_table + (src / DSV41_PAGE));
-        h = static_cast<int64_t>(pg) * DSV41_PAGE + (src % DSV41_PAGE);
-        v = true;
+        // A table entry naming no page (`NO_PAGE`, -1 as I32: an unheld entry, an idle row's
+        // padding) is no key.
+        v = (pg >= 0);
+        h = v ? static_cast<int64_t>(pg) * DSV41_PAGE + (src % DSV41_PAGE) : 0;
       }
     } else if constexpr (DSV41_TOPK > 0) {
       int32_t off = (block - win_blocks) * kBlockN + tid;
@@ -472,8 +474,8 @@ namespace {
         if (grp >= 0) {
           int32_t src = grp * DSV41_RATIO + (DSV41_RATIO - 1);
           int32_t pg = ld_g_i32(req_table + (src / DSV41_PAGE));
-          h = static_cast<int64_t>(pg) * DSV41_PAGE + (src % DSV41_PAGE);
-          v = true;
+          v = (pg >= 0);
+          h = v ? static_cast<int64_t>(pg) * DSV41_PAGE + (src % DSV41_PAGE) : 0;
         }
       }
     }
@@ -3240,7 +3242,8 @@ extern "C" __global__ void __launch_bounds__(384, 1) dsv41_attend_g4_k64_cuda(
             int32_t src = grp * DSV41_RATIO + (DSV41_RATIO - 1);
             int32_t pg = ld_g_i32(req_table + (src / DSV41_PAGE));
             int32_t held_slot = pg * DSV41_PAGE + (src % DSV41_PAGE);
-            s_upack[i] = (static_cast<uint32_t>(held_slot) << 4) | vm;
+            // A selection in no page (`NO_PAGE`) is no key: mask 0.
+            s_upack[i] = (pg < 0) ? 0u : ((static_cast<uint32_t>(held_slot) << 4) | vm);
           }
         }
         __syncthreads();
@@ -3305,7 +3308,12 @@ extern "C" __global__ void __launch_bounds__(384, 1) dsv41_attend_g4_k64_cuda(
                   int32_t rel = pgi - win_base_pg;
                   int32_t pg = (static_cast<uint32_t>(rel) < 4u) ? s_win_pg[rel]
                                                                  : ld_g_i32(req_table + pgi);
-                  h = pg * DSV41_PAGE + (src % DSV41_PAGE);
+                  // A row in no page (`NO_PAGE`) is no key of any token of the group.
+                  if (pg < 0) {
+                    vm = 0;
+                  } else {
+                    h = pg * DSV41_PAGE + (src % DSV41_PAGE);
+                  }
                 }
               }
               s_vmask_p[buf][ptid] = vm;
@@ -4322,7 +4330,8 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_dedup_selection_g4_cu
                        ? s_pg[pgi]
                        : ld_g_i32(req_table + pgi);
       int32_t held_slot = pg * DSV41_PAGE + (src % DSV41_PAGE);
-      out_v = (static_cast<uint32_t>(held_slot) << 4) | vm;
+      // A selection in no page (`NO_PAGE`) is no key: mask 0.
+      out_v = (pg < 0) ? 0u : ((static_cast<uint32_t>(held_slot) << 4) | vm);
     }
     s_upack[i] = out_v;
   }
@@ -4801,9 +4810,11 @@ extern "C" __global__ void __launch_bounds__(256, 2) dspark_attend_inv_quant_sm1
         if (off < ctx_len) {
           int32_t src = ctx_start + off;
           int32_t pg = ld_g_i32(req_table + (src / static_cast<int32_t>(page_size)));
-          s_held[buf][rtid] =
-              static_cast<int64_t>(pg) * page_size + (src % static_cast<int32_t>(page_size));
-          s_valid[buf][rtid] = 1u;
+          // A context row in no page (`NO_PAGE`) is no key.
+          s_held[buf][rtid] = (pg < 0) ? 0
+                                       : static_cast<int64_t>(pg) * page_size +
+                                             (src % static_cast<int32_t>(page_size));
+          s_valid[buf][rtid] = (pg < 0) ? 0u : 1u;
         } else {
           s_valid[buf][rtid] = 0u;
           s_held[buf][rtid] = 0;
