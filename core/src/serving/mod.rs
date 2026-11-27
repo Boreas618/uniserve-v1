@@ -70,10 +70,14 @@
 //!   backend resumes the preempted requests, which recompute their records under the new
 //!   declaration.
 //! - **Drain** ([`Input::Drain`]): the scheduler admits nothing more; preempted requests leave at
-//!   once and running ones by themselves or at the drain's deadline, as [`End::Evicted`];
-//!   [`Serving::drained`] tells when none is held. [`Input::Uncordon`] admits again. Giving the
-//!   arenas' memory back as requests leave (the pool's `Resize`) is the backend's, over the
-//!   [`Release`]s and [`Forget`]s it performs.
+//!   once and running ones by themselves or at the drain's deadline, as [`End::Evicted`]. A
+//!   drain that lends (the replica that serves next holds its pages in other regions) evicts
+//!   only the preempted requests at the deadline: a running one is asked nothing more, its steps
+//!   in flight land, and once it is idle it lends its committed positions ([`Lend::drains`]),
+//!   keeping no tail, and ends [`End::Handed`] once the copy is taken. [`Serving::drained`]
+//!   tells when none is held, a request whose lend is open included. [`Input::Uncordon`] admits
+//!   again. Giving the arenas' memory back as requests leave (the pool's `Resize`) is the
+//!   backend's, over the [`Release`]s and [`Forget`]s it performs.
 //! - **A change of group** ([`Input::MoveGroup`]): a running or preempted request with no step
 //!   in flight, no reservation and no row on the device moves to another group, keeping every
 //!   position it holds: the pool copies its private cells and the shared blocks it holds that the
@@ -395,9 +399,13 @@ pub enum Input {
     /// Drain the scheduler: from now on it admits nothing ([`End::Refused`]), every preempted
     /// request leaves at once ([`End::Evicted`]), and the running ones run to their end or, once
     /// the time reaches `deadline` ([`Input::Tick`]), leave ([`End::Evicted`]), whatever steps
-    /// they have in flight.
-    Drain { deadline: Option<u64> },
-    /// The scheduler admits requests again; a deadline of a drain no longer applies.
+    /// they have in flight. With `lend`, a request still running at the deadline leaves through
+    /// a lend of its committed positions instead ([`Lend::drains`]): it is asked nothing more,
+    /// its steps in flight land, and it lends once it is idle, ending [`End::Handed`] once the
+    /// copy is taken and [`End::Evicted`] when it is refused; a preempted one is evicted.
+    Drain { deadline: Option<u64>, lend: bool },
+    /// The scheduler admits requests again; a deadline of a drain no longer applies, and a
+    /// request a drain held for its lend that has not lent yet runs on.
     Uncordon,
     /// The open answer is withdrawn whole: every reservation it holds, placed or not, is
     /// withdrawn and nothing of it launches; each of its requests is asked again. A placed
@@ -627,13 +635,15 @@ pub struct Forget {
 /// P/D disaggregation, the lender's side: the pool copies the request's committed positions
 /// `[0, through)` of every context of its slot in `group` (the cells its table holds there, and
 /// each overwritten context's live value) to the host that continues it. No step of the request
-/// runs and none of its cells is released until [`Lend::taken`] or [`Lend::refused`].
+/// runs and none of its cells is released until [`Lend::taken`] or [`Lend::refused`]. A drain
+/// that lends emits one for each request it held at its deadline ([`Lend::drains`]).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Lend {
     request: RequestId,
     slot: usize,
     group: GroupId,
     through: usize,
+    drain: bool,
 }
 
 /// P/D disaggregation, the borrower's side: the pool places every page of the request's
@@ -951,6 +961,12 @@ impl Lend {
         self.through
     }
 
+    /// Whether a drain lends the request ([`Input::Drain`] with `lend`), not a P/D handoff
+    /// ([`Input::Lend`]): the request continues on the replica that serves next.
+    pub fn drains(&self) -> bool {
+        self.drain
+    }
+
     /// The other host holds its copy: the request ends here ([`End::Handed`]).
     pub fn taken(self) -> Input {
         Input::Lent(Lent { request: self.request, slot: self.slot, taken: true })
@@ -1208,6 +1224,10 @@ pub(crate) struct Entry {
     /// A reservation of the request withdrawn before the pool answered its [`Grow`], until that
     /// answer arrives.
     pub(crate) unanswered: Option<Unanswered>,
+    /// A lending drain's deadline passed while the request ran: the model is asked nothing more
+    /// about it and the scheduler holds no positions for it, so it lends ([`Lend::drains`]) once
+    /// its steps in flight landed.
+    pub(crate) lend_due: bool,
 }
 
 /// A withdrawn reservation whose [`Grow`] the pool has not answered. The pool holds the blocks
@@ -1270,6 +1290,9 @@ pub struct Serving {
     pub(crate) cordoned: bool,
     /// The time from which a draining scheduler evicts the requests it still runs.
     pub(crate) deadline: Option<u64>,
+    /// Whether the drain lends the requests it still runs at its deadline instead of evicting
+    /// them.
+    pub(crate) lend: bool,
     /// The time of the last [`Input::Tick`].
     pub(crate) now: u64,
     /// Inputs that answered or reported nothing `Serving` asked for, or that a machine refused.
@@ -1601,6 +1624,7 @@ impl Serving {
             asked: 0,
             cordoned: false,
             deadline: None,
+            lend: false,
             now: 0,
             refused: 0,
             outputs: FifoQueue::new(),

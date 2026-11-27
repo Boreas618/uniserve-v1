@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::Instant;
 
 use proto::request::{
-    CacheResume, Event, FinishReason, GenerationRequest, RequestId, TokenLogprob,
+    CacheResume, Event, FinishReason, GenerationRequest, MigrationCause, RequestId, TokenLogprob,
 };
 use storage::Key;
 use storage::runtime::{GroupId, OwnerId};
@@ -80,9 +80,10 @@ pub(super) struct Entry {
     pub(super) ended: bool,
     /// A warm-up request of the engine: its events are dropped (SD §3.2).
     pub(super) warm_up: bool,
-    /// P/D: the lend of its committed positions the pool took for the host that continues it,
-    /// which its end names (`Migratable { cause: Handoff }`); its owner is the lend's from then.
-    pub(super) lent: Option<proto::request::Lend>,
+    /// The lend of its committed positions the pool took for the replica that continues it, with
+    /// the cause its end names (`Migratable { cause, lend }`): `Handoff` for P/D, the drain's
+    /// cause for a drain's lend; its owner is the lend's from then.
+    pub(super) lent: Option<(proto::request::Lend, MigrationCause)>,
     /// P/D: the pool refused to lend its positions, so it runs on here and lends nothing.
     pub(super) keeps: bool,
     /// The shared blocks the machine maps in its table, by `(context, index)`: those its

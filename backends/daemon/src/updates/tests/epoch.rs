@@ -298,6 +298,7 @@ fn a_change_of_the_replica_count_moves_every_replica() {
                         deadline_ms: 5_000,
                         shrink: false,
                         complete,
+                        lend: false,
                     })],
                     "{case}: engine {engine}"
                 );
@@ -457,6 +458,7 @@ fn a_replica_added_beside_a_kept_layout_moves_no_memory_of_it() {
             deadline_ms: 5_000,
             shrink: false,
             complete: false,
+            lend: false,
         })]
     );
     assert_eq!(deployment.status()["shrink"].as_bool(), Some(false));
@@ -693,6 +695,7 @@ fn a_target_of_the_same_layout_takes_the_memory_only_when_its_regions_are_its_ow
                 deadline_ms: 5_000,
                 shrink: moves,
                 complete: false,
+                lend: moves,
             })],
             "{shares:?}"
         );
@@ -810,6 +813,7 @@ fn a_rollback_on_trial_promotes_the_previous_epoch_before_the_target_drains() {
             deadline_ms: 5_000,
             shrink: false,
             complete: false,
+            lend: false,
         })
     );
     assert_eq!(deployment.entered(), ["switching", "rolled_back"]);

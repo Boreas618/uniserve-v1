@@ -61,22 +61,26 @@ pub(crate) fn drain(
     schedulers: &[Sender<Message>],
     deadline: Option<Instant>,
     shrink: bool,
+    lend: Option<Duration>,
 ) -> Result<Vec<Receiver<()>>> {
-    drain_for(MigrationCause::Drain, schedulers, deadline, shrink)
+    drain_for(MigrationCause::Drain, schedulers, deadline, shrink, lend)
 }
 
-/// [`drain`] for `cause`: the requests that leave by the deadline are migratable for it.
+/// [`drain`] for `cause`: the requests that leave by the deadline are migratable for it. With
+/// `lend`, the drain's span, a request still running at the deadline leaves with a lend of its
+/// positions, whose lease the span bounds (`Message::Drain`).
 pub(crate) fn drain_for(
     cause: MigrationCause,
     schedulers: &[Sender<Message>],
     deadline: Option<Instant>,
     shrink: bool,
+    lend: Option<Duration>,
 ) -> Result<Vec<Receiver<()>>> {
     let mut replies = Vec::with_capacity(schedulers.len());
     for (index, inbox) in schedulers.iter().enumerate() {
         let (reply, replied) = crossbeam_channel::bounded(1);
         inbox
-            .send(Message::Drain(cause, deadline, shrink, reply))
+            .send(Message::Drain(cause, deadline, shrink, lend, reply))
             .map_err(|_| stopped(index))?;
         replies.push(replied);
     }

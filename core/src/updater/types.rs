@@ -375,6 +375,10 @@ pub enum EngineCommand {
         epoch: u64,
         deadline_ms: u64,
         shrink: bool,
+        /// The replica that serves next shares no regions with this one and the update keeps
+        /// the state of the requests in flight (no `recompute`): a request still running at the
+        /// deadline lends its pages for its continuation to import instead of being evicted.
+        lend: bool,
         complete: bool,
     },
     /// The engine grows into what an update's release freed; `update` names that update.

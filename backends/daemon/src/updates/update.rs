@@ -564,12 +564,14 @@ pub(crate) fn command_from_core(
             epoch,
             deadline_ms,
             shrink,
+            lend,
             complete,
         } => command::Kind::Drain(process::Drain {
             epoch,
             deadline_ms,
             shrink,
             complete,
+            lend,
         }),
         core::EngineCommand::Grow { .. } => command::Kind::Grow(process::Grow {}),
         core::EngineCommand::Room { id, refused } => {

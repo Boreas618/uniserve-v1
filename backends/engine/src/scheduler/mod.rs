@@ -123,12 +123,15 @@ const LENGTH_WORD: usize = 8;
 const DRAIN_TICK: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// A drain under way (`Message::Drain`): the machine admits nothing and evicts what it holds at
-/// the deadline; the reply is owed once it holds no request, and with `shrink` once every arena
-/// of the scheduler's groups answered its shrink to nothing.
+/// the deadline, or lends what still runs then; the reply is owed once it holds no request, and
+/// with `shrink` once every arena of the scheduler's groups answered its shrink to nothing.
 struct Drain {
     reply: Sender<()>,
     /// What a request that leaves migrates for.
     cause: MigrationCause,
+    /// The drain's span when it lends the requests still running at its deadline: their lends'
+    /// lease is the lesser of the KV cache's lease and this span.
+    lend: Option<std::time::Duration>,
     /// Whether the drain gives the arenas' memory back.
     shrink: bool,
     /// The arenas whose shrink the pool has not answered; `None` before the shrink began.
@@ -873,11 +876,12 @@ impl Scheduler {
                 self.boundary.push(reply);
             }
             Message::Resume => self.resume(),
-            Message::Drain(cause, deadline, shrink, reply) => {
+            Message::Drain(cause, deadline, shrink, lend, reply) => {
                 self.relist = true;
                 self.draining = Some(Drain {
                     reply,
                     cause,
+                    lend,
                     shrink,
                     shrinking: None,
                     giving: Vec::new(),
@@ -886,7 +890,10 @@ impl Scheduler {
                 // The drain ends every bound: the epoch's memory is given back or handed on.
                 self.end_bounds(None);
                 let deadline = deadline.map(registry::clock::at);
-                self.take(Input::Drain { deadline });
+                self.take(Input::Drain {
+                    deadline,
+                    lend: lend.is_some(),
+                });
                 self.perform();
                 self.give_back();
                 self.respond_to_drain();

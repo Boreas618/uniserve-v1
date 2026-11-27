@@ -7538,7 +7538,7 @@ impl Phases {
             spec_updater_switch(old(self).spec_view(), final(self).spec_view()),
             spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
     {
-        let mut drain_cmds: Vec<(String, u64, u64, u64, bool, bool)> = Vec::new();
+        let mut drain_cmds: Vec<(String, u64, u64, u64, bool, bool, bool)> = Vec::new();
         let mut done = false;
         if let Some(mut u) = self.active.take() {
             match u.form {
@@ -7557,12 +7557,16 @@ impl Phases {
                             if !idx_set_contains(&t.drained, index) {
                                 let node = &u.nodes[index];
                                 let shrink = drains_across(node, t.targets.as_slice(), t.plan.target_layouts.as_slice());
+                                // A target that holds its pages in other regions imports a
+                                // migrated request's lent pages, unless it recomputes them.
+                                let lend = shrink && !t.plan.recompute;
                                 drain_cmds.push((
                                     clone_string(&node.host),
                                     node.launch,
                                     node.epoch,
                                     t.plan.drain_ms,
                                     shrink,
+                                    lend,
                                     t.plan.complete,
                                 ));
                             }
@@ -7602,7 +7606,7 @@ impl Phases {
                 self.ended@ == old(self).ended@,
             decreases drain_cmds@.len() - di,
         {
-            let (ref host, launch, epoch, deadline_ms, shrink, complete) = drain_cmds[di];
+            let (ref host, launch, epoch, deadline_ms, shrink, lend, complete) = drain_cmds[di];
             self.emit(Output::Command(Command {
                 host: clone_string(host),
                 launch,
@@ -7610,6 +7614,7 @@ impl Phases {
                     epoch,
                     deadline_ms,
                     shrink,
+                    lend,
                     complete,
                 },
             }));
@@ -7853,7 +7858,7 @@ impl Phases {
             final(self).wf(),
             Self::trial_moved(old(self), final(self)),
     {
-        let mut drain_cmds: Vec<(String, u64, u64, u64, bool, bool)> = Vec::new();
+        let mut drain_cmds: Vec<(String, u64, u64, u64, bool, bool, bool)> = Vec::new();
         let mut stop_previous: Vec<(String, u64)> = Vec::new();
         let mut commit = false;
         if let Some(mut u) = self.active.take() {
@@ -7869,12 +7874,16 @@ impl Phases {
                         if !idx_set_contains(&t.drained, index) {
                             let node = &u.nodes[index];
                             let shrink = drains_across(node, t.targets.as_slice(), t.plan.target_layouts.as_slice());
+                            // A target that holds its pages in other regions imports a migrated
+                            // request's lent pages, unless it recomputes them.
+                            let lend = shrink && !t.plan.recompute;
                             drain_cmds.push((
                                 clone_string(&node.host),
                                 node.launch,
                                 node.epoch,
                                 t.plan.drain_ms,
                                 shrink,
+                                lend,
                                 t.plan.complete,
                             ));
                         }
@@ -7921,7 +7930,7 @@ impl Phases {
                 self.ended@ == old(self).ended@,
             decreases drain_cmds@.len() - di,
         {
-            let (ref host, launch, epoch, deadline_ms, shrink, complete) = drain_cmds[di];
+            let (ref host, launch, epoch, deadline_ms, shrink, lend, complete) = drain_cmds[di];
             self.emit(Output::Command(Command {
                 host: clone_string(host),
                 launch,
@@ -7929,6 +7938,7 @@ impl Phases {
                     epoch,
                     deadline_ms,
                     shrink,
+                    lend,
                     complete,
                 },
             }));
@@ -8322,7 +8332,7 @@ impl Phases {
             return;
         }
 
-        let mut drain_targets: Vec<(String, u64, u64, u64, bool, bool)> = Vec::new();
+        let mut drain_targets: Vec<(String, u64, u64, u64, bool, bool, bool)> = Vec::new();
         let mut all_left = false;
         if let Some(mut u) = self.active.take() {
             if let ActiveForm::Epoch(mut t) = u.form {
@@ -8337,12 +8347,16 @@ impl Phases {
                         if !idx_set_contains(&t.target_left, index) {
                             let target = &t.targets[index];
                             let shrink = grows_across(target, t.targets.as_slice(), u.nodes.as_slice());
+                            // The previous epoch, holding its pages in other regions, imports a
+                            // migrated request's lent pages, unless it recomputes them.
+                            let lend = shrink && !t.plan.recompute;
                             drain_targets.push((
                                 clone_string(&target.host),
                                 target.launch,
                                 t.plan.epoch,
                                 t.plan.drain_ms,
                                 shrink,
+                                lend,
                                 t.plan.complete,
                             ));
                         }
@@ -8372,7 +8386,7 @@ impl Phases {
                 self.ended@ == old(self).ended@,
             decreases drain_targets@.len() - dti,
         {
-            let (ref host, launch, epoch, deadline_ms, shrink, complete) = drain_targets[dti];
+            let (ref host, launch, epoch, deadline_ms, shrink, lend, complete) = drain_targets[dti];
             self.emit(Output::Command(Command {
                 host: clone_string(host),
                 launch,
@@ -8380,6 +8394,7 @@ impl Phases {
                     epoch,
                     deadline_ms,
                     shrink,
+                    lend,
                     complete,
                 },
             }));

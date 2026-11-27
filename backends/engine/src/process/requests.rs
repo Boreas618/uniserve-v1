@@ -261,7 +261,10 @@ impl MainProcess {
             return self.reject(front, id, RejectionKind::Invalid, message);
         }
         // From a promotion with `recompute` on, a request carried from another epoch
-        // computes its state again from its tokens: it reads no block under its keys.
+        // computes its state again from its tokens: it reads no block under its keys and
+        // imports nothing a drain lent it, whose lease then returns the lender's pages.
+        // Otherwise a carried request with a lend imports the lent positions, as a P/D
+        // continuation does.
         let carried = input
             .cache()
             .resume
@@ -269,6 +272,9 @@ impl MainProcess {
             .is_some_and(|resume| resume.epoch != self.launch.epoch);
         if self.recompute && carried {
             input.cache_mut().read = false;
+            if let proto::request::Request::Generation(generation) = &mut input {
+                generation.lend = None;
+            }
         }
 
         let window = self.windows[front];
@@ -916,7 +922,7 @@ mod tests {
         let scheduler = std::thread::spawn(move || {
             for message in mailbox {
                 match message {
-                    Message::Drain(cause, _, _, reply) => {
+                    Message::Drain(cause, _, _, _, reply) => {
                         let lost = Event::Migratable {
                             cause,
                             denoised_steps: 0,

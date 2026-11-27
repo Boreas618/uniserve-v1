@@ -2325,16 +2325,30 @@ impl Scheduler {
         }
     }
 
-    /// `Lend` (P/D's prefill side): the owner's `Lend` for the replica that continues the
-    /// request, stamped behind the batches that may still write its pages, for the deployment's
-    /// lease.
+    /// `Lend` (P/D's prefill side, or a drain's lend): the owner's `Lend` for the replica that
+    /// continues the request, stamped behind the batches that may still write its pages, for the
+    /// deployment's lease; a drain's lend for no longer than the drain's span, so that the pages
+    /// of a continuation that never imports return within the drain's own time.
     fn lend(&mut self, lend: evoserve_core::serving::Lend) {
         let id = RequestId(lend.request());
-        let Some((owner, _)) = self.cache.get(&id).and_then(|entry| entry.owner) else {
+        // A drain does not lend a request whose positions are still being copied to another
+        // group (`Migrate`): the copy has not filled its owner's pages yet. The refusal ends it
+        // as the drain evicts.
+        let Some((owner, _)) = self
+            .cache
+            .get(&id)
+            .filter(|entry| !(lend.drains() && entry.moving))
+            .and_then(|entry| entry.owner)
+        else {
             self.take(lend.refused());
             return;
         };
-        let lease = u64::try_from(self.config.lease.as_nanos()).unwrap_or(u64::MAX);
+        let span = self.draining.as_ref().and_then(|drain| drain.lend);
+        let lease = match span {
+            Some(span) if lend.drains() => self.config.lease.min(span),
+            _ => self.config.lease,
+        };
+        let lease = u64::try_from(lease.as_nanos()).unwrap_or(u64::MAX);
         self.pair.submit(runtime::Request::Lend {
             owner,
             lease,
@@ -3676,20 +3690,33 @@ impl Scheduler {
             (runtime::Request::Lend { owner, .. }, Completion::Done) => {
                 if let Some(lend) = self.lending.remove(owner) {
                     let id = RequestId(lend.request());
+                    // The lend holds the committed positions `[0, through)`, which the
+                    // continuation's prompt (the record whose tokens were all sent) extends.
                     let tokens = u32::try_from(lend.through()).unwrap_or(u32::MAX);
+                    // A drain's lend migrates the request for the drain's cause, so the daemon
+                    // routes its continuation as a drain's; a P/D lend hands it off.
+                    let cause = if lend.drains() {
+                        self.draining
+                            .as_ref()
+                            .map_or(proto::request::MigrationCause::Drain, |drain| drain.cause)
+                    } else {
+                        proto::request::MigrationCause::Handoff
+                    };
                     if let Some(entry) = self.cache.get_mut(&id) {
-                        entry.lent = Some(proto::request::Lend {
+                        let lent = proto::request::Lend {
                             endpoint: self.config.storage.clone(),
                             session: self.session,
                             owner: owner.0,
                             tokens,
                             stored: 0,
-                        });
+                        };
+                        entry.lent = Some((lent, cause));
                     }
                     tracing::info!(
                         request = id.0,
                         owner = owner.0,
                         tokens,
+                        drain = lend.drains(),
                         "a handoff's lend stands"
                     );
                     self.pair.lent(*owner);
@@ -4913,13 +4940,19 @@ impl Scheduler {
                 }
             }
             // The request's positions were lent to the replica that continues it, which the
-            // migratable event names.
-            (None, End::Handed) => terminals.push(Event::Migratable {
-                cause: proto::request::MigrationCause::Handoff,
-                denoised_steps: 0,
-                stored_layout: Vec::new(),
-                lend: entry.lent.clone(),
-            }),
+            // migratable event names, for the cause the lend stated (a P/D handoff, or a drain).
+            (None, End::Handed) => {
+                let (lend, cause) = match &entry.lent {
+                    Some((lend, cause)) => (Some(lend.clone()), *cause),
+                    None => (None, proto::request::MigrationCause::Handoff),
+                };
+                terminals.push(Event::Migratable {
+                    cause,
+                    denoised_steps: 0,
+                    stored_layout: Vec::new(),
+                    lend,
+                });
+            }
         }
         entry.ended = true;
         for terminal in terminals {
