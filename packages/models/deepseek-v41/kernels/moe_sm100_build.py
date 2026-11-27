@@ -1,36 +1,34 @@
-"""Build module for DeepSeek-V4.1 Blackwell `sm_100a` MoE/shared cubins.
+"""Build module for DeepSeek-V4.1 Blackwell `sm_100a` MoE/shared kernels.
 
-Each kernel in `moe_sm100.cu` is compiled into its own standalone cubin with
-zero global scratch (`cuda.cubin`) and zero local stack/spills, parameterized
-by the compile constants stated in `kernels.rs`. UE8M0 expert scales are packed
-on the fly in Warp 4 directly from Storage Server raw scales.
+`align_sm100` compiles to a standalone PDL cubin (`cuda.cubin`). All seven
+`tcgen05` routed/shared MoE kernels and their fused split-K/gather helpers
+compile into focused native libraries (`cuda.native`, linked with `-lcuda`)
+that encode TMA `CUtensorMap` descriptors on the host via
+`cuTensorMapEncodeTiled` and pass them as `__grid_constant__` parameters —
+eliminating per-CTA GPU `tensormap.cp_fenceproxy` / `UTMACCTL` / `tmap_ws`
+workspaces and enabling cycle-1 pre-`ACQBULK` `UTMAPF.L2.2D` static weight
+prefetches in the shared-expert kernels.
 """
+
+import json
 
 from evoserve_compile import cuda
 
 
-def _smem_bytes(
-    stages: int, block_m: int, epi_bytes: int, extra_bars: int = 6
-) -> int:
-    """Dynamic shared memory matching `moe_sm100.cu`'s routed expert layout."""
-    per_stage = 32768 + block_m * 128 + 1024 + 512
-    raw_off = stages * per_stage + epi_bytes + (2 * stages + extra_bars) * 8
-    return ((raw_off + 127) & ~127) + 256
-
-
-def _smem_shared_up(stages: int, bm: int, split_k: bool) -> int:
-    """Dynamic shared memory matching `shared_up_*_sm100`'s layout."""
-    epi = 0 if split_k else 2048
-    return stages * (16384 + bm * 128 + 1024) + epi + (2 * stages + 2) * 8 + 64
-
-
-def _smem_shared_dn(stages: int, bm: int) -> int:
-    """Dynamic shared memory matching `shared_down_combine_sm100`'s layout."""
-    return stages * (16384 + bm * 128 + 1024) + 4096 + (2 * stages + 4) * 8 + 64
+def _write_native_metadata(request, signature: dict[str, str]) -> None:
+    """Write `metadata.json` for a `cuda.native` `evoserve_launch` module."""
+    metadata = {
+        "name": "evoserve_launch",
+        "signature": signature,
+        "error_bytes": 512,
+    }
+    (request.output / "metadata.json").write_text(
+        json.dumps(metadata, indent=2) + "\n"
+    )
 
 
 def compile(request):
-    """Compile the requested `moe_sm100.cu` kernel into `module.cubin`."""
+    """Compile the requested `moe_sm100.cu` cubin or native library."""
     if not request.target.tensor_memory:
         raise SystemExit(
             f"moe_sm100 requires a Blackwell target with tcgen05 tensor "
@@ -61,321 +59,133 @@ def compile(request):
             "first": "i64",
             "held": "i64",
         }
-        cuda.cubin(request, unit, cuda.Kernel(kernel, 8, signature))
+        cuda.cubin(request, unit, cuda.Kernel(kernel, 8, signature, pdl=True))
         return
 
-    if kernel == "gather_a_sm100":
-        top = request.field("top")
-        block_m = request.field("block_m")
-        unit = cuda.Unit(
-            source=source,
-            standard="c++17",
-            definitions={
-                "EVOSERVE_KERNEL_GATHER_A": 1,
-                "EVOSERVE_TOP": top,
-                "EVOSERVE_BLOCK_M": block_m,
-            },
-        )
-        signature = {
-            "x_codes": "*fp8e4nv",
-            "x_scales": "*u8",
-            "aligned_ptr": "*i32",
-            "g_codes": "*fp8e4nv",
-            "g_scales": "*u8",
-            "depth": "i64",
-            "held": "i64",
-            "capacity": "i64",
-        }
-        cuda.cubin(request, unit, cuda.Kernel(kernel, 8, signature))
-        return
-
-    if kernel == "expert_up_sm100":
-        top = request.field("top")
-        block_m = request.field("block_m")
-        stages = request.field("stages")
-        min_ctas = request.field("min_ctas")
-        unit = cuda.Unit(
-            source=source,
-            standard="c++17",
-            definitions={
-                "EVOSERVE_KERNEL_EXPERT_UP": 1,
-                "EVOSERVE_TOP": top,
-                "EVOSERVE_BLOCK_M": block_m,
-                "EVOSERVE_STAGES": stages,
-                "EVOSERVE_MIN_CTAS": min_ctas,
-            },
-        )
-        signature = {
-            "g_codes_ptr": "*fp8e4nv",
-            "g_scales_ptr": "*u8",
-            "aligned_ptr": "*i32",
-            "routes_ptr": "*i32",
-            "w_ptr": "*u8",
-            "ws_raw_ptr": "*u8",
-            "h_codes_ptr": "*fp8e4nv",
-            "h_scales_ptr": "*u8",
-            "tmap_ws_ptr": "*u8",
-            "inter": "i64",
-            "depth": "i64",
-            "limit": "fp32",
-            "held": "i64",
-            "capacity": "i64",
-            "num_tiles": "i64",
-        }
-        shared = _smem_bytes(stages, block_m, 2048)
-        cuda.cubin(
-            request, unit, cuda.Kernel(kernel, 6, signature, shared=shared)
-        )
-        return
-
-    if kernel == "expert_up_direct_sm100":
-        top = request.field("top")
-        block_m = request.field("block_m")
-        stages = request.field("stages")
-        min_ctas = request.field("min_ctas")
-        unit = cuda.Unit(
-            source=source,
-            standard="c++17",
-            definitions={
-                "EVOSERVE_KERNEL_EXPERT_UP_DIRECT": 1,
-                "EVOSERVE_TOP": top,
-                "EVOSERVE_BLOCK_M": block_m,
-                "EVOSERVE_STAGES": stages,
-                "EVOSERVE_MIN_CTAS": min_ctas,
-            },
-        )
-        signature = {
-            "x_codes_ptr": "*fp8e4nv",
-            "x_scales_ptr": "*u8",
-            "aligned_ptr": "*i32",
-            "routes_ptr": "*i32",
-            "w_ptr": "*u8",
-            "ws_raw_ptr": "*u8",
-            "h_codes_ptr": "*fp8e4nv",
-            "h_scales_ptr": "*u8",
-            "tmap_ws_ptr": "*u8",
-            "inter": "i64",
-            "depth": "i64",
-            "limit": "fp32",
-            "held": "i64",
-            "capacity": "i64",
-            "num_tiles": "i64",
-        }
-        shared = _smem_bytes(stages, block_m, 2048)
-        cuda.cubin(
-            request, unit, cuda.Kernel(kernel, 7, signature, shared=shared)
-        )
-        return
-
-    if kernel == "expert_up_direct_sk_sm100":
-        top = request.field("top")
-        block_m = request.field("block_m")
-        stages = request.field("stages")
-        min_ctas = request.field("min_ctas")
-        split_k = request.field("split_k")
-        unit = cuda.Unit(
-            source=source,
-            standard="c++17",
-            definitions={
-                "EVOSERVE_KERNEL_EXPERT_UP_DIRECT_SK": 1,
-                "EVOSERVE_TOP": top,
-                "EVOSERVE_BLOCK_M": block_m,
-                "EVOSERVE_STAGES": stages,
-                "EVOSERVE_MIN_CTAS": min_ctas,
-                "EVOSERVE_SPLIT_K": split_k,
-            },
-        )
-        signature = {
-            "x_codes_ptr": "*fp8e4nv",
-            "x_scales_ptr": "*u8",
-            "aligned_ptr": "*i32",
-            "w_ptr": "*u8",
-            "ws_raw_ptr": "*u8",
-            "part_ptr": "*fp32",
-            "tmap_ws_ptr": "*u8",
-            "inter": "i64",
-            "depth": "i64",
-            "held": "i64",
-            "capacity": "i64",
-            "num_tiles": "i64",
-        }
-        shared = _smem_bytes(stages, block_m, 2048)
-        cuda.cubin(
-            request, unit, cuda.Kernel(kernel, 7, signature, shared=shared)
-        )
-        return
-
-    if kernel == "expert_up_sk_reduce_sm100":
-        top = request.field("top")
-        block_m = request.field("block_m")
-        split_k = request.field("split_k")
-        unit = cuda.Unit(
-            source=source,
-            standard="c++17",
-            definitions={
-                "EVOSERVE_KERNEL_EXPERT_UP_SK_REDUCE": 1,
-                "EVOSERVE_TOP": top,
-                "EVOSERVE_BLOCK_M": block_m,
-                "EVOSERVE_SPLIT_K": split_k,
-            },
-        )
-        signature = {
-            "part_ptr": "*fp32",
-            "aligned_ptr": "*i32",
-            "routes_ptr": "*i32",
-            "h_codes_ptr": "*fp8e4nv",
-            "h_scales_ptr": "*u8",
-            "inter": "i64",
-            "limit": "fp32",
-            "held": "i64",
-            "capacity": "i64",
-        }
-        cuda.cubin(request, unit, cuda.Kernel(kernel, 8, signature))
-        return
-
-    if kernel == "expert_dn_sm100":
-        block_m = request.field("block_m")
-        stages = request.field("stages")
-        min_ctas = request.field("min_ctas")
-        unit = cuda.Unit(
-            source=source,
-            standard="c++17",
-            definitions={
-                "EVOSERVE_KERNEL_EXPERT_DN": 1,
-                "EVOSERVE_BLOCK_M": block_m,
-                "EVOSERVE_STAGES": stages,
-                "EVOSERVE_MIN_CTAS": min_ctas,
-            },
-        )
-        signature = {
-            "h_codes_ptr": "*fp8e4nv",
-            "h_scales_ptr": "*u8",
-            "aligned_ptr": "*i32",
-            "w_ptr": "*u8",
-            "ws_raw_ptr": "*u8",
-            "out_ptr": "*bf16",
-            "tmap_ws_ptr": "*u8",
-            "width": "i64",
-            "depth": "i64",
-            "held": "i64",
-            "capacity": "i64",
-            "num_tiles": "i64",
-        }
-        shared = _smem_bytes(stages, block_m, 4096, extra_bars=7)
-        cuda.cubin(
-            request, unit, cuda.Kernel(kernel, 6, signature, shared=shared)
-        )
-        return
-
-    if kernel == "shared_up_swiglu_quant_sm100":
-        bm = request.field("bm")
-        stages = request.field("stages")
-        unit = cuda.Unit(
-            source=source,
-            standard="c++17",
-            definitions={
-                "EVOSERVE_KERNEL_SHARED_UP": 1,
-                "EVOSERVE_BM": bm,
-                "EVOSERVE_STAGES": stages,
-            },
-        )
-        signature = {
-            "a_ptr": "*fp8e4nv",
-            "a_sc_ptr": "*u8",
-            "w_ptr": "*fp8e4nv",
-            "w_sc_ptr": "*u8",
-            "h_codes_ptr": "*fp8e4nv",
-            "h_scales_ptr": "*u8",
-            "tmap_ws_ptr": "*u8",
-            "rows": "i64",
-            "inter": "i64",
-            "depth": "i64",
-            "limit": "fp32",
-        }
-        shared = _smem_shared_up(stages, bm, split_k=False)
-        cuda.cubin(
-            request, unit, cuda.Kernel(kernel, 6, signature, shared=shared)
-        )
-        return
-
-    if kernel == "shared_up_sk_sm100":
-        bm = request.field("bm")
-        stages = request.field("stages")
-        unit = cuda.Unit(
-            source=source,
-            standard="c++17",
-            definitions={
-                "EVOSERVE_KERNEL_SHARED_UP_SK": 1,
-                "EVOSERVE_BM": bm,
-                "EVOSERVE_STAGES": stages,
-            },
-        )
-        signature = {
-            "a_ptr": "*fp8e4nv",
-            "a_sc_ptr": "*u8",
-            "w_ptr": "*fp8e4nv",
-            "w_sc_ptr": "*u8",
-            "part_ptr": "*fp32",
-            "tmap_ws_ptr": "*u8",
-            "rows": "i64",
-            "inter": "i64",
-            "depth": "i64",
-            "splits": "i64",
-            "chunk_k": "i64",
-        }
-        shared = _smem_shared_up(stages, bm, split_k=True)
-        cuda.cubin(
-            request, unit, cuda.Kernel(kernel, 6, signature, shared=shared)
-        )
-        return
-
-    if kernel == "shared_swiglu_quant_reduce_sm100":
-        unit = cuda.Unit(
-            source=source,
-            standard="c++17",
-            definitions={"EVOSERVE_KERNEL_SHARED_SWIGLU_REDUCE": 1},
-        )
-        signature = {
-            "part_ptr": "*fp32",
-            "h_codes_ptr": "*fp8e4nv",
-            "h_scales_ptr": "*u8",
-            "rows": "i64",
-            "inter": "i64",
-            "limit": "fp32",
-            "splits": "i64",
-        }
-        cuda.cubin(request, unit, cuda.Kernel(kernel, 8, signature))
-        return
-
-    if kernel == "shared_down_combine_sm100":
-        bm = request.field("bm")
-        stages = request.field("stages")
+    if kernel == "expert_up_native":
         top = request.field("top")
         unit = cuda.Unit(
             source=source,
-            standard="c++17",
+            standard="c++20",
             definitions={
-                "EVOSERVE_KERNEL_SHARED_DOWN_COMBINE": 1,
-                "EVOSERVE_BM": bm,
-                "EVOSERVE_STAGES": stages,
+                "EVOSERVE_NATIVE_EXPERT_UP": 1,
                 "EVOSERVE_TOP": top,
             },
         )
-        signature = {
-            "a_ptr": "*fp8e4nv",
-            "a_sc_ptr": "*u8",
-            "w_ptr": "*fp8e4nv",
-            "w_sc_ptr": "*u8",
-            "prod_ptr": "*bf16",
-            "out_ptr": "*bf16",
-            "tmap_ws_ptr": "*u8",
-            "rows": "i64",
-            "width": "i64",
-            "depth": "i64",
-        }
-        shared = _smem_shared_dn(stages, bm)
-        cuda.cubin(
-            request, unit, cuda.Kernel(kernel, 6, signature, shared=shared)
+        cuda.native(request, [unit], libraries=["cuda"])
+        _write_native_metadata(
+            request,
+            {
+                "codes_ptr": "*u8",
+                "scales_ptr": "*u8",
+                "aligned_ptr": "*i32",
+                "routes_ptr": "*i32",
+                "w_ptr": "*u8",
+                "ws_raw_ptr": "*u8",
+                "h_codes_ptr": "*u8",
+                "h_scales_ptr": "*u8",
+                "scratch0_ptr": "*u8",
+                "scratch1_ptr": "*u8",
+                "inter": "i64",
+                "depth": "i64",
+                "limit_bits": "i64",
+                "held": "i64",
+                "capacity": "i64",
+                "num_tiles": "i64",
+                "block_m": "i64",
+                "split_k": "i64",
+                "grid_blocks": "i64",
+                "mode": "i64",
+            },
+        )
+        return
+
+    if kernel == "expert_dn_native":
+        unit = cuda.Unit(
+            source=source,
+            standard="c++20",
+            definitions={"EVOSERVE_NATIVE_EXPERT_DN": 1},
+        )
+        cuda.native(request, [unit], libraries=["cuda"])
+        _write_native_metadata(
+            request,
+            {
+                "h_codes_ptr": "*u8",
+                "h_scales_ptr": "*u8",
+                "aligned_ptr": "*i32",
+                "w_ptr": "*u8",
+                "ws_raw_ptr": "*u8",
+                "accum_ptr": "*fp32",
+                "out_ptr": "*bf16",
+                "width": "i64",
+                "depth": "i64",
+                "held": "i64",
+                "capacity": "i64",
+                "num_tiles": "i64",
+                "block_m": "i64",
+                "grid_blocks": "i64",
+                "top": "i64",
+                "tokens": "i64",
+                "mode": "i64",
+            },
+        )
+        return
+
+    if kernel == "shared_up_native":
+        unit = cuda.Unit(
+            source=source,
+            standard="c++20",
+            definitions={"EVOSERVE_NATIVE_SHARED_UP": 1},
+        )
+        cuda.native(request, [unit], libraries=["cuda"])
+        _write_native_metadata(
+            request,
+            {
+                "a_ptr": "*u8",
+                "a_sc_ptr": "*u8",
+                "w_ptr": "*u8",
+                "w_sc_ptr": "*u8",
+                "h_codes_ptr": "*u8",
+                "h_scales_ptr": "*u8",
+                "part_ptr": "*fp32",
+                "rows": "i64",
+                "inter": "i64",
+                "depth": "i64",
+                "limit_bits": "i64",
+                "splits": "i64",
+                "chunk_k": "i64",
+                "bm": "i64",
+                "grid_blocks": "i64",
+            },
+        )
+        return
+
+    if kernel == "shared_dn_native":
+        top = request.field("top")
+        unit = cuda.Unit(
+            source=source,
+            standard="c++20",
+            definitions={
+                "EVOSERVE_NATIVE_SHARED_DN": 1,
+                "EVOSERVE_TOP": top,
+            },
+        )
+        cuda.native(request, [unit], libraries=["cuda"])
+        _write_native_metadata(
+            request,
+            {
+                "a_ptr": "*u8",
+                "a_sc_ptr": "*u8",
+                "w_ptr": "*u8",
+                "w_sc_ptr": "*u8",
+                "prod_ptr": "*bf16",
+                "out_ptr": "*bf16",
+                "rows": "i64",
+                "width": "i64",
+                "depth": "i64",
+                "bm": "i64",
+                "grid_blocks": "i64",
+            },
         )
         return
 
