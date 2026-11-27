@@ -289,6 +289,20 @@ impl Pair {
         !self.outstanding.is_empty()
     }
 
+    /// Whether an `Evict` waits to be written, behind releases or in order, or for its response.
+    pub(super) fn evicting(&self) -> bool {
+        let evict = |request: &runtime::Request| matches!(request, runtime::Request::Evict { .. });
+        self.held.iter().any(evict)
+            || self
+                .behind_stamps
+                .iter()
+                .any(|(_, _, request)| evict(request))
+            || self
+                .outstanding
+                .values()
+                .any(|(_, request, _)| evict(request))
+    }
+
     /// Whether moves wait for a step to start them.
     pub(super) fn moving(&self) -> bool {
         !self.moves.is_empty()

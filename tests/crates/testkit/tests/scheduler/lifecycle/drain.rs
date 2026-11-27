@@ -928,3 +928,45 @@ fn an_import_waiting_for_room_lands_once_the_arena_grew() {
     );
     assert_eq!(harness.failure(), None);
 }
+
+/// A shrinking drain gives back the blocks the pool kept while a request that leaves held them:
+/// its give-back evicts the cached blocks the running request committed, which the pool keeps
+/// while the request's table holds them, and the request leaves at the deadline with a batch on
+/// the device, its release waiting for that batch. The kept blocks are evicted again once the
+/// release retired, and the drain is responded to only once the arena gave back everything
+/// (SD §3.8 "A drain to an epoch of another layout"; a sleep withdraws every segment after it).
+#[test]
+fn a_shrinking_drain_gives_back_the_blocks_kept_while_a_leaving_request_held_them() {
+    let mut harness = Deployment::tokens().build();
+    let kv = harness.region("kv-0");
+    let running = harness.submit(token(1, 40, 60));
+    harness.run_until(30, |harness| harness.tokens(running).len() >= 2);
+
+    // From here each batch stays on the device through the step after it: the request leaves at
+    // the deadline with a batch on the device, whose completion its release waits for.
+    harness.fake.hold();
+    harness.step_slow();
+    let replied = harness.drain_to(Instant::now(), true);
+    let mut responded = false;
+    for _ in 0..200 {
+        harness.step_slow();
+        if replied.try_recv().is_ok() {
+            responded = true;
+            break;
+        }
+    }
+    assert!(
+        responded,
+        "the drain was not responded to: {}",
+        harness.summary()
+    );
+    assert!(drained(harness.events(running).last()));
+    assert_eq!(
+        shrunk(&harness)
+            .into_iter()
+            .rfind(|(region, _)| *region == kv),
+        Some((kv, 0)),
+        "the arena gives back everything before the drain is responded to: {}",
+        harness.summary()
+    );
+}
