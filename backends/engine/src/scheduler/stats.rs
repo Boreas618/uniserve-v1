@@ -173,16 +173,18 @@ impl Scheduler {
         );
     }
 
-    /// Counts the admission of request `id` at `at`: its wait from arrival, and the prefix query
-    /// of its prompt (SD §4.4), `prompt_len - 1` tokens, whose hit is counted once the machine
-    /// mapped it (`Map::prefix`).
+    /// Counts the admission of request `id` at `at`: its wait from arrival, the prefix query of
+    /// its prompt (SD §4.4), `prompt_len - 1` tokens, whose hit is counted once the machine
+    /// mapped it (`Map::prefix`), and for a continuation the positions its record states its
+    /// previous lives reached (`CacheResume::num_computed_tokens`), what of them its hit does
+    /// not find being counted once the hit is known ([`Scheduler::count_recomputed`]).
     pub(super) fn count_admitted(&mut self, id: RequestId, at: Instant) {
         let Some(entry) = self.cache.get(&id) else {
             return;
         };
         let waited = micros(at.saturating_duration_since(entry.arrival));
         let query = entry.prompt.len().saturating_sub(1) as u64;
-        let resumed = entry.input.generated_token_ids.len() as u64;
+        let resumed = u64::from(recorded_position(entry));
 
         let stats = &mut self.stats;
         add(&mut stats.num_admitted_reqs, 1);
@@ -190,6 +192,17 @@ impl Scheduler {
         stats.max_queue_wait_us = stats.max_queue_wait_us.max(waited);
         add(&mut stats.resumed_tokens, resumed);
         add(&mut stats.prefix_cache_stats.base.queries, query);
+    }
+
+    /// Counts the positions of request `id`'s record (a continuation's previous lives reached
+    /// them) that its admission's hit did not find, which it computes again
+    /// (`recomputed_tokens`): called once, when the request is scheduled and its hit is known.
+    pub(super) fn count_recomputed(&mut self, id: RequestId) {
+        let Some(entry) = self.cache.get(&id) else {
+            return;
+        };
+        let recomputed = recorded_position(entry).saturating_sub(entry.cached);
+        add(&mut self.stats.recomputed_tokens, u64::from(recomputed));
     }
 
     /// Counts the `tokens` tokens the machine committed to request `id` in one step, as vLLM's
@@ -432,4 +445,16 @@ fn add(counter: &mut u64, value: u64) {
 /// A duration in whole microseconds, saturating.
 fn micros(duration: Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+}
+
+/// The positions request `entry`'s record states its previous lives reached
+/// (`CacheResume::num_computed_tokens`, which the daemon keeps from the request's events): 0 for
+/// a request in its first life.
+fn recorded_position(entry: &super::entry::Entry) -> u32 {
+    entry
+        .input
+        .cache
+        .resume
+        .as_ref()
+        .map_or(0, |resume| resume.num_computed_tokens)
 }

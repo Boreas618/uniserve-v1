@@ -1160,6 +1160,7 @@ impl Scheduler {
                 cached_tokens: entry.cached as usize,
             };
             self.send_event(id, event);
+            self.count_recomputed(id);
         }
         let Some(entry) = self.cache.get_mut(&id) else {
             return;

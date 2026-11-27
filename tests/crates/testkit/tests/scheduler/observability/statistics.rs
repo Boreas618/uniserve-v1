@@ -10,10 +10,14 @@
 //! other request, and its events are dropped.
 
 use engine::batch::Batch;
+use engine::scheduler::Message;
 use proto::report::SchedulerStats;
-use proto::request::{CachePolicy, FinishReason, GenerationRequest, RequestId, SamplingParams};
+use proto::request::{
+    CachePolicy, CacheResume, Event, FinishReason, GenerationRequest, MigrationCause, RequestId,
+    SamplingParams,
+};
 
-use crate::harness::{Deployment, sharing, token};
+use crate::harness::{Deployment, row_positions, sharing, token};
 
 /// The calls a report counts in `domain` as launched and as completed.
 fn domain(report: &SchedulerStats, domain: &str) -> (u64, u64) {
@@ -305,4 +309,96 @@ fn a_request_of_a_warm_up_request_s_id_waits_for_its_end() {
     assert_eq!(functions[..3], ["prefill", "decode", "prefill"]);
     assert_eq!(harness.tokens(client).len(), 3, "the request's own tokens");
     assert!(harness.finished_with(client, FinishReason::MaxTokens));
+}
+
+/// A continuation's record states how far its previous life computed
+/// (`CacheResume::num_computed_tokens`): the reports count those positions as resumed, and the
+/// part of them its admission's hit did not find, which it computes again, as recomputed. Its
+/// previous life's blocks flushed from the device, the continuation finds none and computes them
+/// all again; a continuation that finds its prefix cached computes again only what lies past its
+/// hit (`evoserve_request_resumed_tokens_total`, `evoserve_request_recomputed_tokens_total`).
+#[test]
+fn a_continuation_counts_the_positions_it_resumed_and_those_it_computes_again() {
+    for flushed in [true, false] {
+        let mut harness = Deployment::tokens().build();
+        let id = harness.submit(token(1, 6, 20));
+        harness.run_until(100, |harness| harness.tokens(id).len() >= 9);
+        let (reply, paused) = crossbeam_channel::bounded(1);
+        harness.apply(Message::Pause(reply));
+        harness.run_until(10, |_| paused.try_recv().is_ok());
+        let (reply, drained) = crossbeam_channel::bounded(1);
+        harness.apply(Message::Drain(
+            MigrationCause::Drain,
+            Some(std::time::Instant::now()),
+            false,
+            false,
+            reply,
+        ));
+        harness.run_until(50, |_| drained.try_recv().is_ok());
+        harness.apply(Message::Resume);
+        assert!(matches!(
+            harness.terminal(id),
+            Some(Event::Migratable { .. })
+        ));
+        harness.run(5);
+        if flushed {
+            let (reply, flushed) = crossbeam_channel::bounded(1);
+            harness.apply(Message::Flush(reply));
+            harness.run_until(10, |_| flushed.try_recv().is_ok());
+            harness.settle(20);
+        }
+        harness.next_report();
+        let before = harness.reports().len();
+
+        // The positions the previous life's calls wrote, which its record states.
+        let written = harness
+            .batches_of(id)
+            .iter()
+            .flat_map(|batch| row_positions(batch, id))
+            .max()
+            .unwrap();
+        let recorded = u32::try_from(written + 1).unwrap();
+        let lives = harness.events(id).len();
+        let mut resumed = token(1, 6, 20);
+        resumed.generated_token_ids = harness.tokens(id);
+        if let Some(resume) = &mut resumed.cache.resume {
+            resume.num_computed_tokens = recorded;
+        } else {
+            resumed.cache.resume = Some(CacheResume {
+                epoch: 1,
+                request_id: 1,
+                num_computed_tokens: recorded,
+            });
+        }
+        harness.submit(resumed);
+        harness.run_until(300, |harness| {
+            matches!(harness.events(id).last(), Some(Event::Finished { .. }))
+        });
+        let Some(Event::Scheduled { cached_tokens, .. }) = harness.events(id).get(lives).cloned()
+        else {
+            panic!("{:?}", harness.events(id));
+        };
+        if flushed {
+            assert_eq!(cached_tokens, 0);
+        } else {
+            assert!(cached_tokens > 0);
+        }
+
+        harness.next_report();
+        let reports = harness.reports();
+        let counted = reports[before..]
+            .iter()
+            .fold((0, 0), |(resumed, recomputed), report| {
+                (
+                    resumed + report.resumed_tokens,
+                    recomputed + report.recomputed_tokens,
+                )
+            });
+        let recorded = u64::from(recorded);
+        assert_eq!(
+            counted,
+            (recorded, recorded.saturating_sub(cached_tokens as u64)),
+            "flushed: {flushed}"
+        );
+    }
 }
