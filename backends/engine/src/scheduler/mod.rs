@@ -1033,8 +1033,9 @@ impl Scheduler {
     /// One step after the messages, which waits for nothing:
     ///
     /// 1. every completion the buffer pool wrote is applied as it is read;
-    /// 2. unless paused, the waiting requests reach the machine while their groups have slots,
-    ///    and the machine lends the step's decision to the schedule;
+    /// 2. unless paused, the waiting requests reach the machine while their groups have slots
+    ///    (those that contend for the slots as the schedule's answer names them), and the machine
+    ///    lends the step's decision to the schedule;
     /// 3. the step's requests are written into the submission queue as far as there is room;
     /// 4. `Pause` and a drain are responded to once due, and the statistics leave once a report
     ///    period passed.
