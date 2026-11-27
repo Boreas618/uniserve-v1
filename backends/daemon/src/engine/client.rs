@@ -3296,12 +3296,18 @@ mod tests {
             }
         }
 
+        // The engine states that the request arrived and begins its fetches only once the caller
+        // left, so the caller leaves before the handler responds whatever the threads' timing.
+        let (arrived, request_arrived) = tokio::sync::oneshot::channel();
+        let (caller_left, left) = std::sync::mpsc::channel::<()>();
         // The engine fetches every row of a cursor over `a_total`, then of one over every
         // metric, and responds to the request.
         let answering = std::thread::spawn(move || {
             let wire::engine_command::Kind::HandleBytes(handle) = command(&mut engine) else {
                 panic!("the engine receives the request first");
             };
+            arrived.send(()).unwrap();
+            left.recv().unwrap();
             let mut asked = handle.id;
             let named = read(&mut engine, &mut asked, 0, "stats", &["a_total"]);
             let every = read(&mut engine, &mut asked, 1, "stats", &[]);
@@ -3333,11 +3339,15 @@ mod tests {
             store: Some(store),
             media: None,
         });
-        let left = tokio::time::timeout(std::time::Duration::from_millis(1), request).await;
-        assert!(
-            left.is_err(),
-            "the caller left before the handler responded"
-        );
+        // The request's future, dropped here, is the caller that leaves.
+        tokio::select! {
+            biased;
+            arrived = request_arrived => arrived.unwrap(),
+            responded = request => {
+                panic!("the handler responded before the caller left: {responded:?}")
+            }
+        }
+        caller_left.send(()).unwrap();
 
         let (named, every, logs) = tokio::time::timeout(
             std::time::Duration::from_secs(10),
