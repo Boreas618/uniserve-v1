@@ -924,10 +924,19 @@ impl H3Processor {
         const PROMPT: &str = "A profile request of the deployment's largest extents.";
 
         let seconds = self.max_seconds;
-        let frames = (seconds * f64::from(FPS)).ceil() as u64;
+        // A reference is kept up to the generated clip, whose longest is the longest length
+        // aligned up to the frame rule (124 frames at 5 seconds): the longest video and audio
+        // a request can bring last as long as it.
+        let frames = u64::from(
+            frame_count(seconds, seconds)
+                .unwrap_or_else(|_| (seconds * f64::from(FPS)).ceil() as u32),
+        );
+        // At 48 kHz, the commonest rate of a container's audio, the track's resampling to the
+        // model's rate rounds up, as a real track's does (165334 samples of a 124-frame clip):
+        // a track at the model's own rate keeps one sample fewer.
         let track = AudioMetadata {
-            sample_rate: AUDIO_SAMPLE_RATE,
-            samples: (seconds * f64::from(AUDIO_SAMPLE_RATE)).ceil() as u64,
+            sample_rate: 48_000,
+            samples: (frames * 48_000).div_ceil(u64::from(FPS)),
         };
         let limits = self.denoiser.references;
         let mut inputs = Vec::new();
@@ -1014,8 +1023,9 @@ impl H3Processor {
                     let soundtrack = match video_frames == frames {
                         true => track,
                         false => AudioMetadata {
-                            sample_rate: AUDIO_SAMPLE_RATE,
-                            samples: video_frames * u64::from(AUDIO_SAMPLE_RATE) / u64::from(FPS),
+                            sample_rate: track.sample_rate,
+                            samples: (video_frames * u64::from(track.sample_rate))
+                                .div_ceil(u64::from(FPS)),
                         },
                     };
                     MediaMetadata::Video(VideoMetadata {
@@ -1128,6 +1138,75 @@ impl H3Processor {
                 if let Some(input) = admitted {
                     inputs.push(input);
                     variants.push(references);
+                }
+
+                // Each kind's largest admitted single condition alone, whatever references a
+                // request brings beside it, so the profile measures the largest condition a
+                // request's condition calls compute: a video with its soundtrack, an image, and
+                // an audio track beside the smallest image (a `ref2va` request needs a visual
+                // reference). A condition the capacities refuse at its largest facts is taken at
+                // the largest extent they hold: a video's frames, an image's short edge.
+                let smallest_image = reference_of(ReferenceKind::Image, None, image_of(1));
+                // The references beside it, its kind, its largest extent and its facts at an
+                // extent.
+                type Single<'a> = (
+                    &'a [(Reference, MediaMetadata)],
+                    ReferenceKind,
+                    u64,
+                    &'a dyn Fn(u64) -> MediaMetadata,
+                );
+                let singles: [Single<'_>; 3] = [
+                    (&[], ReferenceKind::Video, frames, &video_of),
+                    (
+                        &[],
+                        ReferenceKind::Image,
+                        u64::from(limits.image_short_edge / RESOLUTION_RULE.multiple),
+                        &image_of,
+                    ),
+                    (
+                        std::slice::from_ref(&smallest_image),
+                        ReferenceKind::Audio,
+                        track.samples,
+                        &|samples| {
+                            MediaMetadata::Audio(AudioMetadata {
+                                sample_rate: track.sample_rate,
+                                samples,
+                            })
+                        },
+                    ),
+                ];
+                for (beside, kind, largest, facts_at) in singles {
+                    let limit = match kind {
+                        ReferenceKind::Video => limits.videos,
+                        ReferenceKind::Image => limits.images,
+                        ReferenceKind::Audio => limits.audios,
+                    };
+                    if limit == 0 || beside.len() >= limits.total as usize {
+                        continue;
+                    }
+                    let alone = |extent: u64| {
+                        let mut references = beside.to_vec();
+                        references.push(reference_of(kind, None, facts_at(extent)));
+                        lowered(&references, longest).map(|input| (references, input))
+                    };
+                    let mut taken = alone(largest);
+                    if taken.is_none() {
+                        let (mut held, mut refused) = (0, largest);
+                        while held + 1 < refused {
+                            let tried = (held + refused) / 2;
+                            match alone(tried) {
+                                Some(found) => {
+                                    taken = Some(found);
+                                    held = tried;
+                                }
+                                None => refused = tried,
+                            }
+                        }
+                    }
+                    if let Some((references, input)) = taken {
+                        inputs.push(input);
+                        variants.push(references);
+                    }
                 }
             }
 
@@ -1811,7 +1890,8 @@ mod tests {
     /// The profile's requests: one of each served task at each served size, each of the
     /// longest length, then the same requests at every shorter length a request may ask for,
     /// down to the shortest; the `ref2va` one holds references of every kind, its video's
-    /// soundtrack among its conditions.
+    /// soundtrack among its conditions, and three more `ref2va` requests each carry one kind's
+    /// largest condition alone.
     #[test]
     fn the_dummy_inputs_are_each_tasks_request_at_every_admitted_length() {
         let mut processor = processor(&VideoTask::ALL, 5.0).unwrap();
@@ -1834,9 +1914,9 @@ mod tests {
             .chain((shortest..longest).step_by(FRAMES.clip_frames as usize))
             .collect();
         assert!(lengths.len() > 1, "a 5-second deployment admits a shorter length");
-        assert_eq!(inputs.len(), 3 * lengths.len() * served.sizes.len());
-        for (size, inputs) in served.sizes.iter().zip(inputs.chunks(3 * lengths.len())) {
-            for (frames, tasks) in lengths.iter().zip(inputs.chunks(3)) {
+        assert_eq!(inputs.len(), 6 * lengths.len() * served.sizes.len());
+        for (size, inputs) in served.sizes.iter().zip(inputs.chunks(6 * lengths.len())) {
+            for (frames, tasks) in lengths.iter().zip(inputs.chunks(6)) {
                 assert!(tasks.iter().all(|input| input.num_frames == *frames
                     && (input.size.width, input.size.height) == *size));
                 let conditions: Vec<usize> =
@@ -1861,6 +1941,53 @@ mod tests {
             referenced
                 .iter()
                 .any(|condition| matches!(condition.media, ConditionMedia::Image(_)))
+        );
+    }
+
+    /// The profile measures the largest condition of each kind a request can bring: its
+    /// records hold a video as long as the longest generated clip with its soundtrack, an image
+    /// at the reference edge, and an audio track as long as that clip, each alone (the audio
+    /// beside the smallest image a `ref2va` request needs).
+    #[test]
+    fn the_profile_records_each_kinds_largest_single_condition() {
+        let mut processor = processor(&[VideoTask::ReferenceToVideoAudio], 5.0).unwrap();
+        processor.denoiser.references = REFERENCE_LIMITS;
+        let served = Served {
+            sizes: vec![(1344, 768)],
+            max_seconds: Some(5.0),
+            text_capacities: vec![1 << 20],
+            max_condition_rows: Some(1 << 22),
+            blocks: placed(),
+            ..Served::default()
+        };
+        let deployed = processor.deployed(&served).unwrap();
+        let records = deployed.dummy_records(&CharacterTokenizer, &served);
+
+        // The longest clip at 5 seconds is 124 frames, 5.1667 s of audio at the model's rate.
+        let frames = frame_count(5.0, 5.0).unwrap();
+        let samples = (u64::from(frames) * u64::from(AUDIO_SAMPLE_RATE)).div_ceil(u64::from(FPS));
+        let alone = |condition: &dyn Fn(&RecordCondition) -> bool| {
+            records.iter().any(|record| match &record.conditions[..] {
+                [only] => condition(only),
+                [image, audio] => image.frames == 1 && condition(audio),
+                _ => false,
+            })
+        };
+        assert!(
+            alone(&|condition| condition.frames == frames && condition.audio_samples > 0),
+            "no record of a {frames}-frame video with its soundtrack alone"
+        );
+        assert!(
+            alone(&|condition| condition.frames == 1
+                && condition.width.min(condition.height) == REFERENCE_LIMITS.image_short_edge),
+            "no record of a {}-pixel image alone",
+            REFERENCE_LIMITS.image_short_edge
+        );
+        assert!(
+            alone(
+                &|condition| condition.frames == 0 && u64::from(condition.audio_samples) == samples
+            ),
+            "no record of {samples} samples of audio beside the smallest image"
         );
     }
 
