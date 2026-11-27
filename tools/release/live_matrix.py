@@ -726,42 +726,174 @@ def compare(expected: list, actual: list) -> str | None:
     return None
 
 
+#: The background loop: its streams, each request's output tokens, and how
+#: long it runs before the change is applied (its steady state).
+BACKGROUND_STREAMS = 4
+BACKGROUND_TOKENS = 128
+STEADY_S = 10.0
+
+#: The window around a switch whose new requests' TTFT is read, in seconds.
+SWITCH_WINDOW_S = 5.0
+
+
 class Background:
-    """Short greedy requests asked one after another on a thread until it is
-    stopped: whether the deployment answers throughout a change.
+    """Streamed greedy requests on :data:`BACKGROUND_STREAMS` threads, one
+    after another on each, until stopped: whether the deployment answers
+    throughout a change, and how long its clients stall at the switch.
+
+    Each request records its start and the wall-clock arrival of every
+    content chunk, so the gaps a client sees can be set beside the switch
+    instants the update's ``log`` events state (the daemon's clock, the same
+    host's).
     """  # noqa: D205
 
     def __init__(self, base_url: str) -> None:
         self.base_url = base_url
-        self.ok = 0
         self.failed = 0
         self.first_error: str | None = None
+        self.requests: list[dict] = []
+        self.started = time.time()
+        self._lock = threading.Lock()
         self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
+        self._threads = [
+            threading.Thread(target=self._run, args=(index,), daemon=True)
+            for index in range(BACKGROUND_STREAMS)
+        ]
+        for thread in self._threads:
+            thread.start()
 
-    def _run(self) -> None:
-        request = chat.body(
-            SERVED, PROMPTS[1], 16, **chat.GREEDY, **chat.NO_THINKING
+    def _run(self, index: int) -> None:
+        request = chat.stream_options(
+            chat.body(
+                SERVED,
+                PROMPTS[index % len(PROMPTS)],
+                BACKGROUND_TOKENS,
+                ignore_eos=True,
+                **chat.GREEDY,
+                **chat.NO_THINKING,
+            )
         )
         while not self._stop.is_set():
+            began = time.time()
+            arrivals: list[float] = []
             try:
-                chat.complete(self.base_url, request, timeout_s=600)
-                self.ok += 1
-            except (httpx.HTTPError, AssertionError) as error:
-                self.failed += 1
-                if self.first_error is None:
-                    self.first_error = f"{type(error).__name__}: {error}"[:500]
+                with httpx.stream(
+                    "POST",
+                    f"{self.base_url}/v1/chat/completions",
+                    json=request,
+                    timeout=600,
+                ) as response:
+                    if response.status_code != 200:
+                        raise RuntimeError(
+                            f"status {response.status_code}: "
+                            f"{response.read()[:300]!r}"
+                        )
+                    for line in response.iter_lines():
+                        if not line.startswith("data: ") or line.endswith(
+                            "[DONE]"
+                        ):
+                            continue
+                        chunk = json.loads(line.removeprefix("data: "))
+                        for choice in chunk.get("choices", ()):
+                            if (choice.get("delta") or {}).get("content"):
+                                arrivals.append(time.time())
+                with self._lock:
+                    self.requests.append(
+                        {
+                            "start": began,
+                            "end": time.time(),
+                            "arrivals": arrivals,
+                        }
+                    )
+            except (httpx.HTTPError, RuntimeError, ValueError) as error:
+                with self._lock:
+                    self.failed += 1
+                    if self.first_error is None:
+                        self.first_error = f"{type(error).__name__}: {error}"[
+                            :500
+                        ]
                 time.sleep(1)
 
     def stop(self) -> dict:
+        """End the loop once every request in flight ended; its counts."""
         self._stop.set()
-        self._thread.join()
+        for thread in self._threads:
+            thread.join()
         return {
-            "ok": self.ok,
+            "ok": len(self.requests),
             "failed": self.failed,
             "first_error": self.first_error,
         }
+
+    def stalls(
+        self, applied_at: float, instants: list[tuple[float, float]]
+    ) -> dict:
+        """The client-side stalls: the steady state's inter-chunk gaps and
+        TTFT (requests that ended before the change was applied at
+        `applied_at`), and for each switch (a span of the daemon's clock from
+        the update's switching phase to its next phase) the gap each request in
+        flight across it saw at that instant, the p99 and largest gap of
+        those requests, and the TTFT of the requests that began within
+        :data:`SWITCH_WINDOW_S` of it. Times in milliseconds.
+        """  # noqa: D205
+
+        def gaps(request: dict) -> list[tuple[float, float]]:
+            moments = [request["start"], *request["arrivals"]]
+            return list(zip(moments, moments[1:]))
+
+        def ms(value: float | None) -> float | None:
+            return None if value is None else value * 1e3
+
+        steady = [r for r in self.requests if r["end"] < applied_at]
+        steady_gaps = [b - a for r in steady for a, b in gaps(r)[1:]]
+        steady_ttft = [
+            r["arrivals"][0] - r["start"] for r in steady if r["arrivals"]
+        ]
+        result: dict[str, Any] = {
+            "steady": {
+                "requests": len(steady),
+                "itl_p99_ms": ms(percentile(steady_gaps, 0.99)),
+                "itl_max_ms": ms(max(steady_gaps, default=None)),
+                "ttft_p50_ms": ms(percentile(steady_ttft, 0.5)),
+                "ttft_p99_ms": ms(percentile(steady_ttft, 0.99)),
+            },
+            "switches": [],
+        }
+        for began, ended in instants:
+            across = [
+                r
+                for r in self.requests
+                if r["start"] < ended and began < r["end"]
+            ]
+            # The gaps that overlap the switch: the stall a client saw there.
+            at = [
+                b - a
+                for r in across
+                for a, b in gaps(r)
+                if a <= ended and began <= b
+            ]
+            spans = [b - a for r in across for a, b in gaps(r)[1:]]
+            near = [
+                r["arrivals"][0] - r["start"]
+                for r in self.requests
+                if r["arrivals"]
+                and began - SWITCH_WINDOW_S
+                <= r["start"]
+                <= ended + SWITCH_WINDOW_S
+            ]
+            result["switches"].append(
+                {
+                    "switch": [began, ended],
+                    "switch_s": ended - began,
+                    "requests_across": len(across),
+                    "stall_at_switch_max_ms": ms(max(at, default=None)),
+                    "itl_p99_ms": ms(percentile(spans, 0.99)),
+                    "itl_max_ms": ms(max(spans, default=None)),
+                    "ttft_near_max_ms": ms(max(near, default=None)),
+                    "ttft_near_p99_ms": ms(percentile(near, 0.99)),
+                }
+            )
+        return result
 
 
 def percentile(values: list[float], fraction: float) -> float | None:
@@ -1287,6 +1419,9 @@ def run(arguments: argparse.Namespace) -> int:
                 )
                 log_offset = (out / "leader.log").stat().st_size
                 background = Background(server.base_url)
+                # The loop's steady state before the change.
+                time.sleep(STEADY_S)
+                applied_at = time.time()
                 applied = apply(server, cell.rollback)
                 rec = applied["record"] or {}
                 # The update ends after an interrupted command does: the
@@ -1308,6 +1443,23 @@ def run(arguments: argparse.Namespace) -> int:
                         (stored / str(revision) / "revision.toml").read_text()
                     ) | {"revision": revision}
                 entry["serving_during_switch"] = background.stop()
+                # The spans a client may stall over: each switch (an epoch's
+                # or a generation's, a rollback's switch back), from its
+                # switching phase to its next phase, else the commit of a
+                # change that takes effect at a step boundary.
+                phases = (
+                    update_phases(server, int(revision)) if revision else []
+                )
+                instants = [
+                    (phase["time_s"], following["time_s"])
+                    for phase, following in zip(phases, phases[1:])
+                    if phase.get("phase") == "switching"
+                ] or [
+                    (phase["time_s"], phase["time_s"])
+                    for phase in phases
+                    if phase.get("phase") == "committed"
+                ]
+                entry["client_stalls"] = background.stalls(applied_at, instants)
                 entry["switch"] = {
                     "kind": "rollback" if cell.rollback else "apply",
                     "code": applied["code"],
@@ -1317,9 +1469,7 @@ def run(arguments: argparse.Namespace) -> int:
                     "reason": rec.get("reason"),
                     "seconds": rec.get("seconds"),
                     "revision": rec.get("revision"),
-                    "phases": update_phases(server, int(revision))
-                    if revision
-                    else [],
+                    "phases": phases,
                     "ended": ended,
                     "interrupted_at": applied["interrupted_at"],
                     "breakdown": breakdown(out / "leader.log", log_offset),
@@ -1418,6 +1568,7 @@ COLUMNS = (
     "Switch s (command / record)",
     "switch_ms",
     "Served during switch",
+    "Client stall at switch ms (steady ITL p99 / max)",
     "vs previous",
     "vs first",
     "out tok/s",
@@ -1447,6 +1598,27 @@ def kind(switch: dict) -> str:
             f"{ended['time_s'] - interrupted:.1f} s after the interrupt)"
         )
     return switch.get("kind", "")
+
+
+def stall(stalls: dict | None) -> str:
+    """The longest client stall over each switch beside the steady state's
+    inter-chunk gaps, in milliseconds.
+    """  # noqa: D205
+    if not stalls:
+        return ""
+
+    def number(value: float | None) -> str:
+        return "–" if value is None else f"{value:.0f}"
+
+    steady = stalls["steady"]
+    switches = ", ".join(
+        number(switch["stall_at_switch_max_ms"])
+        for switch in stalls["switches"]
+    )
+    return (
+        f"{switches or '–'} ({number(steady['itl_p99_ms'])} / "
+        f"{number(steady['itl_max_ms'])})"
+    )
 
 
 def row(run_name: str, entry: dict) -> list[str]:
@@ -1484,6 +1656,7 @@ def row(run_name: str, entry: dict) -> list[str]:
         f"{switch['wall_s']:.1f} / {recorded}" if "wall_s" in switch else "",
         str(switch_ms),
         f"{during['ok']} ok / {during['failed']} failed" if during else "",
+        stall(entry.get("client_stalls")),
         verdict(correctness.get("previous")),
         verdict(correctness.get("reference")),
         f"{throughput['median']:.0f} "
