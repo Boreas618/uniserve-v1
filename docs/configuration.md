@@ -200,7 +200,7 @@ The tree's controller packages, each a library crate under `packages/controllers
 | Package | Reads | Returns |
 | --- | --- | --- |
 | `chunk` | `evoserve_tpot_seconds` and `evoserve_ttft_seconds` p99 over 10 s, every 10 s | `chunked_prefill_size`: halved while TPOT is over `tpot`, down to `low`; doubled while TTFT is over `ttft` and TPOT is not, up to `high` and the step's token budget |
-| `layout` | `evoserve_scheduler_running_requests` median over `window`, `evoserve_generation_tokens_total` rate over a minute, every minute | `tensor_parallel_size` and `data_parallel_size` of the listed layout whose average throughput at the running requests' range (`running` bounds it) exceeds the serving one's by more than `margin` once both averaged `samples` values; options of no listed layout stay the operator's |
+| `layout` | `evoserve_scheduler_running_requests` median over `window`, `generation_tokens_total` rate over a minute (the tokens the schedulers committed in that minute, [built-in probes](profiling.md#built-in-probes)), every minute | `tensor_parallel_size` and `data_parallel_size` of the listed layout whose average throughput at the running requests' range (`running` bounds it) exceeds the serving one's by more than `margin` once both averaged `samples` values; options of no listed layout stay the operator's |
 | `trial` (built in) | The trial's series the base publishes (`evoserve::controller::TRIAL_*`), the metrics its `metrics` bounds, every second | The kept side's options, which abandons or rolls back the update, when a threshold of its `Thresholds` is passed; and its `target_lost`, what a lost target makes of an epoch update ([The trial controller](#the-trial-controller)) |
 
 #### The trial controller

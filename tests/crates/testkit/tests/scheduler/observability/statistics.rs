@@ -113,6 +113,47 @@ fn each_report_counts_its_second_and_states_the_gauges_as_they_are() {
     assert_eq!(last.step_counter, batches.len() as u64);
 }
 
+/// The value the reports' counter samples named `name` add up to: what the daemon's counter of
+/// that name reads of this scheduler.
+fn counted(reports: &[&SchedulerStats], name: &str) -> f64 {
+    reports
+        .iter()
+        .flat_map(|report| &report.samples)
+        .filter(|sample| sample.name == name && sample.kind == 0)
+        .map(|sample| sample.value)
+        .sum()
+}
+
+/// vLLM's token counters advance with the steps that commit tokens, not at a request's end: while
+/// a request still runs, the reports have counted its prompt once and every token it was sent,
+/// and each later report adds the tokens its second committed.
+#[test]
+fn the_token_counters_advance_while_a_request_runs() {
+    let mut harness = Deployment::tokens().build();
+    let id = harness.submit(token(1, 13, 400));
+    harness.run_until(30, |harness| harness.tokens(id).len() >= 3);
+    harness.next_report();
+
+    let running = harness.tokens(id).len() as f64;
+    assert!(harness.terminal(id).is_none(), "the request still runs");
+    let reports = harness.reports();
+    assert_eq!(counted(&reports, "prompt_tokens_total"), 13.0);
+    assert_eq!(counted(&reports, "generation_tokens_total"), running);
+
+    harness.next_report();
+    assert!(harness.terminal(id).is_none(), "the request still runs");
+    let reports = harness.reports();
+    assert_eq!(counted(&reports, "prompt_tokens_total"), 13.0, "once");
+    assert_eq!(
+        counted(&reports, "generation_tokens_total"),
+        harness.tokens(id).len() as f64
+    );
+    assert!(
+        harness.tokens(id).len() as f64 > running,
+        "the next second's decodes"
+    );
+}
+
 /// A scheduler whose session the buffer pool opened beside another replica's states the pages of
 /// its own arenas in its reports (SD §7.5), as the same deployment opened alone does: their
 /// capacity, none in use while idle, and a running request's blocks in use. The leader reads a

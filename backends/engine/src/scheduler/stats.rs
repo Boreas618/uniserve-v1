@@ -10,8 +10,8 @@
 //! submitted, the longest queue wait, each domain's credits in flight and their peak); the gauges
 //! (requests running and waiting, the cache's usage) and the lifetime counts other parts of the
 //! scheduler keep (its steps, its schedule's calls) are read as the report leaves, and so are the
-//! interval's costs of the ledger's operations and of the boundary's decisions (`cost`), as
-//! counter samples.
+//! interval's costs of the ledger's operations and of the boundary's decisions (`cost`), and the
+//! tokens its steps committed under vLLM's token counters ([`Committed`]), as counter samples.
 //!
 //! A call is counted in the domain of its batch's phase: `prefill` for context ingestion
 //! (prefills, refills, encodes), `decode` for decodes and verifications, `flow` for media work and
@@ -192,6 +192,28 @@ impl Scheduler {
         add(&mut stats.prefix_cache_stats.base.queries, query);
     }
 
+    /// Counts the `tokens` tokens the machine committed to request `id` in one step, as vLLM's
+    /// iteration counters count a step's outputs ([`Committed`]): every committed token is a
+    /// generated one, the end-of-sequence token that ends a record included (the usage counts
+    /// it too), and the step that commits a request's first token in any of its lives counts its
+    /// prompt. A warm-up request is the engine's own and counts nothing.
+    pub(super) fn count_committed(&mut self, id: RequestId, tokens: usize) {
+        let Some(entry) = self.cache.get(&id) else {
+            return;
+        };
+        if entry.warm_up {
+            return;
+        }
+
+        // A continuation (a resumed or handed-off request) carries what its earlier lives
+        // generated, and the life that committed the first of them counted the prompt.
+        let first = entry.generated.is_empty() && entry.input.generated_token_ids.is_empty();
+        if first {
+            add(&mut self.committed.prompt, entry.prompt.len() as u64);
+        }
+        add(&mut self.committed.generation, tokens as u64);
+    }
+
     /// Counts a handoff's import the buffer pool answered: `Some(blocks)` for one that filled
     /// `blocks` blocks and that the request continues from, `None` for one that failed or that
     /// the request cannot continue from, which computes its prompt again.
@@ -279,6 +301,9 @@ impl Scheduler {
         // What the ledger's operations and the boundary's decisions cost in the interval, as
         // counter samples of this scheduler's; the process's routing decisions leave with the
         // first scheduler's report after them (`cost`).
+        report
+            .samples
+            .extend(std::mem::take(&mut self.committed).samples());
         report.samples.extend(self.ledger.samples());
         report.samples.extend(self.schedule.boundary().samples());
         report.samples.extend(super::cost::ROUTES.samples());
@@ -341,6 +366,41 @@ impl Scheduler {
             pages.used += held.div_ceil(part);
         }
         pages
+    }
+}
+
+/// The tokens a scheduler committed in a report's interval, which leave as counter samples under
+/// vLLM's names (`vllm/v1/metrics/loggers.py`, `vllm:prompt_tokens` and `vllm:generation_tokens`,
+/// without the `vllm:` prefix and with Prometheus' `_total`): vLLM counts both per engine
+/// iteration from the outputs it returns, so the counters advance while a request runs and a
+/// rate over any window reads the tokens produced within it.
+///
+/// - `generation_tokens_total`: the tokens committed to requests, each step's as it commits them
+///   (vLLM's `len(new_token_ids)` of each output);
+/// - `prompt_tokens_total`: a request's whole prompt, cached tokens and image rows included, in
+///   the step that commits its first token (vLLM's `PromptTokenStats.total`, counted with the
+///   output that ends a request's prefill).
+#[derive(Debug, Default)]
+pub(super) struct Committed {
+    prompt: u64,
+    generation: u64,
+}
+
+impl Committed {
+    /// The interval's counts as counter samples; the daemon labels them with the scheduler's
+    /// replica and scheduler.
+    fn samples(self) -> Vec<proto::report::Sample> {
+        let counter = |name: &str, value: u64| proto::report::Sample {
+            kind: 0,
+            name: name.to_owned(),
+            labels: Default::default(),
+            value: value as f64,
+        };
+
+        vec![
+            counter("prompt_tokens_total", self.prompt),
+            counter("generation_tokens_total", self.generation),
+        ]
     }
 }
 

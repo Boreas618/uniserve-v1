@@ -80,12 +80,13 @@ The request and step probes are built-in packages, always attached to interface 
 | | | `request_queue_time_seconds` | histogram | The admission since the arrival |
 | | | `request_inference_time_seconds` | histogram | The end since the admission |
 | | | `request_prompt_tokens`, `request_generation_tokens` | histogram | The prompt's and the generated tokens |
-| | | `prompt_tokens_total`, `generation_tokens_total` | counter | The same, summed |
 | | | `request_success_total` | counter | One per request that ended |
 | `step-probes`, `queue_length` | `Schedule::pick` | `num_requests_running`, `num_requests_waiting` | gauge | The queue each step decided over |
 | `step-probes`, `steps` | `Runner::run` | `iteration_tokens_total` | histogram | The tokens of each batch |
 
 A request the client abandons, or one that fails, writes no end; `evoserve_requests_total{finish_reason}` counts every request's finish reason.
+
+vLLM's token counters advance with every engine iteration, not at a request's end, so the base's schedulers count them as they commit tokens, under the same names, and report them with their statistics each second, labelled by `replica` and `scheduler`: `generation_tokens_total` advances by the tokens each step commits to requests (the end-of-sequence token that ends a request included, as its usage counts it), and `prompt_tokens_total` by a request's whole prompt (cached tokens and image rows included) in the step that commits its first token. A rate of either over a window is the tokens generated or prefilled within it, a running request's included, whether or not its client streams; a continuation's prompt is counted once, by the life that committed its first token, and a warm-up request is not counted. The `requests` probe's histograms state the same counts per request at its end.
 
 ### The reference probes
 
