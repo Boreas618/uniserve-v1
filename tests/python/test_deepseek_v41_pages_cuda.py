@@ -617,14 +617,14 @@ def test_draft_attention_reads_context_keys_through_the_page_stride(
     assert same_bits(contiguous[1], strided[1])
 
 
-@pytest.mark.parametrize("parts", [1, 2])
+@pytest.mark.parametrize(("topk", "parts"), [(512, 1), (512, 2), (0, 1)])
 def test_grouped_attention_reads_keys_and_entries_through_the_page_stride(
-    program, parts: int
+    program, topk: int, parts: int
 ) -> None:
     # The verification kernel of four tokens a group: eight requests of four
-    # tokens each, every request's window and selections read through its own
-    # row of pages.
-    heads, ratio, dim, topk = 16, 4, 512, 512
+    # tokens each, every request's window and selections (or its window alone)
+    # read through its own row of pages.
+    heads, ratio, dim = 16, 4, 512
     kernel = program(
         "attend_sm100_build",
         kernel="attend_g4_k64_cuda",
@@ -638,6 +638,13 @@ def test_grouped_attention_reads_keys_and_entries_through_the_page_stride(
         FUSE_QUANT=False,
     )
     planes = Planes.build(count=2, pages=8, seed=91 + parts)
+    # Unit UE8M0 scales (127) on every window key (bytes 512..528 of a row):
+    # random scale bytes decode most window keys to zero in FP16, and a
+    # window-only layer would then attend to nothing.
+    for p, plane in enumerate(planes.contiguous):
+        plane.view(torch.uint8).reshape(8, PAGE, 2 * WIDTH)[:, :, 512:528] = 127
+        for j, index in enumerate(planes.indices):
+            planes.views[p][index] = plane[j]
     pitch = 3
     requests = [(120 + 7 * r, 4) for r in range(8)]
     rows = [[(r + j * 3) % 8 for j in range(3)] for r in range(8)]
@@ -648,12 +655,16 @@ def test_grouped_attention_reads_keys_and_entries_through_the_page_stride(
     query = torch.randn(
         tokens, heads, dim, device="cuda", generator=generator
     ).to(torch.bfloat16)
-    visible = [(p + 1) // ratio for p in positions.tolist()]
-    listed = torch.tensor(
-        [[(g * 7) % seen for g in range(topk)] for seen in visible],
-        dtype=torch.int32,
-        device="cuda",
-    )
+    if topk:
+        visible = [(p + 1) // ratio for p in positions.tolist()]
+        listed = torch.tensor(
+            [[(g * 7) % seen for g in range(topk)] for seen in visible],
+            dtype=torch.int32,
+            device="cuda",
+        )
+    else:
+        # A window-only layer's list is its positions (`list_arg`).
+        listed = positions
     sink = torch.zeros(heads, dtype=torch.float32, device="cuda")
     grid = (tokens // 4 * parts, 1, 1)
 
