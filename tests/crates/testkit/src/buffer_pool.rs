@@ -661,6 +661,9 @@ mod tests {
         /// The lowest unit [`Bench::ask`] answered a question with: it answers each page with
         /// the unit below, from the arena's end down.
         lowest: u64,
+        /// The owners whose lends the pool stated ended (`Completion::Returned`, which responds
+        /// to no request), in order.
+        returned: Vec<OwnerId>,
     }
 
     fn bench(ring_bytes: usize) -> Bench {
@@ -677,6 +680,7 @@ mod tests {
             number: 0,
             questions: Vec::new(),
             lowest: 8,
+            returned: Vec::new(),
         }
     }
 
@@ -693,7 +697,8 @@ mod tests {
         /// Every completion the completion queue holds that responds to a request, in order. A
         /// question to the allocator is kept for the bench to answer, and one that asks for
         /// nothing is answered at once with nothing, as an allocator does; places freed are the
-        /// allocator's to learn, which the bench keeps no record of.
+        /// allocator's to learn, which the bench keeps no record of; the end of a lend this queue
+        /// pair made responds to no request and is kept in [`Bench::returned`].
         fn read(&mut self) -> Vec<(u64, Completion)> {
             let (mut record, mut read) = (Vec::new(), Vec::new());
             while self.engine.next_completion(&mut record).unwrap() {
@@ -710,6 +715,7 @@ mod tests {
                     }
                     asked @ Completion::Ask { .. } => self.questions.push(asked),
                     Completion::Freed { .. } => {}
+                    Completion::Returned { owner } => self.returned.push(owner),
                     completion => read.push((id.0, completion)),
                 }
             }
@@ -1016,6 +1022,11 @@ mod tests {
             panic!("the import responded {imported:?}");
         };
         assert_eq!(pages.len(), 2);
+        assert_eq!(
+            bench.returned,
+            vec![OwnerId(1)],
+            "the lend ends with the import, and its lender is told"
+        );
         assert!(bench.fake.entries(B).values().all(|entry| entry.writable));
         assert!(
             bench.fake.violations().is_empty(),
