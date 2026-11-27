@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 use engine::batch::cache::ContextPolicy;
 use engine::batch::{Batch, ErrorCode};
 use engine::scheduler::{Message, Output};
-use proto::request::{Event, FinishReason, GenerationRequest, MigrationCause, RequestId};
+use proto::request::{Event, FinishReason, GenerationRequest, Lend, MigrationCause, RequestId};
 use storage::Key;
-use storage::runtime::{Completion, Request};
+use storage::runtime::{Completion, OwnerId, Request};
 
 use crate::harness::{BLOCK, Deployment, Harness, sharing, token};
 
@@ -968,5 +968,73 @@ fn a_shrinking_drain_gives_back_the_blocks_kept_while_a_leaving_request_held_the
         Some((kv, 0)),
         "the arena gives back everything before the drain is responded to: {}",
         harness.summary()
+    );
+}
+
+/// A drain to a replica that holds its pages in regions of its own lends request 1, still running
+/// at the drain's `deadline`, for a lease `span` bounds: the request ends as migratable for the
+/// drain, naming the lend its continuation imports. Returns the lend and the receiver of the
+/// drain's reply.
+fn lent(
+    harness: &mut Harness,
+    deadline: Instant,
+    span: Duration,
+) -> (Lend, crossbeam_channel::Receiver<()>) {
+    let id = harness.submit(token(1, 2 * BLOCK, BUDGET));
+    harness.run_until(20, |harness| harness.tokens(id).len() >= 2);
+
+    let replied = harness.drain_lending(deadline, span);
+    harness.run_until(50, |harness| harness.terminal(id).is_some());
+    let Some(Event::Migratable {
+        cause: MigrationCause::Drain,
+        lend: Some(lend),
+        ..
+    }) = harness.terminal(id)
+    else {
+        panic!("{:?}", harness.events(id));
+    };
+    (lend, replied)
+}
+
+/// A drain's reply is the epoch's `Drained`, after which the epoch's processes may exit and its
+/// session close, which ends every lend it holds. The reply therefore waits, past the lent
+/// request's end, until the replica that continues it returned the lend once its import ended,
+/// and then comes at once.
+#[test]
+fn a_drain_s_reply_waits_until_the_importer_returns_its_lend() {
+    let mut harness = Deployment::tokens().build();
+    // A span longer than the case: only the importer's return ends the lend.
+    let (lend, replied) = lent(&mut harness, Instant::now(), Duration::from_secs(600));
+    assert!(
+        !replied_within(&mut harness, &replied, 20),
+        "the drain was responded to while its lend stood"
+    );
+
+    assert!(harness.pool.give_back(lend.session, OwnerId(lend.owner)));
+    assert!(replied_within(&mut harness, &replied, 20));
+}
+
+/// A lend no replica returns ends with its lease, which the drain's span bounds: the drain's reply
+/// comes then, never later than that one lease past the lend.
+#[test]
+fn a_drain_s_reply_comes_once_the_lease_of_its_unreturned_lend_passed() {
+    let mut harness = Deployment::tokens().build();
+    let span = Duration::from_millis(300);
+    let drained_at = Instant::now();
+    let (_, replied) = lent(&mut harness, drained_at, span);
+
+    while replied.try_recv().is_err() {
+        assert!(
+            drained_at.elapsed() < span + Duration::from_secs(5),
+            "the lease passed and the drain was not responded to: {}",
+            harness.summary()
+        );
+        harness.step();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // The lend took effect after the drain began, and its lease is the drain's span.
+    assert!(
+        drained_at.elapsed() >= span,
+        "responded to before the lease passed"
     );
 }

@@ -1514,6 +1514,23 @@ impl Harness {
             MigrationCause::Drain,
             Some(deadline),
             shrink,
+            None,
+            reply,
+        ));
+        replied
+    }
+
+    /// Sends `Message::Drain` for `MigrationCause::Drain`, as the engine drains its serving epoch
+    /// to one that holds its pages in regions of its own: with `deadline`, giving the arenas'
+    /// memory back, and lending the requests still running at the deadline for a lease the
+    /// drain's `span` bounds. Returns the receiver of its reply.
+    pub(crate) fn drain_lending(&mut self, deadline: Instant, span: Duration) -> Receiver<()> {
+        let (reply, replied) = crossbeam_channel::bounded(1);
+        self.apply(Message::Drain(
+            MigrationCause::Drain,
+            Some(deadline),
+            true,
+            Some(span),
             reply,
         ));
         replied

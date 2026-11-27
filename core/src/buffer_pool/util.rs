@@ -1210,14 +1210,14 @@ pub(crate) fn take_units(
     taken
 }
 
-/// Checks whether a session's `Open` version window agrees with `VERSIONS` (`15`).
+/// Checks whether a session's `Open` version window agrees with `VERSIONS` (`16`).
 pub(crate) fn versions_agree(oldest: u32, newest: Option<u32>) -> (res: Result<u32, String>) {
     let hi = match newest {
         Some(0) | None => oldest,
         Some(v) => v,
     };
-    if oldest > 0 && oldest <= hi && oldest <= 15 && 15 <= hi {
-        return Ok(15);
+    if oldest > 0 && oldest <= hi && oldest <= 16 && 16 <= hi {
+        return Ok(16);
     }
     let mut msg = "the engine speaks versions ".to_owned();
     push_u64(&mut msg, oldest as u64);
@@ -1233,7 +1233,7 @@ pub(crate) fn versions_agree(oldest: u32, newest: Option<u32>) -> (res: Result<u
             push_u64(&mut msg, shown as u64);
         }
     }
-    msg.push_str(" of the buffer pool's interface and the buffer pool 15, which share none");
+    msg.push_str(" of the buffer pool's interface and the buffer pool 16, which share none");
     Err(msg)
 }
 

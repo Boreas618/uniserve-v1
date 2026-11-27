@@ -344,12 +344,12 @@ impl Versions {
 pub exec const VERSIONS: Versions
     ensures
         VERSIONS.wf(),
-        VERSIONS.spec_oldest() == 15,
-        VERSIONS.spec_newest() == 15,
+        VERSIONS.spec_oldest() == 16,
+        VERSIONS.spec_newest() == 16,
 {
     Versions {
-        oldest: 15,
-        newest: 15,
+        oldest: 16,
+        newest: 16,
     }
 }
 
@@ -912,8 +912,8 @@ pub enum Request {
 
 /// The result a completion on the buffer pool's completion queue carries.
 ///
-/// `Ask`, `Move` and `Freed` respond to no request: they are written under request number 0,
-/// which no request takes.
+/// `Ask`, `Move`, `Freed` and `Returned` respond to no request: they are written under request
+/// number 0, which no request takes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Completion {
     Done,
@@ -1002,6 +1002,12 @@ pub enum Completion {
     // NAME-PENDING: `Shortage`; `Oom` (Linux mm/oom_kill.c), `Preempted` (vLLM scheduler preemption by recomputation).
     Shortage {
         owner: Option<OwnerId>,
+    },
+    /// The lend of the queue pair's owner `owner` ended (`Request::Lend`): its importer gave it
+    /// back or its lease passed, and the pool released the owner as a `Detach` releases it. Only
+    /// the queue pair whose `Lend` took effect is told.
+    Returned {
+        owner: OwnerId,
     },
 }
 
@@ -1587,6 +1593,7 @@ pub open spec fn spec_encode_completion(id: RequestId, comp: Completion) -> Seq<
         }
         Completion::Freed { pages } => seq![25u8] + spec_encode_pages(pages@),
         Completion::Shortage { owner } => seq![26u8] + spec_encode_opt_owner(owner),
+        Completion::Returned { owner } => seq![27u8] + spec_u64_to_le_bytes(owner.0),
     }
 }
 
@@ -4682,7 +4689,7 @@ impl Request {
             return Err(wire_err_u8(
                 "request variant ",
                 tag,
-                " is of no version this build speaks (15)",
+                " is of no version this build speaks (16)",
             ));
         };
         reader.end()?;
@@ -4954,6 +4961,7 @@ impl Completion {
             matches!(
                 *self,
                 Self::Ask {.. } | Self::Place {.. } | Self::Move {.. } | Self::Freed {.. } | Self::Shortage {.. }
+                    | Self::Returned {.. }
             ),
         ensures
             final(record)@ =~= old(record)@ + spec_encode_completion(id, *self),
@@ -5003,6 +5011,10 @@ impl Completion {
                 record.push(26);
                 push_opt_owner(record, owner);
             }
+            Self::Returned { owner } => {
+                record.push(27);
+                push_u64_le(record, owner.0);
+            }
             _ => {}
         }
     }
@@ -5036,7 +5048,8 @@ impl Completion {
             | Self::Place {.. }
             | Self::Move {.. }
             | Self::Freed {.. }
-            | Self::Shortage {.. } => self.encode_part_d(id, record),
+            | Self::Shortage {.. }
+            | Self::Returned {.. } => self.encode_part_d(id, record),
         }
     }
 
@@ -5405,7 +5418,7 @@ impl Completion {
         Ok(comp)
     }
 
-    /// Decodes completion variants 22 through 26 after the record's identity and tag.
+    /// Decodes completion variants 22 through 27 after the record's identity and tag.
     ///
     /// Every variant of three or more fields is decoded by its own function whose proof chains
     /// [`lemma_seq_step`] over the fields read so far: proving such a variant's re-encoding
@@ -5419,7 +5432,7 @@ impl Completion {
     ) -> (res: Result<Self, WireError>)
         requires
             old(reader).wf(),
-            22 <= tag && tag <= 26,
+            22 <= tag && tag <= 27,
         ensures
             final(reader).wf(),
             final(reader).buf == old(reader).buf,
@@ -5436,8 +5449,11 @@ impl Completion {
             25 => Ok(Self::Freed {
                 pages: reader.pages()?,
             }),
-            _ => Ok(Self::Shortage {
+            26 => Ok(Self::Shortage {
                 owner: reader.opt_owner()?,
+            }),
+            _ => Ok(Self::Returned {
+                owner: OwnerId(reader.long()?),
             }),
         }
     }
@@ -5463,13 +5479,13 @@ impl Completion {
             Self::decode_tag_b(Ghost(id), tag, &mut reader)?
         } else if tag <= 21 {
             Self::decode_tag_c(Ghost(id), tag, &mut reader)?
-        } else if tag <= 26 {
+        } else if tag <= 27 {
             Self::decode_tag_d(Ghost(id), tag, &mut reader)?
         } else {
             return Err(wire_err_u8(
                 "completion variant ",
                 tag,
-                " is of no version this build speaks (15)",
+                " is of no version this build speaks (16)",
             ));
         };
         reader.end()?;

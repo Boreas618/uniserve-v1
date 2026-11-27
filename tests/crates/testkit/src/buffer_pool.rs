@@ -521,6 +521,13 @@ impl InProcessPool {
         &self.taken
     }
 
+    /// The Storage Server of the replica that imported the lend of `session`'s owner `owner`
+    /// returns it, as another host's server does once its import ended
+    /// (`StorageClient::give_back`). Returns whether such a lend stood.
+    pub fn give_back(&mut self, session: ClientId, owner: runtime::OwnerId) -> bool {
+        self.pool.give_back(session, owner)
+    }
+
     /// Every completion written into a completion queue, in the order written.
     pub fn completions(&self) -> &[(QueueId, runtime::RequestId, Completion)] {
         &self.written

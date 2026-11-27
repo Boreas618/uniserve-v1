@@ -3720,6 +3720,12 @@ impl Scheduler {
                         drain = lend.drains(),
                         "a handoff's lend stands"
                     );
+                    // A drain's reply waits until the pool tells that this lend ended.
+                    if lend.drains()
+                        && let Some(drain) = self.draining.as_mut()
+                    {
+                        drain.lent.insert(*owner);
+                    }
                     self.pair.lent(*owner);
                     self.take(lend.taken());
                     self.perform();
@@ -3914,7 +3920,8 @@ impl Scheduler {
         }
     }
 
-    /// A completion the pool wrote of its own: the allocator's question, a move, places freed.
+    /// A completion the pool wrote of its own: the allocator's question, a move, places freed,
+    /// the end of a lend.
     fn unsolicited(&mut self, completion: Completion) {
         let answers = match completion {
             Completion::Ask {
@@ -3944,6 +3951,14 @@ impl Scheduler {
             }
             Completion::Move { page, to, .. } => {
                 self.allocator.moving(&page, &to);
+                Ok(Vec::new())
+            }
+            // A drain's lend ended: the loop's next `respond_to_drain` sees it. The end of any
+            // other lend (P/D, a group move's) changes nothing here.
+            Completion::Returned { owner } => {
+                if let Some(drain) = self.draining.as_mut() {
+                    drain.lent.remove(&owner);
+                }
                 Ok(Vec::new())
             }
             _ => Ok(Vec::new()),

@@ -241,7 +241,8 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
     }
     let completions = read(&inputs.with_extension("completions"))?;
     // The completions of requests, and apart from them those under request number 0, which
-    // state what the pool asked its allocators: the thread takes each kind in its own order.
+    // state what the pool asked its allocators and which lends ended (`Returned`): the thread
+    // takes each kind in its own order.
     let mut recorded = VecDeque::new();
     let mut recorded_asked = VecDeque::new();
     for (at, kind, mut body) in frames(&completions)? {
@@ -337,7 +338,14 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
             copies += copies_asked(&completion);
             let mut record = Vec::new();
             completion.encode(request, &mut record);
-            match recorded.pop_front() {
+            // A completion that responds to no request (`Returned`) was recorded under request
+            // number 0, with what the pool asked its allocators: the thread delivers an input's
+            // completions before its asks, as this loop takes them before `held.asked`'s.
+            let run = match request {
+                RequestId(0) => &mut recorded_asked,
+                _ => &mut recorded,
+            };
+            match run.pop_front() {
                 Some((_, ran, ran_record)) if ran == queue && ran_record == record => {}
                 Some((_, ran, ran_record)) => {
                     return Err(format!(

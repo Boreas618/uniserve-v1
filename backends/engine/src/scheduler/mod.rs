@@ -123,8 +123,9 @@ const LENGTH_WORD: usize = 8;
 const DRAIN_TICK: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// A drain under way (`Message::Drain`): the machine admits nothing and evicts what it holds at
-/// the deadline, or lends what still runs then; the reply is owed once it holds no request, and
-/// with `shrink` once every arena of the scheduler's groups answered its shrink to nothing.
+/// the deadline, or lends what still runs then; the reply is owed once it holds no request and
+/// every lend it made ended, and with `shrink` once every arena of the scheduler's groups
+/// answered its shrink to nothing.
 struct Drain {
     reply: Sender<()>,
     /// What a request that leaves migrates for.
@@ -132,6 +133,13 @@ struct Drain {
     /// The drain's span when it lends the requests still running at its deadline: their lends'
     /// lease is the lesser of the KV cache's lease and this span.
     lend: Option<std::time::Duration>,
+    /// The owners of the drain's lends that stand. A lent request ends here once its lend takes
+    /// effect, but the replica that continues it still imports its pages, which the lend's owner
+    /// holds as long as the lend stands, and the session that holds the owner must stay open
+    /// until then: the reply waits until the pool tells that each lend ended
+    /// (`Completion::Returned`), its importer having returned it or its lease (at most the
+    /// drain's span) having passed.
+    lent: HashSet<OwnerId>,
     /// Whether the drain gives the arenas' memory back.
     shrink: bool,
     /// The arenas whose shrink the pool has not answered; `None` before the shrink began.
@@ -883,6 +891,7 @@ impl Scheduler {
                     reply,
                     cause,
                     lend,
+                    lent: HashSet::new(),
                     shrink,
                     shrinking: None,
                     giving: Vec::new(),
@@ -1159,10 +1168,15 @@ impl Scheduler {
     }
 
     /// What the loop waits for on the queue pair while it sleeps: completions while the pool owes
-    /// responses, room in the submission queue while requests are held for it.
+    /// responses or the end of a drain's lend, room in the submission queue while requests are
+    /// held for it.
     fn interest(&self) -> Interest {
         let mut interest = Interest::empty();
-        if self.pair.owes() {
+        let lent = self
+            .draining
+            .as_ref()
+            .is_some_and(|drain| !drain.lent.is_empty());
+        if self.pair.owes() || lent {
             interest |= Interest::RECORDS;
         }
         if self.pair.holds() {
@@ -1212,10 +1226,10 @@ impl Scheduler {
         self.perform();
     }
 
-    /// Responds to a drain once the machine holds no request (`Serving::drained`) and none
-    /// waits; with `shrink`, it first evicts every published block no request holds and asks
-    /// the pool to shrink every arena of the scheduler's groups to nothing, and responds once
-    /// each answered (an arena keeps what pages still hold).
+    /// Responds to a drain once the machine holds no request (`Serving::drained`), none waits
+    /// and every lend the drain made ended; with `shrink`, it first evicts every published block
+    /// no request holds and asks the pool to shrink every arena of the scheduler's groups to
+    /// nothing, and responds once each answered (an arena keeps what pages still hold).
     pub(super) fn respond_to_drain(&mut self) {
         let Some(drain) = &self.draining else {
             return;
@@ -1232,6 +1246,11 @@ impl Scheduler {
             || !self.kept.is_empty()
             || self.pair.evicting()
         {
+            return;
+        }
+        // The pages a lend holds are given back to the arenas only once it ends, so the shrink
+        // waits for that too.
+        if !drain.lent.is_empty() {
             return;
         }
         if drain.shrink {

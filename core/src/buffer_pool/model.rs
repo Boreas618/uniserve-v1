@@ -1181,7 +1181,7 @@ impl BufferPool {
         let lends = self
             .lends
             .iter()
-            .map(|(&(client, owner), &end)| (format!("{client}.{}", owner.0), end))
+            .map(|(&(client, owner), &(end, _))| (format!("{client}.{}", owner.0), end))
             .collect();
         let mut imports = Vec::new();
         for (&(queue, request), importing) in self.imports.iter() {
