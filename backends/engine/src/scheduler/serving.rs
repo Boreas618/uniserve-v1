@@ -4035,6 +4035,10 @@ impl Scheduler {
         self.kept_asked_idle = false;
         self.evict_kept();
         let Some((key, positions)) = self.batches.remove(&batch.id) else {
+            // A carrier of copies alone: what its workers observed is all its output holds.
+            if let Ok(output) = &output {
+                self.count_observed(output);
+            }
             return;
         };
 

@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use engine::batch::Batch;
 use engine::batch::cache::ContextPolicy;
 use engine::scheduler::Message;
+use proto::report::StreamTime;
 use proto::request::{FinishReason, GenerationRequest, RequestId};
 use storage::Key;
 use storage::runtime::{Completion, GroupId, Medium, OwnerId, Request};
@@ -332,6 +333,43 @@ fn a_block_reclaimed_while_it_is_stored_gives_its_pages_back_once_stored() {
     harness.run_until(400, |harness| harness.terminal(reader).is_some());
     assert!(harness.finished_with(reader, FinishReason::MaxTokens));
     assert_eq!(hits(&mut harness), (12, 12));
+}
+
+/// What the workers observed while they ran a batch reaches the reports from every batch, a
+/// batch that carries copies alone included: a request of one output token ends with the step
+/// that fills its blocks, so the copies its host-tier stores need run on a batch of their own,
+/// whose copy-stream time is reported beside the time of the batches that computed (SD §7.5).
+#[test]
+fn the_copy_stream_time_of_a_batch_of_copies_alone_is_reported() {
+    let mut harness = Deployment::tokens().host(64).build();
+    harness.observe_copies(1);
+    let id = harness.submit(token(1, 13, 1));
+    harness.run_until(100, |harness| harness.terminal(id).is_some());
+    let keys = keys_of(&commits(&harness, harness.owner(id, A).unwrap()), 0);
+    harness.run_until(100, |harness| {
+        let held = on_the_host(harness);
+        keys.iter().all(|key| held.contains(key))
+    });
+    harness.settle(20);
+    harness.next_report();
+
+    let batches = harness.batches();
+    assert!(
+        batches.iter().any(|batch| batch.requests.is_empty()),
+        "the stores' copies ran on a batch of their own"
+    );
+    let copy = StreamTime {
+        stream: "copy".to_owned(),
+        state: "busy".to_owned(),
+    };
+    let reported: u64 = harness
+        .reports()
+        .iter()
+        .filter_map(|report| report.worker_forward_stats.as_ref())
+        .filter_map(|stats| stats.stream_us.get(&copy))
+        .sum();
+    // Each batch's workers observed one microsecond.
+    assert_eq!(reported, batches.len() as u64);
 }
 
 /// A host-tier load the device has no room for waits for the room the group's relief frees,
