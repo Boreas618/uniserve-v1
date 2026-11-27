@@ -62,6 +62,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use crossbeam_channel::Sender;
 
 use crate::batch::{Generations, Numerics};
+use crate::modules::kernels::Keys;
 use crate::runner::model::Model;
 use crate::runner::{GraphOptions, RunnerId};
 use crate::scheduler::GraphLimits;
@@ -126,9 +127,10 @@ enum Plan {
 /// Every call a launch table of the devices names the modules its kernel reached (`ops::call`):
 /// those a device's serving generation lacks are compiled through the compile cache and loaded on
 /// the device, in its own context, and every module the serving generation holds stays the same
-/// loaded image, with the graphs that launch it. Each worker then begins the device's generation
-/// beside the serving one and hands its buckets to its capture thread, which captures again those
-/// whose launches changed while the worker serves ([`Worker::prepare`]); this returns once every
+/// loaded image, with the graphs that launch it; a module only the serving launches reach is not
+/// carried into the generation ([`superseded`]), so it is released with the serving generation.
+/// Each worker then begins the device's generation beside the serving one and hands its buckets to
+/// its capture thread, which captures again those whose launches changed while the worker serves ([`Worker::prepare`]); this returns once every
 /// worker began. A worker of no device loads nothing. When the generation lacks no module, places
 /// the probes where the serving one does and changes no model or shape, it changes no kernel: no
 /// worker prepares anything, and the generation's switch takes no graph.
@@ -182,6 +184,7 @@ pub(crate) fn kernels(
 
     let Some(Staged {
         held,
+        superseded,
         plan,
         recaptured,
         prepared,
@@ -278,13 +281,19 @@ pub(crate) fn kernels(
 
     let loaded_at = began.elapsed();
 
-    // Every device's next generation: the serving one's registry, build and modules, with the
-    // modules it lacked, and the kernel sources of the generation's packages.
+    // Every device's next generation: the serving one's registry, build and modules, without the
+    // ones no launch of it reaches and with the modules it lacked, and the kernel sources of the
+    // generation's packages. A superseded module stays loaded while the kept generation holds it
+    // and is unreferenced once that generation is released.
     let nexts: Vec<Arc<ops::Generation>> = held
         .iter()
         .zip(installed)
-        .map(|(kernels, modules)| {
-            let next = kernels.next(generation).with_modules(modules);
+        .zip(&superseded)
+        .map(|((kernels, modules), superseded)| {
+            let next = kernels
+                .next(generation)
+                .without_modules(superseded)
+                .with_modules(modules);
             Arc::new(match &sources {
                 Some(sources) => next.with_sources(Arc::clone(sources)),
                 None => next,
@@ -383,10 +392,13 @@ pub(crate) fn kernels(
 }
 
 /// What the host-side staging of a generation made ready for [`kernels`]: each device's serving
-/// generation, what the generation changes, the graphs it captures again on each worker, and the
-/// modules each device lacks, compiled and read from disk.
+/// generation and the modules it holds that the generation's launches no longer reach, what the
+/// generation changes, the graphs it captures again on each worker, and the modules each device
+/// lacks, compiled and read from disk.
 struct Staged {
     held: Vec<Arc<ops::Generation>>,
+    /// Each device's [`superseded`] modules, in the workers' order.
+    superseded: Vec<BTreeSet<compile::Key>>,
     plan: Plan,
     recaptured: Vec<Recaptured>,
     prepared: Vec<Option<(platform::DeviceId, crate::modules::kernels::PreparedModules)>>,
@@ -414,7 +426,8 @@ fn stage_kernels(
         .release_models_before(generation)
         .context("giving back the models of earlier generations")?;
     let held = serving_kernels(workers)?;
-    let serving_keys = launched_keys(workers)?;
+    let launched = launched(workers)?;
+    let serving_keys = by_operator(&launched);
 
     // A generation that places the probes elsewhere captures every bucket again, whatever
     // kernels it replaces.
@@ -486,22 +499,28 @@ fn stage_kernels(
         }),
         _ => stage_modules(workers, (&held, &serving_keys), &plan, moved),
     };
-    match staged {
-        Ok(Some((recaptured, prepared))) => Ok(Some(Staged {
-            held,
-            plan,
-            recaptured,
-            prepared,
-            sources,
-        })),
-        Ok(None) => Ok(None),
-        Err(error) => {
-            if let Err(released) = binding.release_models(generation) {
-                tracing::warn!(%released, generation, "a generation's models were not given back");
-            }
-            Err(error)
-        }
+    // The modules the serving generations hold for launches the generation no longer makes: the
+    // generation is made without them.
+    let staged = staged.and_then(|staged| {
+        staged
+            .map(|(recaptured, prepared)| {
+                Ok(Staged {
+                    superseded: superseded(&launched, &plan)?,
+                    held,
+                    plan,
+                    recaptured,
+                    prepared,
+                    sources,
+                })
+            })
+            .transpose()
+    });
+    if staged.is_err()
+        && let Err(released) = binding.release_models(generation)
+    {
+        tracing::warn!(%released, generation, "a generation's models were not given back");
     }
+    staged
 }
 
 /// Whether the modules of `stated`, a generation's graph options, are those of `serving` byte
@@ -1016,27 +1035,135 @@ fn regions(
     Ok(reshapes)
 }
 
-/// Every launch entry the devices' forwards launch, by operator: the entries of every profiled
-/// bucket of every runner of `workers` (`Graphs::keys`). A generation of other graph options adds
-/// its shapes' entries ([`shaped_keys`]), and one of another model its profiles'.
+/// The launch entries each runner of `workers` serves, as `(operator, entry)`, in the workers'
+/// then the runners' order: the entries of every profiled bucket of the runner (`Graphs::keys`).
 ///
 /// # Errors
 ///
 /// A worker that closed.
-fn launched_keys(workers: &[Arc<Worker>]) -> Result<BTreeMap<String, BTreeSet<String>>> {
+fn launched(workers: &[Arc<Worker>]) -> Result<Vec<Vec<Keys>>> {
+    workers
+        .iter()
+        .map(|worker| {
+            let launched = worker.call("reading the kernels the rank launches", |runners| {
+                Ok(runners
+                    .iter()
+                    .map(|runner| runner.graphs().keys())
+                    .collect::<Vec<_>>())
+            })?;
+            Ok(launched)
+        })
+        .collect()
+}
+
+/// Every launch entry of `launched` ([`launched`]), by operator: what every device's forwards
+/// launch. A generation of other graph options adds its shapes' entries ([`shaped_keys`]), and
+/// one of another model its profiles'.
+fn by_operator(launched: &[Vec<Keys>]) -> BTreeMap<String, BTreeSet<String>> {
     let mut keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for worker in workers {
-        let launched = worker.call("reading the kernels the rank launches", |runners| {
-            Ok(runners
-                .iter()
-                .flat_map(|runner| runner.graphs().keys())
-                .collect::<Vec<_>>())
-        })?;
-        for (operator, key) in launched {
-            keys.entry(operator.into_owned()).or_default().insert(key);
-        }
+    for (operator, key) in launched.iter().flatten().flatten() {
+        keys.entry(operator.clone().into_owned())
+            .or_default()
+            .insert(key.clone());
     }
-    Ok(keys)
+    keys
+}
+
+/// The modules each worker's serving generation holds for launches that the generation of
+/// `plan` no longer makes, in the workers' order: the modules the serving launches of a worker's
+/// runners (`launched`, [`launched`]) reach and none of the same runners' launches under the
+/// generation reaches. The generation is made without them ([`kernels`]), so once the serving
+/// generation is released at the commit, nothing references them and the boundary that commits
+/// may unload them ([`reclaim_local`]); during the trial the kept generation still holds them.
+///
+/// A module the serving generation holds for anything but a launch of its graphs (a kernel a
+/// model's opening launches) is no launch's, and is kept.
+///
+/// # Errors
+///
+/// A launch entry whose module key does not read.
+fn superseded(launched: &[Vec<Keys>], plan: &Plan) -> Result<Vec<BTreeSet<compile::Key>>> {
+    launched
+        .iter()
+        .enumerate()
+        .map(|(worker, runners)| {
+            let serving = runners
+                .iter()
+                .map(crate::modules::kernels::module_keys)
+                .collect::<Result<Vec<_>>>()?;
+            // What each runner launches under the generation: a runner the generation neither
+            // profiles nor measures launches what it serves.
+            let next = match plan {
+                Plan::Kernels => return Ok(BTreeSet::new()),
+                Plan::Sources(replaced) => serving
+                    .iter()
+                    .map(|keys| sourced_modules(keys, replaced))
+                    .collect(),
+                Plan::Model(_, profiles) => {
+                    relaunched(&serving, profiles.get(worker), |profiled| &profiled.keys)?
+                }
+                Plan::Shapes(shapes) => {
+                    relaunched(&serving, shapes.get(worker), |measured| &measured.keys)?
+                }
+            };
+            Ok(unreached(&serving, &next))
+        })
+        .collect()
+}
+
+/// The modules the launches of `serving`, one runner's serving modules, reach under a generation
+/// of other kernel sources: each key `replaced` maps is launched under the key it maps to, and
+/// every other as it serves (`Plan::Sources`).
+pub(crate) fn sourced_modules(
+    serving: &BTreeSet<compile::Key>,
+    replaced: &BTreeMap<compile::Key, compile::Key>,
+) -> BTreeSet<compile::Key> {
+    serving
+        .iter()
+        .map(|key| replaced.get(key).unwrap_or(key).clone())
+        .collect()
+}
+
+/// The modules each runner of one worker launches under a generation that profiled or measured
+/// its runners (`runners`, one entry a runner, read with `keys`): a runner of an entry launches
+/// what the entry states, and one of none (or of a worker the generation states nothing of) what
+/// it serves, `serving`.
+///
+/// # Errors
+///
+/// A launch entry whose module key does not read.
+fn relaunched<T>(
+    serving: &[BTreeSet<compile::Key>],
+    runners: Option<&Vec<Option<T>>>,
+    keys: impl Fn(&T) -> &Keys,
+) -> Result<Vec<BTreeSet<compile::Key>>> {
+    serving
+        .iter()
+        .enumerate()
+        .map(|(runner, held)| {
+            match runners
+                .and_then(|runners| runners.get(runner))
+                .and_then(Option::as_ref)
+            {
+                Some(next) => crate::modules::kernels::module_keys(keys(next)),
+                None => Ok(held.clone()),
+            }
+        })
+        .collect()
+}
+
+/// The modules some runner's launches reach in `serving` and no runner's in `next`.
+fn unreached(
+    serving: &[BTreeSet<compile::Key>],
+    next: &[BTreeSet<compile::Key>],
+) -> BTreeSet<compile::Key> {
+    let reached: BTreeSet<&compile::Key> = next.iter().flatten().collect();
+    serving
+        .iter()
+        .flatten()
+        .filter(|key| !reached.contains(key))
+        .cloned()
+        .collect()
 }
 
 /// What a generation update would take on every rank's device, this process's ranks then every
@@ -1834,13 +1961,22 @@ fn renumber(schedulers: &[Sender<Message>], numerics: Numerics) -> Result<()> {
     ask(schedulers, |reply| Message::Numerics(numerics, reply)).map(drop)
 }
 
-/// Reclaims evicted GPU module images (LRU cap), retired page-locked buffers, deferred CUDA
-/// graph/buffer releases (`platform::reclaim::flush()`), and unused CUDA graph memory pools
-/// (`cuDeviceGraphMemTrim`) on this process's workers.
+/// Reclaims what superseded generations left on this process's workers: retired page-locked
+/// buffers, unreferenced GPU module images ([`Compiler::reclaim_unused_images`]), deferred CUDA
+/// graph and buffer releases (`platform::reclaim::flush()`) and unused CUDA graph memory pools
+/// (`cuDeviceGraphMemTrim`).
+///
+/// Unreferenced images are kept for a re-attach within a count, and only while the process holds
+/// no more device memory beside its pools and storages than its ranks reserved in each GPU's
+/// quota (`WeightBinding::exceeding_reservation`, measured once the deferred releases are
+/// flushed): a process that holds more unloads every unreferenced image, which frees what their
+/// code and what a native module allocated for itself took.
 ///
 /// Caller invariant: invoked only while every scheduler is paused at a quiescent batch boundary so
 /// zero NCCL collectives are in flight on any rank (local or peer).
-pub(crate) fn reclaim_local(workers: &[Arc<Worker>]) -> Result<()> {
+///
+/// [`Compiler::reclaim_unused_images`]: crate::modules::kernels::Compiler::reclaim_unused_images
+pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) -> Result<()> {
     let mut drained_buffers = 0_usize;
     for worker in workers {
         drained_buffers += worker.call("reclaiming retired page-locked buffers", |runners| {
@@ -1850,14 +1986,52 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>]) -> Result<()> {
                 .sum::<usize>())
         })?;
     }
-    let unloaded_images = crate::modules::kernels::compiler()
-        .map_or(0, |compiler| compiler.reclaim_unused_images(true));
+    let compiler = crate::modules::kernels::compiler();
+    let mut unloaded_images = compiler.map_or(0, |compiler| compiler.reclaim_unused_images(false));
 
     // Always flush deferred `cuGraphExecDestroy` / `cuGraphDestroy` / `cuMemFree` / `cuMemFreeHost`
-    // queued during generation commit or rollback, then trim each device's CUDA graph memory pool
-    // so superseded generations do not retain device memory across consecutive hot-updates.
+    // / `cuLibraryUnload` queued during generation commit or rollback, then trim each device's
+    // CUDA graph memory pool so superseded generations do not retain device memory across
+    // consecutive hot-updates.
     platform::reclaim::flush()
         .context("flushing deferred CUDA releases at quiescent generation boundary")?;
+
+    // What the process holds past its reservation once the superseded generations' releases ran:
+    // an unreferenced image is kept for a re-attach only within the reservation. The process is
+    // measured only when there is such an image to unload.
+    if let Some(compiler) = compiler.filter(|compiler| compiler.holds_unused_images()) {
+        let exceeded = match binding.exceeding_reservation() {
+            Ok(exceeding) => {
+                for (device, process, reserved) in &exceeding {
+                    tracing::info!(
+                        device = device.0,
+                        process,
+                        reserved,
+                        "the process holds more device memory than it reserved in the GPU's \
+                         quota: its unreferenced module images are unloaded"
+                    );
+                }
+                !exceeding.is_empty()
+            }
+            Err(error) => {
+                // Without the figure the process is not known to fit its reservation.
+                tracing::warn!(
+                    %error,
+                    "the process's device memory could not be measured: its unreferenced module \
+                     images are unloaded"
+                );
+                true
+            }
+        };
+        if exceeded {
+            let unloaded = compiler.reclaim_unused_images(true);
+            if unloaded > 0 {
+                unloaded_images += unloaded;
+                platform::reclaim::flush()
+                    .context("flushing the unloads of unreferenced module images")?;
+            }
+        }
+    }
 
     let mut seen_devices = BTreeSet::new();
     for worker in workers {
@@ -1892,11 +2066,11 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>]) -> Result<()> {
 /// quiescent batch boundary.
 fn reclaim_inside_boundary(workers: &[Arc<Worker>], binding: &WeightBinding) -> Result<()> {
     if !binding.has_peers() {
-        return reclaim_local(workers);
+        return reclaim_local(workers, binding);
     }
     std::thread::scope(|scope| {
         let peers = scope.spawn(|| binding.reclaim_peers().map_err(anyhow::Error::from));
-        let local = reclaim_local(workers);
+        let local = reclaim_local(workers, binding);
         let peers = peers
             .join()
             .map_err(|_| anyhow!("reclaiming peer buffers and images panicked"))?;

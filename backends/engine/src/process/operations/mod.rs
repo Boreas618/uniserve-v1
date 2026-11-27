@@ -468,7 +468,7 @@ fn operate(
             encoded(&peer_modules.await_staged(generation, bound)?)
         }
         Operation::LoadModules { generation } => encoded(&peer_modules.run_load(generation)?),
-        Operation::Reclaim => encoded(&super::generation::reclaim_local(workers)?),
+        Operation::Reclaim => encoded(&super::generation::reclaim_local(workers, binding)?),
         // A peer runs the operation on its own ranks alone: the scheduler node asks every peer.
         // The scheduler node's step values become this peer's snapshot, which its control
         // thread takes at its next turn (`MainProcess::retune`).
