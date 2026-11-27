@@ -375,6 +375,75 @@ def test_attend_reads_window_keys_and_entries_through_the_page_stride(
     assert same_bits(contiguous, strided)
 
 
+def test_attend_reads_no_key_through_an_entry_that_names_no_page(
+    kernel: ModuleType,
+) -> None:
+    # Request 0's window (positions 23..150) runs onto its third page, whose
+    # entry names none (`u32::MAX`, -1 as the i32 table holds it): a padding
+    # row's, or a row stating keys past its pages. The window's keys there
+    # are none, so the program reads nothing through the entry, and both
+    # layouts attend the same named keys.
+    planes = Planes.build(count=2, pages=4, seed=17)
+    pitch = 3
+    contiguous_tables, strided_tables = planes.tables([[3, 1, 0], [2]], pitch)
+    contiguous_tables[0, 2] = -1
+    strided_tables[0, 2] = -1
+    positions, slots, offsets, lanes = step([(150, 2), (40, 1)], pitch)
+    tokens, heads, dim = len(positions), 16, 512
+    generator = torch.Generator(device="cuda").manual_seed(19)
+    query = torch.randn(
+        tokens, heads, dim, device="cuda", generator=generator
+    ).to(torch.bfloat16)
+    listed = torch.full((tokens, 1), -1, dtype=torch.int32, device="cuda")
+    sink = torch.zeros(heads, dtype=torch.float32, device="cuda")
+    partial = torch.zeros(1, dtype=torch.float32, device="cuda")
+
+    def launch(views: list[torch.Tensor], tables: torch.Tensor) -> torch.Tensor:
+        out = torch.full((tokens, heads, dim), float("nan"), device="cuda").to(
+            torch.bfloat16
+        )
+        kernel.attend[(tokens, heads // 16, 1)](
+            query,
+            listed,
+            views[0],
+            views[1],
+            tables,
+            slots,
+            sink,
+            positions,
+            offsets,
+            out,
+            partial,
+            len(offsets) - 1,
+            tokens,
+            WIDTH,
+            pitch,
+            views[0].stride(0),
+            0,
+            1024,
+            0.04,
+            HEADS=heads,
+            GROUP=16,
+            DIM=dim,
+            WINDOW=128,
+            TOPK=0,
+            RATIO=4,
+            BLOCK=32,
+            PARTS=1,
+            PAGE=PAGE,
+            REQUESTS=lanes,
+            num_warps=4,
+        )
+        return out
+
+    contiguous = launch(planes.contiguous, contiguous_tables)
+    strided = launch(planes.views, strided_tables)
+    torch.cuda.synchronize()
+
+    assert not torch.isnan(contiguous.float()).any()
+    assert same_bits(contiguous, strided)
+
+
 def test_compress_pools_member_rows_and_writes_its_entry_through_the_stride(
     kernel: ModuleType,
 ) -> None:
