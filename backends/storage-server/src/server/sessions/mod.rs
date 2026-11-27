@@ -304,6 +304,8 @@ struct Running {
     /// For an import from a lend of this host, the lender's session and owner, whose lend
     /// ends with the task.
     lend: Option<(PoolSession, storage::runtime::OwnerId)>,
+    /// For an import, when each of its stages ended, which its logs state.
+    import: Option<imports::ImportClock>,
 }
 
 impl Running {
@@ -319,6 +321,7 @@ impl Running {
             cancels: Vec::new(),
             release: None,
             lend: None,
+            import: None,
         }
     }
 }
@@ -1446,6 +1449,11 @@ impl Sessions {
                 }
             }
         }
+        if let Some(running) = self.running.get_mut(&number)
+            && let Some(clock) = running.import.as_mut()
+        {
+            clock.submitted(deployment, number);
+        }
         if failed > 0 {
             self.end_pool_parts(number, failed, false);
         }
@@ -1510,12 +1518,15 @@ impl Sessions {
         if running.waiting > running.lost {
             return;
         }
-        let Some(running) = self.running.remove(&number) else {
+        let Some(mut running) = self.running.remove(&number) else {
             return;
         };
         if running.lost > 0 {
             self.quarantine(running);
             return;
+        }
+        if let Some(clock) = running.import.as_mut() {
+            clock.copied();
         }
         if let Some(release) = &running.release {
             // A lend of another host: the import read what that host held lent only if the
@@ -1525,6 +1536,9 @@ impl Sessions {
             let _ = release.send(());
             self.running.insert(number, running);
             return;
+        }
+        if let Some(clock) = &running.import {
+            clock.ended(&running.session.0, number, running.ok);
         }
         let ((deployment, _), task, ok) = (running.session, running.task, running.ok);
         let lend = running.lend;
@@ -1552,7 +1566,11 @@ impl Sessions {
                 "the borrow of a handoff's lend of another host ended with its connection; the import failed"
             );
         }
-        let ((deployment, _), task, ok) = (running.session, running.task, running.ok && returned);
+        let ok = running.ok && returned;
+        if let Some(clock) = &running.import {
+            clock.ended(&running.session.0, number, ok);
+        }
+        let ((deployment, _), task) = (running.session, running.task);
         self.thread
             .send(move |pools| pools.ended(&deployment, task, ok));
     }

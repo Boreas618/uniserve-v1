@@ -209,10 +209,11 @@ pub struct Scheduler {
     /// borrower.
     importing: HashMap<OwnerId, evoserve_core::serving::Import>,
     /// The request of each import in `importing`, by owner, with its group's index, the
-    /// positions `top` it fills, and whether the pool took it: one not submitted waits for its
-    /// group's arenas to hold its pages (an arena's growth outstanding, a release) with no bound
-    /// running, and one the pool answers short waits again ([`Scheduler::submit_roomed_imports`]).
-    import_rooms: HashMap<OwnerId, (runtime::Request, usize, usize, bool)>,
+    /// positions `top` it fills, when the import began, and when the pool took it, if it did:
+    /// one not submitted waits for its group's arenas to hold its pages (an arena's growth
+    /// outstanding, a release), and one the pool answers short waits again
+    /// ([`Scheduler::submit_roomed_imports`]). The log of its landing measures from both.
+    import_rooms: HashMap<OwnerId, (runtime::Request, usize, usize, Instant, Option<Instant>)>,
     /// The transports the session's Storage Server crosses hosts by in a handoff, the first
     /// preferred, as it stated them when the session opened (`storage_config.handoff_transports`):
     /// an import reads the lent pages over the first.

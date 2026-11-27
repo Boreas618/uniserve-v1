@@ -22,6 +22,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use evoserve::kv::Transport;
 use storage::protocol::{Lent, LentRank, Region, Span};
@@ -49,6 +50,82 @@ type Sources = BTreeMap<String, BTreeMap<u32, Rank>>;
 /// reads.
 type ImportPage = (u8, Vec<NamedPage>, Vec<NamedPage>, Option<Vec<NamedRun>>);
 
+/// When the stages of one import ended, from its start ([`Sessions::start_import`]): the
+/// borrow of the lend of another host, the plan of its spans, their submission to the Transfer
+/// Servers (this host's, which registers the storage it has not registered yet with the
+/// transport before it copies, and the helpers of other hosts), the end of every part's copies,
+/// and the task's end (after the lender of another host acknowledged the lend's return). The
+/// import's logs state them in milliseconds; nothing decides by them.
+#[derive(Debug)]
+pub(super) struct ImportClock {
+    started: Instant,
+    /// When the helper borrowed the lend of another host; `None` for a lend of this host.
+    borrowed: Option<Duration>,
+    /// How long the plan of the import's spans took.
+    planned: Option<Duration>,
+    /// The spans planned.
+    spans: usize,
+    /// When the spans were submitted.
+    submitted: Option<Duration>,
+    /// When every part's copies ended.
+    copied: Option<Duration>,
+}
+
+/// `duration` in whole milliseconds; `None` for a stage that did not take place.
+fn ms(duration: Option<Duration>) -> Option<u64> {
+    duration.map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+}
+
+impl ImportClock {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            borrowed: None,
+            planned: None,
+            spans: 0,
+            submitted: None,
+            copied: None,
+        }
+    }
+
+    /// The spans were submitted: logs the stages so far of the import `number` of
+    /// `deployment`.
+    pub(super) fn submitted(&mut self, deployment: &str, number: u64) {
+        self.submitted = Some(self.started.elapsed());
+        tracing::info!(
+            deployment,
+            import = number,
+            spans = self.spans,
+            borrowed_ms = ms(self.borrowed),
+            plan_ms = ms(self.planned),
+            submitted_ms = ms(self.submitted),
+            "a handoff's import is submitted"
+        );
+    }
+
+    /// Every part's copies ended.
+    pub(super) fn copied(&mut self) {
+        self.copied = Some(self.started.elapsed());
+    }
+
+    /// The import `number` of `deployment` ended, having copied everything when `ok`: logs
+    /// each stage's end since its start.
+    pub(super) fn ended(&self, deployment: &str, number: u64, ok: bool) {
+        tracing::info!(
+            deployment,
+            import = number,
+            ok,
+            spans = self.spans,
+            borrowed_ms = ms(self.borrowed),
+            plan_ms = ms(self.planned),
+            submitted_ms = ms(self.submitted),
+            copied_ms = ms(self.copied),
+            ended_ms = ms(Some(self.started.elapsed())),
+            "a handoff's import ended"
+        );
+    }
+}
+
 impl Sessions {
     /// An import of the pool task `task` of `session` starts ([`ImportWork`]).
     pub(super) fn start_import(
@@ -60,6 +137,7 @@ impl Sessions {
         let number = self.next;
         self.next += 1;
         let mut running = Running::new(session.clone(), task, Vec::new());
+        running.import = Some(ImportClock::new());
         let lender = work.lender.clone();
         if lender.endpoint.is_none() {
             running.lend = Some((lender.session, lender.owner));
@@ -132,7 +210,7 @@ impl Sessions {
                 .collect();
             source.insert(region, ranks);
         }
-        let tasks = self.import_tasks(session, work, &source, &pages, None)?;
+        let tasks = self.plan_import(number, session, work, &source, &pages, None)?;
         Ok(self.prepare_transfer(session, number, tasks))
     }
 
@@ -169,7 +247,11 @@ impl Sessions {
         work: &ImportWork,
         lent: std::result::Result<Lent, String>,
     ) -> Option<Dispatch> {
-        let session = self.running.get(&number)?.session.clone();
+        let running = self.running.get_mut(&number)?;
+        let session = running.session.clone();
+        if let Some(clock) = running.import.as_mut() {
+            clock.borrowed = Some(clock.started.elapsed());
+        }
         let started = lent.and_then(|lent| {
             if work.pages.is_empty() {
                 return Ok(None);
@@ -217,7 +299,8 @@ impl Sessions {
                     },
                 );
             }
-            let tasks = self.import_tasks(&session, work, &source, &pages, Some(endpoint))?;
+            let tasks =
+                self.plan_import(number, &session, work, &source, &pages, Some(endpoint))?;
             Ok(self.prepare_transfer(&session, number, tasks))
         });
         match started {
@@ -232,6 +315,30 @@ impl Sessions {
                 None
             }
         }
+    }
+
+    /// [`Self::import_tasks`] for the import `number`, whose clock records how long the plan
+    /// took and the spans it planned.
+    fn plan_import(
+        &mut self,
+        number: u64,
+        session: &Session,
+        work: &ImportWork,
+        source: &Sources,
+        pages: &[ImportPage],
+        lender: Option<&str>,
+    ) -> std::result::Result<Tasks, String> {
+        let planning = Instant::now();
+        let tasks = self.import_tasks(session, work, source, pages, lender)?;
+        if let Some(clock) = self
+            .running
+            .get_mut(&number)
+            .and_then(|running| running.import.as_mut())
+        {
+            clock.planned = Some(planning.elapsed());
+            clock.spans = tasks.values().map(Vec::len).sum();
+        }
+        Ok(tasks)
     }
 
     /// The spans of an import, by the host that runs them: a read on each destination's host, a
