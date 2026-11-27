@@ -408,7 +408,7 @@ fn media_runner(
         .context("stating the media calls the rank captures")?;
     Ok(MediaRunner::new(
         Arc::clone(&rank.model),
-        (functions, computes, captures),
+        (functions, captures),
         (graphs, buffers, rank.peaks.inputs),
         stream,
         Arc::clone(cache),
@@ -417,7 +417,7 @@ fn media_runner(
         (
             rank.group.clone(),
             model_runner.member.position as usize,
-            model_runner.media_ranks()?,
+            model_runner.media_placements()?,
         ),
     )?)
 }

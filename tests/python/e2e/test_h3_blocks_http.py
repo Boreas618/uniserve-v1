@@ -144,3 +144,51 @@ def test_a_clip_decoded_tile_by_tile_over_two_ranks_matches_one_rank(
     media.assert_same_media(
         videos[0], videos[1], tolerance=media.BF16_COMPOSITION
     )
+
+
+@pytest.mark.gpus(2)
+def test_clips_dealt_over_two_ranks_match_one_rank_decoding_them_all(
+    deployments: Deployments, repository: Path
+) -> None:
+    """The video decoder's temporal units dealt over two ranks, against one.
+
+    The clips of a round decode at once, one on each rank, and each splice
+    joins its clip to the timeline on the decoder's first rank, which the
+    clip's raster is sent to. Every clip decodes with the same kernels on
+    either rank, so the video is the one the first rank decoding every clip
+    alone generates, bit for bit. Five clips (90 frames) end in a round of
+    one.
+    """
+    frames = 90
+    request = media.t2va_request(
+        "FastH3", "A heron wades through a misty marsh.", frames, 13, size=SIZE
+    )
+    blocks = {
+        "text_encoder": {"tensor_parallel_size": 2},
+        "transformer": {
+            "sequence_parallel": {"kind": "ulysses", "ulysses_degree": 2}
+        },
+        "audio_decoder": {"distribution": "temporal_units"},
+    }
+    videos = []
+    for name, decoder in (
+        ("dealt", {"distribution": "temporal_units"}),
+        ("alone", {"ranks": [0], "distribution": "temporal_units"}),
+    ):
+        with (
+            deployments.serve(
+                _options({**blocks, "video_decoder": decoder}, "cuda:0-1"),
+                name=name,
+                **packages.minimax_h3(repository),
+            ) as server,
+            media.api(server) as api,
+        ):
+            response = api.post("/v1/videos/sync", json=request)
+            media.assert_generated(
+                response,
+                size=SIZE,
+                frames=frames,
+                media_format=media.MINIMAX_H3,
+            )
+            videos.append(response.content)
+    media.assert_same_media(videos[0], videos[1], tolerance=0)

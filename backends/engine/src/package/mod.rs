@@ -1166,13 +1166,17 @@ impl PackageModel {
         })
     }
 
-    /// The functions the model's `next` names for the media request `media`, one per call in
-    /// order: its plan, whose calls are its positions.
+    /// What the model's `next` names for the media request `media`, one call in order: its
+    /// plan, whose calls are its positions, each its function and the unit it states
+    /// (`evoserve::model::Forward::unit`).
     ///
     /// # Errors
     ///
     /// The model's refusal, or a plan longer than `u32::MAX` calls.
-    pub fn plan(&self, media: &Arc<evoserve::request::Media>) -> nn::Result<Vec<String>> {
+    pub fn plan(
+        &self,
+        media: &Arc<evoserve::request::Media>,
+    ) -> nn::Result<Vec<evoserve::model::Forward>> {
         self.guarded(|model, loaded| {
             let handle = loaded.model;
             let mut plan = Vec::new();
@@ -1195,7 +1199,7 @@ impl PackageModel {
                     .map_err(refused);
                 lock(&loaded.host).end_media_call();
                 match next? {
-                    Some(forward) => plan.push(forward.function().to_owned()),
+                    Some(forward) => plan.push(forward),
                     None => return Ok(plan),
                 }
                 if plan.len() > u32::MAX as usize {

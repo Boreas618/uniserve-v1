@@ -341,6 +341,8 @@ The model reads its checkpoint itself, each component from its own directory of 
 | `decode_audio` | The track's waveform from the BigVGAN vocoder |
 | `splice` | A decoded clip's runs on the timeline, its first frames faded against its predecessor |
 
+A clip's `gather_video` and `decode_video` state its temporal unit (`Forward::with_unit`): the video decoder's ranks (`distribution = "temporal_units"`) take the clips in rounds, `units_per_rank` consecutive clips each a round (one by default), and decode each rank's first clip of a round at once, while each `splice` runs on the decoder's first rank, which the clip's raster is sent to, and joins the clips on the timeline in order. A clip's encoding starts once its splice has placed its frames, while later clips decode.
+
 A deployment of the package serves every request and checkpoint of the table above: text-to-video (`t2va`), keyframe (`fl2va`) and reference (`ref2va`) requests, on the base release's `transformer` and `transformer_ref`, the FastH3 DMD students, the OmniRef exports (their 128-row tiles of 4 latent frames by 4 by 8 tokens, their parallel-decoding block grid) and an adapter fused over the base release, in every layout of `configs/minimax_h3`: the network split over a Ulysses group, an all-gather degree, a tensor or a layer split, and the text encoder over a tensor split. Each component reads its weights in its checkpoint's representation, or in the one a packed ModelOpt export declares for it ([Precision](#precision)): a projection the export encodes is loaded by the engine as that projection, and the package's product over it is the engine's NVFP4 product.
 
 ## Precision
