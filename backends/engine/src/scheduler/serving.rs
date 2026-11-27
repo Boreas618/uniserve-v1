@@ -4072,6 +4072,42 @@ impl Scheduler {
         self.perform();
     }
 
+    /// The pages of `arenas` that the published blocks no running request holds take, summed
+    /// over the groups: what a shortage gives up before any request gives way
+    /// ([`Scheduler::relieve`]), and so room for a request admitted now
+    /// (`proto::report::Pages::reclaimable`). A page is a part of its arena, as the report's
+    /// used pages count it; a block takes the parts its class's page shapes fill.
+    pub(super) fn reclaimable_pages(&self, arenas: &[u32]) -> u64 {
+        let mut pages: u64 = 0;
+        for (index, group) in self.groups.iter().enumerate() {
+            let holders = self.holders(index);
+            for (digest, shared) in self.serving.contexts().shared_blocks(index) {
+                // A block the pool has not named is still being published; one a running
+                // request maps is no room.
+                if shared.id.is_none() || holders.contains_key(&digest.0) {
+                    continue;
+                }
+                let Some(&class) = self.contexts.get(shared.ctx) else {
+                    continue;
+                };
+                let Some(&region) = group.regions(class).first() else {
+                    continue;
+                };
+                let arena = self.arena(region);
+                if !arenas.contains(&arena) {
+                    continue;
+                }
+                let Some(shape) = self.layout_classes.get(usize::from(class)) else {
+                    continue;
+                };
+                let bytes: u64 = shape.pages.iter().map(|(bytes, _)| *bytes).sum();
+                let part = self.part_bytes.get(&arena).copied().unwrap_or(0).max(1);
+                pages = pages.saturating_add(bytes.div_ceil(part));
+            }
+        }
+        pages
+    }
+
     /// Reclaims the published blocks of group `index` no running request holds: a preempted
     /// request's blocks give way too, so that its resumption finds the room the shortage took
     /// rather than its own blocks.

@@ -66,6 +66,7 @@ impl From<Pages> for wire::Pages {
         Self {
             used: pages.used,
             capacity: pages.capacity,
+            reclaimable: pages.reclaimable,
         }
     }
 }
@@ -75,6 +76,7 @@ impl From<wire::Pages> for Pages {
         Self {
             used: pages.used,
             capacity: pages.capacity,
+            reclaimable: pages.reclaimable,
         }
     }
 }

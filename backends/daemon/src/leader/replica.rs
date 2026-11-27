@@ -39,6 +39,8 @@ pub(super) struct Slot {
     pub(super) replica: u32,
     pub(super) scheduler: u32,
     pub(super) running: usize,
+    /// The positions a request routed here can take: its device pages free or held by cached
+    /// blocks no request holds, in tokens; `None` before the scheduler's first report.
     pub(super) free: Option<u64>,
 }
 
