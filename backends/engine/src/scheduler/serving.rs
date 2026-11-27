@@ -3830,6 +3830,16 @@ impl Scheduler {
                             "a handoff's import landed"
                         );
                         self.count_import(Some(blocks));
+                        // The import wrote the state after the lent positions into each
+                        // overwritten context's live page (and, when they cross a block's end,
+                        // brought the checkpoint its step's commit holds in place of the one the
+                        // admission mapped): the request continues from its live page and
+                        // restores no checkpoint. A failed import keeps the restore, since the
+                        // request then computes the positions from the mapped prefix's
+                        // checkpoint.
+                        if let Some(entry) = self.cache.get_mut(&id) {
+                            entry.restore = None;
+                        }
                         import.imported(Vec::new())
                     } else {
                         self.count_import(None);

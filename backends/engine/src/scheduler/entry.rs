@@ -53,7 +53,8 @@ pub(super) struct Entry {
     /// holds it.
     pub(super) writes: bool,
     /// The checkpoint of its overwritten contexts to restore before its first row, by its
-    /// position in the request's state table, when its admission mapped a cached prefix.
+    /// position in the request's state table, when its admission mapped a cached prefix and no
+    /// import has since written the state past it into the live page.
     pub(super) restore: Option<u32>,
     /// The prompt positions a launched chunk scored, from the first: a chunk computed again
     /// scores none of them twice.
