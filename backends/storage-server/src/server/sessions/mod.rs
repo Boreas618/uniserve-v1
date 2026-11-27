@@ -255,6 +255,10 @@ pub(crate) struct Sessions {
     /// theirs was open: the pool rolls each back once its last session
     /// closes.
     rolled: BTreeSet<(String, u64)>,
+    /// The epochs a claim retired while a session of theirs was open or waited for its engine's
+    /// processes: the segments of each that no storage backs leave the pool's tables once its
+    /// last session closes ([`Self::retire_segments`]).
+    retired: BTreeSet<(String, u64)>,
     /// The version of the buffer pool's runtime interface each session agreed on when it
     /// opened, by its number in the pool, while it is open or waits for its engine's processes:
     /// its queue pair's records are of that version, and a restart's successor must speak it.
@@ -351,6 +355,8 @@ pub(crate) struct SessionsHandoff {
     remote: Vec<(Engine, BTreeSet<(u32, String)>)>,
     next: u64,
     rolled: Vec<(String, u64)>,
+    #[serde(default)]
+    retired: Vec<(String, u64)>,
     versions: Vec<(PoolSession, u32)>,
     /// The quarantined tasks, each by its deployment, its queue pair and its request's number.
     #[serde(default)]
@@ -632,6 +638,55 @@ impl Sessions {
             .send(move |pools| pools.roll_back(&named, epoch));
     }
 
+    /// A claim of `deployment` retired `epochs`, which end their retention of what they created:
+    /// each epoch's segments that no storage of the deployment backs any more (`retained` lists
+    /// the segments of the storages the server still holds) leave the pool's memory spaces
+    /// ([`polling::Pools::forget_retired`]) once no session of the epoch is open or waits for
+    /// its engine's processes, whose ranks may still map them. An epoch retired earlier whose
+    /// last session closed since leaves them now; call with no `epochs` once a session closed.
+    pub(super) fn retire_segments(
+        &mut self,
+        deployment: &str,
+        epochs: &[u64],
+        retained: BTreeSet<Segment>,
+    ) {
+        self.retired
+            .extend(epochs.iter().map(|epoch| (deployment.to_owned(), *epoch)));
+        let held: BTreeSet<u64> = self
+            .open
+            .keys()
+            .chain(self.gone.keys())
+            .filter(|(of, ..)| of == deployment)
+            .map(|(_, epoch, _)| *epoch)
+            .collect();
+        let ended: Vec<u64> = self
+            .retired
+            .iter()
+            .filter(|(of, epoch)| of == deployment && !held.contains(epoch))
+            .map(|(_, epoch)| *epoch)
+            .collect();
+        if ended.is_empty() {
+            return;
+        }
+        for epoch in &ended {
+            self.retired.remove(&(deployment.to_owned(), *epoch));
+        }
+
+        let named = deployment.to_owned();
+        let forgotten = self
+            .thread
+            .call(move |pools| pools.forget_retired(&named, &ended, &retained));
+        if let Err(error) = forgotten {
+            tracing::error!(%error, "the buffer pools' thread did not withdraw a retired epoch's segments");
+        }
+    }
+
+    /// Whether a retired epoch of `deployment` still waits for its last session to close before
+    /// its segments leave the pool's tables ([`Self::retire_segments`]).
+    pub(super) fn retiring_segments(&self, deployment: &str) -> bool {
+        self.retired.iter().any(|(of, _)| of == deployment)
+    }
+
     fn with(thread: polling::Thread, settings: &ServerSettings) -> io::Result<Self> {
         Ok(Self {
             thread,
@@ -652,6 +707,7 @@ impl Sessions {
             lost_here: Vec::new(),
             quarantined: BTreeMap::new(),
             rolled: BTreeSet::new(),
+            retired: BTreeSet::new(),
             versions: BTreeMap::new(),
             transfer_deadline: settings.transfer_deadline(),
             transports: settings.handoff_transports.clone(),
@@ -714,6 +770,7 @@ impl Sessions {
             remote: std::mem::take(&mut self.remote).into_iter().collect(),
             next: self.next,
             rolled: std::mem::take(&mut self.rolled).into_iter().collect(),
+            retired: std::mem::take(&mut self.retired).into_iter().collect(),
             versions: std::mem::take(&mut self.versions).into_iter().collect(),
             quarantined: std::mem::take(&mut self.quarantined)
                 .into_keys()
@@ -758,6 +815,7 @@ impl Sessions {
         sessions.remote = handoff.remote.into_iter().collect();
         sessions.next = handoff.next;
         sessions.rolled = handoff.rolled.into_iter().collect();
+        sessions.retired = handoff.retired.into_iter().collect();
         sessions.versions = handoff.versions.into_iter().collect();
         sessions.quarantined = handoff
             .quarantined
