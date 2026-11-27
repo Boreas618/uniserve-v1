@@ -300,8 +300,8 @@ fn a_step_launches_only_once_the_pool_placed_every_page_it_writes() {
     harness.run_until(20, |harness| harness.tokens(id).len() >= 2);
     let owner = harness.owner(id, A).unwrap();
     harness.pool.withhold(move |request, completion| {
-        matches!(request, Request::Grow { items, .. } if items.iter().any(|(of, _)| *of == owner))
-            && matches!(completion, Completion::Place { .. })
+        matches!(request, Request::Grow { .. })
+            && matches!(completion, Completion::Place { owner: of, .. } if *of == owner)
     });
 
     let mut idle = 0;

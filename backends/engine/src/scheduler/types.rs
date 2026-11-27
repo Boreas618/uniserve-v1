@@ -188,13 +188,7 @@ pub enum Message {
     /// running at the deadline migrates with a lend of its committed positions, for the KV
     /// cache's lease, instead of being evicted. The reply is sent once no request remains and
     /// every lend the drain made ended.
-    Drain(
-        MigrationCause,
-        Option<Instant>,
-        bool,
-        bool,
-        Sender<()>,
-    ),
+    Drain(MigrationCause, Option<Instant>, bool, bool, Sender<()>),
     /// What a schedule of this scheduler is instantiated over (`Preparation`): the reply,
     /// which another thread instantiates a schedule with beside serving.
     Prepare(Sender<super::package::Preparation>),
@@ -412,6 +406,10 @@ pub(super) fn owner_of(request: &runtime::Request) -> Option<OwnerId> {
         _ => None,
     }
 }
+
+/// One item of a `Grow`: the owner and its reaches, each a context class and the position after
+/// the last one the step needs placed in it.
+pub(super) type GrowItem = (OwnerId, Vec<(u8, u32)>);
 
 /// The stamps of a request that carries them.
 pub(super) fn stamps_of(request: &mut runtime::Request) -> Option<&mut runtime::Stamps> {

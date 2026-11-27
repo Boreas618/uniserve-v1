@@ -173,6 +173,12 @@ impl Scheduler {
         );
     }
 
+    /// Counts `calls` rows set aside from the step's answer because the buffer pool had not
+    /// placed their blocks in time ([`Scheduler::defer_withheld`]).
+    pub(super) fn count_left_out(&mut self, calls: u64) {
+        add(&mut self.stats.calls_without_blocks, calls);
+    }
+
     /// Counts the admission of request `id` at `at`: its wait from arrival, the prefix query of
     /// its prompt (SD §4.4), `prompt_len - 1` tokens, whose hit is counted once the machine
     /// mapped it (`Map::prefix`), and for a continuation the positions its record states its

@@ -28,6 +28,10 @@
 //!   of a detached owner is never mapped (**Forgotten owners**). The slot row it frees is free
 //!   at the pool only once the pool took it, after the stamps it waits for: the scheduler
 //!   attaches no owner to that row until the `Detach` is answered (`Scheduler::detaching`).
+//! - **A step's growth**: the `Grow`s of one step on one group leave as one request of every
+//!   item whose owner waits for nothing ([`Pair::submit_grows`]): the pool asks its allocator one
+//!   question for the step's pages instead of one per row, and the request stays outstanding
+//!   until each item's `Place` or `Shortage` was read ([`Pair::next_completion`]).
 //! - **Room**: a request is written only while the completion queue has room for the response of
 //!   every request outstanding and its own ([`Pair::post`]); its number is drawn as it is
 //!   written, so numbers rise in the order the pool takes them (BP §7, R1).
@@ -49,7 +53,7 @@ use std::time::{Duration, Instant};
 use storage::QueuePair;
 use storage::runtime::{self, Completion, GroupId, OwnerId, Page};
 
-use super::types::{Error, stamps_of, storage_error};
+use super::types::{Error, GrowItem, stamps_of, storage_error};
 use super::{Executor, LENGTH_WORD};
 
 /// The slot row no owner holds: a completion that names no owner is mapped under it.
@@ -94,6 +98,10 @@ pub(super) struct Pair {
     /// Every request written whose completion has not been read, by its number: the owner it
     /// acts for, the request, and the bytes of the completion queue its response may take.
     outstanding: HashMap<u64, (Option<OwnerId>, runtime::Request, usize)>,
+    /// Per outstanding `Grow` of more than one item, by its number, the owners of the items whose
+    /// `Place` or `Shortage` was not read yet: the pool responds to each item on its own, and an
+    /// owner whose item was answered waits for the `Grow` no more.
+    unanswered_items: HashMap<u64, Vec<OwnerId>>,
     /// The counter every number of the pair is drawn from; starts at 1, since the pool takes only
     /// numbers above every one it took and 0 is the number of what responds to no request.
     next_submission: u64,
@@ -158,6 +166,25 @@ fn taken_away(request: &runtime::Request) -> Option<Option<(u8, u32, u32)>> {
     }
 }
 
+/// The request of `owner`'s item of the `Grow` `request`: the same step's growth of that owner
+/// alone. `None` when `request` is no `Grow` or grows no such item.
+fn item_of(request: &runtime::Request, owner: OwnerId) -> Option<runtime::Request> {
+    let runtime::Request::Grow {
+        group,
+        stamp,
+        items,
+    } = request
+    else {
+        return None;
+    };
+    let item = items.iter().find(|(of, _)| *of == owner)?;
+    Some(runtime::Request::Grow {
+        group: *group,
+        stamp: *stamp,
+        items: vec![item.clone()],
+    })
+}
+
 /// Whether the positions `taken` (a request's, as [`taken_away`] states them) name position `at`
 /// of class `class`.
 fn names(taken: Option<(u8, u32, u32)>, class: u8, at: u32) -> bool {
@@ -182,6 +209,7 @@ impl Pair {
             stamping: BTreeMap::new(),
             pending_stamps: Vec::new(),
             outstanding: HashMap::new(),
+            unanswered_items: HashMap::new(),
             next_submission: 1,
             owners: HashMap::new(),
             unmapped: HashMap::new(),
@@ -375,6 +403,64 @@ impl Pair {
         self.enqueue(request, owner.zip(group));
     }
 
+    /// Takes the `Grow` items of one step on `group`, whose batch `stamp` writes their pages.
+    ///
+    /// The items of owners that wait for nothing leave together, as few requests as the
+    /// completion queue's room allows (each at most a quarter of a ring): the pool's ledger asks
+    /// the allocator one question per request, and the step launches once every item is placed,
+    /// so one request costs the step one round trip where one request per row costs one each, in
+    /// turn. An owner whose earlier requests still wait (behind its growth or behind a request
+    /// being stamped) keeps its own order: its item leaves alone, behind them, as
+    /// [`Pair::submit`] queues it.
+    pub(super) fn submit_grows(&mut self, group: GroupId, stamp: u64, items: Vec<GrowItem>) {
+        let bound = self.ring() / 4;
+        let mut together: Vec<GrowItem> = Vec::new();
+        let mut sizes = GrowBytes::default();
+        for item in items {
+            if self.waits(item.0) {
+                self.submit(runtime::Request::Grow {
+                    group,
+                    stamp,
+                    items: vec![item],
+                });
+                continue;
+            }
+
+            let Some(size) = self.item_bytes(&item.1) else {
+                // A reach of no context class: the pool refuses it, alone.
+                self.submit(runtime::Request::Grow {
+                    group,
+                    stamp,
+                    items: vec![item],
+                });
+                continue;
+            };
+            if !together.is_empty() && sizes.with(size).total(self.ring()) > bound {
+                self.submit(runtime::Request::Grow {
+                    group,
+                    stamp,
+                    items: std::mem::take(&mut together),
+                });
+                sizes = GrowBytes::default();
+            }
+            sizes = sizes.with(size);
+            together.push(item);
+        }
+        if !together.is_empty() {
+            self.submit(runtime::Request::Grow {
+                group,
+                stamp,
+                items: together,
+            });
+        }
+    }
+
+    /// Whether a request of `owner` submitted now would wait behind earlier ones of the owner:
+    /// those waiting for its growth, or one being stamped ([`Pair::enqueue`]).
+    fn waits(&self, owner: OwnerId) -> bool {
+        self.behind_grows.contains_key(&owner) || self.latest_stamping(owner).is_some()
+    }
+
     /// Queues `request` of `owned` (its owner and the owner's group, if it names one) behind the
     /// owner's requests waiting for its growth, behind its request being stamped, behind its
     /// unanswered `Grow`s when it gives up blocks, for its own stamp, or to be written.
@@ -431,18 +517,25 @@ impl Pair {
         self.held.push(request);
     }
 
-    /// Whether a `Grow` naming `owner` is held or outstanding: written and its completion not
-    /// read.
+    /// Whether a `Grow` naming `owner` is held or outstanding: written and the completion of
+    /// `owner`'s item not read.
     fn grows_unanswered(&self, owner: OwnerId) -> bool {
         let grows = |request: &runtime::Request| {
             matches!(request, runtime::Request::Grow { items, .. }
                 if items.iter().any(|(of, _)| *of == owner))
         };
         self.held.iter().any(grows)
-            || self
-                .outstanding
-                .values()
-                .any(|(_, request, _)| grows(request))
+            || self.outstanding.iter().any(|(number, (_, request, _))| {
+                grows(request) && self.item_unanswered(*number, owner)
+            })
+    }
+
+    /// Whether the outstanding request of number `number` still owes `owner`'s item a response:
+    /// a `Grow` of several items answers each on its own.
+    fn item_unanswered(&self, number: u64, owner: OwnerId) -> bool {
+        self.unanswered_items
+            .get(&number)
+            .is_none_or(|owners| owners.contains(&owner))
     }
 
     /// Queues again, in order, the requests of each owner that waited for its growth once no
@@ -638,6 +731,12 @@ impl Pair {
                     number,
                 });
             }
+            if let runtime::Request::Grow { items, .. } = &request
+                && items.len() > 1
+            {
+                let owners = items.iter().map(|(owner, _)| *owner).collect();
+                self.unanswered_items.insert(number, owners);
+            }
             self.outstanding.insert(number, (owner, request, bytes));
         }
         self.held.extend(requests);
@@ -672,12 +771,7 @@ impl Pair {
                 self.unsolicited(executor, &completion);
                 return Ok(Some((id, None, completion)));
             }
-            let (owner, request, _) = self.outstanding.remove(&id.0).ok_or_else(|| {
-                Error::Storage(format!(
-                    "a completion responds to request {}, which is not outstanding",
-                    id.0
-                ))
-            })?;
+            let (owner, request) = self.responded(id, &completion)?;
 
             let forgotten = owner.is_some_and(|owner| !self.owners.contains_key(&owner));
             // A commit's completion, whatever it is, outlives its owner's `Detach`: the machine's
@@ -708,6 +802,52 @@ impl Pair {
             return Ok(Some((id, Some(request), completion)));
         }
         Ok(None)
+    }
+
+    /// The owner and request a completion of number `id` responds to, the request no longer
+    /// outstanding once answered whole. A `Grow` of several items is answered item by item: each
+    /// `Place` or `Shortage` responds to its owner's item alone (the request of that one item),
+    /// and the `Grow` stays outstanding until its last item is answered; any other completion
+    /// (a `Refused`) answers it whole.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] when no request of number `id` is outstanding.
+    fn responded(
+        &mut self,
+        id: runtime::RequestId,
+        completion: &Completion,
+    ) -> Result<(Option<OwnerId>, runtime::Request), Error> {
+        let item_owner = match completion {
+            Completion::Place { owner, .. } => Some(*owner),
+            Completion::Shortage { owner } => *owner,
+            _ => None,
+        };
+        if let Some(owner) = item_owner
+            && let Some(left) = self.unanswered_items.get_mut(&id.0)
+        {
+            let item = self
+                .outstanding
+                .get(&id.0)
+                .and_then(|(_, request, _)| item_of(request, owner));
+            if let Some(item) = item {
+                left.retain(|of| *of != owner);
+                if left.is_empty() {
+                    self.unanswered_items.remove(&id.0);
+                    self.outstanding.remove(&id.0);
+                }
+                return Ok((Some(owner), item));
+            }
+        }
+
+        self.unanswered_items.remove(&id.0);
+        let (owner, request, _) = self.outstanding.remove(&id.0).ok_or_else(|| {
+            Error::Storage(format!(
+                "a completion responds to request {}, which is not outstanding",
+                id.0
+            ))
+        })?;
+        Ok((owner, request))
     }
 
     /// Passes a completion that gives entries to the executor (or keeps it for its owner's slot).
@@ -879,9 +1019,18 @@ impl Pair {
     /// still outstanding: it supersedes no completion still to be read.
     fn prune_given_up(&mut self) {
         let mut earliest: HashMap<OwnerId, u64> = HashMap::new();
-        for (&number, (owner, ..)) in &self.outstanding {
-            if let Some(owner) = owner {
-                let first = earliest.entry(*owner).or_insert(number);
+        for (&number, (owner, request, _)) in &self.outstanding {
+            // A `Grow` acts for each of its items' owners, until their items are answered.
+            let owners: Vec<OwnerId> = match request {
+                runtime::Request::Grow { items, .. } => items
+                    .iter()
+                    .map(|(of, _)| *of)
+                    .filter(|of| self.item_unanswered(number, *of))
+                    .collect(),
+                _ => owner.iter().copied().collect(),
+            };
+            for owner in owners {
+                let first = earliest.entry(owner).or_insert(number);
                 *first = (*first).min(number);
             }
         }
@@ -1005,13 +1154,7 @@ impl Pair {
     /// The most bytes the completion of `request` takes in the completion queue, with its number,
     /// variant and length word, padded, at most a whole ring (BP §11).
     fn response_bytes(&self, request: &runtime::Request) -> usize {
-        // The fields of the records (`evoserve_core::storage`): a key, a page, a list's length,
-        // a demand.
-        const KEY: usize = 32;
-        const PAGE: usize = 20;
-        const LIST: usize = 4;
-        const DEMAND: usize = 39;
-        let ring = self.queue.max_record() + LENGTH_WORD;
+        let ring = self.ring();
 
         let fields = match request {
             runtime::Request::Detach { .. }
@@ -1029,38 +1172,15 @@ impl Pair {
             runtime::Request::Pin { class, keys, .. } => self
                 .shape(*class)
                 .map(|shape| LIST + keys.len().saturating_mul(LIST + PAGE * shape.pages) + 4),
-            // One `Place` of its one item: the blocks of each reach it may place, each its class,
-            // position and pages; and before it the allocator's question about their pages,
-            // which the pool writes under number 0 and which must find room too (an `Ask` of
-            // one demand per page, `Answer` consuming it).
+            // One `Place` (or `Shortage`) per item, and before them the allocator's question
+            // about their pages ([`GrowBytes`]).
             runtime::Request::Grow { items, .. } => {
-                let place = items
+                return items
                     .iter()
-                    .try_fold(8 + 4 + LIST, |bytes: usize, (_, reaches)| {
-                        reaches.iter().try_fold(bytes, |bytes, (class, through)| {
-                            let shape = self.shape(*class)?;
-                            let blocks = match shape.positions {
-                                Some(positions) => through.div_ceil(positions.max(1)) as usize,
-                                None => 1,
-                            };
-                            let block = 1 + 4 + LIST + PAGE * shape.pages;
-                            Some(bytes.saturating_add(blocks.saturating_mul(block)))
-                        })
-                    });
-                let pages = items.iter().try_fold(0usize, |pages, (_, reaches)| {
-                    reaches.iter().try_fold(pages, |pages, (class, through)| {
-                        let shape = self.shape(*class)?;
-                        let blocks = match shape.positions {
-                            Some(positions) => through.div_ceil(positions.max(1)) as usize,
-                            None => 1,
-                        };
-                        Some(pages.saturating_add(blocks.saturating_mul(shape.pages)))
+                    .try_fold(GrowBytes::default(), |sizes, (_, reaches)| {
+                        Some(sizes.with(self.item_bytes(reaches)?))
                     })
-                });
-                place.zip(pages).map(|(place, pages)| {
-                    let ask = record_bytes(ring, 8 + 1 + LIST + DEMAND * pages + 1);
-                    place.saturating_add(ask)
-                })
+                    .map_or(ring, |sizes| sizes.total(ring));
             }
             _ => None,
         };
@@ -1071,6 +1191,70 @@ impl Pair {
     /// The block shape of context class `class`.
     fn shape(&self, class: u8) -> Option<ClassShape> {
         self.classes.get(usize::from(class)).copied().flatten()
+    }
+
+    /// The bytes of one ring, with its length word.
+    fn ring(&self) -> usize {
+        self.queue.max_record() + LENGTH_WORD
+    }
+
+    /// The most a `Grow` item of `reaches` adds to its request's response: its `Place` record
+    /// (the blocks of each reach it may place, each its class, position and pages) and the pages
+    /// it may ask the allocator for. `None` for a reach of no context class.
+    fn item_bytes(&self, reaches: &[(u8, u32)]) -> Option<GrowBytes> {
+        let (fields, pages) = reaches.iter().try_fold(
+            (8 + 4 + LIST, 0usize),
+            |(fields, pages), (class, through)| {
+                let shape = self.shape(*class)?;
+                let blocks = match shape.positions {
+                    Some(positions) => through.div_ceil(positions.max(1)) as usize,
+                    None => 1,
+                };
+                let block = 1 + 4 + LIST + PAGE * shape.pages;
+                Some((
+                    fields.saturating_add(blocks.saturating_mul(block)),
+                    pages.saturating_add(blocks.saturating_mul(shape.pages)),
+                ))
+            },
+        )?;
+        Some(GrowBytes {
+            places: record_bytes(self.ring(), fields),
+            pages,
+        })
+    }
+}
+
+// The fields of the records (`evoserve_core::storage`): a key, a page, a list's length, a demand.
+const KEY: usize = 32;
+const PAGE: usize = 20;
+const LIST: usize = 4;
+const DEMAND: usize = 39;
+
+/// The most a `Grow`'s response takes of the completion queue, summed over its items: a `Place`
+/// record per item (a `Shortage` is smaller), and the one question about every page the items
+/// may need, which the pool writes under number 0 and which must find room too (an `Ask` of one
+/// demand per page, `Answer` consuming it).
+#[derive(Clone, Copy, Debug, Default)]
+struct GrowBytes {
+    /// The bytes of the items' `Place` records, each padded.
+    places: usize,
+    /// The pages the items may ask for.
+    pages: usize,
+}
+
+impl GrowBytes {
+    /// These items' bytes and those of `item`.
+    fn with(self, item: GrowBytes) -> Self {
+        Self {
+            places: self.places.saturating_add(item.places),
+            pages: self.pages.saturating_add(item.pages),
+        }
+    }
+
+    /// The bytes of the whole response in a ring of `ring` bytes, at most the ring.
+    fn total(self, ring: usize) -> usize {
+        let ask = record_bytes(ring, 8 + 1 + LIST + DEMAND * self.pages + 1);
+        self.places.saturating_add(ask).min(ring)
     }
 }
 
