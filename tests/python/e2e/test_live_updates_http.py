@@ -2044,18 +2044,25 @@ GENERATION_PROMPTS = (
 )
 GENERATION_TOKENS = 96
 
-#: The ``main`` of the speculating deployment, and of its next package, which
-#: also registers the kernel package ``chunked-rms-norm`` for every
-#: ``add_rms_norm`` call of the model, traversing a row in chunks of 1024
-#: elements: a kernel other than the base's, at a function every step of
-#: the model computes, verifications among them.
+#: The ``main`` of a Qwen3.6 deployment.
 QWEN36_MAIN = "fn main() {\n    qwen36::register();\n}\n"
-CHUNKED_MAIN = (
-    "fn main() {\n"
-    "    qwen36::register();\n"
-    "    chunked_rms_norm::register(1024);\n"
-    "}\n"
-)
+
+#: A model package a kernel generation case serves: the package's name among
+#: the workspace's models, and the crate name its ``main`` registers.
+QWEN36 = ("qwen36", "qwen36")
+FLASH_NEXT = ("qwen4-exp", "qwen4_exp")
+
+
+def _model_main(crate: str, chunked: bool) -> str:
+    """The ``main`` of a deployment that registers the model crate `crate`
+    and, when `chunked`, also the kernel package ``chunked-rms-norm`` for
+    every ``add_rms_norm`` call of the model, traversing a row in chunks of
+    1024 elements: a kernel other than the base's, at a function every step
+    of the model computes, verifications among them.
+    """  # noqa: D205
+    kernel = "    chunked_rms_norm::register(1024);\n" if chunked else ""
+    return f"fn main() {{\n    {crate}::register();\n{kernel}}}\n"
+
 
 #: The engine's line for a generation its shadow sandbox verified
 #: (``backends/engine/src/process/mod.rs``): the largest relative difference
@@ -2129,11 +2136,16 @@ class _Loop:
 
 
 def _kernel_generation(
-    deployments: Deployments, repository: Path, name: str, options: Config
+    deployments: Deployments,
+    repository: Path,
+    name: str,
+    options: Config,
+    model: tuple[str, str] = QWEN36,
 ) -> dict[str, Any]:
-    """Serve Qwen3.6 as its model package with `options` and, while a closed
-    loop of greedy requests runs, apply the same package with the kernel
-    package ``chunked-rms-norm`` registered beside the model.
+    """Serve the model package `model` (:data:`QWEN36`, :data:`FLASH_NEXT`)
+    with `options` and, while a closed loop of greedy requests runs, apply
+    the same package with the kernel package ``chunked-rms-norm`` registered
+    beside the model.
 
     Holds what every such update states: it is a generation the engine's
     shadow sandbox verified within the deployment's shadow bounds, it
@@ -2141,12 +2153,16 @@ def _kernel_generation(
     after the commit, and every response of a prompt holds to its first by
     vLLM's near-tie rule. Returns the update's record.
     """  # noqa: D205
+    package, crate = model
     serving = {
         "evoserve": {"path": str(packages.package_dir(repository, "evoserve"))},
-        "qwen36": {"path": str(packages.package_dir(repository, "qwen36"))},
+        package: {"path": str(packages.package_dir(repository, package))},
     }
     with deployments.serve(
-        options, name=name, dependencies=serving, main=QWEN36_MAIN
+        options,
+        name=name,
+        dependencies=serving,
+        main=_model_main(crate, chunked=False),
     ) as server:
         assert server.package is not None
         loop = _Loop(server.base_url, name, GENERATION_PROMPTS)
@@ -2167,7 +2183,7 @@ def _kernel_generation(
                         )
                     },
                 },
-                main=CHUNKED_MAIN,
+                main=_model_main(crate, chunked=True),
             )
             record = admin.revision(admin.run(server))
 
@@ -2262,6 +2278,45 @@ def test_a_recurrent_deployments_kernel_generation_is_verified_and_commits(
         },
     )
     _kernel_generation(deployments, repository, name, options)
+
+
+@pytest.mark.model("qwen4_exp")
+def test_a_kernel_generation_of_a_model_that_opens_with_device_kernels_commits(
+    deployments: Deployments, repository: Path
+):
+    """A kernel generation of a deployment whose model's opening launches
+    device kernels is verified in its shadow sandbox and commits, and the
+    requests go on as they would.
+
+    Qwen3.8 Flash Next serves in NVFP4 as its model package: opening it
+    launches kernels that write tables its load allocates, which the
+    sandbox's model of the generation computes with as the serving model
+    does. While a closed loop of greedy requests runs, the package gains the
+    kernel package ``chunked-rms-norm``, a generation of other modules, whose
+    model the sandbox opens over the serving weights; the sandbox passes it
+    within the deployment's shadow bounds, the update commits, no request
+    fails, requests keep completing on the new kernel, and every response of
+    a prompt holds to its first by vLLM's near-tie rule.
+
+    The checkpoint's weights take about 120 GB of a GB200's memory: the
+    deployment holds 0.85 of it and sizes its arena from what the weights
+    leave, which holds two requests of 8192 positions at once,
+    rather than the fixed arena of the module's other deployments.
+    """  # noqa: D205
+    name = "flash-next-live-kernels"
+    sized = {
+        key: value for key, value in OPTIONS.items() if key != "kv_cache_config"
+    }
+    options = merged(
+        sized,
+        {
+            "model": CHECKPOINTS["qwen3.8-flash-next-nvfp4"].model,
+            "served_model_name": name,
+            "max_model_len": 8192,
+            "mem_fraction_static": 0.85,
+        },
+    )
+    _kernel_generation(deployments, repository, name, options, FLASH_NEXT)
 
 
 @pytest.mark.model("qwen3.6")

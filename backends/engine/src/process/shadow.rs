@@ -1946,7 +1946,6 @@ impl Session {
 
         let model = load_model_weights(
             &aimed,
-            meta.as_ref(),
             rank.store.as_ref(),
             &experts,
             (rank.device, &kernels),
