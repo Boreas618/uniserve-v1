@@ -1934,7 +1934,9 @@ def row(run_name: str, entry: dict) -> list[str]:
         entry.get("status", ""),
         kind(switch),
         str(switch.get("effect") or ""),
-        f"{switch['wall_s']:.1f} / {recorded}" if "wall_s" in switch else "",
+        f"{switch['wall_s']:.1f} / {recorded}"
+        if switch.get("wall_s") is not None
+        else "",
         str(switch_ms),
         f"{during['ok']} ok / {during['failed']} failed" if during else "",
         stall(entry.get("client_stalls")),
@@ -1967,9 +1969,25 @@ def report(arguments: argparse.Namespace) -> int:
         "| " + " | ".join(COLUMNS) + " |",
         "|" + " --- |" * len(COLUMNS),
     ]
+    # A cell's verdict a later reading corrects (a judgement the driver of the
+    # run could not make), by run and cell: its status and why. The records
+    # themselves stay as the run wrote them.
+    corrections = {}
+    corrected = root / "corrections.jsonl"
+    if corrected.exists():
+        for line in corrected.read_text().splitlines():
+            fix = json.loads(line)
+            corrections[(fix["run"], fix["cell"])] = fix
     for cells in sorted(root.glob("*/cells.jsonl")):
         for line in cells.read_text().splitlines():
             entry = json.loads(line)
+            fix = corrections.get((cells.parent.name, entry["cell"]))
+            if fix is not None:
+                entry = {
+                    **entry,
+                    "status": f"{fix['status']} (corrected)",
+                    "first_error": fix["why"],
+                }
             lines.append(
                 "| " + " | ".join(row(cells.parent.name, entry)) + " |"
             )
