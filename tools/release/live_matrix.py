@@ -564,49 +564,30 @@ def check_floors(hosts: Hosts) -> None:
             )
 
 
-@contextmanager
-def held_locks(
-    host: str, gpus: list[int], wait: bool = False
-) -> Iterator[None]:
-    """Hold this host's GPU lock files of `gpus` until the block ends.
-
-    Without `wait`, a lock another case holds ends the run. With it, the
-    locks are tried together every :data:`LOCK_RETRY_S` seconds until all
-    are free at once: a lock taken while another is busy is let go again, so
-    a waiting run never holds part of a host another case could take whole.
-    """
-    while True:
-        held = []
-        busy = None
-        for gpu in gpus:
-            descriptor = os.open(LOCKS / f"{host}-{gpu}.lock", os.O_RDWR)
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                os.close(descriptor)
-                busy = gpu
-                break
-            held.append(descriptor)
-        if busy is None:
-            break
-        for descriptor in held:
+def take_locks(host: str, gpus: list[int]) -> list[int] | int:
+    """Take this host's GPU lock files of `gpus` together: their descriptors,
+    or the first GPU whose lock another case holds (every lock taken before
+    it let go again).
+    """  # noqa: D205
+    held = []
+    for gpu in gpus:
+        descriptor = os.open(LOCKS / f"{host}-{gpu}.lock", os.O_RDWR)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
             os.close(descriptor)
-        if not wait:
-            raise SystemExit(
-                f"the GPU lock {host}-{busy} is held by another case"
-            )
-        time.sleep(LOCK_RETRY_S)
-    try:
-        yield
-    finally:
-        for descriptor in held:
-            os.close(descriptor)
+            for taken in held:
+                os.close(taken)
+            return gpu
+        held.append(descriptor)
+    return held
 
 
-@contextmanager
-def held_peer_locks(peer: str, gpus: list[int], tag: str) -> Iterator[None]:
-    """Hold the peer's GPU lock files of `gpus` through a process there that
-    sleeps under them until the block ends.
+def take_peer_locks(
+    peer: str, gpus: list[int], tag: str
+) -> subprocess.Popen[str] | str:
+    """Take the peer's GPU lock files of `gpus` through a process there that
+    sleeps under them: the process, or why it holds none.
     """  # noqa: D205
     script = "".join(
         f"exec {9 - index}>{LOCKS}/{peer}-{gpu}.lock; "
@@ -623,17 +604,62 @@ def held_peer_locks(peer: str, gpus: list[int], tag: str) -> Iterator[None]:
     line = holder.stdout.readline().strip()
     if line != "HELD":
         holder.wait()
-        raise SystemExit(
-            f"{peer}: the GPU locks are not free ({line or 'no answer'})"
-        )
+        return line or "no answer"
+    return holder
+
+
+@contextmanager
+def held_locks(
+    host: str,
+    gpus: list[int],
+    peer: tuple[str, list[int], str] | None,
+    wait: bool,
+) -> Iterator[None]:
+    """Hold this host's GPU lock files of `gpus`, and with `peer` (the peer,
+    its GPUs and the tag of the process that holds their locks there) the
+    peer's, all together, until the block ends.
+
+    Without `wait`, a lock another case holds ends the run. With it, every
+    lock is tried together each :data:`LOCK_RETRY_S` seconds until all are
+    free at once: a lock taken while another is busy is let go again, so a
+    waiting run never holds part of the GPUs another case could take whole.
+    """  # noqa: D205
+    while True:
+        taken = take_locks(host, gpus)
+        if isinstance(taken, int):
+            busy = f"{host}-{taken}"
+        elif peer is None:
+            holder = None
+            break
+        else:
+            holder = take_peer_locks(*peer)
+            if not isinstance(holder, str):
+                break
+            busy = f"{peer[0]} ({holder})"
+            for descriptor in taken:
+                os.close(descriptor)
+        if not wait:
+            raise SystemExit(
+                f"the GPU locks of {busy} are held by another case"
+            )
+        time.sleep(LOCK_RETRY_S)
     try:
         yield
     finally:
-        subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", peer, f"pkill -f '^{tag}'"],
-            check=False,
-        )
-        holder.wait()
+        if holder is not None:
+            subprocess.run(
+                [
+                    "ssh",
+                    "-o",
+                    "BatchMode=yes",
+                    peer[0],
+                    f"pkill -f '^{peer[2]}'",
+                ],
+                check=False,
+            )
+            holder.wait()
+        for descriptor in taken:
+            os.close(descriptor)
 
 
 def calibrate(
@@ -1380,6 +1406,13 @@ def breakdown(log: Path, offset: int) -> dict:
             found["captured_buckets"] += 1
         elif "asks the daemon for room" in message:
             found["room_asked"].append(moment)
+        elif "communicator initialized" in message:
+            # A collective group's shape: its size, whether every rank lies
+            # on this host and whether it uses NVLink multicast, and its
+            # NCCL initialization time.
+            found.setdefault("communicators", []).append(
+                dict(re.findall(r"(\w+)=(\S+)", message))
+            )
         if line["level"] in ("WARN", "ERROR") and len(found["warnings"]) < 5:
             found["warnings"].append(f"{moment} {message[:240]}")
     return found
@@ -1441,15 +1474,15 @@ def run(arguments: argparse.Namespace) -> int:
 
     check_floors(hosts)
     with ExitStack() as owned:
-        owned.enter_context(held_locks(leader, gpus, arguments.wait_for_locks))
-        if hosts.peer is not None:
-            owned.enter_context(
-                held_peer_locks(
-                    hosts.peer,
-                    peer_gpus,
-                    f"live-matrix-{plan.model.split('/')[1].split('@')[0]}",
-                )
+        tag = f"live-matrix-{plan.model.split('/')[1].split('@')[0]}"
+        owned.enter_context(
+            held_locks(
+                leader,
+                gpus,
+                (hosts.peer, peer_gpus, tag) if hosts.peer else None,
+                arguments.wait_for_locks,
             )
+        )
 
         # Every Transfer Server copies by a calibration of its host's GPUs at
         # one path (a two-host plan's on both hosts, with NIXL's READs),
@@ -1907,7 +1940,8 @@ def main() -> int:
     running.add_argument(
         "--wait-for-locks",
         action="store_true",
-        help="wait until this host's GPU locks are all free at once",
+        help="wait until the GPU locks of this host (and the peer) are all "
+        "free at once",
     )
     running.add_argument(
         "--cells",
