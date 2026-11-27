@@ -9,7 +9,7 @@
 //! | --- | --- | --- |
 //! | `Admit` | execution-cache entry ([`Entry`]), `Attach` of a fresh owner | — |
 //! | `Next` | the model's `next` over the request's view | `Next::answer` |
-//! | `Grow` | `Request::Grow` of the owner's reaches, stamped with the batch that writes them | `Place` → `placed`, `Shortage` → `short` |
+//! | `Grow` | the owner's reaches as an item of the step's `Request::Grow` on its group, stamped with the batch that writes them | the item's `Place` → `placed`, `Shortage` → `short` |
 //! | `Launch` | one token batch per function of the group's rows ([`Scheduler::token_batch`]) | every part's output → `finished` |
 //! | `Publish` | `Request::Commit` per block (a tail's with its token count) | the identities of the blocks committed → `learned` |
 //! | `Map` | `Request::Pin` per run of consecutive blocks of an admission's cached prefix; `Request::Clone` of each tail an admission continues from; a restore of the live state | — |
@@ -59,7 +59,7 @@ use evoserve_core::serving::{
 };
 use proto::request::{Event, FinishReason, PositionLogprobs, RejectionKind, RequestId, StopReason};
 use storage::Key;
-use storage::runtime::{self, Completion, OwnerId};
+use storage::runtime::{self, Completion, GroupId, OwnerId};
 
 use crate::batch::{Batch, BatchId, BatchOutput, CallStatus, ErrorCode};
 use crate::package::Waiting;
@@ -68,7 +68,7 @@ use super::Scheduler;
 use super::entry::Entry;
 use super::package::Fault;
 use super::probes::{BlockEvent, DEVICE};
-use super::types::Error;
+use super::types::{Error, GrowItem};
 
 /// The rejection of a waiting request the deployment's schedule named in its `reject`.
 const REJECTED: &str = "the deployment's schedule rejected the request while it waited";
@@ -677,12 +677,15 @@ impl Scheduler {
         if !rows.iter().any(|(_, placed)| *placed) {
             return;
         }
+        let mut left_out = 0;
         for (request, placed) in rows {
             if !placed {
                 tracing::debug!(request, "a withheld row is set aside from the open answer");
                 self.take(Input::Defer { request });
+                left_out += 1;
             }
         }
+        self.count_left_out(left_out);
         self.perform();
         if !self.serving.deciding() {
             self.answer_asked = None;
@@ -1484,9 +1487,15 @@ impl Scheduler {
         true
     }
 
-    /// The step's `Grow`s: one `Request::Grow` per owner, stamped with the sequence of the last
-    /// batch of the step on the owner's group, which writes the pages (the group's batches
-    /// submitted, and one per function its requests' rows of the step run).
+    /// The step's `Grow`s, stamped per group with the sequence of the last batch of the step on
+    /// the group, which writes the pages (the group's batches submitted, and one per function its
+    /// requests' rows of the step run). The items of one group leave together
+    /// (`Pair::submit_grows`): the pool asks its allocator one question for the step's pages,
+    /// so the step waits for one round trip rather than one per row in turn. The pool checks a
+    /// request's items before it changes anything and refuses the request whole when one of them
+    /// fails (an owner moving, a position a copy writes, more bytes than an arena holds); such a
+    /// request is asked again item by item, so one row's refusal does not short the step's other
+    /// rows ([`Scheduler::grow_alone`]).
     fn grow(&mut self, grows: Vec<Grow>) {
         let mut functions: HashMap<usize, Vec<u32>> = HashMap::new();
         for grow in &grows {
@@ -1500,6 +1509,8 @@ impl Scheduler {
             }
         }
 
+        // The items per group, in the machine's order, with the stamp of the group's step.
+        let mut steps: Vec<(GroupId, u64, Vec<GrowItem>)> = Vec::new();
         for grow in grows {
             let id = RequestId(grow.request());
             let index = grow.group() as usize;
@@ -1526,12 +1537,32 @@ impl Scheduler {
                     reaches.push((class, checkpoint));
                 }
             }
-            self.pair.submit(runtime::Request::Grow {
-                group,
-                stamp,
-                items: vec![(owner, reaches)],
-            });
+            match steps
+                .iter_mut()
+                .find(|(of, at, _)| *of == group && *at == stamp)
+            {
+                Some((.., items)) => items.push((owner, reaches)),
+                None => steps.push((group, stamp, vec![(owner, reaches)])),
+            }
             self.growing.insert(owner, grow);
+        }
+        for (group, stamp, items) in steps {
+            self.pair.submit_grows(group, stamp, items);
+        }
+    }
+
+    /// Asks again, each alone, the items of a `Grow` of several items the pool refused whole,
+    /// those whose step still waits for them: the pool refused the request for one item's sake,
+    /// and each item is placed, short or refused on its own.
+    fn grow_alone(&mut self, group: GroupId, stamp: u64, items: &[GrowItem]) {
+        for item in items {
+            if self.growing.contains_key(&item.0) {
+                self.pair.submit(runtime::Request::Grow {
+                    group,
+                    stamp,
+                    items: vec![item.clone()],
+                });
+            }
         }
     }
 
@@ -3837,6 +3868,16 @@ impl Scheduler {
                     self.perform();
                     self.relieve(id, index, top, credited, "shortage");
                 }
+            }
+            (
+                runtime::Request::Grow {
+                    group,
+                    stamp,
+                    items,
+                },
+                Completion::Refused { .. },
+            ) if items.len() > 1 => {
+                self.grow_alone(*group, *stamp, items);
             }
             (runtime::Request::Grow { items, .. }, Completion::Refused { cause }) => {
                 let mut short = Vec::new();

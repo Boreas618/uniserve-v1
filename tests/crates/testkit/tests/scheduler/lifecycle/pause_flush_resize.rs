@@ -385,8 +385,13 @@ fn a_change_of_numerics_withdraws_the_answer_a_pause_split_the_placements_of() {
     }
     // The second request's reservations wait at the pool while the first one's are placed.
     let owner = harness.owner(second, A);
-    harness.pool.withhold(move |request, _| {
-        matches!(request, Request::Grow { items, .. } if items.iter().any(|(of, _)| Some(*of) == owner))
+    harness.pool.withhold(move |request, completion| {
+        matches!(request, Request::Grow { .. })
+            && matches!(
+                completion,
+                Completion::Place { owner: of, .. } | Completion::Shortage { owner: Some(of) }
+                    if Some(*of) == owner
+            )
     });
     harness.step();
     harness.step();
@@ -441,8 +446,8 @@ fn a_change_of_numerics_withdraws_a_row_set_aside_while_no_answer_is_open() {
     // The second request's next placements wait at the pool; the first one's are placed.
     let owner = harness.owner(second, A);
     harness.pool.withhold(move |request, completion| {
-        matches!(request, Request::Grow { items, .. } if items.iter().any(|(of, _)| Some(*of) == owner))
-            && matches!(completion, Completion::Place { .. })
+        matches!(request, Request::Grow { .. })
+            && matches!(completion, Completion::Place { owner: of, .. } if Some(*of) == owner)
     });
     // Its row is set aside, and the first request decodes on without it to its end.
     harness.run_until(80, |harness| {

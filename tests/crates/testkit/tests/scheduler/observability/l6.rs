@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 
 use proto::request::{Event, FinishReason, RequestId};
-use storage::runtime::{Completion, Request};
+use storage::runtime::{Completion, OwnerId, Request};
 
 use crate::harness::{Deployment, Harness, chat_image, token};
 
@@ -114,9 +114,10 @@ fn withhold_placements(harness: &mut Harness) {
     assert!(decodes(harness), "request {} never decoded", STARVED.0);
     let group = harness.batches_of(STARVED).last().unwrap().group;
     let owner = harness.owner(STARVED, group).unwrap();
+    // A `Grow` is answered item by item: the placements withheld are those of its item.
     harness.pool.withhold(move |request, completion| {
-        matches!(request, Request::Grow { items, .. } if items.iter().any(|(of, _)| *of == owner))
-            && matches!(completion, Completion::Place { .. })
+        matches!(request, Request::Grow { .. })
+            && matches!(completion, Completion::Place { owner: of, .. } if *of == owner)
     });
 
     let mut left_out = 0;
@@ -171,15 +172,20 @@ fn ended(mut run: Run) {
     }
 
     // Every completion of a request (number 0 states the pool's own questions, moves and freed
-    // places) responded to a request it took, once.
-    let responded: Vec<u64> = harness
+    // places) responded to a request it took, once: a `Grow` once per item, its `Place` or
+    // `Shortage` naming the item's owner.
+    let responded: Vec<(u64, Option<OwnerId>)> = harness
         .pool
         .completions()
         .iter()
-        .map(|(_, id, _)| id.0)
-        .filter(|id| *id != 0)
+        .filter(|(_, id, _)| id.0 != 0)
+        .map(|(_, id, completion)| match completion {
+            Completion::Place { owner, .. } => (id.0, Some(*owner)),
+            Completion::Shortage { owner } => (id.0, *owner),
+            _ => (id.0, None),
+        })
         .collect();
-    let unique: HashSet<u64> = responded.iter().copied().collect();
+    let unique: HashSet<(u64, Option<OwnerId>)> = responded.iter().copied().collect();
     assert_eq!(unique.len(), responded.len());
     let refused = harness
         .responses()

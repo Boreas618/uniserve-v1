@@ -145,7 +145,9 @@ pub struct SchedulerStats {
     /// Per-domain accounting, in `prefill`, `decode`, `flow` order.
     pub domain_stats: Vec<DomainSchedulerStats>,
     /// Calls left out of a step in the interval because blocks they write had not arrived from
-    /// the buffer pool: the request's `Allocate` was still outstanding when the call was due.
+    /// the buffer pool: the step's other rows were placed, and the call's `Grow` was still
+    /// unanswered a step's device time (at least 1 ms) after the step asked it, so the step
+    /// launched without it and a later step carries it.
     pub calls_without_blocks: u64,
     /// Imports of a handoff's lend that the buffer pool responded to with `Imported` in the interval: the
     /// prompts this replica continues from what a prefill replica computed.

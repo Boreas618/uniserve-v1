@@ -16,8 +16,9 @@ use proto::request::{
     CachePolicy, CacheResume, Event, FinishReason, GenerationRequest, MigrationCause, RequestId,
     SamplingParams,
 };
+use storage::runtime::{Completion, Request};
 
-use crate::harness::{Deployment, row_positions, sharing, token};
+use crate::harness::{A, Deployment, row_positions, sharing, token};
 
 /// The calls a report counts in `domain` as launched and as completed.
 fn domain(report: &SchedulerStats, domain: &str) -> (u64, u64) {
@@ -401,4 +402,39 @@ fn a_continuation_counts_the_positions_it_resumed_and_those_it_computes_again() 
             "flushed: {flushed}"
         );
     }
+}
+
+/// A call left out of a step because the buffer pool had not placed its blocks while the step's
+/// other rows were placed is counted (`calls_without_blocks`): no call is left out while every
+/// placement arrives; then the pool withholds the second request's placements, its row is set
+/// aside from the steps and the first request decodes on.
+#[test]
+fn a_call_left_out_of_a_step_for_its_late_blocks_is_counted() {
+    let left_out = |reports: &[&SchedulerStats]| -> u64 {
+        reports
+            .iter()
+            .map(|report| report.calls_without_blocks)
+            .sum()
+    };
+    let mut harness = Deployment::tokens().build();
+    let first = harness.submit(token(1, 9, 40));
+    let second = harness.submit(token(2, 9, 40));
+    harness.run_until(60, |harness| {
+        harness.tokens(first).len() >= 2 && harness.tokens(second).len() >= 2
+    });
+    harness.next_report();
+    assert_eq!(left_out(&harness.reports()), 0);
+
+    let owner = harness.owner(second, A);
+    harness.pool.withhold(move |request, completion| {
+        matches!(request, Request::Grow { .. })
+            && matches!(completion, Completion::Place { owner: of, .. } if Some(*of) == owner)
+    });
+    let decoded = harness.tokens(first).len();
+    harness.run_until(200, |harness| {
+        harness.pool.withheld() > 0 && harness.tokens(first).len() >= decoded + 5
+    });
+    harness.next_report();
+
+    assert!(left_out(&harness.reports()) >= 1);
 }

@@ -152,7 +152,8 @@ struct State {
     unchecked: Vec<(GroupId, Request)>,
     /// What the buffer pool took and wrote, by request number.
     requests: HashMap<u64, Request>,
-    responses: HashMap<u64, Completion>,
+    /// Every completion the pool wrote for a request: one per item of a `Grow`.
+    responses: HashMap<u64, Vec<Completion>>,
     violations: Vec<String>,
 }
 
@@ -416,7 +417,11 @@ impl FakeExecutor {
 
     /// The buffer pool responded to request `id` with `completion`.
     pub(crate) fn responded(&self, id: runtime::RequestId, completion: &Completion) {
-        self.lock().responses.insert(id.0, completion.clone());
+        self.lock()
+            .responses
+            .entry(id.0)
+            .or_default()
+            .push(completion.clone());
     }
 }
 
@@ -823,7 +828,9 @@ impl Executor for FakeExecutor {
         // The queue pair passes a response whole, or the part of it whose positions no later
         // request of its owner took away (`Pair::map`, superseded entries).
         let responses = match (state.requests.get(&id.0), state.responses.get(&id.0)) {
-            (Some(asked), Some(responded)) => part_of((&request, &completion), (asked, responded)),
+            (Some(asked), Some(responded)) => responded
+                .iter()
+                .any(|responded| part_of((&request, &completion), (asked, responded))),
             _ => false,
         };
         if !responses {
@@ -962,7 +969,8 @@ impl Executor for FakeExecutor {
 }
 
 /// Whether `given` (a request and the completion passed for it) is the pool's response
-/// `responded` to it, or a part of it: a `Place` of some of its blocks, or a `Pin` of a run of its
+/// `responded` to it, or a part of it: a `Place` of some of its blocks (for the request or the
+/// item of it the `Place` answers), or a `Pin` of a run of its
 /// keys with the blocks pinned for them.
 fn part_of(given: (&Request, &Completion), responded: (&Request, &Completion)) -> bool {
     if given == responded {
@@ -987,7 +995,7 @@ fn part_of(given: (&Request, &Completion), responded: (&Request, &Completion)) -
                 },
             ),
         ) => {
-            request == asked
+            item_of(request, asked)
                 && owner == of
                 && through == reached
                 && blocks.iter().all(|block| placed.contains(block))
@@ -1028,6 +1036,26 @@ fn part_of(given: (&Request, &Completion), responded: (&Request, &Completion)) -
                 && pinned.get(start..end) == Some(blocks.as_slice())
         }
         _ => false,
+    }
+}
+
+/// Whether `given` is the request `asked`, or the request of one of its items: a `Grow` of
+/// several items is answered item by item, and its `Place` is passed with its item's request.
+fn item_of(given: &Request, asked: &Request) -> bool {
+    match (given, asked) {
+        (
+            Request::Grow {
+                group,
+                stamp,
+                items,
+            },
+            Request::Grow {
+                group: of,
+                stamp: at,
+                items: all,
+            },
+        ) if items.len() == 1 => group == of && stamp == at && all.contains(&items[0]),
+        _ => given == asked,
     }
 }
 
