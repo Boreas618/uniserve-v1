@@ -285,8 +285,10 @@ enum DraftTail<'a> {
     FinalNorm(&'a RmsNorm),
 }
 
+/// What a draft block hands the next: the streams, their spread and the next block's normalized
+/// input (boxed, as `BlockOut`), or the final normalized rows.
 enum DraftOut {
-    Streams(Tensor, Spread, NormQuant),
+    Streams(Box<(Tensor, Spread, NormQuant)>),
     Normalized(Tensor),
 }
 
@@ -376,7 +378,7 @@ impl DraftBlock {
                     sm100,
                     swizzle_wq_kv,
                 )?;
-                Ok(DraftOut::Streams(h_next, ffn_spread, (nx, nc, ns)))
+                Ok(DraftOut::Streams(Box::new((h_next, ffn_spread, (nx, nc, ns)))))
             }
             DraftTail::FinalNorm(final_norm) => {
                 let normalized = streams.all_reduce_write_and_read_norm(
@@ -744,7 +746,8 @@ impl Dspark {
                 &draft_plane,
                 rope,
             )? {
-                DraftOut::Streams(next, spread, next_input) => {
+                DraftOut::Streams(streams) => {
+                    let (next, spread, next_input) = *streams;
                     h = Some(next);
                     pre = Some(spread);
                     pre_input = Some(next_input);
