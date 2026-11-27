@@ -215,7 +215,10 @@ fn a_request_whose_computed_block_the_group_holds_runs_on_over_its_own_copy() {
                 if of == owner && key == keys[2]
         )
     });
-    assert!(kept, "the computed block is committed under the group's key and kept as a duplicate");
+    assert!(
+        kept,
+        "the computed block is committed under the group's key and kept as a duplicate"
+    );
     assert!(
         harness.finished_with(same, FinishReason::MaxTokens),
         "{:?}",
@@ -520,4 +523,52 @@ fn a_resumed_request_clones_the_partial_last_block_its_predecessor_left() {
         "its first call decodes the last token of its context"
     );
     assert_eq!(harness.tokens(id).len(), 20, "it continues its budget");
+}
+
+/// A clone whose copy the group's workers have not finished by its bound (the prefetch timeouts
+/// of the block it moves) is given up through the group (`Finish { ok: false }`), and its
+/// request, whose prefix lacks the positions the clone should have filled, ends as migratable,
+/// to compute them where the daemon submits it again (`kv_cache_config.prefetch_timeout_base`).
+#[test]
+fn a_clone_past_its_bound_is_given_up_and_its_request_migrates() {
+    let mut harness = Deployment::tokens().build();
+    let id = harness.submit(token(1, 6, 20));
+    let (_, generated, _) = migrate(&mut harness, id, 5);
+    harness.run(5);
+
+    // The group's batches stay on the device: the clone's copy does not finish.
+    harness.fake.hold();
+    let mut resumed = token(1, 6, 20);
+    resumed.generated_token_ids = generated;
+    let skip = harness.taken().len();
+    harness.submit(resumed);
+    harness.run_until(30, |harness| {
+        read_requests(harness, skip)
+            .iter()
+            .any(|request| matches!(request, Request::Clone { .. }))
+    });
+    harness.run(5);
+    assert!(harness.terminal(id).is_none());
+
+    harness.advance(proto::config::DEFAULT_PREFETCH_TIMEOUT_BASE * 2);
+    harness.run(5);
+    let given_up = harness
+        .taken()
+        .into_iter()
+        .skip(skip)
+        .any(|request| matches!(request, Request::Finish { ok: false, .. }));
+    assert!(given_up, "the copy is given up through its group");
+    harness.fake.resume();
+    harness.run_until(50, |harness| harness.terminal(id).is_some());
+    assert!(
+        matches!(
+            harness.terminal(id),
+            Some(Event::Migratable {
+                cause: MigrationCause::Transfer,
+                ..
+            })
+        ),
+        "{:?}",
+        harness.events(id)
+    );
 }

@@ -39,6 +39,7 @@
 //!   ([`Pair::map`]).
 
 use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
 use storage::QueuePair;
 use storage::runtime::{self, Completion, GroupId, OwnerId, Page};
@@ -60,7 +61,8 @@ struct Owner {
 /// request, and the requests of its owner submitted after it, which wait behind it.
 #[derive(Debug)]
 struct Stamping {
-    owner: OwnerId,
+    /// The owner the request acts for; `None` for the give-up of a store's copy, which names none.
+    owner: Option<OwnerId>,
     group: GroupId,
     request: runtime::Request,
     following: Vec<runtime::Request>,
@@ -119,6 +121,15 @@ pub(super) struct Pair {
     /// a completion that gives the owner entries and was submitted before it may still be read
     /// (**Superseded entries**).
     given_up: Vec<GivenUp>,
+    /// Every copy the executor was passed and whose `Finish` was not answered, by the number of
+    /// the request its `Copy` responds to: the group whose workers carry it out, the owner whose
+    /// pages it fills (none for a store), and its bound, past which it is given up
+    /// ([`Pair::give_up_late_copies`]).
+    copies: HashMap<u64, (GroupId, Option<OwnerId>, Instant)>,
+    /// The time the bounds of copies are read on, as the scheduler last stated it, and the
+    /// timeouts a copy's bound is set from: `prefetch_timeout_base`, and
+    /// `prefetch_timeout_per_ki_token` for every 1024 tokens it moves ([`Pair::set_bounds`]).
+    bounds: (Instant, Duration, Duration),
 }
 
 /// A written request that takes entries of `owner` away: the positions `[from, to)` of class
@@ -176,7 +187,96 @@ impl Pair {
             behind_grows: HashMap::new(),
             filling: HashMap::new(),
             given_up: Vec::new(),
+            copies: HashMap::new(),
+            bounds: (Instant::now(), Duration::ZERO, Duration::ZERO),
         }
+    }
+
+    /// States the time copies' bounds are read on and the timeouts they are set from, before
+    /// the completions of a step are read.
+    pub(super) fn set_bounds(&mut self, now: Instant, base: Duration, per_ki_token: Duration) {
+        self.bounds = (now, base, per_ki_token);
+    }
+
+    /// The bound of a copy that moves `tokens` tokens, from the time last stated.
+    fn bound_of(&self, tokens: u32) -> Instant {
+        let (now, base, per_ki_token) = self.bounds;
+        now + base.saturating_add(per_ki_token.saturating_mul(tokens) / 1024)
+    }
+
+    /// The tokens a copy of `keys` of context class `class` moves (a block's positions each),
+    /// or, for a copy that names no class (a store's), each key at the largest block any
+    /// appended class holds.
+    fn copy_tokens(&self, class: Option<u8>, keys: usize) -> u32 {
+        let positions = match class {
+            Some(class) => self
+                .classes
+                .get(usize::from(class))
+                .and_then(|shape| shape.as_ref()?.positions)
+                .unwrap_or(0),
+            None => self
+                .classes
+                .iter()
+                .filter_map(|shape| shape.as_ref()?.positions)
+                .max()
+                .unwrap_or(0),
+        };
+        u32::try_from(keys)
+            .unwrap_or(u32::MAX)
+            .saturating_mul(positions)
+    }
+
+    /// Records the copy that responded to request `id` with `Copy`, carried out by `group`'s
+    /// workers for `owner`, with its bound.
+    fn track_copy(
+        &mut self,
+        id: runtime::RequestId,
+        group: GroupId,
+        owner: Option<OwnerId>,
+        tokens: u32,
+    ) {
+        let bound = self.bound_of(tokens);
+        self.copies.insert(id.0, (group, owner, bound));
+    }
+
+    /// Gives up the copy that responded to request `copy` with a `Finish { copy, ok: false }`
+    /// stamped by its group's workers, which drop it if it has not started (one `Finish` ends a
+    /// copy: a give-up crossing the workers' own is discarded). The pool's answer to the
+    /// `Finish` is the copy's result, which the scheduler takes as for any failed copy.
+    fn give_up_copy(&mut self, copy: runtime::RequestId, group: GroupId, owner: Option<OwnerId>) {
+        self.copies.remove(&copy.0);
+        let give_up = runtime::Request::Finish {
+            copy,
+            ok: false,
+            after: Vec::new(),
+        };
+        self.hand(owner, group, give_up);
+    }
+
+    /// Gives up every copy whose bound passed by the time last stated (`kv_cache_config`'s
+    /// prefetch timeouts): a stuck copy holds its request no longer.
+    pub(super) fn give_up_late_copies(&mut self) -> usize {
+        let now = self.bounds.0;
+        let late: Vec<(u64, GroupId, Option<OwnerId>)> = self
+            .copies
+            .iter()
+            .filter(|(_, (_, _, bound))| *bound <= now)
+            .map(|(&copy, &(group, owner, _))| (copy, group, owner))
+            .collect();
+        for &(copy, group, owner) in &late {
+            tracing::warn!(
+                copy,
+                group = group.0,
+                "a copy passed its bound: it is given up"
+            );
+            self.give_up_copy(runtime::RequestId(copy), group, owner);
+        }
+        late.len()
+    }
+
+    /// The earliest bound of a copy still carried out, for the loop's wake-up.
+    pub(super) fn copy_due(&self) -> Option<Instant> {
+        self.copies.values().map(|(_, _, bound)| *bound).min()
     }
 
     /// The queue pair itself, whose doorbell and signals the loop waits on.
@@ -302,7 +402,7 @@ impl Pair {
                 | runtime::Request::Lend { .. }
                 | runtime::Request::Detach { .. }
         ) {
-            self.hand(owner, group, request);
+            self.hand(Some(owner), group, request);
             return;
         }
         self.held.push(request);
@@ -351,7 +451,7 @@ impl Pair {
         let stamping: Vec<u64> = self
             .stamping
             .iter()
-            .filter(|(_, waiting)| waiting.owner == owner)
+            .filter(|(_, waiting)| waiting.owner == Some(owner))
             .map(|(key, _)| *key)
             .collect();
         for (waits, growing, _) in &mut self.behind_stamps {
@@ -366,13 +466,13 @@ impl Pair {
     fn latest_stamping(&self, owner: OwnerId) -> Option<u64> {
         self.stamping
             .iter()
-            .filter(|(_, waiting)| waiting.owner == owner)
+            .filter(|(_, waiting)| waiting.owner == Some(owner))
             .map(|(key, _)| *key)
             .max()
     }
 
     /// Queues `request` for `group`'s stamp and keeps it until the stamped copy returns.
-    fn hand(&mut self, owner: OwnerId, group: GroupId, request: runtime::Request) {
+    fn hand(&mut self, owner: Option<OwnerId>, group: GroupId, request: runtime::Request) {
         let key = self.next_submission;
         self.next_submission += 1;
         match self
@@ -423,7 +523,7 @@ impl Pair {
                 self.held.push(waiting.request);
                 // What waited behind it is queued again, so that a stamped request among it goes
                 // to its own stamp and the rest waits behind that one.
-                let owned = Some((waiting.owner, waiting.group));
+                let owned = waiting.owner.map(|owner| (owner, waiting.group));
                 for following in waiting.following {
                     self.enqueue(following, owned);
                 }
@@ -571,6 +671,11 @@ impl Pair {
                 if matches!(completion, Completion::Place { .. }) {
                     return Ok(Some((id, Some(request), Completion::Shortage { owner })));
                 }
+                // A copy for an owner the `Detach` took back is given up: no batch of its group
+                // carries it out for a request that left, and the pool waits for its `Finish`.
+                if let Completion::Copy { group, .. } = &completion {
+                    self.give_up_copy(id, *group, owner);
+                }
                 continue;
             }
             self.map(executor, id, &request, &completion);
@@ -674,7 +779,9 @@ impl Pair {
             }
             // A host-tier store's copy is queued for the next batch of the group whose device
             // copy it reads; it names no owner's entry.
-            (runtime::Request::Store { group, .. }, Completion::Copy { .. }) => {
+            (runtime::Request::Store { group, .. }, Completion::Copy { keys, .. }) => {
+                let tokens = self.copy_tokens(None, keys.len());
+                self.track_copy(id, *group, None, tokens);
                 self.flush(executor);
                 executor.map(
                     *group,
@@ -687,13 +794,18 @@ impl Pair {
             // A clone's copy is queued for the next batch of its group's workers, and once its
             // `Finish` is answered `Cloned` the owner's pages it filled are entered writable.
             (
-                runtime::Request::Clone { owner, .. } | runtime::Request::Load { owner, .. },
-                Completion::Copy { .. },
+                runtime::Request::Clone { owner, class, .. }
+                | runtime::Request::Load { owner, class, .. },
+                Completion::Copy { group, keys, .. },
             ) => {
+                let tokens = self.copy_tokens(Some(*class), keys.len());
+                self.track_copy(id, *group, Some(*owner), tokens);
                 self.filling.insert(id.0, *owner);
                 self.give(executor, *owner, id, request, completion);
             }
             (runtime::Request::Finish { copy, .. }, completion) => {
+                // The copy's result: it holds its request no longer.
+                self.copies.remove(&copy.0);
                 if let Some(owner) = self.filling.remove(&copy.0)
                     && matches!(
                         completion,
@@ -721,7 +833,7 @@ impl Pair {
         let pending = self
             .stamping
             .values()
-            .filter(|waiting| waiting.owner == owner)
+            .filter(|waiting| waiting.owner == Some(owner))
             .flat_map(|waiting| std::iter::once(&waiting.request).chain(&waiting.following))
             .chain(
                 self.behind_grows

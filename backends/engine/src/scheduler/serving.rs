@@ -2328,7 +2328,37 @@ impl Scheduler {
             transport,
             trace,
         });
+        // The import's bound: as a copy of the positions it moves.
+        let tokens = u32::try_from(top.saturating_sub(base)).unwrap_or(u32::MAX);
+        let bound = self.clock.now() + self.config.copy_timeout(tokens);
+        self.import_bounds.insert(owner, bound);
         self.importing.insert(owner, import);
+    }
+
+    /// Gives up every import past its bound: its request ends as migratable, and the daemon
+    /// submits it again. The pool may still answer the import, which a request that left cannot
+    /// wait for; its owner's `Detach` takes back whatever the late answer places, which then
+    /// enters no table (**Forgotten owners** of the queue pair).
+    pub(super) fn give_up_late_imports(&mut self) {
+        let now = self.clock.now();
+        let late: Vec<OwnerId> = self
+            .import_bounds
+            .iter()
+            .filter(|(_, bound)| **bound <= now)
+            .map(|(owner, _)| *owner)
+            .collect();
+        for owner in late {
+            self.import_bounds.remove(&owner);
+            if let Some(import) = self.importing.remove(&owner) {
+                self.count_import(None);
+                let id = RequestId(import.request());
+                // The machine ends the import first, so the request leaves at once rather than
+                // waiting for the copy the pool may never end.
+                self.take(import.failed());
+                self.migrate_away(id, "the import of its lend passed its bound".to_owned());
+                self.perform();
+            }
+        }
     }
 
     /// The table position of the checkpoint a step of request `id` over the positions
@@ -2827,8 +2857,10 @@ impl Scheduler {
     /// `number`) with the copy its workers carry out with the next batch of the copy's group
     /// (a batch of no rows when the group forms none: the request it fills forms no step
     /// meanwhile), and their `Finish` of that copy with `Cloned` once the owner's pages hold the
-    /// tail; the request forms steps from then on. A refusal, or a copy that failed, leaves its
-    /// prefix without the positions the machine counts as computed, and the request ends.
+    /// tail; the request forms steps from then on. A refusal, or a copy that failed or was given
+    /// up at its bound, leaves its prefix without the positions the machine counts as computed,
+    /// and the request ends as migratable, to compute its prefix where the daemon submits it
+    /// again (in place recompute comes later).
     pub(super) fn copied(
         &mut self,
         number: runtime::RequestId,
@@ -2867,13 +2899,28 @@ impl Scheduler {
             entry.pins > 0
         });
         match failed {
+            // The request's prefix lacks the positions the clone should have filled: it ends as
+            // migratable, and the daemon submits it again, to compute its prefix where it then
+            // runs (a clone's copy given up at its bound among them).
             Some(message) => {
-                self.refuse(id, message);
+                self.migrate_away(id, message);
                 self.perform();
             }
             None if !held => self.release_held(id),
             None => {}
         }
+    }
+
+    /// Ends request `id`, a copy for which failed (`message`), as migratable: the machine ends it
+    /// as cancelled, and its terminal tells the daemon to submit it again.
+    fn migrate_away(&mut self, id: RequestId, message: String) {
+        tracing::warn!(request = id.0, %message, "a request's copy failed: it migrates");
+        if let Some(entry) = self.cache.get_mut(&id) {
+            entry.terminal.get_or_insert(super::types::migratable(
+                proto::request::MigrationCause::Transfer,
+            ));
+        }
+        self.take(Input::Cancelled { request: id.0 });
     }
 
     /// Follows the host tier's stores: the pool answers a `Store` with the copy its workers carry
@@ -3348,6 +3395,7 @@ impl Scheduler {
                 }
             }
             (runtime::Request::Import { owner, tables, .. }, Completion::Imported { .. }) => {
+                self.import_bounds.remove(owner);
                 if let Some(import) = self.importing.remove(owner) {
                     let id = RequestId(import.request());
                     let (_, top) = import.positions();
@@ -3395,6 +3443,7 @@ impl Scheduler {
                 runtime::Request::Import { owner, .. },
                 Completion::Failed | Completion::Refused { .. },
             ) => {
+                self.import_bounds.remove(owner);
                 if let Some(import) = self.importing.remove(owner) {
                     tracing::warn!(
                         request = import.request(),
