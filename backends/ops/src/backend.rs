@@ -12,6 +12,7 @@ use tensor::op::{BinaryOp, CmpOp, ReduceOp, UnaryOp};
 use tensor::scalar::Scalar;
 use tensor::{CpuStorage, DType, Device, DeviceLocation, Layout, Shape, Storage, Tensor};
 
+use crate::arange::Arange;
 use crate::base::{ALIGNMENT, Allocation};
 use crate::cast::Cast;
 use crate::context::{self, CudaRecording, MetaRecording};
@@ -770,10 +771,11 @@ pub fn operand(tensor: &Tensor) -> Result<Operand> {
 // ---------------------------------------------------------------------------
 
 /// The operators only the primitives launch: the generic elementwise, conversion, copy, fill,
-/// gather and reduction operators of the module's table. A product and a convolution are
+/// position, gather and reduction operators of the module's table. A product and a convolution are
 /// primitives too, and their operators (`gemm`, the convolutions) are also the fused operators a
 /// layer launches itself.
-pub const GENERIC_OPERATORS: [&str; 8] = [
+pub const GENERIC_OPERATORS: [&str; 9] = [
+    Arange::NAME,
     Cast::NAME,
     CopyStrided::NAME,
     ElementwiseBinary::NAME,

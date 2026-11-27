@@ -253,14 +253,17 @@ fn assert_launches_repeat(what: &str, first: &[Launch], second: &[Launch]) {
 
 /// A profile run of `model` at one rank of a split, `what`: a decode and a prefill bucket, each
 /// step recorded at the rank's place `axes` in its group and lent the expert group's exchange
-/// over `exchanged` ranks for a rank of an expert group.
+/// over `exchanged` ranks for a rank of an expert group. Returns the most bytes of host values
+/// any of the steps moved to the device: what a captured graph of the step copies in before
+/// each replay, after a forward under the meta context computed them.
 fn assert_rank_profiles(
     what: &str,
     model: &crate::package::PackageModel,
     axes: &[Split],
     exchanged: Option<u32>,
-) {
+) -> u64 {
     let routes = model.experts().map(|shape| (model.dtype(), shape));
+    let mut moved = 0;
 
     // A step lends no sampling record: the model's `sample` takes each row's largest logit.
     for (decode, rows, tokens) in [(true, 8_usize, 8_usize), (false, 2, 512)] {
@@ -281,7 +284,7 @@ fn assert_rank_profiles(
                 if decode { "decode" } else { "prefill" }
             ),
             || {
-                let launches = step(model, &batch, axes, |stated, ids, pages, state| {
+                let recording = recorded_step(model, &batch, axes, |stated, ids, pages, state| {
                     let sampling = meta((rows, 4), DType::F32);
                     model
                         .step(
@@ -293,10 +296,14 @@ fn assert_rank_profiles(
                         )
                         .map(drop)
                 });
-                model_launches(what, launches)
+                moved = moved.max(recording.host_bytes);
+                model_launches(what, recording.launches)
             },
         );
     }
+
+    println!("{what}: {moved} bytes of host values a step");
+    moved
 }
 
 /// A profile run of every rank of each split of `splits` of `release`, the package
@@ -618,6 +625,8 @@ fn the_f16_weights_package_profiles_qwen36() {
 /// the indexer's ring and the PLE convolution's window; its forward reads the ids before each
 /// entry. Each rank of an expert group of two exchanges its routed tokens' hidden states, one
 /// row of the hidden width a token, although its forward returns the hyper-connected streams.
+/// No step moves a host value to the device: a captured graph of one has no input copy, so it
+/// replays without its forward running again under the meta context first.
 #[test]
 #[ignore = "reads the Hugging Face release RadixArk/Qwen3.8-Flash-Next-NVFP4 and builds a package \
             for wasm32"]
@@ -636,17 +645,22 @@ fn the_qwen4_exp_package_profiles_its_buckets() {
         "the attention context keeps its index keys once every several positions"
     );
     assert!(model.token_history().is_some());
-    assert_rank_profiles("Qwen3.8 Flash Next", &model, &[], None);
+    let moved = assert_rank_profiles("Qwen3.8 Flash Next", &model, &[], None);
+    assert_eq!(
+        moved, 0,
+        "a step's captured graph has input copies, so its forward runs again before every replay"
+    );
 
     for rank in 0..2 {
         let split = expert_rank(2, rank);
         let ranked = self::model(QWEN3_8_FLASH_NEXT_NVFP4, Some("qwen4-exp"), &split);
-        assert_rank_profiles(
+        let moved = assert_rank_profiles(
             &format!("Qwen3.8 Flash Next, expert rank {rank} of 2"),
             &ranked,
             &[split.experts],
             Some(2),
         );
+        assert_eq!(moved, 0, "expert rank {rank}: a step moves host values");
     }
 }
 

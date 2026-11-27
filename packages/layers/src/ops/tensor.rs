@@ -9,10 +9,10 @@
 
 use evoserve::kernel::call;
 use evoserve::primitives::{
-    Binary, Cast, CastArgs, Conv, ConvArgs, CopyStrided, CopyStridedArgs, ElementwiseBinary,
-    ElementwiseBinaryArgs, ElementwiseUnary, ElementwiseUnaryArgs, ElementwiseWhere,
-    ElementwiseWhereArgs, Fill, FillArgs, Index, IndexArgs, Indexing, ProductPrecision, Reduce,
-    ReduceArgs, Reduction, Unary,
+    Arange, ArangeArgs, Binary, Cast, CastArgs, Conv, ConvArgs, CopyStrided, CopyStridedArgs,
+    ElementwiseBinary, ElementwiseBinaryArgs, ElementwiseUnary, ElementwiseUnaryArgs,
+    ElementwiseWhere, ElementwiseWhereArgs, Fill, FillArgs, Index, IndexArgs, Indexing,
+    ProductPrecision, Reduce, ReduceArgs, Reduction, Unary,
 };
 use evoserve::tensor::{DType, Element, Tensor};
 use evoserve::{Error, Result, base};
@@ -320,6 +320,8 @@ pub trait TensorExt {
     fn matmul(&self, rhs: &Tensor) -> Result<Tensor>;
     fn to_device(&self, like: &Tensor) -> Result<Tensor>;
     fn zeros_on(&self, shape: &[usize], dtype: DType) -> Result<Tensor>;
+    fn full(&self, shape: &[usize], dtype: DType, value: i64) -> Result<Tensor>;
+    fn arange(&self, length: usize, dtype: DType) -> Result<Tensor>;
     fn unary(&self, function: Unary) -> Result<Tensor>;
     fn binary(&self, rhs: &Tensor, function: Binary) -> Result<Tensor>;
     fn scalar(&self, function: Binary, value: f32) -> Result<Tensor>;
@@ -469,6 +471,76 @@ impl TensorExt for Tensor {
         Ok(out)
     }
 
+    /// A tensor of `shape` whose every element is `value`, written on the device by the `fill`
+    /// primitive: no host value, so a captured forward that makes one has no input copy to
+    /// compute before a replay ([`TensorExt::constant`]). An integer element holds `value`
+    /// exactly, and a floating one the element nearest it.
+    ///
+    /// # Errors
+    ///
+    /// A `value` an integer `dtype` does not hold.
+    fn full(&self, shape: &[usize], dtype: DType, value: i64) -> Result<Tensor> {
+        // An integer element's bits are its two's complement at its width, taken from the
+        // integer itself rather than through `DType::bits`'s FP64, which rounds a large I64 and
+        // saturates what an element does not hold: a value out of range is refused instead.
+        let bits = match dtype {
+            DType::U8 => u8::try_from(value).map(u64::from).ok(),
+            DType::I16 => i16::try_from(value)
+                .map(|value| u64::from(value as u16))
+                .ok(),
+            DType::U32 => u32::try_from(value).map(u64::from).ok(),
+            DType::I32 => i32::try_from(value)
+                .map(|value| u64::from(value as u32))
+                .ok(),
+            DType::I64 => Some(value as u64),
+            floating => Some(floating.bits(value as f64)),
+        }
+        .ok_or_else(|| Error::new(format!("{value} is no {} element", dtype.name())))?;
+
+        let mut out = Tensor::temporary(shape, dtype);
+        if !shape.contains(&0) {
+            call::<Fill>(FillArgs {
+                destination: &mut out,
+                bits,
+            })?;
+        }
+        Ok(out)
+    }
+
+    /// `[length]` elements of the integer `dtype` holding `0 .. length`, written on the device by
+    /// the `arange` primitive: no host value, so a captured forward that makes one has no input
+    /// copy to compute before a replay ([`TensorExt::constant`]). Another offset, step or shape
+    /// is an affine map or a view of it.
+    ///
+    /// # Errors
+    ///
+    /// A `dtype` the primitive refuses: a floating one, or one that cannot hold `length − 1`.
+    fn arange(&self, length: usize, dtype: DType) -> Result<Tensor> {
+        let last = length.saturating_sub(1) as i64;
+        let held = match dtype {
+            DType::U8 => u8::try_from(last).is_ok(),
+            DType::I16 => i16::try_from(last).is_ok(),
+            DType::U32 => u32::try_from(last).is_ok(),
+            DType::I32 => i32::try_from(last).is_ok(),
+            DType::I64 => true,
+            _ => false,
+        };
+        if !held {
+            return Err(Error::new(format!(
+                "the positions 0 .. {length} as {} elements",
+                dtype.name()
+            )));
+        }
+
+        let mut out = Tensor::temporary(&[length], dtype);
+        if length > 0 {
+            call::<Arange>(ArangeArgs {
+                destination: &mut out,
+            })?;
+        }
+        Ok(out)
+    }
+
     fn unary(&self, function: Unary) -> Result<Tensor> {
         mapped(self, function, (0.0, 0.0))
     }
@@ -518,6 +590,16 @@ impl TensorExt for Tensor {
             .scalar(Binary::Minimum, high)
     }
 
+    /// `values` of the extents `shape` on the device: a host tensor moved there
+    /// ([`TensorExt::to_device`]).
+    ///
+    /// A host value is what a model computes on the host, and the base cannot tell one that is
+    /// the same on every step from one a step's requests determine. A captured graph that moves
+    /// any host value to the device therefore has its forward run again under the meta context
+    /// before every replay, to compute the values its input copies read: a whole forward of host
+    /// work per step. A forward that runs every step makes its literals on the device instead
+    /// ([`TensorExt::full`], [`TensorExt::arange`]); this is for what a model makes once, when it
+    /// loads, and for values that depend on a step's requests.
     fn constant<T: Element>(&self, values: &[T], shape: &[usize]) -> Result<Tensor> {
         Tensor::host(values, shape)?.to_device(self)
     }

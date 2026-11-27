@@ -4,19 +4,22 @@
 
 use layers::prelude::*;
 
-/// One element of `value` in `like`'s element type on its device, `[1]`: an integer constant
-/// of a tensor expression, exact where a scalar operand would pass through floating point.
+/// One element of `value`, `[1]`, in `like`'s element type when it is I64 or U32 and I32
+/// otherwise: an integer constant of a tensor expression, exact where a scalar operand would
+/// pass through floating point. It is filled on the device, so the step's captured graph reads
+/// no host value for it.
 pub fn int(value: i64, like: &Tensor) -> Result<Tensor> {
-    match like.dtype() {
-        DType::I64 => like.constant(&[value], &[1]),
-        DType::U32 => like.constant(&[value as u32], &[1]),
-        _ => like.constant(&[value as i32], &[1]),
-    }
+    let dtype = match like.dtype() {
+        DType::I64 => DType::I64,
+        DType::U32 => DType::U32,
+        _ => DType::I32,
+    };
+    like.full(&[1], dtype, value)
 }
 
-/// The tokens `0 .. tokens` as I32 on `like`'s device.
+/// The tokens `0 .. tokens` as I32, computed on the device.
 fn arange(tokens: usize, like: &Tensor) -> Result<Tensor> {
-    like.constant(&(0..tokens as i32).collect::<Vec<_>>(), &[tokens])
+    like.arange(tokens, DType::I32)
 }
 
 /// For each of `tokens` packed tokens, the entry of `offsets` (`[entries + 1]` U32 packed

@@ -14,10 +14,10 @@
 use evoserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
 use evoserve::kernel::Kernel;
 use evoserve::primitives::{
-    Binary, Cast, CastArgs, CopyStrided, CopyStridedArgs, Difference, DifferenceArgs,
-    ElementwiseBinary, ElementwiseBinaryArgs, ElementwiseUnary, ElementwiseUnaryArgs,
-    ElementwiseWhere, ElementwiseWhereArgs, Fill, FillArgs, Index, IndexArgs, Indexing, Reduce,
-    ReduceArgs, Reduction,
+    Arange, ArangeArgs, Binary, Cast, CastArgs, CopyStrided, CopyStridedArgs, Difference,
+    DifferenceArgs, ElementwiseBinary, ElementwiseBinaryArgs, ElementwiseUnary,
+    ElementwiseUnaryArgs, ElementwiseWhere, ElementwiseWhereArgs, Fill, FillArgs, Index, IndexArgs,
+    Indexing, Reduce, ReduceArgs, Reduction,
 };
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, kernel_file, register};
@@ -59,6 +59,10 @@ const MOVED: [DType; 10] = [
     DType::Fp8,
 ];
 
+/// The element types a position is stored in ([`Arange`]): the integers, each exact up to its
+/// largest value.
+const POSITIONS: [DType; 5] = [DType::U8, DType::I16, DType::U32, DType::I32, DType::I64];
+
 /// The element types an index or a condition is read in.
 const INDICES: [DType; 3] = [DType::U8, DType::U32, DType::I64];
 
@@ -90,6 +94,12 @@ const FILL: Source = Source::Triton {
     files: &[kernel_file!("fill.py", "element/fill/fill.py")],
     module: "fill",
     kernel: "_fill_kernel",
+};
+
+const ARANGE: Source = Source::Triton {
+    files: &[kernel_file!("arange.py", "element/arange/arange.py")],
+    module: "arange",
+    kernel: "_arange_kernel",
 };
 
 const CAST: Source = Source::Triton {
@@ -603,6 +613,35 @@ impl Kernel<Fill> for FillTriton {
         arguments.extend(destination.extents());
         arguments.extend(destination.strides());
         arguments.push(Arg::from(args.bits));
+        compute::launch(&module, covering(elements, BLOCK), &mut arguments)
+    }
+}
+
+struct ArangeTriton;
+
+impl Kernel<Arange> for ArangeTriton {
+    fn launch(&self, args: ArangeArgs<'_>) -> Result<()> {
+        const NAME: &str = "arange";
+        let dtype = args.destination.dtype();
+        let destination = View::of(args.destination);
+        require_element(NAME, "dtype", dtype, &POSITIONS)?;
+        require_elements(NAME, "destination", &destination)?;
+        require_window(NAME, "destination", &destination)?;
+
+        // Merging keeps the window's row-major order, so the program's linear index of an element
+        // is its position in the window.
+        let [destination] = merge([&destination]);
+        let elements = destination.numel();
+        let mut constants = vec![("destination", pointer(dtype))];
+        constants.extend(words(&[
+            "elements", "d1", "d2", "d3", "d4", "d5", "t0", "t1", "t2", "t3", "t4", "t5",
+        ]));
+        constants.extend(traversal(destination.rank(NAME)?));
+        let module = compute::module(ARANGE, &constants)?;
+
+        let mut arguments = vec![Arg::Write(args.destination), Arg::from(elements)];
+        arguments.extend(destination.extents());
+        arguments.extend(destination.strides());
         compute::launch(&module, covering(elements, BLOCK), &mut arguments)
     }
 }
@@ -1217,6 +1256,7 @@ impl Kernel<Difference> for DifferenceTriton {
 pub(crate) fn register() {
     register::kernel::<CopyStrided>("", CopyTriton);
     register::kernel::<Fill>("", FillTriton);
+    register::kernel::<Arange>("", ArangeTriton);
     register::kernel::<Cast>("", CastTriton);
     register::kernel::<ElementwiseUnary>("", UnaryTriton);
     register::kernel::<ElementwiseBinary>("", BinaryTriton);
