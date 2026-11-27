@@ -2816,6 +2816,7 @@ impl MainProcess {
             &inboxes,
             Some(Instant::now()),
             false,
+            None,
         ) {
             // A scheduler that stopped replies to nothing: its requests ended with it.
             Ok(replies) => {
@@ -4012,10 +4013,14 @@ impl MainProcess {
         // A complete drain has no deadline: its requests continue nowhere else.
         let deadline =
             (!drain.complete).then(|| Instant::now() + Duration::from_millis(drain.deadline_ms));
+        // A drain that lends bounds its lends' lease by its span; one with no span lends nothing,
+        // as such a lease would end before the continuation could import.
+        let lend = (drain.lend && !drain.complete && drain.deadline_ms > 0)
+            .then(|| Duration::from_millis(drain.deadline_ms));
         let schedulers = engine.inboxes();
         let (epoch, shrink) = (drain.epoch, drain.shrink);
         self.serial(Box::new(move || {
-            let replies = epoch::drain(&schedulers, deadline, shrink);
+            let replies = epoch::drain(&schedulers, deadline, shrink, lend);
             Completed::Draining { epoch, replies }
         }));
     }

@@ -841,6 +841,7 @@ fn a_switch_to_files_that_process_requests_otherwise_drains_completely() {
             deadline_ms: 5_000,
             shrink: false,
             complete: true,
+            lend: false,
         })]
     );
 }
@@ -903,6 +904,7 @@ fn an_epoch_update_promotes_the_target_and_then_drains_the_serving_engine() {
             deadline_ms: 5_000,
             shrink: false,
             complete: false,
+            lend: false,
         })]
     );
 
@@ -957,6 +959,7 @@ fn the_drain_states_its_deadline_and_shrinks_across_layouts() {
             deadline_ms: 2_500,
             shrink: true,
             complete: false,
+            lend: true,
         })]
     );
     assert_eq!(
@@ -971,6 +974,42 @@ fn the_drain_states_its_deadline_and_shrinks_across_layouts() {
         (status["drain_s"].as_f64(), status["shrink"].as_bool()),
         (Some(2.5), Some(true))
     );
+}
+
+/// A drain lends the requests it still runs at its deadline only to a target that holds its
+/// pages in regions of its own and keeps the state of the requests in flight: across layouts it
+/// lends unless the update recomputes them, and to a target of the serving engine's regions it
+/// never lends (its requests continue from the blocks they published).
+#[test]
+fn a_drain_lends_only_to_a_target_of_other_regions_that_keeps_the_state() {
+    for (across, recompute, lend) in [
+        (true, false, true),
+        (true, true, false),
+        (false, false, false),
+    ] {
+        let case = format!("across layouts: {across}, recompute: {recompute}");
+        let mut deployment = Deployment::new(Refusals::default());
+        let mut switch = deployment.switch(vec![(target_launch(HOST, 0, SPAWNED), Vec::new())]);
+        switch.recompute = recompute;
+        if across {
+            deployment.across_layouts(&mut switch);
+        }
+        let nodes = deployment.nodes(1);
+        let update = deployment.epoch_over(1, nodes, switch, LONG);
+        deployment.apply(update);
+
+        assert_eq!(
+            deployment.engines.received(PREVIOUS),
+            [command::Kind::Drain(process::Drain {
+                epoch: SERVING,
+                deadline_ms: 5_000,
+                shrink: across,
+                complete: false,
+                lend,
+            })],
+            "{case}"
+        );
+    }
 }
 
 /// A release of `bytes` on device 0 of `host`, as a draining engine reports it.
