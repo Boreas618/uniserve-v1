@@ -752,28 +752,7 @@ fn spans_in<'l>(
             }
 
             let rows = numel(shape) / row.max(1);
-            let length = stored_bytes(location);
-            let mut spans = Vec::with_capacity(usize::try_from(rows).unwrap_or(0));
-            for index in 0..rows {
-                let begin = start + index * row_stride;
-                let from = usize::try_from(begin * element)
-                    .map_err(|_| Error::weight(tensor, "a gathered row starts past usize::MAX"))?;
-                let to = usize::try_from((begin + row) * element)
-                    .map_err(|_| Error::weight(tensor, "a gathered row ends past usize::MAX"))?;
-
-                if to as u64 > length {
-                    return Err(Error::weight(
-                        tensor,
-                        format!(
-                            "row {index} (elements {begin}..{}) reaches past the tensor's \
-                             {length} bytes",
-                            begin + row,
-                        ),
-                    ));
-                }
-                spans.push((location, from..to));
-            }
-            Ok(spans)
+            row_spans(tensor, location, element, (*start, rows, row, *row_stride))
         }
 
         WeightSource::Blocks { parts, .. } => {
@@ -870,27 +849,55 @@ fn block_spans<'a>(
         ));
     }
 
-    let length = stored_bytes(location);
-    let mut spans = Vec::with_capacity(usize::try_from(block.rows).unwrap_or(0));
-    for row in 0..block.rows {
-        let first = (block.start + row * block.row_stride) * element;
-        let last = first + block.columns * element;
-        let (Ok(from), Ok(to)) = (usize::try_from(first), usize::try_from(last)) else {
-            return Err(Error::weight(name, "a block row is past usize::MAX"));
-        };
+    row_spans(
+        name,
+        location,
+        element,
+        (block.start, block.rows, block.columns, block.row_stride),
+    )
+}
 
+/// The byte ranges of `rows` rows of `columns` elements of `location` (the tensor `name`, of
+/// `element`-byte elements), the first row at element `start` and each `row_stride` elements
+/// after the one before; checked against the tensor's length.
+///
+/// Rows that lie back to back (`row_stride == columns`) are one range. Every load computes its
+/// weights' spans, a meta load included, and a rank's profile run makes many meta loads at
+/// once: a stack of whole tensors (a table stored as hundreds of shards of millions of rows) is
+/// then a range a tensor, not 24 bytes of span a row. Rows apart from each other are a range
+/// a row, which the reads coalesce ([`crate::load::reads`]).
+fn row_spans<'a>(
+    name: &str,
+    location: &'a TensorLocation,
+    element: u64,
+    (start, rows, columns, row_stride): (u64, u64, u64, u64),
+) -> Result<Vec<Span<'a>>> {
+    let length = stored_bytes(location);
+    let range = |first_row: u64, last_row: u64| -> Result<Span<'a>> {
+        let first = (start + first_row * row_stride) * element;
+        let last = (start + last_row * row_stride + columns) * element;
+        let (Ok(from), Ok(to)) = (usize::try_from(first), usize::try_from(last)) else {
+            return Err(Error::weight(name, "a row is past usize::MAX"));
+        };
         if to as u64 > length {
             return Err(Error::weight(
                 name,
                 format!(
-                    "row {row} of the block (bytes {from}..{to}) reaches past the part's {length} \
-                     bytes"
+                    "rows {first_row}..={last_row} (bytes {from}..{to}) reach past the tensor's \
+                     {length} bytes"
                 ),
             ));
         }
-        spans.push((location, from..to));
+        Ok((location, from..to))
+    };
+
+    if rows == 0 {
+        return Ok(Vec::new());
     }
-    Ok(spans)
+    if row_stride == columns {
+        return Ok(vec![range(0, rows - 1)?]);
+    }
+    (0..rows).map(|row| range(row, row)).collect()
 }
 
 /// Validates that logical extents `shape` satisfy all divisibility and rank invariants required
