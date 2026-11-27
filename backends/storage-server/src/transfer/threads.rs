@@ -1269,9 +1269,24 @@ pub(super) fn pieces(
     moves: Vec<Inbound>,
     cancelled: &AtomicBool,
 ) -> Result<Sources, (TaskFailure, String)> {
+    // The time other hosts took to expose their ranges, and this host to register its own
+    // allocations with the transport (the first registration of an allocation is the slow one):
+    // the stages of a task's copies from other hosts before any is posted.
+    let exposing = Instant::now();
     let (sources, leases) = network.expose_sources(&moves, cancelled)?;
+    let expose_ms = exposing.elapsed().as_millis() as u64;
+    let registering = Instant::now();
     match build_pieces(network, calibration, task, moves, &sources, cancelled) {
-        Ok(pieces) => Ok(Sources { pieces, leases }),
+        Ok(pieces) => {
+            tracing::info!(
+                task,
+                pieces = pieces.len(),
+                expose_ms,
+                register_ms = registering.elapsed().as_millis() as u64,
+                "a transfer task's pieces from other hosts are ready"
+            );
+            Ok(Sources { pieces, leases })
+        }
         Err(failed) => {
             let _ = network.unexpose(leases, false);
             Err(failed)

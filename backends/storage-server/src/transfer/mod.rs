@@ -751,6 +751,9 @@ impl TransferServer {
     /// cannot run here. A task with moves from other hosts queues once a
     /// helper had those hosts expose their sources.
     fn transfer(&mut self, task: u64, priority: Priority, moves: &[Move]) {
+        // How long this host's pieces take to prepare: mapping the given allocations and holding
+        // the GPUs that copy them, whose first hold of a GPU retains its context.
+        let preparing = std::time::Instant::now();
         let mut pieces = Vec::with_capacity(moves.len());
         let mut inbound = Vec::new();
         // Another host's allocation of the fabric is imported once per task
@@ -834,6 +837,13 @@ impl TransferServer {
                 return;
             }
         }
+        tracing::info!(
+            task,
+            pieces = pieces.len(),
+            inbound = inbound.len(),
+            prepare_ms = preparing.elapsed().as_millis() as u64,
+            "a transfer task's pieces of this host are prepared"
+        );
         if inbound.is_empty() {
             self.threads.submit(task, priority, pieces);
             return;

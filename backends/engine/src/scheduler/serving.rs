@@ -2435,7 +2435,8 @@ impl Scheduler {
         };
         let index = import.group() as usize;
         self.importing.insert(owner, import);
-        self.import_rooms.insert(owner, (request, index, top, false));
+        self.import_rooms
+            .insert(owner, (request, index, top, Instant::now(), None));
         self.submit_roomed_imports();
     }
 
@@ -2449,8 +2450,8 @@ impl Scheduler {
         let waiting: Vec<(OwnerId, usize, usize)> = self
             .import_rooms
             .iter()
-            .filter(|(_, (_, _, _, submitted))| !submitted)
-            .map(|(owner, (_, index, top, _))| (*owner, *index, *top))
+            .filter(|(_, (_, _, _, _, submitted))| submitted.is_none())
+            .map(|(owner, (_, index, top, _, _))| (*owner, *index, *top))
             .collect();
         for (owner, index, top) in waiting {
             let never = !self.numbered_holds(index, top, true) || self.draining.is_some();
@@ -2471,10 +2472,10 @@ impl Scheduler {
             if !self.free_holds(index, top, true) {
                 continue;
             }
-            let Some((request, _, _, submitted)) = self.import_rooms.get_mut(&owner) else {
+            let Some((request, _, _, _, submitted)) = self.import_rooms.get_mut(&owner) else {
                 continue;
             };
-            *submitted = true;
+            *submitted = Some(Instant::now());
             self.pair.submit(request.clone());
         }
     }
@@ -2483,8 +2484,8 @@ impl Scheduler {
     /// whole: the import waits for the room again, and is submitted anew once its group's arenas
     /// hold its pages ([`Scheduler::submit_roomed_imports`]).
     fn import_short(&mut self, owner: OwnerId) {
-        if let Some((_, _, _, submitted)) = self.import_rooms.get_mut(&owner) {
-            *submitted = false;
+        if let Some((_, _, _, _, submitted)) = self.import_rooms.get_mut(&owner) {
+            *submitted = None;
         }
         self.submit_roomed_imports();
     }
@@ -3770,14 +3771,32 @@ impl Scheduler {
                 }
             }
             (runtime::Request::Import { owner, tables, .. }, Completion::Imported { .. }) => {
-                self.import_rooms.remove(owner);
+                let timing = self.import_rooms.remove(owner);
                 if let Some(import) = self.importing.remove(owner) {
                     let id = RequestId(import.request());
                     let (_, top) = import.positions();
                     let record = self.cache.get(&id).map_or(0, |entry| entry.prompt.len());
                     let blocks = tables.iter().map(|(_, _, count)| u64::from(*count)).sum();
                     let input = if top < record {
-                        tracing::info!(request = id.0, blocks, "a handoff's import landed");
+                        // The wait for room, from the import's beginning to its submission, and
+                        // the copy, from the submission to the pool's answer, whose stages the
+                        // Storage Server's logs of the import break down.
+                        let (waited_ms, elapsed_ms) = timing
+                            .map(|(_, _, _, began, submitted)| {
+                                let submitted = submitted.unwrap_or(began);
+                                (
+                                    submitted.saturating_duration_since(began).as_millis() as u64,
+                                    submitted.elapsed().as_millis() as u64,
+                                )
+                            })
+                            .unwrap_or_default();
+                        tracing::info!(
+                            request = id.0,
+                            blocks,
+                            waited_ms,
+                            elapsed_ms,
+                            "a handoff's import landed"
+                        );
                         self.count_import(Some(blocks));
                         import.imported(Vec::new())
                     } else {
