@@ -17,7 +17,7 @@ use engine::scheduler::Message;
 use proto::report::StreamTime;
 use proto::request::{FinishReason, GenerationRequest, RequestId};
 use storage::Key;
-use storage::runtime::{Completion, GroupId, Medium, OwnerId, Request};
+use storage::runtime::{Cause, Completion, GroupId, Medium, OwnerId, Request};
 
 use crate::harness::{A, BLOCK, Deployment, Harness, prompt, row_positions, sharing, token};
 
@@ -620,6 +620,29 @@ fn a_host_hit_is_loaded_and_counted_as_a_host_hit() {
     assert_eq!(first_written(&harness, reader), Some(12));
     assert_eq!(harness.tokens(reader).len(), 2);
     assert_eq!(hits(&mut harness), (12, 12));
+}
+
+/// A `Load` the pool refuses for its class (the host copy was written by a layout whose encoding
+/// describes other tensors) is a miss, not a failure: the request computes the blocks it could
+/// not load, from its first position, and runs to its end (SD §3.5 `Refused`; §4.4 "Pins,
+/// loads, clones and prefetches").
+#[test]
+fn a_load_refused_for_its_class_is_a_miss_the_request_computes() {
+    let (mut harness, _) = stored_on_the_host();
+    harness
+        .pool
+        .refuse(|request| matches!(request, Request::Load { .. }).then_some(Cause::Class));
+    let skip = harness.taken().len();
+    let reader = harness.submit(sharing(2, 1, 13, 2));
+    harness.settle(100);
+
+    let loads = harness.taken().into_iter().skip(skip);
+    let loads = loads.filter(|request| matches!(request, Request::Load { .. }));
+    assert!(loads.count() > 0, "the request asked for its host hit");
+    assert_eq!(first_written(&harness, reader), Some(0));
+    assert!(harness.finished_with(reader, FinishReason::MaxTokens));
+    assert_eq!(harness.tokens(reader).len(), 2);
+    assert_eq!(harness.failure(), None);
 }
 
 /// A successor epoch learns the host copies of the blocks it finds cached on the device, not

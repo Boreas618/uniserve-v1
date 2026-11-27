@@ -272,6 +272,30 @@ fn min_tokens_bans_the_end_of_sequence_until_the_floor_and_an_end_under_it_conti
     assert!(harness.finished_with(id, FinishReason::Eos));
 }
 
+/// The `min_tokens` floor counts the tokens of the request's calls in flight: a decode formed
+/// while the one before it is still on the device bans the end-of-sequence tokens only while the
+/// tokens generated and in flight before it stay under the floor, so the pipelined rows ban them
+/// for exactly the first `min_tokens` tokens (SD §7.2 "Tokens banned per step", "Pipelined
+/// decodes").
+#[test]
+fn min_tokens_counts_the_tokens_in_flight_before_a_pipelined_decode() {
+    let mut harness = Deployment::tokens().build();
+    harness.fake.hold();
+    let mut request = token(1, 6, 8);
+    request.sampling.min_tokens = 3;
+    let id = harness.submit(request);
+    let steps = slowly(&mut harness, &[id], 300);
+    harness.settle(100);
+
+    assert!(pipelined(&steps, id), "its decodes were pipelined");
+    assert_eq!(harness.tokens(id).len(), 8);
+    let bans: Vec<bool> = banned(&harness, id)
+        .iter()
+        .map(|tokens| tokens.contains(&EOS))
+        .collect();
+    assert_eq!(bans, [true, true, true, false, false, false, false, false]);
+}
+
 /// A banned word bans its last token at every row whose history, the request's generated
 /// tokens, ends with the word's prefix: a word of one token at every row (SD §7.2 "Tokens banned
 /// per step": the last tokens of banned words; vLLM's `apply_bad_words`).
