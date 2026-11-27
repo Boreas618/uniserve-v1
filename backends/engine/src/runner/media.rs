@@ -63,7 +63,9 @@
 //! After a request's last call, the rank that ran it holds the request's video and soundtrack in
 //! the buffers `rgb` (`[frames, rows, columns, 3]` U8) and `pcm` (`[samples, 2]` I16): it reads
 //! them and has the model's processor mux them (`Processor::mux`), and the call's output carries
-//! the container ([`CallOutput::media_output`]).
+//! the container ([`CallOutput::media_output`]). The frames each call finishes, and the
+//! soundtrack once the first of them are, encode on threads of their own while the later calls
+//! run ([`MediaRunner::encode_finished`]): the container joins what they encoded.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -412,13 +414,22 @@ impl Drop for Lander {
 /// that returns its encoded bytes.
 type Unit = (u32, u32, std::thread::JoinHandle<evoserve::Result<Vec<u8>>>);
 
-/// The video units of one request encoding beside its calls ([`MediaRunner::encode_finished`]).
+/// The soundtrack encoding on a thread of its own: the samples it encodes (`pcm` as read) and
+/// the thread that returns its encoded bytes.
+type Track = (Vec<u8>, std::thread::JoinHandle<evoserve::Result<Vec<u8>>>);
+
+/// The video units and the soundtrack of one request encoding beside its calls
+/// ([`MediaRunner::encode_finished`]).
 struct Encoding {
     request: RequestId,
     /// How the container is written, as the model's processor stated it.
     muxing: Muxing,
     /// Each unit's first frame, its frames and its encoding.
     units: Vec<Unit>,
+    /// The soundtrack as the request's buffer held it when its first frames were finished, and
+    /// its encoding; `None` for a request without one. The container takes it when its samples
+    /// are still the buffer's at the mux, and encodes the buffer's then otherwise.
+    track: Option<Track>,
 }
 
 impl MediaRunner {
@@ -1474,7 +1485,17 @@ impl MediaRunner {
                     })
                     .collect::<evoserve::Result<Vec<_>>>()
                     .map_err(|error| Error::Invalid(format!("muxing the video: {error}")))?;
-                mux_units(&encoding.muxing, units, &pcm)?
+                // The soundtrack encoded early holds the samples the buffer holds now, or it is
+                // encoded again from them.
+                let track = match encoding.track {
+                    Some((samples, thread)) if samples == pcm => {
+                        Some(thread.join().unwrap_or_else(|_| {
+                            Err(evoserve::Error::new("an encoding thread panicked"))
+                        }))
+                    }
+                    _ => None,
+                };
+                mux_units(&encoding.muxing, units, (&pcm, track))?
             }
             None => {
                 let muxing = self.muxing(&decoded)?;
@@ -1555,12 +1576,34 @@ impl MediaRunner {
             .is_none_or(|encoding| encoding.request != row.request)
         {
             let muxing = self.muxing(&decoded)?;
+            // The soundtrack encodes from the request's first finished frames on, beside the
+            // video's later calls, rather than after its last: the samples are read now and
+            // compared with the buffer at the mux.
+            let track = match buffer(PCM) {
+                Some(pcm) => {
+                    let samples = self.read(&pcm)?;
+                    let input = samples.clone();
+                    let sample_rate = muxing.sample_rate;
+                    let thread = std::thread::Builder::new()
+                        .name("media-encode-audio".to_owned())
+                        .spawn(move || {
+                            use evoserve::objects::MediaObject as _;
+                            crate::package::media::HostMedia.encode_audio(&input, sample_rate)
+                        })
+                        .map_err(|error| {
+                            Error::Invalid(format!("starting the soundtrack's encoding: {error}"))
+                        })?;
+                    Some((samples, thread))
+                }
+                None => None,
+            };
             self.encoding.insert(
                 row.slot,
                 Encoding {
                     request: row.request,
                     muxing,
                     units: Vec::new(),
+                    track,
                 },
             );
         }
@@ -1699,12 +1742,17 @@ fn covers(units: &[Unit], frames: u32) -> bool {
     next == frames
 }
 
-/// The MP4 of the encoded video `units`, in order, and the soundtrack `pcm` as `muxing` states.
+/// The MP4 of the encoded video `units`, in order, and the soundtrack `pcm` as `muxing` states:
+/// `encoded`, its encoding when one ran beside the request's calls, or encoded now.
 ///
 /// # Errors
 ///
 /// A container other than the base's MP4, or media the codec refuses.
-fn mux_units(muxing: &Muxing, units: Vec<Vec<u8>>, pcm: &[u8]) -> Result<Vec<u8>> {
+fn mux_units(
+    muxing: &Muxing,
+    units: Vec<Vec<u8>>,
+    (pcm, encoded): (&[u8], Option<evoserve::Result<Vec<u8>>>),
+) -> Result<Vec<u8>> {
     use evoserve::objects::MediaObject as _;
 
     if muxing.content_type != MP4 {
@@ -1715,9 +1763,11 @@ fn mux_units(muxing: &Muxing, units: Vec<Vec<u8>>, pcm: &[u8]) -> Result<Vec<u8>
     }
     let media = crate::package::media::HostMedia;
     let failed = |error: evoserve::Error| Error::Invalid(format!("muxing the video: {error}"));
-    let audio = media
-        .encode_audio(pcm, muxing.sample_rate)
-        .map_err(failed)?;
+    let audio = match encoded {
+        Some(encoded) => encoded,
+        None => media.encode_audio(pcm, muxing.sample_rate),
+    }
+    .map_err(failed)?;
     media
         .mux_mp4(&units, &audio, muxing.frame_rate, muxing.sample_rate)
         .map_err(failed)
