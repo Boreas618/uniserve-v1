@@ -3,7 +3,7 @@
 pub use crate::allocator::Allocator;
 pub use crate::checkpoint::{Checkpoint, Load, LoadArgs, Weights};
 pub use crate::compute::{self, Grid, Source, collective, launch, module};
-pub use crate::context::Context;
+pub use crate::context::{Context, Slice};
 pub use crate::controller::Controller;
 pub use crate::kernel::{Kernel, Op, call};
 pub use crate::kv::KvPolicy;

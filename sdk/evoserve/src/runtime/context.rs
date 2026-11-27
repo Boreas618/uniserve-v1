@@ -63,9 +63,21 @@
 //! | --- | --- | --- |
 //! | Only the model's drafter writes it (the draft cache) | [`Context::draft`] | It keeps the context in pages whether or not the deployment speculates, so every count of drafts (`num_draft_tokens`) lays out one layout |
 //! | Its fields hold the model's own encoding in the element types it declares | [`Context::encoded`] | It stores them in those types, and refuses a deployment that states another cache element type (`kv_cache_config.dtype`) |
+//!
+//! ## A field split over the tensor-parallel group
+//!
+//! Each rank of a tensor-parallel group keeps its own part of a context: an attention layer's
+//! keys and values of the heads it holds, a recurrent layer's state of its heads and channels.
+//! Which ranges of the model's axes a rank's entry holds is a fact of the model alone, which a
+//! model states per field by [`Context::shard`] (DTensor's `Shard(dim)`): one dimension of the
+//! field's entry concatenates [`Slice`]s of the model's global axes. From it the base moves a
+//! request's pages between replicas of other tensor-parallel layouts (a handoff from a prefill
+//! replica, a migration to a target of another layout), each range of each axis from a rank that
+//! holds it. A field the model states no shard of moves only between replicas of one layout.
 
 use serde::{Deserialize, Serialize};
 
+use crate::mesh::Split;
 use crate::tensor::{DType, Tensor};
 use crate::{Result, base};
 
@@ -99,6 +111,10 @@ pub struct Context {
     /// Whether the context's fields hold the model's own encoding ([`Context::encoded`]).
     #[serde(default)]
     encoded: bool,
+    /// How each field is split over the tensor-parallel group, in the fields' order
+    /// ([`Context::shard`]); `None` for a field the model states no split of.
+    #[serde(default)]
+    shards: Vec<Option<Shard>>,
     /// What earlier steps wrote: read-only in a forward.
     #[serde(skip, default = "Tensor::unbound")]
     past: Tensor,
@@ -121,6 +137,7 @@ impl Context {
             .map(|(name, dtype, dims)| ((*name).to_owned(), *dtype, dims.to_vec()))
             .collect();
         context.strides = vec![1; fields.len()];
+        context.shards = vec![None; fields.len()];
         context.bytes = context.position_bytes();
         context
     }
@@ -171,9 +188,66 @@ impl Context {
         Self {
             layers,
             strides: vec![1; fields.len()],
+            shards: vec![None; fields.len()],
             fields,
             ..Self::new(layers * layer, false)
         }
+    }
+
+    /// States how field `name` is split over the tensor-parallel group: dimension `dim` of its
+    /// entry concatenates `slices`, in order, each a range of one of the model's global axes
+    /// (an attention layer's `[kv_heads, head_dim]` entry holds the rank's slice of the layer's
+    /// key/value heads along dimension 0; a convolution window `[history, channels]` holds the
+    /// rank's slices of the query, key and value channels along dimension 1). The slice at
+    /// position `i` of the list is the `i`-th axis of the field: two ranks' slices at one
+    /// position and of one extent are ranges of the same axis. Every other dimension of the
+    /// entry is the whole of its axis on every rank. The base moves the field between replicas
+    /// of other tensor-parallel layouts by these ranges, from any rank that holds each of them.
+    ///
+    /// # Panics
+    ///
+    /// A field the context does not declare, a `dim` past its entry's dimensions, no slice, a
+    /// slice that reaches past its axis, or slices whose counts do not sum to the extent of
+    /// dimension `dim`.
+    #[must_use]
+    pub fn shard(mut self, name: &str, dim: usize, slices: &[Slice]) -> Self {
+        let index = self
+            .fields
+            .iter()
+            .position(|(field, ..)| field == name)
+            .unwrap_or_else(|| panic!("the context declares no field `{name}` to shard"));
+        let dims = &self.fields[index].2;
+        assert!(
+            dim < dims.len(),
+            "field `{name}` has {} dimensions, and its shard names dimension {dim}",
+            dims.len()
+        );
+        assert!(
+            !slices.is_empty(),
+            "a shard of field `{name}` holds at least one slice"
+        );
+        for slice in slices {
+            assert!(
+                slice.start + slice.count <= slice.extent,
+                "a slice of field `{name}` holds {} .. {} of an axis of {}",
+                slice.start,
+                slice.start + slice.count,
+                slice.extent
+            );
+        }
+        let held: usize = slices.iter().map(|slice| slice.count).sum();
+        assert!(
+            held == dims[dim],
+            "the slices of field `{name}` hold {held} entries of dimension {dim}, whose extent is \
+             {}",
+            dims[dim]
+        );
+
+        self.shards[index] = Some(Shard {
+            dim,
+            slices: slices.to_vec(),
+        });
+        self
     }
 
     /// Keeps the last `positions` positions only: the context window of a layer that attends
@@ -325,6 +399,7 @@ impl Context {
             after: 0,
             draft: false,
             encoded: false,
+            shards: Vec::new(),
             past: Tensor::unbound(),
             present: Tensor::unbound(),
         }
@@ -342,6 +417,7 @@ impl Context {
             after: self.after,
             draft: self.draft,
             encoded: self.encoded,
+            shards: self.shards.clone(),
             ..Self::new(self.bytes, self.appends)
         }
     }
@@ -409,6 +485,52 @@ impl Context {
     pub fn is_encoded(&self) -> bool {
         self.encoded
     }
+
+    /// How each field is split over the tensor-parallel group, in the fields' order
+    /// ([`Self::shard`]): `None` for a field the model states no split of, and for every field
+    /// of a declaration that states none.
+    pub fn shard_of(&self, field: usize) -> Option<&Shard> {
+        self.shards.get(field)?.as_ref()
+    }
+}
+
+/// A range of one of the model's global axes, of `extent` entries: entries `start .. start +
+/// count` (a rank's key/value heads of an attention layer's, its channels of a projection's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Slice {
+    pub extent: usize,
+    pub start: usize,
+    pub count: usize,
+}
+
+impl Slice {
+    /// The whole of an axis of `extent` entries.
+    pub fn whole(extent: usize) -> Self {
+        Self {
+            extent,
+            start: 0,
+            count: extent,
+        }
+    }
+
+    /// The part `split` holds of an axis of `extent` entries ([`Split::range`]).
+    pub fn of(split: Split, extent: usize) -> Self {
+        let range = split.range(extent);
+        Self {
+            extent,
+            start: range.start,
+            count: range.len(),
+        }
+    }
+}
+
+/// How one field of a context is split over the tensor-parallel group (DTensor's `Shard(dim)`):
+/// dimension `dim` of the field's entry concatenates `slices`, each a range of one global axis,
+/// in order ([`Context::shard`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shard {
+    pub dim: usize,
+    pub slices: Vec<Slice>,
 }
 
 /// The byte alignment of every page of an overwritten context's field in the device arena
@@ -722,6 +844,77 @@ mod tests {
         // A content context may still be written ahead; zero positions is the default anywhere.
         assert_eq!(keys().content().ahead(2).ahead_positions(), 2);
         assert_eq!(state().ahead(0).after(0).ahead_positions(), 0);
+    }
+
+    /// A shard crosses to the base with its declaration: the field it splits, the dimension and
+    /// the slices in their order; a field the model states no shard of reads as none.
+    #[test]
+    fn a_field_s_shard_reaches_the_base_with_the_declaration() {
+        let window = Context::overwrite(
+            2,
+            &[
+                ("window", DType::Bf16, &[3, 128]),
+                ("matrices", DType::F32, &[4, 64, 64]),
+            ],
+        )
+        .shard(
+            "window",
+            1,
+            &[
+                Slice::of(Split { parts: 2, index: 1 }, 64),
+                Slice::of(Split { parts: 2, index: 1 }, 64),
+                Slice::of(Split { parts: 2, index: 1 }, 128),
+            ],
+        );
+
+        let read: Context = abi::decode(&abi::encode(&window.declaration()).unwrap()).unwrap();
+        let shard = read.shard_of(0).unwrap();
+        assert_eq!(shard.dim, 1);
+        assert_eq!(
+            shard.slices,
+            [
+                Slice {
+                    extent: 64,
+                    start: 32,
+                    count: 32
+                },
+                Slice {
+                    extent: 64,
+                    start: 32,
+                    count: 32
+                },
+                Slice {
+                    extent: 128,
+                    start: 64,
+                    count: 64
+                },
+            ]
+        );
+        assert_eq!(read.shard_of(1), None);
+        assert_eq!(keys().shard_of(0), None);
+    }
+
+    /// A shard's slices hold exactly the entries of the dimension they split, of a field the
+    /// context declares.
+    #[test]
+    fn a_shard_that_does_not_cover_its_dimension_is_refused() {
+        let heads = |count| Slice {
+            extent: 8,
+            start: 0,
+            count,
+        };
+        assert!(catch_unwind(|| keys().shard("keys", 0, &[heads(3)])).is_err());
+        assert!(catch_unwind(|| keys().shard("keys", 2, &[heads(4)])).is_err());
+        assert!(catch_unwind(|| keys().shard("values", 0, &[heads(4)])).is_err());
+        assert!(catch_unwind(|| keys().shard("keys", 0, &[])).is_err());
+        assert_eq!(
+            keys()
+                .shard("keys", 0, &[heads(4)])
+                .shard_of(0)
+                .unwrap()
+                .slices,
+            [heads(4)]
+        );
     }
 
     #[test]
