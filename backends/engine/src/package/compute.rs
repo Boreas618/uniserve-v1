@@ -67,13 +67,20 @@ fn named_files(files: Vec<EncodedFile>) -> Vec<NamedFile> {
 }
 
 /// The module of the `(source, constants)` message a package's kernel sent, through
-/// `ops::compute::module_named` under the context installed on this thread.
+/// `ops::compute::module_message` under the context installed on this thread: the context's
+/// generation decodes and keys a message the first time it is sent and finds its key by its
+/// bytes at every later launch.
 ///
 /// # Errors
 ///
 /// A message that does not decode, or the module's refusal (no device to compile for, a file the
 /// generation's kernel sources do not hold, a module the generation did not load).
 pub(crate) fn module(message: &[u8]) -> Result<Module, String> {
+    ops::compute::module_message(message, decode_module).map_err(|error| error.to_string())
+}
+
+/// The source and constants of a `(source, constants)` module message.
+fn decode_module(message: &[u8]) -> Result<(Named, Vec<(String, Value)>), String> {
     let (source, constants): (Encoded, Vec<(String, EncodedValue)>) =
         evoserve::abi::decode(message).map_err(|error| error.to_string())?;
 
@@ -118,8 +125,7 @@ pub(crate) fn module(message: &[u8]) -> Result<Module, String> {
             (name, value)
         })
         .collect();
-
-    ops::compute::module_named(&source, &constants).map_err(|error| error.to_string())
+    Ok((source, constants))
 }
 
 /// Launches `module` over `grid` with `arguments`, each tensor the one `tensor` responds for its
