@@ -1299,6 +1299,14 @@ def run(arguments: argparse.Namespace) -> int:
                     if began and rec.get("effect") in ("epoch", "generation")
                     else None
                 )
+                if ended is not None:
+                    # The revision's record states the result once the
+                    # update ended, which an interrupted command does not
+                    # wait for.
+                    stored = admin.state_directory(server) / "revisions"
+                    rec = tomllib.loads(
+                        (stored / str(revision) / "revision.toml").read_text()
+                    ) | {"revision": revision}
                 entry["serving_during_switch"] = background.stop()
                 entry["switch"] = {
                     "kind": "rollback" if cell.rollback else "apply",
