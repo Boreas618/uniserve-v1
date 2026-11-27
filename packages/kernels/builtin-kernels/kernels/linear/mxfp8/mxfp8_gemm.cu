@@ -9,7 +9,11 @@
 // layout, so every call swizzles both operands' scales into that layout on the caller's stream:
 //   - weight scales (`w_scale`, `[groups * (n / w_scale_block_n), k / 32]` U8 UE8M0), expanded
 //     to one scale row per weight row, into `swizzled_w_scale`;
-//   - activation scales (`a_scale`, `[m, groups * k / 32]` U8 UE8M0) into `swizzled_a_scale`.
+//   - activation scales (`a_scale`, `[m, groups * k / 32]` U8 UE8M0) into `swizzled_a_scale`,
+//     with programmatic dependent launch so the swizzle's launch overlaps its producer's tail.
+//     When `a_scale_stride == 0` the producer already wrote the activation scales in the 128x4
+//     layout as 1D `[groups * ceil128(m) * ceil4(k / 32)]` bytes: they go to cuBLASLt as they
+//     are, with no swizzle launch and `swizzled_a_scale` unused.
 //
 // Device memory is the caller's: the swizzled scales and the cuBLASLt workspace are scratch of
 // the forward that launches the product (`core.rs` sizes them), so they lie in the memory that
@@ -71,6 +75,32 @@ const char* cublas_status(cublasStatus_t status) {
   }
 }
 
+__device__ __forceinline__ void mxfp8_pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" : : : "memory");
+#endif
+}
+
+__device__ __forceinline__ void mxfp8_pdl_trigger() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
+#endif
+}
+
+// Coherent non-`.nc` global loads prevent `ptxas` from emitting `LDG.E.CONSTANT` or hoisting
+// upstream dynamic activation-scale reads above `griddepcontrol.wait`.
+__device__ __forceinline__ uint32_t mxfp8_ld_global_u32(const void* ptr) {
+  uint32_t v;
+  asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+  return v;
+}
+
+__device__ __forceinline__ uint8_t mxfp8_ld_global_u8(const void* ptr) {
+  uint32_t v;
+  asm volatile("ld.global.u8 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+  return static_cast<uint8_t>(v);
+}
+
 // NVIDIA sm_100a VEC32_UE8M0 128x4 swizzle index within one group's [rows_pad, k_sf_pad] tile.
 __device__ __forceinline__ size_t sf_swizzle_idx(int r, int c, int k_sf_tiles) {
   const int r_tile = r >> 7;
@@ -122,19 +152,24 @@ __global__ void swizzle_a_scale_kernel(
   const int per_g = m_pad * k_sf_pad;
   const int total = groups * per_g;
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= total) return;
+  mxfp8_pdl_wait();
+  if (idx < total) {
+    const int g = idx / per_g;
+    const int rem = idx - g * per_g;
+    const int r = rem / k_sf_pad;
+    const int c = rem - r * k_sf_pad;
 
-  const int g = idx / per_g;
-  const int rem = idx - g * per_g;
-  const int r = rem / k_sf_pad;
-  const int c = rem - r * k_sf_pad;
-
-  uint8_t val = 127;
-  if (r < m && c < k_sf) {
-    val = src[static_cast<size_t>(r) * src_stride + g * k_sf + c];
+    uint8_t val = 127;
+    if (r < m && c < k_sf) {
+      val = mxfp8_ld_global_u8(src + static_cast<size_t>(r) * src_stride + g * k_sf + c);
+    }
+    const size_t out_off = static_cast<size_t>(g) * per_g + sf_swizzle_idx(r, c, k_sf_pad >> 2);
+    dst[out_off] = val;
   }
-  const size_t out_off = static_cast<size_t>(g) * per_g + sf_swizzle_idx(r, c, k_sf_pad >> 2);
-  dst[out_off] = val;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    mxfp8_pdl_trigger();
+  }
 }
 
 // Fast 4-byte vectorized UE8M0 activation scale swizzle when k_sf and src_stride are multiples of 4.
@@ -151,24 +186,29 @@ __global__ void swizzle_a_scale_u32_kernel(
   const int per_g4 = m_pad * k_sf4;
   const int total4 = groups * per_g4;
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= total4) return;
+  mxfp8_pdl_wait();
+  if (idx < total4) {
+    const int g = idx / per_g4;
+    const int rem = idx - g * per_g4;
+    const int r = rem / k_sf4;
+    const int c4 = rem - r * k_sf4;
 
-  const int g = idx / per_g4;
-  const int rem = idx - g * per_g4;
-  const int r = rem / k_sf4;
-  const int c4 = rem - r * k_sf4;
-
-  uint32_t val = 0x7f7f7f7fu;
-  if (r < m) {
-    val = src[static_cast<size_t>(r) * src_stride4 + g * k_sf4 + c4];
+    uint32_t val = 0x7f7f7f7fu;
+    if (r < m) {
+      val = mxfp8_ld_global_u32(src + static_cast<size_t>(r) * src_stride4 + g * k_sf4 + c4);
+    }
+    const int r_tile = r >> 7;
+    const int r_in_32 = r & 31;
+    const int r_sub = (r >> 5) & 3;
+    const size_t out_off4 = static_cast<size_t>(g) * per_g4 +
+                            (static_cast<size_t>(r_tile) * k_sf4 + c4) * 128ULL +
+                            (static_cast<size_t>(r_in_32) * 4ULL + r_sub);
+    dst[out_off4] = val;
   }
-  const int r_tile = r >> 7;
-  const int r_in_32 = r & 31;
-  const int r_sub = (r >> 5) & 3;
-  const size_t out_off4 = static_cast<size_t>(g) * per_g4 +
-                          (static_cast<size_t>(r_tile) * k_sf4 + c4) * 128ULL +
-                          (static_cast<size_t>(r_in_32) * 4ULL + r_sub);
-  dst[out_off4] = val;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    mxfp8_pdl_trigger();
+  }
 }
 
 /// One cuBLASLt handle per device, created when the device is first used, outside a capture:
@@ -484,7 +524,9 @@ extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
   const bool capturing =
       (cudaStreamIsCapturing(stream, &capture) == cudaSuccess && capture != cudaStreamCaptureStatusNone);
 
-  if (call->swizzled_a_scale == nullptr || call->swizzled_w_scale == nullptr ||
+  // `a_scale_stride == 0`: the activation scales arrive in cuBLASLt's layout (`mxfp8_gemm.h`).
+  const bool pre_swizzled = (call->a_scale_stride == 0);
+  if ((!pre_swizzled && call->swizzled_a_scale == nullptr) || call->swizzled_w_scale == nullptr ||
       call->workspace_bytes < 0 || (call->workspace_bytes > 0 && call->workspace == nullptr)) {
     return fail(call, "the call lends no swizzled scales or a workspace of %lld bytes at %p",
                 static_cast<long long>(call->workspace_bytes), call->workspace);
@@ -508,17 +550,38 @@ extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
     return fail(call, "%s", error.c_str());
   }
 
-  // Swizzle activation scales [m, groups * k_sf] -> [groups, m_pad * k_sf_pad].
-  {
+  // Swizzle activation scales [m, groups * k_sf] -> [groups, m_pad * k_sf_pad], unless the
+  // producer already wrote them in that layout.
+  const void* a_scale_swz = pre_swizzled ? call->a_scale : call->swizzled_a_scale;
+  if (!pre_swizzled) {
+    int cc_major = 0;
+    err = cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, device);
+    if (err != cudaSuccess) {
+      return fail(call, "reading the compute capability: %s", cudaGetErrorString(err));
+    }
     const bool aligned4 = (k_sf % 4 == 0) && (call->a_scale_stride % 4 == 0) &&
                           ((reinterpret_cast<uintptr_t>(call->a_scale) & 3u) == 0) &&
                           ((reinterpret_cast<uintptr_t>(call->swizzled_a_scale) & 3u) == 0);
     const int threads = 256;
+    // Programmatic dependent launch (sm_90+): the swizzle waits on `griddepcontrol.wait` for
+    // its producer's writes and triggers the matmul's launch once its block has stored.
+    const bool use_pdl = (cc_major >= 9);
+    cudaLaunchAttribute pdl_attr{};
+    pdl_attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    pdl_attr.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t cfg{};
+    cfg.blockDim = dim3(threads, 1, 1);
+    cfg.dynamicSmemBytes = 0;
+    cfg.stream = stream;
+    cfg.attrs = use_pdl ? &pdl_attr : nullptr;
+    cfg.numAttrs = use_pdl ? 1 : 0;
     if (aligned4) {
       const int k_sf4 = k_sf >> 2;
       const size_t total4 = static_cast<size_t>(call->groups) * static_cast<size_t>(m_pad) * k_sf4;
       const int blocks = static_cast<int>((total4 + threads - 1) / threads);
-      swizzle_a_scale_u32_kernel<<<blocks, threads, 0, stream>>>(
+      cfg.gridDim = dim3(blocks, 1, 1);
+      err = cudaLaunchKernelEx(
+          &cfg, swizzle_a_scale_u32_kernel,
           reinterpret_cast<const uint32_t*>(call->a_scale),
           reinterpret_cast<uint32_t*>(call->swizzled_a_scale),
           static_cast<int>(call->groups),
@@ -528,7 +591,9 @@ extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
           m_pad);
     } else {
       const int blocks = static_cast<int>((a_sf_total + threads - 1) / threads);
-      swizzle_a_scale_kernel<<<blocks, threads, 0, stream>>>(
+      cfg.gridDim = dim3(blocks, 1, 1);
+      err = cudaLaunchKernelEx(
+          &cfg, swizzle_a_scale_kernel,
           reinterpret_cast<const uint8_t*>(call->a_scale),
           reinterpret_cast<uint8_t*>(call->swizzled_a_scale),
           static_cast<int>(call->groups),
@@ -538,7 +603,6 @@ extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
           m_pad,
           k_sf_pad);
     }
-    err = cudaGetLastError();
     if (err != cudaSuccess) {
       return fail(call, "launching swizzle_a_scale_kernel: %s", cudaGetErrorString(err));
     }
@@ -570,7 +634,7 @@ extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
                call->out_row_stride, call->workspace_bytes};
   Plan* plan = plan_cache().get_or_build(pkey, handle, workspace, call->weight, call->codes,
                                          call->out, call->swizzled_w_scale,
-                                         call->swizzled_a_scale, stream, capturing, &error);
+                                         a_scale_swz, stream, capturing, &error);
   if (plan == nullptr) {
     return fail(call, "%s", error.c_str());
   }
@@ -579,7 +643,7 @@ extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
   const float beta = 0.0f;
   if (plan->batched) {
     const void* wsp = call->swizzled_w_scale;
-    const void* asp = call->swizzled_a_scale;
+    const void* asp = a_scale_swz;
     cublasStatus_t status =
         cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &wsp, sizeof(wsp));
     if (status == CUBLAS_STATUS_SUCCESS) {
@@ -607,7 +671,7 @@ extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
         reinterpret_cast<const uint8_t*>(call->swizzled_w_scale) + static_cast<size_t>(g) * w_sf_per_g;
     const void* ap = reinterpret_cast<const uint8_t*>(call->codes) + static_cast<size_t>(g) * static_cast<size_t>(call->k);
     const void* asp =
-        reinterpret_cast<const uint8_t*>(call->swizzled_a_scale) + static_cast<size_t>(g) * a_sf_per_g;
+        reinterpret_cast<const uint8_t*>(a_scale_swz) + static_cast<size_t>(g) * a_sf_per_g;
     void* op = reinterpret_cast<uint8_t*>(call->out) +
                static_cast<size_t>(g) * static_cast<size_t>(call->n) * EVOSERVE_OUTPUT_BYTES;
 

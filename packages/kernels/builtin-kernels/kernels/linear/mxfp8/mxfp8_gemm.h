@@ -19,7 +19,8 @@ struct EvoserveMxfp8GemmCall {
   void *out;
   /// `[m, groups * k]` row-major E4M3 activation codes.
   const void *codes;
-  /// `[m, groups * k / 32]` row-major U8 UE8M0 activation scales.
+  /// Either `[m, groups * k / 32]` row-major U8 UE8M0 activation scales (`a_scale_stride > 0`)
+  /// or pre-swizzled 1D `[groups * ceil128(m) * ceil4(k / 32)]` 128x4 scales (`a_scale_stride == 0`).
   const void *a_scale;
   /// `[groups * n, k]` row-major E4M3 weights.
   const void *weight;
@@ -27,7 +28,8 @@ struct EvoserveMxfp8GemmCall {
   const void *w_scale;
   /// `groups * m_pad * k_sf_pad` bytes of scratch (`m_pad` = `m` rounded up to 128, `k_sf_pad` =
   /// `k / 32` rounded up to 4), the caller's: the activation scales in cuBLASLt's 128x4
-  /// `VEC32_UE8M0` layout, which every call writes before its products read them.
+  /// `VEC32_UE8M0` layout, which every call writes before its products read them; unused when
+  /// `a_scale` arrives pre-swizzled (`a_scale_stride == 0`).
   void *swizzled_a_scale;
   /// `groups * n_pad * k_sf_pad` bytes of scratch (`n_pad` = `n` rounded up to 128), the
   /// caller's: the weight scales, one row per weight row, in the same layout.
