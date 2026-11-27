@@ -21,15 +21,17 @@ SIZE = "1344x768"
 FRAMES = 107
 
 
-def _options(blocks: dict[str, Any], ranks: str) -> dict[str, Any]:
-    """FastH3 on one worker group of `ranks` placing `blocks`."""
+def _options(
+    blocks: dict[str, Any], ranks: str, seconds: int = 4
+) -> dict[str, Any]:
+    """FastH3 on a worker group of `ranks` placing `blocks`, `seconds` long."""
     return merged(
         {
             "model": assets.CHECKPOINTS["fasth3"].model,
             "served_model_name": "FastH3",
             "max_running_requests": 1,
             "max_model_len": 1024,
-            "video_config": {"max_seconds": 4, "sizes": [SIZE]},
+            "video_config": {"max_seconds": seconds, "sizes": [SIZE]},
         },
         client.layout(
             [
@@ -156,10 +158,10 @@ def test_clips_dealt_over_two_ranks_match_one_rank_decoding_them_all(
     joins its clip to the timeline on the decoder's first rank, which the
     clip's raster is sent to. Every clip decodes with the same kernels on
     either rank, so the video is the one the first rank decoding every clip
-    alone generates, bit for bit. Five clips (90 frames) end in a round of
-    one.
+    alone generates, bit for bit. Seven clips (124 frames, 5 seconds) end
+    in a round of one.
     """
-    frames = 90
+    seconds, frames = 5, 124
     request = media.t2va_request(
         "FastH3", "A heron wades through a misty marsh.", frames, 13, size=SIZE
     )
@@ -177,7 +179,9 @@ def test_clips_dealt_over_two_ranks_match_one_rank_decoding_them_all(
     ):
         with (
             deployments.serve(
-                _options({**blocks, "video_decoder": decoder}, "cuda:0-1"),
+                _options(
+                    {**blocks, "video_decoder": decoder}, "cuda:0-1", seconds
+                ),
                 name=name,
                 **packages.minimax_h3(repository),
             ) as server,
