@@ -1328,8 +1328,8 @@ impl Scheduler {
     /// compute with `numerics` from the next on. When they differ from the scheduler's, the
     /// machine's declarations are replaced (`Input::Replace`), which renames every key it states
     /// so that no block computed under the earlier numerics is mapped again: the answer whose
-    /// placements a pause held back is withdrawn whole first (none of its steps launched),
-    /// every running request is preempted by the replacement, and each is resumed in turn and
+    /// placements a pause held back is withdrawn whole first (none of its steps launched), and
+    /// so are the rows set aside from earlier answers; every running request is preempted by the replacement, and each is resumed in turn and
     /// computes its record again. A refused replacement would leave blocks of other numerics mappable, so it
     /// fails the scheduler.
     fn renumber(&mut self, numerics: Numerics) {
@@ -1342,9 +1342,11 @@ impl Scheduler {
         // alone would leave the former all placed and launch them under the old numerics. The
         // machine keeps the cells only a withdrawn reservation it saw unplaced reserved until the
         // pool's answer, so the placements held back are given to it after the withdrawal: the
-        // pool holds their blocks, which it then releases.
+        // pool holds their blocks, which it then releases. Rows set aside from an earlier answer
+        // (`Input::Defer`) hold their reservations while no answer is open, and the replacement
+        // takes only a machine with none reserved, so they leave by the same withdrawal.
         let placed = std::mem::take(&mut self.deferred_places);
-        if self.serving.deciding() {
+        if self.serving.deciding() || !self.serving.aside().is_empty() {
             self.take(Input::Withdraw);
         }
         for grow in placed {

@@ -425,6 +425,66 @@ fn a_change_of_numerics_withdraws_the_answer_a_pause_split_the_placements_of() {
     }
 }
 
+/// A row set aside from an answer (`Input::Defer`: its placement was outstanding one measured
+/// step after the answer was asked, and the other rows launched) still holds its reservation
+/// when the numerics change with no answer open (the request beside it ended, and no decision
+/// is taken while paused): the change withdraws it, so the replacement of the declarations is
+/// taken; the request resumes and runs to its end.
+#[test]
+fn a_change_of_numerics_withdraws_a_row_set_aside_while_no_answer_is_open() {
+    let mut harness = Deployment::tokens().build();
+    let first = harness.submit(token(1, 9, 8));
+    let second = harness.submit(token(2, 9, 20));
+    harness.run_until(60, |harness| {
+        harness.tokens(first).len() >= 2 && harness.tokens(second).len() >= 2
+    });
+    // The second request's next placements wait at the pool; the first one's are placed.
+    let owner = harness.owner(second, A);
+    harness.pool.withhold(move |request, completion| {
+        matches!(request, Request::Grow { items, .. } if items.iter().any(|(of, _)| Some(*of) == owner))
+            && matches!(completion, Completion::Place { .. })
+    });
+    // Its row is set aside, and the first request decodes on without it to its end.
+    harness.run_until(80, |harness| {
+        harness.pool.withheld() > 0 && harness.finished_with(first, FinishReason::MaxTokens)
+    });
+    let held = harness.tokens(second).len();
+
+    // The pause comes first and the placement after it: no decision is taken while paused, so the
+    // placed row stays aside, holding its reservation, with no answer open.
+    let (reply, replied): (_, Receiver<()>) = bounded(1);
+    harness.apply(Message::Pause(reply));
+    harness.step();
+    harness.pool.release();
+    harness.run_until(40, |_| !replied.is_empty());
+    assert_eq!(harness.tokens(second).len(), held, "the aside row launched");
+    let (reply, renumbered) = bounded(1);
+    let changed = engine::batch::Numerics(storage::key::Digest::new(b"other numerics").key());
+    harness.apply(Message::Numerics(changed, reply));
+    renumbered.try_recv().unwrap();
+    assert_eq!(harness.failure(), None);
+    harness.apply(Message::Resume);
+    harness.settle(400);
+
+    let refused: Vec<_> = harness
+        .responses()
+        .into_iter()
+        .filter(|(request, completion)| {
+            matches!(request, Request::Release { .. })
+                && matches!(completion, Completion::Refused { .. })
+        })
+        .collect();
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_eq!(harness.failure(), None);
+    assert!(
+        harness.finished_with(second, FinishReason::MaxTokens),
+        "{}",
+        harness.summary()
+    );
+    assert_eq!(harness.tokens(first).len(), 8);
+    assert_eq!(harness.tokens(second).len(), 20);
+}
+
 /// A request whose pin of another request's published blocks is still at the buffer pool when
 /// the numerics change is preempted by the replacement: the pin's answer, read after the
 /// request's release of those positions, enters none of them in the executor's tables, and the
