@@ -162,17 +162,17 @@ impl Scheduler {
 }
 
 /// A change of a cached block, as the KV event probes read it from a `kv.block_event` span's
-/// record (`packages/protocols/kv-events` `SpanEvent`, `packages/protocols/dynamo`): JSON tagged
+/// record (`packages/protocols/kv-events` `SpanEvent`): JSON tagged
 /// by `op`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum BlockEvent {
     /// A block is published under `key` at block `position` of its request's record: `tokens`
-    /// are the record through the block, `previous` the key of the block before it.
+    /// are the block's own tokens, `previous` the key of the block before it, whose offer came
+    /// first.
     Offer {
         key: [u8; 32],
         previous: Option<[u8; 32]>,
         position: usize,
-        block: usize,
         tokens: Vec<u32>,
         isolation: Option<u64>,
     },
@@ -195,7 +195,6 @@ impl BlockEvent {
                 key,
                 previous,
                 position,
-                block,
                 tokens,
                 isolation,
             } => serde_json::json!({
@@ -203,7 +202,6 @@ impl BlockEvent {
                 "key": key,
                 "previous": previous,
                 "position": position,
-                "block": block,
                 "tokens": tokens,
                 "isolation": isolation,
             }),
@@ -218,10 +216,11 @@ impl BlockEvent {
 }
 
 impl Scheduler {
-    /// Whether a probe attached to `kv.block_event`: the scheduler states its blocks' changes
-    /// only then.
-    pub(super) fn block_events_observed() -> bool {
-        crate::probes::attached(crate::probes::BLOCK_EVENT)
+    /// Whether the scheduler states its blocks' changes: only when the deployment publishes KV
+    /// events (`kv_events_config.endpoint`) and a probe attached to `kv.block_event`, so a
+    /// deployment that publishes none spends nothing on them.
+    pub(super) fn block_events_observed(&self) -> bool {
+        self.kv_events && crate::probes::attached(crate::probes::BLOCK_EVENT)
     }
 
     /// Closes the span of `event`, now.
@@ -245,7 +244,7 @@ mod tests {
     use super::{BlockEvent, DEVICE};
 
     /// The record of a `kv.block_event` span as `packages/protocols/kv-events` reads it
-    /// (`SpanEvent`, tagged by `op`); `packages/protocols/dynamo` reads `op` alone.
+    /// (`SpanEvent`, tagged by `op`).
     #[derive(Debug, Deserialize, PartialEq, Eq)]
     #[serde(tag = "op", rename_all = "snake_case")]
     enum Read {
@@ -253,7 +252,6 @@ mod tests {
             key: [u8; 32],
             previous: Option<[u8; 32]>,
             position: usize,
-            block: usize,
             tokens: Vec<u32>,
             isolation: Option<u64>,
         },
@@ -278,16 +276,14 @@ mod tests {
                     key,
                     previous: Some([3u8; 32]),
                     position: 1,
-                    block: 4,
-                    tokens: (1..=8).collect(),
+                    tokens: (5..=8).collect(),
                     isolation: Some(9),
                 },
                 Read::Offer {
                     key,
                     previous: Some([3u8; 32]),
                     position: 1,
-                    block: 4,
-                    tokens: (1..=8).collect(),
+                    tokens: (5..=8).collect(),
                     isolation: Some(9),
                 },
             ),
