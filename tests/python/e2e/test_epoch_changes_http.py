@@ -265,6 +265,11 @@ class Streaming:
     """The count streaming on a thread of its own: the tokens it read, its
     usage, and how many tokens it had read when `mark` was called.
 
+    ``started`` and ``read_at`` (one entry per token) are the host's clock in
+    nanoseconds since the Unix epoch: the clock the case's daemon stamps its
+    events with (:func:`admin.now`), since a case's server runs on the case's
+    host.
+
     ``done`` is the stream's future, which ends with the stream and raises
     what the stream raised.
     """  # noqa: D205
@@ -272,12 +277,15 @@ class Streaming:
     def __init__(self, server: Server) -> None:
         """Start streaming the count from `server`."""
         self.tokens: list[str] = []
+        self.read_at: list[int] = []
         self.usage: dict[str, Any] | None = None
         self.marked: int | None = None
         self._ended = False
         # Notified with each line the stream reads and when it ends.
         self._changed = threading.Condition()
         executor = ThreadPoolExecutor(max_workers=1)
+        # Read before the request is sent, so the server receives it after.
+        self.started = time.time_ns()
         self.done: Future[None] = executor.submit(self._read, server)
         executor.shutdown(wait=False)
 
@@ -294,8 +302,10 @@ class Streaming:
                     tokens, usage, done = chat.stream_tokens(line)
                     if done:
                         break
+                    read = time.time_ns()
                     with self._changed:
                         self.tokens.extend(tokens)
+                        self.read_at.extend(read for _ in tokens)
                         self.usage = usage or self.usage
                         self._changed.notify_all()
         finally:
@@ -417,6 +427,36 @@ def _on_trial(
         executing = _executing(server, entered.time)
         assert executing == update["epoch"], (executing, update)
         yield Trial(update, executing, response, after, began=entered.time)
+
+
+def _crossing(
+    server: Server, streams: list[Streaming], promoted: int
+) -> tuple[Streaming, admin.Event]:
+    """The count of `streams` in flight when the target was promoted at the
+    moment `promoted` (the update's ``switching`` event), once it ended, and
+    the server's record of it (its ``request`` event).
+
+    `streams` start one after another, so the crossing one is the last that
+    started before the promotion; the server received it after it started
+    and before the promotion (its ``arrival``), so the previous epoch
+    admitted it.
+    """  # noqa: D205
+    crossing = max(
+        (stream for stream in streams if stream.started < promoted),
+        key=lambda stream: stream.started,
+    )
+    crossing.join()
+    served = admin.wait_for(
+        server,
+        "request",
+        lambda event: (
+            crossing.started <= event.fields["arrival"] * 1e9 < promoted
+        ),
+        after=crossing.started,
+        timeout_s=60,
+        what="the crossing count's request event",
+    )
+    return crossing, served
 
 
 def _committed(trial: Trial) -> dict[str, Any]:
@@ -968,15 +1008,18 @@ def test_a_change_of_model_files_loads_the_targets_weights(
 ):
     """An epoch change to other model files of the same model loads the
     target's changed weights from them beside the serving epoch's and maps
-    the tensors both checkpoints hold alike; the count streaming meanwhile
-    migrates at the drain's deadline and computes its state again on the
-    target, whose keys reach none of the serving epoch's blocks. The target
-    responds with its weights, as its checkpoint served alone responds
-    (:func:`_numerics`). The commit leaves its weights alone on the
-    GPU; a rollback, which the loss of the target's main process causes,
-    responds as before on the previous epoch: parked, started again on the
-    weights it kept on the GPU, or on the weights it kept in host storage,
-    which return to the GPU first.
+    the tensors both checkpoints hold alike. A switch to other model files
+    migrates no request: the draining side runs every request it holds to
+    its end (``update_config.drain_s`` reads none of it), so the count the
+    previous epoch admitted before the promotion streams on there past the
+    promotion, uninterrupted, to its own length with its full usage, and the
+    trial begins once it ended; a count started after the promotion streams
+    on the target. The target responds with its weights, as its
+    checkpoint served alone responds (:func:`_numerics`). The commit leaves
+    its weights alone on the GPU; a rollback, which the loss of the target's
+    main process causes, responds as before on the previous epoch: parked,
+    started again on the weights it kept on the GPU, or on the weights it
+    kept in host storage, which return to the GPU first.
     """  # noqa: D205
     change = _model_change()
     target = _numerics_alone(deployments, WEIGHTS_SHARE, change)
@@ -1004,13 +1047,32 @@ def test_a_change_of_model_files_loads_the_targets_weights(
         rolled: dict[str, Any] | None = None
         # The target loads every changed weight before its switch, longer
         # than one count streams: the count starts again whenever it ends, so
-        # the last one is in flight across the switch.
+        # a count is in flight when the target is promoted.
         with _on_trial(server, change, streams) as trial:
-            streaming = streams[-1]
-            streaming.mark()
             epoch = trial.epoch
             update = trial.update
             assert update["shrink"] is False, update
+
+            # The count the previous epoch admitted before the promotion is
+            # judged by events alone, whenever the target loads: its
+            # admission before the promotion, and its tokens after it.
+            promoted = admin.wait_for_log(
+                server, "update", after=trial.after, phase="switching"
+            ).time
+            crossing, served = _crossing(server, streams, promoted)
+            assert any(read > promoted for read in crossing.read_at), (
+                "the crossing count read no token past the promotion"
+            )
+            count = COUNT["max_completion_tokens"]
+            assert served.fields["finish_reason"] == "length", served
+            assert served.fields["output_tokens"] == count, served
+            assert crossing.usage is not None, "the count reported no usage"
+            assert crossing.usage["completion_tokens"] == count, crossing.usage
+
+            # A count started on trial streams on the target.
+            streaming = Streaming(server)
+            streaming.wait_for(EARLY_TOKENS)
+
             if previous_epoch == "host":
                 # The previous epoch's weights the target does not map leave
                 # its GPU for host storage while the target serves, which no
@@ -1032,15 +1094,15 @@ def test_a_change_of_model_files_loads_the_targets_weights(
                 assert _weights_of(server) - shared == {(epoch,)}
             else:
                 assert _weights_of(server) - shared == {(previous,), (epoch,)}
-            streaming.wait_for(streaming.marked + 32)
 
             if end == "commit":
                 _committed(trial)
             else:
                 # The target responds with its own weights, asked alone once
-                # the count ended: a response sharing its batch may part
+                # every count ended: a response sharing its batch may part
                 # from one computed alone.
-                streaming.join()
+                for stream in [*streams, streaming]:
+                    stream.join()
                 assert _numerics(server) == target
                 rolled = _fault(server, trial)
                 print(f"rolled back: {json.dumps(rolled)}")
@@ -1061,9 +1123,10 @@ def test_a_change_of_model_files_loads_the_targets_weights(
                 RELEASE_S,
                 "the previous epoch's weights outlived the commit",
             )
-            streaming.join()
+            for stream in [*streams, streaming]:
+                stream.join()
             # The committed epoch responds with the target's weights, asked
-            # alone once the count ended.
+            # alone once every count ended.
             assert _numerics(server) == target
             return
         # The leader's last sample may be the failed target's, taken before
