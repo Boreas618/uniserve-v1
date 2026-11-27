@@ -512,7 +512,13 @@ PLANS: dict[str, Plan] = {
     # which 0.7 of a GB200 does not hold beside the rank's scratch pool, and
     # no GPU holds a second epoch's share beside it: its one-GPU cells run on
     # a deployment of their own, its moves start from two ranks, and every
-    # deployment holds 0.85 of each GPU.
+    # deployment holds 0.85 of each GPU. A model limit bounds its tensor
+    # splits: the NVFP4 routed experts' products need each rank's gate and up
+    # widths (2 x moe_intermediate_size 640 / ranks) to be multiples of 128,
+    # so two ranks serve it and four or eight are refused when the target
+    # loads (`NVFP4 routed experts require 2 * intermediate (320) ... to be
+    # multiples of 128 on each rank`); expert unions hold whole experts. The
+    # model card documents SGLang at `--tp 2` only.
     # Its one GPU holds two requests at once (351 KV pages beside the
     # weights): the fixed workload takes about 40 minutes a cell there, so
     # the updates are measured under the capacity load, which keeps requests
@@ -537,26 +543,24 @@ PLANS: dict[str, Plan] = {
         ),
         options=FLASH_SHARE,
     ),
+    # Two replicas and their disaggregation are left to the Qwen plans,
+    # which cover both layouts, so this plan's hold of four GPUs stays short.
     "flash-next-host": Plan(
         FLASH_NEXT,
         (
             Cell("tp2", tensor(2)),
-            Cell("rollback-tp4", tensor(4), rollback=True),
-            Cell("tp4", tensor(4)),
-            Cell(
-                "kernel-update-tp4",
-                tensor(4),
-                main="kernel",
-                pending=TP_KERNEL,
-            ),
             Cell("ep4", experts(4)),
-            Cell("replicas-2xtp2", replicas(2)),
-            Cell("prefill-decode-2xtp2", replicas(2), main="disaggregation"),
         ),
         options=FLASH_SHARE,
     ),
     "flash-next-two-hosts": Plan(
-        FLASH_NEXT, two_host_cells(), two_hosts=True, options=FLASH_SHARE
+        FLASH_NEXT,
+        (
+            Cell("ep4", experts(4)),
+            Cell("ep8", experts(8)),
+        ),
+        two_hosts=True,
+        options=FLASH_SHARE,
     ),
 }
 
