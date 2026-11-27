@@ -442,7 +442,10 @@ __global__ void __launch_bounds__(256) compress_aux_sm100(
         const int32_t pg0_idx = (pg_sz == 64) ? (pos0 >> 6) : (pos0 / pg_sz);
         const int32_t pg0_off = (pg_sz == 64) ? (pos0 & 63) : (pos0 % pg_sz);
         const int32_t pg0 = ovl_ld_i32(tables_ptr + static_cast<int64_t>(req) * pitch + pg0_idx);
-        s_m0_idx = static_cast<int64_t>(pg0) * page_stride + static_cast<int64_t>(pg0_off) * width;
+        // As `compress_sm100`: an entry naming no page (`NO_PAGE`) reads page 0 rather than before
+        // the arena.
+        s_m0_idx = static_cast<int64_t>(max(pg0, 0)) * page_stride +
+                   static_cast<int64_t>(pg0_off) * width;
       }
     }
     if (tid < 32) {

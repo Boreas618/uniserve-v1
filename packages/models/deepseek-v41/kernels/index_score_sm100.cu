@@ -284,6 +284,14 @@ __device__ __forceinline__ void tma_load_3d_hint(
 }
 #endif
 
+// Row `pk` of a request's sequence as a page-relative row (`page * DSV41_PAGE + offset`) through
+// its table, or -1 when the table entry names no page (`NO_PAGE`, -1 as I32: an unheld entry, an
+// idle row's padding), whose row no load may read.
+__device__ __forceinline__ int64_t table_row(const int32_t* req_table, int32_t pk) {
+  const int32_t pg = ld_global_i32(req_table + (pk / DSV41_PAGE));
+  return pg < 0 ? -1 : static_cast<int64_t>(pg) * DSV41_PAGE + (pk % DSV41_PAGE);
+}
+
 // The byte offset of row `row` of a plane, `row` naming the page `row / DSV41_PAGE` of the
 // request's table and the position `row % DSV41_PAGE` in it: a plane's pages lie `page_bytes`
 // apart in the device arena, a page's rows `row_bytes` apart.
@@ -778,15 +786,15 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_sm10
               uint4 a0 = make_uint4(0u, 0u, 0u, 0u), a1 = a0, a2 = a0, a3 = a0;
               if (at0 < s_end) {
                 int32_t pk = at0 * DSV41_RATIO + (DSV41_RATIO - 1);
-                int64_t held =
-                    static_cast<int64_t>(ld_global_i32(req_table + (pk / DSV41_PAGE))) * DSV41_PAGE +
-                    (pk % DSV41_PAGE);
-                const uint4* k4 =
-                    reinterpret_cast<const uint4*>(plane_u8 + plane_row_bytes(held, page_stride * 2, row_bytes) + key_off * 2);
-                a0 = ld_global_u4(k4 + 0);
-                a1 = ld_global_u4(k4 + 1);
-                a2 = ld_global_u4(k4 + 2);
-                a3 = ld_global_u4(k4 + 3);
+                const int64_t held = table_row(req_table, pk);
+                if (held >= 0) {
+                  const uint4* k4 = reinterpret_cast<const uint4*>(
+                      plane_u8 + plane_row_bytes(held, page_stride * 2, row_bytes) + key_off * 2);
+                  a0 = ld_global_u4(k4 + 0);
+                  a1 = ld_global_u4(k4 + 1);
+                  a2 = ld_global_u4(k4 + 2);
+                  a3 = ld_global_u4(k4 + 3);
+                }
               }
               store_k_16u4(s_k[stage], r0, a0, a1, a2, a3);
             }
@@ -817,8 +825,13 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_sm10
             if constexpr (DSV41_RATIO == 1) {
               // Each page's first row, in bytes of the plane: rows of a page lie `row_bytes`
               // apart, pages `page_stride * 2` bytes.
-              int64_t p0 = static_cast<int64_t>(__shfl_sync(0xFFFFFFFFu, my_pg, 0)) * page_stride * 2;
-              int64_t p1 = static_cast<int64_t>(__shfl_sync(0xFFFFFFFFu, my_pg, 1)) * page_stride * 2;
+              // A slab page whose entry names no page (`NO_PAGE`: only an idle row's, whose scores
+              // no request reads) reads page 0's scales, a page of the arena; its keys load as
+              // zeros through the tile map, whose page coordinate -1 lies out of bounds.
+              int64_t p0 =
+                  static_cast<int64_t>(max(__shfl_sync(0xFFFFFFFFu, my_pg, 0), 0)) * page_stride * 2;
+              int64_t p1 =
+                  static_cast<int64_t>(max(__shfl_sync(0xFFFFFFFFu, my_pg, 1), 0)) * page_stride * 2;
               sc4.x = ld_global_sc_u32(plane_u8 + p0 + lane * row_bytes + sc_off);
               sc4.y = ld_global_sc_u32(plane_u8 + p0 + (32 + lane) * row_bytes + sc_off);
               sc4.z = ld_global_sc_u32(plane_u8 + p1 + lane * row_bytes + sc_off);
@@ -827,13 +840,13 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_sm10
               // Each page's second row (its first group's last), in bytes of the plane.
               const int64_t page_bytes = page_stride * 2;
               int64_t p0 =
-                  static_cast<int64_t>(__shfl_sync(0xFFFFFFFFu, my_pg, 0)) * page_bytes + row_bytes;
+                  static_cast<int64_t>(max(__shfl_sync(0xFFFFFFFFu, my_pg, 0), 0)) * page_bytes + row_bytes;
               int64_t p1 =
-                  static_cast<int64_t>(__shfl_sync(0xFFFFFFFFu, my_pg, 1)) * page_bytes + row_bytes;
+                  static_cast<int64_t>(max(__shfl_sync(0xFFFFFFFFu, my_pg, 1), 0)) * page_bytes + row_bytes;
               int64_t p2 =
-                  static_cast<int64_t>(__shfl_sync(0xFFFFFFFFu, my_pg, 2)) * page_bytes + row_bytes;
+                  static_cast<int64_t>(max(__shfl_sync(0xFFFFFFFFu, my_pg, 2), 0)) * page_bytes + row_bytes;
               int64_t p3 =
-                  static_cast<int64_t>(__shfl_sync(0xFFFFFFFFu, my_pg, 3)) * page_bytes + row_bytes;
+                  static_cast<int64_t>(max(__shfl_sync(0xFFFFFFFFu, my_pg, 3), 0)) * page_bytes + row_bytes;
               sc4.x = ld_global_sc_u32(plane_u8 + p0 + lane * 2 * row_bytes + sc_off);
               sc4.y = ld_global_sc_u32(plane_u8 + p1 + lane * 2 * row_bytes + sc_off);
               sc4.z = ld_global_sc_u32(plane_u8 + p2 + lane * 2 * row_bytes + sc_off);
@@ -845,10 +858,11 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_sm10
               int32_t at0 = base_at + q * 32 + lane;
               if (at0 < s_end) {
                 int32_t pk = at0 * DSV41_RATIO + (DSV41_RATIO - 1);
-                int64_t held =
-                    static_cast<int64_t>(ld_global_i32(req_table + (pk / DSV41_PAGE))) * DSV41_PAGE +
-                    (pk % DSV41_PAGE);
-                sc_a[q] = ld_global_sc_u32(plane_u8 + plane_row_bytes(held, page_stride * 2, row_bytes) + sc_off);
+                const int64_t held = table_row(req_table, pk);
+                if (held >= 0) {
+                  sc_a[q] =
+                      ld_global_sc_u32(plane_u8 + plane_row_bytes(held, page_stride * 2, row_bytes) + sc_off);
+                }
               }
             }
             sc4 = make_uint4(sc_a[0], sc_a[1], sc_a[2], sc_a[3]);
@@ -1201,7 +1215,8 @@ extern "C" __global__ void __launch_bounds__(288, 4) dsv41_index_score_cand_sm10
           int32_t pg =
               ((lane & 7) == 0 && blk >= 0 && ent < visible) ? ld_global_i32(req_table + (blk >> 3)) : 0;
           pg = __shfl_sync(0xFFFFFFFFu, pg, lane & ~7);
-          if (c < s_end && blk >= 0 && ent < visible) {
+          // A candidate block in no page (`NO_PAGE`) is no candidate.
+          if (c < s_end && blk >= 0 && ent < visible && pg >= 0) {
             v0 = 1;
             int64_t held = static_cast<int64_t>(pg) * 64 + (ent & 63);
             const uint8_t* kb = plane_k + plane_row_bytes(held, page_stride * 2, row_bytes);
@@ -1215,12 +1230,12 @@ extern "C" __global__ void __launch_bounds__(288, 4) dsv41_index_score_cand_sm10
         } else if (c < s_end) {
           int32_t blk = ld_global_i32(cand_row + (c / DSV41_CBLOCK));
           int32_t entry = blk * DSV41_CBLOCK + (c % DSV41_CBLOCK);
-          if (blk >= 0 && entry < visible) {
+          const int64_t held =
+              (blk >= 0 && entry < visible)
+                  ? table_row(req_table, entry * DSV41_RATIO + (DSV41_RATIO - 1))
+                  : -1;
+          if (held >= 0) {
             v0 = 1;
-            int32_t pk = entry * DSV41_RATIO + (DSV41_RATIO - 1);
-            int64_t held =
-                static_cast<int64_t>(ld_global_i32(req_table + (pk / DSV41_PAGE))) * DSV41_PAGE +
-                (pk % DSV41_PAGE);
             const uint8_t* kb = plane_k + plane_row_bytes(held, page_stride * 2, row_bytes);
             const uint4* k4 = reinterpret_cast<const uint4*>(kb);
             a0 = ld_global_u4(k4 + 0);
@@ -1823,7 +1838,9 @@ extern "C" __global__ void __launch_bounds__(704, 1) dsv41_index_score_cand_g4_s
             const int32_t pg = __shfl_sync(0xFFFFFFFFu, my_pg, q);
             const int32_t ent = (blk << 3) + sub_r;
             uint32_t sc = 0x7F7F7F7Fu;
-            if (blk >= 0 && ent < max_vis) {
+            // A block whose entry names no page (`NO_PAGE`) keeps the neutral scale; its key tile
+            // loads as zeros (the tile map's page coordinate -1 lies out of bounds).
+            if (blk >= 0 && ent < max_vis && pg >= 0) {
               const int64_t held = static_cast<int64_t>(pg) * 64 + (ent & 63);
               sc = ld_global_sc_u32(plane_u8 + plane_row_bytes(held, page_stride * 2, row_bytes) + sc_off);
             }
@@ -2350,15 +2367,15 @@ dsv41_index_score_full_blkmax_mc_sm100(
               uint4 a1 = a0, a2 = a0, a3 = a0;
               if (at0 < s_end) {
                 int32_t pk = at0 * DSV41_RATIO + (DSV41_RATIO - 1);
-                int64_t held =
-                    static_cast<int64_t>(ld_global_i32(req_table + (pk / DSV41_PAGE))) * DSV41_PAGE +
-                    (pk % DSV41_PAGE);
-                const uint4* k4 =
-                    reinterpret_cast<const uint4*>(plane_u8 + plane_row_bytes(held, page_stride * 2, row_bytes) + key_off * 2);
-                a0 = ld_global_u4(k4 + 0);
-                a1 = ld_global_u4(k4 + 1);
-                a2 = ld_global_u4(k4 + 2);
-                a3 = ld_global_u4(k4 + 3);
+                const int64_t held = table_row(req_table, pk);
+                if (held >= 0) {
+                  const uint4* k4 = reinterpret_cast<const uint4*>(
+                      plane_u8 + plane_row_bytes(held, page_stride * 2, row_bytes) + key_off * 2);
+                  a0 = ld_global_u4(k4 + 0);
+                  a1 = ld_global_u4(k4 + 1);
+                  a2 = ld_global_u4(k4 + 2);
+                  a3 = ld_global_u4(k4 + 3);
+                }
               }
               store_k_16u4(s_k[stage], r0, a0, a1, a2, a3);
             }
@@ -2398,11 +2415,12 @@ dsv41_index_score_full_blkmax_mc_sm100(
             int32_t pg_base = base_at / KEYS_PER_PAGE;
             int32_t my_pg = (lane < PAGES_PER_SLAB) ? ld_global_i32(req_table + pg_base + lane) : 0;
             if constexpr (DSV41_RATIO == 1) {
-              int32_t pg = __shfl_sync(0xFFFFFFFFu, my_pg, q >> 1);
+              // An entry naming no page (`NO_PAGE`, an idle row's) reads page 0's scales (as above).
+              int32_t pg = max(__shfl_sync(0xFFFFFFFFu, my_pg, q >> 1), 0);
               int64_t held = static_cast<int64_t>(pg) * 64 + ((q & 1) * 32 + orig_lane);
               sc = ld_global_sc_u32(plane_u8 + plane_row_bytes(held, page_stride * 2, row_bytes) + sc_off);
             } else {
-              int32_t pg = __shfl_sync(0xFFFFFFFFu, my_pg, q);
+              int32_t pg = max(__shfl_sync(0xFFFFFFFFu, my_pg, q), 0);
               int64_t held = static_cast<int64_t>(pg) * 64 + 1 + orig_lane * 2;
               sc = ld_global_sc_u32(plane_u8 + plane_row_bytes(held, page_stride * 2, row_bytes) + sc_off);
             }
@@ -2410,10 +2428,10 @@ dsv41_index_score_full_blkmax_mc_sm100(
             int32_t at0 = base_at + q * 32 + orig_lane;
             if (at0 < s_end) {
               int32_t pk = at0 * DSV41_RATIO + (DSV41_RATIO - 1);
-              int64_t held =
-                  static_cast<int64_t>(ld_global_i32(req_table + (pk / DSV41_PAGE))) * DSV41_PAGE +
-                  (pk % DSV41_PAGE);
-              sc = ld_global_sc_u32(plane_u8 + plane_row_bytes(held, page_stride * 2, row_bytes) + sc_off);
+              const int64_t held = table_row(req_table, pk);
+              if (held >= 0) {
+                sc = ld_global_sc_u32(plane_u8 + plane_row_bytes(held, page_stride * 2, row_bytes) + sc_off);
+              }
             }
           }
           reinterpret_cast<uint32_t*>(s_sfa[stage])[sw * 32 + lane] = sc;
