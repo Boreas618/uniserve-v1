@@ -963,7 +963,7 @@ mod tests {
     #[test]
     fn the_digest_of_a_source_is_the_digest_of_its_copy() {
         let builtins = builtins(checkout()).unwrap();
-        let files = copy::read(&builtins.digest).unwrap();
+        let files = copy::read(&builtins.digest, Path::new(&builtins.directory)).unwrap();
         let (digest, objects) = digest_of(Path::new(&builtins.directory), &files).unwrap();
         assert_eq!(digest, builtins.digest);
         assert_eq!(objects.len(), files.len());
@@ -976,7 +976,8 @@ mod tests {
     fn the_copy_of_the_built_in_packages_loads_as_a_workspace() {
         let builtins = builtins(checkout()).unwrap();
         let placed = tempfile::tempdir().unwrap();
-        for (path, bytes) in copy::read(&builtins.digest).unwrap() {
+        let directory = Path::new(&builtins.directory);
+        for (path, bytes) in copy::read(&builtins.digest, directory).unwrap() {
             let file = placed.path().join(copy::relative(&path).unwrap());
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, bytes).unwrap();
