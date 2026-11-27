@@ -253,11 +253,14 @@ pub(crate) fn grow(
 }
 
 /// States to each scheduler the growth its device KV regions have outstanding
-/// (`Message::Growing`): a region below the units its numbering holds grows toward them while
-/// `growing` (a grow's rounds run), or while memory the deployment's other epochs hold on a
-/// rank's GPU (`Room::elsewhere`) returns to the quota as they drain, which a `Grow` then
-/// creates the region's segments in; any other region has none, and a request it cannot hold
-/// ends. The growth is finite and known, never a wait on time.
+/// (`Message::Growing`): a region whose segments hold fewer units than it serves (its stated
+/// units within the numbering it shares) grows toward them while `growing` (a grow's rounds run),
+/// or while memory the deployment's other epochs hold on a rank's GPU (`Room::elsewhere`) returns
+/// to the quota as they drain, which a `Grow` then creates the region's segments in; any other
+/// region has none, and a request it cannot hold ends. The units a region holds are those its
+/// space's segment table covers past its reserved units, as the head keeps the table through its
+/// grants and withdrawals: a target promoted with its first segments, or a region a release
+/// shrank, holds fewer than it serves. The growth is finite and known, never a wait on time.
 ///
 /// # Errors
 ///
@@ -277,20 +280,29 @@ pub(crate) fn state_growth(
                 let stated = open.regions.get(index)?;
                 let &(number, _) = opened.regions.get(index)?;
                 let scheduler = scheduler_of(open, opened, number).ok()?;
+                // The units the region serves, as a promotion resizes it ([`grow_regions`]),
+                // and the units its segments hold now: each table entry is `(segment, first
+                // unit, units)` counted from the region's first unit, the reserved ones included.
                 let numbered = stated.limit.saturating_sub(stated.reserved);
-                Some((
-                    scheduler,
-                    number,
-                    stated.units.min(numbered),
-                    numbered,
-                    groups_of(open, index),
-                ))
+                let serves = stated.units.min(numbered);
+                let held = opened
+                    .segments
+                    .get(index)
+                    .and_then(|table| {
+                        table
+                            .iter()
+                            .map(|&(_, first, units)| first.saturating_add(units))
+                            .max()
+                    })
+                    .unwrap_or(0)
+                    .saturating_sub(stated.reserved);
+                Some((scheduler, number, held, serves, groups_of(open, index)))
             })
             .collect()
     };
 
-    for (scheduler, number, units, numbered, groups) in regions {
-        let outstanding = units < numbered
+    for (scheduler, number, held, serves, groups) in regions {
+        let outstanding = held < serves
             && (growing
                 || binding
                     .device_rooms(&groups, number)?
@@ -300,7 +312,7 @@ pub(crate) fn state_growth(
             .get(scheduler)
             .ok_or_else(|| stopped(scheduler))?;
         inbox
-            .send(Message::Growing(number, outstanding.then_some(numbered)))
+            .send(Message::Growing(number, outstanding.then_some(serves)))
             .map_err(|_| stopped(scheduler))?;
     }
     Ok(())
