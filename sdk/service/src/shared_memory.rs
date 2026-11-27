@@ -1,5 +1,5 @@
-//! The NCCL shared memory a supervised process maps, which the daemon that supervises it removes
-//! once it reaped the process.
+//! The NCCL shared memory a supervised process and its child map, which the process's supervisor
+//! removes once it reaped them.
 //!
 //! NCCL keeps parts of a communicator's host state in files of `/dev/shm` (`nccl-*`). It unlinks
 //! some once every local peer mapped them, but others stay linked for as long as the communicator
@@ -14,18 +14,29 @@
 //! inherited at the descriptor the environment variable [`VARIABLE`] names ([`inherit`]). The
 //! process takes the file as it starts ([`take`]) and states there the NCCL files it maps that
 //! are still linked ([`state`]) as each of its communicators forms, and whenever it may hold more,
-//! each statement replacing the one before. The daemon reads the file once it reaped the process, when nothing of the process's
-//! session is left, and removes each stated file that is still linked and that no process of the
-//! host maps ([`release`]): a process that ended in order left none of them, and a file a living
-//! process maps (another process's rank of the same communicator) is that process's to release.
+//! each statement replacing the one before. The daemon reads the file once it reaped the process,
+//! when nothing of the process's session is left, and removes each stated file that is still
+//! linked and that no process of the host maps ([`release`]): a process that ended in order left
+//! none of them, and a file a living process maps (another process's rank of the same
+//! communicator) is that process's to release.
 //!
-//! Only NCCL's files are stated and removed: other files of `/dev/shm`, such as the host storage
-//! a Storage Server keeps for the processes after this one, outlive the process by design.
+//! A supervised process that starts a child of its own forming communicators of its own (an
+//! engine's shadow sandbox, which stays in the engine's session) lends it the file's second
+//! section ([`ChildSection`]): the child takes it as the process took the file, and its
+//! statements fill that section alone. The process releases what the child stated each time it
+//! reaped one ([`ChildSection::release`]), and the daemon's release reads both sections, so the
+//! child's files are removed however the child or the process ends.
 //!
-//! The file is bounded on both sides: a process states at most [`LIMIT`] bytes, and the daemon
-//! reads no more whatever the process wrote. A process its supervisor passed no file states
-//! nothing, and a process that ignores the variable leaves the file empty, so either side may be
-//! of another build.
+//! The file holds two sections of [`SECTION`] bytes, the process's first and its child's second;
+//! each statement fills its section whole, the paths one a line and the rest of the section line
+//! ends, so the file reads as lines of paths from its start whichever sections were stated. Only
+//! NCCL's files are stated and removed: other files of `/dev/shm`, such as the host storage a
+//! Storage Server keeps for the processes after this one, outlive the process by design.
+//!
+//! The file is bounded on both sides: a process states at most [`SECTION`] bytes, and the daemon
+//! reads no more than [`LIMIT`] whatever the processes wrote. A process its supervisor passed no
+//! file states nothing, and a process that ignores the variable leaves the file empty, so either
+//! side may be of another build.
 
 use std::fs::File;
 use std::io;
@@ -38,14 +49,25 @@ use std::sync::OnceLock;
 /// The environment variable that names the descriptor of a process's shared memory file.
 pub const VARIABLE: &str = "EVOSERVE_SHARED_MEMORY_FD";
 
-/// The most bytes a process states, and its supervisor reads: room for about a thousand files.
+/// The environment variable that names the section of the file a process states in: `1` for a
+/// child its supervised process lent the file's second section ([`ChildSection`]); a process
+/// whose environment names none states in the first.
+pub const SECTION_VARIABLE: &str = "EVOSERVE_SHARED_MEMORY_SECTION";
+
+/// The most bytes the processes state together, and the supervisor reads: room for about two
+/// thousand files.
 pub const LIMIT: usize = 64 * 1024;
+
+/// The bytes of each of the file's two sections: the supervised process's, at the file's start,
+/// and its child's, after it.
+pub const SECTION: usize = LIMIT / 2;
 
 /// The prefix of the path of every file of NCCL's host shared memory.
 const NCCL: &str = "/dev/shm/nccl-";
 
-/// The shared memory file this process took ([`take`]), which [`state`] writes.
-static FILE: OnceLock<File> = OnceLock::new();
+/// The shared memory file this process took ([`take`]), which [`state`] writes, and the offset of
+/// the section it states in.
+static FILE: OnceLock<(File, u64)> = OnceLock::new();
 
 /// A new shared memory file for one process to inherit ([`inherit`]): an empty anonymous file,
 /// close-on-exec in this process.
@@ -73,58 +95,161 @@ pub fn create() -> io::Result<OwnedFd> {
 /// forked child: no other process this one starts meanwhile inherits the file.
 pub fn inherit(command: &mut Command, file: &OwnedFd) {
     command.env(VARIABLE, file.as_raw_fd().to_string());
+    command.env_remove(SECTION_VARIABLE);
     crate::inherit(command, [file.as_fd()]);
 }
 
 /// Takes the shared memory file this process's supervisor passed it, at the descriptor
-/// [`VARIABLE`] names, so that [`state`] writes it; does nothing when the variable names none.
+/// [`VARIABLE`] names, in the section [`SECTION_VARIABLE`] names, so that [`state`] writes it;
+/// does nothing when the variable names none.
 ///
-/// Call it first in `main`, before any thread starts: it removes the variable from the
+/// Call it first in `main`, before any thread starts: it removes both variables from the
 /// environment, and the descriptor turns close-on-exec, so no process this one starts takes the
 /// file for its own.
 pub fn take() {
-    let Some(descriptor) = std::env::var(VARIABLE)
+    let descriptor = std::env::var(VARIABLE)
         .ok()
-        .and_then(|value| value.parse::<RawFd>().ok())
-    else {
+        .and_then(|value| value.parse::<RawFd>().ok());
+    let section = std::env::var(SECTION_VARIABLE)
+        .ok()
+        .map_or(Some(0), |value| value.parse::<u64>().ok());
+    // SAFETY: no other thread exists yet to read the environment (the caller's obligation).
+    unsafe {
+        std::env::remove_var(VARIABLE);
+        std::env::remove_var(SECTION_VARIABLE);
+    }
+    let (Some(descriptor), Some(section @ (0 | 1))) = (descriptor, section) else {
         return;
     };
-    // SAFETY: no other thread exists yet to read the environment (the caller's obligation).
-    unsafe { std::env::remove_var(VARIABLE) };
     // SAFETY: fcntl takes integers only; a descriptor this process does not hold fails the call.
     if unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
         return;
     }
     // SAFETY: the supervisor passed this descriptor for the shared memory file, and nothing else
     // in the process owns it.
-    let _ = FILE.set(unsafe { File::from_raw_fd(descriptor) });
+    let file = unsafe { File::from_raw_fd(descriptor) };
+    let _ = FILE.set((file, section * SECTION as u64));
 }
 
 /// States the NCCL files this process maps that are still linked as the ones its supervisor
-/// removes once it reaped the process: the file holds them alone from here on, one path a line,
-/// as many as [`LIMIT`] holds. Does nothing in a process that took no file ([`take`]).
+/// removes once it reaped the process: its section of the file holds them alone from here on,
+/// one path a line, as many as [`SECTION`] holds. Does nothing in a process that took no file
+/// ([`take`]).
 ///
 /// Call it as soon as each communicator formed, which is when NCCL creates the files of the
 /// transports it connects as it forms, and whenever the process may hold more: every statement
 /// reads the process's mappings anew. Threads may state at once: statements are taken one at a
-/// time, so the file holds the newest one whole.
+/// time, so the section holds the newest one whole.
 ///
 /// # Errors
 ///
 /// Fails when the process's mappings cannot be read or the file cannot be written; the process
 /// goes on, its files then left to the host.
 pub fn state() -> io::Result<()> {
-    let Some(file) = FILE.get() else {
+    let Some((file, offset)) = FILE.get() else {
         return Ok(());
     };
     // The mappings are read under the lock too, so a later statement never holds an older view.
     let _stating = crate::lock(&STATING);
     let maps = std::fs::read_to_string("/proc/self/maps")?;
-    write(file, &linked(&maps))
+    write(file, *offset, &linked(&maps))
 }
 
 /// Taken by each statement ([`state`]) for its read of the mappings and its write.
 static STATING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The second section of this process's shared memory file, which a child process of its own
+/// states in, as a process states in the first ([`state`]).
+///
+/// The child is the process's to supervise: it inherits the section with [`Self::inherit`], and
+/// the process removes what the child stated once it reaped it ([`Self::release`]). Should the
+/// process end first, its own supervisor's [`release`] reads the child's section with the
+/// process's, once nothing of the process's session is left.
+pub struct ChildSection {
+    file: File,
+}
+
+impl ChildSection {
+    /// The child section of the file this process took ([`take`]); `None` when it took none, or
+    /// when it is itself a child that states in a child section.
+    pub fn of_this_process() -> Option<Self> {
+        let (file, offset) = FILE.get()?;
+        if *offset != 0 {
+            return None;
+        }
+        file.try_clone().ok().map(|file| Self { file })
+    }
+
+    /// The child section of `file`, a shared memory file the caller holds ([`create`]), as a
+    /// supervisor that lends one section of its own file holds it.
+    pub fn new(file: OwnedFd) -> Self {
+        Self {
+            file: File::from(file),
+        }
+    }
+
+    /// Has the process `command` starts inherit the file, stating in this section ([`take`]).
+    /// Close-on-exec is cleared only in the forked child, as [`inherit`] clears it.
+    pub fn inherit(&self, command: &mut Command) {
+        command.env(VARIABLE, self.file.as_raw_fd().to_string());
+        command.env(SECTION_VARIABLE, "1");
+        crate::inherit(command, [self.file.as_fd()]);
+    }
+
+    /// Adds to the section the NCCL files process `pid`, the child, maps or holds open now and
+    /// that are still linked: the files of a communicator it was forming when it is to be killed,
+    /// which NCCL creates before the child can state them. Call it with the child stopped
+    /// (`SIGSTOP`), so it creates none between this reading and its end.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the section cannot be written; a process this one cannot read adds nothing.
+    pub fn state_held_by(&self, pid: i32) -> io::Result<()> {
+        let process = PathBuf::from(format!("/proc/{pid}"));
+        let mut held = std::fs::read_to_string(process.join("maps"))
+            .map(|maps| linked(&maps))
+            .unwrap_or_default();
+        // A file NCCL created and has not mapped yet is held by a descriptor alone.
+        if let Ok(descriptors) = std::fs::read_dir(process.join("fd")) {
+            held.extend(
+                descriptors
+                    .flatten()
+                    .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+                    .filter(|path| is_nccl_file(path)),
+            );
+        }
+        if held.is_empty() {
+            return Ok(());
+        }
+
+        let _stating = crate::lock(&STATING);
+        let bytes = read_at(&self.file, SECTION as u64, SECTION);
+        let mut paths: Vec<PathBuf> = stated(&String::from_utf8_lossy(&bytes)).collect();
+        paths.extend(held);
+        paths.sort();
+        paths.dedup();
+        write(&self.file, SECTION as u64, &paths)
+    }
+
+    /// Removes every NCCL file the child stated that is still linked and that no process of the
+    /// host maps, as [`release`] does, and keeps in the section only what is left of them, so a
+    /// child started after it states into a section that names nothing it did not map. Returns
+    /// the files it removed.
+    ///
+    /// Call it once the child that stated in the section was reaped.
+    pub fn release(&self) -> Vec<PathBuf> {
+        let bytes = read_at(&self.file, SECTION as u64, SECTION);
+        let text = String::from_utf8_lossy(&bytes);
+        let removed = remove_unmapped(&text);
+
+        let _stating = crate::lock(&STATING);
+        let kept: Vec<PathBuf> = stated(&text).filter(|path| path.exists()).collect();
+        // A section that cannot be written still names files that are gone or still mapped: a
+        // later release skips both.
+        let _ = write(&self.file, SECTION as u64, &kept);
+        removed
+    }
+}
 
 /// The NCCL files that `maps`, a process's `/proc/<pid>/maps`, maps and that are still linked,
 /// each once, in order.
@@ -160,38 +285,54 @@ fn mapped(line: &str) -> Option<(&str, &str)> {
     })
 }
 
-/// Writes `paths`, one a line, as `file`'s whole content, as many as fit in [`LIMIT`] bytes.
-fn write(file: &File, paths: &[PathBuf]) -> io::Result<()> {
-    let mut text = String::new();
+/// Writes `paths`, one a line, as the whole section of `file` that starts at `offset`: as many as
+/// fit in [`SECTION`] bytes, the rest of the section line ends, so the section never leaves a
+/// fragment of a longer statement before it or a hole before the section after it.
+fn write(file: &File, offset: u64, paths: &[PathBuf]) -> io::Result<()> {
+    let mut text = Vec::with_capacity(SECTION);
     for path in paths {
         let line = format!("{}\n", path.display());
-        if text.len() + line.len() > LIMIT {
+        if text.len() + line.len() > SECTION {
             break;
         }
-        text.push_str(&line);
+        text.extend_from_slice(line.as_bytes());
     }
-    file.write_all_at(text.as_bytes(), 0)?;
-    file.set_len(text.len() as u64)
+    text.resize(SECTION, b'\n');
+    file.write_all_at(&text, offset)
 }
 
-/// Removes every NCCL file that the process that inherited `file` stated ([`state`]), which its
-/// supervisor reaped, that is still linked and that no process of the host maps; returns the ones
-/// it removed. Call it once nothing of the process's session is left.
+/// Removes every NCCL file that the process that inherited `file` stated ([`state`]), and the
+/// child it lent the file's second section ([`ChildSection`]), which its supervisor reaped, that
+/// is still linked and that no process of the host maps; returns the ones it removed. Call it
+/// once nothing of the process's session is left.
 ///
 /// A stated path outside NCCL's files is ignored, and so is every file a process this one may
 /// read the mappings of still maps: a rank of the same communicator in another process holds it
 /// until it ends in turn. A file that cannot be read or removed is left as it is.
 pub fn release(file: &OwnedFd) -> Vec<PathBuf> {
-    // A stated file is removed only as a regular file directly in `/dev/shm` named as NCCL names
-    // its files: a statement never makes the daemon remove anything else.
-    let stated: Vec<PathBuf> = read(file)
-        .lines()
-        .map(PathBuf::from)
+    let Ok(reading) = file.try_clone().map(File::from) else {
+        return Vec::new();
+    };
+    let bytes = read_at(&reading, 0, LIMIT);
+    remove_unmapped(&String::from_utf8_lossy(&bytes))
+}
+
+/// The NCCL files `text`, statements, names: a file removed only as a regular file directly in
+/// `/dev/shm` named as NCCL names its files, so a statement never makes the supervisor remove
+/// anything else. The part of a section never written reads as NUL bytes, which no path holds.
+fn stated(text: &str) -> impl Iterator<Item = PathBuf> + '_ {
+    text.lines()
+        .map(|line| PathBuf::from(line.trim_matches('\0')))
         .filter(|path| is_nccl_file(path))
         .filter(|path| {
             std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
         })
-        .collect();
+}
+
+/// Removes each file `text` states ([`stated`]) that no process of the host maps; returns the
+/// ones it removed.
+fn remove_unmapped(text: &str) -> Vec<PathBuf> {
+    let stated: Vec<PathBuf> = stated(text).collect();
     if stated.is_empty() {
         return Vec::new();
     }
@@ -228,16 +369,13 @@ fn mapped_anywhere() -> std::collections::BTreeSet<PathBuf> {
         .collect()
 }
 
-/// At most [`LIMIT`] bytes of what the process that inherited `file` stated, read as UTF-8 with
-/// any invalid sequence replaced; empty when it stated nothing or the file cannot be read.
-fn read(file: &OwnedFd) -> String {
-    let Ok(reading) = file.try_clone().map(File::from) else {
-        return String::new();
-    };
-    let mut bytes = vec![0; LIMIT];
+/// At most `length` bytes of `file` from `offset`, fewer where the file ends; empty when it cannot
+/// be read.
+fn read_at(file: &File, offset: u64, length: usize) -> Vec<u8> {
+    let mut bytes = vec![0; length];
     let mut filled = 0;
     while filled < bytes.len() {
-        match reading.read_at(&mut bytes[filled..], filled as u64) {
+        match file.read_at(&mut bytes[filled..], offset + filled as u64) {
             Ok(0) => break,
             Ok(read) => filled += read,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -245,7 +383,7 @@ fn read(file: &OwnedFd) -> String {
         }
     }
     bytes.truncate(filled);
-    String::from_utf8_lossy(&bytes).into_owned()
+    bytes
 }
 
 #[cfg(test)]
@@ -327,6 +465,7 @@ mod tests {
         let writer = File::from(statement.try_clone().unwrap());
         write(
             &writer,
+            0,
             &[left.0.clone(), shared.0.clone(), other.path().to_owned()],
         )
         .unwrap();
@@ -339,5 +478,34 @@ mod tests {
 
         // SAFETY: unmaps the mapping made above, which nothing else uses.
         unsafe { libc::munmap(mapping, 4096) };
+    }
+
+    /// A child's statements fill the file's second section and leave the process's first: the
+    /// process removes what its reaped child stated and nothing the process stated itself, and a
+    /// supervisor's release of the whole file removes both, whichever section was stated first.
+    #[test]
+    fn a_child_states_in_its_own_section_which_both_releases_read() {
+        let own = Segment::new("own");
+        let child = Segment::new("child");
+        let statement = create().unwrap();
+        let section = ChildSection::new(statement.try_clone().unwrap());
+        let writer = File::from(statement.try_clone().unwrap());
+
+        // The child states before the process does: the first section is a hole until then.
+        write(&writer, SECTION as u64, std::slice::from_ref(&child.0)).unwrap();
+        write(&writer, 0, std::slice::from_ref(&own.0)).unwrap();
+
+        assert_eq!(section.release(), std::slice::from_ref(&child.0));
+        assert!(!child.0.exists());
+        assert!(own.0.exists());
+        // The section names nothing once released; the process's statement stands.
+        assert_eq!(release(&statement), std::slice::from_ref(&own.0));
+
+        // A child that states into a file whose first section was never written is still read.
+        let child = Segment::new("child-alone");
+        let statement = create().unwrap();
+        let writer = File::from(statement.try_clone().unwrap());
+        write(&writer, SECTION as u64, std::slice::from_ref(&child.0)).unwrap();
+        assert_eq!(release(&statement), std::slice::from_ref(&child.0));
     }
 }

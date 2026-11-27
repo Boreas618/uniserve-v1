@@ -37,6 +37,14 @@
 //! process group and replaced in the background; the update fails, and the serving engine is
 //! untouched either way. A commit makes the candidate the sandbox's baseline, and a discard
 //! drops it.
+//!
+//! The sandbox's communicators keep NCCL files linked in `/dev/shm` as the engine's do, and the
+//! sandbox never destroys them: it ends at once however it ends. It states them as they form in
+//! the section of the engine's shared memory file the engine lends it
+//! (`service::shared_memory::ChildSection`), and the engine removes them each time it reaped a
+//! sandbox; the engine's orderly close ends its sandbox, starting or serving, before it reports
+//! `Stopped` ([`ShadowSandbox::close`]), and should the engine end first, its daemon's release of
+//! the engine's file removes them with the engine's own.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -55,6 +63,7 @@ use half::{bf16, f16};
 use platform::{Allocator, Budget, Device, DeviceId, DevicePtr, DeviceRange, PoolKind, Stream};
 use proto::config::{EngineArgs, GraphOptions, ShadowBounds};
 use serde::{Deserialize, Serialize};
+use service::shared_memory::ChildSection;
 use storage::runtime::{Completion, GroupId, OwnerId, Page, Request, RequestId};
 use tensor::{DType, Tensor};
 
@@ -140,6 +149,10 @@ const MIN_FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a commit, a discard or a diagnosis may take.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a close ([`ShadowSandbox::close`]) waits for the start's thread to reap a starting
+/// sandbox it killed: its socket ends with the process, so the thread sees it at once.
+const CLOSE_BOUND: Duration = Duration::from_secs(30);
 
 /// The bytes of the sandbox's standard error the engine keeps, which a failure quotes.
 const STDERR_TAIL: usize = 64 * 1024;
@@ -232,32 +245,34 @@ struct ChildState {
     /// closes it whatever way the engine ends.
     _lifeline: OwnedFd,
     stderr: Arc<Mutex<VecDeque<u8>>>,
-    /// The NCCL shared memory files (`/dev/shm/nccl-*`) the sandbox maps or holds open: NCCL
-    /// unlinks them only at a communicator's destroy, which a killed sandbox never reaches, so
-    /// the engine unlinks them once it reaped the sandbox.
-    nccl_files: BTreeSet<PathBuf>,
+    /// The section of the engine's shared memory file the sandbox states its NCCL files in
+    /// (`service::shared_memory::ChildSection`); `None` in an engine its daemon passed no file.
+    section: Option<Arc<ChildSection>>,
 }
 
 impl ChildState {
-    /// Records the NCCL shared memory files the sandbox maps or holds open now.
-    fn note_nccl_files(&mut self) {
-        if self.pid > 0 {
-            let root = PathBuf::from(format!("/proc/{}", self.pid));
-            self.nccl_files.extend(nccl_files_of(&root));
-        }
+    /// Kills the sandbox's process group, reaps the sandbox and releases its NCCL files.
+    fn kill_and_reap(&mut self) {
+        kill_group(self.pid, self.section.as_deref());
+        let _ = self.child.kill();
+        self.reaped();
     }
 
-    /// Kills the sandbox's process group, reaps the sandbox and unlinks its NCCL files.
-    fn kill_and_reap(&mut self) {
-        self.note_nccl_files();
-        if self.pid > 0 {
-            // SAFETY: the sandbox made itself a process group's leader before it ran anything
-            // (`spawn_child`), so the group is the sandbox and the compilers it started.
-            unsafe { libc::kill(-self.pid, libc::SIGKILL) };
-        }
-        let _ = self.child.kill();
+    /// Reaps the sandbox, which has ended or was killed, and removes the NCCL files it stated as
+    /// its communicators formed: NCCL unlinks them only at a communicator's destroy, which a
+    /// sandbox never reaches, as it ends at once whether it was shut down, failed or killed.
+    fn reaped(&mut self) {
         let _ = self.child.wait();
-        unlink_all(&mut self.nccl_files);
+        if let Some(section) = &self.section {
+            let removed = section.release();
+            if !removed.is_empty() {
+                tracing::info!(
+                    pid = self.pid,
+                    files = removed.len(),
+                    "removed the NCCL shared memory the shadow sandbox left"
+                );
+            }
+        }
     }
 
     /// The end of the sandbox's standard error, for a failure's report; empty when it wrote none.
@@ -289,13 +304,20 @@ enum Slot {
     Spawning { pid: i32 },
     /// A sandbox serves.
     Ready(ChildState),
-    /// The engine ends: no sandbox starts again.
+    /// The engine ends while a sandbox starts: the start's thread kills and reaps it, releases
+    /// its NCCL files and closes the slot.
+    Closing,
+    /// The engine ends: no sandbox starts again, and none is left.
     Closed,
 }
 
 /// The engine's handle on its sandbox (module documentation).
 pub(crate) struct ShadowSandbox {
     spec: Mutex<ShadowSpec>,
+    /// The program each sandbox runs: this process's own image.
+    program: PathBuf,
+    /// The section of the engine's shared memory file each sandbox states its NCCL files in.
+    section: Option<Arc<ChildSection>>,
     slot: Mutex<Slot>,
     changed: Condvar,
     /// The generation whose commit the engine took and whose outcome the sandbox has not been
@@ -335,6 +357,9 @@ impl ShadowSandbox {
                 storage,
                 serving,
             }),
+            // `/proc/self/exe` is this process's image even when its file was replaced on disk.
+            program: PathBuf::from("/proc/self/exe"),
+            section: ChildSection::of_this_process().map(Arc::new),
             slot: Mutex::new(Slot::Empty),
             changed: Condvar::new(),
             resolving: Mutex::new(None),
@@ -359,20 +384,24 @@ impl ShadowSandbox {
                 }
 
                 let spec = service::lock(&sandbox.spec).clone();
-                let mut child = match spawn_child(&spec) {
+                let mut child = match sandbox.spawn_child(&spec) {
                     Ok(child) => child,
                     Err(error) => {
                         tracing::warn!(error = %format!("{error:#}"), "the shadow sandbox did not start");
-                        sandbox.settle(|slot| matches!(slot, Slot::Spawning { .. }), Slot::Empty);
+                        let mut slot = service::lock(&sandbox.slot);
+                        *slot = match *slot {
+                            Slot::Closing | Slot::Closed => Slot::Closed,
+                            _ => Slot::Empty,
+                        };
+                        sandbox.changed.notify_all();
                         return;
                     }
                 };
                 {
                     let mut slot = service::lock(&sandbox.slot);
-                    if matches!(*slot, Slot::Closed) {
+                    if matches!(*slot, Slot::Closing | Slot::Closed) {
                         drop(slot);
-                        child.kill_and_reap();
-                        sandbox.changed.notify_all();
+                        sandbox.close_started(child);
                         return;
                     }
                     *slot = Slot::Spawning { pid: child.pid };
@@ -380,10 +409,9 @@ impl ShadowSandbox {
 
                 let ready = wait_ready(&mut child);
                 let mut slot = service::lock(&sandbox.slot);
-                if matches!(*slot, Slot::Closed) {
+                if matches!(*slot, Slot::Closing | Slot::Closed) {
                     drop(slot);
-                    child.kill_and_reap();
-                    sandbox.changed.notify_all();
+                    sandbox.close_started(child);
                     return;
                 }
                 match ready {
@@ -408,12 +436,69 @@ impl ShadowSandbox {
         }
     }
 
-    /// Sets the slot to `to` when `when` holds of it, and wakes whoever waits on it.
-    fn settle(&self, when: impl FnOnce(&Slot) -> bool, to: Slot) {
+    /// Starts a sandbox of `spec` ([`spawn_child`]).
+    fn spawn_child(&self, spec: &ShadowSpec) -> Result<ChildState> {
+        spawn_child(spec, &self.program, self.section.as_ref())
+    }
+
+    /// Ends the sandbox and closes the handle, whatever state the sandbox is in and whoever
+    /// else holds the handle: a serving sandbox is shut down, and killed when it does not end at
+    /// once; a starting one is killed, and the start's thread, which holds the handle until it
+    /// ends, reaps it, waited for within [`CLOSE_BOUND`]. Either way the NCCL files the sandbox
+    /// stated are removed once it was reaped ([`ChildState::reaped`]), and no sandbox starts
+    /// again.
+    ///
+    /// The engine's orderly close calls it before it reports `Stopped`: a sandbox left to run
+    /// past it is ended by its daemon's stop of the engine's session, by a signal no sandbox
+    /// outlives to remove anything, so only the daemon's release of the engine's file would
+    /// remove its files then. Dropping the handle closes it too.
+    pub(crate) fn close(&self) {
         let mut slot = service::lock(&self.slot);
-        if when(&slot) {
-            *slot = to;
+        match std::mem::replace(&mut *slot, Slot::Closed) {
+            Slot::Ready(mut child) => {
+                drop(slot);
+                self.changed.notify_all();
+                let _ = write_frame(&mut child.ipc, &ShadowRequest::Shutdown);
+                let _ = child.ipc.shutdown(std::net::Shutdown::Both);
+                let deadline = Instant::now() + Duration::from_millis(500);
+                while Instant::now() < deadline {
+                    if matches!(child.child.try_wait(), Ok(Some(_))) {
+                        child.reaped();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                child.kill_and_reap();
+            }
+            Slot::Spawning { pid } => {
+                *slot = Slot::Closing;
+                // The start's thread has not reaped `pid`: it reaps it only once it saw the slot
+                // closing.
+                kill_group(pid, self.section.as_deref());
+                self.changed.notify_all();
+                let (slot, _) = self
+                    .changed
+                    .wait_timeout_while(slot, CLOSE_BOUND, |slot| matches!(slot, Slot::Closing))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if matches!(*slot, Slot::Closing) {
+                    tracing::warn!(
+                        pid,
+                        "the starting shadow sandbox was not reaped in time: its NCCL files are \
+                         left to the daemon's release"
+                    );
+                }
+            }
+            // A close that timed out leaves the start's thread to finish it.
+            Slot::Closing => *slot = Slot::Closing,
+            Slot::Empty | Slot::Closed => {}
         }
+    }
+
+    /// Ends `child`, a sandbox the start's thread spawned once the handle was closing, and
+    /// closes the slot for the close that waits for it ([`Self::close`]).
+    fn close_started(&self, mut child: ChildState) {
+        child.kill_and_reap();
+        *service::lock(&self.slot) = Slot::Closed;
         self.changed.notify_all();
     }
 
@@ -591,11 +676,13 @@ impl ShadowSandbox {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         match &*slot {
-            Slot::Closed => bail!("the shadow sandbox is closed"),
+            Slot::Closing | Slot::Closed => bail!("the shadow sandbox is closed"),
             Slot::Ready(_) => Ok(slot),
             Slot::Empty | Slot::Spawning { .. } => {
                 let spec = service::lock(&self.spec).clone();
-                let mut child = spawn_child(&spec).context("starting the shadow sandbox")?;
+                let mut child = self
+                    .spawn_child(&spec)
+                    .context("starting the shadow sandbox")?;
                 match wait_ready(&mut child) {
                     Ok((init_ms, ranks)) => {
                         tracing::info!(
@@ -638,29 +725,7 @@ impl ShadowSandbox {
 
 impl Drop for ShadowSandbox {
     fn drop(&mut self) {
-        let held = std::mem::replace(&mut *service::lock(&self.slot), Slot::Closed);
-        self.changed.notify_all();
-        match held {
-            Slot::Ready(mut child) => {
-                let _ = write_frame(&mut child.ipc, &ShadowRequest::Shutdown);
-                let _ = child.ipc.shutdown(std::net::Shutdown::Both);
-                let deadline = Instant::now() + Duration::from_millis(500);
-                while Instant::now() < deadline {
-                    if matches!(child.child.try_wait(), Ok(Some(_))) {
-                        unlink_all(&mut child.nccl_files);
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                child.kill_and_reap();
-            }
-            // The start's thread sees the slot closed and reaps what it spawned.
-            Slot::Spawning { pid } if pid > 0 => {
-                // SAFETY: `pid` leads the sandbox's process group (`spawn_child`).
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
-            }
-            Slot::Empty | Slot::Spawning { .. } | Slot::Closed => {}
-        }
+        self.close();
     }
 }
 
@@ -680,14 +745,30 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// Kills the process group the sandbox `pid` leads (`spawn_child`), the sandbox and the compilers
+/// it started, unless `pid` names none (zero). The group is stopped first, and `section` states
+/// the NCCL files the sandbox holds then: a sandbox killed while NCCL forms one of its
+/// communicators holds files it never stated, which the reaper's release then removes too.
+fn kill_group(pid: i32, section: Option<&ChildSection>) {
+    if pid <= 0 {
+        return;
+    }
+    // SAFETY: `pid` leads the sandbox's process group, which its reaper has not reaped yet.
+    unsafe { libc::kill(-pid, libc::SIGSTOP) };
+    if let Some(section) = section
+        && let Err(error) = section.state_held_by(pid)
+    {
+        tracing::warn!(pid, %error, "the NCCL files the shadow sandbox holds were not stated");
+    }
+    // SAFETY: as above; a stopped process is killed all the same.
+    unsafe { libc::kill(-pid, libc::SIGKILL) };
+}
+
 /// Waits for a started sandbox's `Ready`, within [`COMPILE_TIMEOUT`]: the sandbox's ranks
 /// loaded and its baseline computed. Returns its start time and its ranks.
 fn wait_ready(child: &mut ChildState) -> Result<(u64, usize)> {
     match read_frame_within(&mut child.ipc, COMPILE_TIMEOUT) {
-        Ok(ShadowFrame::Ready { init_ms, ranks }) => {
-            child.note_nccl_files();
-            Ok((init_ms, ranks))
-        }
+        Ok(ShadowFrame::Ready { init_ms, ranks }) => Ok((init_ms, ranks)),
         Ok(ShadowFrame::Failed { reason, .. }) => bail!(
             "the shadow sandbox did not start: {reason}{}",
             child.stderr_tail()
@@ -700,13 +781,16 @@ fn wait_ready(child: &mut ChildState) -> Result<(u64, usize)> {
     }
 }
 
-/// Starts the sandbox of `spec` as `evoserve engine --shadow-worker SPEC --shadow-ipc IPC
-/// --lifeline LIFELINE`, from this process's own image, as the leader of a process group of its
-/// own, so killing the group ends the compilers it started too. Its lifeline is a pipe whose
-/// write end this process keeps: the sandbox ends once this process does, however it ends.
-fn spawn_child(spec: &ShadowSpec) -> Result<ChildState> {
-    // `/proc/self/exe` is this process's image even when its file was replaced on disk.
-    let exe = PathBuf::from("/proc/self/exe");
+/// Starts the sandbox of `spec` as `PROGRAM engine --shadow-worker SPEC --shadow-ipc IPC
+/// --lifeline LIFELINE`, `program` being the engine's own image, as the leader of a process group
+/// of its own, so killing the group ends the compilers it started too. Its lifeline is a pipe
+/// whose write end this process keeps: the sandbox ends once this process does, however it ends.
+/// It states its NCCL files in `section` ([`ChildSection`]), which it inherits.
+fn spawn_child(
+    spec: &ShadowSpec,
+    program: &Path,
+    section: Option<&Arc<ChildSection>>,
+) -> Result<ChildState> {
     let encoded = service::msgpack::encode(spec).context("encoding the sandbox's specification")?;
     let spec_file = sealed_file(&encoded).context("writing the sandbox's specification")?;
     let (ipc, theirs) = UnixStream::pair().context("making the sandbox's socket pair")?;
@@ -725,7 +809,10 @@ fn spawn_child(spec: &ShadowSpec) -> Result<ChildState> {
         theirs.as_raw_fd(),
         lifeline_read.as_raw_fd(),
     ];
-    let mut command = Command::new(exe);
+    let mut command = Command::new(program);
+    if let Some(section) = section {
+        section.inherit(&mut command);
+    }
     command
         .arg("engine")
         .arg("--shadow-worker")
@@ -793,63 +880,8 @@ fn spawn_child(spec: &ShadowSpec) -> Result<ChildState> {
         ipc,
         _lifeline: lifeline_write,
         stderr,
-        nccl_files: BTreeSet::new(),
+        section: section.cloned(),
     })
-}
-
-/// Whether `path` is an NCCL shared memory file.
-fn is_nccl_file(path: &Path) -> bool {
-    path.parent() == Some(Path::new("/dev/shm"))
-        && path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with("nccl-"))
-}
-
-/// The NCCL shared memory files the process of `/proc` entry `root` maps or holds open, those
-/// already unlinked left out.
-fn nccl_files_of(root: &Path) -> BTreeSet<PathBuf> {
-    let mut files = BTreeSet::new();
-    if let Ok(maps) = std::fs::read_to_string(root.join("maps")) {
-        for line in maps.lines() {
-            let mut fields = line.split_whitespace();
-            let Some(path) = fields.nth(5) else {
-                continue;
-            };
-            if fields.next() == Some("(deleted)") {
-                continue;
-            }
-            let path = Path::new(path);
-            if is_nccl_file(path) {
-                files.insert(path.to_path_buf());
-            }
-        }
-    }
-    if let Ok(entries) = std::fs::read_dir(root.join("fd")) {
-        for entry in entries.flatten() {
-            if let Ok(target) = std::fs::read_link(entry.path())
-                && is_nccl_file(&target)
-            {
-                files.insert(target);
-            }
-        }
-    }
-    files
-}
-
-/// Unlinks `files`, and forgets them.
-fn unlink_all(files: &mut BTreeSet<PathBuf>) {
-    for file in std::mem::take(files) {
-        let _ = std::fs::remove_file(file);
-    }
-}
-
-/// Unlinks the NCCL shared memory files this process maps or holds open, before it ends without
-/// destroying its communicators: the mappings stay valid until the process is gone, and the
-/// files' memory is freed then.
-pub(crate) fn unlink_own_nccl_files() {
-    let mut files = nccl_files_of(Path::new("/proc/self"));
-    unlink_all(&mut files);
 }
 
 /// An anonymous file holding `bytes`, read from its start.
@@ -1468,6 +1500,10 @@ impl Failure {
 /// A specification that cannot be read, a start that fails (reported to the engine first), or a
 /// frame that cannot be written.
 pub(crate) fn run_shadow_worker(spec: RawFd, ipc: RawFd) -> Result<()> {
+    // The socket is the engine's way to see this process end: no process this one starts (a
+    // compile job) inherits it, so it closes with this process.
+    // SAFETY: fcntl takes integers only; the descriptor is this process's.
+    unsafe { libc::fcntl(ipc, libc::F_SETFD, libc::FD_CLOEXEC) };
     // SAFETY: the engine passed both descriptors for this process alone (`spawn_child`).
     let (mut spec_file, mut ipc) = unsafe {
         (
@@ -1487,7 +1523,6 @@ pub(crate) fn run_shadow_worker(spec: RawFd, ipc: RawFd) -> Result<()> {
     let mut session = match Session::start(&spec) {
         Ok(session) => session,
         Err(error) => {
-            unlink_own_nccl_files();
             let _ = write_frame(
                 &mut ipc,
                 &ShadowFrame::Failed {
@@ -1498,6 +1533,11 @@ pub(crate) fn run_shadow_worker(spec: RawFd, ipc: RawFd) -> Result<()> {
             return Err(error);
         }
     };
+    // The ranks stated their files as their groups formed; a communicator the start formed since
+    // (a package's, for an expert union's transport) is stated with them now. The sandbox never
+    // destroys a communicator: it ends at once, and its engine, or the engine's daemon, removes
+    // what it stated once it was reaped (`ChildState::reaped`).
+    crate::process::state_shared_memory();
     write_frame(
         &mut ipc,
         &ShadowFrame::Ready {
@@ -1509,7 +1549,6 @@ pub(crate) fn run_shadow_worker(spec: RawFd, ipc: RawFd) -> Result<()> {
     loop {
         let Ok(request) = read_frame::<ShadowRequest>(&mut ipc) else {
             // The engine closed its end: it ends, and the sandbox with it.
-            unlink_own_nccl_files();
             return Ok(());
         };
         let failed = match request {
@@ -1538,7 +1577,6 @@ pub(crate) fn run_shadow_worker(spec: RawFd, ipc: RawFd) -> Result<()> {
                 None
             }
             ShadowRequest::Shutdown => {
-                unlink_own_nccl_files();
                 let _ = std::io::stderr().flush();
                 // SAFETY: ends the process at once: its device contexts and the read-only
                 // mappings go with it, with no destructor waiting on a device.
@@ -1548,7 +1586,6 @@ pub(crate) fn run_shadow_worker(spec: RawFd, ipc: RawFd) -> Result<()> {
         if let Some(Failure { reason, poisoned }) = failed {
             let _ = write_frame(&mut ipc, &ShadowFrame::Failed { reason, poisoned });
             if poisoned {
-                unlink_own_nccl_files();
                 let _ = std::io::stderr().flush();
                 // SAFETY: as above: a context that faulted serves nothing more.
                 unsafe { libc::_exit(1) };
@@ -3771,39 +3808,9 @@ mod tests {
         assert!(!judge(&unsound, Some(&operators(0.01)), &bounds, true).marginal);
     }
 
-    #[test]
-    fn the_nccl_files_of_a_process_are_its_live_shared_memory_files() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(
-            root.path().join("maps"),
-            "\
-7f0000000000-7f0002100000 rw-s 00000000 00:1a 101 /dev/shm/nccl-KWIvas
-7f0002100000-7f0004200000 rw-s 00000000 00:1a 102 /dev/shm/nccl-WlJCFJ (deleted)
-7f0004200000-7f0004201000 rw-s 00000000 00:1a 103 /dev/shm/sem.unrelated
-7f0004201000-7f0004202000 rw-p 00000000 00:00 0
-7f0004202000-7f0006302000 rw-s 00000000 00:1a 104 /dev/shm/nccl-OGxOIN
-7f0006302000-7f0006402000 r--p 00000000 08:01 105 /tmp/nccl-not-shm
-",
-        )
-        .unwrap();
-        let descriptors = root.path().join("fd");
-        std::fs::create_dir(&descriptors).unwrap();
-        std::os::unix::fs::symlink("/dev/shm/nccl-HeldOpen", descriptors.join("7")).unwrap();
-        std::os::unix::fs::symlink("/dev/null", descriptors.join("8")).unwrap();
-
-        assert_eq!(
-            nccl_files_of(root.path()),
-            BTreeSet::from([
-                PathBuf::from("/dev/shm/nccl-HeldOpen"),
-                PathBuf::from("/dev/shm/nccl-KWIvas"),
-                PathBuf::from("/dev/shm/nccl-OGxOIN"),
-            ])
-        );
-    }
-
-    /// An engine's sandbox handle whose sandbox is `ipc`'s other end: a sandbox the test serves
-    /// itself, beside a finished child process that stands for its process.
-    fn served_sandbox(ipc: UnixStream) -> Arc<ShadowSandbox> {
+    /// An engine's sandbox handle in `slot`, whose sandboxes run `program` and state their NCCL
+    /// files in `section`.
+    fn sandbox(slot: Slot, program: PathBuf, section: Option<ChildSection>) -> Arc<ShadowSandbox> {
         let launch = testkit::serving::launch();
         let serving = launch.engine_config.graph_options();
         let storage = StorageLaunch {
@@ -3816,6 +3823,24 @@ mod tests {
             standby: false,
             standby_storage: Default::default(),
         };
+        Arc::new(ShadowSandbox {
+            spec: Mutex::new(ShadowSpec {
+                launch,
+                storage,
+                serving,
+            }),
+            program,
+            section: section.map(Arc::new),
+            slot: Mutex::new(slot),
+            changed: Condvar::new(),
+            resolving: Mutex::new(None),
+            resolved: Condvar::new(),
+        })
+    }
+
+    /// An engine's sandbox handle whose sandbox is `ipc`'s other end: a sandbox the test serves
+    /// itself, beside a finished child process that stands for its process.
+    fn served_sandbox(ipc: UnixStream) -> Arc<ShadowSandbox> {
         let (lifeline, _) = UnixStream::pair().unwrap();
         let child = ChildState {
             child: Command::new("true").spawn().unwrap(),
@@ -3824,19 +3849,91 @@ mod tests {
             ipc,
             _lifeline: OwnedFd::from(lifeline),
             stderr: Arc::default(),
-            nccl_files: BTreeSet::new(),
+            section: None,
         };
-        Arc::new(ShadowSandbox {
-            spec: Mutex::new(ShadowSpec {
-                launch,
-                storage,
-                serving,
-            }),
-            slot: Mutex::new(Slot::Ready(child)),
-            changed: Condvar::new(),
-            resolving: Mutex::new(None),
-            resolved: Condvar::new(),
-        })
+        sandbox(Slot::Ready(child), PathBuf::from("true"), None)
+    }
+
+    /// The engine's close ends a sandbox that is still starting, while the start's thread holds
+    /// the handle as it waits for the sandbox's `Ready`, and leaves none of the NCCL files the
+    /// sandbox stated as its communicators formed, nor those of a communicator it was forming: a
+    /// sandbox the close left running would be ended by its daemon's signal to the engine's
+    /// session, which no sandbox outlives to remove anything. The stand-in states one file it
+    /// created in the section the engine lent it, as a sandbox's ranks state their proxies'
+    /// pools, holds another open that it never states, as NCCL holds a file it is creating
+    /// within a communicator's init, and never becomes ready.
+    #[test]
+    fn a_close_ends_a_starting_sandbox_and_removes_the_nccl_files_it_stated() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("stated");
+        let segment = PathBuf::from(format!(
+            "/dev/shm/nccl-evoserve-shadow-{}",
+            std::process::id()
+        ));
+        let forming = PathBuf::from(format!(
+            "/dev/shm/nccl-evoserve-forming-{}",
+            std::process::id()
+        ));
+        let program = directory.path().join("sandbox");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\n\
+                 printf x > {segment}\n\
+                 printf '%s\\n' {segment} | dd of=/proc/self/fd/${variable} bs={section} \
+                 seek=1 conv=notrunc status=none\n\
+                 exec 9<> {forming}\n\
+                 echo $$ > {marker}.part && mv {marker}.part {marker}\n\
+                 exec sleep 600\n",
+                segment = segment.display(),
+                forming = forming.display(),
+                variable = service::shared_memory::VARIABLE,
+                section = service::shared_memory::SECTION,
+                marker = marker.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let section = ChildSection::new(service::shared_memory::create().unwrap());
+        let sandbox = sandbox(Slot::Empty, program, Some(section));
+
+        ShadowSandbox::start(Arc::clone(&sandbox));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !marker.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the stand-in did not state its file"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid: i32 = std::fs::read_to_string(&marker)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(segment.exists());
+        assert!(matches!(
+            *service::lock(&sandbox.slot),
+            Slot::Spawning { .. }
+        ));
+
+        sandbox.close();
+        let left: Vec<&PathBuf> = [&segment, &forming]
+            .into_iter()
+            .filter(|path| path.exists())
+            .collect();
+        let _ = std::fs::remove_file(&segment);
+        let _ = std::fs::remove_file(&forming);
+        assert!(left.is_empty(), "the close left the sandbox's {left:?}");
+        // The sandbox was reaped: its id names no process, not even one that exited.
+        // SAFETY: signal 0 checks for the process the test started and sends nothing.
+        let probed = unsafe { libc::kill(pid, 0) };
+        assert_eq!(probed, -1, "the sandbox is not reaped");
+        assert!(matches!(*service::lock(&sandbox.slot), Slot::Closed));
     }
 
     /// The engine took generation 2's commit, and the preparation of generation 3 asked for its

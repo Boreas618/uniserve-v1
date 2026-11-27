@@ -54,7 +54,7 @@ mod shapes;
 pub(crate) mod start;
 mod video;
 
-pub(crate) use self::shadow::{run_shadow_worker, unlink_own_nccl_files};
+pub(crate) use self::shadow::run_shadow_worker;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::NonZeroU32;
@@ -2744,8 +2744,13 @@ impl MainProcess {
     /// its orderly close after a failure, handing the engine to the caller as it is, since a
     /// device or a collective may hold every rank ([`Failed`]).
     fn end(mut self, ending: Result<()>) -> std::result::Result<(), Failed> {
-        // The shadow sandbox ends with the engine, whatever way it ends.
-        drop(self.shadow.take());
+        // The shadow sandbox ends with the engine, whatever way it ends, and before the engine
+        // reports `Stopped`, after which its daemon ends the engine's session by signal: closed
+        // explicitly, as a starting sandbox's thread still holds the handle, the sandbox is
+        // reaped and its NCCL files removed here, starting or serving.
+        if let Some(sandbox) = self.shadow.take() {
+            sandbox.close();
+        }
         if let Err(error) = ending {
             return Err(Failed {
                 error,
