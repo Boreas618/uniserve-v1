@@ -211,3 +211,18 @@ not_proved = """Checked by TLC in a complete search of MC_Mtp (the configuration
 two steps in flight, log.md entries 26 and 28), and in Verus for the shipped partition (`trim_request`'s \
 ensures); not part of IndInv, so TLAPS does not prove it."""
 verus = "core/src/contexts/ops_reserve.rs::trim_request"
+
+[[property]]
+id = "C20"
+name = "OneSnapshot"
+module = "ContextSafety"
+kind = "invariant"
+states = "A request holds at most one snapshot of each overwritten context: its admission maps one, and a commit that takes one releases the one it held, so what a request holds of a recurrent state does not grow with its record"
+violated_by = ["SnapshotsHeld"]
+status = "checked"
+configurations = ["MC_Hybrid", "MC_Handoff", "MC_Groups", "MC_Mtp", "MC_Tenants", "MC_Replace", "MC_GroupFault", "MC_Tier", "MC_Disagg", "MC_NoWrite"]
+not_proved = """Checked by TLC in the complete searches of the configurations with an overwritten context, and at \
+run time by the Rust-side harness (`rust_hazards.py`); Verus proves the commit's cell rule it rests on \
+(`commit_cell`: a context that takes a snapshot holds it alone); not part of IndInv, so TLAPS does not \
+prove it."""
+verus = "core/src/contexts/spec.rs::commit_cell"

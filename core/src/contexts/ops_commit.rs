@@ -8,7 +8,8 @@
 //! whose key the group's catalogue holds already (a duplicate) is handed the pool under that key
 //! all the same and stays the request's own. A block the window passed is dropped, a private
 //! block past what the steps still in flight reserve is released, and each listed overwritten
-//! context takes a snapshot at the block boundary the step crossed.
+//! context takes a snapshot at the block boundary the step crossed, releasing the snapshot it
+//! held before: a request holds at most one snapshot of each overwritten context.
 //!
 //! A duplicate costs pages: from the commit until the request ends or its window passes it, the
 //! request's own copy is held beside the group's block of the same key (at most the request's
@@ -1244,6 +1245,7 @@ impl Contexts {
                     b,
                     boundary,
                     &mut published,
+                    &mut released,
                     &mut inserted,
                     Ghost(pre),
                     Ghost(r as int),
@@ -1703,7 +1705,12 @@ impl Contexts {
     }
 
     /// Overwritten context `c` takes its snapshot at `boundary`: the cell of the block ending
-    /// there maps the shared block of the snapshot's key, published when the group lacks it.
+    /// there maps the shared block of the snapshot's key, published when the group lacks it, and
+    /// every other cell of the context is released (`commit_cell`). The request never reads a
+    /// snapshot it holds: a forward continues from its live value, and an admission's restore
+    /// copied the mapped snapshot into it before the step that lands ran. Releasing the older
+    /// snapshots keeps what a request holds of the context to its live value and one snapshot,
+    /// whatever the length of its record, while the snapshots stay in the group's catalogue.
     #[verifier::spinoff_prover]
     fn land_snapshot(
         c: usize,
@@ -1716,6 +1723,7 @@ impl Contexts {
         b: usize,
         boundary: usize,
         published: &mut Vec<(usize, usize, BlockKey)>,
+        released: &mut Vec<(usize, usize)>,
         inserted: &mut Vec<Key>,
         Ghost(pre): Ghost<Contexts>,
         Ghost(r): Ghost<int>,
@@ -1808,9 +1816,31 @@ impl Contexts {
             published.push((c, idx, snap_key));
         }
 
-        // The cell held there before is not reported released: an overwritten context's cells
-        // are set at the depth the request started from or at a boundary it committed, both
-        // at or below its committed positions, while this boundary lies past them.
+        // Every other snapshot the request holds of the context is released: the pool carries
+        // the output's releases after its commits, so the release of the cell at `idx`, which
+        // the new snapshot takes, is never reported. An overwritten context's cells are set at
+        // the depth the request started from or at a boundary it committed, both at or below its
+        // committed positions, while this boundary lies past them.
+        let len = row.len();
+        let ghost old_row = row@;
+        let mut k: usize = 0;
+        while k < len
+            invariant
+                0 <= k <= len,
+                len as int == ni,
+                old_row.len() == ni,
+                row@.len() == ni,
+                (idx as int) < ni,
+                forall|k2: int| 0 <= k2 < k as int && k2 != idx as int ==> #[trigger] row@[k2] == Cell::Empty,
+                forall|k2: int| k as int <= k2 < ni || k2 == idx as int ==> #[trigger] row@[k2] == old_row[k2],
+            decreases len - k,
+        {
+            if k != idx && !matches!(row[k], Cell::Empty) {
+                row.set(k, Cell::Empty);
+                released.push((c, k));
+            }
+            k = k + 1;
+        }
         row.set(idx, Cell::Shared(d));
         proof {
             assert forall|k: int| 0 <= k < ni implies commit_cell(pre, p, snaps, c as int, k, #[trigger] row@[k]) by {
@@ -1820,6 +1850,7 @@ impl Contexts {
                     // Only the block ending at the boundary takes the snapshot.
                     assert((k + 1) * bi != boundary as int) by (nonlinear_arith)
                         requires k != idx as int, ((idx + 1) as int) * bi == boundary as int, bi >= 1;
+                    assert(row@[k] == Cell::Empty);
                 }
             };
         }
@@ -1996,6 +2027,9 @@ proof fn lemma_commit_snap_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq
                 let cell = q.tab@[c]@[k];
                 assert(commit_cell(pre, p, snaps, c, k, cell));
                 if commit_snap(pre, p, snaps, c) && (k + 1) * b == bd {
+                } else if commit_snap(pre, p, snaps, c) {
+                    // A snapshot held before is released.
+                    assert(cell == Cell::Empty);
                 } else {
                     assert(cell == p.tab@[c]@[k]);
                     match p.tab@[c]@[k] {

@@ -4350,9 +4350,8 @@ impl Scheduler {
     /// Whether group `index`'s arenas hold the pages a request's contexts need through `top`
     /// positions at their reach ([`Scheduler::reach`]), were nothing else placed there:
     /// each appended context's blocks through `top`
-    /// (a sliding window's only those its window reads, and the block it writes), each
-    /// overwritten context's live page and, for a request that `writes` the cache, the
-    /// checkpoint after each whole block its positions cross, summed per arena.
+    /// (a sliding window's only those its window reads, and the block it writes), and each
+    /// overwritten context's pages ([`Scheduler::needs`]), summed per arena.
     fn fits(&self, index: usize, top: usize, writes: bool) -> bool {
         self.groups.get(index).is_some() && self.shortfall(index, top, writes).is_none()
     }
@@ -4413,11 +4412,17 @@ impl Scheduler {
                         all.min(window.div_ceil(block) + 1)
                     }
                 }
-                // The live page, and the checkpoints of a request that writes: each commit
-                // that crosses a block's end snapshots the state there in a page the step's
-                // `Grow` placed, and the request holds every snapshot it took while it runs.
-                Some(runtime::Context::Overwritten) if writes => 1 + top / block,
-                Some(runtime::Context::Overwritten) => 1,
+                // The live page and the one checkpoint the request holds at a time: the one its
+                // admission mapped, or the one its last commit took, which gives up the
+                // checkpoints taken before it to the cache (`Contexts` `Commit`). A request that
+                // writes also holds the checkpoint each step in flight writes where it crosses a
+                // block's end, in a page the step's `Grow` placed: at most one per step, and at
+                // most `call_window` steps in flight. A prompt's length therefore adds no page of
+                // an overwritten context.
+                Some(runtime::Context::Overwritten) if writes => {
+                    2 + group.capacity.call_window as usize
+                }
+                Some(runtime::Context::Overwritten) => 2,
                 None => 0,
             };
             let need = needs.entry(self.arena(arena)).or_default();

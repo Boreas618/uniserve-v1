@@ -11,8 +11,8 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use engine::batch::Batch;
 use engine::batch::cache::ContextPolicy;
+use engine::batch::{Batch, StateCopy};
 use engine::scheduler::Message;
 use proto::report::StreamTime;
 use proto::request::{FinishReason, GenerationRequest, RequestId};
@@ -130,37 +130,56 @@ fn a_sliding_window_gives_up_its_blocks_behind_the_window_and_never_one_a_later_
     }
 }
 
-/// A model with a recurrent state holds, beside its appended blocks, the state's live page and,
-/// for a request that writes the cache, the checkpoint after each whole block its positions
-/// cross, which its commits snapshot. A prompt whose pages with those checkpoints outnumber the
-/// arena's units is rejected before it is scheduled, while a request of the same
-/// prompt that writes nothing takes no checkpoint and runs (SD §3.4 "Recurrent-state
-/// checkpoints", §4.3 "Writing").
+/// A model with a recurrent state holds, beside its appended blocks, the state's live page, the
+/// checkpoint its last commit took and the checkpoints its steps in flight write: a commit that
+/// snapshots gives up the checkpoints the request took before, which stay in the cache as blocks
+/// no request holds. A prompt whose blocks fit the arena is therefore admitted and computed in
+/// chunks whatever its length, though its chunks' checkpoints together outnumber the arena's
+/// spare units, and a later request that shares it continues from the checkpoint where the
+/// shared prefix ends (SD §3.4 "Recurrent-state checkpoints", §4.3 "Writing").
 #[test]
-fn a_recurrent_state_s_checkpoints_count_toward_the_pages_a_prompt_needs() {
-    // Five blocks of prompt and one live page fit ten units; with five checkpoints they do not.
+fn a_long_prompt_of_a_recurrent_model_runs_holding_one_checkpoint_and_its_prefix_is_reused() {
     let recurrent = [
         (ContextPolicy::append(), BLOCK),
         (ContextPolicy::overwrite(), BLOCK),
     ];
-    let mut harness = Deployment::tokens().cache(&recurrent).kv_units(10).build();
-    let refused = harness.submit(token(1, 5 * BLOCK, 2));
-    harness.settle(50);
+    // A prompt of 32 blocks, computed in eight chunks of four blocks, in an arena of 40 units:
+    // its 33 blocks with the live page, one held checkpoint and those of the two steps in
+    // flight fit; a checkpoint held for every chunk (41 units) or for every block (66) do not.
+    let mut harness = Deployment::tokens()
+        .cache(&recurrent)
+        .kv_units(40)
+        .chunk(4 * BLOCK)
+        .build();
+    let long = harness.submit(token(1, 32 * BLOCK, 2));
+    harness.settle(400);
     assert!(
-        harness.rejected_for_capacity(refused),
+        harness.finished_with(long, FinishReason::MaxTokens),
         "{:?}",
-        harness.events(refused)
+        harness.events(long)
     );
-    assert!(harness.batches_of(refused).is_empty());
+    assert_eq!(harness.batches_of_function(long, "prefill").len(), 8);
 
-    let mut unwritten = token(2, 5 * BLOCK, 2);
-    unwritten.cache.write = false;
-    let unwritten = harness.submit(unwritten);
-    harness.settle(100);
+    // A request whose prompt continues the long one by a block restores the checkpoint the long
+    // prompt's last chunk took, after 32 blocks (the state table's column 32), and computes only
+    // the block past it.
+    let again = harness.submit(sharing(2, 1, 33 * BLOCK, 2));
+    harness.settle(400);
     assert!(
-        harness.finished_with(unwritten, FinishReason::MaxTokens),
+        harness.finished_with(again, FinishReason::MaxTokens),
         "{:?}",
-        harness.events(unwritten)
+        harness.events(again)
+    );
+    let prefill = harness.batches_of_function(again, "prefill").remove(0);
+    let slot = prefill.columns.rows.calls[0].slot;
+    let first = i32::try_from(32 * BLOCK).unwrap();
+    assert_eq!(
+        prefill.columns.rows.cache_positions,
+        (first..first + i32::try_from(BLOCK).unwrap()).collect::<Vec<i32>>()
+    );
+    assert_eq!(
+        prefill.columns.state_copies,
+        [StateCopy { slot, position: 32 }]
     );
 }
 

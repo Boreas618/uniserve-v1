@@ -160,6 +160,20 @@ HAZARDS: tuple[Hazard, ...] = (
         verus=("contexts::ops_commit", "*Contexts::commit"),
     ),
     Hazard(
+        name="SnapshotsHeld",
+        prop="OneSnapshot",
+        # A commit that snapshots releases the snapshot the request held before: the mutation
+        # keeps every one, so a request's snapshots grow with its record.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_commit.rs",
+                old="            if k != idx && !matches!(row[k], Cell::Empty) {",
+                new="            if false && k != idx && !matches!(row[k], Cell::Empty) {",
+            ),
+        ),
+        workload="snapshots",
+    ),
+    Hazard(
         name="ReclaimHeld",
         prop="Retained|Isolated|Coherent",
         # Only a block no request of its group holds is reclaimed.
@@ -673,6 +687,11 @@ fn state_violations(m: &Contexts, salts: &BTreeMap<usize, Vec<u8>>, pubs: &BTree
                 if !q.live[c] || dn > dev.len() {
                     v.push(("Coherent", format!("request {r} context {c} lost its overwritten value")));
                 }
+                // C20 OneSnapshot: the request holds at most one snapshot of the context.
+                let held = q.tab[c].iter().filter(|cell| matches!(cell, Cell::Shared(_))).count();
+                if held > 1 {
+                    v.push(("OneSnapshot", format!("request {r} context {c} holds {held} snapshots")));
+                }
                 continue;
             }
 
@@ -1072,6 +1091,17 @@ fn move_group() -> Run {
 }
 
 /// A request with committed positions loses a placed step that has not run.
+/// A hybrid request computes its prompt in two steps, each crossing a block boundary: the
+/// second commit's snapshot takes the place of the first's.
+fn snapshots() -> Run {
+    let mut run = Run::new("snapshots", vec![kv(), gdn()], 1);
+    let r = run.add(0, &[A, B, A, B, A]);
+    run.admit(r);
+    run.step(r, 2, &[], &[1]);
+    run.step(r, 2, &[], &[1]);
+    run
+}
+
 fn fault() -> Run {
     let mut run = Run::new("fault", vec![kv()], 1);
     let r = run.add(0, &[A, B, A]);
@@ -1228,6 +1258,7 @@ fn main() {
         ("reclaim", reclaim),
         ("window", window),
         ("hybrid_start", hybrid_start),
+        ("snapshots", snapshots),
         ("replace", replace),
         ("replace_in_flight", replace_in_flight),
         ("preempt", preempt),

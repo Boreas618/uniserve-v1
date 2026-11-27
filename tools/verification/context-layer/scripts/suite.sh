@@ -24,6 +24,7 @@ hazards="
 MC_Text CommitAll Coherent
 MC_Hybrid KeepLive Coherent
 MC_Hybrid SnapshotDraft Snapshotted
+MC_Hybrid SnapshotsHeld OneSnapshot
 MC_Text ReclaimHeld Retained|Isolated|Coherent
 MC_Window WindowEarly Retained
 MC_Hybrid MapDeepest Retained|Coherent
@@ -59,7 +60,7 @@ MC_Tail TailAhead Published
 # configuration and the witnesses it must violate.
 witnesses="
 MC_Text NoHit NoRejected NoDone NoDeduplicated NoReclaimed NoReplaced NoFaultCommit NoOverlapped NoBehind NoLandedBehind NoDiscarded NoWithdrawn NoShort NoLearned
-MC_Hybrid NoSnapshotHit NoFaultCommit NoDraftBoundary
+MC_Hybrid NoSnapshotHit NoSnapshotReleased NoFaultCommit NoDraftBoundary
 MC_Window NoWindow NoHit
 MC_Content NoHit
 MC_Handoff NoMovedCommit
