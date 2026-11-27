@@ -1499,19 +1499,22 @@ def breakdown(log: Path, offset: int) -> dict:
 # A run.
 
 
-def write_package(server_package: Path, config: dict, main: str) -> None:
-    """Write the cell's package: its options and its module's ``main``."""
-    dependencies = {"evoserve": {"path": str(REPOSITORY / "sdk" / "evoserve")}}
+def write_package(
+    server_package: Path, config: dict, main: str, sysroot: Path
+) -> None:
+    """Write the cell's package: its options and its module's ``main``, its
+    packages those of `sysroot`, the checkout the served executable was built
+    in, so the module builds against the interface crate the engines serve.
+    """  # noqa: D205
+    dependencies = {"evoserve": {"path": str(sysroot / "sdk" / "evoserve")}}
     for name in MODULE_PACKAGES:
-        dependencies[name] = {
-            "path": str(packages.package_dir(REPOSITORY, name))
-        }
+        dependencies[name] = {"path": str(packages.package_dir(sysroot, name))}
     packages.write(
         server_package,
         config,
         dependencies=dependencies,
         main=MAINS[main],
-        lock=REPOSITORY / packages.LOCK,
+        lock=sysroot / packages.LOCK,
     )
 
 
@@ -1545,6 +1548,16 @@ def run(arguments: argparse.Namespace) -> int:
     work = Path(arguments.work)
     local = Path(arguments.local)
     evoserve = Path(arguments.evoserve).resolve()
+    # The executable's sysroot (`evoserve sysroot`), whose packages the cells'
+    # modules are composed of.
+    sysroot = Path(
+        subprocess.run(
+            [str(evoserve), "sysroot"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    )
     rows_path = Path(arguments.artifacts) / WORKLOAD_ROWS
     if not rows_path.is_file():
         raise SystemExit(f"the workload's rows are missing: {rows_path}")
@@ -1612,7 +1625,9 @@ def run(arguments: argparse.Namespace) -> int:
         package = work / "packages" / out.name / "live-matrix"
 
         first = plan.cells[0]
-        write_package(package, merged(base, first.config(hosts)), first.main)
+        write_package(
+            package, merged(base, first.config(hosts)), first.main, sysroot
+        )
         started = time.monotonic()
         server = launch(
             [str(evoserve), "serve", str(package)],
@@ -1663,7 +1678,10 @@ def run(arguments: argparse.Namespace) -> int:
                 entry.update(switch={"kind": "start", "wall_s": start_s})
             else:
                 write_package(
-                    package, merged(base, cell.config(hosts)), cell.main
+                    package,
+                    merged(base, cell.config(hosts)),
+                    cell.main,
+                    sysroot,
                 )
                 log_offset = (out / "leader.log").stat().st_size
                 background = Background(server.base_url)
