@@ -281,8 +281,8 @@ pub struct Qwen4Exp {
     /// Bytes of a position of the attention cache.
     /// The key/value heads this rank keeps of every attention layer.
     kv_heads: usize,
-    /// The tensor parts the rank's gated delta layers split their heads over.
-    parts: usize,
+    /// The tensor split the rank's gated delta layers split their heads over.
+    tensor: Split,
     /// The element type of the activations the recurrent contexts keep.
     dtype: DType,
 }
@@ -430,7 +430,6 @@ impl Model for Qwen4Exp {
         // of their heads; the PLE windows and the rings are every rank's whole.
         let kv_heads =
             text.num_key_value_heads / mesh.tensor.over(text.num_key_value_heads)?.parts as usize;
-        let parts = mesh.tensor.parts as usize;
 
         Ok(Self {
             hyper_connection_mixer: HyperConnection::new(
@@ -449,7 +448,7 @@ impl Model for Qwen4Exp {
             )?,
             rotary: text.rotary()?,
             kv_heads,
-            parts,
+            tensor: mesh.tensor,
             dtype,
             embed_tokens,
             layers,
@@ -460,7 +459,7 @@ impl Model for Qwen4Exp {
     fn contexts(&self) -> Qwen4ExpState {
         Qwen4ExpState {
             kv: self.config.attention_context(self.kv_heads, self.dtype),
-            gdn: self.config.gated_delta_context(self.parts, self.dtype),
+            gdn: self.config.gated_delta_context(self.tensor, self.dtype),
             ple: self.config.ple_context(self.dtype),
             ring: self.config.ring_context(self.dtype),
         }

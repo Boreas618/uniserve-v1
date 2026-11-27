@@ -3,9 +3,9 @@
 use std::ops::Range;
 
 use evoserve::checkpoint::Weights;
-use evoserve::context::Context;
+use evoserve::context::{Context, Slice};
 use evoserve::kernel::call;
-use evoserve::mesh::{DeviceMesh, Parallel};
+use evoserve::mesh::{DeviceMesh, Parallel, Split};
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result};
 
@@ -31,17 +31,34 @@ impl GatedDeltaConfig {
         (2 * self.key_heads * self.key_dim + self.value_heads * self.value_dim) / parts
     }
 
-    /// The overwritten context of `layers` such networks of a rank with `parts` tensor parts:
-    /// each layer keeps a request's convolution window, the last `width − 1` inputs of its
-    /// channels in `dtype`, and its rule's state matrices in `dtype` (matching the activation
-    /// precision in HBM while the rule accumulates in FP32 registers), in the order [`Self::axes`]
-    /// states.
-    pub fn context(&self, layers: usize, parts: usize, dtype: DType) -> Context {
-        let heads = self.value_heads / parts;
+    /// The convolution channels a rank of the tensor split `tensor` holds, in the order its
+    /// input projection concatenates them: its slices of the query, the key and the value
+    /// channels, each the rank's heads' channels of the model's.
+    pub fn channel_slices(&self, tensor: Split) -> [Slice; 3] {
+        let (keys, values) = (
+            self.key_heads * self.key_dim,
+            self.value_heads * self.value_dim,
+        );
+        [
+            Slice::of(tensor, keys),
+            Slice::of(tensor, keys),
+            Slice::of(tensor, values),
+        ]
+    }
+
+    /// The overwritten context of `layers` such networks of a rank of the tensor split
+    /// `tensor`: each layer keeps a request's convolution window, the last `width − 1` inputs of
+    /// its channels in `dtype`, and its rule's state matrices in `dtype` (matching the activation
+    /// precision in HBM while the rule accumulates in FP32 registers), in the order
+    /// [`Self::axes`] states. The window is split over the group by its channels
+    /// ([`Self::channel_slices`]), the matrices by their value heads, as the rank computes them.
+    pub fn context(&self, layers: usize, tensor: Split, dtype: DType) -> Context {
+        let parts = tensor.parts.max(1) as usize;
+        let heads = Slice::of(tensor, self.value_heads);
         let matrices = if self.axes == axes::VALUE_KEY {
-            [heads, self.value_dim, self.key_dim]
+            [heads.count, self.value_dim, self.key_dim]
         } else {
-            [heads, self.key_dim, self.value_dim]
+            [heads.count, self.key_dim, self.value_dim]
         };
 
         Context::overwrite(
@@ -51,6 +68,8 @@ impl GatedDeltaConfig {
                 (MATRICES, dtype, &matrices),
             ],
         )
+        .shard(WINDOW, 1, &self.channel_slices(tensor))
+        .shard(MATRICES, 0, &[heads])
     }
 }
 
@@ -90,14 +109,16 @@ impl GatedDeltaNet {
         let full_channels = 2 * key_width + value_width;
         let channels = config.channels(parts);
 
-        let rank = mesh.tensor.index as usize;
-        let (own_key, own_value) = (key_width / parts, value_width / parts);
-        let runs: [Range<usize>; 3] = [
-            rank * own_key..(rank + 1) * own_key,
-            key_width + rank * own_key..key_width + (rank + 1) * own_key,
-            2 * key_width + rank * own_value..2 * key_width + (rank + 1) * own_value,
-        ];
-        let z_run = rank * own_value..(rank + 1) * own_value;
+        // The rank's query, key and value channels, as its context declares them: each slice's
+        // rows of the fused projection, which lays the three out one after another.
+        let slices = config.channel_slices(mesh.tensor);
+        let firsts = [0, key_width, 2 * key_width];
+        let runs: [Range<usize>; 3] = std::array::from_fn(|index| {
+            let (first, slice) = (firsts[index], slices[index]);
+            first + slice.start..first + slice.start + slice.count
+        });
+        let own_value = slices[2].count;
+        let z_run = slices[2].start..slices[2].start + own_value;
         let heads = mesh.tensor.range(value_heads);
         let own_v_heads = heads.len();
 
