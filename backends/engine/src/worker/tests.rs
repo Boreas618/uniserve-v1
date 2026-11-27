@@ -658,6 +658,59 @@ fn a_step_that_fails_as_it_lands_fails_its_batch_and_the_one_behind_it_ends() {
     worker.close().unwrap();
 }
 
+/// A step whose device work never completes stays in flight once the worker went on from it, to
+/// other jobs or to none: the watchdog reports it with its batch when it reaches the stall bound,
+/// as it reports a job the worker stopped inside.
+#[test]
+fn a_step_whose_completion_never_arrives_is_reported_past_the_stall_bound() {
+    let log = Log::default();
+    let (worker, sequences, launched) = in_flight(&log);
+    assert_eq!(worker.in_flight(), None);
+
+    let stuck = worker.submit(1, batch(7, "decode", 2)).unwrap();
+    let (id, land) = launched.recv_timeout(LONG).unwrap();
+    assert_eq!(id, 7);
+
+    // The worker takes a later job while the step is on the device: the step was taken first, so
+    // it is the job in flight longest.
+    let (release, held) = hold(&worker);
+    let Some((since, batch)) = worker.in_flight() else {
+        panic!("the launched step is in flight");
+    };
+    assert_eq!(batch, Some(BatchId(7)));
+
+    // With the later job ended, the worker performs nothing, and the step is still in flight.
+    drop(release);
+    output_of(&held);
+    assert_eq!(worker.in_flight(), Some((since, Some(BatchId(7)))));
+    let performing = worker.performing().unwrap_or_default();
+    assert!(
+        performing.contains("batch 7") && performing.contains("waiting for the work it started"),
+        "{performing}"
+    );
+    assert!(stuck.status().is_none());
+    assert_eq!(sequences.completed(), 0);
+
+    // The control thread looks when the step reaches the stall bound and reports it then, once.
+    let timeout = Duration::from_secs(30);
+    let mut watchdog = Watchdog::new(timeout).unwrap();
+    let jobs = [worker.in_flight()];
+    assert_eq!(watchdog.deadline(&jobs), Some(since + timeout));
+    assert!(watchdog.stalls(since + timeout / 2, &jobs).is_empty());
+
+    let stalls = watchdog.stalls(since + timeout, &jobs);
+    assert_eq!(stalls.len(), 1);
+    assert_eq!((stalls[0].0, stalls[0].1.batch_id), (0, Some(7)));
+    assert!(watchdog.stalls(since + timeout, &jobs).is_empty());
+
+    // A step that lands ends its batch, and nothing is in flight.
+    land();
+    assert_eq!(output_of(&stuck).calls[0].tokens, [7]);
+    assert_eq!(worker.in_flight(), None);
+    assert_eq!(watchdog.deadline(&[worker.in_flight()]), None);
+    worker.close().unwrap();
+}
+
 #[test]
 fn a_waiter_on_a_submission_is_woken_by_its_completion() {
     let log = Log::default();

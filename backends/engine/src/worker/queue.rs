@@ -17,7 +17,10 @@
 //!   completion, the queue states what the worker is performing and since when. The control
 //!   thread reads it without waiting for the worker: the watchdog for a job that stopped making
 //!   progress, a stall report for the bucket or operator it stopped in. A failed job's error
-//!   carries the same statement ([`crate::worker::Error::InFlight`]).
+//!   carries the same statement ([`crate::worker::Error::InFlight`]). A batch held aside for its
+//!   work stays in flight until that work ended: the device computes it while the worker
+//!   performs other jobs, or none, and a step whose completion never arrives is a job that
+//!   stopped making progress like one the worker stopped inside ([`Queue::in_flight`]).
 //! - **The close.** A closed queue takes no job, and the jobs it still held end as cancelled, so
 //!   a thread waiting on one of them is woken.
 //!
@@ -55,9 +58,10 @@ struct State {
     pending: VecDeque<Entry>,
     in_flight: Option<InFlight>,
     closed: bool,
-    /// The remainders of batches whose host work runs, each under the batch's number, which
-    /// stays open until the remainder ran.
-    parked: Vec<(u64, Entry)>,
+    /// The remainders of batches whose work runs on another thread, each under the batch's
+    /// number, which stays open until the remainder ran, with the batch's first turn as it was
+    /// in flight: the batch stays in flight until its work ended.
+    parked: Vec<(u64, Entry, InFlight)>,
     /// The numbers of batches whose host work ended before their remainder was held aside.
     resumed: Vec<u64>,
 }
@@ -216,11 +220,12 @@ impl Queue {
 
     /// Ends the turn of the job in flight, which started the work of the batch numbered
     /// `sequence` on another thread, and holds `entry`, the batch's remainder, aside until that
-    /// work ended ([`Queue::resume`]): it then takes its place by its submission. In a queue
-    /// closed meanwhile the job ends as cancelled.
+    /// work ended ([`Queue::resume`]): it then takes its place by its submission. Until then the
+    /// batch stays in flight, since its first turn was taken. In a queue closed meanwhile the job
+    /// ends as cancelled.
     pub(super) fn park(&self, sequence: u64, entry: Entry) {
         let mut state = lock(&self.state);
-        state.in_flight = None;
+        let turn = state.in_flight.take();
 
         if state.closed {
             drop(state);
@@ -240,7 +245,20 @@ impl Queue {
                 drop(state);
                 self.ready.notify_one();
             }
-            None => state.parked.push((sequence, entry)),
+            None => {
+                // The worker took the batch's first turn, so its statement exists; the instant
+                // stands in only for a park no turn preceded.
+                let work = turn.unwrap_or_else(|| InFlight {
+                    since: Instant::now(),
+                    batch: entry.job.batch().map(|batch| batch.id),
+                    activity: entry.job.to_string(),
+                });
+                let work = InFlight {
+                    activity: format!("{}, waiting for the work it started to end", work.activity),
+                    ..work
+                };
+                state.parked.push((sequence, entry, work));
+            }
         }
     }
 
@@ -256,10 +274,10 @@ impl Queue {
         match state
             .parked
             .iter()
-            .position(|(parked, _)| *parked == sequence)
+            .position(|(parked, _, _)| *parked == sequence)
         {
             Some(at) => {
-                let (_, entry) = state.parked.swap_remove(at);
+                let (_, entry, _) = state.parked.swap_remove(at);
                 state.take_back(entry);
                 drop(state);
                 self.ready.notify_one();
@@ -294,18 +312,24 @@ impl Queue {
         submission.finish(status);
     }
 
-    /// When the worker took the job in flight and the batch the job belongs to; `None` between
-    /// two jobs. This is what the watchdog reads.
+    /// When the job in flight longest was taken and the batch it belongs to; `None` while
+    /// nothing is in flight. A job is in flight while the worker performs it and, for a batch
+    /// held aside for its work on another thread, until that work ended: a step whose device
+    /// work never completes stays in flight although the worker went on to other jobs or to none.
+    /// This is what the watchdog reads.
     pub(crate) fn in_flight(&self) -> Option<(Instant, Option<BatchId>)> {
-        lock(&self.state)
-            .in_flight
-            .as_ref()
-            .map(|in_flight| (in_flight.since, in_flight.batch))
+        longest(&lock(&self.state)).map(|in_flight| (in_flight.since, in_flight.batch))
     }
 
-    /// What the worker is performing, in words; `None` between two jobs. The worker cannot
-    /// say what it stopped in, so whoever reports a stall reads it here.
+    /// What the job in flight longest ([`Queue::in_flight`]) is, in words; `None` while nothing
+    /// is in flight. The worker cannot say what it stopped in, so whoever reports a stall reads
+    /// it here.
     pub(crate) fn performing(&self) -> Option<String> {
+        longest(&lock(&self.state)).map(|in_flight| in_flight.activity.clone())
+    }
+
+    /// What the worker's current turn is performing, in words; `None` between two turns.
+    pub(super) fn turn(&self) -> Option<String> {
         lock(&self.state)
             .in_flight
             .as_ref()
@@ -320,7 +344,7 @@ impl Queue {
             state.closed = true;
             state.resumed.clear();
 
-            let parked: Vec<Entry> = state.parked.drain(..).map(|(_, entry)| entry).collect();
+            let parked: Vec<Entry> = state.parked.drain(..).map(|(_, entry, _)| entry).collect();
             state.pending.drain(..).chain(parked).collect()
         };
         self.ready.notify_all();
@@ -329,6 +353,16 @@ impl Queue {
             entry.submission.finish(Status::Cancelled);
         }
     }
+}
+
+/// The job in flight longest of `state`: the worker's current turn, or a batch held aside for
+/// its work, whichever was taken first.
+fn longest(state: &State) -> Option<&InFlight> {
+    state
+        .in_flight
+        .iter()
+        .chain(state.parked.iter().map(|(_, _, work)| work))
+        .min_by_key(|in_flight| in_flight.since)
 }
 
 impl std::fmt::Debug for Queue {

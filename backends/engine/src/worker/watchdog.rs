@@ -2,10 +2,13 @@
 //!
 //! The control thread serves its channels and never waits for a job. Each of its waits ends, at the
 //! latest, when the job in flight longest reaches the stall bound (`worker_config.watchdog_timeout`):
-//! a job a worker has stayed inside that long, such as a driver call that does not return or a
-//! collective whose peer never arrives, is reported (`crate::executor::peers::messages::Stall`)
-//! with the batch it belongs to, and the channels go on being served. A stall fails the epoch: the
-//! rank's group is replaced, and an update on trial is rolled back.
+//! a job in flight that long is reported (`crate::executor::peers::messages::Stall`) with the batch
+//! it belongs to, and the channels go on being served. A job is in flight from the moment its
+//! worker takes it until its submission completes ([`Queue::in_flight`](super::Queue::in_flight)):
+//! the worker stopped inside it, such as a driver call that does not return or a collective whose
+//! peer never arrives, or a batch whose step the worker launched and whose completion its runner's
+//! lander waits for never arrives, while the worker performs other jobs or none. A stall fails the
+//! epoch: the rank's group is replaced, and an update on trial is rolled back.
 //!
 //! A context an illegal memory access or a device-side assert left unusable is not the
 //! watchdog's: the worker of that device finds the sticky error at its own wait and states it as
@@ -24,9 +27,9 @@ use serde::{Deserialize, Serialize};
 use crate::batch::BatchId;
 use crate::error::{Error, Result};
 
-/// A job the rank's builder thread has performed for at least the rank's
-/// stall bound, as the rank's control thread observes it: the job was
-/// submitted and its completion has not arrived.
+/// A job in flight on the rank for at least the rank's stall bound, as the
+/// rank's control thread observes it: the worker took the job and its
+/// completion has not arrived.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Stall {
     /// The batch the job belongs to: the one whose forward, input
