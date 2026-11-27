@@ -3,22 +3,25 @@
 // Blackwell sm_100a PDL MoE router:
 // - Main-stream 2D-TMA `tcgen05.mma.cta_group::1.kind::f16` (`M=128 W x N=32 X x K=64`,
 //   100% active TMEM lanes, half X L2 traffic, 3-stage `61.7 KiB` dyn SMEM / `32` TMEM cols ->
-//   `3 CTAs/SM`) split-K BF16->FP32 `gate` for `65 <= M <= 256` (`phase = 4` with aux
-//   `route_align_sk`, or `phase = 2` same-stream PDL when non-TMEM `SharedOverlapFork` runs on
-//   `shared_aux`);
+//   `3 CTAs/SM`) split-K BF16->FP32 `gate` for `65 <= M <= 256` (`phase = 4`, followed by the
+//   started `route_align_sk` of `phase = 5`, or `phase = 2` same-stream PDL while the non-TMEM
+//   shared expert runs started beside the forward);
 // - Zero-TMEM single-launch deterministic `gate+route+align` (`M <= 8`) and lightweight
-//   non-TMEM split-K MMA (`9 <= M <= 64`, `phase = 2` alongside `shared_aux`);
-// - Zero-TMEM auxiliary-stream 1-launch split-K-reducing `route_align_sk` (`22.0 KiB` SMEM)
-//   overlapped concurrently with TMEM `SharedUpSwigluQuant` (`phase = 3` / `phase = 4`);
+//   non-TMEM split-K MMA (`9 <= M <= 64`, `phase = 2` alongside the started shared expert);
+// - Zero-TMEM 1-launch split-K-reducing `route_align_sk` (`22.0 KiB` SMEM)
+//   overlapped concurrently with TMEM `SharedUpSwigluQuant` (`phase = 3` / `phase = 5`);
 // - Non-TMEM fallback `gate` GEMV/MMA (`phase = 0` or scratch-free fallback).
 //
 // Invariants:
-// - ZERO TMEM (`tcgen05`) usage on ANY auxiliary stream: `router_gate_tcgen05_w128x32_sk_f32`
-//   ONLY launches on `main_stream` (`phase = 4` strictly sequential before `SharedUpSwigluQuant`,
-//   or `phase = 2` concurrent with non-TMEM `SharedOverlapFork` on `shared_aux`), preventing
+// - ZERO TMEM (`tcgen05`) usage beside the forward: `router_gate_tcgen05_w128x32_sk_f32`
+//   ONLY launches on the forward's stream (`phase = 4` strictly sequential before
+//   `SharedUpSwigluQuant`, or `phase = 2` concurrent with the non-TMEM shared expert), preventing
 //   any concurrent-TMEM deadlock across streams.
-// - Dedicated per-(device, main_stream) auxiliary stream isolated inside this native
-//   module, so the router never serializes behind `hc_spread_overlap`'s stream.
+// - Every phase launches on the stream it is given. Phases 0, 3 and 5 are started beside the
+//   forward (`evoserve::compute::start`): the base issues them on the forward's branch stream,
+//   after everything the forward issued so far, and the forward waits for them
+//   (`Started::wait`) before it reads `routes` and `aligned`. The module keeps no stream or
+//   event.
 // - Exact numerics:
 //     logits[t, e] = sum_k float(x[t, k]) * float(weight[e, k])        (FP32)
 //     score[t, e]  = sqrt(softplus(logits[t, e]))                      (linear > 20)
@@ -56,7 +59,7 @@ typedef struct evoserve_router_overlap_call {
   int64_t capacity;       // i64
   int64_t block_count;    // i64
   int64_t block_m;        // i64
-  int64_t phase;          // i64 (0=aux full, 1=join, 2=sync, 3=aux route, 4=main tcgen05 gate + aux route)
+  int64_t phase;          // i64 (0=started full, 2=sync, 3=started route, 4=tcgen05 gate, 5=started gate reduce)
   float scale;            // fp32
   char error[512];
 } evoserve_router_overlap_call;
@@ -71,7 +74,7 @@ static_assert(sizeof(evoserve_router_overlap_call) == 648,
 namespace {
 
 // ============================================================================
-// Blackwell PDL helpers & isolated per-main-stream auxiliary stream registry
+// Blackwell PDL helpers and the split-K scratch
 // ============================================================================
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -84,82 +87,9 @@ namespace {
 
 constexpr size_t kMaxPartialFloats = 524288;  // 2.0 MiB L2-resident split-K partial scratch.
 
-struct RouterSlot {
-  cudaStream_t aux = nullptr;
-  cudaEvent_t fork = nullptr;
-  cudaEvent_t join = nullptr;
-};
-
 struct RouterDeviceScratch {
   float* partials = nullptr;     // [kMaxPartialFloats] FP32 split-K partials (2.0 MiB / device)
   uint32_t* done_cnt = nullptr;  // [2] U32 self-resetting CTA arrival counters
-};
-
-struct StreamKey {
-  int device;
-  uintptr_t stream;
-  bool operator==(const StreamKey& other) const {
-    return device == other.device && stream == other.stream;
-  }
-};
-
-struct StreamKeyHash {
-  size_t operator()(const StreamKey& key) const {
-    return std::hash<int>()(key.device) ^ (std::hash<uintptr_t>()(key.stream) << 1);
-  }
-};
-
-// Per-(device, main_stream) auxiliary stream/event registry. Only creates CUDA streams/events
-// (`cudaStreamCreateWithFlags`/`cudaEventCreateWithFlags`), which are capture-safe on new
-// capture streams passed by EvoServe during CUDA graph capture.
-class RouterStreamRegistry {
- public:
-  bool get_or_create(int device, cudaStream_t main_stream, RouterSlot* out) {
-    const StreamKey key{device, reinterpret_cast<uintptr_t>(main_stream)};
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      auto it = slots_.find(key);
-      if (it != slots_.end()) {
-        *out = it->second;
-        return true;
-      }
-    }
-
-    RouterSlot slot{};
-    if (cudaStreamCreateWithFlags(&slot.aux, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaEventCreateWithFlags(&slot.fork, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&slot.join, cudaEventDisableTiming) != cudaSuccess) {
-      if (slot.join) cudaEventDestroy(slot.join);
-      if (slot.fork) cudaEventDestroy(slot.fork);
-      if (slot.aux) cudaStreamDestroy(slot.aux);
-      return false;
-    }
-
-    std::lock_guard<std::mutex> lock(mu_);
-    auto [it, inserted] = slots_.emplace(key, slot);
-    if (!inserted) {
-      cudaEventDestroy(slot.join);
-      cudaEventDestroy(slot.fork);
-      cudaStreamDestroy(slot.aux);
-    }
-    *out = it->second;
-    return true;
-  }
-
-  bool find(int device, cudaStream_t main_stream, RouterSlot* out) {
-    const StreamKey key{device, reinterpret_cast<uintptr_t>(main_stream)};
-    std::lock_guard<std::mutex> lock(mu_);
-    auto it = slots_.find(key);
-    if (it == slots_.end()) {
-      return false;
-    }
-    *out = it->second;
-    return true;
-  }
-
- private:
-  std::mutex mu_;
-  std::unordered_map<StreamKey, RouterSlot, StreamKeyHash> slots_;
 };
 
 // Per-device L2-resident split-K scratch registry (`2.0 MiB` once per GPU, never per-stream).
@@ -225,11 +155,6 @@ class RouterDeviceScratchRegistry {
   std::mutex mu_;
   std::unordered_map<int, RouterDeviceScratch> scratch_;
 };
-
-RouterStreamRegistry& router_registry() {
-  static RouterStreamRegistry instance;
-  return instance;
-}
 
 RouterDeviceScratchRegistry& router_scratch_registry() {
   static RouterDeviceScratchRegistry instance;
@@ -3376,7 +3301,7 @@ DEFINE_ROUTE_ALIGN_MULTI_SK_16W_1W(router_route_align_sk_16w_t3_e128_mw8, 3)
 // 8. Main-Stream 2D-TMA `tcgen05` BF16->FP32 Split-K Gate (`65 <= M <= 256`)
 // ============================================================================
 //
-// Strictly main-stream ONLY (NEVER launched on `slot.aux`, preserving zero concurrent
+// Strictly main-stream ONLY (NEVER started beside the forward, preserving zero concurrent
 // TMEM across streams). Uses `tcgen05.mma.cta_group::1.kind::f16` with `A = W [128, 64]`
 // (`M = 128`) and `B = X [32, 64]` (`N = 32`, `100%` active TMEM datapaths, half the `X` L2
 // traffic vs `M = 64`), 4-stage `SWIZZLE_128B` 2D TMA (`82,176 B` dynamic SMEM, `0 B` static
@@ -3820,20 +3745,15 @@ extern "C" __global__ void __launch_bounds__(192, 2) router_gate_tcgen05_w128x32
 #endif
 }
 
-// Launches main-stream 2D-TMA `tcgen05` (`W128xX32`) split-K BF16->FP32 `gate` into
-// `scratch->partials`. Returns true on launch (`*out_splits`, `*out_n_pad` populated), or false
-// if TMA encoding or smem attribute setup is unavailable (caller falls back to non-TMEM MMA).
-bool launch_gate_tcgen05_sk(const evoserve_router_overlap_call* call,
-                            const RouterDeviceScratch* scratch,
-                            int device,
-                            cudaStream_t stream,
-                            int32_t* out_splits,
-                            int32_t* out_n_pad,
-                            cudaError_t* out_err) {
-  if (device < 0 || device >= kRouterMaxDevices || scratch == nullptr ||
-      scratch->partials == nullptr) {
-    return false;
-  }
+// The split of the 2D-TMA `tcgen05` split-K `gate` over `[tokens, experts]` (`m`, `n`) and
+// `hidden` (`k`): `splits` partial products of `slabs_per_split` 64-wide K slabs each, each
+// `[m, n_pad]` FP32 in the partials. False when the shape takes no split-K gate. A function of
+// the call's shape alone, so the gate (`phase = 4`) and the reduce started after it
+// (`phase = 5`) read the same split.
+bool gate_sk_split(const evoserve_router_overlap_call* call,
+                   int32_t* out_splits,
+                   int32_t* out_n_pad,
+                   int32_t* out_slabs_per_split) {
   const int32_t m = static_cast<int32_t>(call->tokens);
   const int32_t n = static_cast<int32_t>(call->experts);
   const int32_t k = static_cast<int32_t>(call->hidden);
@@ -3863,6 +3783,37 @@ bool launch_gate_tcgen05_sk(const evoserve_router_overlap_call* call,
   if (splits < 1) splits = 1;
   const int32_t slabs_per_split = (k_slabs + splits - 1) / splits;
   splits = (k_slabs + slabs_per_split - 1) / slabs_per_split;
+  *out_splits = splits;
+  *out_n_pad = n_pad;
+  *out_slabs_per_split = slabs_per_split;
+  return true;
+}
+
+// Launches main-stream 2D-TMA `tcgen05` (`W128xX32`) split-K BF16->FP32 `gate` into
+// `scratch->partials`. Returns true on launch (`*out_splits`, `*out_n_pad` populated), or false
+// if TMA encoding or smem attribute setup is unavailable (caller falls back to non-TMEM MMA).
+bool launch_gate_tcgen05_sk(const evoserve_router_overlap_call* call,
+                            const RouterDeviceScratch* scratch,
+                            int device,
+                            cudaStream_t stream,
+                            int32_t* out_splits,
+                            int32_t* out_n_pad,
+                            cudaError_t* out_err) {
+  if (device < 0 || device >= kRouterMaxDevices || scratch == nullptr ||
+      scratch->partials == nullptr) {
+    return false;
+  }
+  const int32_t m = static_cast<int32_t>(call->tokens);
+  const int32_t n = static_cast<int32_t>(call->experts);
+  const int32_t k = static_cast<int32_t>(call->hidden);
+  int32_t splits = 0;
+  int32_t n_pad = 0;
+  int32_t slabs_per_split = 0;
+  if (!gate_sk_split(call, &splits, &n_pad, &slabs_per_split)) {
+    return false;
+  }
+  const int32_t n_tiles = n_pad / 128;
+  const int32_t m_tiles = (m + 31) / 32;
 
   CUtensorMap w_tmap{};
   CUtensorMap x_tmap{};
@@ -4148,7 +4099,7 @@ cudaError_t launch_router_pipeline(const evoserve_router_overlap_call* call,
 
   // Fast split-K cooperative MMA / main-stream `tcgen05` + deterministic route/align path
   // (`K % 64 == 0`, `E % 8 == 0`, L2-resident device scratch available). Zero TMEM and low SMEM
-  // (`24-36 KiB`) at `m <= 64` avoid SMEM contention with `SharedOverlapFork` on `shared_aux`.
+  // (`24-36 KiB`) at `m <= 64` avoid SMEM contention with the started shared expert.
   if (scratch != nullptr && scratch->partials != nullptr && scratch->done_cnt != nullptr &&
       (k % 64) == 0 && k >= 64 && (n & 7) == 0) {
     const int32_t k_slabs = k / 64;
@@ -4201,7 +4152,7 @@ cudaError_t launch_router_pipeline(const evoserve_router_overlap_call* call,
 
     // 2) High-BS (`65 <= m <= 256`) main-stream 2D-TMA `tcgen05` (`W128xX32`) split-K `gate` ->
     //    same-stream PDL -> multi-CTA `route_align_sk` (strictly `main_stream` `phase = 2` when
-    //    non-TMEM `SharedOverlapFork` runs concurrently on `shared_aux`, zero aux TMEM).
+    //    the started non-TMEM shared expert runs concurrently, zero TMEM beside the forward).
     if (allow_tcgen05 && m > 64) {
       int32_t splits = 0;
       int32_t n_pad = 0;
@@ -4307,114 +4258,65 @@ extern "C" int32_t evoserve_launch(evoserve_router_overlap_call* call, void* raw
                 "router_overlap_sm100 shape or alignment outside supported bounds");
   }
 
-  cudaStream_t main_stream = static_cast<cudaStream_t>(raw_stream);
+  // The forward's stream for phases 2 and 4, the forward's branch stream for a started phase
+  // 0, 3 or 5.
+  cudaStream_t stream = static_cast<cudaStream_t>(raw_stream);
   int device = 0;
   if (cudaGetDevice(&device) != cudaSuccess) {
     return fail(call->error, sizeof(call->error), "router_overlap_sm100 cannot read CUDA device");
   }
+  RouterDeviceScratch scratch{};
+  const bool has_scratch = router_scratch_registry().get_or_create(device, &scratch);
+  const RouterDeviceScratch* scratch_ptr = has_scratch ? &scratch : nullptr;
 
   if (call->phase == 0 || call->phase == 3) {
-    RouterSlot slot{};
-    if (!router_registry().get_or_create(device, main_stream, &slot)) {
-      return fail(call->error, sizeof(call->error),
-                  "router_overlap_sm100 cannot create its auxiliary stream");
-    }
-    RouterDeviceScratch scratch{};
-    const bool has_scratch = router_scratch_registry().get_or_create(device, &scratch);
-    const RouterDeviceScratch* scratch_ptr = has_scratch ? &scratch : nullptr;
-    if (cudaEventRecord(slot.fork, main_stream) != cudaSuccess ||
-        cudaStreamWaitEvent(slot.aux, slot.fork, 0) != cudaSuccess) {
-      return fail(call->error, sizeof(call->error),
-                  "router_overlap_sm100 failed to fork its auxiliary stream");
-    }
     const cudaError_t status =
         (call->phase == 0)
-            ? launch_router_pipeline(call, scratch_ptr, slot.aux, device, false)
-            : launch_route_and_align(call, scratch_ptr, device, slot.aux);
-    if (status != cudaSuccess) {
-      return fail(call->error, sizeof(call->error), cudaGetErrorString(status));
-    }
-    if (cudaEventRecord(slot.join, slot.aux) != cudaSuccess) {
-      return fail(call->error, sizeof(call->error),
-                  "router_overlap_sm100 failed to record its join event");
-    }
-    return 0;
-  }
-
-  if (call->phase == 4) {
-    RouterSlot slot{};
-    if (!router_registry().get_or_create(device, main_stream, &slot)) {
-      return fail(call->error, sizeof(call->error),
-                  "router_overlap_sm100 cannot create its auxiliary stream");
-    }
-    RouterDeviceScratch scratch{};
-    const bool has_scratch = router_scratch_registry().get_or_create(device, &scratch);
-    const RouterDeviceScratch* scratch_ptr = has_scratch ? &scratch : nullptr;
-
-    int32_t splits = 0;
-    int32_t n_pad = 0;
-    cudaError_t tc_err = cudaSuccess;
-    if (has_scratch && scratch.done_cnt != nullptr &&
-        launch_gate_tcgen05_sk(call, scratch_ptr, device, main_stream, &splits, &n_pad, &tc_err)) {
-      if (tc_err != cudaSuccess) {
-        return fail(call->error, sizeof(call->error), cudaGetErrorString(tc_err));
-      }
-      if (cudaEventRecord(slot.fork, main_stream) != cudaSuccess ||
-          cudaStreamWaitEvent(slot.aux, slot.fork, 0) != cudaSuccess) {
-        return fail(call->error, sizeof(call->error),
-                    "router_overlap_sm100 failed to fork its auxiliary stream");
-      }
-      const cudaError_t status = launch_route_align_multi_sk(
-          call, scratch.partials, n_pad, splits, scratch.done_cnt + 1, device, slot.aux);
-      if (status != cudaSuccess) {
-        return fail(call->error, sizeof(call->error), cudaGetErrorString(status));
-      }
-      if (cudaEventRecord(slot.join, slot.aux) != cudaSuccess) {
-        return fail(call->error, sizeof(call->error),
-                    "router_overlap_sm100 failed to record its join event");
-      }
-      return 0;
-    }
-
-    // Fallback when scratch or TMA setup is unavailable: run non-TMEM pipeline on `slot.aux`.
-    if (cudaEventRecord(slot.fork, main_stream) != cudaSuccess ||
-        cudaStreamWaitEvent(slot.aux, slot.fork, 0) != cudaSuccess) {
-      return fail(call->error, sizeof(call->error),
-                  "router_overlap_sm100 failed to fork its auxiliary stream");
-    }
-    const cudaError_t status = launch_router_pipeline(call, scratch_ptr, slot.aux, device, false);
-    if (status != cudaSuccess) {
-      return fail(call->error, sizeof(call->error), cudaGetErrorString(status));
-    }
-    if (cudaEventRecord(slot.join, slot.aux) != cudaSuccess) {
-      return fail(call->error, sizeof(call->error),
-                  "router_overlap_sm100 failed to record its join event");
-    }
-    return 0;
-  }
-
-  if (call->phase == 1) {
-    RouterSlot slot{};
-    if (!router_registry().find(device, main_stream, &slot)) {
-      return fail(call->error, sizeof(call->error),
-                  "router_overlap_sm100 joins a stream it never forked");
-    }
-    if (cudaStreamWaitEvent(main_stream, slot.join, 0) != cudaSuccess) {
-      return fail(call->error, sizeof(call->error),
-                  "router_overlap_sm100 failed to join its auxiliary stream");
-    }
-    return 0;
-  }
-
-  if (call->phase == 2) {
-    RouterDeviceScratch scratch{};
-    const bool has_scratch = router_scratch_registry().get_or_create(device, &scratch);
-    const cudaError_t status =
-        launch_router_pipeline(call, has_scratch ? &scratch : nullptr, main_stream, device, true);
+            ? launch_router_pipeline(call, scratch_ptr, stream, device, false)
+            : launch_route_and_align(call, scratch_ptr, device, stream);
     return status == cudaSuccess
                ? 0
                : fail(call->error, sizeof(call->error), cudaGetErrorString(status));
   }
 
-  return fail(call->error, sizeof(call->error), "router_overlap_sm100 takes phase 0, 1, 2, 3 or 4");
+  if (call->phase == 4) {
+    // The split-K gate alone, into the partials the reduce started after it (`phase = 5`) reads.
+    int32_t splits = 0;
+    int32_t n_pad = 0;
+    cudaError_t tc_err = cudaSuccess;
+    if (!has_scratch || scratch.done_cnt == nullptr ||
+        !launch_gate_tcgen05_sk(call, scratch_ptr, device, stream, &splits, &n_pad, &tc_err)) {
+      return fail(call->error, sizeof(call->error),
+                  "router_overlap_sm100 phase=4 cannot launch its split-K gate");
+    }
+    return tc_err == cudaSuccess
+               ? 0
+               : fail(call->error, sizeof(call->error), cudaGetErrorString(tc_err));
+  }
+
+  if (call->phase == 5) {
+    // The split-K reduce + route + align of the gate `phase = 4` launched, started after it.
+    int32_t splits = 0;
+    int32_t n_pad = 0;
+    int32_t slabs_per_split = 0;
+    if (!has_scratch || scratch.done_cnt == nullptr ||
+        !gate_sk_split(call, &splits, &n_pad, &slabs_per_split)) {
+      return fail(call->error, sizeof(call->error),
+                  "router_overlap_sm100 phase=5 follows no split-K gate");
+    }
+    const cudaError_t status = launch_route_align_multi_sk(
+        call, scratch.partials, n_pad, splits, scratch.done_cnt + 1, device, stream);
+    return status == cudaSuccess
+               ? 0
+               : fail(call->error, sizeof(call->error), cudaGetErrorString(status));
+  }
+
+  if (call->phase == 2) {
+    const cudaError_t status = launch_router_pipeline(call, scratch_ptr, stream, device, true);
+    return status == cudaSuccess
+               ? 0
+               : fail(call->error, sizeof(call->error), cudaGetErrorString(status));
+  }
+
+  return fail(call->error, sizeof(call->error), "router_overlap_sm100 takes phase 0, 2, 3, 4 or 5");
 }

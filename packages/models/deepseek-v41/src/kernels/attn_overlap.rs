@@ -1,99 +1,120 @@
-//! Blackwell `sm_100a` non-TMEM auxiliary-stream attention overlap operators:
-//! - [`AttnOverlapWeightsProj`]: non-TMEM BF16 warp-MMA (`m16n8k16`) `indexer.weights_proj`
-//!   projection replacing non-PDL cuBLASLt `Gemm`, runnable on `main_stream` or `attn_aux`.
-//! - [`AttnOverlapCompress`]: non-TMEM KV compression (`NVFP4` entry + `MXFP4` index key)
-//!   overlapped on `attn_aux` behind `SliceSwizzledScales + indexer.wq_b + RopeHeadsIndex`.
-//! - [`AttnOverlapSelectTopkFullBlkmax`], [`AttnOverlapSelectTopkCandidates`], and
-//!   [`AttnOverlapSelectCandidateBlocksBlkmax`]: non-TMEM 512-thread radix top-k selectors
-//!   overlapped on `attn_aux` behind main-stream `Attention::wq_b` and `lamport_all_gather_i32`.
-//! - [`AttnOverlapJoin`]: joins `main_stream` after `attn_aux` while keeping aux-active
-//!   temporary tensors live in the IR graph to prevent memory-planner aliasing.
+//! Blackwell `sm_100a` non-TMEM attention operations a layer runs beside its forward:
+//! - [`AttnOverlapWeightsProj`] / [`start_weights_proj`]: non-TMEM BF16 warp-MMA
+//!   `indexer.weights_proj` projection replacing non-PDL cuBLASLt `Gemm`, on the forward's stream
+//!   or started beside it.
+//! - [`start_compress`]: non-TMEM KV compression (`NVFP4` entry + `MXFP4` index key) started
+//!   beside `SliceSwizzledScales + indexer.wq_b + RopeHeadsIndex`.
+//! - [`start_select_topk_full_blkmax`], [`start_select_topk_candidates`] and
+//!   [`start_select_candidate_blocks_blkmax`]: non-TMEM 512-thread radix top-k selectors started
+//!   beside the forward's `Attention::wq_b` and `lamport_all_gather_i32`.
+//!
+//! A started operation (`evoserve::compute::start`) runs on the forward's branch stream after
+//! everything the forward issued so far; the returned [`Started`] holds the tensors it reads and
+//! writes until the caller waits for it (`Started::wait`) before reading its output.
 
-use evoserve::compute::{self, Arg, Grid, Source};
-use evoserve::kernel::{Kernel, Op, listed};
+use evoserve::compute::{self, Arg, Grid, Source, Started};
+use evoserve::kernel::Kernel;
 use evoserve::tensor::Tensor;
 use evoserve::{Result, register};
 
 use super::kv::{Place, SourceRows, page_stride};
 use super::rope::Rotation;
 
-/// Launch `attn_overlap_sm100` op on the auxiliary stream (`slot.aux`).
-pub const ATTN_OVL_ON_AUX: usize = 1 << 0;
-/// Record `main_stream` fork event and make `slot.aux` wait before launching.
-pub const ATTN_OVL_FORK: usize = 1 << 1;
-/// Record `slot.join` event on `slot.aux` after launching.
-pub const ATTN_OVL_MARK_JOIN: usize = 1 << 2;
-
-/// Self-authored Blackwell `sm_100a` native non-TMEM attention overlap library (single `.so` so
-/// every fork, aux launch, and join shares one isolated `evoserve_overlap::registry()`).
+/// Self-authored Blackwell `sm_100a` native non-TMEM attention overlap library.
 const ATTN_OVERLAP_SM100: Source = Source::Cuda {
     files: &[
         evoserve::kernel_file!("attn_overlap_sm100_build.py", "attn_overlap_sm100_build.py"),
         evoserve::kernel_file!("attn_overlap_sm100.cu", "attn_overlap_sm100.cu"),
-        evoserve::kernel_file!("overlap_streams.cuh", "overlap_streams.cuh"),
+        evoserve::kernel_file!("overlap_launch.cuh", "overlap_launch.cuh"),
     ],
     module: "attn_overlap_sm100_build",
 };
 
-fn launch_attn_overlap(args: &mut [Arg<'_>; 27]) -> Result<()> {
+/// The module's call (`evoserve_attn_overlap_call`): 11 read pointers, 1 written pointer, 9
+/// integers, 4 floats and the op.
+type Call<'a> = [Arg<'a>; 26];
+
+/// Launches one op of the module on the forward's stream.
+fn launch_attn_overlap(args: &mut Call<'_>) -> Result<()> {
     let module = compute::module(ATTN_OVERLAP_SM100, &[])?;
     compute::launch(&module, Grid::linear(1), args)
 }
 
+/// Starts one op of the module beside the forward.
+fn start_attn_overlap(args: Call<'_>) -> Result<Started<'_>> {
+    let module = compute::module(ATTN_OVERLAP_SM100, &[])?;
+    compute::start(&module, Grid::linear(1), args.into())
+}
+
 operator! {
-    /// Non-TMEM BF16 warp-MMA `out = bf16(x @ weight^T)` (`indexer.weights_proj`), launchable on
-    /// `main_stream` (`flags == 0`) or overlapped on `attn_aux` via `ATTN_OVL_*` flags.
+    /// Non-TMEM BF16 warp-MMA `out = bf16(x @ weight^T)` (`indexer.weights_proj`) on the
+    /// forward's stream; [`start_weights_proj`] starts it beside the forward instead.
     AttnOverlapWeightsProj, AttnOverlapWeightsProjArgs = "attn_overlap_weights_proj" {
         x: read,
         weight: read,
         out: write,
-        flags: integer,
     }
+}
+
+/// The `indexer.weights_proj` call of `x` `[rows, depth]` and `weight` `[cols, depth]` into `out`.
+fn weights_proj_call<'a>(x: &'a Tensor, weight: &'a Tensor, out: &'a mut Tensor) -> Call<'a> {
+    let (rows, depth) = (x.len(), x.width());
+    let cols = weight.len();
+    [
+        Arg::Read(x),
+        Arg::Read(weight),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::Write(out),
+        Arg::from(rows),
+        Arg::from(cols),
+        Arg::from(depth),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0.0f32),
+        Arg::from(0.0f32),
+        Arg::from(0.0f32),
+        Arg::from(0.0f32),
+        Arg::from(0i64),
+    ]
 }
 
 struct AttnOverlapWeightsProjKernel;
 
 impl Kernel<AttnOverlapWeightsProj> for AttnOverlapWeightsProjKernel {
     fn launch(&self, a: AttnOverlapWeightsProjArgs<'_>) -> Result<()> {
-        let (rows, depth) = (a.x.len(), a.x.width());
-        let cols = a.weight.len();
-        if rows == 0 || cols == 0 {
+        if a.x.is_empty() || a.weight.is_empty() {
             return Ok(());
         }
-        let mut args: [Arg<'_>; 27] = [
-            Arg::Read(a.x),
-            Arg::Read(a.weight),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::Write(&mut *a.out),
-            Arg::from(rows),
-            Arg::from(cols),
-            Arg::from(depth),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0.0f32),
-            Arg::from(0.0f32),
-            Arg::from(0.0f32),
-            Arg::from(0.0f32),
-            Arg::from(0i64),
-            Arg::from(a.flags),
-        ];
-        launch_attn_overlap(&mut args)
+        launch_attn_overlap(&mut weights_proj_call(a.x, a.weight, a.out))
     }
 }
 
-/// The arguments of [`AttnOverlapCompress`].
+/// Starts [`AttnOverlapWeightsProj`] beside the forward: `out` is readable after the returned
+/// launch is waited for. `None` for no rows.
+pub fn start_weights_proj<'a>(
+    x: &'a Tensor,
+    weight: &'a Tensor,
+    out: &'a mut Tensor,
+) -> Result<Option<Started<'a>>> {
+    if x.is_empty() || weight.is_empty() {
+        return Ok(None);
+    }
+    start_attn_overlap(weights_proj_call(x, weight, out)).map(Some)
+}
+
+/// The arguments of [`start_compress`].
 pub struct AttnOverlapCompressArgs<'a> {
     pub projections: &'a Tensor,
     pub norm: &'a Tensor,
@@ -106,372 +127,218 @@ pub struct AttnOverlapCompressArgs<'a> {
     pub place: Place<'a>,
     pub source: SourceRows,
     pub eps: f32,
-    pub flags: usize,
 }
 
-/// Non-TMEM KV compression (`compress_aux_sm100`) overlapped on `attn_aux`.
-pub struct AttnOverlapCompress;
-
-impl Op for AttnOverlapCompress {
-    const NAME: &'static str = "attn_overlap_compress";
-    type Args<'a> = AttnOverlapCompressArgs<'a>;
-
-    fn arguments<'a>(a: &'a mut AttnOverlapCompressArgs<'_>) -> Vec<Arg<'a>> {
-        let mut arguments = vec![
-            Arg::Read(a.projections),
-            Arg::Read(a.norm),
-            Arg::Read(a.wk),
-            Arg::Read(a.k_norm),
-            Arg::Read(a.pool_kv_plane),
-            Arg::Read(a.pool_sc_plane),
-        ];
-        arguments.extend(a.rotation.arguments());
-        arguments.extend(a.place.arguments());
-        arguments.extend(a.source.arguments());
-        arguments.extend([
-            Arg::from(a.eps),
-            Arg::from(a.flags),
-            Arg::Write(a.src_plane),
-        ]);
-        arguments
+/// Starts the non-TMEM KV compression (`compress_aux_sm100`) beside the forward: the entries and
+/// index keys it writes into `src_plane` are readable after the returned launch is waited for.
+/// `None` for no tokens.
+pub fn start_compress(a: AttnOverlapCompressArgs<'_>) -> Result<Option<Started<'_>>> {
+    let tokens = a.projections.len();
+    if tokens == 0 {
+        return Ok(None);
     }
-
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<AttnOverlapCompressArgs<'a>> {
-        let [
-            projections,
-            norm,
-            wk,
-            k_norm,
-            pool_kv_plane,
-            pool_sc_plane,
-            freq,
-            has_yarn,
-            factor,
-            low,
-            high,
-            tables,
-            slots,
-            positions,
-            offsets,
-            ratio,
-            src_plane_id,
-            entry_off,
-            key_off,
-            pool_kv_id,
-            pool_sc_id,
-            capacity,
-            eps,
-            flags,
-            src_plane,
-        ] = listed(Self::NAME, arguments)?;
-        Ok(AttnOverlapCompressArgs {
-            projections: projections.read()?,
-            norm: norm.read()?,
-            wk: wk.read()?,
-            k_norm: k_norm.read()?,
-            rotation: Rotation::from_arguments([freq, has_yarn, factor, low, high])?,
-            src_plane: src_plane.write()?,
-            pool_kv_plane: pool_kv_plane.read()?,
-            pool_sc_plane: pool_sc_plane.read()?,
-            place: Place::from_arguments([tables, slots, positions, offsets])?,
-            source: SourceRows::from_arguments([
-                ratio,
-                src_plane_id,
-                entry_off,
-                key_off,
-                pool_kv_id,
-                pool_sc_id,
-                capacity,
-            ])?,
-            eps: eps.float()?,
-            flags: flags.integer()?,
-        })
-    }
+    let requests = a.place.offsets.len() - 1;
+    let width = a.src_plane.width();
+    let pitch = a.place.tables.width();
+    let page_size = a.src_plane.shape()[1];
+    let page_stride = page_stride(a.src_plane)?;
+    let (factor, low, high) = a.rotation.yarn.unwrap_or((1.0, 0.0, 1.0));
+    let mode = usize::from(a.source.ratio == 2) | (usize::from(a.rotation.yarn.is_some()) << 1);
+    let args: Call<'_> = [
+        Arg::Read(a.projections),
+        Arg::Read(a.norm),
+        Arg::Read(a.wk),
+        Arg::Read(a.k_norm),
+        Arg::Read(a.rotation.freq),
+        Arg::Read(a.pool_kv_plane),
+        Arg::Read(a.pool_sc_plane),
+        Arg::Read(a.place.tables),
+        Arg::Read(a.place.slots),
+        Arg::Read(a.place.positions),
+        Arg::Read(a.place.offsets),
+        Arg::Write(a.src_plane),
+        Arg::from(requests),
+        Arg::from(tokens),
+        Arg::from(width),
+        Arg::from(pitch),
+        Arg::from(page_size),
+        Arg::from(a.source.entry_off),
+        Arg::from(a.source.key_off),
+        Arg::from(mode),
+        Arg::from(page_stride),
+        Arg::from(a.eps),
+        Arg::from(factor),
+        Arg::from(low),
+        Arg::from(high),
+        Arg::from(1i64),
+    ];
+    start_attn_overlap(args).map(Some)
 }
 
-struct AttnOverlapCompressKernel;
-
-impl Kernel<AttnOverlapCompress> for AttnOverlapCompressKernel {
-    fn launch(&self, a: AttnOverlapCompressArgs<'_>) -> Result<()> {
-        let tokens = a.projections.len();
-        if tokens == 0 {
-            return Ok(());
-        }
-        let requests = a.place.offsets.len() - 1;
-        let width = a.src_plane.width();
-        let pitch = a.place.tables.width();
-        let page_size = a.src_plane.shape()[1];
-        let page_stride = page_stride(a.src_plane)?;
-        let (factor, low, high) = a.rotation.yarn.unwrap_or((1.0, 0.0, 1.0));
-        let mode = usize::from(a.source.ratio == 2) | (usize::from(a.rotation.yarn.is_some()) << 1);
-        let mut args: [Arg<'_>; 27] = [
-            Arg::Read(a.projections),
-            Arg::Read(a.norm),
-            Arg::Read(a.wk),
-            Arg::Read(a.k_norm),
-            Arg::Read(a.rotation.freq),
-            Arg::Read(a.pool_kv_plane),
-            Arg::Read(a.pool_sc_plane),
-            Arg::Read(a.place.tables),
-            Arg::Read(a.place.slots),
-            Arg::Read(a.place.positions),
-            Arg::Read(a.place.offsets),
-            Arg::Write(&mut *a.src_plane),
-            Arg::from(requests),
-            Arg::from(tokens),
-            Arg::from(width),
-            Arg::from(pitch),
-            Arg::from(page_size),
-            Arg::from(a.source.entry_off),
-            Arg::from(a.source.key_off),
-            Arg::from(mode),
-            Arg::from(page_stride),
-            Arg::from(a.eps),
-            Arg::from(factor),
-            Arg::from(low),
-            Arg::from(high),
-            Arg::from(1i64),
-            Arg::from(a.flags),
-        ];
-        launch_attn_overlap(&mut args)
-    }
+/// The arguments of [`start_select_topk_full_blkmax`].
+pub struct AttnOverlapSelectTopkFullBlkmaxArgs<'a> {
+    pub scores: &'a Tensor,
+    pub blk_max: &'a Tensor,
+    pub slots: &'a Tensor,
+    pub positions: &'a Tensor,
+    pub out: &'a mut Tensor,
+    pub q_count: usize,
+    pub q_offset: usize,
+    pub out_offset: usize,
+    pub capacity: usize,
+    pub max_blocks: usize,
+    pub ratio: usize,
+    pub topk: usize,
 }
 
-operator! {
-    /// Non-TMEM block-max full top-k selector overlapped on `attn_aux`.
-    AttnOverlapSelectTopkFullBlkmax, AttnOverlapSelectTopkFullBlkmaxArgs = "attn_overlap_select_topk_full_blkmax" {
-        scores: read,
-        blk_max: read,
-        slots: read,
-        positions: read,
-        out: write,
-        q_count: integer,
-        q_offset: integer,
-        out_offset: integer,
-        capacity: integer,
-        max_blocks: integer,
-        ratio: integer,
-        topk: integer,
-        flags: integer,
+/// Starts the non-TMEM block-max full top-k selector beside the forward. `None` for no queries.
+pub fn start_select_topk_full_blkmax(
+    a: AttnOverlapSelectTopkFullBlkmaxArgs<'_>,
+) -> Result<Option<Started<'_>>> {
+    if a.q_count == 0 {
+        return Ok(None);
     }
+    let args: Call<'_> = [
+        Arg::Read(a.scores),
+        Arg::Read(a.blk_max),
+        Arg::Read(a.slots),
+        Arg::Read(a.positions),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::Write(a.out),
+        Arg::from(a.q_count),
+        Arg::from(a.q_offset),
+        Arg::from(a.out_offset),
+        Arg::from(a.capacity),
+        Arg::from(a.max_blocks),
+        Arg::from(a.ratio),
+        Arg::from(a.topk),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0.0f32),
+        Arg::from(0.0f32),
+        Arg::from(0.0f32),
+        Arg::from(0.0f32),
+        Arg::from(2i64),
+    ];
+    start_attn_overlap(args).map(Some)
 }
 
-struct AttnOverlapSelectTopkFullBlkmaxKernel;
-
-impl Kernel<AttnOverlapSelectTopkFullBlkmax> for AttnOverlapSelectTopkFullBlkmaxKernel {
-    fn launch(&self, a: AttnOverlapSelectTopkFullBlkmaxArgs<'_>) -> Result<()> {
-        if a.q_count == 0 {
-            return Ok(());
-        }
-        let mut args: [Arg<'_>; 27] = [
-            Arg::Read(a.scores),
-            Arg::Read(a.blk_max),
-            Arg::Read(a.slots),
-            Arg::Read(a.positions),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::Write(&mut *a.out),
-            Arg::from(a.q_count),
-            Arg::from(a.q_offset),
-            Arg::from(a.out_offset),
-            Arg::from(a.capacity),
-            Arg::from(a.max_blocks),
-            Arg::from(a.ratio),
-            Arg::from(a.topk),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0.0f32),
-            Arg::from(0.0f32),
-            Arg::from(0.0f32),
-            Arg::from(0.0f32),
-            Arg::from(2i64),
-            Arg::from(a.flags),
-        ];
-        launch_attn_overlap(&mut args)
-    }
+/// The arguments of [`start_select_topk_candidates`].
+pub struct AttnOverlapSelectTopkCandidatesArgs<'a> {
+    pub scores: &'a Tensor,
+    pub candidates: &'a Tensor,
+    pub slots: &'a Tensor,
+    pub positions: &'a Tensor,
+    pub out: &'a mut Tensor,
+    pub q_count: usize,
+    pub q_offset: usize,
+    pub capacity: usize,
+    pub ratio: usize,
+    pub topk: usize,
+    pub cblock: usize,
+    pub topk_blocks: usize,
 }
 
-operator! {
-    /// Non-TMEM candidate top-k selector (`REG512`) overlapped on `attn_aux`.
-    AttnOverlapSelectTopkCandidates, AttnOverlapSelectTopkCandidatesArgs = "attn_overlap_select_topk_candidates" {
-        scores: read,
-        candidates: read,
-        slots: read,
-        positions: read,
-        out: write,
-        q_count: integer,
-        q_offset: integer,
-        capacity: integer,
-        ratio: integer,
-        topk: integer,
-        cblock: integer,
-        topk_blocks: integer,
-        flags: integer,
+/// Starts the non-TMEM candidate top-k selector (`REG512`) beside the forward. `None` for no
+/// queries.
+pub fn start_select_topk_candidates(
+    a: AttnOverlapSelectTopkCandidatesArgs<'_>,
+) -> Result<Option<Started<'_>>> {
+    if a.q_count == 0 {
+        return Ok(None);
     }
+    let args: Call<'_> = [
+        Arg::Read(a.scores),
+        Arg::Read(a.candidates),
+        Arg::Read(a.slots),
+        Arg::Read(a.positions),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::Write(a.out),
+        Arg::from(a.q_count),
+        Arg::from(a.q_offset),
+        Arg::from(a.capacity),
+        Arg::from(a.ratio),
+        Arg::from(a.topk),
+        Arg::from(a.cblock),
+        Arg::from(a.topk_blocks),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0.0f32),
+        Arg::from(0.0f32),
+        Arg::from(0.0f32),
+        Arg::from(0.0f32),
+        Arg::from(3i64),
+    ];
+    start_attn_overlap(args).map(Some)
 }
 
-struct AttnOverlapSelectTopkCandidatesKernel;
-
-impl Kernel<AttnOverlapSelectTopkCandidates> for AttnOverlapSelectTopkCandidatesKernel {
-    fn launch(&self, a: AttnOverlapSelectTopkCandidatesArgs<'_>) -> Result<()> {
-        if a.q_count == 0 {
-            return Ok(());
-        }
-        let mut args: [Arg<'_>; 27] = [
-            Arg::Read(a.scores),
-            Arg::Read(a.candidates),
-            Arg::Read(a.slots),
-            Arg::Read(a.positions),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::Write(&mut *a.out),
-            Arg::from(a.q_count),
-            Arg::from(a.q_offset),
-            Arg::from(a.capacity),
-            Arg::from(a.ratio),
-            Arg::from(a.topk),
-            Arg::from(a.cblock),
-            Arg::from(a.topk_blocks),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0.0f32),
-            Arg::from(0.0f32),
-            Arg::from(0.0f32),
-            Arg::from(0.0f32),
-            Arg::from(3i64),
-            Arg::from(a.flags),
-        ];
-        launch_attn_overlap(&mut args)
-    }
+/// The arguments of [`start_select_candidate_blocks_blkmax`].
+pub struct AttnOverlapSelectCandidateBlocksBlkmaxArgs<'a> {
+    pub blk_max: &'a Tensor,
+    pub slots: &'a Tensor,
+    pub positions: &'a Tensor,
+    pub out: &'a mut Tensor,
+    pub q_count: usize,
+    pub q_offset: usize,
+    pub out_offset: usize,
+    pub capacity: usize,
+    pub max_blocks: usize,
+    pub ratio: usize,
+    pub cblock: usize,
+    pub topk_blocks: usize,
 }
 
-operator! {
-    /// Non-TMEM layer-20 candidate block selector overlapped on `attn_aux`.
-    AttnOverlapSelectCandidateBlocksBlkmax, AttnOverlapSelectCandidateBlocksBlkmaxArgs = "attn_overlap_select_candidate_blocks_blkmax" {
-        blk_max: read,
-        slots: read,
-        positions: read,
-        out: write,
-        q_count: integer,
-        q_offset: integer,
-        out_offset: integer,
-        capacity: integer,
-        max_blocks: integer,
-        ratio: integer,
-        cblock: integer,
-        topk_blocks: integer,
-        flags: integer,
+/// Starts the non-TMEM layer-20 candidate block selector beside the forward. `None` for no
+/// queries.
+pub fn start_select_candidate_blocks_blkmax(
+    a: AttnOverlapSelectCandidateBlocksBlkmaxArgs<'_>,
+) -> Result<Option<Started<'_>>> {
+    if a.q_count == 0 {
+        return Ok(None);
     }
-}
-
-struct AttnOverlapSelectCandidateBlocksBlkmaxKernel;
-
-impl Kernel<AttnOverlapSelectCandidateBlocksBlkmax>
-    for AttnOverlapSelectCandidateBlocksBlkmaxKernel
-{
-    fn launch(&self, a: AttnOverlapSelectCandidateBlocksBlkmaxArgs<'_>) -> Result<()> {
-        if a.q_count == 0 {
-            return Ok(());
-        }
-        let mut args: [Arg<'_>; 27] = [
-            Arg::Read(a.blk_max),
-            Arg::Read(a.slots),
-            Arg::Read(a.positions),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::Write(&mut *a.out),
-            Arg::from(a.q_count),
-            Arg::from(a.q_offset),
-            Arg::from(a.out_offset),
-            Arg::from(a.capacity),
-            Arg::from(a.max_blocks),
-            Arg::from(a.ratio),
-            Arg::from(a.cblock),
-            Arg::from(a.topk_blocks),
-            Arg::from(0i64),
-            Arg::from(0.0f32),
-            Arg::from(0.0f32),
-            Arg::from(0.0f32),
-            Arg::from(0.0f32),
-            Arg::from(4i64),
-            Arg::from(a.flags),
-        ];
-        launch_attn_overlap(&mut args)
-    }
-}
-
-operator! {
-    /// Joins `main_stream` after pending `attn_aux` work while keeping aux-read (`keep_r0`,
-    /// `keep_r1`) and aux-written (`keep_w0`) temporary buffers live in the IR graph so the
-    /// temporary allocator cannot alias them while `attn_aux` is active.
-    AttnOverlapJoin, AttnOverlapJoinArgs = "attn_overlap_join" {
-        keep_r0: read,
-        keep_r1: read,
-        keep_w0: write,
-    }
-}
-
-struct AttnOverlapJoinKernel;
-
-impl Kernel<AttnOverlapJoin> for AttnOverlapJoinKernel {
-    fn launch(&self, a: AttnOverlapJoinArgs<'_>) -> Result<()> {
-        let mut args: [Arg<'_>; 27] = [
-            Arg::Read(a.keep_r0),
-            Arg::Read(a.keep_r1),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::Write(&mut *a.keep_w0),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0i64),
-            Arg::from(0.0f32),
-            Arg::from(0.0f32),
-            Arg::from(0.0f32),
-            Arg::from(0.0f32),
-            Arg::from(5i64),
-            Arg::from(0i64),
-        ];
-        launch_attn_overlap(&mut args)
-    }
+    let args: Call<'_> = [
+        Arg::Read(a.blk_max),
+        Arg::Read(a.slots),
+        Arg::Read(a.positions),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::from(0i64),
+        Arg::Write(a.out),
+        Arg::from(a.q_count),
+        Arg::from(a.q_offset),
+        Arg::from(a.out_offset),
+        Arg::from(a.capacity),
+        Arg::from(a.max_blocks),
+        Arg::from(a.ratio),
+        Arg::from(a.cblock),
+        Arg::from(a.topk_blocks),
+        Arg::from(0i64),
+        Arg::from(0.0f32),
+        Arg::from(0.0f32),
+        Arg::from(0.0f32),
+        Arg::from(0.0f32),
+        Arg::from(4i64),
+    ];
+    start_attn_overlap(args).map(Some)
 }
 
 pub(super) fn register() {
     register::kernel::<AttnOverlapWeightsProj>("", AttnOverlapWeightsProjKernel);
-    register::kernel::<AttnOverlapCompress>("", AttnOverlapCompressKernel);
-    register::kernel::<AttnOverlapSelectTopkFullBlkmax>("", AttnOverlapSelectTopkFullBlkmaxKernel);
-    register::kernel::<AttnOverlapSelectTopkCandidates>("", AttnOverlapSelectTopkCandidatesKernel);
-    register::kernel::<AttnOverlapSelectCandidateBlocksBlkmax>(
-        "",
-        AttnOverlapSelectCandidateBlocksBlkmaxKernel,
-    );
-    register::kernel::<AttnOverlapJoin>("", AttnOverlapJoinKernel);
 }

@@ -46,7 +46,6 @@ def compile(request):
             "f2": "fp32",
             "f3": "fp32",
             "op": "i64",
-            "flags": "i64",
         },
         "error_bytes": 512,
     }

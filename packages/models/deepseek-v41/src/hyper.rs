@@ -13,6 +13,7 @@
 //! Shares [`HyperStreams`] and [`SinkhornConfig`] with [`layers::nn`] while dispatching
 //! DeepSeek-V4.1's custom Blackwell `sm_100a` fused Sinkhorn/RMSNorm/MXFP8 kernels.
 
+use evoserve::compute::Started;
 use layers::nn::{HyperStreams, RmsNorm, SinkhornConfig};
 use layers::ops::{AllReduce, AllReduceArgs};
 use layers::prelude::*;
@@ -23,9 +24,9 @@ use crate::kernels::{
     AllReduceHcPostReduceNormQuantArgs, DsparkReduceArgmax, DsparkReduceArgmaxArgs, HcExpand,
     HcExpandArgs, HcPost, HcPostArgs, HcPostReduceNormQuant, HcPostReduceNormQuantArgs, HcReduce,
     HcReduceArgs, HcReduceNormQuant, HcReduceNormQuantArgs, HcSpread, HcSpreadArgs,
-    HcSpreadOverlap, HcSpreadOverlapArgs, LamportAllGatherI32, LamportAllGatherI32Args,
+    HcSpreadOverlapArgs, LamportAllGatherI32, LamportAllGatherI32Args,
     LamportAllReduce, LamportAllReduceArgs, LamportReduceArgmax, LamportReduceArgmaxArgs,
-    lamport_hc_fits, narrow_spread_split, spread_is_overlapped,
+    lamport_hc_fits, narrow_spread_split, spread_is_overlapped, start_hc_spread,
 };
 use crate::linear::quantize;
 
@@ -95,9 +96,9 @@ impl Streams {
 
     /// The weights `connection` computes from the streams `h` `[tokens, hc, hidden]`.
     ///
-    /// On Blackwell, a decode's few rows fork the mix and Sinkhorn kernels onto an auxiliary
-    /// stream ([`Streams::join_spread`] orders the main stream after them); every other shape
-    /// computes them in place.
+    /// On Blackwell, a decode's few rows compute the mix and Sinkhorn kernels beside the forward:
+    /// the spread returned holds their buffers, and [`Streams::start_spread`] starts them. Every
+    /// other shape computes them in place.
     pub fn spread(&self, connection: &Connection, h: &Tensor) -> Result<Spread> {
         let mut weights = Tensor::temporary(&[h.len(), connection.weight.len()], DType::F32);
         let width = connection.weight.width();
@@ -105,19 +106,7 @@ impl Streams {
         if spread_is_overlapped(h.len(), width, mixes, h, &connection.weight)? {
             let padded = mixes.next_power_of_two().max(16) + 1;
             let (runs, _) = narrow_spread_split(h.len(), width)?;
-            let mut partial = Tensor::temporary(&[runs, h.len(), padded], DType::F32);
-            call::<HcSpreadOverlap>(HcSpreadOverlapArgs {
-                x: h,
-                weight: &connection.weight,
-                scale: &connection.scale,
-                base: &connection.base,
-                iterations: self.config.iterations,
-                norm_eps: self.config.norm_eps,
-                eps: self.config.eps,
-                phase: 0,
-                partial: &mut partial,
-                out: &mut weights,
-            })?;
+            let partial = Tensor::temporary(&[runs, h.len(), padded], DType::F32);
             return Ok(Spread {
                 weights,
                 partial: Some(partial),
@@ -140,18 +129,20 @@ impl Streams {
         })
     }
 
-    /// Orders the main stream after `spread`'s auxiliary-stream kernels, so `spread`'s weights
-    /// may be read from here on.
-    pub fn join_spread(
+    /// Starts the kernels of a `spread` of `connection` over `h` that computes beside the forward
+    /// ([`Streams::spread`]): the returned launch is waited for (`Started::wait`) before the
+    /// spread's weights are read, and holds `h`, the connection's weights and the spread's
+    /// buffers until then. `None` for a spread computed in place.
+    pub fn start_spread<'a>(
         &self,
-        connection: &Connection,
-        h: &Tensor,
-        spread: &mut Spread,
-    ) -> Result<()> {
+        connection: &'a Connection,
+        h: &'a Tensor,
+        spread: &'a mut Spread,
+    ) -> Result<Option<Started<'a>>> {
         let Some(partial) = spread.partial.as_mut() else {
-            return Ok(());
+            return Ok(None);
         };
-        call::<HcSpreadOverlap>(HcSpreadOverlapArgs {
+        start_hc_spread(HcSpreadOverlapArgs {
             x: h,
             weight: &connection.weight,
             scale: &connection.scale,
@@ -159,10 +150,10 @@ impl Streams {
             iterations: self.config.iterations,
             norm_eps: self.config.norm_eps,
             eps: self.config.eps,
-            phase: 1,
             partial,
             out: &mut spread.weights,
         })
+        .map(Some)
     }
 
     /// A sublayer's input from the streams `h` `[tokens, hc, hidden]`, weighted by `pre`'s

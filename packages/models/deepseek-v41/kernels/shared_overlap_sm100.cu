@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Blackwell sm_100a auxiliary-stream MXFP8 Shared Expert (`SharedUpSwigluQuant` +
+// Blackwell sm_100a MXFP8 Shared Expert started beside the forward (`SharedUpSwigluQuant` +
 // `SharedDown -> FP32 shared_out` for `tokens <= 128`, and `SharedDown`-only `20`-CTA `tcgen05`
 // overlap during `ExpertUp` for `129 <= tokens <= 256`), followed by a zero-SMEM Blackwell PDL
 // `Combine` or direct `ExpertDownAccum` accumulation into `shared_out`.
@@ -16,10 +16,11 @@
 //   (`75,904 B`, `128` TMEM cols) and `SharedOverlap` (`59,392 B`, `128` TMEM cols) -> max TMEM
 //   ever requested on any SM is `3 * 128 = 384 <= 512` cols, mathematically guaranteeing ZERO
 //   concurrent-TMEM deadlock.
-// - Dedicated per-(device, main_stream) auxiliary stream isolated inside this `.so` module
-//   (never collides with `hc_spread_overlap` or `router_overlap`).
-// - `SharedOverlapFork(phase=1)` joins BEFORE `ExpertDown` / `ExpertDownAccum`, preserving an
-//   unbroken trailing Blackwell PDL chain into `AllReduce` / `Lamport`.
+// - Phases 0 and 3 launch on the stream they are given. The model starts them beside the
+//   forward (`evoserve::compute::start`): the base issues them on the forward's branch stream,
+//   after everything the forward issued so far, and the forward waits for them
+//   (`Started::wait`) BEFORE `ExpertDown` / `ExpertDownAccum`, preserving an unbroken trailing
+//   Blackwell PDL chain into `AllReduce` / `Lamport`. The module keeps no stream or event.
 // - Exact numerics matching `moe_sm100.cu` (`shared_up_swiglu_quant_sm100` &
 //   `shared_down_combine_sm100`): exact per-32 UE8M0 block scaling, BF16-rounded bounded
 //   SwiGLU + per-32 E4M3 quant, unrounded FP32 `shared_out`, and single-rounding FP32->BF16
@@ -36,7 +37,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
-#include <unordered_map>
 
 // Call ABI matching `shared_overlap_build.py` `metadata.json`.
 typedef struct evoserve_shared_overlap_call {
@@ -55,7 +55,7 @@ typedef struct evoserve_shared_overlap_call {
   int64_t hidden;           // i64
   int64_t inter;            // i64
   int64_t top;              // i64
-  int64_t phase;            // i64 (0 = fork Up+Down, 1 = join, 2 = PDL combine, 3 = fork Down-only)
+  int64_t phase;            // i64 (0 = started Up+Down, 2 = PDL combine, 3 = started Down-only)
   float limit;              // fp32
   char error[512];
 } evoserve_shared_overlap_call;
@@ -70,7 +70,7 @@ static_assert(sizeof(evoserve_shared_overlap_call) == 648,
 namespace {
 
 // ============================================================================
-// Blackwell PDL helpers & isolated per-main-stream auxiliary stream registry
+// Blackwell PDL helpers
 // ============================================================================
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -81,86 +81,14 @@ namespace {
 #define SHARED_PDL_RELEASE()
 #endif
 
-struct SharedSlot {
-  cudaStream_t aux = nullptr;
-  cudaEvent_t fork = nullptr;
-  cudaEvent_t join = nullptr;
+// The multiprocessors of `device`, which bound the few-SM `tcgen05` grids.
+int device_sms(int device) {
   int sms = 0;
-};
-
-struct StreamKey {
-  int device;
-  uintptr_t stream;
-  bool operator==(const StreamKey& other) const {
-    return device == other.device && stream == other.stream;
+  if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+      sms <= 0) {
+    sms = 1;
   }
-};
-
-struct StreamKeyHash {
-  size_t operator()(const StreamKey& key) const {
-    return std::hash<int>()(key.device) ^ (std::hash<uintptr_t>()(key.stream) << 1);
-  }
-};
-
-class SharedStreamRegistry {
- public:
-  bool get_or_create(int device, cudaStream_t main_stream, SharedSlot* out) {
-    const StreamKey key{device, reinterpret_cast<uintptr_t>(main_stream)};
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      auto it = slots_.find(key);
-      if (it != slots_.end()) {
-        *out = it->second;
-        return true;
-      }
-    }
-
-    SharedSlot slot{};
-    if (cudaStreamCreateWithFlags(&slot.aux, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaEventCreateWithFlags(&slot.fork, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&slot.join, cudaEventDisableTiming) != cudaSuccess) {
-      if (slot.join) cudaEventDestroy(slot.join);
-      if (slot.fork) cudaEventDestroy(slot.fork);
-      if (slot.aux) cudaStreamDestroy(slot.aux);
-      return false;
-    }
-    int sms = 0;
-    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
-        sms <= 0) {
-      sms = 1;
-    }
-    slot.sms = sms;
-
-    std::lock_guard<std::mutex> lock(mu_);
-    auto [it, inserted] = slots_.emplace(key, slot);
-    if (!inserted) {
-      cudaEventDestroy(slot.join);
-      cudaEventDestroy(slot.fork);
-      cudaStreamDestroy(slot.aux);
-    }
-    *out = it->second;
-    return true;
-  }
-
-  bool find(int device, cudaStream_t main_stream, SharedSlot* out) {
-    const StreamKey key{device, reinterpret_cast<uintptr_t>(main_stream)};
-    std::lock_guard<std::mutex> lock(mu_);
-    auto it = slots_.find(key);
-    if (it == slots_.end()) {
-      return false;
-    }
-    *out = it->second;
-    return true;
-  }
-
- private:
-  std::mutex mu_;
-  std::unordered_map<StreamKey, SharedSlot, StreamKeyHash> slots_;
-};
-
-SharedStreamRegistry& shared_registry() {
-  static SharedStreamRegistry instance;
-  return instance;
+  return sms;
 }
 
 int32_t fail(char* error, size_t bytes, const char* message) {
@@ -358,7 +286,7 @@ __device__ __forceinline__ float bounded_swiglu_bf16(float gv, float uv, float l
 // ============================================================================
 // One CTA owns `kBM` tokens x `32` intermediate channels (`32` gate + `32` up rows = one exact
 // per-32 MXFP8 quantization block). Eliminates intermediate split-K partial buffers and the
-// separate reduce kernel while staying 100% TMEM-free on the auxiliary stream.
+// separate reduce kernel while staying 100% TMEM-free beside the forward.
 // Requires `hidden % 128 == 0`, `inter % 32 == 0`, 16-byte aligned `x_codes` and `up_weight`.
 
 template <int kBM>
@@ -1856,7 +1784,7 @@ extern "C" __global__ void __launch_bounds__(224, 3) shared_down_f32_tcgen05_m64
 #endif
 }
 
-// Configure all SMEM-using auxiliary kernels to the `228 KiB` MaxShared carveout (and dynamic SMEM
+// Configure all SMEM-using started kernels to the `228 KiB` MaxShared carveout (and dynamic SMEM
 // limit `kTcgen05SmemBytes` for the `tcgen05` kernels) once per device.
 // Without this, static-SMEM (`<= 32 KiB`) kernels default to a `32 KiB` SMEM / `196 KiB` L1
 // carveout that hardware cannot co-schedule with `75..89 KiB` `ExpertUp` or `82 KiB` `Router`
@@ -2042,7 +1970,9 @@ extern "C" int32_t evoserve_launch(evoserve_shared_overlap_call* call, void* raw
                 "shared_overlap_sm100 hidden or top outside supported bounds");
   }
 
-  cudaStream_t main_stream = static_cast<cudaStream_t>(raw_stream);
+  // The forward's stream for the combine (phase 2), the forward's branch stream for a started
+  // phase 0 or 3.
+  cudaStream_t stream = static_cast<cudaStream_t>(raw_stream);
   int device = 0;
   if (cudaGetDevice(&device) != cudaSuccess) {
     return fail(call->error, sizeof(call->error), "shared_overlap_sm100 cannot read CUDA device");
@@ -2068,40 +1998,13 @@ extern "C" int32_t evoserve_launch(evoserve_shared_overlap_call* call, void* raw
       return fail(call->error, sizeof(call->error),
                   "shared_overlap_sm100 phase=0 inter or pointer alignment invalid");
     }
-    SharedSlot slot{};
-    if (!shared_registry().get_or_create(device, main_stream, &slot)) {
-      return fail(call->error, sizeof(call->error),
-                  "shared_overlap_sm100 cannot create its auxiliary stream");
-    }
-    if (cudaEventRecord(slot.fork, main_stream) != cudaSuccess ||
-        cudaStreamWaitEvent(slot.aux, slot.fork, 0) != cudaSuccess) {
-      return fail(call->error, sizeof(call->error),
-                  "shared_overlap_sm100 failed to fork its auxiliary stream");
-    }
     const cudaError_t carve_err = ensure_max_shared_carveout(device);
     if (carve_err != cudaSuccess) {
       return fail(call->error, sizeof(call->error), cudaGetErrorString(carve_err));
     }
-    const cudaError_t status = launch_shared_mlp(call, slot.aux, slot.sms);
+    const cudaError_t status = launch_shared_mlp(call, stream, device_sms(device));
     if (status != cudaSuccess) {
       return fail(call->error, sizeof(call->error), cudaGetErrorString(status));
-    }
-    if (cudaEventRecord(slot.join, slot.aux) != cudaSuccess) {
-      return fail(call->error, sizeof(call->error),
-                  "shared_overlap_sm100 failed to record its join event");
-    }
-    return 0;
-  }
-
-  if (call->phase == 1) {
-    SharedSlot slot{};
-    if (!shared_registry().find(device, main_stream, &slot)) {
-      return fail(call->error, sizeof(call->error),
-                  "shared_overlap_sm100 joins a stream it never forked");
-    }
-    if (cudaStreamWaitEvent(main_stream, slot.join, 0) != cudaSuccess) {
-      return fail(call->error, sizeof(call->error),
-                  "shared_overlap_sm100 failed to join its auxiliary stream");
     }
     return 0;
   }
@@ -2119,7 +2022,7 @@ extern "C" int32_t evoserve_launch(evoserve_shared_overlap_call* call, void* raw
     const dim3 grid(static_cast<unsigned>((n_u4 + 63) / 64), static_cast<unsigned>(tokens), 1);
     auto fn = (call->top == 6) ? shared_combine_t6_bf16_sm100 : shared_combine_t3_bf16_sm100;
     const cudaError_t status = launch_pdl(
-        fn, grid, 64, 0, main_stream,
+        fn, grid, 64, 0, stream,
         static_cast<const __nv_bfloat16*>(call->products),
         static_cast<const float*>(call->shared_out),
         static_cast<__nv_bfloat16*>(call->out),
@@ -2143,30 +2046,16 @@ extern "C" int32_t evoserve_launch(evoserve_shared_overlap_call* call, void* raw
       return fail(call->error, sizeof(call->error),
                   "shared_overlap_sm100 phase=3 inter or pointer alignment invalid");
     }
-    SharedSlot slot{};
-    if (!shared_registry().get_or_create(device, main_stream, &slot)) {
-      return fail(call->error, sizeof(call->error),
-                  "shared_overlap_sm100 cannot create its auxiliary stream");
-    }
-    if (cudaEventRecord(slot.fork, main_stream) != cudaSuccess ||
-        cudaStreamWaitEvent(slot.aux, slot.fork, 0) != cudaSuccess) {
-      return fail(call->error, sizeof(call->error),
-                  "shared_overlap_sm100 failed to fork its auxiliary stream");
-    }
     const cudaError_t carve_err = ensure_max_shared_carveout(device);
     if (carve_err != cudaSuccess) {
       return fail(call->error, sizeof(call->error), cudaGetErrorString(carve_err));
     }
-    const cudaError_t status = launch_shared_down_tcgen05(call, slot.aux, slot.sms);
+    const cudaError_t status = launch_shared_down_tcgen05(call, stream, device_sms(device));
     if (status != cudaSuccess) {
       return fail(call->error, sizeof(call->error), cudaGetErrorString(status));
-    }
-    if (cudaEventRecord(slot.join, slot.aux) != cudaSuccess) {
-      return fail(call->error, sizeof(call->error),
-                  "shared_overlap_sm100 failed to record its join event");
     }
     return 0;
   }
 
-  return fail(call->error, sizeof(call->error), "shared_overlap_sm100 takes phase 0, 1, 2 or 3");
+  return fail(call->error, sizeof(call->error), "shared_overlap_sm100 takes phase 0, 2 or 3");
 }

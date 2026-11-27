@@ -14,19 +14,17 @@
 use std::cell::RefCell;
 
 use evoserve::checkpoint::Selection;
+use evoserve::compute::Started;
 use layers::nn::RmsNorm;
 use layers::ops::{Gemm, GemmArgs, InvFreq, InvFreqArgs};
 use layers::prelude::*;
 
 use crate::config::Config;
 use crate::kernels::{
-    ATTN_OVL_FORK, ATTN_OVL_MARK_JOIN, ATTN_OVL_ON_AUX, AttendInvQuant, AttendInvQuantArgs,
-    AttendRopeInvQuant, AttendRopeInvQuantDedup, AttendRopeInvQuantDedupArgs, AttnOverlapCompress,
-    AttnOverlapCompressArgs, AttnOverlapJoin, AttnOverlapJoinArgs,
-    AttnOverlapSelectCandidateBlocksBlkmax, AttnOverlapSelectCandidateBlocksBlkmaxArgs,
-    AttnOverlapSelectTopkCandidates, AttnOverlapSelectTopkCandidatesArgs,
-    AttnOverlapSelectTopkFullBlkmax, AttnOverlapSelectTopkFullBlkmaxArgs, AttnOverlapWeightsProj,
-    AttnOverlapWeightsProjArgs, Compress, CompressArgs, DedupSelectionG4, DedupSelectionG4Args,
+    AttendInvQuant, AttendInvQuantArgs, AttendRopeInvQuant, AttendRopeInvQuantDedup,
+    AttendRopeInvQuantDedupArgs, AttnOverlapCompressArgs, AttnOverlapSelectCandidateBlocksBlkmaxArgs,
+    AttnOverlapSelectTopkCandidatesArgs, AttnOverlapSelectTopkFullBlkmaxArgs,
+    AttnOverlapWeightsProj, AttnOverlapWeightsProjArgs, Compress, CompressArgs, DedupSelectionG4, DedupSelectionG4Args,
     IndexScoreCandidates, IndexScoreCandidatesArgs, IndexScoreFull, IndexScoreFullArgs,
     IndexScoreFullBlkmax, IndexScoreFullBlkmaxArgs, Place, RopeHeads, RopeHeadsArgs,
     RopeHeadsIndex, RopeHeadsIndexArgs, Rotation, SelectCandidateBlocks,
@@ -34,6 +32,8 @@ use crate::kernels::{
     SelectTopkAndBlocks, SelectTopkAndBlocksArgs, SelectTopkCandidates, SelectTopkCandidatesArgs,
     SelectTopkFull, SelectTopkFullArgs, SelectTopkFullBlkmax, SelectTopkFullBlkmaxArgs,
     SourceRows, SplitQKvNormCommit, SplitQKvNormCommitArgs,
+    start_compress, start_select_candidate_blocks_blkmax, start_select_topk_candidates,
+    start_select_topk_full_blkmax, start_weights_proj,
 };
 use crate::linear::BlockScaled;
 use crate::kernels::indexer::{
@@ -879,29 +879,24 @@ impl Indexer {
             launch_serial_compress(compressor, projections, batch, rotation, place)?;
         }
 
-        // Window #1 (Pairs B + C): launch non-TMEM `AttnOverlapWeightsProj` (+ `AttnOverlapCompress`
-        // on the 4 L1 source layers) on `attn_aux` concurrently with main-stream
-        // `SliceSwizzledScales + indexer.wq_b + RopeHeadsIndex` (0 concurrent TMEM).
+        // Window #1 (Pairs B + C): start non-TMEM `indexer.weights_proj` (+ the compression of the
+        // 4 L1 source layers) beside the forward's `SliceSwizzledScales + indexer.wq_b +
+        // RopeHeadsIndex` (0 concurrent TMEM). The started launches hold `weights` and the planes
+        // they write until they are waited for, after `RopeHeadsIndex`.
         let mut weights = Tensor::temporary(&[shard_len, self.heads], DType::Bf16);
         let window1_on_aux = aux_comp.is_some() || (can_fast_wproj && shard_len > 16);
+        let mut compress_planes = aux_comp
+            .filter(|_| window1_on_aux)
+            .map(|_| batch.planes.borrow_mut());
+        let mut window1 = Vec::new();
         if window1_on_aux {
-            let wproj_flags = if aux_comp.is_some() {
-                ATTN_OVL_FORK
-            } else {
-                ATTN_OVL_FORK | ATTN_OVL_MARK_JOIN
-            };
-            call::<AttnOverlapWeightsProj>(AttnOverlapWeightsProjArgs {
-                x: x_s,
-                weight: &self.weights_proj,
-                out: &mut weights,
-                flags: wproj_flags,
-            })?;
-            if let Some((compressor, projections)) = aux_comp {
-                let mut planes = batch.planes.borrow_mut();
+            window1.extend(start_weights_proj(x_s, &self.weights_proj, &mut weights)?);
+            if let (Some((compressor, projections)), Some(planes)) =
+                (aux_comp, compress_planes.as_mut())
+            {
                 let s = compressor.rows;
-                let (src_plane, pool_kv_plane, pool_sc_plane) =
-                    split_compress_planes(&mut planes, s);
-                call::<AttnOverlapCompress>(AttnOverlapCompressArgs {
+                let (src_plane, pool_kv_plane, pool_sc_plane) = split_compress_planes(planes, s);
+                window1.extend(start_compress(AttnOverlapCompressArgs {
                     projections,
                     norm: compressor.norm.weight(),
                     wk: &compressor.wk,
@@ -913,8 +908,7 @@ impl Indexer {
                     place,
                     source: s,
                     eps: compressor.norm.eps(),
-                    flags: ATTN_OVL_ON_AUX | ATTN_OVL_MARK_JOIN,
-                })?;
+                })?);
             }
         }
 
@@ -965,22 +959,22 @@ impl Indexer {
         drop(idx_query);
 
         if window1_on_aux {
-            let keep_proj = aux_comp.map_or(x_s, |(_, p)| p);
-            call::<AttnOverlapJoin>(AttnOverlapJoinArgs {
-                keep_r0: x_s,
-                keep_r1: keep_proj,
-                keep_w0: &mut weights,
-            })?;
-        } else if can_fast_wproj {
-            call::<AttnOverlapWeightsProj>(AttnOverlapWeightsProjArgs {
-                x: x_s,
-                weight: &self.weights_proj,
-                out: &mut weights,
-                flags: 0,
-            })?;
+            for started in window1 {
+                started.wait()?;
+            }
         } else {
-            call::<Gemm>(GemmArgs::nxk(x_s, &self.weights_proj, &mut weights))?;
+            drop(window1);
+            if can_fast_wproj {
+                call::<AttnOverlapWeightsProj>(AttnOverlapWeightsProjArgs {
+                    x: x_s,
+                    weight: &self.weights_proj,
+                    out: &mut weights,
+                })?;
+            } else {
+                call::<Gemm>(GemmArgs::nxk(x_s, &self.weights_proj, &mut weights))?;
+            }
         }
+        drop(compress_planes);
 
         let scale = 1.0 / ((self.dim * self.heads) as f32).sqrt();
         let mut list_local = Tensor::temporary(&[shard_len, self.topk], DType::I32);
@@ -1029,8 +1023,8 @@ impl Indexer {
             }
             drop((q_codes, q_scales, weights));
 
-            // Window #2 (Pair A): overlap non-TMEM `SelectTopkCandidates` on `attn_aux` with
-            // main-stream `Attention::wq_b` (`make_query`).
+            // Window #2 (Pair A): start non-TMEM `SelectTopkCandidates` beside the forward's
+            // `Attention::wq_b` (`make_query`).
             let can_aux_topk_cand = sm100
                 && shard_len > 0
                 && matches!(source.ratio, 1 | 2)
@@ -1038,7 +1032,7 @@ impl Indexer {
                 && self.candidate_block_size == 8
                 && self.candidate_topk_blocks == 2048;
             let query = if can_aux_topk_cand {
-                call::<AttnOverlapSelectTopkCandidates>(AttnOverlapSelectTopkCandidatesArgs {
+                let started = start_select_topk_candidates(AttnOverlapSelectTopkCandidatesArgs {
                     scores: &scores,
                     candidates: cand,
                     slots: place.slots,
@@ -1051,14 +1045,9 @@ impl Indexer {
                     topk: self.topk,
                     cblock: self.candidate_block_size,
                     topk_blocks: self.candidate_topk_blocks,
-                    flags: ATTN_OVL_FORK | ATTN_OVL_MARK_JOIN,
                 })?;
                 let query = make_query()?;
-                call::<AttnOverlapJoin>(AttnOverlapJoinArgs {
-                    keep_r0: &scores,
-                    keep_r1: cand,
-                    keep_w0: &mut list_local,
-                })?;
+                started.map(Started::wait).transpose()?;
                 query
             } else {
                 if sharded {
@@ -1167,8 +1156,9 @@ impl Indexer {
             }
             drop((q_codes, q_scales, weights));
 
-            // Window #2 (Pair A): `SelectTopkFullBlkmax` on `attn_aux` || `Attention::wq_b` on main.
-            call::<AttnOverlapSelectTopkFullBlkmax>(AttnOverlapSelectTopkFullBlkmaxArgs {
+            // Window #2 (Pair A): `SelectTopkFullBlkmax` started beside the forward's
+            // `Attention::wq_b`.
+            let started = start_select_topk_full_blkmax(AttnOverlapSelectTopkFullBlkmaxArgs {
                 scores: &scores,
                 blk_max,
                 slots: place.slots,
@@ -1181,24 +1171,19 @@ impl Indexer {
                 max_blocks,
                 ratio: source.ratio,
                 topk: self.topk,
-                flags: ATTN_OVL_FORK | ATTN_OVL_MARK_JOIN,
             })?;
             let query = make_query()?;
-            call::<AttnOverlapJoin>(AttnOverlapJoinArgs {
-                keep_r0: &scores,
-                keep_r1: blk_max,
-                keep_w0: &mut list_local,
-            })?;
+            started.map(Started::wait).transpose()?;
             drop(scores);
 
-            // Window #3 (Layer 20): when sharded, overlap non-TMEM `SelectCandidateBlocksBlkmax`
-            // on `attn_aux` with main-stream `lamport_all_gather_i32`.
+            // Window #3 (Layer 20): when sharded, start non-TMEM `SelectCandidateBlocksBlkmax`
+            // beside the forward's `lamport_all_gather_i32`.
             let overlap_cand = sharded
                 && cand_out.is_some()
                 && self.candidate_block_size == 8
                 && self.candidate_topk_blocks == 2048;
-            if overlap_cand && let Some(cand) = cand_out.as_mut() {
-                call::<AttnOverlapSelectCandidateBlocksBlkmax>(
+            let cand_started = match cand_out.as_mut() {
+                Some(cand) if overlap_cand => start_select_candidate_blocks_blkmax(
                     AttnOverlapSelectCandidateBlocksBlkmaxArgs {
                         blk_max,
                         slots: place.slots,
@@ -1212,35 +1197,37 @@ impl Indexer {
                         ratio: source.ratio,
                         cblock: self.candidate_block_size,
                         topk_blocks: self.candidate_topk_blocks,
-                        flags: ATTN_OVL_FORK | ATTN_OVL_MARK_JOIN,
                     },
-                )?;
-            } else if let Some(cand) = cand_out.as_mut() {
-                if sharded {
-                    call::<SelectCandidateBlocksBlkmaxSharded>(
-                        SelectCandidateBlocksBlkmaxShardedArgs {
+                )?,
+                Some(cand) => {
+                    if sharded {
+                        call::<SelectCandidateBlocksBlkmaxSharded>(
+                            SelectCandidateBlocksBlkmaxShardedArgs {
+                                blk_max,
+                                place,
+                                source,
+                                q_offset: shard_off,
+                                out_offset: 0,
+                                q_count: shard_len,
+                                block_size: self.candidate_block_size,
+                                out: cand,
+                            },
+                        )?;
+                    } else {
+                        call::<SelectCandidateBlocksBlkmax>(SelectCandidateBlocksBlkmaxArgs {
                             blk_max,
                             place,
                             source,
                             q_offset: shard_off,
-                            out_offset: 0,
                             q_count: shard_len,
                             block_size: self.candidate_block_size,
                             out: cand,
-                        },
-                    )?;
-                } else {
-                    call::<SelectCandidateBlocksBlkmax>(SelectCandidateBlocksBlkmaxArgs {
-                        blk_max,
-                        place,
-                        source,
-                        q_offset: shard_off,
-                        q_count: shard_len,
-                        block_size: self.candidate_block_size,
-                        out: cand,
-                    })?;
+                        })?;
+                    }
+                    None
                 }
-            }
+                None => None,
+            };
 
             let out_list = if sharded {
                 let mut list = Tensor::temporary(&[tokens, self.topk], DType::I32);
@@ -1250,13 +1237,7 @@ impl Indexer {
                 list_local
             };
 
-            if overlap_cand && let Some(cand) = cand_out.as_mut() {
-                call::<AttnOverlapJoin>(AttnOverlapJoinArgs {
-                    keep_r0: blk_max,
-                    keep_r1: blk_max,
-                    keep_w0: cand,
-                })?;
-            }
+            cand_started.map(Started::wait).transpose()?;
             if let Some(cand) = cand_out {
                 *candidates = Some(cand);
             }

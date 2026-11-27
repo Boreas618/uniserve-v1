@@ -1,9 +1,9 @@
-//! Overlapped Blackwell `sm_100a` MXFP8 Shared Expert (`SharedUpSwigluQuant` +
+//! Blackwell `sm_100a` MXFP8 Shared Expert started beside the forward (`SharedUpSwigluQuant` +
 //! `SharedDown -> FP32 shared_out` for `tokens <= 128`, and `SharedDown`-only `20`-CTA `tcgen05`
 //! overlap during `ExpertUp` for `129 <= tokens <= 256`), followed by zero-SMEM PDL `Combine`
 //! or direct `ExpertDownAccum` accumulation into `shared_out`.
 
-use evoserve::compute::{self, Arg, Grid, Source};
+use evoserve::compute::{self, Arg, Grid, Source, Started};
 use evoserve::kernel::Kernel;
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Result, register};
@@ -19,27 +19,63 @@ const SHARED_OVERLAP_SM100: Source = Source::Cuda {
     module: "shared_overlap_build",
 };
 
-operator! {
-    /// Auxiliary-stream fork (`phase = 0`) and join (`phase = 1`) for the non-TMEM MXFP8 shared
-    /// expert (`SharedUpSwigluQuant` + `SharedDown -> FP32 shared_out`), overlapped concurrently
-    /// with `Router + ExpertUp` on the main stream and joined before `ExpertDown`.
-    ///
-    /// Both `phase = 0` and `phase = 1` take `sh_codes`, `sh_scales`, and `shared_out` as written
-    /// operands so the temporary allocator cannot alias them while the auxiliary stream is active.
-    SharedOverlapFork, SharedOverlapForkArgs = "shared_overlap_fork" {
-        x_codes: read,
-        x_scales: read,
-        up_weight: read,
-        up_scale: read,
-        down_weight: read,
-        down_scale: read,
-        sh_codes: write,
-        sh_scales: write,
-        shared_out: write,
-        top: integer,
-        phase: integer,
-        limit: float,
-    }
+/// The arguments of [`start_shared_expert`] and [`start_shared_down`]: the non-TMEM MXFP8
+/// shared expert's input `(x_codes, x_scales)`, its up/gate and down weights with their scales,
+/// its gated activation `(sh_codes, sh_scales)` and its FP32 output `shared_out`.
+pub struct SharedOverlapArgs<'a> {
+    pub x_codes: &'a Tensor,
+    pub x_scales: &'a Tensor,
+    pub up_weight: &'a Tensor,
+    pub up_scale: &'a Tensor,
+    pub down_weight: &'a Tensor,
+    pub down_scale: &'a Tensor,
+    pub sh_codes: &'a mut Tensor,
+    pub sh_scales: &'a mut Tensor,
+    pub shared_out: &'a mut Tensor,
+    pub top: usize,
+    pub limit: f32,
+}
+
+/// Starts the module's `phase` beside the forward.
+fn start_shared(a: SharedOverlapArgs<'_>, phase: usize) -> Result<Started<'_>> {
+    let tokens = a.x_codes.len();
+    let hidden = a.x_codes.width();
+    let inter = a.sh_codes.width();
+    let module = compute::module(SHARED_OVERLAP_SM100, &[])?;
+    let args = vec![
+        Arg::Read(a.x_codes),
+        Arg::Read(a.x_scales),
+        Arg::Read(a.up_weight),
+        Arg::Read(a.up_scale),
+        Arg::Read(a.down_weight),
+        Arg::Read(a.down_scale),
+        Arg::Write(a.sh_codes),
+        Arg::Write(a.sh_scales),
+        Arg::Write(a.shared_out),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(tokens),
+        Arg::from(hidden),
+        Arg::from(inter),
+        Arg::from(a.top),
+        Arg::from(phase),
+        Arg::from(a.limit),
+    ];
+    compute::start(&module, Grid::linear(1), args)
+}
+
+/// Starts the whole shared expert (`SharedUpSwigluQuant` + `SharedDown -> FP32 shared_out`,
+/// `phase = 0`) beside the forward's router and `ExpertUp`. `shared_out` is readable after the
+/// returned launch is waited for, before `ExpertDown`.
+pub fn start_shared_expert(a: SharedOverlapArgs<'_>) -> Result<Started<'_>> {
+    start_shared(a, 0)
+}
+
+/// Starts the 20-CTA `tcgen05` `SharedDown -> accum_f32` (`phase = 3`) over the gated activation
+/// `(sh_codes, sh_scales)` the forward already computed, beside its `ExpertUp`. `shared_out` is
+/// readable after the returned launch is waited for, before `ExpertDownAccum`.
+pub fn start_shared_down(a: SharedOverlapArgs<'_>) -> Result<Started<'_>> {
+    start_shared(a, 3)
 }
 
 operator! {
@@ -51,40 +87,6 @@ operator! {
         products: read,
         out: write,
         top: integer,
-    }
-}
-
-struct SharedOverlapForkKernel;
-
-impl Kernel<SharedOverlapFork> for SharedOverlapForkKernel {
-    fn launch(&self, a: SharedOverlapForkArgs<'_>) -> Result<()> {
-        let tokens = a.x_codes.len();
-        let hidden = a.x_codes.width();
-        let inter = a.sh_codes.width();
-        if tokens == 0 {
-            return Ok(());
-        }
-        let module = compute::module(SHARED_OVERLAP_SM100, &[])?;
-        let mut args = vec![
-            Arg::Read(a.x_codes),
-            Arg::Read(a.x_scales),
-            Arg::Read(a.up_weight),
-            Arg::Read(a.up_scale),
-            Arg::Read(a.down_weight),
-            Arg::Read(a.down_scale),
-            Arg::Write(a.sh_codes),
-            Arg::Write(a.sh_scales),
-            Arg::Write(a.shared_out),
-            Arg::from(0usize),
-            Arg::from(0usize),
-            Arg::from(tokens),
-            Arg::from(hidden),
-            Arg::from(inter),
-            Arg::from(a.top),
-            Arg::from(a.phase),
-            Arg::from(a.limit),
-        ];
-        compute::launch(&module, Grid::linear(1), &mut args)
     }
 }
 
@@ -165,7 +167,8 @@ pub(crate) fn shared_is_overlapped(
 }
 
 /// Whether the BS=64 (`129 <= tokens <= 256`) `SharedDown`-only `20`-CTA `tcgen05` overlap path
-/// (`phase = 3` forked right before `ExpertUp`, joined before `ExpertDownAccum`) serves this step.
+/// ([`start_shared_down`] right before `ExpertUp`, waited for before `ExpertDownAccum`) serves
+/// this step.
 pub(crate) fn shared_down_is_overlapped(
     tokens: usize,
     hidden: usize,
@@ -192,6 +195,5 @@ pub(crate) fn shared_down_is_overlapped(
 }
 
 pub(super) fn register() {
-    register::kernel::<SharedOverlapFork>("", SharedOverlapForkKernel);
     register::kernel::<SharedOverlapCombine>("", SharedOverlapCombineKernel);
 }
