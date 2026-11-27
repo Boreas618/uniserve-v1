@@ -213,7 +213,7 @@ impl fmt::Display for InputError {
                 capacity,
             } => write!(
                 f,
-                "{param}: the references take {rows} denoiser rows, more than the {capacity} this deployment serves"
+                "{param}: the references take {rows} denoiser rows, more than the {capacity} this deployment serves (`video_config.max_condition_rows`)"
             ),
             Self::PromptCapacity {
                 param,
