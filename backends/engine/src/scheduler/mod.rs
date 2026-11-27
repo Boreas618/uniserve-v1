@@ -243,9 +243,10 @@ pub struct Scheduler {
     /// once the pool takes the import it lent to. The group counts the owner held until then
     /// ([`Scheduler::admit`] attaches no new owner to that row before).
     detaching: HashMap<OwnerId, usize>,
-    /// The owner of each tail's clone the pool is copying, by the number of its `Clone`: the
-    /// copy's `Finish` names that number ([`Scheduler::copied`]).
-    cloning: HashMap<u64, OwnerId>,
+    /// Each tail's clone the pool is copying, by the number of its `Clone`: the owner it fills,
+    /// the class and position of the tail and its key. The copy's `Finish` names that number
+    /// ([`Scheduler::copied`]).
+    cloning: HashMap<u64, (OwnerId, u8, u32, storage::Key)>,
     /// The `List`s the machine asked, in the order submitted: the pool answers each with the
     /// blocks it holds, in that order ([`Scheduler::listed`]).
     listing: std::collections::VecDeque<evoserve_core::serving::List>,
