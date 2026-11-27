@@ -3146,7 +3146,13 @@ impl Scheduler {
             .and_then(|entry| entry.owner)
             .and_then(|(_, group)| self.group_index(group));
         if let Some(group) = group {
-            self.relieve(id, group, top, "short of room for a host load");
+            self.relieve(
+                id,
+                group,
+                top,
+                HashMap::new(),
+                "short of room for a host load",
+            );
         }
     }
 
@@ -3320,6 +3326,7 @@ impl Scheduler {
         match entry.owner {
             Some((owner, _)) if entry.lent.is_none() => {
                 self.growing.remove(&owner);
+                self.credited.remove(&owner);
                 self.pair.submit(runtime::Request::Detach {
                     owner,
                     after: Vec::new(),
@@ -3695,6 +3702,7 @@ impl Scheduler {
                             .map(|(class, at, _)| (*class, *at)),
                     );
                 }
+                self.credited.remove(&owner);
                 if let Some(grow) = self.growing.remove(&owner) {
                     // The placement launches the answer once every reservation is placed: a
                     // paused scheduler forms no batch, so it gives the machine the placement at
@@ -3709,19 +3717,23 @@ impl Scheduler {
             }
             (runtime::Request::Grow { items, .. }, Completion::Shortage { owner }) => {
                 let owner = owner.or_else(|| items.first().map(|(owner, _)| *owner));
-                if let Some(grow) = owner.and_then(|owner| self.growing.remove(&owner)) {
+                if let Some(owner) = owner
+                    && let Some(grow) = self.growing.remove(&owner)
+                {
+                    let credited = self.credited.remove(&owner).unwrap_or_default();
                     let (_, top) = grow.positions();
                     let index = grow.group() as usize;
                     let id = RequestId(grow.request());
                     self.take(grow.short());
                     self.perform();
-                    self.relieve(id, index, top, "shortage");
+                    self.relieve(id, index, top, credited, "shortage");
                 }
             }
             (runtime::Request::Grow { items, .. }, Completion::Refused { cause }) => {
                 let mut short = Vec::new();
                 for (owner, _) in items {
                     if let Some(grow) = self.growing.remove(owner) {
+                        let credited = self.credited.remove(owner).unwrap_or_default();
                         let id = RequestId(grow.request());
                         let (_, top) = grow.positions();
                         let index = grow.group() as usize;
@@ -3731,7 +3743,7 @@ impl Scheduler {
                         // does; with none outstanding, it ends.
                         let writes = self.cache.get(&id).is_none_or(|entry| entry.writes);
                         if cause == runtime::Cause::Size && self.fits(index, top, writes) {
-                            short.push((id, index, top));
+                            short.push((id, index, top, credited));
                             continue;
                         }
                         self.refuse(
@@ -3741,8 +3753,8 @@ impl Scheduler {
                     }
                 }
                 self.perform();
-                for (id, index, top) in short {
-                    self.relieve(id, index, top, "refused for size");
+                for (id, index, top, credited) in short {
+                    self.relieve(id, index, top, credited, "refused for size");
                 }
             }
             // A pin that holds fewer blocks than it named leaves the request's prefix without
@@ -4177,8 +4189,19 @@ impl Scheduler {
     /// has room ([`Scheduler::readmit`]).
     ///
     /// `answer` names what the pool answered the request's `Grow` with (`Shortage`, or a
-    /// refusal for size), which the shortage's record states.
-    fn relieve(&mut self, id: RequestId, index: usize, top: usize, answer: &'static str) {
+    /// refusal for size), which the shortage's record states. `credited` is the bytes per arena
+    /// other requests of the group gave back by giving way while that `Grow` waited for its
+    /// answer ([`Scheduler::credit_given_way`]): the pool answered without them, so they count
+    /// as freed, and a lack they cover names no further victim (two requests short at once give
+    /// up one of them, not both).
+    fn relieve(
+        &mut self,
+        id: RequestId,
+        index: usize,
+        top: usize,
+        credited: HashMap<u32, u64>,
+        answer: &'static str,
+    ) {
         // A request whose decode outgrew the whole cache ends where the cache is full: its next
         // step needs more pages than the group's arenas hold at all.
         let decoding = self
@@ -4247,7 +4270,7 @@ impl Scheduler {
         // The requests already giving way free their pages once their steps end, and the loads
         // giving way once their copies in flight end: the request waits for them rather than
         // take more victims than its step lacks.
-        let mut freed: HashMap<u32, u64> = HashMap::new();
+        let mut freed: HashMap<u32, u64> = credited;
         for request in &self.yielding {
             if self.homes.get(request) == Some(&index) {
                 freed = Self::summed(&freed, &held_bytes(*request));
@@ -4409,6 +4432,7 @@ impl Scheduler {
                             yielding = true;
                         } else if self.serving.preemptible().contains(&request.0) {
                             self.preempt(request);
+                            self.credit_given_way(index, request, bytes);
                             preempted = true;
                         } else {
                             self.yielding.insert(request);
@@ -4641,13 +4665,39 @@ impl Scheduler {
                 continue;
             }
             self.yielding.remove(&request);
+            // The bytes per arena its pages hold, which its preemption gives back.
+            let home = self.homes.get(&request).copied();
+            let bytes = home.map(|home| {
+                let computed = self.serving.view(request.0).map_or(0, |view| view.computed);
+                let writes = self.cache.get(&request).is_none_or(|entry| entry.writes);
+                self.needs(home, computed, writes).unwrap_or_default()
+            });
             self.preempt(request);
-            if let Some(&home) = self.homes.get(&request) {
+            if let (Some(home), Some(bytes)) = (home, bytes) {
+                self.credit_given_way(home, request, &bytes);
                 self.shortages.insert(home);
                 self.reclaim_unheld(home);
             }
         }
         self.perform();
+    }
+
+    /// Request `request` of group `index` gave way to a shortage, giving back the `bytes` per
+    /// arena its pages held: every reservation of another request of the group the pool has not answered yet
+    /// was asked before that room returned, and is credited with it ([`Scheduler::credited`]),
+    /// so a shortage the pool answers it with waits for the room rather than name a further
+    /// victim. The credit ends with the reservation's answer.
+    fn credit_given_way(&mut self, index: usize, request: RequestId, bytes: &HashMap<u32, u64>) {
+        let waiting: Vec<OwnerId> = self
+            .growing
+            .iter()
+            .filter(|(_, grow)| grow.group() as usize == index && grow.request() != request.0)
+            .map(|(owner, _)| *owner)
+            .collect();
+        for owner in waiting {
+            let credit = self.credited.entry(owner).or_default();
+            *credit = Self::summed(credit, bytes);
+        }
     }
 
     /// Ends request `id` where the cache is full (`FinishReason::CacheCapacity`), its committed

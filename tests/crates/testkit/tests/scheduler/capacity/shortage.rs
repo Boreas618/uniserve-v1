@@ -634,3 +634,45 @@ fn a_recurrent_decode_through_a_cache_full_of_unheld_blocks_is_short_once() {
     assert_eq!(harness.tokens(decoding).len(), 40);
     assert_eq!(shortages(&harness), 1, "{}", harness.summary());
 }
+
+/// Two running requests short of room at once give up one of them, not both: the first shortage
+/// names the request of the greatest priority value to give way, and the second, answered for a
+/// `Grow` the pool took before that room returned, counts the room it gives back and waits for
+/// it rather than name its own request (the architecture's recompute preemption: no extra victim
+/// is named). The request that gave way resumes once the other leaves room; each request is sent
+/// every token of its budget once.
+#[test]
+fn a_mutual_shortage_gives_up_one_request_and_the_other_runs_on() {
+    // Eight blocks of four positions; each request reaches 5 + 20 positions, seven blocks, and
+    // the two are short together once they fill the eight.
+    let mut harness = Deployment::tokens().kv_units(8).build();
+    let mut low = token(1, 5, 20);
+    low.priority = 1;
+    let low = harness.submit(low);
+    let mut high = token(2, 5, 20);
+    high.prompt_token_ids = (101..=105).collect();
+    let high = harness.submit(high);
+    harness.settle(800);
+
+    for id in [low, high] {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(id).len(), 20);
+    }
+    // A request that computes its record again after it decoded was preempted.
+    let restarted = |id| {
+        let functions: Vec<String> = harness
+            .batches_of(id)
+            .iter()
+            .map(|batch| batch.function.to_string())
+            .collect();
+        let first_decode = functions.iter().position(|function| function == "decode");
+        first_decode.is_some_and(|first| functions[first..].iter().any(|f| f == "prefill"))
+    };
+    assert!(restarted(low), "the priority-1 request gave way");
+    assert!(!restarted(high), "the priority-0 request ran on");
+    assert_eq!(resumed(&mut harness), 1);
+}
