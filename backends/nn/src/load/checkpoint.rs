@@ -12,6 +12,7 @@ use super::shards::Shards;
 pub use super::shards::{
     CheckpointFile, FileIdentity, Library, Snapshot, Source, Sources, TensorLocation,
 };
+use super::weights::Span;
 use crate::error::{Error, Result};
 
 /// A pipeline's index, as diffusers writes it: the pipeline's class and each component's
@@ -232,7 +233,7 @@ impl PipelineIndex {
     }
 }
 
-/// A checkpoint: its mapped shards and the tensors they hold, or a pipeline of components.
+/// A checkpoint: its open shards and the tensors they hold, or a pipeline of components.
 ///
 /// A flat checkpoint is one shard set ([`Checkpoint::open`], [`Checkpoint::shards`]). A
 /// *pipeline* is composed of components ([`Checkpoint::compose`]): the stages that hold weights,
@@ -495,7 +496,7 @@ impl Checkpoint {
     ///
     /// # Errors
     ///
-    /// When the checkpoint holds no tensor of the name.
+    /// When the checkpoint holds no tensor of the name, or its bytes cannot be read.
     pub fn read(&self, name: &str) -> Result<Vec<u8>> {
         let location = self.locate(name)?;
         if let Ok(mut read) = self.read.lock() {
@@ -504,46 +505,63 @@ impl Checkpoint {
 
         let length = usize::try_from(location.bytes.1 - location.bytes.0)
             .map_err(|_| Error::weight(name, "the tensor's bytes are past usize::MAX"))?;
-        self.payload(location, &[(0, length)])
+        self.gather(&[(location, 0..length)])
     }
 
-    /// The bytes `ranges` name of the tensor at `location`, concatenated in order: the shard's own
-    /// bytes, or the fused value of a tensor an attached adapter edits.
+    /// The bytes `spans` name, concatenated in order: each span a byte range within its tensor's
+    /// own bytes, read from its shard, or the fused value of a tensor an attached adapter edits.
     ///
-    /// Each range is a half-open byte range within the tensor's own bytes. Every weight a load
-    /// publishes and every tensor [`Checkpoint::read`] returns is taken through here, so an
-    /// adapter's edit reaches every reader of the tensor, and a tensor no adapter edits is copied
-    /// from its mapping unchanged.
-    pub(crate) fn payload(
-        &self,
-        location: &TensorLocation,
-        ranges: &[(usize, usize)],
-    ) -> Result<Vec<u8>> {
-        if let Some(delta) = self
-            .adapter
-            .as_ref()
-            .and_then(|fusion| fusion.delta(&location.tensor))
-        {
-            return super::adapter::fused(&self.shards, location, delta, ranges);
+    /// Every weight a load publishes and every tensor [`Checkpoint::read`] returns is taken
+    /// through here, so an adapter's edit reaches every reader of the tensor, and a tensor no
+    /// adapter edits is read from its shard unchanged. The spans' reads are issued together, so
+    /// a weight gathered from many tensors (a slice of each of a layer's experts) is read with
+    /// several reads in flight ([`super::reads`]).
+    ///
+    /// # Errors
+    ///
+    /// When a span reaches past its tensor, a read fails, or an adapter's fusion does.
+    pub(crate) fn gather(&self, spans: &[Span<'_>]) -> Result<Vec<u8>> {
+        let total = spans.iter().map(|(_, range)| range.len()).sum();
+        let mut gathered = vec![0_u8; total];
+        let mut pieces = Vec::with_capacity(spans.len());
+        let mut into = 0;
+
+        let mut at = 0;
+        while at < spans.len() {
+            let location = spans[at].0;
+            let run = spans[at..]
+                .iter()
+                .take_while(|(other, _)| std::ptr::eq(*other, location))
+                .count();
+            let run_spans = &spans[at..at + run];
+
+            match self
+                .adapter
+                .as_ref()
+                .and_then(|fusion| fusion.delta(&location.tensor))
+            {
+                // A run of a tensor the adapter edits is fused in one call, which reads the
+                // adapter's factors once for the run.
+                Some(delta) => {
+                    let ranges = run_spans
+                        .iter()
+                        .map(|(_, range)| (range.start, range.end))
+                        .collect::<Vec<_>>();
+                    let fused = super::adapter::fused(&self.shards, location, delta, &ranges)?;
+                    gathered[into..into + fused.len()].copy_from_slice(&fused);
+                    into += fused.len();
+                }
+                None => {
+                    for (_, range) in run_spans {
+                        pieces.push(self.shards.piece(location, range.clone(), into)?);
+                        into += range.len();
+                    }
+                }
+            }
+            at += run;
         }
-        let bytes = self.bytes(location)?;
-        let total = ranges
-            .iter()
-            .map(|(from, to)| to.saturating_sub(*from))
-            .sum();
-        let mut gathered = Vec::with_capacity(total);
-        for &(from, to) in ranges {
-            let range = bytes.get(from..to).ok_or_else(|| {
-                Error::weight(
-                    &location.tensor,
-                    format!(
-                        "bytes {from}..{to} reach past the tensor's {} bytes",
-                        bytes.len()
-                    ),
-                )
-            })?;
-            gathered.extend_from_slice(range);
-        }
+
+        self.shards.read(&pieces, &mut gathered)?;
         Ok(gathered)
     }
 
@@ -614,11 +632,6 @@ impl Checkpoint {
             }
         }
         (read, unread)
-    }
-
-    /// Borrow the bytes of `location` inside its mapped shard.
-    pub fn bytes(&self, location: &TensorLocation) -> Result<&[u8]> {
-        self.shards.bytes(location)
     }
 }
 

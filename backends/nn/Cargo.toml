@@ -24,8 +24,8 @@ evoserve.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-# A checkpoint shard is mapped, not loaded (`service::Mapping`): the loader reads the bytes of one
-# tensor at a time.
+# A checkpoint shard's header is parsed over a mapping of the file (`service::Mapping`); a weight's
+# bytes are read with positioned reads (`load::reads`).
 service.workspace = true
 # A computed weight has no file to name it, so its key carries a digest of the bytes it produced.
 sha2.workspace = true
