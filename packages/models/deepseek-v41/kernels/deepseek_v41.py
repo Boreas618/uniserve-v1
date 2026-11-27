@@ -34,6 +34,10 @@ FP8_MAX = tl.constexpr(448.0)
 # The largest E2M1 value.
 FP4_MAX = tl.constexpr(6.0)
 
+#: The page-table entry that names no page: `u32::MAX`, the device arena's
+#: `NO_PAGE`, as the tables' u32 read of it.
+NO_PAGE = tl.constexpr(0xFFFFFFFF)
+
 
 @triton.jit
 def _pow2_ceil(x):
@@ -1317,6 +1321,35 @@ def _offset(row, page_stride, width, PAGE: tl.constexpr):  # noqa: N803
 
 
 @triton.jit
+def _named(
+    tables_ptr,
+    request,
+    at,
+    valid,
+    pitch,
+    PAGE: tl.constexpr,  # noqa: N803
+):
+    """Which ``valid`` positions lie on a page their request's row names.
+
+    An entry that names no page (``NO_PAGE``) holds no key: the arena has no
+    element there, and the entry times the page stride would address past the
+    arena. A row's positions can run past its named pages (a padding row
+    names none), so a reader that attends a position reads it only where
+    this holds.
+    """
+    valid = valid & _held(at, pitch, PAGE)
+    entry = tl.load(
+        tables_ptr
+        + request.to(tl.int64) * pitch
+        + tl.where(valid, at, 0) // PAGE,
+        mask=valid,
+        other=NO_PAGE,
+    )
+    # The entry's bits as u32, whatever integer type the table is lent as.
+    return valid & (entry.to(tl.uint32, bitcast=True) != NO_PAGE)
+
+
+@triton.jit
 def _rows(
     tables_ptr,
     request,
@@ -2187,7 +2220,9 @@ def attend(
         if block < win_blocks:
             off = block * BLOCK + lanes
             source = win_start + off
-            valid = off < win_len
+            valid = _named(
+                tables_ptr, request, source, off < win_len, pitch, PAGE
+            )
             held = _rows(
                 tables_ptr,
                 request,
@@ -2203,7 +2238,14 @@ def attend(
             off = (block - win_blocks) * BLOCK + lanes
             in_bounds = off < n_entries
             group = tl.load(listed + off, mask=in_bounds, other=-1)
-            valid = in_bounds & (group >= 0) & writes
+            valid = _named(
+                tables_ptr,
+                request,
+                group * RATIO + RATIO - 1,
+                in_bounds & (group >= 0) & writes,
+                pitch,
+                PAGE,
+            )
             held = _rows(
                 tables_ptr,
                 request,
@@ -2680,7 +2722,9 @@ def dspark_attend(
     #    (positions anchor_pos - win_len .. anchor_pos).
     for block in range(0, win_blocks):
         off = block * BLOCK + lanes
-        valid = off < win_len
+        valid = _named(
+            tables_ptr, req, win_start + off, off < win_len, pitch, PAGE
+        )
         held = _rows(
             tables_ptr,
             req,
