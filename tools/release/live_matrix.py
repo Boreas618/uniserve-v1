@@ -1211,6 +1211,24 @@ def wait_for_end(
     return None
 
 
+#: The decode replicas' import counters (``docs/configuration.md``,
+#: Replicas): the imports a handoff responded ``Imported``, and ``Failed``.
+IMPORTED = "evoserve_request_imports_total"
+IMPORT_FAILED = "evoserve_request_import_failures_total"
+
+
+def imports(server: Server) -> dict[str, float]:
+    """The deployment's handoff imports so far, imported and failed. The
+    scheduler reports its counters once a report period, so they are read
+    after the store's latest report settled.
+    """  # noqa: D205
+    time.sleep(3)
+    return {
+        "imported": admin.counter(server, IMPORTED),
+        "failed": admin.counter(server, IMPORT_FAILED),
+    }
+
+
 def engine_states(server: Server, since: float) -> list[dict]:
     """Every replica engine's lifecycle change since the wall-clock moment
     `since` (``log`` events of source ``engine``), with the daemon's time:
@@ -1606,13 +1624,31 @@ def run(arguments: argparse.Namespace) -> int:
                 if reference is None:
                     reference = tokens
                 previous = tokens
-                entry["performance"] = workload(server.base_url, rows_path)
-                failed = (
-                    versus_previous is not None or versus_reference is not None
+                imports_before = (
+                    imports(server) if served.main == "disaggregation" else None
                 )
-                entry["status"] = "failed" if failed else "passed"
-                if failed:
-                    entry["first_error"] = versus_previous or versus_reference
+                entry["performance"] = workload(server.base_url, rows_path)
+                failure = versus_previous or versus_reference
+                if imports_before is not None:
+                    # A handoff whose import fails computes its prompt again
+                    # on the decode replica, which still responds the same
+                    # tokens: the imports are judged on their own.
+                    done = imports(server)
+                    entry["imports"] = {
+                        key: done[key] - imports_before[key] for key in done
+                    }
+                    if failure is None and (
+                        entry["imports"]["failed"] > 0
+                        or entry["imports"]["imported"] == 0
+                    ):
+                        failure = (
+                            f"the workload's handoffs imported "
+                            f"{entry['imports']['imported']:.0f} requests and "
+                            f"failed {entry['imports']['failed']:.0f}"
+                        )
+                entry["status"] = "failed" if failure else "passed"
+                if failure:
+                    entry["first_error"] = failure
             except Exception as error:  # noqa: BLE001 - the cell's first error is its record
                 entry.update(
                     status="failed",
