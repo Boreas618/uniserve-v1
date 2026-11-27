@@ -483,7 +483,13 @@ impl H3Processor {
     /// keyframes at the largest resolution it serves: every `fl2va` request fits.
     fn deployed(&self, served: &Served) -> Result<Self, InputError> {
         let mut deployed = self.clone();
-        deployed.sizing = ReferenceSizing::from_options(&served.options, &self.denoiser.references)
+        let options: Map<String, Value> = match served.options.is_empty() {
+            true => Map::new(),
+            false => serde_json::from_slice(&served.options).map_err(|error| {
+                InputError::Internal(format!("invalid mm_processor_kwargs: {error}"))
+            })?,
+        };
+        deployed.sizing = ReferenceSizing::from_options(&options, &self.denoiser.references)
             .map_err(|message| {
                 InputError::Internal(format!("invalid mm_processor_kwargs: {message}"))
             })?;
@@ -1566,7 +1572,7 @@ mod tests {
             max_seconds: Some(5.0),
             max_condition_rows: Some(1 << 20),
             blocks: placed(),
-            options: options.as_object().unwrap().clone(),
+            options: serde_json::to_vec(&options).unwrap(),
             ..Served::default()
         };
         let mut request = spec(Some((1344, 768)), Some(Length::Seconds(5.0)));

@@ -194,7 +194,8 @@ pub enum ReferenceKind {
 /// deployment states nothing and the model's own bound applies. `blocks` names the blocks its
 /// worker groups place: a model serves the requests of the networks these blocks compute, which
 /// may be fewer than its checkpoint presents. `options` are the options the deployment states
-/// for the processor (`mm_processor_kwargs`); a processor refuses one it does not take.
+/// for the processor (`mm_processor_kwargs`), a JSON object, empty when it states none, as a
+/// request's `extra_params` are; a processor refuses one it does not take.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Served {
     pub sizes: Vec<(u32, u32)>,
@@ -202,7 +203,7 @@ pub struct Served {
     pub text_capacities: Vec<u32>,
     pub max_condition_rows: Option<u32>,
     pub blocks: Vec<String>,
-    pub options: serde_json::Map<String, serde_json::Value>,
+    pub options: Vec<u8>,
 }
 
 /// What a media model's decoders generated for one request, in the formats the base encodes
@@ -633,5 +634,52 @@ mod tests {
 
         let refusal = rendered(b"").unwrap_err();
         assert_eq!(refusal.param.as_deref(), Some("messages"));
+    }
+
+    /// A processor that states the deployment's processor options as its capabilities.
+    struct Optioned;
+
+    impl Processor for Optioned {
+        fn open(_checkpoint: &Checkpoint) -> Result<Self> {
+            Ok(Self)
+        }
+
+        fn render(&self, _messages: &Messages) -> std::result::Result<Prompt, Refusal> {
+            Err(Refusal::new("no conversation"))
+        }
+
+        fn parse(&self, _completion: &Completion) -> Result<Vec<u8>> {
+            Ok(b"{}".to_vec())
+        }
+
+        fn capabilities(&self, served: &Served) -> Result<Vec<u8>> {
+            Ok(served.options.clone())
+        }
+    }
+
+    /// The deployment's processor options reach the processor through the interface's
+    /// dispatch as the deployment states them, nested values included.
+    #[test]
+    fn a_deployment_s_processor_options_reach_the_processor() {
+        let mut typed = Typed::<Optioned>::new();
+        let processing: &mut dyn Processing = &mut typed;
+        let checkpoint = abi::encode(&0_u32).unwrap();
+        let opened = <dyn Processing as Interface>::dispatch(processing, 0, &checkpoint).unwrap();
+        let handle = abi::decode::<std::result::Result<u64, String>>(&opened)
+            .unwrap()
+            .unwrap();
+
+        let options = br#"{"enlarge_references":true,"sizes":{"short_edge":1024}}"#.to_vec();
+        let served = Served {
+            sizes: vec![(1344, 768)],
+            options: options.clone(),
+            ..Served::default()
+        };
+        let input = abi::encode(&(handle, served)).unwrap();
+        let reply = <dyn Processing as Interface>::dispatch(processing, 5, &input).unwrap();
+        let stated = abi::decode::<std::result::Result<Vec<u8>, String>>(&reply)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stated, options);
     }
 }

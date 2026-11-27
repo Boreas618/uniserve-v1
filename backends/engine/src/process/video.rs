@@ -154,7 +154,13 @@ pub(crate) fn served(
         text_capacities,
         max_condition_rows: video.max_condition_rows,
         blocks: blocks.into_iter().cloned().collect(),
-        options: config.processor_options.clone(),
+        // A JSON object's text crosses the processor's interface, whose codec carries no
+        // self-describing value.
+        options: match config.processor_options.is_empty() {
+            true => Vec::new(),
+            false => serde_json::to_vec(&config.processor_options)
+                .map_err(|error| format!("`mm_processor_kwargs`: {error}"))?,
+        },
     })
 }
 
