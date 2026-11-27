@@ -81,8 +81,11 @@ enum BlockTail<'a> {
     PostOnly,
 }
 
+/// What a block hands the next: the streams, their spread and the next block's normalized
+/// input when it computed it (boxed: three tensors and a spread against the final norm's one), or
+/// the final normalized rows.
 enum BlockOut {
-    Streams(Tensor, Spread, Option<NormQuant>),
+    Streams(Box<(Tensor, Spread, Option<NormQuant>)>),
     Normalized(Tensor),
 }
 
@@ -174,7 +177,7 @@ impl Block {
                     skip_x_out,
                     swizzle,
                 )?;
-                Ok(BlockOut::Streams(h_next, ffn_spread, Some((nx, nc, ns))))
+                Ok(BlockOut::Streams(Box::new((h_next, ffn_spread, Some((nx, nc, ns))))))
             }
             BlockTail::FinalNorm(final_norm) => {
                 let normalized = streams.all_reduce_write_and_read_norm(
@@ -189,7 +192,7 @@ impl Block {
             BlockTail::PostOnly => {
                 let h_next =
                     streams.all_reduce_write(&mut f, &h_mid, &ffn_spread, self.ffn.reduces())?;
-                Ok(BlockOut::Streams(h_next, ffn_spread, None))
+                Ok(BlockOut::Streams(Box::new((h_next, ffn_spread, None))))
             }
         }
     }
@@ -522,7 +525,8 @@ impl Model for DeepseekV41 {
                 captured[slot] = Some(cur_h);
             }
             match out {
-                BlockOut::Streams(next, spread, next_input) => {
+                BlockOut::Streams(streams) => {
+                    let (next, spread, next_input) = *streams;
                     h = Some(next);
                     pre = Some(spread);
                     pre_input = next_input;
