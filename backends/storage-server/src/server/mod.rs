@@ -1120,6 +1120,12 @@ impl Server {
             ) => {
                 let (handling, rolled_back) =
                     self.claim(id, &deployment, (*claimant, scopes), *epoch, retire)?;
+                // A claim that waits for fences has retired nothing yet: it is taken again.
+                if !matches!(handling, Handling::Wait) {
+                    let mut retired = retire.clone();
+                    retired.extend(rolled_back.iter().filter(|old| !retire.contains(old)));
+                    self.retire_segments(&deployment, &retired);
+                }
                 for old in rolled_back {
                     self.sessions.roll_back(&deployment, old);
                 }
@@ -1585,7 +1591,20 @@ impl Server {
     /// their share of the host's memory.
     fn close_engine(&mut self, engine: &sessions::Engine) {
         self.sessions.close_engine(engine);
+        if self.sessions.retiring_segments(&engine.0) {
+            self.retire_segments(&engine.0, &[]);
+        }
         self.fit_host_tiers(0);
+    }
+
+    /// The epochs `epochs` of `deployment` were retired: their segments that none of the
+    /// deployment's storages backs any more leave its buffer pool's memory spaces once their
+    /// last session closed ([`sessions::Sessions::retire_segments`]), so a later session of
+    /// their layout finds only the segments an epoch retains in its regions' tables. With no
+    /// `epochs`, those retired earlier whose last session closed since leave theirs.
+    fn retire_segments(&mut self, deployment: &str, epochs: &[u64]) {
+        let retained = self.retained_segments(deployment);
+        self.sessions.retire_segments(deployment, epochs, retained);
     }
 
     /// Gives the connector every part of a host region it does not map yet.

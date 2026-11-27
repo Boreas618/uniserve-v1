@@ -257,7 +257,11 @@ pub enum Request {
     /// `epoch`, replacing those it stated before: the epoch's retention of a
     /// scope ends once no claimant of the epoch names it. Every epoch of
     /// `retire` ends on the host: its retention of every tensor ends, and a
-    /// tensor no epoch retains is released. Refused while a previous head of
+    /// tensor no epoch retains is released. A retired epoch's KV cache
+    /// segments that no storage backs then leave the buffer pool's segment
+    /// tables ([`Request::Withdraw`]) once no session of the epoch is open, so
+    /// a later session of their layout finds none of them ([`Response::Opened`]).
+    /// Refused while a previous head of
     /// the deployment is connected. Every process of the deployment that
     /// belongs to no current worker is shot down.
     Claim {

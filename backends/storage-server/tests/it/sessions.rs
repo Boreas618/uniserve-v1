@@ -29,8 +29,8 @@ use ::storage::{
 
 use crate::server::PutWhole as _;
 use crate::server::{
-    Running, claimed, engine_head, head, host, key, memfd, publish, scope, server_error, tensor,
-    worker,
+    Running, claimed, device, engine_head, epoch_worker, head, host, key, memfd, publish, scope,
+    server_error, tensor, with_stand_in, worker,
 };
 use crate::transfer::{Gpus, read, serving};
 
@@ -1686,4 +1686,103 @@ pub(crate) fn grow_into_segments(server: &Running) {
     engine.grant(units.clone(), segment(0, 3), 0, 4).unwrap();
     engine.grant(units, segment(0, 4), 4, 4).unwrap();
     assert_eq!(prefill.ask(resize(7)), resized(7));
+}
+
+/// `worker`, a rank, creates the storage of each of `segments` on the GPU, a part of the KV cache
+/// under the key of the byte beside it, as an engine's ranks create a segment before its head
+/// grants it.
+fn create_segments(worker: &mut Client, segments: &[(Segment, u8)]) {
+    let bytes: Vec<std::fs::File> = segments
+        .iter()
+        .map(|(_, byte)| memfd(&[*byte; 4]))
+        .collect();
+    let tensors = segments
+        .iter()
+        .enumerate()
+        .map(|(index, (segment, byte))| {
+            let name = format!("values#{}/{}", segment.epoch, segment.ordinal);
+            tensor(key(*byte), &name, index as u32, 0, Sharing::Private)
+        })
+        .collect();
+    let storages: Vec<_> = segments
+        .iter()
+        .zip(&bytes)
+        .map(|((segment, _), file)| (device(10, Some(*segment)), file.as_fd()))
+        .collect();
+    publish(worker, tensors, &storages).unwrap();
+}
+
+/// The layout every epoch of the test below opens: the prefill arena's memory space is one
+/// layout's, whatever the epoch, and the session asks for none of its units, whose memory the
+/// ranks create once it is open.
+fn shared_layout(epoch: u64) -> Open {
+    let mut open = layout(0);
+    open.epoch = epoch;
+    open.regions[UNITS].units = 0;
+    open
+}
+
+/// A memory space's table holds only the segments whose storage an epoch retains. A target whose
+/// update was rolled back ends without withdrawing what it granted (its drain could not, or its
+/// engine was lost), and the claim that retires it ends its storage: its segments leave the
+/// table with it, so the next target of the layout opens the region with none of them and grants
+/// its own from the first unit. A retired epoch's segment that a successor maps stays, the
+/// successor's.
+#[test]
+fn a_retired_epoch_s_segments_leave_the_table_unless_a_successor_maps_them() {
+    let server = with_stand_in();
+    let ranks = vec![scope("text", 0)];
+    let mut daemon = head(&server.socket);
+    daemon
+        .claim(Claimant::Head, 1, ranks.clone(), Vec::new())
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+    let units = arena("prefill", 0);
+
+    // The target, epoch 2, creates two segments, grants them and ends: its session closes with
+    // both still in the table, and the rollback's claim retires it.
+    let claim = daemon
+        .claim(Claimant::Head, 2, ranks.clone(), Vec::new())
+        .unwrap();
+    let mut rank = epoch_worker(&server.socket, scope("text", 0), 2, claim);
+    create_segments(&mut rank, &[(segment(2, 0), 20), (segment(2, 1), 21)]);
+    let mut target = engine_head(&server.socket, 2, claim);
+    let (opened, _) = target.open_pool(shared_layout(2)).unwrap();
+    assert!(opened.segments[UNITS].is_empty());
+    target.grant(units.clone(), segment(2, 0), 0, 4).unwrap();
+    target.grant(units.clone(), segment(2, 1), 4, 4).unwrap();
+    target.close_pool().unwrap();
+    rank.close().unwrap();
+    daemon
+        .claim(Claimant::Head, 1, ranks.clone(), vec![2])
+        .unwrap();
+
+    // The next target of the layout, epoch 3, finds none of them, and its own segment takes
+    // their units.
+    let claim = daemon
+        .claim(Claimant::Head, 3, ranks.clone(), Vec::new())
+        .unwrap();
+    let mut rank = epoch_worker(&server.socket, scope("text", 0), 3, claim);
+    create_segments(&mut rank, &[(segment(3, 0), 30)]);
+    let mut target = engine_head(&server.socket, 3, claim);
+    let (opened, _) = target.open_pool(shared_layout(3)).unwrap();
+    assert!(opened.segments[UNITS].is_empty(), "{:?}", opened.segments);
+    target.grant(units.clone(), segment(3, 0), 0, 4).unwrap();
+
+    // Epoch 3 is committed; its successor, epoch 4, maps its segment, which outlives epoch 3's
+    // retirement in the table.
+    daemon.publish(vec![3]).unwrap();
+    let claim = daemon
+        .claim(Claimant::Head, 4, ranks.clone(), Vec::new())
+        .unwrap();
+    let mut successor = epoch_worker(&server.socket, scope("text", 0), 4, claim);
+    successor
+        .get(vec![key(30)], Mode::Standby, Vec::new())
+        .unwrap();
+    target.close_pool().unwrap();
+    rank.close().unwrap();
+    let claim = daemon.claim(Claimant::Head, 4, ranks, vec![3]).unwrap();
+    let mut next = engine_head(&server.socket, 4, claim);
+    let (opened, _) = next.open_pool(shared_layout(4)).unwrap();
+    assert_eq!(opened.segments[UNITS], [(segment(3, 0), 0, 4)]);
 }

@@ -1347,6 +1347,63 @@ impl Pools {
         withdrawn
     }
 
+    /// Withdraws from every memory space of `deployment`'s pool the segments of the retired
+    /// `epochs` whose storage the server retains no more (`retained` lists the segments of the
+    /// deployment's storages it still holds), each table's last first, as [`Self::withdraw`]
+    /// does. An engine withdraws its segments before its ranks release them; one that ended
+    /// without withdrawing them (its drain's shrink stopped short, or it was lost) leaves them in
+    /// the table, where a later session of the layout would map memory nothing backs and be
+    /// refused its own grants over their units. A segment a successor maps is retained by it and
+    /// stays, the successor's. A withdrawal the pool refuses (a block still holds a unit of the
+    /// segment) leaves the segment, and is logged.
+    pub(super) fn forget_retired(
+        &mut self,
+        deployment: &str,
+        epochs: &[u64],
+        retained: &BTreeSet<Segment>,
+    ) {
+        // The pool numbers its regions from 0 without gaps; a number it gives no region names
+        // none. Each region's table is read after the withdrawals of the regions before it, so a
+        // space two regions share is withdrawn from once.
+        for number in 0..=u8::MAX {
+            let Some(hosted) = self.deployments.get(deployment) else {
+                return;
+            };
+            let region = hosted.pool.region_name(number).to_owned();
+            if region.is_empty() {
+                return;
+            }
+            let stale: Vec<Segment> = hosted
+                .pool
+                .segments_of(number)
+                .iter()
+                .rev()
+                .map(|&(segment, _, _)| segment)
+                .filter(|segment| epochs.contains(&segment.epoch) && !retained.contains(segment))
+                .collect();
+
+            for segment in stale {
+                match self.withdraw(deployment, &region, segment) {
+                    Ok(()) => tracing::info!(
+                        deployment,
+                        region,
+                        epoch = segment.epoch,
+                        ordinal = segment.ordinal,
+                        "a retired epoch's segment that no storage backs left its memory space"
+                    ),
+                    Err(refusal) => tracing::warn!(
+                        deployment,
+                        region,
+                        epoch = segment.epoch,
+                        ordinal = segment.ordinal,
+                        %refusal,
+                        "a retired epoch's segment that no storage backs stays in its memory space"
+                    ),
+                }
+            }
+        }
+    }
+
     /// Opens an engine's session with the pool of `deployment`
     /// ([`BufferPool::admit`]), one of the sessions its epoch may have
     /// (an engine and its standby each open one), and a queue pair per
