@@ -9,6 +9,7 @@ EXTENDS Contexts
 
 NoHit == "hit" \notin seen                    \* a request maps another's shared positions
 NoSnapshotHit == "snapshotHit" \notin seen    \* ... and starts an overwritten value from a snapshot
+NoSnapshotReleased == "snapshotReleased" \notin seen    \* ... and a commit releases the snapshot a request held
 NoRejected == "rejected" \notin seen          \* a step's draft is rejected
 NoDone == "done" \notin seen                  \* a request reaches its length
 NoWindow == "window" \notin seen              \* a window drops positions

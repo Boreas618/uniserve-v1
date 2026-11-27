@@ -62,6 +62,7 @@ CmNewSnaps(r, snaps) == {c \in snaps : ~Found(CmG(r), CmSnapKey(r, c))}
 CmT(r, snaps) ==
     [c \in Contexts |-> [k \in Indices |->
         IF c \in snaps /\ k * B = CmBoundary(r) THEN Ref(CmSnapKey(r, c))
+        ELSE IF c \in snaps /\ "SnapshotsHeld" \notin Hazards THEN None
         ELSE IF c \in Appended THEN CmNewTab(r, c, k)
         ELSE tab[r][c][k]]]
 CmPval(r, snaps) ==
@@ -555,7 +556,9 @@ LEMMA CommitCell ==
 LEMMA CommitCellOw ==
   ASSUME NEW r, NEW snaps \in SUBSET Overwritten, NEW c \in Overwritten, NEW k \in Indices
   PROVE  CmT(r, snaps)[c][k] =
-           IF c \in snaps /\ k * B = CmBoundary(r) THEN Ref(CmSnapKey(r, c)) ELSE tab[r][c][k]
+           IF c \in snaps /\ k * B = CmBoundary(r) THEN Ref(CmSnapKey(r, c))
+           ELSE IF c \in snaps THEN None
+           ELSE tab[r][c][k]
   <1>1. c \in Contexts /\ c \notin Appended
     BY AppendedDisjointOverwritten DEF Overwritten
   <1> QED
@@ -743,8 +746,8 @@ LEMMA CommitTType ==
         BY <1>1, CellProps
       <3> QED
         BY <3>1, <3>2 DEF CmNewTab
-    <2>4. tab[r][c][k] \in Cell
-      BY <1>1
+    <2>4. tab[r][c][k] \in Cell /\ None \in Cell
+      BY <1>1, CellProps
     <2> QED
       BY <2>1, <2>3, <2>4 DEF CmT
   <1> QED
@@ -998,7 +1001,7 @@ THEOREM StepCommit ==
           OBVIOUS
         <4>1. tab[r][c][k] # Own
           BY <1>R, <1>1 DEF RInv, ReqI
-        <4>2. Ref(CmSnapKey(r, c)) # Own
+        <4>2. Ref(CmSnapKey(r, c)) # Own /\ None # Own
           BY CellProps
         <4> QED
           BY <4>1, <4>2, CommitCellOw
@@ -1035,8 +1038,12 @@ THEOREM StepCommit ==
           <5> QED
             BY <5>3, <5>4
         <4>3. CASE c \in Overwritten /\ ~(c \in snaps /\ k * B = CmBoundary(r))
-          <5>1. CmT(r, snaps)[c][k] = tab[r][c][k]
+          (* A snapshot the commit released maps nothing: the cell is a reference *)
+          (* the request held before.                                             *)
+          <5>0. CmT(r, snaps)[c][k] = tab[r][c][k] \/ CmT(r, snaps)[c][k] = None
             BY <4>3, CommitCellOw
+          <5>1. CmT(r, snaps)[c][k] = tab[r][c][k]
+            BY <5>0, CellProps
           <5>2. Found(grp[r], KeyOf(tab[r][c][k]))
             BY <1>R, <5>1 DEF RInv, IsoI
           <5> QED
@@ -1080,8 +1087,11 @@ THEOREM StepCommit ==
         <4>2. SaltOf(CmSnapKey(r, c)) = Salt[r] /\ SaltOf(CmPubKey(r, c, k)) = Salt[r]
           BY SaltOfKey DEF CmSnapKey, CmPubKey
         <4>3. CASE c \in Overwritten
-          <5>1. CmT(r, snaps)[c][k] = Ref(CmSnapKey(r, c)) \/ CmT(r, snaps)[c][k] = tab[r][c][k]
+          <5>0. CmT(r, snaps)[c][k] = Ref(CmSnapKey(r, c)) \/ CmT(r, snaps)[c][k] = tab[r][c][k]
+                \/ CmT(r, snaps)[c][k] = None
             BY <4>3, CommitCellOw
+          <5>1. CmT(r, snaps)[c][k] = Ref(CmSnapKey(r, c)) \/ CmT(r, snaps)[c][k] = tab[r][c][k]
+            BY <5>0, CellProps
           <5> QED
             BY <4>1, <4>2, <5>1, CellProps
         <4>4. CASE c \in Appended

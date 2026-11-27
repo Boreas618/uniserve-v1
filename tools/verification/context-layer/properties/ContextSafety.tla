@@ -55,6 +55,10 @@
 (*                  made private: a shortage or a withdrawal releases only *)
 (*                  blocks the pool holds and drops, unreleased, the ones  *)
 (*                  only an unplaced reservation made private              *)
+(*   C20 OneSnapshot a request holds at most one snapshot of each          *)
+(*                  overwritten context: a commit that snapshots releases  *)
+(*                  the one it held, so what a request holds of a          *)
+(*                  recurrent state does not grow with its record          *)
 (***************************************************************************)
 EXTENDS Contexts
 
@@ -228,6 +232,12 @@ WithdrawReleasesHeld ==
           Withdraw(r) =>
               /\ \A x \in WithdrawReleased(r) : ~UnplacedGrew(r, x[1], x[2])
               /\ \A x \in WithdrawDropped(r) : UnplacedGrew(r, x[1], x[2])]_vars
+
+\* C20: a request holds at most one snapshot of each overwritten context: its
+\* admission maps one, and a commit that takes one releases the one it held.
+OneSnapshot ==
+    \A r \in Requests, c \in Overwritten, k1, k2 \in Indices :
+        IsRef(tab[r][c][k1]) /\ IsRef(tab[r][c][k2]) => k1 = k2
 
 HandoffKeeps ==
     [][\A r \in Requests :

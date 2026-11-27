@@ -2029,7 +2029,11 @@ pub open(crate) spec fn commit_clear(pre: Contexts, p: Request, c: int, k: int, 
     &&& x < p.steps@[0].top as int + ahead as int
 }
 
-/// The new cell `(c, k)` of the landing request.
+/// The new cell `(c, k)` of the landing request. An overwritten context that takes a snapshot
+/// holds that snapshot alone: every snapshot it held before (the one its admission mapped, or one
+/// an earlier commit took) is released, staying in the group's catalogue for later requests, so
+/// a request holds at most one snapshot of each overwritten context however many boundaries it
+/// commits. An overwritten context that takes none keeps its cells.
 pub open(crate) spec fn commit_cell(pre: Contexts, p: Request, snapshots: Seq<usize>, c: int, k: int, cell: Cell) -> bool {
     let b = pre.block_size as int;
     if commit_snap(pre, p, snapshots, c) && (k + 1) * b == commit_boundary(pre, p) {
@@ -2042,6 +2046,8 @@ pub open(crate) spec fn commit_cell(pre: Contexts, p: Request, snapshots: Seq<us
         } else {
             cell == p.tab@[c]@[k]
         }
+    } else if commit_snap(pre, p, snapshots, c) {
+        cell == Cell::Empty
     } else {
         cell == p.tab@[c]@[k]
     }

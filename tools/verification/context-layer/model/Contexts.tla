@@ -535,7 +535,8 @@ Forward(r) ==
 
 \* The oldest step's result lands: the request commits the positions that
 \* stood and records the tokens they leave; it publishes the blocks they
-\* filled, keeps a snapshot at the deepest block boundary they crossed, drops
+\* filled, keeps a snapshot at the deepest block boundary they crossed in
+\* place of the one the request held before, drops
 \* what left a window, and releases the private positions no step in flight
 \* still has reserved, the landed step's `ahead` among them. The positions the
 \* step computed past them are cleared where no later step that ran wrote
@@ -617,8 +618,13 @@ Commit(r) ==
         LET snaps == IF boundary > 0 THEN listed ELSE {}
             snapKey(c) == SnapKey(ver, c, Salt[r], s.inputs, boundary)
             newSnaps == {c \in snaps : ~Found(g, snapKey(c))}
+            \* A context that takes a snapshot holds it alone: the snapshot it
+            \* held before (its admission's, or an earlier commit's) is released
+            \* and stays in the group for later requests. `SnapshotsHeld` keeps
+            \* holding every snapshot the request took.
             t == [c \in Contexts |-> [k \in Indices |->
                     IF c \in snaps /\ k * B = boundary THEN Ref(snapKey(c))
+                    ELSE IF c \in snaps /\ "SnapshotsHeld" \notin Hazards THEN None
                     ELSE IF c \in Appended THEN newTab(c, k)
                     ELSE tab[r][c][k]]]
         IN
@@ -652,6 +658,10 @@ Commit(r) ==
               \cup (IF rest # <<>> /\ Head(rest).fwd THEN {"landedBehind"} ELSE {})
               \cup (IF \E c \in Appended, k \in Indices : unheld(c, k) THEN {"window"} ELSE {})
               \cup (IF \E c \in Appended, k \in Indices : dup(c, k) THEN {"deduplicated"} ELSE {})
+              \* A commit that snapshots released a snapshot the request held.
+              \cup (IF ~done /\ \E c \in Overwritten, k \in Indices :
+                        IsRef(tab[r][c][k]) /\ tab'[r][c][k] = None
+                     THEN {"snapshotReleased"} ELSE {})
               \cup (IF ("moved" \o r) \in seen THEN {"movedCommit"} ELSE {})
               \cup (IF ("faultKept" \o r) \in seen THEN {"faultCommit"} ELSE {})
               \* A step past the bound the schedule gives: an import's.
