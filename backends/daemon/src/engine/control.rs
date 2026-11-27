@@ -560,9 +560,19 @@ impl EngineControl {
     /// on their process links, so these connections carry only requests once they serve; the
     /// scheduler node's client holds its peers'. `stats` receives its schedulers' statistics.
     ///
+    /// Every engine is welcomed before any start is awaited, as a start of this control's own
+    /// welcomes its world ([`Self::start`]): an engine starts nothing before its welcome, and the
+    /// scheduler node's start waits for every peer of a world that spans hosts to register on the
+    /// world's peer channel, so a peer left unwelcomed until the scheduler node parked would hold
+    /// both starts until the world's join bound failed them. The starts are then awaited
+    /// together, and the first that fails or whose link closes ends the join.
+    ///
     /// The update supervises its targets' processes on a connection of its own, so this daemon
     /// is not told here of a target that exits before it dials: the update is, and abandons
-    /// itself, and its follower then cancels `abandoned`, which ends the wait for the dial.
+    /// itself, and its follower then cancels `abandoned`, which ends the wait for the dial. The
+    /// start itself has no bound: an engine loads its ranks, its package's module and captures
+    /// its graphs before it states that it parked, and one that exits meanwhile closes its
+    /// request link, which ends the wait ([`await_starts`]).
     ///
     /// # Errors
     ///
@@ -576,44 +586,42 @@ impl EngineControl {
         stats: StatsSink,
         abandoned: &Cancellation,
     ) -> anyhow::Result<EngineClient> {
+        let mut links = Vec::with_capacity(processes.len());
+        for (_, engine) in processes {
+            let (reader, mut writer, hello) =
+                self.accept(*engine, Exits::Unreported, Some(abandoned))?;
+            let version = welcome(&mut writer, &hello, *engine)?;
+            links.push((reader, writer, hello, version));
+        }
+
+        let mut readers: Vec<&mut Connection> =
+            links.iter_mut().map(|(reader, ..)| reader).collect();
+        let started = await_starts(&mut readers, processes)?;
+
         let mut clients = Vec::with_capacity(processes.len());
         let mut sinks = std::iter::once(stats);
-        for (host, engine) in processes {
+        for (((reader, writer, hello, version), (info, known)), (host, engine)) in
+            links.into_iter().zip(started).zip(processes)
+        {
+            tracing::info!(engine, host, build = %hello.build, version, "the update's target joined this daemon");
             // A peer holds no scheduler, so it reports no statistics.
             let sink = sinks.next().unwrap_or_else(|| Box::new(|_| {}));
-            clients.push(self.join(*engine, epoch, sink, abandoned)?.on_host(host));
+            // The update supervises the process on a connection of its own; this daemon's
+            // supervision stops it all the same, by its launch number.
+            let process = EngineProcess {
+                engine: *engine,
+                processes: self.processes.clone(),
+                control: None,
+            };
+            clients.push(
+                EngineClient::new(reader, writer, epoch, info, known, sink, process)?
+                    .speaking(version)
+                    .on_host(host),
+            );
         }
         let mut clients = clients.into_iter();
         let scheduler = clients.next().context("a target of no engine")?;
         Ok(scheduler.with_peers(clients.collect()))
-    }
-
-    /// Joins the one target engine `engine` of [`Self::join_target`].
-    ///
-    /// The start itself has no bound: an engine loads its ranks, its package's module and
-    /// captures its graphs before it states that it parked, and one that exits meanwhile closes
-    /// its request link, which ends the wait ([`await_start`]).
-    fn join(
-        &self,
-        engine: u64,
-        epoch: u64,
-        stats: StatsSink,
-        abandoned: &Cancellation,
-    ) -> anyhow::Result<EngineClient> {
-        let (mut reader, mut writer, hello) =
-            self.accept(engine, Exits::Unreported, Some(abandoned))?;
-        let version = welcome(&mut writer, &hello, engine)?;
-        let (info, known) = await_start(&mut reader)?;
-        tracing::info!(engine, build = %hello.build, version, "the update's target joined this daemon");
-        // The update supervises the process on a connection of its own; this daemon's supervision
-        // stops it all the same, by its launch number.
-        let process = EngineProcess {
-            engine,
-            processes: self.processes.clone(),
-            control: None,
-        };
-        EngineClient::new(reader, writer, epoch, info, known, stats, process)
-            .map(|client| client.speaking(version))
     }
 
     /// Takes over the engine `engine` a daemon this one replaced started,
@@ -1279,22 +1287,50 @@ pub(crate) fn start_state(state: wire::State) -> anyhow::Result<Option<(EngineIn
     Ok(Some((info.try_into()?, ended)))
 }
 
-/// Reads the request link `reader` of an engine this daemon welcomed until the engine states how
-/// its start ended, and returns that: the state, parked or serving, with what the engine serves.
-/// The read ends with that state or with the link.
+/// Reads the request links `readers` of the engines `engines` (by host and launch number, in the
+/// links' order), which this daemon welcomed, until each engine states how its start ended, and
+/// returns that in the same order: the state, parked or serving, with what the engine serves. The
+/// wait blocks on every link at once, so the first start that fails or link that closes ends it
+/// whichever engine it is.
 ///
 /// # Errors
 ///
-/// When the start failed, with the engine's reason; when the link fails or closes first; and as
-/// [`start_state`] refuses the state.
-pub(crate) fn await_start(reader: &mut Connection) -> anyhow::Result<(EngineInfo, EngineState)> {
+/// When a start failed, with the engine's reason; when a link fails or closes before its engine
+/// stated how its start ended; and as [`start_state`] refuses a state.
+fn await_starts(
+    readers: &mut [&mut Connection],
+    engines: &[(String, u64)],
+) -> anyhow::Result<Vec<(EngineInfo, EngineState)>> {
+    let mut started: Vec<Option<(EngineInfo, EngineState)>> =
+        (0..readers.len()).map(|_| None).collect();
     loop {
-        let (frame, _) = reader.recv_next_with::<wire::FromEngine>()?;
-        if let Some(wire::from_engine::Kind::State(state)) = frame.kind
-            && let Some(started) = start_state(state)?
-        {
-            return Ok(started);
+        for (index, reader) in readers.iter_mut().enumerate() {
+            let (host, engine) = &engines[index];
+            while started[index].is_none() {
+                let message = reader
+                    .try_recv::<wire::FromEngine>()
+                    .with_context(|| format!("engine {engine} on {host} as it started"))?;
+                let Some(message) = message else {
+                    break;
+                };
+                if let Some(wire::from_engine::Kind::State(state)) = message.kind {
+                    started[index] =
+                        start_state(state).with_context(|| format!("engine {engine} on {host}"))?;
+                }
+            }
         }
+        if started.iter().all(Option::is_some) {
+            return Ok(started.into_iter().flatten().collect());
+        }
+
+        // A state, or a close, on any link still starting ends the wait.
+        let mut descriptors = Vec::new();
+        for (index, reader) in readers.iter().enumerate() {
+            if started[index].is_none() {
+                descriptors.extend(reader.poll_fds());
+            }
+        }
+        service::wait_ready(&mut descriptors, None)?;
     }
 }
 
