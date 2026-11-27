@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ctypes
 import importlib.util
+import math
 import subprocess
 import sys
 import types
@@ -193,6 +194,25 @@ def program(tmp_path_factory):
     return build
 
 
+def selections(visible: list[int], topk: int) -> torch.Tensor:
+    """Each token's ``topk`` selected groups, as the indexer states them.
+
+    A token lists distinct groups among the ``visible`` ones its position
+    completes, in a scrambled order, and ``-1`` for the rest. The groups must
+    be distinct: a kernel that removes repeated groups itself (the grouped
+    attention without its separate dedup pass) keeps whichever copy its
+    threads claim first, so a list with repeats is attended in an order that
+    varies from launch to launch.
+    """
+    rows = []
+    for seen in visible:
+        # Multiplying by a unit modulo `seen` permutes the groups 0..seen-1.
+        unit = next(u for u in (7, 11, 13, 17, 19) if math.gcd(u, seen) == 1)
+        groups = [(g * unit) % seen for g in range(min(seen, topk))]
+        rows.append(groups + [-1] * (topk - len(groups)))
+    return torch.tensor(rows, dtype=torch.int32, device="cuda")
+
+
 def mirrored(planes: Planes, before: torch.Tensor) -> torch.Tensor:
     """The arena ``before`` with the contiguous planes' logical pages."""
     expected = before.clone()
@@ -363,11 +383,7 @@ def test_attention_reads_keys_and_entries_through_the_page_stride(
     # Each token selects groups its position completes, as the indexer does:
     # a group past it would read past the request's pages.
     visible = [(p + 1) // ratio for p in positions.tolist()]
-    listed = torch.tensor(
-        [[(g * 7) % seen for g in range(topk)] for seen in visible],
-        dtype=torch.int32,
-        device="cuda",
-    )
+    listed = selections(visible, topk)
     sink = torch.zeros(heads, dtype=torch.float32, device="cuda")
     grid = (
         (min(tokens * parts, 2 * 148), 1, 1)
@@ -657,11 +673,7 @@ def test_grouped_attention_reads_keys_and_entries_through_the_page_stride(
     ).to(torch.bfloat16)
     if topk:
         visible = [(p + 1) // ratio for p in positions.tolist()]
-        listed = torch.tensor(
-            [[(g * 7) % seen for g in range(topk)] for seen in visible],
-            dtype=torch.int32,
-            device="cuda",
-        )
+        listed = selections(visible, topk)
     else:
         # A window-only layer's list is its positions (`list_arg`).
         listed = positions
