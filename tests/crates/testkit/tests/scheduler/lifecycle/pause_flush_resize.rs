@@ -205,6 +205,41 @@ fn a_prompt_within_the_growth_outstanding_waits_for_it_and_runs() {
     assert_eq!(harness.tokens(waiting).len(), 2);
 }
 
+/// A continuation migrated to a promoted target whose arena holds its first segments alone, with
+/// its growth into the predecessor's memory outstanding, is admitted rather than rejected, waits
+/// for the room the rest of its record needs, and runs to its end once the arena grew; so does a
+/// request that arrives fresh beside it.
+#[test]
+fn a_continuation_at_a_promoted_target_s_first_segments_waits_for_its_growth() {
+    let mut harness = Deployment::tokens().build();
+    let kv = harness.region("kv-0");
+    assert_eq!(harness.resize("kv-0", 8), 8);
+    harness.apply(Message::Growing(kv, Some(256)));
+
+    // Ten blocks of record: a prompt of nine and the token its predecessor generated, more than
+    // the eight units the arena holds now.
+    let mut continuation = token(1, 39, 3);
+    continuation.generated_token_ids = vec![7];
+    let migrated = harness.submit(continuation);
+    let fresh = harness.submit(token(2, 40, 2));
+    harness.run(50);
+    for id in [migrated, fresh] {
+        assert!(harness.terminal(id).is_none(), "{:?}", harness.events(id));
+    }
+
+    assert_eq!(harness.resize("kv-0", 256), 256);
+    harness.apply(Message::Growing(kv, None));
+    harness.run_until(200, |harness| {
+        harness.terminal(migrated).is_some() && harness.terminal(fresh).is_some()
+    });
+    assert!(
+        harness.finished_with(migrated, FinishReason::MaxTokens),
+        "{:?}",
+        harness.events(migrated)
+    );
+    assert!(harness.finished_with(fresh, FinishReason::MaxTokens));
+}
+
 /// A prompt that waits for an arena's growth is decided when the growth ends short of it: once
 /// no growth is outstanding and the arena still does not hold it, it ends with an error rather
 /// than wait for room nothing will bring.
