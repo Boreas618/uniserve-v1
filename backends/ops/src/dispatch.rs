@@ -263,24 +263,72 @@ pub fn module_named(source: &Named, constants: &[(String, Value)]) -> Result<Mod
     let context = context::current("a module")?;
     let generation = generation_of(&context, &source.name())?;
     let key = generation.named_key(source, constants)?;
+    remember_once(&generation, &key, source, constants)?;
+    reached(&context, generation, key, source.name())
+}
+
+/// [`module_named`] of the source and constants `message` names: the bytes a package's kernel
+/// sent for its module (`evoserve::base::module`), which `decode` reads. The context's generation
+/// keys each message once and finds every later one by its bytes
+/// ([`crate::Generation::message_key`]), so a kernel launched at every step costs one digest of
+/// its message, not a decode and a key digest; what the key stands for is remembered as
+/// [`module_named`] remembers it.
+///
+/// # Errors
+///
+/// As [`module_named`]; [`Error::Compile`] with what `decode` refuses of the message.
+pub fn module_message(
+    message: &[u8],
+    decode: impl FnOnce(&[u8]) -> std::result::Result<(Named, Vec<(String, Value)>), String>,
+) -> Result<Module> {
+    let decode = |message: &[u8]| {
+        decode(message).map_err(|error| Error::Compile(format!("a module message: {error}")))
+    };
+    let context = context::current("a module")?;
+    let Some(generation) = context.state().kernels.clone() else {
+        let (source, _) = decode(message)?;
+        return Err(no_generation(&source.name()));
+    };
+    let named = generation.message_key(message, decode)?;
+    remember_once(&generation, &named.key, &named.source, &named.constants)?;
+    reached(&context, generation, named.key.clone(), named.source.name())
+}
+
+/// Remembers what `key`, the key `generation` computed of `source` with `constants`, stands for,
+/// unless it is remembered: a key [`Module::forget_requests`] dropped is remembered again by the
+/// next call that reaches it.
+fn remember_once(
+    generation: &crate::Generation,
+    key: &Key,
+    source: &Named,
+    constants: &[(String, Value)],
+) -> Result<()> {
     if !NAMED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .contains_key(&key)
+        .contains_key(key)
     {
-        let request = generation.named_request(&key, source, constants)?;
-        remember_named(&key, request, (source.clone(), constants.to_vec()));
+        let request = generation.named_request(key, source, constants)?;
+        remember_named(key, request, (source.clone(), constants.to_vec()));
     }
-    reached(&context, generation, key, source.name())
+    Ok(())
 }
 
 /// The generation the installed `context` launches, which keys a module of the source `name`.
 fn generation_of(context: &Context, name: &str) -> Result<Arc<crate::Generation>> {
-    context.state().kernels.clone().ok_or_else(|| {
-        Error::Compile(format!(
-            "{name}: the context's generation states no device a module is compiled for"
-        ))
-    })
+    context
+        .state()
+        .kernels
+        .clone()
+        .ok_or_else(|| no_generation(name))
+}
+
+/// The refusal of a module of the source `name` under a context whose generation states no
+/// device.
+fn no_generation(name: &str) -> Error {
+    Error::Compile(format!(
+        "{name}: the context's generation states no device a module is compiled for"
+    ))
 }
 
 /// The module of `key` a call reached under `context` and its `generation`: recorded among the

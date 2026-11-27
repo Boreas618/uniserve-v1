@@ -71,6 +71,26 @@ pub struct Generation {
     /// The kernel sources the packages' kernels name their files in ([`Sources`]): what the key of
     /// a module of a package's kernel is computed from.
     sources: Arc<Sources>,
+    /// The keys of the modules packages' kernels named under this generation, by the message
+    /// that named each ([`Self::message_key`]). A key is a function of the message, `build` and
+    /// `sources` alone, so the memo is this generation's own: it starts empty whenever either
+    /// is set and in every successor, and goes with the generation.
+    message_keys: MessageKeys,
+}
+
+/// The module keys of the messages packages' kernels sent under one generation
+/// ([`Generation::message_key`]): each message's entry under the XXH3 digest of its bytes, the
+/// bytes kept to tell two messages of one digest apart.
+#[derive(Default)]
+struct MessageKeys(Mutex<HashMap<u64, Vec<Arc<MessageKey>>>>);
+
+/// What one message a package's kernel sent names under a generation: the source and constants it
+/// decodes to, and the key of their module.
+pub(crate) struct MessageKey {
+    message: Box<[u8]>,
+    pub(crate) key: Key,
+    pub(crate) source: crate::dispatch::Named,
+    pub(crate) constants: Vec<(String, compile::Value)>,
 }
 
 impl Generation {
@@ -88,6 +108,7 @@ impl Generation {
             modules: HashMap::new(),
             build,
             sources,
+            message_keys: MessageKeys::default(),
         }
     }
 
@@ -95,6 +116,7 @@ impl Generation {
     #[must_use]
     pub fn with_build(mut self, build: Arc<Build>) -> Self {
         self.build = Some(build);
+        self.message_keys = MessageKeys::default();
         self
     }
 
@@ -103,6 +125,7 @@ impl Generation {
     #[must_use]
     pub fn with_sources(mut self, sources: Arc<Sources>) -> Self {
         self.sources = sources;
+        self.message_keys = MessageKeys::default();
         self
     }
 
@@ -315,7 +338,63 @@ impl Generation {
             modules: self.modules.clone(),
             build: self.build.clone(),
             sources: Arc::clone(&self.sources),
+            message_keys: MessageKeys::default(),
         }
+    }
+
+    /// The key of the module `message` names, the bytes a package's kernel sent for it
+    /// (`evoserve::base::module`), as [`Self::named_key`] computes it of the source and constants
+    /// `decode` reads of the message; with them.
+    ///
+    /// A kernel sends the same message at every launch, and the key is a function of the message,
+    /// this generation's build and its sources: the first message of its bytes is decoded and
+    /// keyed, and every later one is found by the XXH3 digest of its bytes and the bytes
+    /// themselves. That replaces a decode and a key digest over the source's files at each
+    /// launch of a step with one digest of the message.
+    ///
+    /// # Errors
+    ///
+    /// What `decode` refuses of the message; what [`Self::named_key`] refuses of its source.
+    pub(crate) fn message_key(
+        &self,
+        message: &[u8],
+        decode: impl FnOnce(&[u8]) -> Result<(crate::dispatch::Named, Vec<(String, compile::Value)>)>,
+    ) -> Result<Arc<MessageKey>> {
+        let digest = xxhash_rust::xxh3::xxh3_64(message);
+        let found = self
+            .message_keys
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&digest)
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|entry| *entry.message == *message)
+                    .map(Arc::clone)
+            });
+        if let Some(found) = found {
+            return Ok(found);
+        }
+
+        // Keyed outside the lock: two threads that key one message at once compute the same key,
+        // and the second entry is never found (the first stands before it).
+        let (source, constants) = decode(message)?;
+        let key = self.named_key(&source, &constants)?;
+        let entry = Arc::new(MessageKey {
+            message: message.into(),
+            key,
+            source,
+            constants,
+        });
+        self.message_keys
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(digest)
+            .or_default()
+            .push(Arc::clone(&entry));
+        Ok(entry)
     }
 }
 
@@ -384,6 +463,94 @@ mod generation_tests {
         assert_ne!(edited, kept_a.key());
         let request = crate::compute::request(edited).unwrap();
         assert_eq!(request.source.files()[0].text, "one, edited");
+    }
+
+    /// A module message is keyed as the source and constants it names are, under the generation
+    /// of the context it is sent under: the same message keeps its key at every launch under one
+    /// generation, takes the edited file's key under a generation of other sources, and what its
+    /// key stands for is remembered again once forgotten.
+    #[test]
+    fn a_module_message_takes_the_key_of_its_source_under_each_generation() {
+        let build = Arc::new(compile::Build {
+            toolchain: "t".to_owned(),
+            target: "sm_100a".to_owned(),
+            device: "NVIDIA GB200".to_owned(),
+        });
+        let serving = Arc::new(
+            Generation::new(1)
+                .with_build(Arc::clone(&build))
+                .with_sources(Arc::new(Sources::of([("kernels", "c.py", "three")]))),
+        );
+        let named = Named {
+            kind: compile::Kind::Triton,
+            module: "m".to_owned(),
+            kernel: Some("k".to_owned()),
+            files: vec![NamedFile {
+                path: "m.py".to_owned(),
+                package: "kernels".to_owned(),
+                file: "c.py".to_owned(),
+            }],
+        };
+        let constants = vec![("BLOCK".to_owned(), compile::Value::Integer(64))];
+        // The message's bytes stand for the source and constants above, as a package's encoding
+        // of them would.
+        let message = b"m.k over kernels/c.py, BLOCK 64";
+        let decode = |bytes: &[u8]| {
+            assert_eq!(bytes, message);
+            Ok((named.clone(), constants.clone()))
+        };
+
+        let keyed = |generation: &Arc<Generation>| {
+            let context = crate::Context::meta(None);
+            context.set_kernels(Arc::clone(generation));
+            let _guard = context.enter();
+            let first = crate::compute::module_message(message, decode).unwrap();
+            let again = crate::compute::module_message(message, decode).unwrap();
+            let by_source = crate::compute::module_named(&named, &constants).unwrap();
+            assert_eq!(first.key(), again.key());
+            assert_eq!(first.key(), by_source.key());
+            first.key().clone()
+        };
+        let served = keyed(&serving);
+
+        let edited = Arc::new(serving.next(2).with_sources(Arc::new(Sources::of([(
+            "kernels",
+            "c.py",
+            "three, edited",
+        )]))));
+        let replaced = keyed(&edited);
+        assert_ne!(replaced, served);
+        assert_eq!(
+            crate::compute::request(&replaced).unwrap().source.files()[0].text,
+            "three, edited"
+        );
+
+        crate::compute::Module::forget_requests(std::slice::from_ref(&served));
+        assert!(crate::compute::request(&served).is_none());
+        assert_eq!(keyed(&serving), served);
+        assert_eq!(
+            crate::compute::request(&served).unwrap().source.files()[0].text,
+            "three"
+        );
+    }
+
+    /// A message that does not decode is refused with what its decoding refuses.
+    #[test]
+    fn a_module_message_that_does_not_decode_is_refused() {
+        let generation = Arc::new(Generation::new(1).with_build(Arc::new(compile::Build {
+            toolchain: "t".to_owned(),
+            target: "sm_100a".to_owned(),
+            device: "NVIDIA GB200".to_owned(),
+        })));
+        let context = crate::Context::meta(None);
+        context.set_kernels(generation);
+        let _guard = context.enter();
+
+        let refused = crate::compute::module_message(b"?", |_| Err("truncated".to_owned()))
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(refused.contains("truncated"), "{refused}");
     }
 
     /// A kernel the deployment's module registers is held by a generation whose registry covers
