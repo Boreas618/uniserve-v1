@@ -271,6 +271,10 @@ pub struct ReferenceLimits {
     pub image_short_edge: u32,
 }
 
+/// The rungs of a deployment's condition rows ([`ConditionPacking::rungs`]): the condition
+/// capacity in eight even steps.
+pub const CONDITION_RUNGS: u32 = 8;
+
 /// How a denoiser lays a request's conditions into its rows, and how many it holds.
 ///
 /// A sparse denoiser attends whole tiles, so each condition's audio and each condition's pixels
@@ -296,6 +300,41 @@ impl ConditionPacking {
             capacity,
             tile_rows: NonZeroU32::MIN,
             video_tile: [NonZeroU32::MIN; 3],
+        }
+    }
+
+    /// The condition-row rungs a request is computed in: [`CONDITION_RUNGS`] even steps up to the
+    /// capacity's whole tiles (the most a request's conditions, which fill whole tiles, can
+    /// take), each rounded up to whole tiles, without repeats; none for a denoiser that takes no
+    /// condition. A request's conditions are padded
+    /// to the smallest rung that holds them ([`Self::rung`]), so the deployment computes, and its
+    /// profile compiles and captures, a bounded set of condition extents, each request at most
+    /// one step's rows above its own.
+    pub fn rungs(&self) -> Vec<u32> {
+        let tile = self.tile_rows.get();
+        let top = self.capacity / tile * tile;
+        let mut rungs: Vec<u32> = Vec::new();
+        for step in 1..=CONDITION_RUNGS {
+            let rows = u64::from(top) * u64::from(step) / u64::from(CONDITION_RUNGS);
+            let rung = (rows as u32).next_multiple_of(tile).min(top);
+            if rung > 0 && rungs.last() != Some(&rung) {
+                rungs.push(rung);
+            }
+        }
+        rungs
+    }
+
+    /// The rung a request whose conditions take `rows` rows is computed in: none for a request
+    /// without conditions, else the smallest rung that holds them ([`Self::rungs`]); rows above
+    /// the capacity, which admission refuses, keep their own count.
+    pub fn rung(&self, rows: u32) -> u32 {
+        match rows {
+            0 => 0,
+            _ => self
+                .rungs()
+                .into_iter()
+                .find(|rung| *rung >= rows)
+                .unwrap_or(rows),
         }
     }
 

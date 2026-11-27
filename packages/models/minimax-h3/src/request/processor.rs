@@ -555,10 +555,17 @@ impl H3Processor {
 
     /// The record of a lowered request: what it generates, its prompt and conditions, and the
     /// capacities the deployment `served` computes it in: the smallest of its prompt capacities
-    /// that holds the prompt (the prompt's own length when it states none), the request's own
-    /// condition rows as its rung, the deployment's condition capacity and the frames of its
-    /// longest output.
+    /// that holds the prompt (the prompt's own length when it states none), the smallest
+    /// condition-row rung that holds its conditions ([`ConditionPacking::rung`]), the
+    /// deployment's condition capacity and the frames of its longest output.
     fn record(&self, input: VideoInput, served: &Served) -> Media {
+        let rung = self.denoiser.condition_packing.rung(input.condition_rows);
+        self.record_in(input, served, rung)
+    }
+
+    /// The record of a lowered request computed in the condition-row rung `rung`, which holds its
+    /// conditions ([`Self::record`]).
+    fn record_in(&self, input: VideoInput, served: &Served, rung: u32) -> Media {
         let prompt = u32::try_from(input.prompt_token_ids.len()).unwrap_or(u32::MAX);
         let text_rows = served
             .text_capacities
@@ -591,7 +598,7 @@ impl H3Processor {
             condition_rows: input.condition_rows,
             capacity: Capacity {
                 text_rows,
-                condition_rows: input.condition_rows,
+                condition_rows: rung,
                 max_condition_rows: self.denoiser.condition_packing.capacity,
                 max_frames,
             },
@@ -1143,6 +1150,32 @@ impl H3Processor {
         inputs
     }
 
+    /// The records the base's profile run computes ([`Processor::dummy_requests`]): the
+    /// requests without conditions of [`Self::dummy_inputs`] once, and at every condition-row
+    /// rung ([`ConditionPacking::rungs`]) the conditioned ones the rung holds as its capacity,
+    /// recorded in that rung, so the profile compiles and captures every rung a request can be
+    /// computed in.
+    fn dummy_records(&self, vocabulary: &dyn Vocabulary, served: &Served) -> Vec<Media> {
+        let mut records: Vec<Media> = self
+            .dummy_inputs(vocabulary)
+            .into_iter()
+            .filter(|input| input.condition_rows == 0)
+            .map(|input| self.record_in(input, served, 0))
+            .collect();
+        for rung in self.denoiser.condition_packing.rungs() {
+            let mut at_rung = self.clone();
+            at_rung.denoiser.condition_packing.capacity = rung;
+            records.extend(
+                at_rung
+                    .dummy_inputs(vocabulary)
+                    .into_iter()
+                    .filter(|input| input.condition_rows > 0)
+                    .map(|input| self.record_in(input, served, rung)),
+            );
+        }
+        records
+    }
+
     /// Capabilities JSON value advertised for this deployment.
     pub fn capabilities_value(&self) -> Value {
         let limits = &self.denoiser.references;
@@ -1292,11 +1325,7 @@ impl Processor for H3Processor {
         let deployed = self
             .deployed(served)
             .map_err(|error| SdkError::new(error.to_string()))?;
-        Ok(deployed
-            .dummy_inputs(&BaseVocabulary)
-            .into_iter()
-            .map(|input| deployed.record(input, served))
-            .collect())
+        Ok(deployed.dummy_records(&BaseVocabulary, served))
     }
 
     /// What the deployment `served` generates: the capabilities of the processor bound to it
@@ -1616,6 +1645,83 @@ mod tests {
             refused.to_string().contains("mm_processor_kwargs"),
             "{refused}"
         );
+    }
+
+    /// A deployment's condition rows form eight even rungs up to its capacity's whole tiles: a
+    /// request is computed in the smallest rung that holds its conditions, one without
+    /// conditions in none, and a capacity that is not whole tiles tops out at its whole tiles.
+    #[test]
+    fn condition_rows_climb_eight_rungs_of_whole_tiles() {
+        let tiled = ConditionPacking::tiled(16384, 128, [4, 4, 8]).unwrap();
+        let steps: Vec<u32> = (1..=8).map(|step| step * 2048).collect();
+        assert_eq!(tiled.rungs(), steps);
+        assert_eq!(
+            [0, 128, 2048, 2049, 16384].map(|rows| tiled.rung(rows)),
+            [0, 2048, 2048, 4096, 16384]
+        );
+
+        let ragged = ConditionPacking::tiled(7700, 128, [4, 4, 8]).unwrap();
+        let rungs = ragged.rungs();
+        assert_eq!(rungs.last(), Some(&7680));
+        assert!(rungs.iter().all(|rung| rung % 128 == 0), "{rungs:?}");
+        assert_eq!(rungs.len(), 8);
+
+        assert!(ConditionPacking::dense(0).rungs().is_empty());
+    }
+
+    /// The profile's records cover every rung: at each rung of the deployment's condition rows
+    /// a `ref2va` record computed in that rung whose conditions it holds, and a lowered request
+    /// is recorded in the smallest rung that holds its own conditions.
+    #[test]
+    fn the_profile_computes_every_condition_rung() {
+        let mut processor = processor(&[VideoTask::ReferenceToVideoAudio], 5.0).unwrap();
+        processor.denoiser.references = REFERENCE_LIMITS;
+        let served = Served {
+            sizes: vec![(1344, 768)],
+            max_seconds: Some(5.0),
+            text_capacities: vec![1 << 20],
+            max_condition_rows: Some(16384),
+            blocks: placed(),
+            ..Served::default()
+        };
+        let deployed = processor.deployed(&served).unwrap();
+        let rungs = deployed.denoiser.condition_packing.rungs();
+        assert_eq!(rungs.len(), 8);
+
+        let records = deployed.dummy_records(&CharacterTokenizer, &served);
+        for rung in &rungs {
+            assert!(
+                records
+                    .iter()
+                    .any(|record| record.capacity.condition_rows == *rung
+                        && (1..=*rung).contains(&record.condition_rows)),
+                "no record computed in rung {rung}"
+            );
+        }
+        assert!(
+            records
+                .iter()
+                .all(|record| record.condition_rows <= record.capacity.condition_rows)
+        );
+
+        let mut request = spec(Some((1344, 768)), Some(Length::Seconds(5.0)));
+        request.references.push(Reference {
+            kind: ReferenceKind::Image,
+            frame_index: None,
+            start_time_seconds: None,
+        });
+        let picture = [MediaMetadata::Image(ImageMetadata {
+            width: 640,
+            height: 360,
+        })];
+        let input = deployed
+            .process_with(&request, &picture, &CharacterTokenizer)
+            .unwrap();
+        let rows = input.condition_rows;
+        let media = deployed.record(input, &served);
+        let rung = media.capacity.condition_rows;
+        assert!(rungs.contains(&rung), "{rung} of {rungs:?}");
+        assert!(rung >= rows && rungs.iter().all(|lower| *lower >= rung || *lower < rows));
     }
 
     /// A prompt is computed in a prompt capacity that holds its text and its references' vision
