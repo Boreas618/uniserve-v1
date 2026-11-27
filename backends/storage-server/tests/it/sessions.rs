@@ -833,6 +833,7 @@ pub(crate) fn kv_layout(offset: u32, heads: u32) -> UnitLayout {
             quantized: false,
             index_bytes: 0,
         }],
+        arena: Vec::new(),
     }
 }
 

@@ -755,6 +755,7 @@ mod tests {
                     quantized: false,
                     index_bytes: 0,
                 }],
+                arena: Vec::new(),
             }),
         )];
         let capacities = vec![(GROUP, capacity())];

@@ -1,6 +1,7 @@
 //! The server's side of a handoff's import (`storage::runtime::Request::Import`): the spans
-//! from a lender's units into the importing owner's, which reshard the pages' heads between the
-//! two replicas' layouts ([`crate::handoff`]), run as one pool task.
+//! from a lender's units into the importing owner's, which reshard the pages between the two
+//! replicas' tensor-parallel layouts (`handoff` for whole-unit pages, `arena` for pages of a
+//! device arena), run as one pool task.
 //!
 //! - **A lender of this host** lends in this host's pool: its ranks' places are this server's,
 //!   and the pool holds the blocks the task reads. A read and a push are the same copy here.
@@ -27,6 +28,7 @@ use storage::protocol::{Lent, LentRank, Region, Span};
 use storage::runtime::OwnerId;
 use storage::{Client, Result};
 
+use super::arena;
 use super::handoff::{self, Page, Rank};
 use super::hosts::Here;
 use super::polling::{Notice, Notifier};
@@ -237,15 +239,17 @@ impl Sessions {
     /// importing owner's; `source` the lender's ranks by region and part; `lender` the host of
     /// the lender's server, `None` for this one.
     ///
-    /// The pages of each pair of regions are copied by what the importer's ranks state of them.
-    /// An attention class its layout states is resharded by heads between the two layouts
-    /// ([`handoff::spans`]), over the whole units its pages cover. A class it does not state is
-    /// copied from the lender's rank of the same part, which holds the same partition of it when
-    /// the two replicas share their layout: byte for byte in a region whose ranks hold one field
-    /// (a page of an arena region, which no unit layout describes: an attention block's plane or
-    /// a recurrent state's page), and unit by unit, every field, in one whose units hold several
-    /// (a recurrent state's block beside pages a unit layout states); another count of ranks, or
-    /// pages of other sizes, refuse the import.
+    /// The pages of each pair of regions are copied by what the two sides' ranks state of them.
+    /// An attention class the importer's layout states is resharded by heads between the two
+    /// layouts ([`handoff::spans`]), over the whole units its pages cover. An arena class every
+    /// rank of both sides describes (`UnitLayout::arena`: an attention block's plane or a
+    /// recurrent state's page of a model that states how its fields split over the
+    /// tensor-parallel group) is resharded by the ranges of the model's axes its pages hold
+    /// ([`arena::spans`]). Any other class is copied from the lender's rank of the same part,
+    /// which holds the same partition of it when the two replicas share their layout: byte for
+    /// byte in a region whose ranks hold one field (an arena region), and unit by unit, every
+    /// field, in one whose units hold several (a recurrent state's block beside pages a unit
+    /// layout states); another count of ranks, or pages of other sizes, refuse the import.
     fn import_tasks(
         &self,
         session: &Session,
@@ -284,6 +288,14 @@ impl Sessions {
             };
             let (resharded, whole): (Vec<_>, Vec<_>) =
                 pages.into_iter().partition(|(class, ..)| laid_out(*class));
+            let described = |class: u8| {
+                from_ranks
+                    .values()
+                    .chain(to_ranks.values())
+                    .all(|rank| arena::described(rank, class).is_some())
+            };
+            let (arena_pages, whole): (Vec<_>, Vec<_>) =
+                whole.into_iter().partition(|(class, ..)| described(*class));
 
             if !resharded.is_empty() {
                 let resharded: Vec<Page> = resharded
@@ -304,6 +316,20 @@ impl Sessions {
                     from_ranks,
                     &to_ranks,
                     &resharded,
+                    storage::runtime::transport_from_code(work.transport),
+                )?);
+            }
+            if !arena_pages.is_empty() {
+                let blocks: Vec<arena::Block<'_>> = arena_pages
+                    .iter()
+                    .map(|(class, source, destination, _)| {
+                        (*class, source.as_slice(), destination.as_slice())
+                    })
+                    .collect();
+                placed.extend(arena::spans(
+                    from_ranks,
+                    &to_ranks,
+                    &blocks,
                     storage::runtime::transport_from_code(work.transport),
                 )?);
             }
@@ -599,7 +625,7 @@ fn unit_spans(
 }
 
 /// The one field a rank's units of an arena region hold, which its pages lie in.
-fn sole_field(rank: &Rank) -> std::result::Result<&str, String> {
+pub(super) fn sole_field(rank: &Rank) -> std::result::Result<&str, String> {
     let mut fields = rank.runs.iter().map(|run| run.field.as_str());
     let first = fields
         .next()
@@ -614,8 +640,9 @@ fn sole_field(rank: &Rank) -> std::result::Result<&str, String> {
 }
 
 /// Where byte `byte` of a rank's part of a region lies in `runs`' field `field`: the storage
-/// and the byte's offset in it, and the bytes left of its unit from there.
-fn byte_at(
+/// and the byte's offset in it, and the bytes left of its run from there, which lie one after
+/// another in that storage (consecutive units of a run are consecutive bytes of its storage).
+pub(super) fn byte_at(
     runs: &handoff::RunIndex<'_>,
     field: &str,
     byte: u64,
@@ -635,7 +662,8 @@ fn byte_at(
         at: Some(run.location),
     };
     let offset = run.offset + u64::from(unit - run.first) * run.bytes + within;
-    Ok(((storage, offset), run.bytes - within))
+    let left = u64::from(run.first + run.count - unit) * run.bytes - within;
+    Ok(((storage, offset), left))
 }
 
 /// The one region the pages of a block lie in.

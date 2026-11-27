@@ -8,6 +8,7 @@
 //! video diffusion trajectories), and content-keyed contexts all use the same [`ContextLayout`]
 //! representation.
 
+use evoserve::context::Shard;
 use evoserve_core::contexts::{ContextDecl, Kind};
 use tensor::DType;
 
@@ -72,6 +73,10 @@ pub struct ContextLayout {
     /// (`evoserve::context::Context::every`): one for a field kept at every position, and for
     /// every field of an overwritten context.
     pub strides: Vec<u32>,
+    /// How each field is split over the tensor-parallel group, in the fields' order
+    /// (`evoserve::context::Context::shard`); `None` for a field the model states no split of,
+    /// which moves only between replicas of one layout.
+    pub shards: Vec<Option<Shard>>,
     /// True when this appended context carries ephemeral step rows rather than pool blocks.
     pub ephemeral: bool,
     /// The positions past a step's last one a step writes of this appended context of
@@ -103,6 +108,7 @@ impl ContextLayout {
             name,
             decl,
             strides: vec![1; fields.len()],
+            shards: vec![None; fields.len()],
             fields: vec![fields; layers as usize],
             ephemeral: false,
             ahead: 0,
@@ -124,6 +130,7 @@ impl ContextLayout {
             name,
             decl,
             strides: vec![1; fields.first().map_or(0, Vec::len)],
+            shards: vec![None; fields.first().map_or(0, Vec::len)],
             fields,
             ephemeral: false,
             ahead: 0,
@@ -145,6 +152,7 @@ impl ContextLayout {
             name,
             decl,
             strides: vec![1; fields.len()],
+            shards: vec![None; fields.len()],
             fields: vec![fields],
             ephemeral: false,
             ahead: 0,
@@ -163,6 +171,7 @@ impl ContextLayout {
             decl,
             fields: Vec::new(),
             strides: Vec::new(),
+            shards: Vec::new(),
             ephemeral: true,
             ahead: 0,
             after: 0,
@@ -174,6 +183,14 @@ impl ContextLayout {
     #[must_use]
     pub fn strides(mut self, strides: Vec<u32>) -> Self {
         self.strides = strides;
+        self
+    }
+
+    /// This context, its fields split over the tensor-parallel group as `shards` states, in
+    /// their order.
+    #[must_use]
+    pub fn shards(mut self, shards: Vec<Option<Shard>>) -> Self {
+        self.shards = shards;
         self
     }
 

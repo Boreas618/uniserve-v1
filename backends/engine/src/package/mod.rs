@@ -839,6 +839,7 @@ fn layout(
             ContextLayout::content(name.clone(), bytes as u64, host::declared_fields(context))
         } else if !context.appends() {
             ContextLayout::overwritten(name.clone(), bytes as u64, overwritten(name, context)?)
+                .shards(shards(context))
         } else if paged.contains(name) || draft {
             let positions = |count: usize| {
                 u32::try_from(count).map_err(|_| {
@@ -864,6 +865,7 @@ fn layout(
                     .map(|&every| positions(every))
                     .collect::<nn::Result<_>>()?,
             )
+            .shards(shards(context))
         } else if let Some((shape, dtype)) = rows.get(name) {
             let width = shape.last().copied().unwrap_or(0);
             let row = width * dtype.size_in_bytes().unwrap_or(0);
@@ -881,6 +883,14 @@ fn layout(
     }
 
     Ok(layouts)
+}
+
+/// How each field of `context` is split over the tensor-parallel group, as the model declared it
+/// (`Context::shard`), in the fields' order.
+fn shards(context: &Context) -> Vec<Option<evoserve::context::Shard>> {
+    (0..context.fields().len())
+        .map(|field| context.shard_of(field).cloned())
+        .collect()
 }
 
 /// The layers of the appended context `name` the arena keeps in pages, as the model declared
