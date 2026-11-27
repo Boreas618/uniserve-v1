@@ -3,7 +3,7 @@
 
 use layers::nn::HyperStreams;
 use layers::ops::{AllReduce, AllReduceArgs, RmsNorm as RmsNormOp, RmsNormArgs, TensorExt};
-use evoserve::compute::{self, Arg, Grid, Value, collective};
+use evoserve::compute::{self, Arg, Grid, Started, Value, collective};
 use evoserve::kernel::{Kernel, call};
 use evoserve::mesh::Axis;
 use evoserve::tensor::{DType, Tensor};
@@ -195,51 +195,45 @@ impl Kernel<HcSpread> for HcSpreadKernel {
     }
 }
 
-operator! {
-    /// The hyper-connection spread beside the main stream: `out` `[tokens, (2 + hc) · hc]` FP32
-    /// from `x` `[tokens, hc, hidden]` and its mixing weight. `phase` selects the entry: `0` forks
-    /// the auxiliary stream and computes `partial` and `out` there, `1` joins it on the main
-    /// stream, and `2` reduces `partial` on the main stream after the `tcgen05` mix.
-    HcSpreadOverlap, HcSpreadOverlapArgs = "hc_spread_overlap" {
-        x: read,
-        weight: read,
-        scale: read,
-        base: read,
-        iterations: integer,
-        norm_eps: float,
-        eps: float,
-        phase: integer,
-        partial: write,
-        out: write,
-    }
+/// The arguments of [`start_hc_spread`].
+pub struct HcSpreadOverlapArgs<'a> {
+    pub x: &'a Tensor,
+    pub weight: &'a Tensor,
+    pub scale: &'a Tensor,
+    pub base: &'a Tensor,
+    pub iterations: usize,
+    pub norm_eps: f32,
+    pub eps: f32,
+    pub partial: &'a mut Tensor,
+    pub out: &'a mut Tensor,
 }
 
-struct HcSpreadOverlapKernel;
-
-impl Kernel<HcSpreadOverlap> for HcSpreadOverlapKernel {
-    fn launch(&self, a: HcSpreadOverlapArgs<'_>) -> Result<()> {
-        let tokens = a.x.len();
-        let width = a.x.shape().iter().skip(1).product::<usize>();
-        let (runs, chunk) = narrow_spread_split(tokens, width)?;
-        let module = compute::module(HC_SPREAD_OVERLAP_SM100, &[])?;
-        let mut args = vec![
-            Arg::Read(a.x),
-            Arg::Read(a.weight),
-            Arg::Read(a.scale),
-            Arg::Read(a.base),
-            Arg::Write(a.partial),
-            Arg::Write(a.out),
-            Arg::from(tokens),
-            Arg::from(width),
-            Arg::from(chunk),
-            Arg::from(runs),
-            Arg::from(a.iterations),
-            Arg::from(a.norm_eps),
-            Arg::from(a.eps),
-            Arg::from(a.phase),
-        ];
-        compute::launch(&module, Grid::linear(1), &mut args)
-    }
+/// Starts the hyper-connection spread beside the forward: `out` `[tokens, (2 + hc) · hc]` FP32
+/// from `x` `[tokens, hc, hidden]` and its mixing weight, through the width-split partial mixes
+/// `partial`. Both are readable after the returned launch is waited for.
+pub fn start_hc_spread(a: HcSpreadOverlapArgs<'_>) -> Result<Started<'_>> {
+    let tokens = a.x.len();
+    let width = a.x.shape().iter().skip(1).product::<usize>();
+    let (runs, chunk) = narrow_spread_split(tokens, width)?;
+    let module = compute::module(HC_SPREAD_OVERLAP_SM100, &[])?;
+    let args = vec![
+        Arg::Read(a.x),
+        Arg::Read(a.weight),
+        Arg::Read(a.scale),
+        Arg::Read(a.base),
+        Arg::Write(a.partial),
+        Arg::Write(a.out),
+        Arg::from(tokens),
+        Arg::from(width),
+        Arg::from(chunk),
+        Arg::from(runs),
+        Arg::from(a.iterations),
+        Arg::from(a.norm_eps),
+        Arg::from(a.eps),
+        // Phase 0: the mix and the Sinkhorn weights, on the stream the launch is given.
+        Arg::from(0usize),
+    ];
+    compute::start(&module, Grid::linear(1), args)
 }
 
 operator! {
@@ -1189,7 +1183,6 @@ pub(crate) fn lamport_hc_fits(axis: Axis, tokens: usize, width: usize) -> Result
 
 pub(super) fn register() {
     register::kernel::<HcSpread>("", HcSpreadKernel);
-    register::kernel::<HcSpreadOverlap>("", HcSpreadOverlapKernel);
     register::kernel::<HcReduce>("", HcReduceKernel);
     register::kernel::<HcReduceNormQuant>("", HcReduceNormQuantKernel);
     register::kernel::<HcPostReduceNormQuant>("", HcPostReduceNormQuantKernel);

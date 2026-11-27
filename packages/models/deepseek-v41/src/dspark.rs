@@ -17,6 +17,7 @@
 //!        returns with the target's tokens (`Outputs::propose`).
 
 use evoserve::checkpoint::Selection;
+use evoserve::compute::Started;
 use evoserve::model::Proposal;
 use layers::nn::{Embedding, RmsNorm};
 use layers::ops::{KvWrite, KvWriteArgs};
@@ -323,6 +324,8 @@ impl DraftBlock {
         let swizzle_wq_kv =
             sm100 && h.len() > 16 && h.width().is_multiple_of(32) && self.attn.wq_kv.is_fp8();
         let mut attn_spread = streams.spread(&self.attn_connection, &h)?;
+        let attn_started =
+            streams.start_spread(&self.attn_connection, &h, &mut attn_spread)?;
         let (x, x_codes, x_scales) = match pre_input {
             Some(inp) => inp,
             None => streams.read_norm_quant_opts(
@@ -342,7 +345,7 @@ impl DraftBlock {
             draft_tables,
             draft_plane,
             rope,
-            || streams.join_spread(&self.attn_connection, &h, &mut attn_spread),
+            move || attn_started.map_or(Ok(()), Started::wait),
         )?;
         drop((x_codes, x_scales));
         let (h, x, x_codes, x_scales) = streams.all_reduce_write_and_read_norm_quant(
@@ -355,10 +358,11 @@ impl DraftBlock {
         drop((f, attn_spread));
 
         let mut ffn_spread = streams.spread(&self.ffn_connection, &h)?;
+        let ffn_started = streams.start_spread(&self.ffn_connection, &h, &mut ffn_spread)?;
         let mut f = self
             .ffn
-            .forward_quantized_local(&x, &x_codes, &x_scales, || {
-                streams.join_spread(&self.ffn_connection, &h, &mut ffn_spread)
+            .forward_quantized_local(&x, &x_codes, &x_scales, move || {
+                ffn_started.map_or(Ok(()), Started::wait)
             })?;
         drop((x, x_codes, x_scales));
         match tail {

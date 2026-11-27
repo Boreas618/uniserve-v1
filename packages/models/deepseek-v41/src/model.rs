@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 
-use evoserve::compute::collective;
+use evoserve::compute::{Started, collective};
 use layers::nn::{Embedding, HyperStreams, RmsNorm, SinkhornConfig, sample};
 use layers::ops::{
     Accept, AcceptArgs, AllReduceArgmax, AllReduceArgmaxArgs, IndexSelect, IndexSelectArgs, KEYS,
@@ -111,6 +111,8 @@ impl Block {
         let h_in = engram_h.as_ref().unwrap_or(h);
 
         let mut attn_spread = streams.spread(&self.attn_connection, h_in)?;
+        let attn_started =
+            streams.start_spread(&self.attn_connection, h_in, &mut attn_spread)?;
         let (x, x_codes, x_scales) = match (engram_h.is_none(), pre_input) {
             (true, Some(inp)) => inp,
             _ => {
@@ -135,7 +137,7 @@ impl Block {
             &mut step.selection,
             &mut step.candidates,
             &mut step.dedup,
-            || streams.join_spread(&self.attn_connection, h_in, &mut attn_spread),
+            move || attn_started.map_or(Ok(()), Started::wait),
         )?;
         drop((x, x_codes, x_scales));
         let (h_mid, x, x_codes, x_scales) = streams.all_reduce_write_and_read_norm_quant(
@@ -148,10 +150,12 @@ impl Block {
         drop((f, engram_h, attn_spread));
 
         let mut ffn_spread = streams.spread(&self.ffn_connection, &h_mid)?;
+        let ffn_started =
+            streams.start_spread(&self.ffn_connection, &h_mid, &mut ffn_spread)?;
         let mut f = self
             .ffn
-            .forward_quantized_local(&x, &x_codes, &x_scales, || {
-                streams.join_spread(&self.ffn_connection, &h_mid, &mut ffn_spread)
+            .forward_quantized_local(&x, &x_codes, &x_scales, move || {
+                ffn_started.map_or(Ok(()), Started::wait)
             })?;
         drop((x, x_codes, x_scales));
         match tail {

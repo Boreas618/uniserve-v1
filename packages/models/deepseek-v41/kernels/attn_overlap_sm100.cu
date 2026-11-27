@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Self-authored Blackwell sm_100a native CUDA library (`cuda.native`) for zero-TMEM attention
-// auxiliary-stream overlap in DeepSeek-V4.1-Flash:
+// overlap beside the forward in DeepSeek-V4.1-Flash:
 // - `indexer_weights_proj_sm100` (`op=0`): non-TMEM BF16 warp-MMA (`m16n8k16`, FP32 accum -> BF16)
 //   replacing non-PDL cuBLASLt `Gemm(indexer.weights_proj)` (`[M, 32] = [M, 5120] @ [32, 5120]^T`),
-//   callable either directly on `main_stream` with PDL or overlapped on `attn_aux`.
+//   callable on the forward's stream with PDL or started beside the forward.
 // - `compress_aux_sm100` (`op=1`): bit-exact non-TMEM `compress_sm100` (NVFP4 entry + MXFP4 index
-//   key) overlapped on `attn_aux` behind `SliceSwizzledScales + indexer.wq_b + RopeHeadsIndex`.
+//   key) started beside the forward behind `SliceSwizzledScales + indexer.wq_b + RopeHeadsIndex`.
 // - `select_topk_full_blkmax_aux_sm100` (`op=2`) & `select_topk_candidates_reg512_aux_sm100`
-//   (`op=3`): bit-exact non-TMEM 512-thread radix top-k kernels overlapped on `attn_aux` behind
+//   (`op=3`): bit-exact non-TMEM 512-thread radix top-k kernels started beside the forward behind
 //   main-stream `tcgen05` `Attention::wq_b`.
 // - `select_candidate_blocks_blkmax_aux_sm100` (`op=4`): bit-exact non-TMEM layer-20 candidate
-//   block selector overlapped on `attn_aux` behind main-stream `lamport_all_gather_i32`.
-// - `join` (`op=5`): orders `main_stream` after the matching `attn_aux` work via `overlap_streams`.
+//   block selector started beside the forward behind main-stream `lamport_all_gather_i32`.
+//
+// Every op launches on the stream it is given: the forward's stream, or the forward's branch
+// stream where the model starts it beside the forward (`evoserve::compute::start`) and waits for
+// it before reading its output (`Started::wait`). The module keeps no stream or event.
 //
 // Zero TMEM (`tcgen05`) instructions exist in this module, guaranteeing 0 concurrent TMEM
 // allocations with main-stream `tcgen05` kernels and 0 B extra persistent GPU VRAM.
@@ -25,7 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "overlap_streams.cuh"
+#include "overlap_launch.cuh"
 
 typedef struct evoserve_attn_overlap_call {
   const void* p0;
@@ -54,20 +57,16 @@ typedef struct evoserve_attn_overlap_call {
   float f2;
   float f3;
   int64_t op;
-  int64_t flags;
   char error[512];
 } evoserve_attn_overlap_call;
 
-static_assert(sizeof(evoserve_attn_overlap_call) == 712,
+static_assert(sizeof(evoserve_attn_overlap_call) == 704,
               "evoserve_attn_overlap_call size must match attn_overlap_sm100_build.py");
-static_assert(offsetof(evoserve_attn_overlap_call, error) == 200,
+static_assert(offsetof(evoserve_attn_overlap_call, error) == 192,
               "evoserve_attn_overlap_call::error offset must match metadata.json");
 
 namespace {
 
-constexpr int64_t kFlagOnAux = 1LL << 0;
-constexpr int64_t kFlagFork = 1LL << 1;
-constexpr int64_t kFlagMarkJoin = 1LL << 2;
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 #define ATTN_OVL_PDL_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
@@ -1775,45 +1774,8 @@ extern "C" int32_t evoserve_launch(evoserve_attn_overlap_call* call, void* raw_s
   }
   call->error[0] = '\0';
 
-  const cudaStream_t main_stream = static_cast<cudaStream_t>(raw_stream);
-  int device = 0;
-  if (!evoserve_overlap::device_of(&device)) {
-    return evoserve_overlap::fail(call->error, sizeof(call->error),
-                                  "attn_overlap_sm100: cannot read active CUDA device");
-  }
-
-  // op=5: Join main stream after auxiliary stream work.
-  if (call->op == 5) {
-    evoserve_overlap::Slot slot{};
-    if (!evoserve_overlap::registry().find(device, main_stream, &slot)) {
-      return evoserve_overlap::fail(call->error, sizeof(call->error),
-                                    "attn_overlap_sm100: join called before any fork");
-    }
-    const cudaError_t err = evoserve_overlap::join(slot, main_stream);
-    return (err == cudaSuccess)
-               ? 0
-               : evoserve_overlap::fail(call->error, sizeof(call->error), cudaGetErrorString(err));
-  }
-
-  const bool do_fork = (call->flags & kFlagFork) != 0;
-  const bool do_mark_join = (call->flags & kFlagMarkJoin) != 0;
-  const bool on_aux = do_fork || do_mark_join || ((call->flags & kFlagOnAux) != 0);
-
-  evoserve_overlap::Slot slot{};
-  cudaStream_t target_stream = main_stream;
-  if (on_aux) {
-    if (!evoserve_overlap::registry().get_or_create(device, main_stream, &slot)) {
-      return evoserve_overlap::fail(call->error, sizeof(call->error),
-                                    "attn_overlap_sm100: failed to create auxiliary stream");
-    }
-    if (do_fork) {
-      const cudaError_t ferr = evoserve_overlap::fork(slot, main_stream);
-      if (ferr != cudaSuccess) {
-        return evoserve_overlap::fail(call->error, sizeof(call->error), cudaGetErrorString(ferr));
-      }
-    }
-    target_stream = slot.aux;
-  }
+  // The forward's stream, or its branch stream for an op started beside the forward.
+  const cudaStream_t target_stream = static_cast<cudaStream_t>(raw_stream);
 
   cudaError_t status = cudaSuccess;
 
@@ -1977,17 +1939,11 @@ extern "C" int32_t evoserve_launch(evoserve_attn_overlap_call* call, void* raw_s
     }
   } else {
     return evoserve_overlap::fail(call->error, sizeof(call->error),
-                                  "attn_overlap_sm100: op must be 0..5");
+                                  "attn_overlap_sm100: op must be 0..4");
   }
 
   if (status != cudaSuccess) {
     return evoserve_overlap::fail(call->error, sizeof(call->error), cudaGetErrorString(status));
-  }
-  if (do_mark_join) {
-    const cudaError_t jerr = evoserve_overlap::mark_join(slot);
-    if (jerr != cudaSuccess) {
-      return evoserve_overlap::fail(call->error, sizeof(call->error), cudaGetErrorString(jerr));
-    }
   }
   return 0;
 }

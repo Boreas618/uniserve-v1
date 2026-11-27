@@ -116,7 +116,7 @@ pub(super) const HC_SPREAD_OVERLAP_SM100: Source = Source::Cuda {
     files: &[
         evoserve::kernel_file!("hc_spread_overlap_build.py", "hc_spread_overlap_build.py"),
         evoserve::kernel_file!("hc_spread_overlap_sm100.cu", "hc_spread_overlap_sm100.cu"),
-        evoserve::kernel_file!("overlap_streams.cuh", "overlap_streams.cuh"),
+        evoserve::kernel_file!("overlap_launch.cuh", "overlap_launch.cuh"),
     ],
     module: "hc_spread_overlap_build",
 };

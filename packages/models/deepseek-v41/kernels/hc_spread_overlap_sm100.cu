@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // DeepSeek-V4.1's hyper-connection spread beside the main stream: the width-split exact-FP32 mix
-// projection and the Sinkhorn weights it feeds, launched on an auxiliary stream so a decode's
-// spread overlaps the attention or MoE block that does not read it.
+// projection and the Sinkhorn weights it feeds. The model starts phase 0 beside the forward
+// (`evoserve::compute::start`), so a decode's spread runs on the forward's branch stream and
+// overlaps the attention or MoE block that does not read it; phase 2 computes the weights on the
+// forward's stream.
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -12,7 +14,7 @@
 #include <cstdint>
 #include <mutex>
 
-#include "overlap_streams.cuh"
+#include "overlap_launch.cuh"
 
 
 
@@ -432,7 +434,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_mix_weights_sm100(
 }
 
 // 1-warp-per-token (8 tokens/CTA, zero-SMEM, zero-barrier) Sinkhorn reduction for `tokens > 16`
-// or `runs <= 16`, shrinking aux-stream and prefill grid footprint 8x with 100% warp utilization.
+// or `runs <= 16`, shrinking the started and prefill grid footprint 8x with 100% warp utilization.
 extern "C" __global__ void __launch_bounds__(256) hc_mix_weights_warp_sm100(
     const float* __restrict__ partial_ptr,
     const float* __restrict__ scale_ptr,
@@ -497,7 +499,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_mix_weights_warp_sm100(
 }
 
 // Configure `cudaSharedmemCarveoutMaxShared` once per device under `cudaStreamCaptureModeRelaxed`
-// so auxiliary-stream spread kernels never force a 32 KiB SMEM carveout eviction barrier against
+// so started spread kernels never force a 32 KiB SMEM carveout eviction barrier against
 // main-stream `RouterOverlap`, `ExpertUp`, `shared_overlap`, or `BlockLinear` on Blackwell SMs.
 cudaError_t ensure_max_shared_carveout(int device) {
   static std::atomic<uint32_t> configured_mask{0u};
@@ -613,7 +615,7 @@ extern "C" int32_t evoserve_launch(evoserve_hc_spread_overlap_call* call, void* 
   }
   call->error[0] = '\0';
 
-  cudaStream_t main_stream = static_cast<cudaStream_t>(raw_stream);
+  cudaStream_t stream = static_cast<cudaStream_t>(raw_stream);
   int device = 0;
   if (!evoserve_overlap::device_of(&device)) {
     return evoserve_overlap::fail(call->error, sizeof(call->error),
@@ -621,47 +623,19 @@ extern "C" int32_t evoserve_launch(evoserve_hc_spread_overlap_call* call, void* 
   }
 
   if (call->phase == 0) {
-    evoserve_overlap::Slot slot{};
-    if (!evoserve_overlap::registry().get_or_create(device, main_stream, &slot)) {
-      return evoserve_overlap::fail(call->error, sizeof(call->error),
-                                    "hc_spread_overlap cannot create its auxiliary stream");
-    }
-
-
+    // Started beside the forward: `raw_stream` is the forward's branch stream, and the forward
+    // waits for it before it reads the weights (`Started::wait`).
     const cudaError_t carve_err = ensure_max_shared_carveout(device);
     if (carve_err != cudaSuccess) {
       return evoserve_overlap::fail(call->error, sizeof(call->error),
                                     cudaGetErrorString(carve_err));
     }
-
-    if (evoserve_overlap::fork(slot, main_stream) != cudaSuccess) {
-      return evoserve_overlap::fail(call->error, sizeof(call->error),
-                                    "hc_spread_overlap failed to fork its auxiliary stream");
-    }
-
-    cudaError_t status = launch_mix(call, slot.aux);
+    cudaError_t status = launch_mix(call, stream);
     if (status == cudaSuccess) {
-      status = launch_weights(call, slot.aux);
+      status = launch_weights(call, stream);
     }
     if (status != cudaSuccess) {
       return evoserve_overlap::fail(call->error, sizeof(call->error), cudaGetErrorString(status));
-    }
-    if (evoserve_overlap::mark_join(slot) != cudaSuccess) {
-      return evoserve_overlap::fail(call->error, sizeof(call->error),
-                                    "hc_spread_overlap failed to record its join event");
-    }
-    return 0;
-  }
-
-  if (call->phase == 1) {
-    evoserve_overlap::Slot slot{};
-    if (!evoserve_overlap::registry().find(device, main_stream, &slot)) {
-      return evoserve_overlap::fail(call->error, sizeof(call->error),
-                                    "hc_spread_overlap joins a stream it never forked");
-    }
-    if (evoserve_overlap::join(slot, main_stream) != cudaSuccess) {
-      return evoserve_overlap::fail(call->error, sizeof(call->error),
-                                    "hc_spread_overlap failed to join its auxiliary stream");
     }
     return 0;
   }
@@ -672,7 +646,7 @@ extern "C" int32_t evoserve_launch(evoserve_hc_spread_overlap_call* call, void* 
       return evoserve_overlap::fail(call->error, sizeof(call->error),
                                     cudaGetErrorString(carve_err));
     }
-    const cudaError_t status = launch_weights(call, main_stream);
+    const cudaError_t status = launch_weights(call, stream);
     return status == cudaSuccess
                ? 0
                : evoserve_overlap::fail(call->error, sizeof(call->error),
@@ -680,5 +654,5 @@ extern "C" int32_t evoserve_launch(evoserve_hc_spread_overlap_call* call, void* 
   }
 
   return evoserve_overlap::fail(call->error, sizeof(call->error),
-                                "hc_spread_overlap takes phase 0, 1 or 2");
+                                "hc_spread_overlap takes phase 0 or 2");
 }
