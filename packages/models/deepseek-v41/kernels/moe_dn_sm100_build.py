@@ -2,7 +2,7 @@
 
 Kept in its own source unit separate from `moe_sm100.cu` so updates to high-BS
 `ExpertDownAccum` never invalidate `moe_sm100.cu`'s `expert_up_native` module
-digest or duplicate its packed-scale cache across hot updates.
+digest across hot updates.
 """
 
 import json

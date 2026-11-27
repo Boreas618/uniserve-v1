@@ -3,8 +3,7 @@
 Kept in its own source unit separate from `moe_sm100.cu` so updates to
 `SharedUpSwigluQuant` (zero static SMEM, warp-coalesced `w_scale` preload,
 and 1D `128x4 VEC32_UE8M0` pre-swizzled `h_scales`) never invalidate
-`moe_sm100.cu`'s `expert_up_native` module digest or duplicate its
-packed-scale cache across hot updates.
+`moe_sm100.cu`'s `expert_up_native` module digest across hot updates.
 """
 
 import json
