@@ -98,6 +98,18 @@ DISK_FLOOR_GB = 300
 #: How often a run that waits for its GPU locks tries them again, in seconds.
 LOCK_RETRY_S = 10.0
 
+#: The host locks of the shared GPU hosts: every engine case holds its host's
+#: for its whole run, shared for an ordinary deployment and exclusively for a
+#: large load, which first states its want (``host-<host>.want``) so that no
+#: new shared holder overtakes it.
+HOST_LOCKS = Path(
+    "/workspace/uniserve-v1/artifacts/ownership/engine-integration/e2e"
+)
+
+#: The checkpoints whose load counts as large (above about 100 GB of host
+#: memory at its start): their deployments take the host lock exclusively.
+LARGE_LOADS = ("Qwen3.6", "Flash-Next", "qwen4_exp", "DeepSeek-V4")
+
 #: A deployment's peak host memory while it loads and switches, in GB: the
 #: checkpoint read through the page cache, the engines' processes, the host
 #: KV tier (:data:`HOST_GIB`) and kernel compilation.
@@ -730,6 +742,49 @@ def take_peer_locks(
         holder.wait()
         return line or "no answer"
     return holder
+
+
+@contextmanager
+def held_host_lock(host: str, exclusive: bool, wait: bool) -> Iterator[None]:
+    """Hold `host`'s host lock until the block ends: exclusively when
+    `exclusive` (a large load), after stating the want that keeps new shared
+    holders out, and shared otherwise, once no want is stated, since flock
+    admits a new shared holder ahead of a waiting exclusive one. Without
+    `wait`, a lock that cannot be taken at once ends the run.
+    """  # noqa: D205
+    lock = HOST_LOCKS / f"host-{host}.lock"
+    want = HOST_LOCKS / f"host-{host}.want"
+    descriptor = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if exclusive:
+            want.touch()
+            try:
+                if wait:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX)
+                else:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SystemExit(
+                    f"{lock} is held: a large load takes it exclusively"
+                ) from None
+            finally:
+                want.unlink(missing_ok=True)
+        else:
+            while True:
+                if not want.exists():
+                    try:
+                        fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        pass
+                if not wait:
+                    raise SystemExit(
+                        f"{lock} is held exclusively or wanted by a large load"
+                    )
+                time.sleep(LOCK_RETRY_S)
+        yield
+    finally:
+        os.close(descriptor)
 
 
 @contextmanager
@@ -1624,6 +1679,16 @@ def run(arguments: argparse.Namespace) -> int:
     check_floors(hosts)
     with ExitStack() as owned:
         tag = f"live-matrix-{plan.model.split('/')[1].split('@')[0]}"
+        # The host lock of each host the run serves on, before its GPU
+        # locks: shared, or exclusive for a large load.
+        large = any(name in plan.model for name in LARGE_LOADS)
+        owned.enter_context(
+            held_host_lock(leader, large, arguments.wait_for_locks)
+        )
+        if hosts.peer is not None:
+            owned.enter_context(
+                held_host_lock(hosts.peer, large, arguments.wait_for_locks)
+            )
         if not arguments.locks_held:
             owned.enter_context(
                 held_locks(
