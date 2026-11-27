@@ -347,116 +347,116 @@ TP_KERNEL = (
 )
 
 
-def single_gpu_cells(
-    extra: Mapping[str, Any] | None = None,
+def host_cells(
+    *,
+    speculation: Mapping[str, Any] | None = None,
+    experts_split: bool = True,
+    sequence_split: bool = True,
 ) -> tuple[Cell, ...]:
-    """The cells every plan runs on one GPU after its start: a schedule
-    package swapped in (a program), the kernel package registered (a kernel
-    generation) and removed again, and a rollback: a move to two ranks
-    interrupted on trial.
+    """A model's cells on one host's four GPUs, the deployment starting on
+    one GPU: a schedule package swapped in (a program), the kernel package
+    registered (a kernel generation) and removed again, a move to two ranks
+    interrupted on trial (a rollback), then two and four tensor-parallel
+    ranks, an expert union of four, a Ulysses split of four, two replicas of
+    two ranks and prefill/decode disaggregation over them.
+
+    `speculation` is stated in every cell but the start and the expert union,
+    whose experts split across ranks take no drafter; a model without routed
+    experts takes no expert union, and one whose layers keep a recurrent state
+    no Ulysses split.
     """  # noqa: D205
-    stated = dict(extra or {})
-    return (
-        Cell("schedule-swap", tensor(1), main="priority", options=stated),
-        Cell("kernel-update", tensor(1), main="kernel", options=stated),
-        Cell("kernel-revert", tensor(1), options=stated),
-        Cell("rollback-tp2", tensor(2), options=stated, rollback=True),
-    )
+    drafts = dict(speculation or {})
+    cells = [Cell("tp1", tensor(1))]
+    suffix = "-mtp" if drafts else ""
+    if drafts:
+        cells.append(Cell("tp1-mtp", tensor(1), options=drafts))
+    cells += [
+        Cell("schedule-swap", tensor(1), main="priority", options=drafts),
+        Cell("kernel-update", tensor(1), main="kernel", options=drafts),
+        Cell("kernel-revert", tensor(1), options=drafts),
+        Cell("rollback-tp2", tensor(2), options=drafts, rollback=True),
+        Cell(f"tp2{suffix}", tensor(2), options=drafts),
+        Cell(f"tp4{suffix}", tensor(4), options=drafts),
+        Cell(
+            f"kernel-update-tp4{suffix}",
+            tensor(4),
+            main="kernel",
+            options=drafts,
+            pending=TP_KERNEL,
+        ),
+    ]
+    if experts_split:
+        cells.append(Cell("ep4", experts(4), options=NO_MTP if drafts else {}))
+    if sequence_split:
+        cells.append(Cell("ulysses4", ulysses(4)))
+    cells += [
+        Cell(f"replicas-2xtp2{suffix}", replicas(2), options=drafts),
+        Cell(
+            f"prefill-decode-2xtp2{suffix}",
+            replicas(2),
+            main="disaggregation",
+            options=drafts,
+        ),
+    ]
+    return tuple(cells)
 
 
+def two_host_cells(
+    *,
+    speculation: Mapping[str, Any] | None = None,
+    experts_split: bool = True,
+) -> tuple[Cell, ...]:
+    """A model's cells over both hosts, the deployment starting on the
+    leader's four GPUs: eight tensor-parallel ranks, an expert union of
+    eight, two replicas of four ranks (one per host) and prefill/decode
+    disaggregation over them (prompts on the leader, tokens on the peer).
+    """  # noqa: D205
+    drafts = dict(speculation or {})
+    suffix = "-mtp" if drafts else ""
+    cells = [
+        Cell(f"tp4{suffix}", tensor(4), options=drafts),
+        Cell(f"tp8{suffix}", tensor(8), options=drafts),
+    ]
+    if experts_split:
+        cells.append(Cell("ep8", experts(8), options=NO_MTP if drafts else {}))
+    cells += [
+        Cell(f"replicas-2xtp4{suffix}", replicas(4), options=drafts),
+        Cell(
+            f"prefill-decode-2xtp4{suffix}",
+            replicas(4),
+            main="disaggregation",
+            options=drafts,
+        ),
+        Cell(
+            f"kernel-update-tp8{suffix}",
+            tensor(8),
+            main="kernel",
+            options=drafts,
+            pending=TP_KERNEL,
+        ),
+    ]
+    return tuple(cells)
+
+
+#: Each model's plans: its cells on one host, and over both hosts. Qwen3.6
+#: speculates with its MTP drafter wherever its experts are not split across
+#: ranks, and its recurrent layers, like Qwen3.8 Flash Next's, take no Ulysses
+#: split; Qwen3-32B is dense.
 PLANS: dict[str, Plan] = {
-    # Qwen3-30B-A3B's cells of one and two GPUs: the switch path proven on
-    # one host first.
-    "qwen3-moe-host": Plan(
-        QWEN3_MOE,
-        (
-            Cell("tp1", tensor(1)),
-            *single_gpu_cells(),
-            Cell("tp2", tensor(2)),
-            Cell("replicas-2xtp1", replicas(1)),
-            Cell("prefill-decode-2xtp1", replicas(1), main="disaggregation"),
-        ),
+    "qwen3-moe-host": Plan(QWEN3_MOE, host_cells()),
+    "qwen3-moe-two-hosts": Plan(QWEN3_MOE, two_host_cells(), two_hosts=True),
+    "qwen3-dense-host": Plan(QWEN3_DENSE, host_cells(experts_split=False)),
+    "qwen3-dense-two-hosts": Plan(
+        QWEN3_DENSE, two_host_cells(experts_split=False), two_hosts=True
     ),
-    # Qwen3-30B-A3B's cells of four and eight GPUs, on both hosts.
-    "qwen3-moe-two-hosts": Plan(
-        QWEN3_MOE,
-        (
-            Cell("tp4", tensor(4)),
-            Cell(
-                "kernel-update-tp4", tensor(4), main="kernel", pending=TP_KERNEL
-            ),
-            Cell("ep4", experts(4)),
-            Cell("ulysses4", ulysses(4)),
-            Cell("tp8", tensor(8)),
-            Cell("ep8", experts(8)),
-            Cell("replicas-2xtp4", replicas(4)),
-            Cell("prefill-decode-2xtp4", replicas(4), main="disaggregation"),
-        ),
-        two_hosts=True,
+    "qwen36-host": Plan(
+        QWEN36, host_cells(speculation=MTP, sequence_split=False)
     ),
-    "qwen3-dense": Plan(
-        QWEN3_DENSE,
-        (
-            Cell("tp1", tensor(1)),
-            *single_gpu_cells(),
-            Cell("tp2", tensor(2)),
-            Cell("tp4", tensor(4)),
-            Cell("ulysses4", ulysses(4)),
-            Cell("tp8", tensor(8)),
-            Cell("replicas-2xtp4", replicas(4)),
-            Cell("prefill-decode-2xtp4", replicas(4), main="disaggregation"),
-            Cell(
-                "kernel-update-tp4", tensor(4), main="kernel", pending=TP_KERNEL
-            ),
-        ),
-        two_hosts=True,
+    "qwen36-two-hosts": Plan(
+        QWEN36, two_host_cells(speculation=MTP), two_hosts=True
     ),
-    # Qwen3.6 speculates with its MTP drafter wherever its experts are not
-    # split across ranks; its recurrent layers take no Ulysses split.
-    "qwen36": Plan(
-        QWEN36,
-        (
-            Cell("tp1", tensor(1)),
-            Cell("tp1-mtp", tensor(1), options=MTP),
-            *single_gpu_cells(MTP),
-            Cell("tp2-mtp", tensor(2), options=MTP),
-            Cell("tp4-mtp", tensor(4), options=MTP),
-            Cell("tp8-mtp", tensor(8), options=MTP),
-            Cell("ep4", experts(4), options=NO_MTP),
-            Cell("replicas-2xtp4-mtp", replicas(4), options=MTP),
-            Cell(
-                "prefill-decode-2xtp4-mtp",
-                replicas(4),
-                main="disaggregation",
-                options=MTP,
-            ),
-            Cell(
-                "kernel-update-tp4-mtp",
-                tensor(4),
-                main="kernel",
-                options=MTP,
-                pending=TP_KERNEL,
-            ),
-        ),
-        two_hosts=True,
-    ),
-    "flash-next": Plan(
-        FLASH_NEXT,
-        (
-            Cell("tp1", tensor(1)),
-            *single_gpu_cells(),
-            Cell("tp2", tensor(2)),
-            Cell("tp4", tensor(4)),
-            Cell("tp8", tensor(8)),
-            Cell("ep4", experts(4)),
-            Cell("replicas-2xtp4", replicas(4)),
-            Cell("prefill-decode-2xtp4", replicas(4), main="disaggregation"),
-            Cell(
-                "kernel-update-tp4", tensor(4), main="kernel", pending=TP_KERNEL
-            ),
-        ),
-        two_hosts=True,
-    ),
+    "flash-next-host": Plan(FLASH_NEXT, host_cells(sequence_split=False)),
+    "flash-next-two-hosts": Plan(FLASH_NEXT, two_host_cells(), two_hosts=True),
 }
 
 
@@ -469,10 +469,9 @@ def base_options(plan: Plan, hosts: Hosts, settings: Settings) -> dict:
         "kv_cache_config": {"host_gib": HOST_GIB},
         "compile_config": settings.compile_config,
     }
-    if settings.calibration is not None:
-        options["storage_config"] = {
-            "transfer_calibration": str(settings.calibration)
-        }
+    options["storage_config"] = {
+        "transfer_calibration": str(settings.calibration)
+    }
     if hosts.peer is not None:
         options["hosts"] = [hosts.leader, hosts.peer]
         options["admin_config"] = {"join": settings.join_port}
@@ -580,16 +579,16 @@ def held_peer_locks(peer: str, gpus: list[int], tag: str) -> Iterator[None]:
 
 
 def calibrate(
-    evoserve: Path, output: Path, visible: str, peer: str | None
+    evoserve: Path, output: Path, visible: str, peer: str | None, reads: bool
 ) -> None:
     """Measure the transfer calibration of this host's (or `peer`'s) GPUs
-    `visible` at `output` (``storage-server calibrate --reads``), unless it
-    is already there.
+    `visible` at `output` (``storage-server calibrate``, with NIXL's READs
+    when `reads`), unless it is already there.
     """  # noqa: D205
     script = (
         f"test -s {output} || (mkdir -p {output.parent} && "
         f"CUDA_VISIBLE_DEVICES={visible} {evoserve} storage-server calibrate "
-        f"--output {output} --reads)"
+        f"--output {output}{' --reads' if reads else ''})"
     )
     argv = ["bash", "-c", script]
     if peer is not None:
@@ -1183,24 +1182,35 @@ def run(arguments: argparse.Namespace) -> int:
                 )
             )
 
-        calibration = None
+        # Every Transfer Server copies by a calibration of its host's GPUs at
+        # one path (a two-host plan's on both hosts, with NIXL's READs),
+        # named by the GPUs it measures.
+        devices_name = visible.replace(",", "")
         if hosts.peer is not None:
-            # Both hosts' Transfer Servers copy by a calibration at one path.
-            calibration = local / "transfer-calibration.json"
-            threads = [
-                threading.Thread(
-                    target=calibrate,
-                    args=(evoserve, calibration, visible, None),
+            devices_name += "-" + peer_visible.replace(",", "")
+        calibration = local / f"transfer-calibration-{devices_name}.json"
+        measured = [(visible, None)]
+        if hosts.peer is not None:
+            measured.append((peer_visible, hosts.peer))
+        threads = [
+            threading.Thread(
+                target=calibrate,
+                args=(
+                    evoserve,
+                    calibration,
+                    seen,
+                    host,
+                    hosts.peer is not None,
                 ),
-                threading.Thread(
-                    target=calibrate,
-                    args=(evoserve, calibration, peer_visible, hosts.peer),
-                ),
-            ]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join()
+            )
+            for seen, host in measured
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        if not calibration.is_file():
+            raise SystemExit(f"no transfer calibration at {calibration}")
 
         modules = local / "modules"
         settings = Settings(
