@@ -93,6 +93,7 @@ ALL_CONFIGS: tuple[str, ...] = (
     "MC_SkipReading",
     "MC_NoWrite",
     "MC_Tail",
+    "MC_Snapshots",
 )
 
 # The operator definitions of each `configs/MC_*.tla` the `.cfg` substitutes
@@ -116,6 +117,11 @@ CONFIG_DECLS: dict[str, dict[str, Any]] = {
         "homes": {"r1": "g1", "r2": "g1"},
     },
     "MC_Hybrid": {
+        "contexts": [("kv", _KV), ("gdn", _GDN)],
+        "prompts": {"r1": "aba", "r2": "abb"},
+        "homes": {"r1": "g1", "r2": "g1"},
+    },
+    "MC_Snapshots": {
         "contexts": [("kv", _KV), ("gdn", _GDN)],
         "prompts": {"r1": "aba", "r2": "abb"},
         "homes": {"r1": "g1", "r2": "g1"},
