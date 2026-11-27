@@ -210,9 +210,9 @@ pub(crate) fn close_respond_span_sync(span: RespondSpan) -> Vec<wire::ProbeSampl
         .collect()
 }
 
-/// Closes one `Handler::respond` probe span asynchronously on the engine's probe thread so
-/// steady-state intermediate decode steps do not block `FormatEvents` on a synchronous probe
-/// round-trip; samples flush to the daemon on the next metrics tick.
+/// Closes one `Handler::respond` probe span of a request's tokens asynchronously on the engine's
+/// probe thread, so no response waits for probe work; its samples flush to the daemon on the
+/// next metrics tick.
 pub(crate) fn close_respond_span_async(span: RespondSpan) {
     if !crate::probes::attached("Handler::respond") {
         return;
@@ -1165,8 +1165,9 @@ impl HandlerHost {
     }
 
     /// Formats `outputs` for `request` without emitting an automatic `Handler::respond` probe
-    /// span. Used by `ChatEngine::format_events`, which closes exact per-token and completion
-    /// spans synchronously via [`close_respond_span_sync`].
+    /// span. Used by `ChatEngine::format_events`, which closes exact per-token spans
+    /// asynchronously ([`close_respond_span_async`]) and its completion span synchronously
+    /// ([`close_respond_span_sync`]).
     ///
     /// # Errors
     ///

@@ -1617,7 +1617,7 @@ impl Scheduler {
             );
         }
         if tail.is_none()
-            && Self::block_events_observed()
+            && self.block_events_observed()
             && let Some(first) = self.first_appended()
         {
             self.offers.extend(
@@ -1686,7 +1686,7 @@ impl Scheduler {
         }
         // The block's event: stored on the device, or its publication ended unstored. A
         // duplicate is the block another commit stored.
-        if Self::block_events_observed()
+        if self.block_events_observed()
             && self
                 .first_appended()
                 .and_then(|context| self.contexts.get(context))
@@ -2162,23 +2162,26 @@ impl Scheduler {
     }
 
     /// States the offers of the blocks this pass published, now that the tokens the pass
-    /// committed are recorded: each block's record through it, the key of the block before it,
-    /// and its request's isolation key.
+    /// committed are recorded: each block's own tokens, the key of the block before it, and its
+    /// request's isolation key. An offer carries one block's tokens whatever its position, so a
+    /// prompt's offers cost the scheduler and the KV event probes time linear in its length; the
+    /// probes chain a block's hash from the block before it, which they were offered first.
     fn offer_blocks(&mut self) {
         let block = self.block_size.max(1);
         for (id, context, index, key) in std::mem::take(&mut self.offers) {
             let Some(entry) = self.cache.get(&id) else {
                 continue;
             };
-            let end = (index + 1).saturating_mul(block);
-            let record: Vec<u32> = entry
+            let start = index.saturating_mul(block);
+            let tokens: Vec<u32> = entry
                 .prompt
                 .iter()
                 .chain(&entry.generated)
-                .take(end)
+                .skip(start)
+                .take(block)
                 .copied()
                 .collect();
-            if record.len() < end {
+            if tokens.len() < block {
                 continue;
             }
             let previous = index
@@ -2189,8 +2192,7 @@ impl Scheduler {
                 key: key.0,
                 previous,
                 position: index,
-                block,
-                tokens: record,
+                tokens,
                 isolation: entry.input.cache.isolation_key,
             };
             self.block_event(event);
@@ -2337,7 +2339,7 @@ impl Scheduler {
         }
         self.granted += 1;
         if let Some(key) = self.blocks.forget(reclaim.block()) {
-            if Self::block_events_observed() {
+            if self.block_events_observed() {
                 self.block_event(BlockEvent::Changed {
                     key: key.0,
                     tiers: 0,

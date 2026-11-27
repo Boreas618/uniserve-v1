@@ -1597,16 +1597,16 @@ impl ChatEngine {
                         i += 1;
                     }
 
-                    // Close one coalesced `Handler::respond` probe span (`TTFT` / `ITL`) per step.
-                    // The request's first token emission stays synchronous so TTFT reaches the
-                    // daemon before the first SSE chunk leaves; steady-state intermediate decode
-                    // steps close asynchronously to avoid serializing every worker on the probe
-                    // thread.
+                    // Close one coalesced `Handler::respond` probe span (`TTFT` / `ITL`) per step,
+                    // on the probe thread, so the response never waits on probe work: the first
+                    // token's span as every later one. The span holds the times its tokens
+                    // reached the handler, so what the probes measure does not depend on when
+                    // the probe thread closes it; its samples reach the daemon with the
+                    // scheduler's next statistics.
                     if !run_tokens.is_empty() {
                         let admitted_at = session.admitted_at.unwrap_or(session.arrived_at);
                         let generated = u32::try_from(session.tokens.len()).unwrap_or(u32::MAX);
-                        let is_first = session.tokens.len() == run_tokens.len();
-                        let span = super::handlers::RespondSpan {
+                        super::handlers::close_respond_span_async(super::handlers::RespondSpan {
                             request_id: session.probe_request_id,
                             priority: session.priority,
                             arrived_at: session.arrived_at,
@@ -1617,14 +1617,7 @@ impl ChatEngine {
                             generated,
                             pending: 1,
                             tokens: run_tokens.clone(),
-                        };
-                        if is_first {
-                            batch
-                                .samples
-                                .extend(super::handlers::close_respond_span_sync(span));
-                        } else {
-                            super::handlers::close_respond_span_async(span);
-                        }
+                        });
                         session.emitted_at = last_tok_ns;
                     }
 

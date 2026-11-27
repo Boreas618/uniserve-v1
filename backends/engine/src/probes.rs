@@ -229,7 +229,7 @@ fn runtime(builtins: &Module, deployment: Option<(&Package, &Module)>) -> Option
 /// The function of a cached block's event (`kv.block_event`): a scheduler closes one span of it
 /// per change of a block it publishes (offered, stored on the device, removed, settled) and one
 /// per pass that changed any (`flush`), each span's record the JSON the KV event probes read
-/// (`packages/protocols/kv-events`, `packages/protocols/dynamo`).
+/// (`packages/protocols/kv-events`).
 pub(crate) const BLOCK_EVENT: &str = "kv.block_event";
 
 /// The functions of the host/package interfaces that the engine observes directly by clock, and
