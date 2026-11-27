@@ -429,9 +429,12 @@ impl Scheduler {
                 inputs,
                 salt: salt(&self.key_root(home), input),
                 // A request whose policy reads no cache, or one that scores its prompt (every
-                // prompt position must be computed to score it), maps no cached prefix.
+                // prompt position must be computed to score it), maps no cached prefix; nor does
+                // one admitted while its group's arena has a bound outstanding, so that the
+                // cached blocks past the bound are let go ([`Scheduler::bound`]).
                 skip_reading_prefix_cache: !input.cache.read
-                    || input.sampling.prompt_logprobs_requested(),
+                    || input.sampling.prompt_logprobs_requested()
+                    || self.bounded(home),
                 // A request whose policy writes no cache publishes nothing it commits.
                 no_write: !input.cache.write,
                 // A migrated request's prompt holds what another engine generated: its blocks

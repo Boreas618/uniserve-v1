@@ -14,6 +14,14 @@
 //! running request that held a page past the bound left, since the blocks it cached there
 //! otherwise stay.
 //!
+//! A cached block past the bound that a running request maps is no page of that request's: the
+//! block's pages are its publisher's, long ended, and no flush evicts it while a request holds it.
+//! A block every request maps (a prompt prefix all requests share) is held as long as requests
+//! keep arriving. So while a bound is outstanding, a request its group admits reads no cached
+//! block (`Arrival::skip_reading_prefix_cache`) and computes its prompt within the bound; the
+//! requests that held a place when the bound began are the only ones that may map such a block,
+//! and once the last of them ended the cached blocks are evicted again.
+//!
 //! The bound lowers what the region places pages within, and what an admission finds free there,
 //! not what a request is judged by: no request is refused for size or ended at capacity for a
 //! bound, and a request short of pages while one is outstanding is relieved within it, or waits
@@ -51,6 +59,10 @@ pub(super) struct Bound {
     /// Whether the cached blocks were evicted since a running request last held a page past the
     /// bound (at the bound's beginning, or once the last such request left).
     evicted: bool,
+    /// The requests that held a place when the bound began and still run: they may map cached
+    /// blocks past the bound, which no request admitted since maps. Once the last left, the
+    /// cached blocks are evicted again.
+    mapping: BTreeSet<RequestId>,
 }
 
 impl Scheduler {
@@ -86,6 +98,7 @@ impl Scheduler {
         // bound they may hold the only room the requests past it can grow into, and a request
         // that cannot grow never lets its pages past the bound go.
         self.flush();
+        let mapping = self.running_owners().into_values().collect();
         self.bounds.push(Bound {
             arena,
             bytes,
@@ -93,6 +106,7 @@ impl Scheduler {
             reply,
             freed: true,
             evicted: true,
+            mapping,
         });
         self.approach_bounds(false);
     }
@@ -100,18 +114,28 @@ impl Scheduler {
     /// Moves every bound toward its region: a `Resize` to the bound once no place the host knows
     /// reaches past it (after a `Freed` since the last one, `freed`, and with no resize of the
     /// arena unanswered), and the cached blocks evicted again once the last running request that
-    /// held a place past it left. Called as a bound begins, as the pool frees places and as it answers a resize
-    /// short of a bound.
+    /// held a place past it left, or the last request that held a place as the bound began (the
+    /// only ones that may map a cached block past it). Called as a bound begins, as the pool
+    /// frees places and as it answers a resize short of a bound.
     pub(super) fn approach_bounds(&mut self, freed: bool) {
         if self.bounds.is_empty() {
             return;
         }
         let running = self.running_owners();
+        let requests: BTreeSet<RequestId> = running.values().copied().collect();
         let mut evict = false;
         for index in 0..self.bounds.len() {
             let (arena, bytes) = (self.bounds[index].arena, self.bounds[index].bytes);
             self.bounds[index].freed |= freed;
             let (past, owners) = self.allocator.past(arena, bytes);
+            // The requests that may still map a cached block past the bound: once none runs,
+            // every such block is unheld and a flush evicts it.
+            let mapping = &mut self.bounds[index].mapping;
+            let mapped = !mapping.is_empty();
+            mapping.retain(|request| requests.contains(request));
+            if mapped && mapping.is_empty() && past > 0 {
+                evict = true;
+            }
             if past == 0 {
                 if self.bounds[index].freed && !self.resizing(arena) {
                     self.bounds[index].freed = false;
