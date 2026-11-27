@@ -84,6 +84,11 @@ pub(crate) struct Processors {
     base: Option<PathBuf>,
     /// The architecture the checkpoint declares, `None` for one that declares none.
     architecture: Option<String>,
+    /// The checkpoint's vocabulary lent to every instance, read once as the processors open:
+    /// `Some` for a video deployment, whose processor tokenizes prompts of its own
+    /// (`Processor::process`) and holds a tokenizer; `None` for a chat deployment, whose handler
+    /// tokenizes the text its processor renders, so that opening an instance reads no tokenizer.
+    vocabulary: Option<Vocabulary>,
     /// The open pools, the most recently used first.
     pools: Mutex<VecDeque<(Modules, Arc<Pool>)>>,
 }
@@ -92,12 +97,14 @@ impl Processors {
     /// The processors of the checkpoint at `checkpoint`, opened as their generations' requests
     /// arrive. Each instance is lent the engine's media backend ([`HostMedia`]) as the base's
     /// `Media` object, as a charged service, so the time its calls take counts against the
-    /// deadline of the call into the processor.
-    pub(crate) fn new(checkpoint: &Path, base: Option<&Path>) -> Self {
+    /// deadline of the call into the processor. A deployment that serves `video` also lends each
+    /// instance the checkpoint's vocabulary ([`Vocabulary`]), which is read here, once.
+    pub(crate) fn new(checkpoint: &Path, base: Option<&Path>, video: bool) -> Self {
         Self {
             checkpoint: checkpoint.to_path_buf(),
             base: base.map(Path::to_path_buf),
             architecture: super::architecture(checkpoint).ok(),
+            vocabulary: video.then(|| Vocabulary::of(checkpoint, base)).flatten(),
             pools: Mutex::new(VecDeque::new()),
         }
     }
@@ -254,6 +261,7 @@ impl Processors {
             architecture: self.architecture.clone()?,
             checkpoint: self.checkpoint.clone(),
             base: self.base.clone(),
+            vocabulary: self.vocabulary.clone(),
             idle: Mutex::new(Vec::new()),
         }))
     }
@@ -267,6 +275,8 @@ struct Pool {
     checkpoint: PathBuf,
     /// The base release the checkpoint continues ([`Processors::new`]).
     base: Option<PathBuf>,
+    /// The vocabulary each instance is lent, shared by all of them ([`Processors::new`]).
+    vocabulary: Option<Vocabulary>,
     idle: Mutex<Vec<Instance>>,
 }
 
@@ -316,9 +326,12 @@ impl Pool {
         )));
         objects.register_charged_service::<dyn MediaObject>(Box::new(HostMedia), Access::Read);
         // A processor that tokenizes prompts of its own (`Processor::process`) reads the
-        // checkpoint's tokenizer, or its base's; a checkpoint without one lends none.
-        if let Some(vocabulary) = Vocabulary::of(&self.checkpoint, self.base.as_deref()) {
-            objects.register_service::<dyn VocabularyObject>(Box::new(vocabulary), Access::Read);
+        // checkpoint's tokenizer, or its base's, parsed once for every instance.
+        if let Some(vocabulary) = &self.vocabulary {
+            objects.register_service::<dyn VocabularyObject>(
+                Box::new(vocabulary.clone()),
+                Access::Read,
+            );
         }
         let mut registry = Registry::with_builtins(
             &self.builtins,
@@ -348,12 +361,15 @@ impl Pool {
 
 /// The checkpoint tokenizer's vocabulary a processor reads (`evoserve::base::vocabulary_encode`):
 /// the `tokenizer.json` of the checkpoint, or of its pipeline's `tokenizer` component, or of the
-/// base release's where the checkpoint is an export that omits it.
-struct Vocabulary(tokenizers::Tokenizer);
+/// base release's where the checkpoint is an export that omits it. The parsed tokenizer (a
+/// tokenizer of a large vocabulary is a file of megabytes, read in a fraction of a second) is
+/// shared by every instance that is lent it.
+#[derive(Clone)]
+struct Vocabulary(Arc<tokenizers::Tokenizer>);
 
 impl Vocabulary {
     /// The vocabulary of the checkpoint at `checkpoint`, over the base release `base` it
-    /// continues; `None` when neither holds a tokenizer.
+    /// continues; `None` when neither holds a readable tokenizer.
     fn of(checkpoint: &Path, base: Option<&Path>) -> Option<Self> {
         std::iter::once(checkpoint)
             .chain(base)
@@ -362,7 +378,7 @@ impl Vocabulary {
             })
             .find(|path| path.is_file())
             .and_then(|path| tokenizers::Tokenizer::from_file(path).ok())
-            .map(Self)
+            .map(|tokenizer| Self(Arc::new(tokenizer)))
     }
 }
 
