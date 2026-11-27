@@ -696,6 +696,7 @@ impl Scheduler {
     /// bound of its withheld placements runs from it ([`Scheduler::defer_withheld`]).
     fn answer_opened(&mut self) {
         self.answer_asked = self.serving.deciding().then(|| self.clock.now());
+        self.answer_asked_ns = service::span::now();
     }
 
     /// Lends the machine's decision to the schedule's `pick`: the ready requests, each on its home
@@ -1545,10 +1546,24 @@ impl Scheduler {
                 None => steps.push((group, stamp, vec![(owner, reaches)])),
             }
             self.growing.insert(owner, grow);
+            self.grow_asked.insert(owner, service::span::now());
         }
         for (group, stamp, items) in steps {
             self.pair.submit_grows(group, stamp, items);
         }
+    }
+
+    /// The pool answered the reservation of `owner`: its request's `grow` stage ends.
+    fn grown(&mut self, owner: OwnerId) {
+        let Some(asked) = self.grow_asked.remove(&owner) else {
+            return;
+        };
+        let trace = self
+            .growing
+            .get(&owner)
+            .and_then(|grow| self.cache.get(&RequestId(grow.request())))
+            .map_or(0, |entry| entry.input.trace);
+        super::spans::grown(trace, asked);
     }
 
     /// Asks again, each alone, the items of a `Grow` of several items the pool refused whole,
@@ -1622,6 +1637,7 @@ impl Scheduler {
             let Some(batch) = batch else {
                 continue;
             };
+            super::spans::placed(batch.id.0, self.answer_asked_ns, forming);
             super::spans::formed(&batch, forming, &self.cache);
             self.next_batch += 1;
             self.batches.insert(batch.id, (key, positions));
@@ -3422,6 +3438,7 @@ impl Scheduler {
         match entry.owner {
             Some((owner, _)) if entry.lent.is_none() => {
                 self.growing.remove(&owner);
+                self.grow_asked.remove(&owner);
                 self.credited.remove(&owner);
                 self.pair.submit(runtime::Request::Detach {
                     owner,
@@ -3843,6 +3860,7 @@ impl Scheduler {
                     );
                 }
                 self.credited.remove(&owner);
+                self.grown(owner);
                 if let Some(grow) = self.growing.remove(&owner) {
                     // The placement launches the answer once every reservation is placed: a
                     // paused scheduler forms no batch, so it gives the machine the placement at
@@ -3857,6 +3875,9 @@ impl Scheduler {
             }
             (runtime::Request::Grow { items, .. }, Completion::Shortage { owner }) => {
                 let owner = owner.or_else(|| items.first().map(|(owner, _)| *owner));
+                if let Some(owner) = owner {
+                    self.grown(owner);
+                }
                 if let Some(owner) = owner
                     && let Some(grow) = self.growing.remove(&owner)
                 {
@@ -3882,6 +3903,7 @@ impl Scheduler {
             (runtime::Request::Grow { items, .. }, Completion::Refused { cause }) => {
                 let mut short = Vec::new();
                 for (owner, _) in items {
+                    self.grown(*owner);
                     if let Some(grow) = self.growing.remove(owner) {
                         let credited = self.credited.remove(owner).unwrap_or_default();
                         let id = RequestId(grow.request());

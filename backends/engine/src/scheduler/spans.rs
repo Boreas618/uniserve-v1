@@ -1,7 +1,8 @@
 //! The scheduler's stages of a request's timeline (`service::span`, `docs/profiling.md`): a
-//! request's admission, and for each batch the call of the schedule that decided it, its
-//! formation, and a membership record of each traced request in it, which joins the request to
-//! the batch and so to the batch's worker spans.
+//! request's admission and each growth of its pages for a step, and for each batch the call of
+//! the schedule that decided it, its placement, its formation, and a membership record of each
+//! traced request in it, which joins the request to the batch and so to the batch's worker
+//! spans.
 //!
 //! The driver calls these at the points it performs (`super::serving`); a request nothing traces
 //! (trace id 0, such as a warm-up request) records nothing.
@@ -34,6 +35,22 @@ pub(super) fn admission_ends(entry: &Entry) {
 pub(super) fn scheduled(batches: Range<u64>, called: u64, answered: u64) {
     for batch in batches {
         span::interval(Stage::Schedule, batch, called, answered);
+    }
+}
+
+/// The answer that launches `batch` was asked of the buffer pool at `asked` and placed whole at
+/// `placed` (nanoseconds of [`span::now`]): the batch's placement.
+pub(super) fn placed(batch: u64, asked: u64, placed: u64) {
+    if asked != 0 && asked <= placed {
+        span::interval(Stage::Place, batch, asked, placed);
+    }
+}
+
+/// The reservation of a request traced as `trace`, asked of the buffer pool at `asked`
+/// (nanoseconds of [`span::now`]), was answered now: its growth for the step.
+pub(super) fn grown(trace: u64, asked: u64) {
+    if trace != 0 {
+        span::interval(Stage::Grow, trace, asked, span::now());
     }
 }
 
