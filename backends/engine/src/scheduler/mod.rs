@@ -130,15 +130,12 @@ struct Drain {
     reply: Sender<()>,
     /// What a request that leaves migrates for.
     cause: MigrationCause,
-    /// The drain's span when it lends the requests still running at its deadline: their lends'
-    /// lease is the lesser of the KV cache's lease and this span.
-    lend: Option<std::time::Duration>,
     /// The owners of the drain's lends that stand. A lent request ends here once its lend takes
     /// effect, but the replica that continues it still imports its pages, which the lend's owner
     /// holds as long as the lend stands, and the session that holds the owner must stay open
     /// until then: the reply waits until the pool tells that each lend ended
-    /// (`Completion::Returned`), its importer having returned it or its lease (at most the
-    /// drain's span) having passed.
+    /// (`Completion::Returned`), its importer having returned it or its lease having passed: the
+    /// reply comes at most one lease after the last lend.
     lent: HashSet<OwnerId>,
     /// Whether the drain gives the arenas' memory back.
     shrink: bool,
@@ -890,7 +887,6 @@ impl Scheduler {
                 self.draining = Some(Drain {
                     reply,
                     cause,
-                    lend,
                     lent: HashSet::new(),
                     shrink,
                     shrinking: None,
@@ -902,7 +898,7 @@ impl Scheduler {
                 let deadline = deadline.map(registry::clock::at);
                 self.take(Input::Drain {
                     deadline,
-                    lend: lend.is_some(),
+                    lend,
                 });
                 self.perform();
                 self.give_back();

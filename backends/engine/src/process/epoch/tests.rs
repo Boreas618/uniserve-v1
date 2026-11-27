@@ -24,7 +24,7 @@ fn a_drain_with_no_request_replies_at_once() {
         &node.schedulers,
         Some(Instant::now() + Duration::from_secs(3600)),
         false,
-        None,
+        false,
     )
     .unwrap();
     assert_eq!(replies.len(), 1);

@@ -90,6 +90,8 @@ pub(crate) struct Deployment {
     drafts: u32,
     /// The KV units of each group's arena.
     kv_units: u32,
+    /// How long a lend's KV is kept for its importer (`kv_cache_config.lease`).
+    lease: Duration,
     /// The pages of one block of each appended cache group, a KV unit each (a model lays out a
     /// page per layer).
     pages: usize,
@@ -148,6 +150,7 @@ impl Deployment {
             cache: vec![(ContextPolicy::append(), BLOCK)],
             drafts: 0,
             kv_units: 256,
+            lease: proto::config::DEFAULT_LEASE,
             pages: 1,
             latent_units: 1 << 12,
             host_units: 0,
@@ -267,6 +270,12 @@ impl Deployment {
     /// Opens another replica's session on the buffer pool before this deployment's.
     pub(crate) fn beside_another_replica(mut self) -> Self {
         self.beside = true;
+        self
+    }
+
+    /// Lends whose KV is kept for `lease` (`kv_cache_config.lease`).
+    pub(crate) fn lease(mut self, lease: Duration) -> Self {
+        self.lease = lease;
         self
     }
 
@@ -813,6 +822,7 @@ impl Deployment {
                 .block_size()
                 .map_or(proto::config::DEFAULT_BLOCK_SIZE, NonZeroU32::get),
             starvation_timeout: proto::config::DEFAULT_STARVATION_TIMEOUT,
+            lease: self.lease,
             ..SchedulerConfig::default()
         }
     }
@@ -845,7 +855,7 @@ impl Deployment {
             schedule_fuel: proto::config::DEFAULT_SCHEDULE_FUEL,
             prefetch_timeout_base: proto::config::DEFAULT_PREFETCH_TIMEOUT_BASE,
             prefetch_timeout_per_ki_token: proto::config::DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN,
-            lease: proto::config::DEFAULT_LEASE,
+            lease: self.lease,
             boundary_interval: proto::config::DEFAULT_BOUNDARY_INTERVAL,
         }
     }
@@ -1514,7 +1524,7 @@ impl Harness {
             MigrationCause::Drain,
             Some(deadline),
             shrink,
-            None,
+            false,
             reply,
         ));
         replied
@@ -1522,15 +1532,15 @@ impl Harness {
 
     /// Sends `Message::Drain` for `MigrationCause::Drain`, as the engine drains its serving epoch
     /// to one that holds its pages in regions of its own: with `deadline`, giving the arenas'
-    /// memory back, and lending the requests still running at the deadline for a lease the
-    /// drain's `span` bounds. Returns the receiver of its reply.
-    pub(crate) fn drain_lending(&mut self, deadline: Instant, span: Duration) -> Receiver<()> {
+    /// memory back, and lending the requests still running at the deadline for the deployment's
+    /// lease ([`Deployment::lease`]). Returns the receiver of its reply.
+    pub(crate) fn drain_lending(&mut self, deadline: Instant) -> Receiver<()> {
         let (reply, replied) = crossbeam_channel::bounded(1);
         self.apply(Message::Drain(
             MigrationCause::Drain,
             Some(deadline),
             true,
-            Some(span),
+            true,
             reply,
         ));
         replied
