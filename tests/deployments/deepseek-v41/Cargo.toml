@@ -16,9 +16,12 @@ workspace = true
 # The checkpoint as the base opens it: the view `artifacts/cases/bespoke/writer/scripts/checkpoint_view.py`
 # writes of `/workspace/models/DeepSeek-V4.1-Flash-1017` (its text tensors restated in the operator ABI's
 # element types, its text configuration at the top level under a class the base resolves, the engram
-# hashing constants the reference derives at load). The context is the reach of the indexer's first level.
+# hashing constants the reference derives at load), with the DSpark drafter's `mtp.*` tensors restated by
+# the same rules beside it (`checkpoint41-dspark`: the text view's files linked, the drafter's shards and a
+# merged index), since the configuration declares the drafter. The context is the reach of the indexer's
+# first level.
 [package.metadata.evoserve]
-model_dir = "/workspace/dev/uniserve-v1/target/agents/dsv4-writer/checkpoint41"
+model_dir = "/workspace/dev/uniserve-v1/target/agents/dsv4-writer/checkpoint41-dspark"
 served_model_name = "DeepSeek-V4.1-Flash"
 tensor_parallel_size = 4
 max_model_len = 16384
