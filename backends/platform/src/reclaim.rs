@@ -212,9 +212,14 @@ pub fn relaxed<T>(work: impl FnOnce() -> T) -> T {
     work()
 }
 
-/// Queues `release` on the reclaimer thread. If the thread could not be
+/// Queues `release` on the reclaimer thread, behind every release queued
+/// before it, and returns without waiting for it. If the thread could not be
 /// started, the release runs on the calling thread instead of leaking.
-pub(crate) fn defer(release: impl FnOnce() -> Result<()> + Send + 'static) {
+///
+/// The owner of storage that defers its release guarantees, as for the
+/// platform's own handles, that no queued or replayable device work still
+/// addresses it.
+pub fn defer(release: impl FnOnce() -> Result<()> + Send + 'static) {
     if discarding() {
         return;
     }
