@@ -246,8 +246,9 @@ mod tests {
 
     #[test]
     fn a_tensor_the_caller_lends_none_of_crosses_as_no_handle() {
-        // A package's declaration reads the integer 0 back as an unbound tensor and a read as
-        // the tensor (`evoserve::kernel::Arg::bound`).
+        // A package's declaration reads the integer 0 back as no tensor, a read as the tensor
+        // (`evoserve::kernel::Arg::bound`) and a write as the tensor it writes
+        // (`evoserve::kernel::Arg::bound_mut`).
         let (unlent, lent) = (
             Lent(None),
             Lent(Some(Operand::new(
@@ -258,11 +259,20 @@ mod tests {
         );
         let mut listed = Vec::new();
         unlent.list(false, &mut listed);
+        unlent.list(true, &mut listed);
+        lent.list(false, &mut listed);
         lent.list(true, &mut listed);
 
-        let [Argument::Integer(0), Argument::Read(read)] = listed[..] else {
-            panic!("an unlent tensor and a lent one crossed as {listed:?}");
+        let [
+            Argument::Integer(0),
+            Argument::Integer(0),
+            Argument::Read(read),
+            Argument::Write(written),
+        ] = listed[..]
+        else {
+            panic!("unlent tensors and lent ones crossed as {listed:?}");
         };
         assert_eq!(read.ptr.address(), 0x1000);
+        assert_eq!(written.ptr.address(), 0x1000);
     }
 }
