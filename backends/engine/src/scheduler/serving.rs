@@ -2285,12 +2285,13 @@ impl Scheduler {
     }
 
     /// Asks the pool again to evict the blocks it kept ([`Scheduler::kept`]); a key still
-    /// retained is kept again and waits for the next completed batch.
-    fn evict_kept(&mut self) {
-        if self.kept.is_empty() {
+    /// retained is kept again and waits for the next completed batch or freed places.
+    pub(super) fn evict_kept(&mut self) {
+        if self.kept.is_empty() && self.aside.is_empty() {
             return;
         }
-        let keys = std::mem::take(&mut self.kept);
+        let mut keys = std::mem::take(&mut self.kept);
+        keys.append(&mut self.aside);
         self.pair.submit(runtime::Request::Evict { keys });
     }
 
@@ -3818,25 +3819,38 @@ impl Scheduler {
                     .copied()
                     .collect();
                 self.count_evicted(keys.len());
+                for key in &keys {
+                    self.asked_idle.remove(key);
+                }
                 if !kept.is_empty() {
-                    self.kept.extend(kept);
                     let idle = self.groups.iter().all(|group| group.in_flight == 0);
-                    if idle && !self.kept_asked_idle {
+                    if idle {
                         // Nothing is in flight: every stamp a release waits for has completed,
                         // and the pool reads the groups' completed words before the requests of
-                        // its next turn, so the eviction asked again finds the releases done.
-                        self.kept_asked_idle = true;
-                        self.evict_kept();
-                    } else if idle {
-                        // Kept again with every release retired: something other than a release
-                        // holds the block, and asking again changes nothing.
-                        let kept = std::mem::take(&mut self.kept);
-                        tracing::warn!(
-                            ?kept,
-                            "the buffer pool kept blocks the machine gave up with nothing in flight"
-                        );
+                        // its next turn, so a key asked again now finds its releases done. Each
+                        // key is asked so once per batch completed or places freed; one kept
+                        // again after it is set aside for the next of those ([`Scheduler::aside`]).
+                        let (again, waiting): (Vec<storage::Key>, Vec<storage::Key>) = kept
+                            .into_iter()
+                            .partition(|key| !self.asked_idle.contains(key));
+                        if !waiting.is_empty() {
+                            tracing::warn!(
+                                kept = ?waiting,
+                                "the buffer pool kept blocks the machine gave up with nothing in \
+                                 flight; they wait for a completed batch or freed places"
+                            );
+                            self.aside.extend(waiting);
+                        }
+                        if !again.is_empty() {
+                            self.asked_idle.extend(again.iter().copied());
+                            self.pair.submit(runtime::Request::Evict { keys: again });
+                        }
+                    } else {
+                        self.kept.extend(kept);
                     }
                 }
+                // A drain waits for the kept blocks before its shrink to nothing.
+                self.respond_to_drain();
             }
             (runtime::Request::Resize { arena, .. }, Completion::Resized { bytes }) => {
                 self.allocator.resized(*arena, bytes);
@@ -3877,6 +3891,9 @@ impl Scheduler {
                 // what the freed places leave unheld.
                 self.give_back();
                 self.approach_bounds(true);
+                // Freed places may be the last holder of a kept block letting go.
+                self.asked_idle.clear();
+                self.evict_kept();
                 answers
             }
             Completion::Move { page, to, .. } => {
@@ -4619,7 +4636,7 @@ impl Scheduler {
             self.submit_queued(index);
         }
         // A batch that completed may be the stamp a kept block's release waited for.
-        self.kept_asked_idle = false;
+        self.asked_idle.clear();
         self.evict_kept();
         let Some((key, positions)) = self.batches.remove(&batch.id) else {
             // A carrier of copies alone: what its workers observed is all its output holds.

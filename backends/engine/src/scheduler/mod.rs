@@ -253,13 +253,21 @@ pub struct Scheduler {
     /// The keys of granted reclaims the buffer pool kept: a block a request just released stays
     /// retained in the pool until the batches its `Release` was stamped behind complete, and an
     /// `Evict` that reaches the pool before then leaves the key cached. The machine has forgotten
-    /// these blocks, so the scheduler evicts them again once its batches advance
-    /// ([`Scheduler::evict_kept`]); otherwise their pages stay out of every grow.
+    /// these blocks, so the scheduler keeps every such key until the pool evicts it, asking again
+    /// whenever a holder may have let go: a batch completed (behind which releases retire) or
+    /// the pool freed places ([`Scheduler::evict_kept`]); otherwise their pages stay out of every
+    /// grow. A shrinking drain waits for them as for its stores.
     kept: Vec<storage::Key>,
-    /// Whether the kept keys were asked again while no batch was in flight since the last batch
-    /// completed: one such asking covers a pool turn that read the eviction before the groups'
-    /// last completed words; a key kept after it waits for the next completed batch.
-    kept_asked_idle: bool,
+    /// The kept keys asked again while no batch was in flight since a batch last completed or the
+    /// pool last freed places: one such asking covers a pool turn that read the eviction before
+    /// the groups' last completed words.
+    asked_idle: HashSet<storage::Key>,
+    /// The kept keys the pool kept again after such an asking: no release of the scheduler's
+    /// retires behind them any more, so something else holds the block (a copy, a lend, another
+    /// group's pin), and no room waits for them ([`Scheduler::returning`]). Each is asked again
+    /// at the next completed batch or freed places, and before a drain's shrink to nothing
+    /// ([`Scheduler::evict_kept`]), until the pool evicts it.
+    aside: Vec<storage::Key>,
     /// The running requests a shortage named to give way while a step of theirs was in flight:
     /// each forms no further step, and is preempted once its steps in flight end
     /// ([`Scheduler::preempt_yielding`]).
@@ -628,7 +636,8 @@ impl Scheduler {
             blocks: Blocks::default(),
             granted: 0,
             kept: Vec::new(),
-            kept_asked_idle: false,
+            asked_idle: HashSet::new(),
+            aside: Vec::new(),
             yielding: HashSet::new(),
             passed_over: HashMap::new(),
             contexts,
@@ -1205,11 +1214,15 @@ impl Scheduler {
         };
         // Every terminal is sent before the reply: a migration that waits for its commits too.
         // The host tier's stores still copying are given their time: the next epoch loads what
-        // they store.
+        // they store. So are the blocks the pool kept for a release still retiring, and every
+        // eviction still unanswered: their pages leave once the release retired and they are
+        // evicted again, before the shrink to nothing.
         if !self.serving.drained()
             || !self.waiting.is_empty()
             || !self.migrations.is_empty()
             || !self.storing.is_empty()
+            || !self.kept.is_empty()
+            || self.pair.evicting()
         {
             return;
         }
@@ -1221,6 +1234,8 @@ impl Scheduler {
                         drain.shrinking = Some(arenas.clone());
                     }
                     self.flush();
+                    // The blocks set aside are asked once more before the shrink.
+                    self.evict_kept();
                     for arena in arenas {
                         self.submit_resize(arena, 0, Owed::Drain);
                     }
