@@ -11,7 +11,9 @@ Column ``g`` is the request's index-key group ``g``, which lies at row
 ``page_stride`` elements apart and whose groups of a page are contiguous. A
 program whose columns all lie past the token's visible groups stores ``-inf``
 alone, so a row costs what its request holds rather than the whole table its
-page table could address.
+page table could address. A group whose table entry names no page
+(``u32::MAX``, the arena's ``NO_PAGE``, which the i32 table reads as -1) is not
+loaded and scores ``-inf``, as a group past the visible ones does.
 
 The scores are ranked and never rounded: the products, the rectification and
 the sum over the heads are FP32 (``input_precision="ieee"``), whatever the
@@ -65,6 +67,8 @@ def _index_scores_kernel(
         page = tl.load(
             page_table + row * max_pages + column // GROUPS, mask=live, other=0
         ).to(tl.int64)
+        live = live & (page >= 0)
+        page = tl.maximum(page, 0)
         lanes = tl.arange(0, WIDTH_PAD)
         within = lanes < WIDTH
 
