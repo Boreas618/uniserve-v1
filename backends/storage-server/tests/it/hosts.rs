@@ -45,7 +45,8 @@ fn network_server() -> Running {
         reads: true,
         ..Paths::HOST
     };
-    let server = Running::with_children(Some(transfer_child(calibration(paths))));
+    let children = transfer_child(&::storage::ServerSettings::default(), calibration(paths));
+    let server = Running::with_children(Some(children));
     transfer_pid(&server.socket, None);
     server
 }
