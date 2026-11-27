@@ -369,7 +369,9 @@ mod tests {
 
     use super::*;
     use crate::observation::{Fields, Labels};
-    use crate::test_support::{SCRIPTED_PERIOD, leader_over, recorder, scripted_client};
+    use crate::test_support::{
+        SCRIPTED_PERIOD, engine_info, leader_over, recorder, scripted_client_with,
+    };
 
     /// A deployment of one scripted engine whose controller loop runs over `store`, with the
     /// receiver of the loop's proposals.
@@ -381,8 +383,9 @@ mod tests {
     }
 
     impl Deployment {
-        fn start() -> Self {
-            let (client, engine) = scripted_client(1, |_| {
+        /// A deployment whose controllers are due every `period`.
+        fn start(period: Duration) -> Self {
+            let (client, engine) = scripted_client_with(1, engine_info(), period, |_| {
                 vec![RequestEvent::Finished {
                     reason: FinishReason::Stop,
                     stop_reason: None,
@@ -454,7 +457,7 @@ mod tests {
     /// none was recorded.
     #[tokio::test]
     async fn the_controllers_are_called_each_period() {
-        let deployment = Deployment::start();
+        let deployment = Deployment::start(SCRIPTED_PERIOD);
 
         let first = deployment
             .next_call(Duration::from_secs(5))
@@ -479,9 +482,13 @@ mod tests {
     /// A lifecycle event recorded calls the controllers at once, lending it, and it is lent
     /// once; what the controller then proposes reaches the node with the options it read. A
     /// request's event is no lifecycle event and calls no controller.
+    ///
+    /// The controllers are due once a day, so every call after the first is one an event made:
+    /// the period itself, not how soon a call arrives, tells a call made at once from one made
+    /// when the controllers were due.
     #[tokio::test]
     async fn a_lifecycle_event_calls_the_controllers_with_it() {
-        let mut deployment = Deployment::start();
+        let mut deployment = Deployment::start(Duration::from_secs(24 * 60 * 60));
         deployment
             .next_call(Duration::from_secs(5))
             .await
@@ -492,7 +499,7 @@ mod tests {
             .append(Kind::Request, Labels::new(), Fields::new(), 1);
         engine_went(&deployment.store, 0, "failed");
         let call = deployment
-            .next_call(SCRIPTED_PERIOD / 2)
+            .next_call(Duration::from_secs(5))
             .await
             .expect("the event calls the controllers before the period ends");
         assert_eq!(call.events.len(), 1, "{call:?}");
@@ -518,10 +525,17 @@ mod tests {
             proposal.read.max_running_requests + 1
         );
 
+        // The next event calls the controllers again, lending it alone.
+        engine_went(&deployment.store, 0, "stopped");
         let next = deployment
             .next_call(Duration::from_secs(5))
             .await
-            .expect("the next periodic call");
-        assert!(next.events.is_empty(), "an event is lent once: {next:?}");
+            .expect("the next event calls the controllers");
+        let kinds: Vec<&str> = next
+            .events
+            .iter()
+            .map(|event| event.kind.as_str())
+            .collect();
+        assert_eq!(kinds, ["stopped"], "an event is lent once: {next:?}");
     }
 }

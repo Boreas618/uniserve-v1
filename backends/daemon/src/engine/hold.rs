@@ -222,7 +222,9 @@ mod tests {
     use proto::request::{Event, GenerationRequest, SamplingParams};
 
     use super::*;
-    use crate::test_support::{engine_info, scripted_client, scripted_client_with};
+    use crate::test_support::{
+        SCRIPTED_PERIOD, engine_info, scripted_client, scripted_client_with,
+    };
 
     /// A text request that generates until the fake's end of text.
     fn request() -> Request {
@@ -354,7 +356,7 @@ mod tests {
         let engine = |epoch, seed: u8| {
             let mut info = engine_info();
             info.prefix_seeds = vec![[seed; 32]];
-            scripted_client_with(epoch, info, |_| Vec::new()).0
+            scripted_client_with(epoch, info, SCRIPTED_PERIOD, |_| Vec::new()).0
         };
         let first = engine(1, 1);
         assert_eq!(StateSeeds::between(&first, &engine(2, 1)), None);
