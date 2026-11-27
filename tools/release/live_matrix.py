@@ -95,6 +95,9 @@ LOCKS = Path("/workspace/uniserve-v1/specs/gpu-locks")
 MEMORY_FLOOR_GB = 300
 DISK_FLOOR_GB = 300
 
+#: How often a run that waits for its GPU locks tries them again, in seconds.
+LOCK_RETRY_S = 10.0
+
 #: A deployment's peak host memory while it loads and switches, in GB: the
 #: checkpoint read through the page cache, the engines' processes, the host
 #: KV tier (:data:`HOST_GIB`) and kernel compilation.
@@ -525,20 +528,38 @@ def check_floors(hosts: Hosts) -> None:
 
 
 @contextmanager
-def held_locks(host: str, gpus: list[int]) -> Iterator[None]:
-    """Hold this host's GPU lock files of `gpus` until the block ends."""
-    held = []
-    try:
+def held_locks(
+    host: str, gpus: list[int], wait: bool = False
+) -> Iterator[None]:
+    """Hold this host's GPU lock files of `gpus` until the block ends.
+
+    Without `wait`, a lock another case holds ends the run. With it, the
+    locks are tried together every :data:`LOCK_RETRY_S` seconds until all
+    are free at once: a lock taken while another is busy is let go again, so
+    a waiting run never holds part of a host another case could take whole.
+    """
+    while True:
+        held = []
+        busy = None
         for gpu in gpus:
             descriptor = os.open(LOCKS / f"{host}-{gpu}.lock", os.O_RDWR)
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 os.close(descriptor)
-                raise SystemExit(
-                    f"the GPU lock {host}-{gpu} is held by another case"
-                ) from None
+                busy = gpu
+                break
             held.append(descriptor)
+        if busy is None:
+            break
+        for descriptor in held:
+            os.close(descriptor)
+        if not wait:
+            raise SystemExit(
+                f"the GPU lock {host}-{busy} is held by another case"
+            )
+        time.sleep(LOCK_RETRY_S)
+    try:
         yield
     finally:
         for descriptor in held:
@@ -1304,7 +1325,7 @@ def run(arguments: argparse.Namespace) -> int:
 
     check_floors(hosts)
     with ExitStack() as owned:
-        owned.enter_context(held_locks(leader, gpus))
+        owned.enter_context(held_locks(leader, gpus, arguments.wait_for_locks))
         if hosts.peer is not None:
             owned.enter_context(
                 held_peer_locks(
@@ -1740,6 +1761,11 @@ def main() -> int:
         "--artifacts",
         default=str(REPOSITORY / "artifacts"),
         help="the artifacts directory that holds the workload's rows",
+    )
+    running.add_argument(
+        "--wait-for-locks",
+        action="store_true",
+        help="wait until this host's GPU locks are all free at once",
     )
     running.add_argument(
         "--cells",
