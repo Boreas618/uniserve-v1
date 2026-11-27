@@ -6,7 +6,8 @@
 //! forms nothing; on trial the kept schedule serves again. A waiting request the schedule's
 //! `reject` names ends rejected before the step's `pick`, and a rejection the interface refuses
 //! rejects nothing. A prompt the schedule names behind pipelined decodes in every step is computed
-//! between them, where the group's queue holds one more batch only.
+//! between them, where the group's queue holds one more batch only. Requests that wait together
+//! for a slot enter it in the order the schedule's answer names them.
 //!
 //! The deployment's module is `tests/deployment` (`Ranked`): requests by priority, faulting on
 //! and rejecting the priorities its cases name.
@@ -157,6 +158,45 @@ fn a_deployments_schedule_covers_the_built_in_one() {
 
     let mut deployed = Deployment::tokens().batch(1, 64).schedule(ranked()).build();
     assert_eq!(served_first(&mut deployed, (1, 2)), RequestId(2));
+    assert_eq!(deployed.failure(), None);
+}
+
+/// Which of `low` (priority 5) and `high` (priority 1) the serving schedule admits first when
+/// both arrive, in that order, while a request of priority 0 holds the deployment's one slot:
+/// `low` by arrival, `high` by priority.
+fn admitted_first(harness: &mut Harness, (holder, low, high): (u64, u64, u64)) -> RequestId {
+    let holder = harness.submit(token(holder, 6, 8));
+    harness.run_until(100, |harness| !harness.tokens(holder).is_empty());
+    assert!(!harness.tokens(holder).is_empty(), "{}", harness.summary());
+
+    let mut low = token(low, 6, 2);
+    low.priority = 5;
+    let mut high = token(high, 6, 2);
+    high.priority = 1;
+    let skip = harness.batches().len();
+    let (low, high) = (harness.submit(low), harness.submit(high));
+    harness.settle(300);
+
+    assert_eq!(harness.tokens(low).len(), 2, "{}", harness.summary());
+    assert_eq!(harness.tokens(high).len(), 2, "{}", harness.summary());
+    let batches = harness.batches().into_iter().skip(skip);
+    let mut carried = batches.flat_map(|batch| batch.requests);
+    let first = carried.find(|id| *id == low || *id == high);
+    first.expect("both requests are served")
+}
+
+/// Requests that wait together for a slot enter it in the order the serving schedule's answer
+/// names them, as any waiting request's admission is the schedule's: with the one slot held, the
+/// built-in schedule admits the earlier arrival first and a deployment's schedule that ranks by
+/// priority the higher priority, whatever the arrival order.
+#[test]
+fn requests_waiting_for_a_slot_enter_in_the_schedules_order() {
+    let mut built_in = Deployment::tokens().slots(1).build();
+    assert_eq!(admitted_first(&mut built_in, (1, 2, 3)), RequestId(2));
+    assert_eq!(built_in.failure(), None);
+
+    let mut deployed = Deployment::tokens().slots(1).schedule(ranked()).build();
+    assert_eq!(admitted_first(&mut deployed, (1, 2, 3)), RequestId(3));
     assert_eq!(deployed.failure(), None);
 }
 
