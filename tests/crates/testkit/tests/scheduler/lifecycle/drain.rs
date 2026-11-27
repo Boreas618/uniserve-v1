@@ -20,7 +20,7 @@ use proto::request::{Event, FinishReason, GenerationRequest, Lend, MigrationCaus
 use storage::Key;
 use storage::runtime::{Completion, OwnerId, Request};
 
-use crate::harness::{BLOCK, Deployment, Harness, sharing, token};
+use crate::harness::{A, BLOCK, Deployment, Harness, sharing, token};
 
 /// Whether `event` is the `Migratable` of a drain with no stored step.
 fn drained(event: Option<&Event>) -> bool {
@@ -1037,4 +1037,47 @@ fn a_drain_s_reply_comes_once_the_lease_of_its_unreturned_lend_passed() {
         drained_at.elapsed() >= span,
         "responded to before the lease passed"
     );
+}
+
+/// The running requests of a lending drain (to an epoch of another layout, which gives the
+/// arenas' memory back) whose deadline is far away step on to their own ends on this engine,
+/// each on the owner it held before the drain: none is preempted, ended early or lent.
+#[test]
+fn a_lending_drain_s_running_requests_run_to_their_ends_before_its_deadline() {
+    let mut harness = Deployment::tokens().pages(4).kv_units(1024).build();
+    let ids = [
+        harness.submit(token(1, 2 * BLOCK, 40)),
+        harness.submit(token(2, 2 * BLOCK, 40)),
+    ];
+    harness.run_until(20, |harness| {
+        ids.iter().all(|id| harness.tokens(*id).len() >= 2)
+    });
+    let owners: Vec<Option<OwnerId>> = ids.iter().map(|id| harness.owner(*id, A)).collect();
+
+    let replied = harness.drain_lending(
+        Instant::now() + Duration::from_secs(60),
+        Duration::from_secs(5),
+    );
+    harness.run_until(400, |harness| {
+        ids.iter().all(|id| harness.terminal(*id).is_some())
+    });
+
+    for (id, owner) in ids.into_iter().zip(owners) {
+        let Some(Event::Finished {
+            reason,
+            completion_tokens,
+            ..
+        }) = harness.terminal(id)
+        else {
+            panic!("request {} did not finish: {:?}", id.0, harness.events(id));
+        };
+        assert_eq!((reason, completion_tokens), (FinishReason::MaxTokens, 40));
+        assert_eq!(
+            harness.owner(id, A),
+            owner,
+            "request {} was preempted",
+            id.0
+        );
+    }
+    assert!(replied_within(&mut harness, &replied, 20));
 }
