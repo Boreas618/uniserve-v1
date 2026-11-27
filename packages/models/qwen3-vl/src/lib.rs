@@ -793,22 +793,21 @@ impl VisionTower {
     /// # Errors
     ///
     /// A tower whose checkpoint states no image processor, or a count of frames that is neither
-    /// one image's nor the grid's.
+    /// one image's nor the grid's ([`temporal_steps`]).
     pub fn patches(&self, frames: &[Tensor], grid: [usize; 3]) -> Result<Tensor> {
         let rules = self.images.as_ref().ok_or_else(|| {
             Error::new("patches of a checkpoint that states no image processor")
         })?;
         let temporal = self.config.temporal_patch_size;
-        match frames {
-            [frame] if grid[0] == 1 => return self.pixels(rules, frame, grid),
-            _ if frames.len() == grid[0] * temporal => {}
-            _ => {
-                return Err(Error::new(format!(
-                    "{} frames patched into the grid {grid:?} of temporal patch {temporal}",
-                    frames.len()
-                )));
-            }
+        if let ([frame], 1) = (frames, grid[0]) {
+            return self.pixels(rules, frame, grid);
         }
+        let samples = temporal_steps(frames.len(), grid[0], temporal).ok_or_else(|| {
+            Error::new(format!(
+                "{} frames patched into the grid {grid:?} of temporal patch {temporal}",
+                frames.len()
+            ))
+        })?;
 
         // Each frame's rows of one temporal step, set into its block's rows at its step.
         let patch = self.config.patch_size;
@@ -819,7 +818,8 @@ impl VisionTower {
             dtype,
         );
         let steps = out.reshape(&[grid[0] * cells, CHANNELS, temporal, patch * patch])?;
-        for (index, frame) in frames.iter().enumerate() {
+        for (index, &sample) in samples.iter().enumerate() {
+            let frame = &frames[sample];
             let (block, step) = (index / temporal, index % temporal);
             let rows = self
                 .frame_pixels(rules, frame, [1, grid[1], grid[2]], 1)?
@@ -908,6 +908,21 @@ pub fn place(
     Ok((hidden, rope_positions))
 }
 
+/// The sample each temporal step of a video's patch grid reads: `samples` sampled frames fill
+/// `time` temporal blocks of `temporal` frames each, the last block padded with the last sample
+/// as Qwen3-VL's video processor pads the samples to a multiple of its temporal patch. `None`
+/// for a count of samples that does not fill exactly `time` blocks.
+pub fn temporal_steps(samples: usize, time: usize, temporal: usize) -> Option<Vec<usize>> {
+    if samples == 0 || temporal == 0 || samples.div_ceil(temporal) != time {
+        return None;
+    }
+    Some(
+        (0..time * temporal)
+            .map(|step| step.min(samples - 1))
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -947,5 +962,16 @@ mod tests {
         // A step short of its grid's tokens, or a grid of no run, is refused.
         assert!(rope_index(&ids[..9], &[[2, 4, 4], [1, 2, 4]], &config()).is_err());
         assert!(rope_index(&ids[..10], &[[2, 4, 4], [1, 2, 4]], &config()).is_err());
+    }
+
+    /// A video's samples fill its grid's temporal blocks in order, the last block padded with
+    /// the last sample; a count that fills more or fewer blocks than the grid's is refused.
+    #[test]
+    fn a_videos_last_temporal_block_repeats_its_last_sample() {
+        assert_eq!(temporal_steps(6, 3, 2), Some(vec![0, 1, 2, 3, 4, 5]));
+        assert_eq!(temporal_steps(5, 3, 2), Some(vec![0, 1, 2, 3, 4, 4]));
+        assert_eq!(temporal_steps(4, 3, 2), None);
+        assert_eq!(temporal_steps(7, 3, 2), None);
+        assert_eq!(temporal_steps(0, 0, 2), None);
     }
 }
