@@ -469,3 +469,59 @@ fn short_grows_on_a_small_arena_release_only_what_the_pool_holds() {
 fn short_speculative_grows_on_a_small_arena_release_only_what_the_pool_holds() {
     short_grows_release_only_what_the_pool_holds(Deployment::tokens().speculative(2));
 }
+
+/// The requests in the order their last event (`Finished`) was sent.
+fn finish_order(harness: &Harness) -> Vec<proto::request::RequestId> {
+    harness
+        .sent()
+        .filter(|(_, event)| matches!(event, proto::request::Event::Finished { .. }))
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// Requests of priorities 0, 0, 9 and 0 that the cache holds together but not their decodes,
+/// served by the package `reclaim`, which gives way lowest priority first and admits the
+/// waiting requests, those a shortage gave up among them, highest priority first: the requests
+/// a shortage gave up are admitted again in the schedule's order, not in the order they gave
+/// way, so the priority-9 request, the first given up, continues after every priority-0
+/// request that waits with it and ends last. Each request is sent every token of its budget.
+#[test]
+fn preempted_requests_continue_in_the_schedule_s_order_lowest_priority_last() {
+    // Thirty blocks of four positions; each request reaches 24 + 48 positions, eighteen blocks.
+    let mut harness = Deployment::tokens()
+        .kv_units(30)
+        .schedule(crate::execution::schedule::reclaim())
+        .build();
+    let ids: Vec<_> = [0, 0, 9, 0]
+        .into_iter()
+        .enumerate()
+        .map(|(index, priority)| {
+            let mut request = token(index as u64 + 1, 24, 48);
+            request.priority = priority;
+            harness.submit(request)
+        })
+        .collect();
+    harness.run_until(3000, |harness| {
+        ids.iter().all(|id| harness.terminal(*id).is_some())
+    });
+
+    for id in &ids {
+        assert!(
+            harness.finished_with(*id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(*id).len(), 48);
+    }
+    let order = finish_order(&harness);
+    let preempted = resumed(&mut harness);
+    assert!(
+        preempted >= 2,
+        "{preempted} preemptions, finished {order:?}"
+    );
+    assert_eq!(
+        order.last(),
+        Some(&ids[2]),
+        "finished {order:?} after {preempted} preemptions"
+    );
+}
