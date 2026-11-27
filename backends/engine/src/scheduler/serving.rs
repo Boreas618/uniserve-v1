@@ -350,10 +350,11 @@ impl Scheduler {
             if self.lists_first() && !self.listing.is_empty() {
                 break;
             }
+            let caching = self.budget.prefix_caching;
             let Some((prompt, writes, warm_up)) = self
                 .cache
                 .get(&id)
-                .map(|entry| (entry.prompt.len(), entry.input.cache.write, entry.warm_up))
+                .map(|entry| (entry.prompt.len(), entry.writes && caching, entry.warm_up))
             else {
                 self.waiting.pop_front();
                 continue;
@@ -418,6 +419,9 @@ impl Scheduler {
             };
             self.next_owner += 1;
             entry.owner = Some((owner, group));
+            // A deployment that caches no prefixes (`kv_cache.prefix_caching = false`) publishes
+            // nothing a request admitted now commits, for the request's whole life.
+            entry.writes = writes;
             super::spans::admission_begins(entry);
             self.pair.submit(runtime::Request::Attach { owner, group });
             let inputs = self.image_inputs(id, home);
@@ -446,12 +450,16 @@ impl Scheduler {
                 // A request whose policy reads no cache, or one that scores its prompt (every
                 // prompt position must be computed to score it), maps no cached prefix; nor does
                 // one admitted while its group's arena has a bound outstanding, so that the
-                // cached blocks past the bound are let go ([`Scheduler::bound`]).
+                // cached blocks past the bound are let go ([`Scheduler::bound`]). While the
+                // deployment caches no prefixes only a migrated request reads the cache: its
+                // prompt holds what another engine generated, whose blocks it continues from.
                 skip_reading_prefix_cache: !input.cache.read
+                    || !(caching || input.is_migrated())
                     || input.sampling.prompt_logprobs_requested()
                     || self.bounded(home),
-                // A request whose policy writes no cache publishes nothing it commits.
-                no_write: !input.cache.write,
+                // A request whose policy writes no cache, or one admitted while the deployment
+                // caches no prefixes, publishes nothing it commits.
+                no_write: !entry.writes,
                 // A migrated request's prompt holds what another engine generated: its blocks
                 // are in the pool, published through that engine's catalogue.
                 // Until the scheduler first learned the pool's catalogue, a request's blocks may
@@ -2496,10 +2504,7 @@ impl Scheduler {
     fn checkpoint(&self, id: RequestId, base: usize, top: usize) -> u32 {
         let block = self.block_size.max(1);
         let crossed = top / block;
-        let writes = self
-            .cache
-            .get(&id)
-            .is_some_and(|entry| entry.input.cache.write);
+        let writes = self.cache.get(&id).is_some_and(|entry| entry.writes);
         if writes && crossed * block > base {
             u32::try_from(crossed).unwrap_or(u32::MAX)
         } else {
@@ -3575,10 +3580,7 @@ impl Scheduler {
                         // The pool refuses pages past what an arena holds now: a context within
                         // the growth the arena has outstanding waits for the room, as a shortage
                         // does; with none outstanding, it ends.
-                        let writes = self
-                            .cache
-                            .get(&id)
-                            .is_none_or(|entry| entry.input.cache.write);
+                        let writes = self.cache.get(&id).is_none_or(|entry| entry.writes);
                         if cause == runtime::Cause::Size && self.fits(index, top, writes) {
                             short.push((id, index, top));
                             continue;
@@ -4021,10 +4023,7 @@ impl Scheduler {
             .serving
             .view(id.0)
             .is_some_and(|view| view.computed >= view.prompt);
-        let writes = self
-            .cache
-            .get(&id)
-            .is_none_or(|entry| entry.input.cache.write);
+        let writes = self.cache.get(&id).is_none_or(|entry| entry.writes);
         self.record_shortage(id, (index, top, writes), answer);
         if !self.fits(index, top, writes) && decoding {
             self.end_at_capacity(id);

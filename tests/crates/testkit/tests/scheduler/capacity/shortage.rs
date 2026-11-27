@@ -69,6 +69,32 @@ fn a_shortage_evicts_published_blocks_no_request_holds_and_the_request_runs_on()
     assert_eq!(counted, victims.len() as u64);
 }
 
+/// A deployment that caches no prefixes leaves nothing of an ended request in the arena: the
+/// request that the case above finds short (nine blocks of ten, three of them cached) takes its
+/// pages at once, and the pool answers no `Grow` with `Shortage` and evicts nothing.
+#[test]
+fn without_prefix_caching_an_ended_request_leaves_no_block_a_later_request_finds_short() {
+    let mut harness = Deployment::tokens().kv_units(10).build();
+    harness.tune(|tuning| tuning.prefix_caching = false);
+    harness.step();
+    let ended = harness.submit(token(1, 13, 3));
+    harness.settle(100);
+    assert!(harness.finished_with(ended, FinishReason::MaxTokens));
+
+    let growing = harness.submit(token(2, 5, 30));
+    harness.settle(300);
+    let short = harness.responses().into_iter().any(|response| {
+        matches!(
+            response,
+            (Request::Grow { .. }, Completion::Shortage { .. })
+        )
+    });
+    assert!(!short, "{}", harness.summary());
+    assert!(evicted(&harness).is_empty());
+    assert!(harness.finished_with(growing, FinishReason::MaxTokens));
+    assert_eq!(harness.tokens(growing).len(), 30);
+}
+
 /// Two requests that each fit the arena alone but not together: when one is short, the other
 /// is preempted and gives every page it holds back; the short one runs to its end, and the
 /// preempted one is resumed from the blocks it published, computes the rest of its record again
