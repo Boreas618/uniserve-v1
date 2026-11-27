@@ -110,6 +110,15 @@ impl<'a> Arg<'a> {
             _ => Self::Read(tensor),
         }
     }
+
+    /// A tensor written that the caller may lend none of: the tensor, or the integer 0 for
+    /// none, which names no handle. [`Arg::bound_mut`] reads it back.
+    pub fn write_bound(tensor: Option<&'a mut Tensor>) -> Self {
+        match tensor {
+            Some(tensor) => Self::Write(tensor),
+            None => Self::Integer(0),
+        }
+    }
 }
 
 /// The unbound tensor an [`Arg::read_bound`] of an unbound one reads back as.
@@ -123,6 +132,14 @@ impl<'a> Arg<'a> {
         match self {
             Self::Integer(0) => Ok(&UNBOUND),
             other => other.read(),
+        }
+    }
+
+    /// The tensor an [`Arg::write_bound`] names: the tensor written, or `None` for the integer 0.
+    pub fn bound_mut(self) -> Result<Option<&'a mut Tensor>> {
+        match self {
+            Self::Integer(0) => Ok(None),
+            other => other.write().map(Some),
         }
     }
 

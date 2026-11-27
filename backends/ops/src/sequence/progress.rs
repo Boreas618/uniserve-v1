@@ -9,25 +9,28 @@
 //! from what the host stages (each row's slot, tokens and extent, a prompt row's tokens and
 //! positions, each row's random stream) the step's token ids, parents, rotary positions, cache
 //! slots, draws and lengths. After the forward, `commit` applies the step's commit flags and
-//! proposal to the progress, and `compact_entries` moves the cache entries of a tree's standing
-//! path that `commit` compacted to a prefix of its row. The progress is the worker's: `ops` names
-//! it, allocates nothing and keeps nothing.
+//! proposal to the progress, the ids before each slot's next token included for a model whose
+//! layers read them, and `compact_entries` moves the cache entries of a tree's standing path that
+//! `commit` compacted to a prefix of its row. The progress is the worker's: `ops` names it,
+//! allocates nothing and keeps nothing.
 
 use crate::Op;
 use crate::Operand;
 use crate::kernel::{Argument, Listed};
 
-/// A tensor a call reads when the caller lends one: it crosses as the tensor, or as the integer 0
-/// that names no handle, which the package's declaration of the operator reads back as an unbound
-/// tensor (`evoserve::kernel::Arg::read_bound`).
+/// A tensor a call reads, or writes where its field is `#[written]`, when the caller lends one:
+/// it crosses as the tensor, or as the integer 0 that names no handle, which the package's
+/// declaration of the operator reads back as no tensor (`evoserve::kernel::Arg::bound`,
+/// `evoserve::kernel::Arg::bound_mut`).
 #[derive(Clone, Debug, Default)]
 pub struct Lent(pub Option<Operand>);
 
 impl Listed for Lent {
-    fn list<'a>(&'a self, _: bool, into: &mut Vec<Argument<'a>>) {
-        into.push(match &self.0 {
-            Some(operand) => Argument::Read(operand),
-            None => Argument::Integer(0),
+    fn list<'a>(&'a self, written: bool, into: &mut Vec<Argument<'a>>) {
+        into.push(match (&self.0, written) {
+            (Some(operand), true) => Argument::Write(operand),
+            (Some(operand), false) => Argument::Read(operand),
+            (None, _) => Argument::Integer(0),
         });
     }
 }
@@ -152,6 +155,9 @@ pub struct CommitArgs {
     pub drawn: Operand,
     /// `[tokens]` i32: each token's parent among its row's ([`PrepareArgs::parents`]).
     pub parents: Operand,
+    /// `[tokens]` u32: each token's id ([`PrepareArgs::ids`]): the ids `history` takes of the
+    /// positions a row commits.
+    pub ids: Operand,
     /// `[slots + 1]` i32: each slot's length.
     #[written]
     pub lengths: Operand,
@@ -170,6 +176,12 @@ pub struct CommitArgs {
     /// `[slots, vocabulary]` i32: each slot's penalty counts.
     #[written]
     pub penalties: Operand,
+    /// `[slots + 1, history]` u32: the `history` token ids before each slot's first future token,
+    /// the oldest first, for a model whose layers read the ids before each token: the commit
+    /// appends the ids of the positions each row commits, in order, and keeps the last `history`.
+    /// Unlent for a model that reads no token ids.
+    #[written]
+    pub history: Lent,
     /// `[rows]` u32: receives the positions each row committed, `u32::MAX` for a row error.
     #[written]
     pub committed: Operand,

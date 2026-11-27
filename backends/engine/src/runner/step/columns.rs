@@ -45,7 +45,6 @@
 //! | [`Column::Adjustments`] | U32 `[L, 2]` | each logits row's bias flag and ban mask index | `0`, [`NO_SLOT`] |
 //! | [`Column::Sampled`] | U32 `[R, 3]` | each row's first logits row, its logits rows and its flags (bit 0: its committed tokens count toward its penalties), as the commit reads them | zeros |
 //! | [`Column::LiveTokens`] | U32 `[1]` | the tokens the batch lays out | |
-//! | [`Column::NextContext`] | U32 `[R, w]` | where the `w` token ids its slot's next row continues from lie in the id history | the row's own context |
 //! | [`Column::Progress`] | U32 `[R, 6]` | each row's `prepare_inputs` row: its slot row, first token, tokens, extent, and a staged row's draw and cache positions ([`progress_row`]) | the padding row, no token |
 //! | [`Column::Seeds`] | U32 `[R, 2]` | each row's random stream, its key's low and high words | `0` |
 //! | [`Column::StagedIds`] | U32 `[T]` | the ids the host stages, a prompt's; [`NOT_STAGED`] for a token its slot's progress supplies | [`NOT_STAGED`] |
@@ -55,14 +54,10 @@
 //!
 //! A model whose layers read token ids (`crate::runner::model::TextModel::token_history`) reads the `w`
 //! ids before each row's first token its history declares (`nn::TokenBatch::token_history`),
-//! which the request slots keep (`slots`). A forward reads them from its **id history**,
-//! `[w · rows + tokens]` U32: the context of each of the bucket's rows, gathered by its slot,
-//! then the bucket's token ids. Each row's slot continues from the row's last `w` ids in it,
-//! which [`Column::NextContext`] names: the row's last tokens, preceded by its context's later
-//! ids when it holds fewer than `w`, or, for a row of no token, its own context. The forward
-//! writes them into the slot as the commit advances the slot's other state. A row of a stride
-//! above one commits as many of its tokens as stand, which the host does not know, so a runner
-//! of such a bucket serves no model that reads token ids (`StepRunner::new`).
+//! which the request slots keep on the device (`slots`): the forward gathers each row's by its
+//! slot row ([`Column::SlotRows`]), and the step's commit appends the ids of the positions the
+//! row commits (`evoserve::progress::Commit`), as many as stand of a strided row, so no column
+//! states them and the host never learns them.
 //!
 //! ## Recurrent state
 //!
@@ -144,7 +139,6 @@ pub(crate) enum Column {
     Adjustments,
     Sampled,
     LiveTokens,
-    NextContext,
     Progress,
     Seeds,
     StagedIds,
@@ -171,12 +165,8 @@ impl Column {
     }
 
     /// The elements of the column in a layout of `rows` rows, `logits` logits rows and `tokens`
-    /// tokens, for a model that reads `history` ids before each token.
-    const fn elements(
-        self,
-        (rows, logits, tokens): (usize, usize, usize),
-        history: usize,
-    ) -> usize {
+    /// tokens.
+    const fn elements(self, (rows, logits, tokens): (usize, usize, usize)) -> usize {
         match self {
             Self::Positions | Self::Targets | Self::StagedIds => tokens,
             Self::QueryOffsets => rows + 1,
@@ -184,7 +174,6 @@ impl Column {
             Self::Parameters => logits * PARAMETER_COLUMNS as usize,
             Self::Adjustments => logits * 2,
             Self::Sampled => rows * SAMPLED_FIELDS,
-            Self::NextContext => rows * history,
             Self::LiveTokens => 1,
             Self::Progress => rows * PROGRESS_FIELDS,
             Self::Seeds => rows * 2,
@@ -209,9 +198,6 @@ pub(crate) struct Layout {
     /// The most tokens a slot's next step holds: the widest stride of the buckets, one for a
     /// runner of packed and decode buckets alone.
     width: usize,
-    /// The ids before a token the model reads (`nn::family::TokenHistory::width`); zero for a
-    /// model that reads no token ids.
-    history: usize,
     /// Each column's offset in the block, by the column's discriminant.
     offsets: [u64; Column::COUNT],
     /// The bytes of the block.
@@ -220,20 +206,15 @@ pub(crate) struct Layout {
 
 impl Layout {
     /// The layout of columns of `rows` rows, `logits` logits rows and `tokens` tokens, for slots
-    /// whose next step holds at most `width` tokens and a model that reads `history` ids before
-    /// each token.
-    pub(crate) fn new(
-        (rows, logits, tokens): (usize, usize, usize),
-        width: usize,
-        history: usize,
-    ) -> Self {
+    /// whose next step holds at most `width` tokens.
+    pub(crate) fn new((rows, logits, tokens): (usize, usize, usize), width: usize) -> Self {
         let mut offsets = [0; Column::COUNT];
         let mut bytes = 0_u64;
 
         for (offset, column) in offsets.iter_mut().zip(Column::iter()) {
             *offset = bytes;
 
-            let elements = column.elements((rows, logits, tokens), history) as u64;
+            let elements = column.elements((rows, logits, tokens)) as u64;
             bytes += (elements * column.element()).next_multiple_of(ALIGNMENT);
         }
 
@@ -242,22 +223,18 @@ impl Layout {
             logits,
             tokens,
             width,
-            history,
             offsets,
             bytes,
         }
     }
 
-    /// The layout that holds every bucket of `buckets`, for a model that reads `history` ids
-    /// before each token: its width is the widest stride among them ([`Bucket::stride`]).
+    /// The layout that holds every bucket of `buckets`: its width is the widest stride among them
+    /// ([`Bucket::stride`]).
     ///
     /// # Errors
     ///
     /// [`Error::Invalid`] for an empty set.
-    pub(crate) fn of<'a>(
-        buckets: impl IntoIterator<Item = &'a Bucket>,
-        history: u32,
-    ) -> Result<Self> {
+    pub(crate) fn of<'a>(buckets: impl IntoIterator<Item = &'a Bucket>) -> Result<Self> {
         let (mut rows, mut logits, mut tokens, mut width) = (0, 0, 0, 1);
         for bucket in buckets {
             rows = rows.max(bucket.rows as usize);
@@ -271,7 +248,7 @@ impl Layout {
                 "a causal runner with no bucket has no input tensor to lay out".into(),
             ));
         }
-        Ok(Self::new((rows, logits, tokens), width, history as usize))
+        Ok(Self::new((rows, logits, tokens), width))
     }
 
     /// The tokens a token column holds.
@@ -283,11 +260,6 @@ impl Layout {
     /// propose after it.
     pub(crate) const fn width(&self) -> usize {
         self.width
-    }
-
-    /// The ids before a token the model reads; zero for a model that reads no token ids.
-    pub(crate) const fn history(&self) -> usize {
-        self.history
     }
 
     /// The logits rows a logits column holds: the most rows a step samples, which the ban mask
@@ -313,7 +285,7 @@ impl Layout {
 
     /// The bytes `column` holds in the block.
     const fn capacity(&self, column: Column) -> usize {
-        let elements = column.elements((self.rows, self.logits, self.tokens), self.history);
+        let elements = column.elements((self.rows, self.logits, self.tokens));
         elements * column.element() as usize
     }
 
@@ -844,24 +816,6 @@ pub(crate) fn fill(
         columns::write_adjustments(&biased, &banned, vocabulary, adjustments)?
     };
 
-    // ---- What a row's slot continues from: its token ids ----
-
-    let history_width = layout.history();
-    if history_width > 0 {
-        let w = history_width as u32;
-        let mut next = Vec::with_capacity(bucket_rows * history_width);
-        for (row, &(first, held, _)) in laid.iter().enumerate() {
-            for entry in 0..w {
-                let back = w - entry;
-                next.push(match held.checked_sub(back) {
-                    Some(token) => w * bucket_rows as u32 + first + token,
-                    None => w * row as u32 + w - (back - held),
-                });
-            }
-        }
-        layout.put(block, Column::NextContext, &next)?;
-    }
-
     Ok(masks)
 }
 
@@ -1080,7 +1034,7 @@ mod tests {
             (Bucket::strided("chain", 4, 4, true), progress(&[4, 2])),
         ];
         for (bucket, columns) in cases {
-            let layout = Layout::of([&bucket], 0).unwrap();
+            let layout = Layout::of([&bucket]).unwrap();
             let mut block = vec![0xff; layout.bytes() as usize];
             fill((&layout, 16, 128), &columns, &bucket, &mut block).unwrap();
 
@@ -1118,7 +1072,7 @@ mod tests {
     #[test]
     fn a_strided_row_continues_from_the_device_and_every_token_samples() {
         let bucket = Bucket::strided("chain", 4, 4, false);
-        let layout = Layout::of([&bucket], 0).unwrap();
+        let layout = Layout::of([&bucket]).unwrap();
         let mut block = vec![0xff; layout.bytes() as usize];
         let columns = progress(&[4, 2]);
         fill((&layout, 16, 128), &columns, &bucket, &mut block).unwrap();
@@ -1171,7 +1125,7 @@ mod tests {
     #[test]
     fn a_staged_row_states_the_token_after_it_and_samples_its_last() {
         let bucket = Bucket::prefill(4, 64, crate::batch::StepMode::PREFILL_OUTPUT);
-        let layout = Layout::of([&bucket], 0).unwrap();
+        let layout = Layout::of([&bucket]).unwrap();
         let prefill = |following: Vec<i32>| Columns {
             rows: Rows {
                 calls: (0..2).map(|row| call("prefill", row + 1, row)).collect(),
@@ -1222,7 +1176,7 @@ mod tests {
         assert_eq!(inert.rows.cache_positions, [9, -1]);
 
         let bucket = Bucket::decode(2, true);
-        let layout = Layout::of([&bucket], 0).unwrap();
+        let layout = Layout::of([&bucket]).unwrap();
         let mut block = vec![0; layout.bytes() as usize];
         fill((&layout, 16, 128), &inert, &bucket, &mut block).unwrap();
         let progress = read(&layout, &mut block, Column::Progress, 2 * PROGRESS_FIELDS);
