@@ -455,6 +455,18 @@ PLANS: dict[str, Plan] = {
     "qwen36-host": Plan(
         QWEN36, host_cells(speculation=MTP, sequence_split=False)
     ),
+    # Qwen3.6 speculating from its start: the module and kernel updates of a
+    # deployment that speculates, since turning speculation on in place is
+    # refused while the runners prepare.
+    "qwen36-mtp-host": Plan(
+        QWEN36,
+        (
+            Cell("tp1-mtp", tensor(1), options=MTP),
+            Cell("schedule-swap", tensor(1), main="priority", options=MTP),
+            Cell("kernel-update", tensor(1), main="kernel", options=MTP),
+            Cell("kernel-revert", tensor(1), options=MTP),
+        ),
+    ),
     "qwen36-two-hosts": Plan(
         QWEN36, two_host_cells(speculation=MTP), two_hosts=True
     ),
