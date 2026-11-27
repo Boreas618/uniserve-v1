@@ -6,7 +6,8 @@ use layers::nn::{GatedDeltaConfig, Rotary};
 use layers::quantization::Quantization;
 use layers::ops::axes;
 use serde::Deserialize;
-use evoserve::mesh::DeviceMesh;
+use evoserve::context::Slice;
+use evoserve::mesh::{DeviceMesh, Split};
 use evoserve::prelude::{DType, Error, Result};
 
 /// A Qwen3.6 checkpoint's configuration: Hugging Face's `Qwen3_5MoeConfig`, whose language
@@ -162,12 +163,18 @@ impl TextConfig {
 
     /// The key/value heads a rank the mesh `mesh` places holds of an attention layer: its block
     /// of them, or the one head consecutive ranks share when the tensor split exceeds them
-    /// (`Split::over`); none for a split that neither divides nor replicates them, which the
-    /// layers refuse when they open.
-    pub fn kv_heads(&self, mesh: &DeviceMesh) -> usize {
-        mesh.tensor
-            .over(self.num_key_value_heads)
-            .map_or(0, |kv| self.num_key_value_heads / kv.parts as usize)
+    /// (`Split::over`), as its attention projects them; none for a split that neither divides
+    /// nor replicates them, which the layers refuse when they open.
+    pub fn kv_heads(&self, mesh: &DeviceMesh) -> Slice {
+        let total = self.num_key_value_heads;
+        mesh.tensor.over(total).map_or(
+            Slice {
+                extent: total,
+                start: 0,
+                count: 0,
+            },
+            |kv| Slice::of(kv, total),
+        )
     }
 
     /// The attention layers among `layers` on the rank `mesh` places, the key/value heads the
@@ -177,7 +184,7 @@ impl TextConfig {
         &self,
         layers: Range<usize>,
         mesh: &DeviceMesh,
-    ) -> (usize, usize, usize) {
+    ) -> (usize, Slice, usize) {
         (
             self.layers_of(layers, LayerType::FullAttention),
             self.kv_heads(mesh),
@@ -186,17 +193,17 @@ impl TextConfig {
     }
 
     /// The gated delta layers among `layers` on the rank `mesh` places: their config, their
-    /// count, and the tensor parts each splits its heads over, from which the model declares
+    /// count, and the tensor split each splits its heads over, from which the model declares
     /// their overwritten context ([`GatedDeltaConfig::context`]).
     pub fn gated_delta_layers(
         &self,
         layers: Range<usize>,
         mesh: &DeviceMesh,
-    ) -> (GatedDeltaConfig, usize, usize) {
+    ) -> (GatedDeltaConfig, usize, Split) {
         (
             self.gated_delta(),
             self.layers_of(layers, LayerType::LinearAttention),
-            mesh.tensor.parts as usize,
+            mesh.tensor,
         )
     }
 

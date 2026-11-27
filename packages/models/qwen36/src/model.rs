@@ -202,16 +202,16 @@ pub struct Qwen36 {
     visual: VisionTower,
     /// Optional 1-layer multi-token-prediction drafter, loaded when `checkpoint.drafts() > 0`.
     mtp: Option<Mtp>,
-    /// What the drafter's attention keeps on this rank (its key/value heads, their width and
-    /// element type), when the checkpoint carries a drafter: the draft cache is declared from
-    /// it whether or not the drafter is loaded.
-    draft_kv: Option<(usize, usize, DType)>,
-    /// The attention layers this rank holds, the key/value heads it keeps of each and their
-    /// width, of which `state` declares the appended context.
-    kv: (usize, usize, usize),
-    /// The gated delta layers' config, their count on this rank and the tensor parts, from which
+    /// What the drafter's attention keeps on this rank (its slice of the key/value heads, their
+    /// width and element type), when the checkpoint carries a drafter: the draft cache is
+    /// declared from it whether or not the drafter is loaded.
+    draft_kv: Option<(Slice, usize, DType)>,
+    /// The attention layers this rank holds, the key/value heads it keeps of each (its slice of
+    /// the layer's) and their width, of which `state` declares the appended context.
+    kv: (usize, Slice, usize),
+    /// The gated delta layers' config, their count on this rank and the tensor split, from which
     /// `state` declares their context, and the element type of their convolution windows.
-    gated_delta: ((GatedDeltaConfig, usize, usize), DType),
+    gated_delta: ((GatedDeltaConfig, usize, Split), DType),
     /// The width of an encoded image row, in the element type of the embedding.
     image_width: usize,
 }
@@ -389,8 +389,8 @@ impl Model for Qwen36 {
                 attention_context(layers, kv_heads, head_dim, self.embed_tokens.dtype())
             },
             gdn: {
-                let ((config, layers, parts), dtype) = self.gated_delta;
-                config.context(layers, parts, dtype)
+                let ((config, layers, tensor), dtype) = self.gated_delta;
+                config.context(layers, tensor, dtype)
             },
             image: Context::append(
                 1,

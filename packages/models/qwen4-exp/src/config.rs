@@ -5,7 +5,7 @@ use layers::nn::{GatedDeltaConfig, NgramConfig, PleConfig, Rotary};
 use layers::ops::{INDEX_KEYS, KEYS, RING_KEYS, RING_POSITIONS, VALUES, WINDOW, axes};
 use serde::Deserialize;
 use evoserve::context::Context;
-use evoserve::prelude::{DType, Error, Result};
+use evoserve::prelude::{DType, Error, Result, Split};
 
 /// A Qwen3.8 Flash Next checkpoint's configuration (`Qwen4ExpConfig`), whose language model's
 /// fields are under `text_config`.
@@ -243,11 +243,11 @@ impl TextConfig {
         .every(INDEX_KEYS, self.indexer_compress_ratio)
     }
 
-    /// The overwritten context of every gated delta layer on a rank of a tensor split of
-    /// `parts`, its convolution windows in `dtype`.
-    pub fn gated_delta_context(&self, parts: usize, dtype: DType) -> Context {
+    /// The overwritten context of every gated delta layer on a rank of the tensor split
+    /// `tensor`, its convolution windows in `dtype`.
+    pub fn gated_delta_context(&self, tensor: Split, dtype: DType) -> Context {
         self.gated_delta()
-            .context(self.layers_of(LayerType::LinearAttention), parts, dtype)
+            .context(self.layers_of(LayerType::LinearAttention), tensor, dtype)
     }
 
     /// The overwritten context of the PLE convolutions: each PLE layer keeps a request's last

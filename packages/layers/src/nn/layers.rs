@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use evoserve::checkpoint::{Selection, Weights};
 use evoserve::compute::collective;
-use evoserve::context::Context;
+use evoserve::context::{Context, Slice};
 use evoserve::kernel::call;
 use evoserve::mesh::{Axis, DeviceMesh, Parallel, Projection, Split};
 use evoserve::tensor::{DType, Tensor};
@@ -648,21 +648,19 @@ impl Heads {
             ..self
         })
     }
-
-    /// The appended context `layers` attention layers of these key/value heads keep: each
-    /// position's keys and values, `[kv_heads, head_dim]` of `dtype` each ([`KEYS`],
-    /// [`VALUES`]).
-    pub fn context(&self, layers: usize, dtype: DType) -> Context {
-        attention_context(layers, self.kv_heads, self.head_dim, dtype)
-    }
 }
 
-/// The appended context `layers` attention layers of `kv_heads` key/value heads of `head_dim`
-/// elements keep: each position's keys and values in `dtype` ([`KEYS`], [`VALUES`]), which
-/// [`PagedAttention`] writes and attends.
-pub fn attention_context(layers: usize, kv_heads: usize, head_dim: usize, dtype: DType) -> Context {
-    let entry = [kv_heads, head_dim];
+/// The appended context `layers` attention layers keep on a rank that holds `heads` of their
+/// key/value heads, of `head_dim` elements each: each position's keys and values in `dtype`
+/// ([`KEYS`], [`VALUES`]), `[heads.count, head_dim]` each, which [`PagedAttention`] writes and
+/// attends. Both are split over the tensor-parallel group by their heads (`Context::shard`):
+/// `heads` is the rank's slice of the layer's key/value heads, the one its projections compute,
+/// which other ranks also hold when the group outnumbers the heads (`Split::over`).
+pub fn attention_context(layers: usize, heads: Slice, head_dim: usize, dtype: DType) -> Context {
+    let entry = [heads.count, head_dim];
     Context::append(layers, &[(KEYS, dtype, &entry), (VALUES, dtype, &entry)])
+        .shard(KEYS, 0, &[heads])
+        .shard(VALUES, 0, &[heads])
 }
 
 /// Causal self-attention with Q/K RMSNorm + RoPE and paged KV context.

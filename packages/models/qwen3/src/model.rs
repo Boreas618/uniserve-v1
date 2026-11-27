@@ -160,9 +160,9 @@ pub struct Qwen3 {
     norm: RmsNorm,
     lm_head: Head,
     rotary: Rotary,
-    /// The attention layers this rank holds, the key/value heads it keeps of each and their
-    /// width.
-    kv: (usize, usize, usize),
+    /// The attention layers this rank holds, the key/value heads it keeps of each (its slice of
+    /// the layer's) and their width.
+    kv: (usize, Slice, usize),
     /// The sequence split this rank's member holds its share of a batch's rows of.
     sequence: Split,
 }
@@ -203,8 +203,14 @@ impl Model for Qwen3 {
             true => weights.at("embed_tokens"),
             false => checkpoint.weights(dtype).at("lm_head"),
         };
-        let kv_heads =
-            config.num_key_value_heads / (mesh.tensor.parts * mesh.sequence.parts) as usize;
+        // The key/value heads the rank's attention projects: its block of them under the split
+        // its layers divide heads by, the sequence axis's in a Ulysses group, the tensor axis's
+        // otherwise (`DecoderLayer::new`).
+        let heads_split = match mesh.sequence.parts {
+            1 => mesh.tensor,
+            _ => mesh.sequence,
+        };
+        let kv_heads = Slice::of(heads_split, config.num_key_value_heads);
 
         Ok(Self {
             lm_head: Head::vocab_parallel(
