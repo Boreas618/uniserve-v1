@@ -88,10 +88,12 @@ class Program:
                 self.definitions = definitions or {}
 
         class Kernel:
-            # A build module may also state launch options (programmatic dependent launch, a
-            # cluster's CTAs): a cluster is compiled into the kernel, and a launch here has no
-            # predecessor to overlap, so they launch alike without them.
-            def __init__(self, name, warps, signature, shared=0, **options) -> None:
+            # A build module may also state launch options (programmatic
+            # dependent launch, a cluster's CTAs): a cluster is compiled into
+            # the kernel, and a launch here has no predecessor to overlap.
+            def __init__(
+                self, name, warps, signature, shared=0, **options
+            ) -> None:
                 self.name, self.warps = name, warps
                 self.signature, self.shared = signature, shared
 
@@ -322,6 +324,7 @@ def test_split_commit_writes_a_row_at_its_slot_and_none_past_its_table_row(
     ("name", "heads", "lengths", "parts"),
     [
         ("attend_cuda", 16, [150, 40, 77], 10),
+        ("attend_h16_8w_cuda", 16, [150, 40, 77], 5),
         ("attend_h32_cuda", 32, [9] * 1, 4),
     ],
 )
@@ -374,7 +377,8 @@ def test_attention_reads_keys_and_entries_through_the_page_stride(
 
     def launch(views, tables) -> torch.Tensor:
         out = torch.zeros(tokens, heads, dim, device="cuda").to(torch.bfloat16)
-        partial = torch.zeros(tokens, heads, parts, dim + 2, device="cuda")
+        # Partials at the 16-byte aligned stride the launch glue sizes.
+        partial = torch.zeros(tokens, heads, parts, dim + 4, device="cuda")
         kernel(
             grid,
             q_ptr=query,
@@ -611,3 +615,216 @@ def test_draft_attention_reads_context_keys_through_the_page_stride(
     assert torch.count_nonzero(contiguous[0]) > 0, "the drafts attended"
     assert same_bits(contiguous[0], strided[0])
     assert same_bits(contiguous[1], strided[1])
+
+
+@pytest.mark.parametrize("parts", [1, 2])
+def test_grouped_attention_reads_keys_and_entries_through_the_page_stride(
+    program, parts: int
+) -> None:
+    # The verification kernel of four tokens a group: eight requests of four
+    # tokens each, every request's window and selections read through its own
+    # row of pages.
+    heads, ratio, dim, topk = 16, 4, 512, 512
+    kernel = program(
+        "attend_sm100_build",
+        kernel="attend_g4_k64_cuda",
+        HEADS=heads,
+        DIM=dim,
+        WINDOW=128,
+        TOPK=topk,
+        RATIO=ratio,
+        PARTS=parts,
+        PAGE=PAGE,
+        FUSE_QUANT=False,
+    )
+    planes = Planes.build(count=2, pages=8, seed=91 + parts)
+    pitch = 3
+    requests = [(120 + 7 * r, 4) for r in range(8)]
+    rows = [[(r + j * 3) % 8 for j in range(3)] for r in range(8)]
+    contiguous_tables, strided_tables = planes.tables(rows, pitch)
+    positions, slots, offsets, _ = step(requests, pitch)
+    tokens = len(positions)
+    generator = torch.Generator(device="cuda").manual_seed(93)
+    query = torch.randn(
+        tokens, heads, dim, device="cuda", generator=generator
+    ).to(torch.bfloat16)
+    visible = [(p + 1) // ratio for p in positions.tolist()]
+    listed = torch.tensor(
+        [[(g * 7) % seen for g in range(topk)] for seen in visible],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    sink = torch.zeros(heads, dtype=torch.float32, device="cuda")
+    grid = (tokens // 4 * parts, 1, 1)
+
+    def launch(views, tables) -> tuple[torch.Tensor, torch.Tensor]:
+        out = torch.zeros(tokens, heads, dim, device="cuda").to(torch.bfloat16)
+        partial = torch.zeros(tokens, heads, parts, dim + 4, device="cuda")
+        kernel(
+            grid,
+            q_ptr=query,
+            list_ptr=listed,
+            win_plane_ptr=views[0],
+            src_plane_ptr=views[1],
+            tables_ptr=tables,
+            slots_ptr=slots,
+            sink_ptr=sink,
+            positions_ptr=positions,
+            offsets_ptr=offsets,
+            out_ptr=out,
+            partial_ptr=partial,
+            requests=len(offsets) - 1,
+            tokens=tokens,
+            width=WIDTH,
+            pitch=pitch,
+            page_stride=views[0].stride(0),
+            window_off=0,
+            entry_off=1024,
+            scale=0.04,
+        )
+        return out, partial
+
+    contiguous = launch(planes.contiguous, contiguous_tables)
+    strided = launch(planes.views, strided_tables)
+
+    written = contiguous[0] if parts == 1 else contiguous[1]
+    assert written.float().abs().sum() > 0, "the groups attended"
+    assert same_bits(contiguous[0], strided[0])
+    assert same_bits(contiguous[1], strided[1])
+
+
+def test_cuda_compression_writes_its_entries_through_the_page_stride(
+    program,
+) -> None:
+    # The CUDA counterpart of the Triton compression: ratio-2 groups ending in
+    # both requests, across a page boundary, each entry at its last token's
+    # cache slot and its earlier member read through the table.
+    kernel = program(
+        "hc_rope_quant_sm100_build",
+        kernel="compress_sm100",
+        ratio=2,
+        proj=1024,
+        yarn=False,
+    )
+    planes = Planes.build(count=3, pages=4, seed=101)
+    pitch = 3
+    contiguous_tables, strided_tables = planes.tables([[1, 3, 0], [2]], pitch)
+    positions, _, offsets, _ = step([(62, 4), (9, 2)], pitch)
+    tokens, dim, index = len(positions), 512, 128
+    generator = torch.Generator(device="cuda").manual_seed(103)
+
+    def bf16(*shape: int) -> torch.Tensor:
+        return (
+            torch.randn(*shape, device="cuda", generator=generator) * 0.1
+        ).to(torch.bfloat16)
+
+    projections = torch.randn(
+        tokens, 2 * dim, device="cuda", generator=generator
+    ).float()
+    norm, wk, k_norm = bf16(dim), bf16(index, dim), bf16(index)
+    freq = torch.rand(32, device="cuda", generator=generator)
+    before = planes.arena.clone()
+
+    def launch(views, tables) -> None:
+        kernel(
+            (tokens, 1, 1),
+            proj_ptr=projections,
+            norm_ptr=norm,
+            wk_ptr=wk,
+            k_norm_ptr=k_norm,
+            freq_ptr=freq,
+            src_plane_ptr=views[0],
+            pool_kv_plane_ptr=views[1],
+            pool_sc_plane_ptr=views[2],
+            tables_ptr=tables,
+            slots_ptr=slots_for(positions, offsets, tables),
+            positions_ptr=positions,
+            offsets_ptr=offsets,
+            requests=len(offsets) - 1,
+            tokens=tokens,
+            width=WIDTH,
+            pitch=pitch,
+            page_size=PAGE,
+            page_stride=views[0].stride(0),
+            entry_off=1024,
+            key_off=1168,
+            eps=1e-6,
+            factor=1.0,
+            low=0.0,
+            high=1.0,
+        )
+
+    launch(planes.contiguous, contiguous_tables)
+    launch(planes.views, strided_tables)
+
+    assert same_bits(planes.arena, mirrored(planes, before))
+    assert not same_bits(planes.arena, before), "the groups wrote entries"
+
+
+@pytest.mark.parametrize("stages", [1, 3])
+def test_cuda_draft_context_rows_land_at_their_slots_through_the_page_stride(
+    program, stages: int
+) -> None:
+    # DSpark's context writes: each token's row of the draft plane at its
+    # slot, one stage or all three stages of the row at once.
+    name = (
+        "dsv41_dspark_write_context_sm100"
+        if stages == 1
+        else "dsv41_dspark_write_context_all_sm100"
+    )
+    kernel = program("dspark_cuda_build", KERNEL=name, SLOT_TYPE="*i32")
+    planes = Planes.build(count=1, pages=4, seed=111 + stages)
+    pitch = 3
+    contiguous_tables, strided_tables = planes.tables([[2, 0, 3], [1]], pitch)
+    positions, _, offsets, _ = step([(70, 5), (3, 2)], pitch)
+    tokens, dim = len(positions), 512
+    generator = torch.Generator(device="cuda").manual_seed(113)
+
+    def bf16(*shape: int) -> torch.Tensor:
+        return torch.randn(*shape, device="cuda", generator=generator).to(
+            torch.bfloat16
+        )
+
+    kv = [bf16(tokens, dim) for _ in range(stages)]
+    kv_norm = [bf16(dim) for _ in range(stages)]
+    freq = torch.rand(32, device="cuda", generator=generator)
+    before = planes.arena.clone()
+
+    def launch(plane, tables) -> None:
+        slots = slots_for(positions, offsets, tables)
+        common = {
+            "positions_ptr": positions,
+            "freq_ptr": freq,
+            "slots_ptr": slots,
+            "plane_ptr": plane,
+            "width": WIDTH,
+            "page": PAGE,
+            "page_stride": plane.stride(0),
+            "eps": 1e-6,
+        }
+        if stages == 1:
+            kernel(
+                (tokens, 1, 1),
+                kv_ptr=kv[0],
+                kv_norm_ptr=kv_norm[0],
+                stage_off=272,
+                **common,
+            )
+        else:
+            kernel(
+                (tokens, 3, 1),
+                kv0_ptr=kv[0],
+                kv1_ptr=kv[1],
+                kv2_ptr=kv[2],
+                kv_norm0_ptr=kv_norm[0],
+                kv_norm1_ptr=kv_norm[1],
+                kv_norm2_ptr=kv_norm[2],
+                stage_stride=272,
+                **common,
+            )
+
+    launch(planes.contiguous[0], contiguous_tables)
+    launch(planes.views[0], strided_tables)
+
+    assert same_bits(planes.arena, mirrored(planes, before))
+    assert not same_bits(planes.arena, before), "the tokens wrote rows"
