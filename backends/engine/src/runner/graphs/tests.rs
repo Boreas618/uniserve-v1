@@ -39,6 +39,9 @@ const LENGTHS: u64 = 3 * COLUMN;
 const OFFSETS: u64 = 4 * COLUMN;
 const INPUTS: u64 = 5 * COLUMN;
 
+/// The module path of the test model's routed layer, whose expert load a context may lend.
+const ROUTED: &str = "model.decoder.experts";
+
 /// A meta weight: a shape and an element type at an address nothing reads.
 /// The packages the tests' forwards resolve the base's operators in: the tree's built-in
 /// packages, instantiated once for every test of the process.
@@ -78,11 +81,14 @@ struct Tiny {
     /// Whether the decoder normalizes with `regained`: the same launch table, another
     /// operand.
     regain: AtomicBool,
+    /// What the routed layer reads where its context lends no expert load.
+    uncounted: Tensor,
 }
 
 impl Tiny {
     fn new() -> Self {
         Self {
+            uncounted: ops::retained(0x6_0000, &[HIDDEN], DType::I64, &ops::meta()).unwrap(),
             table: weight(0x1_0000, &[VOCABULARY, HIDDEN]),
             gain: weight(0x2_0000, &[HIDDEN]),
             regained: weight(0x4_0000, &[HIDDEN]),
@@ -138,6 +144,10 @@ impl Tiny {
                 false => &self.gain,
             };
             let normed = scaled(&shifted, gain)?;
+            // A routed layer adds its routes into the counters its context lends, or into none:
+            // the same launches, of which the counters are an operand.
+            let counters = ops::moe::layer_load(ROUTED).unwrap_or_else(|| self.uncounted.clone());
+            let normed = normed.broadcast_add(&counters.to_dtype(normed.dtype())?)?;
             if self.deep.load(Ordering::Relaxed) {
                 return scaled(&normed, &self.gain);
             }
@@ -462,7 +472,8 @@ fn a_profile_run_states_keys_the_region_and_the_input_copy_bytes() {
 
     // The operators in the order the forward launches them: the batch's query spans, then the
     // model's embedding gather, the host value's cast, its addition, the normalization's
-    // product and the head's product.
+    // product, the routed layer's cast of its counters and their addition, and the head's
+    // product.
     let launched = operators(&table);
     assert_eq!(
         launched,
@@ -471,6 +482,8 @@ fn a_profile_run_states_keys_the_region_and_the_input_copy_bytes() {
             "index",
             "cast",
             "elementwise_binary",
+            "elementwise_binary",
+            "cast",
             "elementwise_binary",
             "gemm"
         ]
@@ -911,6 +924,56 @@ fn a_rollback_on_trial_serves_the_kept_generation_again() {
     // Nothing of the rolled-back generation is left to commit or roll back.
     assert!(runner.graphs.commit(2).is_err());
     assert!(runner.graphs.rollback(2).is_err());
+}
+
+/// The expert load of [`ROUTED`]: `HIDDEN` I64 counters at an address nothing reads.
+fn expert_load() -> ops::moe::ExpertLoad {
+    let counters = ops::retained(0x5_0000, &[HIDDEN], DType::I64, &ops::meta()).unwrap();
+    ops::moe::ExpertLoad::new(std::collections::BTreeMap::from([(
+        ROUTED.to_owned(),
+        counters,
+    )]))
+}
+
+/// A generation that changes nothing the forward launches finds every bucket unchanged on graphs
+/// whose captures counted an expert load, as on graphs that count none: the examination of a
+/// generation's forward, over an instance beside the serving graphs as a worker profiles it, lends
+/// the load the captures were made under. A tensor group's first rank counts the group's load and
+/// the others count none, so a disagreement here has the first rank capture every bucket again
+/// and the others none.
+#[test]
+fn a_generation_examines_a_bucket_under_the_expert_load_its_graph_counts() {
+    let profiled = TinyRunner::new(Arc::new(crate::modules::kernels::generation(0)));
+    profiled.graphs.profile_run(&profiled).unwrap();
+    let serving = generation_of(&profiled, 1);
+    let next = Arc::new(serving.next(2));
+
+    for counts in [true, false] {
+        let runner = TinyRunner::new(Arc::clone(&serving));
+        if counts {
+            runner.graphs.lend_expert_load(expert_load());
+        }
+        runner.graphs.profile_run(&runner).unwrap();
+
+        // Each bucket captured under the load the graphs lend, as the launching context captures.
+        for bucket in runner.buckets() {
+            let graph = runner.graphs.capture(&runner, &bucket, &serving).unwrap();
+            runner.graphs.install(&bucket, 1, Some(graph)).unwrap();
+        }
+
+        let instance = runner.capturer(runner.graphs.beside().unwrap()).unwrap();
+        for bucket in runner.buckets() {
+            let held = runner.graphs.served_launches(&bucket);
+            let changed = instance
+                .graphs()
+                .examine(&*instance, &bucket, held.as_ref(), Some(&serving), &next)
+                .unwrap();
+            assert!(
+                !changed,
+                "bucket {bucket} is examined as changed (load counted: {counts})"
+            );
+        }
+    }
 }
 
 /// A release the process's reclaimer runs (`platform::reclaim`) that blocks until `go` is sent,
