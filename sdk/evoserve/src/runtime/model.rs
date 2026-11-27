@@ -238,8 +238,11 @@ pub enum Partition {
     /// ranks number the product of its degrees. A block of one rank holds it whole.
     Mesh(Vec<Axis>),
     /// Every rank of the block holds it whole and computes independent units of a request's
-    /// work (a video's decode rounds), which the base deals over the block's ranks
-    /// (`distribution = "temporal_units"`); a block of one rank needs no distribution.
+    /// work (a video's temporal units), which the base deals over the block's ranks
+    /// (`distribution = "temporal_units"`): each call states its unit (`Forward::with_unit`),
+    /// and a call of none runs on the block's first rank. A block of one rank needs no
+    /// distribution. A [`Partition::Mesh`] block whose deployment states a distribution is
+    /// dealt the same way.
     Units,
 }
 

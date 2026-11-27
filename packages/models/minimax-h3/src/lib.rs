@@ -28,9 +28,14 @@
 //! The base lends every call the request's contexts whole: its latents' pages, which each
 //! function views at the request's extents ([`latent_view`]), and the rows of its prompt's
 //! features and conditioning. What one call writes and a later one reads beyond them, a clip's
-//! latent block and raster and the video and soundtrack the base muxes, are the request's
-//! buffers ([`Model::workspace`]): `text` and `conditioning` (the contexts' rows), `block`,
-//! `rasters`, `rgb`, `waveform` and `pcm`.
+//! latent block and raster, the tail a splice fades its successor against, and the video and
+//! soundtrack the base muxes, are the request's buffers ([`Model::workspace`]): `text` and
+//! `conditioning` (the contexts' rows), `block`, `raster`, `shared`, `rgb`, `waveform` and `pcm`.
+//!
+//! A video's temporal units are independent until their splice: each clip's gather and decode
+//! state their unit (`Forward::with_unit`), which a deployment's video decoder deals over its
+//! ranks, and the splices join the decoded clips on the timeline in order on the decoder's first
+//! rank, which the clip's raster flows to.
 //!
 //! A checkpoint is the released pipeline (the `transformer` network on its 50-point grid) or a
 //! FastH3 student export, whose `fastvideo_inference.json` states its DMD ladder and its
@@ -707,12 +712,6 @@ fn latent_view(lent: &Tensor, extents: packing::Latent) -> Result<Tensor> {
         .reshape(&shape)
 }
 
-/// Clip `unit`'s raster of `extents` in `rasters`, the request's two rasters (`[2, ...]`): a
-/// clip's splice reads its own and its predecessor's, so consecutive clips take the two in turn.
-fn raster_of(rasters: &Tensor, unit: usize, extents: [usize; 4]) -> Result<Tensor> {
-    rasters.narrow(0, unit % 2, 1)?.reshape(&extents)
-}
-
 // NAME-PENDING: `Call`, `plan`.
 /// One call of a request: a function of the model and what it computes of the request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -733,8 +732,8 @@ enum Call {
     Denoise { step: usize },
     /// The track's waveform.
     DecodeAudio,
-    /// A clip's latent block, from latent frame `first` of the trajectory.
-    GatherVideo { first: usize },
+    /// Clip `unit`'s latent block, from latent frame `first` of the trajectory.
+    GatherVideo { unit: usize, first: usize },
     /// Clip `unit`'s frames from its latent block.
     DecodeVideo { unit: usize },
     /// Clip `unit`'s runs on the timeline: its first `keep` frames.
@@ -756,6 +755,16 @@ impl Call {
             Self::GatherVideo { .. } => "gather_video",
             Self::DecodeVideo { .. } => "decode_video",
             Self::Splice { .. } => "splice",
+        }
+    }
+
+    /// The temporal unit the call computes alone: a clip's gather and decode, which read the
+    /// trajectory and their own clip's block. A splice joins its clip to its predecessor's on
+    /// the timeline and is no unit's own.
+    const fn unit(self) -> Option<usize> {
+        match self {
+            Self::GatherVideo { unit, .. } | Self::DecodeVideo { unit } => Some(unit),
+            _ => None,
         }
     }
 }
@@ -805,6 +814,7 @@ fn plan(media: &Media, steps: u32) -> Vec<Call> {
         let keep = body + if unit + 1 == units { tail } else { 0 };
         calls.extend([
             Call::GatherVideo {
+                unit,
                 first: unit * FRAMES.clip_latent_frames as usize,
             },
             Call::DecodeVideo { unit },
@@ -816,8 +826,8 @@ fn plan(media: &Media, steps: u32) -> Vec<Call> {
 
 /// What a request runs next, of `calls` ([`plan`]) of which `issued` are computed or in
 /// flight: the next call's function, with the consecutive denoising steps that wait when it is
-/// one (a group's stream runs them in order), and one call of any other function; `None` once
-/// every call is issued.
+/// one (a group's stream runs them in order), and one call of any other function, stating its
+/// temporal unit when it computes one alone ([`Call::unit`]); `None` once every call is issued.
 fn next_call(calls: &[Call], issued: usize) -> Option<Forward> {
     let call = *calls.get(issued)?;
     let positions = match call {
@@ -827,15 +837,20 @@ fn next_call(calls: &[Call], issued: usize) -> Option<Forward> {
             .count(),
         _ => 1,
     };
-    Some(Forward::new(
+    let forward = Forward::new(
         call.function(),
         u32::try_from(positions).unwrap_or(u32::MAX),
-    ))
+    );
+    Some(match call.unit() {
+        Some(unit) => forward.with_unit(u32::try_from(unit).unwrap_or(u32::MAX)),
+        None => forward,
+    })
 }
 
 /// The block that encodes prompts: the text encoder, split along its heads.
 const TEXT_ENCODER: &str = "text_encoder";
-/// The block that decodes a video's clips, each rank its own units of the timeline.
+/// The block that decodes a video's clips: each rank the units dealt to it, and its first rank
+/// the splices that join them on the timeline.
 const VIDEO_DECODER: &str = "video_decoder";
 /// The block that decodes the audio track.
 const AUDIO_DECODER: &str = "audio_decoder";
@@ -1107,7 +1122,8 @@ impl Model for MinimaxH3 {
     /// | `text` | `[text rows, text width]` BF16 | `encode` | `condition` |
     /// | `conditioning` | `[prompt and condition rows + 1, hidden]` BF16, its last row zeros | the condition functions | `denoise` |
     /// | `block` | `[clip voxels, latent channels]` F32 | `gather_video` | `decode_video` |
-    /// | `rasters` | `[2, 3, clip frames, rows, columns]` F16 | `decode_video` | `splice` |
+    /// | `raster` | `[3, clip frames, rows, columns]` F16 | `decode_video` | `splice` |
+    /// | `shared` | `[3, overlap frames, rows, columns]` F16 | `splice` | the next clip's `splice` |
     /// | `rgb` | `[frames, rows, columns, 3]` U8 | `splice` | the base's mux |
     /// | `waveform` | `[2, samples]` F32 | `decode_audio` | `decode_audio` |
     /// | `pcm` | `[samples, 2]` I16 | `decode_audio` | the base's mux, after `splice` |
@@ -1119,8 +1135,10 @@ impl Model for MinimaxH3 {
     /// are the video and its soundtrack once the request's last call has run. A condition's
     /// buffers are on the ranks that read them: its frames on the denoiser's ranks of a visual
     /// condition and on the text encoder's of one the prompt presents, its soundtrack and draw
-    /// on the denoiser's. `text` flows from the text encoder's ranks to the denoiser's, and
-    /// `pcm` from the audio decoder's to the video decoder's ([`Workspace::flows`]).
+    /// on the denoiser's. `text` flows from the text encoder's ranks to the denoiser's, a clip's
+    /// `raster` from the rank that decoded it to the rank of its splice, and `pcm` from the audio
+    /// decoder's to the video decoder's ([`Workspace::flows`]). `shared`, the frames after a
+    /// clip's body that its successor's head fades against, stays on the splices' rank.
     fn workspace(&self, request: &Request) -> Vec<Workspace> {
         let Some(media) = request.media() else {
             return Vec::new();
@@ -1158,10 +1176,12 @@ impl Model for MinimaxH3 {
                     DType::F32,
                     &[decoder.block_rows(clip), decoder.latent_channels()],
                 ),
+                Workspace::new("raster", vae::RASTER, &[channels, frames, rows, columns])
+                    .flows(&["decode_video"], &["splice"]),
                 Workspace::new(
-                    "rasters",
+                    "shared",
                     vae::RASTER,
-                    &[2, channels, frames, rows, columns],
+                    &[channels, splice::OVERLAP, rows, columns],
                 ),
                 Workspace::new(
                     "rgb",
@@ -1296,7 +1316,7 @@ impl Model for MinimaxH3 {
             "denoise" => self.denoise(batch),
             "gather_video" => {
                 let (media, call) = self.call(batch)?;
-                let Call::GatherVideo { first } = call else {
+                let Call::GatherVideo { first, .. } = call else {
                     return Err(Error::new("a clip's gather states its first latent frame"));
                 };
                 let clip = self.latent_clip(media);
@@ -1344,17 +1364,13 @@ impl Model for MinimaxH3 {
                     ));
                 };
                 let decoder = part(&self.video_decoder, "video decoder")?;
-                let raster = decoder.raster(self.latent_clip(media));
-                let clip = raster_of(batch.workspace("rasters")?, unit, raster)?;
-                let previous = match unit {
-                    0 => None,
-                    unit => Some(splice::shared(&raster_of(
-                        batch.workspace("rasters")?,
-                        unit - 1,
-                        raster,
-                    )?)?),
-                };
-                let runs = splice::splice(previous.as_ref(), &clip, keep)?;
+                let clip = batch.workspace("raster")?;
+                let lent = batch.workspace("shared")?;
+                let mut shared = lent.reshape(&lent.shape())?;
+                // The predecessor's own decode of the frames the two clips share, which its
+                // splice kept.
+                let previous = (unit > 0).then_some(&shared);
+                let runs = splice::splice(previous, clip, keep)?;
 
                 // Each run's frames packed into the video's bytes from its place on the
                 // timeline: the clip's first frame is `unit` clips' bodies in.
@@ -1367,19 +1383,26 @@ impl Model for MinimaxH3 {
                     decoder.rgb(&run, &mut frames_out)?;
                     written = written.max(place as usize + frames);
                 }
+
+                // The frames this clip shares with its successor, kept for the successor's
+                // splice: the stream ran this clip's fade, which read the predecessor's, before
+                // this copy overwrites them. The last clip has no successor.
+                if unit + 1 < media.units as usize {
+                    shared.slice_set(&splice::shared(clip)?.contiguous()?, 0, 0)?;
+                }
                 // The frames this clip placed are final: the next clip's splice starts after
                 // them (its fade reads this clip's own decode, not the timeline).
                 Ok(Outputs::default().finishing("rgb", first as u32, written as u32))
             }
             "decode_video" => {
                 let (media, call) = self.call(batch)?;
-                let Call::DecodeVideo { unit } = call else {
+                let Call::DecodeVideo { .. } = call else {
                     return Err(Error::new("a clip's decode states its clip"));
                 };
                 let clip = self.latent_clip(media);
                 let decoder = part(&self.video_decoder, "video decoder")?;
-                let mut raster =
-                    raster_of(batch.workspace("rasters")?, unit, decoder.raster(clip))?;
+                let lent = batch.workspace("raster")?;
+                let mut raster = lent.reshape(&decoder.raster(clip))?;
                 decoder.decode(clip, batch.workspace("block")?, &mut raster)?;
                 Ok(Outputs::default())
             }
@@ -1436,8 +1459,8 @@ mod tests {
 
         assert_eq!(calls[4], Call::Denoise { step: 0 });
         assert_eq!(calls[11], Call::Denoise { step: 7 });
-        assert_eq!(calls[13], Call::GatherVideo { first: 0 });
-        assert_eq!(calls[16], Call::GatherVideo { first: 5 });
+        assert_eq!(calls[13], Call::GatherVideo { unit: 0, first: 0 });
+        assert_eq!(calls[16], Call::GatherVideo { unit: 1, first: 5 });
         assert_eq!(calls[14], Call::DecodeVideo { unit: 0 });
         assert_eq!(calls[15], Call::Splice { unit: 0, keep: 17 });
         assert_eq!(calls[21], Call::Splice { unit: 2, keep: 22 });
@@ -1461,6 +1484,30 @@ mod tests {
         assert_eq!(named(13), call("gather_video", 1));
         assert_eq!(named(calls.len() - 1), call("splice", 1));
         assert_eq!(named(calls.len()), None);
+    }
+
+    /// A clip's gather and decode state the temporal unit they compute alone, which a
+    /// deployment's video decoder deals over its ranks; its splice, which joins it to its
+    /// predecessor, and every call before the clips state none.
+    #[test]
+    fn a_clip_s_gather_and_decode_state_its_unit() {
+        let calls = plan(&media(), 8);
+        let stated: Vec<(String, Option<u32>)> = (0..calls.len())
+            .filter_map(|issued| next_call(&calls, issued))
+            .map(|forward| (forward.function().to_owned(), forward.unit()))
+            .collect();
+        let call = |name: &str, unit| (name.to_owned(), unit);
+
+        let mut clips = Vec::new();
+        for clip in 0..3 {
+            clips.extend([
+                call("gather_video", Some(clip)),
+                call("decode_video", Some(clip)),
+                call("splice", None),
+            ]);
+        }
+        assert_eq!(stated[13..], clips[..]);
+        assert!(stated[..13].iter().all(|(_, unit)| unit.is_none()));
     }
 
     /// Conditions write their rows in packed order after the prompt's capacity, keyframes

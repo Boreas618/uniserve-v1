@@ -48,6 +48,18 @@
 //! generation of kernels captured, is computed eagerly; the latter is captured again once an
 //! eager call of it ran under the serving generation.
 //!
+//! ## Dealt units
+//!
+//! A block of units deals a request's units over its ranks (`crate::process::ranks::Placement`):
+//! a call that states a unit (`evoserve::model::Forward::unit`, a clip's gather and decode) runs
+//! on the rank its unit is dealt to, and a call of the block that states none (a clip's splice)
+//! on the block's first rank. When the group reaches the first call of a round of units, every
+//! rank of the block computes its first unit of the round then, in plan order, and passes those
+//! calls when their turn comes: the round's units compute on every rank at once, while the
+//! request's calls still reach the ranks one at a time, in the group's order. What a join reads
+//! of a unit reaches its rank through the buffer's flow, a send from the unit's rank posted in
+//! the join's turn, behind the unit's computation on that rank's stream.
+//!
 //! After a request's last call, the rank that ran it holds the request's video and soundtrack in
 //! the buffers `rgb` (`[frames, rows, columns, 3]` U8) and `pcm` (`[samples, 2]` I16): it reads
 //! them and has the model's processor mux them (`Processor::mux`), and the call's output carries
@@ -80,7 +92,7 @@ use crate::memory::pool::KvCacheMemory;
 use crate::memory::tables::{BlockTables, Change};
 use crate::package::processor::{Modules, Processors};
 use crate::package::{MediaCall, PackageModel};
-use crate::process::ranks::Partitioning;
+use crate::process::ranks::{Partitioning, Placement};
 
 /// The buffers holding a media request's video and soundtrack once its last call ran.
 const RGB: &str = "rgb";
@@ -231,10 +243,6 @@ pub(crate) fn media_bucket(function: &str, media: &Media) -> Bucket {
     }
 }
 
-/// What a call the rank computes begins with ([`MediaRunner::begin`]): the request's record and
-/// the slot's live pages, by context index.
-type Begun = (Arc<Media>, Vec<Option<Tensor>>);
-
 /// What the rank holds of a request it computes calls of: its buffers, and its prompt's ids.
 struct Held {
     request: RequestId,
@@ -248,15 +256,24 @@ struct Held {
     offsets: Tensor,
 }
 
-/// What a rank tracks of the request a slot serves for its buffers' flows between blocks
-/// (`evoserve::model::Workspace::writers`): the rank's buffers of the request as its model
-/// states them, the function whose call last wrote each, and those already sent to the ranks
-/// that read them since.
-struct Flow {
+/// What a rank tracks of the request a slot serves: its plan's units, its buffers' flows
+/// between ranks (`evoserve::model::Workspace::writers`) and the calls of its units the rank
+/// computed ahead of their turn (module documentation, "Dealt units").
+struct Progress {
     request: RequestId,
+    /// The unit each call of the request's plan states, by call index; empty on a rank whose
+    /// group deals no units over several ranks, where every call is computed in its turn.
+    units: Vec<Option<u32>>,
+    /// The functions of the request's plan, by call index, alongside `units`.
+    functions: Vec<String>,
+    /// The rank's buffers of the request as its model states them, by name.
     buffers: Vec<evoserve::model::Workspace>,
-    written: HashMap<String, String>,
+    /// The ranks that computed the call that last wrote each buffer, by buffer.
+    written: HashMap<String, Vec<usize>>,
+    /// The buffers sent to the ranks that read them since their last write.
     delivered: HashSet<String>,
+    /// The calls the rank computed ahead of their turn, which it passes when they come.
+    ahead: BTreeSet<u32>,
 }
 
 /// A buffer's move between two ranks of the group before a call that reads it.
@@ -271,8 +288,6 @@ pub(crate) struct MediaRunner {
     /// Every function the model's blocks compute: a batch of a call runs on every rank of the
     /// request's group.
     functions: Vec<String>,
-    /// The functions this rank computes the calls of; it passes a call of any other.
-    computes: Vec<String>,
     graphs: Graphs,
     stream: Option<Stream>,
     /// The context the requests' buffers are allocated in: a launching context over the start
@@ -296,13 +311,16 @@ pub(crate) struct MediaRunner {
     processors: Arc<Processors>,
     modules: Modules,
     /// The communicator of the rank's worker group (`None` for a group of one rank), its
-    /// position there, and the positions of the ranks that compute each function: what moves a
-    /// buffer one block's ranks write to the ranks of another block that read it.
+    /// position there, and how the group's ranks compute each function's calls: what moves a
+    /// buffer the ranks of one call write to the ranks of a later call that read it.
     group: Option<Arc<ops::Group>>,
     position: usize,
-    ranks: BTreeMap<String, Vec<usize>>,
-    /// The flows of the request each slot serves, by slot.
-    flows: HashMap<u32, Flow>,
+    placements: BTreeMap<String, Placement>,
+    /// Whether a block deals units over more than one rank: a request's plan is read for its
+    /// calls' units only then.
+    deals: bool,
+    /// The progress of the request each slot serves, by slot.
+    progress: HashMap<u32, Progress>,
     /// The video units of the request each slot serves that encode while its later calls run:
     /// each of the frames a call finished (`Outputs::finishing` of the `rgb` buffer), from its
     /// first frame, on a thread of its own; the rank that writes the container muxes them.
@@ -404,14 +422,14 @@ struct Encoding {
 }
 
 impl MediaRunner {
-    /// The runner of `model`'s calls of `functions` (every function of the model's blocks), of
-    /// which it computes those of `computes` and passes the rest, capturing what `captures`
-    /// states, allocating its captured state and its requests' buffers in `buffers` and staging
-    /// `staging` bytes of host values a call, computing in `graphs` on `stream` (`None` for
-    /// graphs that hold no device) over the rank's arena `cache`, each function's collectives
-    /// along its block's `partitionings`, muxing through the processors of `modules`, and moving
-    /// buffers between blocks over `group`, in which the rank is at `position` and each function
-    /// computed by the ranks `ranks` name.
+    /// The runner of `model`'s calls of `functions` (every function of the model's blocks),
+    /// computing on this rank the calls `placements` places here and passing the rest,
+    /// capturing what `captures` states, allocating its captured state and its requests'
+    /// buffers in `buffers` and staging `staging` bytes of host values a call, computing in
+    /// `graphs` on `stream` (`None` for graphs that hold no device) over the rank's arena
+    /// `cache`, each function's collectives along its block's `partitionings`, muxing through
+    /// the processors of `modules`, and moving buffers between ranks over `group`, in which the
+    /// rank is at `position`.
     ///
     /// # Errors
     ///
@@ -422,15 +440,22 @@ impl MediaRunner {
     )]
     pub(crate) fn new(
         model: Arc<PackageModel>,
-        (functions, computes, captures): (Vec<String>, Vec<String>, Captures),
+        (functions, captures): (Vec<String>, Captures),
         (graphs, buffers, staging): (Graphs, Option<ops::Context>, u64),
         stream: Option<Stream>,
         cache: Arc<Mutex<KvCacheMemory>>,
         partitionings: BTreeMap<String, Partitioning>,
         (processors, modules): (Arc<Processors>, Modules),
-        (group, position, ranks): (Option<Arc<ops::Group>>, usize, BTreeMap<String, Vec<usize>>),
+        (group, position, placements): (
+            Option<Arc<ops::Group>>,
+            usize,
+            BTreeMap<String, Placement>,
+        ),
     ) -> Result<Self> {
         let contexts = model.contexts();
+        let deals = placements.values().any(
+            |placement| matches!(placement, Placement::Dealt { ranks, .. } if ranks.len() > 1),
+        );
         // The captured state lies first in the region every slot's buffers are allocated in, and
         // lives as long as the runner: a graph addresses it.
         let state = match &buffers {
@@ -447,7 +472,6 @@ impl MediaRunner {
         Ok(Self {
             model,
             functions,
-            computes,
             graphs,
             stream,
             buffers,
@@ -461,8 +485,9 @@ impl MediaRunner {
             modules,
             group,
             position,
-            ranks,
-            flows: HashMap::new(),
+            placements,
+            deals,
+            progress: HashMap::new(),
             encoding: HashMap::new(),
             captures,
             state,
@@ -736,63 +761,91 @@ impl MediaRunner {
         Ok(())
     }
 
-    /// The flow of `row`'s request on its slot, begun with the rank's buffers of the request
-    /// as the model states them for `media` when the slot held another request.
-    fn flow(&mut self, row: &MediaRow, media: &Arc<Media>) -> Result<&mut Flow> {
-        if self
-            .flows
+    /// The progress of `row`'s request on its slot, begun afresh when the slot held another
+    /// request or the request computes its calls again from its first (after a preemption):
+    /// the rank's buffers of the request as the model states them for `media`, and the units of
+    /// its plan when a block deals units over several ranks.
+    fn progress(&mut self, row: &MediaRow, media: &Arc<Media>) -> Result<&mut Progress> {
+        let stale = self
+            .progress
             .get(&row.slot)
-            .is_none_or(|flow| flow.request != row.request)
-        {
+            .is_none_or(|progress| progress.request != row.request || row.call == 0);
+        if stale {
             let mut buffers = self.model.workspace(media)?;
             // Every rank moves a request's buffers in one order: by name.
             buffers.sort_by(|left, right| left.name.cmp(&right.name));
-            self.flows.insert(
+            let plan = match self.deals {
+                true => self.model.plan(media).map_err(Error::from)?,
+                false => Vec::new(),
+            };
+            self.progress.insert(
                 row.slot,
-                Flow {
+                Progress {
                     request: row.request,
+                    units: plan.iter().map(evoserve::model::Forward::unit).collect(),
+                    functions: plan.iter().map(|call| call.function().to_owned()).collect(),
                     buffers,
                     written: HashMap::new(),
                     delivered: HashSet::new(),
+                    ahead: BTreeSet::new(),
                 },
             );
         }
-        self.flows
-            .get_mut(&row.slot)
-            .ok_or(Error::Invariant("the slot's flow was just begun".into()))
+        self.progress.get_mut(&row.slot).ok_or(Error::Invariant(
+            "the slot's progress was just begun".into(),
+        ))
     }
 
-    /// Moves each buffer the call of `function` of `row`'s request reads to the ranks that
-    /// compute the call from the first rank of the call that last wrote it, when those ranks
-    /// did not compute that call too (`evoserve::model::Workspace::writers`): this rank sends
-    /// what it wrote, or receives into its buffer, allocating the request's buffers first. A
-    /// buffer moves once after each write. Nothing moves in a group of one rank.
+    /// The positions of the ranks that compute a call of `function` that states `unit`: every
+    /// rank of a model-parallel block, and for a block of units, the rank the call's unit is
+    /// dealt to or the block's first rank. None for a function no block of the group computes.
+    fn computing(&self, function: &str, unit: Option<u32>) -> Vec<usize> {
+        self.placements
+            .get(function)
+            .map(|placement| placement.computing(unit))
+            .unwrap_or_default()
+    }
+
+    /// Moves each buffer the call of `function` of `row`'s request reads to `computing`, the
+    /// ranks that compute the call, from the first rank of the call that last wrote it, when
+    /// those ranks did not compute that call too (`evoserve::model::Workspace::writers`): this
+    /// rank sends what it wrote, or receives into its buffer, allocating the request's buffers
+    /// first. A buffer moves once after each write. Nothing moves in a group of one rank. Every
+    /// rank of the group takes the request's calls in one order, so the ranks meet in these
+    /// transfers on each rank's stream, behind what it computed before.
     ///
     /// # Errors
     ///
-    /// A model that states no buffers, a buffer the rank does not hold, or a transfer the
+    /// A model that states no buffers, a buffer the rank does not hold, a call the rank computed
+    /// ahead of its turn that reads a buffer another rank wrote since, or a transfer the
     /// communicator refuses.
-    fn move_buffers(&mut self, function: &str, row: &MediaRow, media: &Arc<Media>) -> Result<()> {
+    fn move_buffers(
+        &mut self,
+        function: &str,
+        row: &MediaRow,
+        (media, computing): (&Arc<Media>, &[usize]),
+    ) -> Result<()> {
         if self.group.is_none() {
             return Ok(());
         }
-        let ranks = self.ranks.clone();
         let position = self.position;
-        let reading = ranks.get(function).cloned().unwrap_or_default();
-        let flow = self.flow(row, media)?;
+        // The call's turn began the request's progress on the slot.
+        let progress = self
+            .progress
+            .get_mut(&row.slot)
+            .ok_or(Error::Invariant("a call's turn tracks its request".into()))?;
 
         let mut moves = Vec::new();
-        for buffer in &flow.buffers {
+        for buffer in &progress.buffers {
             if !buffer.readers.iter().any(|reader| reader == function)
-                || flow.delivered.contains(&buffer.name)
+                || progress.delivered.contains(&buffer.name)
             {
                 continue;
             }
-            let Some(writer) = flow.written.get(&buffer.name) else {
+            let Some(writing) = progress.written.get(&buffer.name) else {
                 continue;
             };
-            let writing = ranks.get(writer).cloned().unwrap_or_default();
-            let receivers: Vec<usize> = reading
+            let receivers: Vec<usize> = computing
                 .iter()
                 .copied()
                 .filter(|rank| !writing.contains(rank))
@@ -806,6 +859,14 @@ impl MediaRunner {
                     to,
                 }));
             } else if receivers.contains(&position) {
+                // A call computed ahead of its turn read the buffer before it arrives.
+                if progress.ahead.contains(&row.call) {
+                    return Err(Error::Invariant(format!(
+                        "call {} of `{function}` of request {} was computed ahead of its turn, \
+                         and it reads buffer `{}`, which another rank wrote since",
+                        row.call, row.request.0, buffer.name
+                    )));
+                }
                 moves.push(Move::Receive {
                     buffer: buffer.name.clone(),
                     from: source,
@@ -813,14 +874,14 @@ impl MediaRunner {
             }
         }
         let mut moved: Vec<String> = Vec::new();
-        for buffer in &flow.buffers {
+        for buffer in &progress.buffers {
             if buffer.readers.iter().any(|reader| reader == function)
-                && flow.written.contains_key(&buffer.name)
+                && progress.written.contains_key(&buffer.name)
             {
                 moved.push(buffer.name.clone());
             }
         }
-        flow.delivered.extend(moved);
+        progress.delivered.extend(moved);
         if moves.is_empty() {
             return Ok(());
         }
@@ -865,46 +926,80 @@ impl MediaRunner {
         Ok(())
     }
 
-    /// Notes the buffers of `row`'s request the call of `function` writes, which the next call
-    /// that reads them moves to its ranks ([`MediaRunner::move_buffers`]).
-    fn note_writes(&mut self, function: &str, row: &MediaRow) {
-        let Some(flow) = self
-            .flows
+    /// Notes the buffers of `row`'s request the call of `function`, computed by the ranks
+    /// `computing`, writes: the next call that reads them moves them to its ranks
+    /// ([`MediaRunner::move_buffers`]).
+    fn note_writes(&mut self, function: &str, row: &MediaRow, computing: &[usize]) {
+        let Some(progress) = self
+            .progress
             .get_mut(&row.slot)
-            .filter(|flow| flow.request == row.request)
+            .filter(|progress| progress.request == row.request)
         else {
             return;
         };
-        for buffer in &flow.buffers {
+        for buffer in &progress.buffers {
             if buffer.writers.iter().any(|writer| writer == function) {
-                flow.written
-                    .insert(buffer.name.clone(), function.to_owned());
-                flow.delivered.remove(&buffer.name);
+                progress
+                    .written
+                    .insert(buffer.name.clone(), computing.to_vec());
+                progress.delivered.remove(&buffer.name);
             }
         }
     }
 
     /// Computes `row`'s call of `function` and returns its output: the call performed, and for
-    /// the request's last call on a rank that holds its video, the muxed container.
+    /// the request's last call on the rank that writes its container, the muxed container. A
+    /// call another rank computes, or one this rank computed ahead of its turn, is passed: its
+    /// output joins the computing rank's (`crate::worker::completion`).
     fn call(&mut self, function: &str, row: &MediaRow) -> Result<crate::batch::CallOutput> {
-        // A call another rank computes is passed: its output joins that rank's
-        // (`crate::worker::completion`).
-        let Some((media, pages)) = self.begin(function, row)? else {
-            let mut output = performed();
-            output.committed = 1;
-            return Ok(output);
+        let Some((media, computing)) = self.turn(function, row)? else {
+            return Ok(passed());
         };
+        // The first call of a round of units: this rank computes its own unit of the round now,
+        // beside the other ranks' (module documentation, "Dealt units").
+        self.compute_round(function, row, &media)?;
+        let ahead = self
+            .progress
+            .get_mut(&row.slot)
+            .is_some_and(|progress| progress.ahead.remove(&row.call));
+        if ahead {
+            return self.ended(row, &computing);
+        }
+        if !computing.contains(&self.position) {
+            return Ok(passed());
+        }
+
+        self.compute(function, row, &media, &computing)?;
+        self.ended(row, &computing)
+    }
+
+    /// Computes `row`'s call of `function` of the request of record `media` on this rank, one
+    /// of the ranks `computing`: from its bucket's graph when it replays one, otherwise
+    /// eagerly, and to its end on the device; the frames it finishes start encoding.
+    fn compute(
+        &mut self,
+        function: &str,
+        row: &MediaRow,
+        media: &Arc<Media>,
+        computing: &[usize],
+    ) -> Result<()> {
+        self.partition(function)?;
+        let pages = {
+            let cache = lock(&self.cache);
+            live_pages(&cache, &self.contexts, row.slot)?
+        };
+        self.held(row, media)?;
         let held = self.held.get(&row.slot).ok_or(Error::Invariant(
             "the slot's buffers were just allocated".into(),
         ))?;
         let captured = self.captures.captures(function);
-        let bucket = media_bucket(function, &media);
-        let replayed = captured && self.replays(&bucket, (&media, row.call))?;
+        let bucket = media_bucket(function, media);
+        let replayed = captured && self.replays(&bucket, (media, row.call))?;
         let finished = if replayed {
-            self.replay(&bucket, (&pages, held), &media)?;
+            self.replay(&bucket, (&pages, held), media)?;
             self.finishing.take()
         } else {
-            let call = lent(&self.contexts, &pages, held, &media, (function, row.call));
+            let call = lent(&self.contexts, &pages, held, media, (function, row.call));
             // Each call starts the region's allocator empty and stages its host values through
             // the graphs' page-locked staging buffer, which the stream passed once the call
             // returns.
@@ -912,7 +1007,7 @@ impl MediaRunner {
                 .run_eager(self.staging, || self.model.call_media(&call))?
         };
         self.synchronize()?;
-        self.encode_finished(function, row, &finished)?;
+        self.encode_finished(row, computing, &finished)?;
 
         // A captured function's bucket whose graph an earlier generation captured is captured
         // again behind an eager call of it under the serving one, which ran its first uses.
@@ -925,19 +1020,81 @@ impl MediaRunner {
                 .is_some_and(|number| *number != self.graphs.generation());
         if stale {
             let index = row.call;
-            if let Err(error) = self.capture(&bucket, (&media, index), true) {
+            if let Err(error) = self.capture(&bucket, (media, index), true) {
                 tracing::warn!(%bucket, %error, "a media call's bucket was not captured again");
                 self.refused.insert(bucket);
             }
         }
-
-        self.ended(function, row)
+        Ok(())
     }
 
-    /// What every call of `row`'s request on the rank begins with: keeps the containers its row
-    /// carries, binds `function`'s partition, and returns the request's record and the slot's
-    /// live pages, the request's buffers held; `None` for a call another rank computes.
-    fn begin(&mut self, function: &str, row: &MediaRow) -> Result<Option<Begun>> {
+    /// When `row`'s call of `function` is the first call of a round of a dealt block's units,
+    /// computes on this rank, in plan order, every call of its own first unit of the round
+    /// (`Placement::ahead`) and notes them computed ahead of their turn. Nothing for any other
+    /// call, on a rank outside the block, or for a round that deals this rank no unit.
+    fn compute_round(&mut self, function: &str, row: &MediaRow, media: &Arc<Media>) -> Result<()> {
+        let Some(placement) = self.placements.get(function).cloned() else {
+            return Ok(());
+        };
+        let Some(progress) = self.progress.get(&row.slot) else {
+            return Ok(());
+        };
+        let index = row.call as usize;
+        let Some(unit) = progress.units.get(index).copied().flatten() else {
+            return Ok(());
+        };
+        let Some(own) = placement.ahead(unit, self.position) else {
+            return Ok(());
+        };
+        // The calls of the block's units in the request's plan, by index and unit.
+        let block_calls: Vec<(usize, u32)> = progress
+            .units
+            .iter()
+            .zip(&progress.functions)
+            .enumerate()
+            .filter_map(|(at, (unit, named))| {
+                let same = self
+                    .placements
+                    .get(named)
+                    .is_some_and(|other| other.same_block(&placement));
+                unit.filter(|_| same).map(|unit| (at, unit))
+            })
+            .collect();
+        // Only the unit's first call begins its round.
+        if block_calls
+            .iter()
+            .any(|&(at, named)| at < index && named == unit)
+        {
+            return Ok(());
+        }
+        let calls: Vec<(u32, String)> = block_calls
+            .iter()
+            .filter(|&&(at, named)| named == own && at >= index)
+            .filter_map(|&(at, _)| {
+                let call = u32::try_from(at).ok()?;
+                Some((call, progress.functions[at].clone()))
+            })
+            .collect();
+
+        for (call, named) in calls {
+            let ahead = MediaRow {
+                call,
+                ..row.clone()
+            };
+            let computing = [self.position];
+            self.compute(&named, &ahead, media, &computing)?;
+            if let Some(progress) = self.progress.get_mut(&row.slot) {
+                progress.ahead.insert(call);
+            }
+        }
+        Ok(())
+    }
+
+    /// What every rank does in the turn of `row`'s call of `function`: keeps the containers its
+    /// row carries, moves the buffers the call reads to the ranks that compute it and notes
+    /// what it writes. Returns the request's record and the positions of the ranks that compute
+    /// the call; `None` for a function no block of the group computes.
+    fn turn(&mut self, function: &str, row: &MediaRow) -> Result<Option<(Arc<Media>, Vec<usize>)>> {
         // The containers ride the request's first call: the rank keeps them for whichever of
         // the request's calls it computes first.
         if !row.media.is_empty() {
@@ -950,32 +1107,26 @@ impl MediaRunner {
                 row.request.0
             ))
         })?;
-        // Every rank of the group takes every call in the group's order, so the ranks meet in
-        // the moves of the buffers the call reads before it, and each notes what it writes.
-        self.move_buffers(function, row, &media)?;
-        self.note_writes(function, row);
-
-        // A call another rank computes is passed: its output joins that rank's
-        // (`crate::worker::completion`).
-        if !self.computes.iter().any(|computed| computed == function) {
+        if !self.placements.contains_key(function) {
             return Ok(None);
         }
-        self.partition(function)?;
-        let pages = {
-            let cache = lock(&self.cache);
-            live_pages(&cache, &self.contexts, row.slot)?
-        };
-        self.held(row, &media)?;
-        Ok(Some((media, pages)))
+        let progress = self.progress(row, &media)?;
+        let unit = progress.units.get(row.call as usize).copied().flatten();
+        let computing = self.computing(function, unit);
+        // Every rank of the group takes every call in the group's order, so the ranks meet in
+        // the moves of the buffers the call reads before it, and each notes what it writes.
+        self.move_buffers(function, row, (&media, &computing))?;
+        self.note_writes(function, row, &computing);
+        Ok(Some((media, computing)))
     }
 
-    /// The output of `row`'s call of `function`, which the device completed: performed, and for
-    /// the request's last call on the rank that muxes its video, the container.
-    fn ended(&mut self, function: &str, row: &MediaRow) -> Result<crate::batch::CallOutput> {
-        let mut output = performed();
-        output.committed = 1;
+    /// The output of `row`'s call, which the device completed on the ranks `computing`:
+    /// performed, and for the request's last call on the rank that writes its container, the
+    /// container.
+    fn ended(&mut self, row: &MediaRow, computing: &[usize]) -> Result<crate::batch::CallOutput> {
+        let mut output = passed();
         if row.call + 1 == row.calls {
-            output.media_output = self.mux(function, row)?;
+            output.media_output = self.mux(row, computing)?;
         }
         Ok(output)
     }
@@ -989,7 +1140,11 @@ impl MediaRunner {
         row: &MediaRow,
         resume: crate::error::Waker,
     ) -> Result<bool> {
-        let computes = self.computes.iter().any(|computed| computed == function);
+        // A call of a block of units runs on one rank of the block, computed to its end there.
+        let computes = matches!(
+            self.placements.get(function),
+            Some(Placement::Every(ranks)) if ranks.contains(&self.position)
+        );
         if !computes || !self.captures.captures(function) || self.stream.is_none() {
             return Ok(false);
         }
@@ -1008,9 +1163,14 @@ impl MediaRunner {
             self.lander = Some(Lander::spawn()?);
         }
 
-        let (media, pages) = self.begin(function, row)?.ok_or(Error::Invariant(
-            "a call the rank computes begins on it".into(),
+        let (media, _) = self.turn(function, row)?.ok_or(Error::Invariant(
+            "a call the rank computes takes its turn on it".into(),
         ))?;
+        let pages = {
+            let cache = lock(&self.cache);
+            live_pages(&cache, &self.contexts, row.slot)?
+        };
+        self.held(row, &media)?;
         let held = self.held.get(&row.slot).ok_or(Error::Invariant(
             "the slot's buffers were just allocated".into(),
         ))?;
@@ -1261,13 +1421,12 @@ impl MediaRunner {
         })
     }
 
-    /// The container of `row`'s request, whose last call, of `function`, ran: its `rgb` and
-    /// `pcm` buffers read and muxed by the model's processor; `None` on a rank that holds no
-    /// `rgb` buffer of it, and on every rank of a split block but its first, which hold the same
-    /// video.
-    fn mux(&mut self, function: &str, row: &MediaRow) -> Result<Option<MediaOutput>> {
-        let first = self.ranks.get(function).and_then(|ranks| ranks.first());
-        if first.is_some_and(|first| *first != self.position) {
+    /// The container of `row`'s request, whose last call ran on the ranks `computing`: its
+    /// `rgb` and `pcm` buffers read and muxed by the model's processor; `None` on a rank that
+    /// holds no `rgb` buffer of it, and on every rank of the call but its first, which hold the
+    /// same video.
+    fn mux(&mut self, row: &MediaRow, computing: &[usize]) -> Result<Option<MediaOutput>> {
+        if computing.first() != Some(&self.position) {
             return Ok(None);
         }
         let Some(held) = self.held.get(&row.slot) else {
@@ -1338,23 +1497,22 @@ impl MediaRunner {
             .map_err(|error| Error::Invalid(format!("the model's processor muxes no video: {error}")))
     }
 
-    /// Starts encoding the video frames the call of `function` of `row`'s request finished
+    /// Starts encoding the video frames `row`'s call, computed by the ranks `computing`, finished
     /// (`finished`, from the model's `Outputs::finishing`), each run a unit of its own on a
-    /// thread, on the rank that writes the request's container: the frames are read now, and
-    /// the unit encodes while the request's later calls run. Other buffers' rows, and every
-    /// rank that writes no container, start nothing.
+    /// thread, on the first of those ranks, which writes the request's container: the frames
+    /// are read now, and the unit encodes while the request's later calls run. Other buffers'
+    /// rows, and every other rank, start nothing.
     ///
     /// # Errors
     ///
     /// A buffer the rank does not hold, or rows past it.
     fn encode_finished(
         &mut self,
-        function: &str,
         row: &MediaRow,
+        computing: &[usize],
         finished: &[(String, u32, u32)],
     ) -> Result<()> {
-        let first = self.ranks.get(function).and_then(|ranks| ranks.first());
-        if first.is_some_and(|first| *first != self.position) {
+        if computing.first() != Some(&self.position) {
             return Ok(());
         }
         let frames: Vec<(u32, u32)> = finished
@@ -1565,6 +1723,13 @@ fn mux_units(muxing: &Muxing, units: Vec<Vec<u8>>, pcm: &[u8]) -> Result<Vec<u8>
         .map_err(failed)
 }
 
+/// The output of a call this rank passes or computed: performed, its one position committed.
+fn passed() -> crate::batch::CallOutput {
+    let mut output = performed();
+    output.committed = 1;
+    output
+}
+
 /// The units a video's frames are encoded in at once ([`mp4`]).
 const ENCODE_UNITS: usize = 4;
 
@@ -1587,7 +1752,11 @@ impl Held {
 /// The calls of `media` the model plans, by function, in order: what the model's `next` names
 /// at each issued count.
 fn model_plan(model: &PackageModel, media: &Arc<Media>) -> Result<Vec<String>> {
-    model.plan(media).map_err(Error::from)
+    let plan = model.plan(media).map_err(Error::from)?;
+    Ok(plan
+        .into_iter()
+        .map(|call| call.function().to_owned())
+        .collect())
 }
 
 /// The bytes `tensor`'s elements take.
@@ -1847,10 +2016,16 @@ impl Runner for MediaRunner {
                 .take()
                 .unwrap_or_else(|| Err("the call was ended before its landing".to_owned()));
             // The frames the call finished are on the device now, and their units start encoding.
+            // A started call is a model-parallel block's: every rank of the block computed it.
+            let computing = self
+                .placements
+                .get(batch.function.as_ref())
+                .map(|placement| placement.computing(None))
+                .unwrap_or_default();
             let call = match outcome {
                 Ok(()) => self
-                    .encode_finished(&batch.function, &row, &finished)
-                    .and_then(|()| self.ended(&batch.function, &row)),
+                    .encode_finished(&row, &computing, &finished)
+                    .and_then(|()| self.ended(&row, &computing)),
                 Err(error) => Err(Error::Invariant(format!(
                     "the device failed the call: {error}"
                 ))),
@@ -1906,7 +2081,7 @@ impl Runner for MediaRunner {
             if change.position == 0 && change.pages.is_none() {
                 self.held.remove(&change.slot);
                 self.conditions.remove(&change.slot);
-                self.flows.remove(&change.slot);
+                self.progress.remove(&change.slot);
                 self.encoding.remove(&change.slot);
             }
         }
