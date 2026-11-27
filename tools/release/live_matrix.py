@@ -372,11 +372,6 @@ FLASH_SHARE = QWEN36_SHARE
 MTP = {"speculative_config": {"num_draft_tokens": 3}}
 NO_MTP = {"speculative_config": {"num_draft_tokens": 0}}
 
-#: The defects cells wait on, fixed by other topics.
-TP_KERNEL = (
-    "kernel generation of a tensor-parallel group (topic tp-kernel-update)"
-)
-
 
 def host_cells(
     *,
@@ -413,7 +408,6 @@ def host_cells(
             tensor(4),
             main="kernel",
             options=drafts,
-            pending=TP_KERNEL,
         ),
     ]
     if experts_split:
@@ -463,7 +457,6 @@ def two_host_cells(
             tensor(8),
             main="kernel",
             options=drafts,
-            pending=TP_KERNEL,
         ),
     ]
     return tuple(cells)
@@ -501,7 +494,6 @@ PLANS: dict[str, Plan] = {
                 tensor(4),
                 main="kernel",
                 options=MTP,
-                pending=TP_KERNEL,
             ),
             Cell("replicas-2xtp2-mtp", replicas(2), options=MTP),
             Cell(
