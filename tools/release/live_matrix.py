@@ -340,6 +340,9 @@ FLASH_NEXT = (
     "RadixArk/Qwen3.8-Flash-Next-NVFP4@7b719225242aacd3dbd3f9407468c2ee9a9d2594"
 )
 
+#: The GPU share of a Qwen3.6 deployment (see its plans).
+QWEN36_SHARE = {"mem_fraction_static": 0.85}
+
 #: Qwen3.6's multi-token-prediction drafter proposing three drafts.
 MTP = {"speculative_config": {"num_draft_tokens": 3}}
 NO_MTP = {"speculative_config": {"num_draft_tokens": 0}}
@@ -452,23 +455,45 @@ PLANS: dict[str, Plan] = {
     "qwen3-dense-two-hosts": Plan(
         QWEN3_DENSE, two_host_cells(experts_split=False), two_hosts=True
     ),
+    # Qwen3.6 speculates from its start: turning speculation on in place is
+    # refused while the runners prepare, and an epoch that adds the drafter's
+    # pages states the host KV region with another layout. Its weights take
+    # 70 GB, so a move to more ranks shares each GPU's quota between both
+    # epochs' weights: the deployment holds 0.85 of every GPU, as the E2
+    # cost protocol's does.
     "qwen36-host": Plan(
-        QWEN36, host_cells(speculation=MTP, sequence_split=False)
-    ),
-    # Qwen3.6 speculating from its start: the module and kernel updates of a
-    # deployment that speculates, since turning speculation on in place is
-    # refused while the runners prepare.
-    "qwen36-mtp-host": Plan(
         QWEN36,
         (
             Cell("tp1-mtp", tensor(1), options=MTP),
             Cell("schedule-swap", tensor(1), main="priority", options=MTP),
             Cell("kernel-update", tensor(1), main="kernel", options=MTP),
             Cell("kernel-revert", tensor(1), options=MTP),
+            Cell("rollback-tp2", tensor(2), options=MTP, rollback=True),
+            Cell("tp2-mtp", tensor(2), options=MTP),
+            Cell("tp4-mtp", tensor(4), options=MTP),
+            Cell(
+                "kernel-update-tp4-mtp",
+                tensor(4),
+                main="kernel",
+                options=MTP,
+                pending=TP_KERNEL,
+            ),
+            Cell("replicas-2xtp2-mtp", replicas(2), options=MTP),
+            Cell(
+                "prefill-decode-2xtp2-mtp",
+                replicas(2),
+                main="disaggregation",
+                options=MTP,
+            ),
+            Cell("ep4", experts(4), options=NO_MTP),
         ),
+        options=QWEN36_SHARE,
     ),
     "qwen36-two-hosts": Plan(
-        QWEN36, two_host_cells(speculation=MTP), two_hosts=True
+        QWEN36,
+        two_host_cells(speculation=MTP),
+        two_hosts=True,
+        options=QWEN36_SHARE,
     ),
     "flash-next-host": Plan(FLASH_NEXT, host_cells(sequence_split=False)),
     "flash-next-two-hosts": Plan(FLASH_NEXT, two_host_cells(), two_hosts=True),
@@ -1591,6 +1616,10 @@ def run(arguments: argparse.Namespace) -> int:
                     "\n".join(applied["output"]) + "\n"
                 )
                 expected = "rolled_back" if cell.rollback else "converged"
+                if cell.rollback and not applied["interrupted"]:
+                    # A rollback is the trial's: an update that ended before
+                    # its trial (abandoned) is no rollback.
+                    rec = {**rec, "result": "ended before its trial"}
                 if rec.get("result") != expected:
                     # The deployment serves what it served before the change
                     # (or, for a rollback that converged, the cell); every
@@ -1829,6 +1858,9 @@ def report(arguments: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    # A run stopped with SIGTERM ends as one interrupted does: the deployment
+    # it started is stopped and its GPU locks released.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
     running = commands.add_parser(
