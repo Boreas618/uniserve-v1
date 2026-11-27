@@ -190,6 +190,9 @@ pub(super) struct Transfers {
     /// for their release ([`Server::respond_once_released`]). `None` while no request is
     /// handled, when a storage freed (a closed connection's, say) has no response to hold.
     pub(super) freeing: Option<Vec<StorageId>>,
+    /// The fabric-exportable storages the server freed and has not named to the Transfer
+    /// Server yet ([`Server::send_releases`]).
+    unsent: Vec<StorageId>,
     /// The fabric-exportable storages the server freed whose creating handles the connected
     /// Transfer Server has not reported released yet ([`Request::Released`]).
     ///
@@ -273,6 +276,7 @@ impl Transfers {
             lingering: BTreeMap::new(),
             revocations: Vec::new(),
             freeing: None,
+            unsent: Vec::new(),
             releasing: BTreeSet::new(),
             unreleased: Vec::new(),
             totals: BTreeMap::new(),
@@ -1655,6 +1659,7 @@ impl Server {
         self.transfers.given.clear();
         // No report of a release comes any more: the creating handles it held go with its
         // process, which the held responses wait for ([`Self::settle_lost_tasks`]).
+        self.transfers.unsent.clear();
         self.transfers.releasing.clear();
         self.transfers.links.clear();
         self.transfers.contexts.clear();
@@ -1818,25 +1823,47 @@ impl Server {
     /// The storage's device memory stays with that creating handle until the Transfer Server
     /// releases it, so the request being handled, if any, is responded only once it reports the
     /// release ([`Self::respond_once_released`]): a worker whose give-back is responded finds
-    /// the memory free on its GPU. A Transfer Server of a version before 43 reports nothing,
-    /// and nothing waits for it.
+    /// the memory free on its GPU. The storages freed until the server next sends its events
+    /// go in one event ([`Self::send_releases`]): a sleeping engine frees tens of thousands at
+    /// once, and an event of each took the Transfer Server seconds to take. A Transfer Server of
+    /// a version before 43 is sent an event of each, reports nothing, and nothing waits for it.
     pub(super) fn storage_released(&mut self, storage: u64) {
-        if let Some(transfer_server) = self.transfers.client {
+        let Some(transfer_server) = self.transfers.client else {
+            return;
+        };
+        let reports = self
+            .clients
+            .get(&transfer_server)
+            .is_some_and(|client| client.version >= 43);
+        if !reports {
             self.events.push((
                 transfer_server,
                 Event::StorageReleased { storage },
                 Vec::new(),
             ));
-            let reports = self
-                .clients
-                .get(&transfer_server)
-                .is_some_and(|client| client.version >= 43);
-            if reports {
-                self.transfers.releasing.insert(storage);
-                if let Some(freeing) = &mut self.transfers.freeing {
-                    freeing.push(storage);
-                }
-            }
+            return;
+        }
+
+        self.transfers.unsent.push(storage);
+        self.transfers.releasing.insert(storage);
+        if let Some(freeing) = &mut self.transfers.freeing {
+            freeing.push(storage);
+        }
+    }
+
+    /// Queues the storages freed since the last events were sent to the connected Transfer
+    /// Server as one [`Event::StoragesReleased`], ahead of the events that are sent now.
+    pub(super) fn send_releases(&mut self) {
+        let storages = std::mem::take(&mut self.transfers.unsent);
+        if storages.is_empty() {
+            return;
+        }
+        if let Some(transfer_server) = self.transfers.client {
+            self.events.push((
+                transfer_server,
+                Event::StoragesReleased { storages },
+                Vec::new(),
+            ));
         }
     }
 

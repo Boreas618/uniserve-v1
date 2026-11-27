@@ -1813,6 +1813,7 @@ impl Server {
 
     /// Send the events queued while handling requests.
     fn send_events(&mut self) {
+        self.send_releases();
         for (id, event, attachments) in std::mem::take(&mut self.events) {
             let descriptors: Vec<BorrowedFd<'_>> = attachments
                 .iter()

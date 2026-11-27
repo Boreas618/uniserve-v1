@@ -74,13 +74,12 @@
 //! exports and which imports on another host of the fabric only while the
 //! creator holds the creating handle: it reports the handle with the
 //! descriptor and keeps the creating handle until the server frees the
-//! storage ([`Event::StorageReleased`]), so another host's Transfer Server
+//! storage ([`Event::StoragesReleased`]), so another host's Transfer Server
 //! copies the storage over the fabric rather than READ it. The creating
-//! handle holds the storage's device memory, so it is released at once when
-//! the server frees the storage, and the release reported
+//! handle holds the storage's device memory, so it is released as soon as
+//! the server frees the storage and the release reported
 //! ([`Request::Released`]): the request that freed the storage is responded
-//! only then. The creating
-//! handle holds no GPU context: the driver keeps the allocation and its
+//! only then. The creating handle holds no GPU context: the driver keeps the allocation and its
 //! fabric export while this process holds no context on the GPU, and NVML
 //! lists it on no GPU meanwhile. Its fabric handles end with the process,
 //! and the server records none of them after it ended.
@@ -266,7 +265,6 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
         contexts: Arc::clone(&contexts),
         allocations: HashMap::new(),
         created: HashMap::new(),
-        released: Vec::new(),
         helpers: Helpers {
             sender,
             wake,
@@ -323,14 +321,6 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
         while let Some((event, descriptors)) = client.next_event() {
             server.handle(event, descriptors);
         }
-        // A server of a version before 43 waits for no report of the release.
-        if !server.released.is_empty() && client.version() >= 43 {
-            let released = Request::Released {
-                storages: std::mem::take(&mut server.released),
-            };
-            server.send(&mut client, &released)?;
-        }
-        server.released.clear();
         while let Ok(done) = server.finished.try_recv() {
             if let Some((report, descriptor)) = server.finish(done) {
                 server.send_with(&mut client, &report, descriptor.as_ref())?;
@@ -438,6 +428,9 @@ enum Done {
         request: u64,
         allocated: Result<(OwnedFd, u64, Option<PhysicalAllocation>), String>,
     },
+    /// The creating handles of the storages the server freed are released
+    /// ([`TransferServer::release`]).
+    Released { storages: Vec<u64> },
 }
 
 /// Runs work that waits on another host, on a GPU's context or on
@@ -519,10 +512,6 @@ struct TransferServer {
     /// a fabric handle, by the ledger's storage number, until the server
     /// frees the storage: each keeps its fabric handle importable.
     created: HashMap<u64, PhysicalAllocation>,
-    /// The storages [`Event::StorageReleased`] named since the last report, whose creating
-    /// handles are released (or were never held here): reported together
-    /// ([`Request::Released`]) once the events at hand are taken.
-    released: Vec<u64>,
     threads: CopyThreads,
     /// The NIXL agent of the path between hosts, which the copy threads and the
     /// helpers share.
@@ -667,16 +656,11 @@ impl TransferServer {
             Event::StorageReleased { storage } => {
                 // Its fabric handle imports no more once the creating handle is released; an
                 // import another host made holds its own reference, which the server's
-                // exposure of the storage answers for. The handle is released here rather than
-                // by the reclaimer, so the report below states storage that has left the GPU: the
-                // request that freed it is responded only then.
-                if let Some(created) = self.created.remove(&storage)
-                    && let Err(error) = created.release()
-                {
-                    tracing::warn!(storage, %error, "releasing a freed storage's creating handle failed");
-                }
-                self.released.push(storage);
+                // exposure of the storage answers for. A server of a version before 43 waits
+                // for no report of it.
+                self.created.remove(&storage);
             }
+            Event::StoragesReleased { storages } => self.release(storages),
             Event::Task {
                 task,
                 priority,
@@ -1056,6 +1040,28 @@ impl TransferServer {
         });
     }
 
+    /// Releases the creating handles of `storages`, which the server freed, on a helper, and
+    /// reports them once released ([`Request::Released`]): the request that freed them is
+    /// responded only then. The helper releases them itself rather than through the reclaimer, so
+    /// the report states storage that has left the GPU, and off the main thread, which a release
+    /// of tens of thousands would hold for seconds. A storage whose
+    /// handle this process does not hold (it created it without a fabric handle, or an earlier
+    /// Transfer Server created it) is reported as released.
+    fn release(&mut self, storages: Vec<u64>) {
+        let created: Vec<(u64, PhysicalAllocation)> = storages
+            .iter()
+            .filter_map(|storage| Some((*storage, self.created.remove(storage)?)))
+            .collect();
+        self.helpers.spawn(move || {
+            for (storage, allocation) in created {
+                if let Err(error) = allocation.release() {
+                    tracing::warn!(storage, %error, "releasing a freed storage's creating handle failed");
+                }
+            }
+            Some(Done::Released { storages })
+        });
+    }
+
     /// Take what a helper finished; returns the report it makes to the
     /// server, with the descriptor that travels beside it.
     fn finish(&mut self, done: Done) -> Option<(Request, Option<OwnedFd>)> {
@@ -1120,6 +1126,7 @@ impl TransferServer {
                     )
                 }
             }),
+            Done::Released { storages } => Some((Request::Released { storages }, None)),
             Done::Deregistered { request, failure } => {
                 Some((Request::Deregistered { request, failure }, None))
             }
