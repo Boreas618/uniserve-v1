@@ -464,6 +464,75 @@ fn a_recurrent_state_s_continuation_imports_the_checkpoint_its_commit_publishes(
     continued(&harness, id, PROMPT, &batches, &[PROMPT as i32]);
 }
 
+/// P/D of a model that keeps a recurrent state, whose decode replica holds a cached prefix of the
+/// prompt: the continuation maps the prefix, imports the positions past it, and its imported
+/// step's commit takes the checkpoint at the prompt's last block boundary as the one it holds.
+/// The import brought the state after the lent positions into its live page, so its first call,
+/// a decode of the sampled token, restores no checkpoint: neither the mapped prefix's, which the
+/// imported step superseded, nor the one the import brought (SD §3.6 "Handoff", §3.4
+/// "Recurrent-state checkpoints").
+#[test]
+fn a_recurrent_state_s_continuation_over_a_cached_prefix_decodes_from_the_imported_state() {
+    // Five whole blocks and a partial one: the decode replica holds the prompt's first two
+    // blocks and the checkpoint after them, and the import's commit takes the checkpoint at the
+    // prompt's last block boundary, position 20.
+    const PROMPT: u32 = 5 * BLOCK + 3;
+    const CACHED: u32 = 2 * BLOCK;
+    let mut harness = Deployment::tokens()
+        .cache(&[
+            (ContextPolicy::append(), BLOCK),
+            (ContextPolicy::overwrite(), BLOCK),
+        ])
+        .build();
+    let mut request = token(1, PROMPT, BUDGET);
+    request.transfer = true;
+    let id = harness.submit(request.clone());
+    harness.run_until(50, |harness| harness.terminal(id).is_some());
+    let Some(Event::Migratable {
+        cause: MigrationCause::Handoff,
+        lend: Some(lend),
+        ..
+    }) = harness.terminal(id)
+    else {
+        panic!("{:?}", harness.events(id));
+    };
+    let generated = harness.tokens(id);
+
+    // The decode replica forgets the prompt's blocks, then computes a request whose prompt is the
+    // prompt's first two blocks and a token past them: it publishes those blocks and the
+    // checkpoint at their end, which the continuation maps.
+    let (reply, replied) = crossbeam_channel::bounded(1);
+    harness.apply(Message::Flush(reply));
+    replied.try_recv().unwrap();
+    harness.run(5);
+    let prefix = harness.submit(sharing(2, 1, CACHED + 1, 1));
+    harness.run_until(50, |harness| harness.terminal(prefix).is_some());
+    assert!(harness.finished_with(prefix, FinishReason::MaxTokens));
+
+    let mut continuation = request;
+    continuation.transfer = false;
+    continuation.lend = Some(lend);
+    let batches = resubmitted(&mut harness, continuation, generated);
+    // The appended context imports the blocks past the mapped prefix through the prompt's end.
+    let past = (0, CACHED / BLOCK, PROMPT.div_ceil(BLOCK) - CACHED / BLOCK);
+    let imported = harness
+        .taken()
+        .into_iter()
+        .any(|request| matches!(request, Request::Import { tables, .. } if tables.contains(&past)));
+    assert!(imported, "the import starts past the mapped prefix");
+    continued(&harness, id, PROMPT, &batches, &[PROMPT as i32]);
+
+    let first = batches
+        .iter()
+        .find(|batch| batch.requests.contains(&id))
+        .unwrap();
+    assert!(
+        first.columns.state_copies.is_empty(),
+        "the first decode continues from the imported state: {:?}",
+        first.columns.state_copies
+    );
+}
+
 /// A request a drain evicts leaves as migratable only once the commits of its blocks completed:
 /// the daemon admits it on the engine that serves next as soon as it reads the terminal, and
 /// that admission looks up the blocks the request committed, which the pool publishes only when
