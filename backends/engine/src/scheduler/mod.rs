@@ -284,6 +284,11 @@ pub struct Scheduler {
     /// each forms no further step, and is preempted once its steps in flight end
     /// ([`Scheduler::preempt_yielding`]).
     yielding: HashSet<RequestId>,
+    /// The bytes per arena requests of a group gave back by giving way to a shortage while each
+    /// of the group's outstanding reservations waited for the pool's answer, by the owner it
+    /// grows. The pool answers such a reservation without that room, so a shortage it answers
+    /// counts those bytes as freed instead of naming a further victim ([`Scheduler::relieve`]).
+    credited: HashMap<OwnerId, HashMap<u32, u64>>,
     /// Since when each ready request has been passed over by every decision lent it while a group
     /// had room (`SchedulerConfig::starvation_timeout`, [`Scheduler::judge_starvation`]).
     passed_over: HashMap<RequestId, Instant>,
@@ -652,6 +657,7 @@ impl Scheduler {
             asked_idle: HashSet::new(),
             aside: Vec::new(),
             yielding: HashSet::new(),
+            credited: HashMap::new(),
             passed_over: HashMap::new(),
             contexts,
             overwritten,
