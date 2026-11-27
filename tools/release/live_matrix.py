@@ -1737,7 +1737,11 @@ def run(arguments: argparse.Namespace) -> int:
                 imports_before = (
                     imports(server) if served.main == "disaggregation" else None
                 )
-                entry["performance"] = workload(server.base_url, rows_path)
+                if cell.name in arguments.no_workload:
+                    entry["performance"] = None
+                    entry["workload"] = "not run (--no-workload)"
+                else:
+                    entry["performance"] = workload(server.base_url, rows_path)
                 failure = versus_previous or versus_reference
                 if imports_before is not None:
                     # A handoff whose import fails computes its prompt again
@@ -1978,6 +1982,14 @@ def main() -> int:
         action="store_true",
         help="wait until the GPU locks of this host (and the peer) are all "
         "free at once",
+    )
+    running.add_argument(
+        "--no-workload",
+        type=lambda value: set(value.split(",")),
+        default=set(),
+        help="cells whose workload is not run, comma-separated: a cell "
+        "that measures an update alone on a deployment whose workload "
+        "another cell measured",
     )
     running.add_argument(
         "--cells",
