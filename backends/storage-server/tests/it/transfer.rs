@@ -1299,7 +1299,10 @@ pub(crate) mod device {
         while holds_context(nvml, device, pid) || reserved_context(client, gpu).is_some() {
             assert!(
                 Instant::now() < deadline,
-                "the Transfer Server still holds or reserves its context on {device}"
+                "the Transfer Server still holds or reserves its context on {device}: \
+                 NVML lists it there: {}, the quota reserves: {:?}",
+                holds_context(nvml, device, pid),
+                reserved_context(client, gpu)
             );
             std::thread::sleep(Duration::from_millis(10));
         }

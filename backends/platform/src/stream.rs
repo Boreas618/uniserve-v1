@@ -157,7 +157,8 @@ impl Drop for OwnedStream {
 
 impl Stream {
     /// Creates a non-blocking stream of default priority in `device`'s
-    /// primary context.
+    /// primary context, kept idle for the next when its last handle drops
+    /// ([`Self::with_priority`]; [`Self::transient`] for one that is not).
     pub fn new(device: DeviceId) -> Result<Self> {
         Self::with_priority(device, 0)
     }
@@ -203,6 +204,40 @@ impl Stream {
             device,
             context: context_handle,
             _created: OwnedStream::reused(raw, &retention, (device, priority)),
+            retention,
+        })
+    }
+
+    /// Creates a non-blocking stream of `device`'s primary context at the default priority that
+    /// is destroyed with its last handle, never kept idle for a later stream: the stream's
+    /// retention of the context ends with it. A process that holds a GPU's context only while it
+    /// has work there (the Transfer Server, `storage_server::transfer::contexts`) makes its
+    /// streams so; a stream kept idle ([`Self::with_priority`]) would keep the context, and its
+    /// device storage, for the rest of the process.
+    ///
+    /// # Errors
+    ///
+    /// When the context cannot be retained or the stream cannot be created.
+    pub fn transient(device: DeviceId) -> Result<Self> {
+        let context = PrimaryContext::retain(device)?;
+        let mut raw = std::ptr::null_mut();
+        in_context(context.raw(), |driver| {
+            // SAFETY: the driver writes a stream handle in the current context.
+            driver.check(
+                unsafe {
+                    (driver.stream_create_with_priority)(&mut raw, sys::CU_STREAM_NON_BLOCKING, 0)
+                },
+                "cuStreamCreateWithPriority",
+            )
+        })?;
+
+        let context_handle = context.raw();
+        let retention = Retention::Primary { _context: context };
+        Ok(Self {
+            raw,
+            device,
+            context: context_handle,
+            _created: OwnedStream::new(raw, &retention),
             retention,
         })
     }

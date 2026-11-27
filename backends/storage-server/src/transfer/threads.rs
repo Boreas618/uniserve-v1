@@ -1024,7 +1024,8 @@ fn device_thread(
     // returns.
     let started = contexts.hold(device).and_then(|hold| {
         hold.session()?;
-        let stream = Stream::new(device)
+        // A stream kept idle would keep the GPU's context past the session.
+        let stream = Stream::transient(device)
             .map_err(|error| format!("creating a stream for transfers on {device}: {error}"))?;
         Ok((hold, stream))
     });
