@@ -22,7 +22,11 @@ use crate::moe::Experts;
 /// What one request keeps on the device:
 /// - `rows`: 16-plane compact MXFP8/NVFP4 target KV + index key context (`39,936 B/pos`).
 /// - `drafter`: the 1-plane DSpark 3-stage MXFP8 context (`2,496 B/pos`, sharing `span = 16`),
-///   declared when the checkpoint carries the drafter, whether or not the deployment speculates.
+///   the draft cache, declared when the checkpoint carries the drafter, whether or not the
+///   deployment speculates.
+///
+/// Both hold the model's own encoding in BF16 containers (`Context::encoded`): a cache element
+/// type other than BF16 (`kv_cache_config.dtype`) would change the widths its kernels address.
 pub struct DeepseekV41State {
     pub rows: Context,
     pub drafter: Option<Context>,
@@ -366,11 +370,13 @@ impl Model for DeepseekV41 {
                     .iter()
                     .map(|name| (*name, DType::Bf16, &width[..])),
             );
-            Context::append(1, &fields)
+            Context::append(1, &fields).encoded()
         };
+        // DSpark's entries are a function of the target's hidden state at their own positions
+        // (no `after`), written only by a forward that drafts: the draft cache.
         DeepseekV41State {
             rows: planes(self.layout.planes),
-            drafter: self.carries_drafter.then(|| planes(1)),
+            drafter: self.carries_drafter.then(|| planes(1).draft()),
         }
     }
 

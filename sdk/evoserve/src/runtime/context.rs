@@ -53,6 +53,16 @@
 //! | --- | --- | --- |
 //! | A step writes positions past the last one it commits (a drafter's chain) | [`Context::ahead`] | It reserves them with the step and publishes none of them |
 //! | A position depends on the input after it (an entry that embeds the next token) | [`Context::after`] | Its block keys cover that many more tokens, and a block is published once the record holds them |
+//!
+//! ## The draft cache and a model's own encoding
+//!
+//! Two more facts of an appended context concern how the base lays it out whatever the
+//! deployment's options:
+//!
+//! | Fact | Declared by | What the base does with it |
+//! | --- | --- | --- |
+//! | Only the model's drafter writes it (the draft cache) | [`Context::draft`] | It keeps the context in pages whether or not the deployment speculates, so every count of drafts (`num_draft_tokens`) lays out one layout |
+//! | Its fields hold the model's own encoding in the element types it declares | [`Context::encoded`] | It stores them in those types, and refuses a deployment that states another cache element type (`kv_cache_config.dtype`) |
 
 use serde::{Deserialize, Serialize};
 
@@ -83,6 +93,12 @@ pub struct Context {
     /// The input positions past its own that a position depends on ([`Context::after`]).
     #[serde(default)]
     after: usize,
+    /// Whether the context is the model's draft cache ([`Context::draft`]).
+    #[serde(default)]
+    draft: bool,
+    /// Whether the context's fields hold the model's own encoding ([`Context::encoded`]).
+    #[serde(default)]
+    encoded: bool,
     /// What earlier steps wrote: read-only in a forward.
     #[serde(skip, default = "Tensor::unbound")]
     past: Tensor,
@@ -181,6 +197,10 @@ impl Context {
              declares {} positions after",
             self.after
         );
+        assert!(
+            !self.draft,
+            "a context keyed by content is no draft cache, which a request's prefix keys"
+        );
         self.content = true;
         self
     }
@@ -232,6 +252,45 @@ impl Context {
         self
     }
 
+    /// States that this appended context is the model's draft cache: the entries its drafter
+    /// writes, which only a forward that drafts writes (Qwen3.6's MTP layer's keys and values,
+    /// DeepSeek-V4.1's DSpark context). A model whose checkpoint carries a drafter declares it
+    /// whether or not the deployment speculates, and the base keeps it in pages either way, so
+    /// the layout an epoch without drafts lays out holds it for a kernel generation that starts
+    /// drafting (`num_draft_tokens`), whose verifications write it in place.
+    ///
+    /// # Panics
+    ///
+    /// Refused for an overwritten context and for a context keyed by content ([`Self::content`]):
+    /// a draft cache is appended at the request's positions and keyed by its prefix.
+    #[must_use]
+    pub fn draft(mut self) -> Self {
+        assert!(
+            self.appends && !self.content,
+            "a draft cache is an appended context keyed by prefix, and this one is {}",
+            if self.appends {
+                "keyed by content"
+            } else {
+                "overwritten"
+            }
+        );
+        self.draft = true;
+        self
+    }
+
+    /// States that this context's fields hold the model's own encoding in the element types it
+    /// declares (packed codes and their scales in containers of those types, which only the
+    /// model's kernels read). The base stores every field in its declared type, and refuses a
+    /// deployment that states another element type for its cache (`kv_cache_config.dtype`),
+    /// which would store the fields in another width than the model's kernels address them by.
+    /// A field of an undeclared context kept at every position is stored in the deployment's
+    /// cache type instead; an overwritten context's fields keep their declared types either way.
+    #[must_use]
+    pub fn encoded(mut self) -> Self {
+        self.encoded = true;
+        self
+    }
+
     /// The two halves a forward borrows: the positions earlier steps wrote, read-only, and the
     /// positions this step writes.
     pub fn split(&mut self) -> (&Tensor, &mut Tensor) {
@@ -264,6 +323,8 @@ impl Context {
             strides: Vec::new(),
             ahead: 0,
             after: 0,
+            draft: false,
+            encoded: false,
             past: Tensor::unbound(),
             present: Tensor::unbound(),
         }
@@ -279,6 +340,8 @@ impl Context {
             strides: self.strides.clone(),
             ahead: self.ahead,
             after: self.after,
+            draft: self.draft,
+            encoded: self.encoded,
             ..Self::new(self.bytes, self.appends)
         }
     }
@@ -334,6 +397,17 @@ impl Context {
     /// The input positions past its own that a position depends on ([`Self::after`]).
     pub fn after_positions(&self) -> usize {
         self.after
+    }
+
+    /// Whether the context is the model's draft cache ([`Self::draft`]).
+    pub fn is_draft(&self) -> bool {
+        self.draft
+    }
+
+    /// Whether the context's fields hold the model's own encoding in their declared element
+    /// types ([`Self::encoded`]).
+    pub fn is_encoded(&self) -> bool {
+        self.encoded
     }
 }
 
@@ -648,6 +722,22 @@ mod tests {
         // A content context may still be written ahead; zero positions is the default anywhere.
         assert_eq!(keys().content().ahead(2).ahead_positions(), 2);
         assert_eq!(state().ahead(0).after(0).ahead_positions(), 0);
+    }
+
+    #[test]
+    fn a_draft_cache_and_an_encoding_are_declared_as_the_base_reads_them() {
+        let context = keys().draft().encoded();
+        let read: Context = abi::decode(&abi::encode(&context.declaration()).unwrap()).unwrap();
+        assert!(read.is_draft() && read.is_encoded());
+
+        // Undeclared, a context is neither.
+        let read: Context = abi::decode(&abi::encode(&keys().declaration()).unwrap()).unwrap();
+        assert!(!read.is_draft() && !read.is_encoded());
+
+        // A draft cache is appended and keyed by prefix, in either order of declaration.
+        assert!(catch_unwind(|| state().draft()).is_err());
+        assert!(catch_unwind(|| keys().content().draft()).is_err());
+        assert!(catch_unwind(|| keys().draft().content()).is_err());
     }
 
     #[test]

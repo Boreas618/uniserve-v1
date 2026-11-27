@@ -170,13 +170,13 @@ impl ModelRunner {
     /// # Errors
     ///
     /// A layout the model's declarations cannot state, a cache element type the model's
-    /// activations have none of, or a first appended context that depends on the input after its
+    /// activations have none of or a context's own encoding cannot be stored in
+    /// ([`stored_type`]), or a first appended context that depends on the input after its
     /// positions: its blocks' keys are those every other context's chain follows.
     pub(crate) fn cache_layout(&self, model: &crate::package::PackageModel) -> Result<CacheLayout> {
         let contexts = model.contexts();
         let kv = &self.engine_config().kv_cache;
-        let dtype = cache_dtype(model.dtype(), kv.dtype)?;
-        let stored = ops::abi::from_wire(dtype.dtype());
+        let stored = stored_type(&contexts, model.dtype(), kv.dtype)?;
 
         if let Some(first) = contexts.iter().find(|context| context.is_paged())
             && first.after > 0
@@ -896,6 +896,53 @@ pub(super) fn cache_dtype(
     }
 }
 
+/// The element type the arena stores the fields of `contexts` kept at every position in: the
+/// deployment's cache element type `stated` (`kv_cache_config.dtype`), or the model's
+/// `activations`' without one ([`cache_dtype`]).
+///
+/// A context that holds the model's own encoding (`evoserve::context::Context::encoded`, such as
+/// DeepSeek-V4.1's compact MXFP8/NVFP4 planes in BF16 containers) keeps its declared types,
+/// which its kernels address its pages by, whatever the deployment states
+/// (`crate::memory::pool::layout`). A deployment that states another type for its cache states
+/// a representation those fields cannot take, so it is refused here, before the arena is laid
+/// out, naming the option, rather than served in a cache that ignores it.
+///
+/// # Errors
+///
+/// As [`cache_dtype`]; and a stated type other than the declared type of a field such a context
+/// keeps at every position.
+pub(crate) fn stored_type(
+    contexts: &[ContextLayout],
+    activations: DType,
+    stated: Option<proto::request::PrefixCacheDtype>,
+) -> Result<DType> {
+    let stored = ops::abi::from_wire(cache_dtype(activations, stated)?.dtype());
+    let Some(stated) = stated else {
+        return Ok(stored);
+    };
+
+    for context in contexts.iter().filter(|context| context.encoded) {
+        // The fields of the context's first layer: every layer keeps the same ones.
+        let fields = context.fields.first().into_iter().flatten();
+        let mut every_position = fields
+            .zip(&context.strides)
+            .filter(|&(_, &every)| every <= 1)
+            .map(|(field, _)| field);
+        if let Some(field) = every_position.find(|field| field.dtype != stored) {
+            bail!(
+                "kv_cache_config.dtype `{stated}` cannot store the model's context `{}`: its \
+                 field `{}` holds the model's own encoding in {} elements, which its kernels \
+                 address it by; state no kv_cache_config.dtype for this model, or that type",
+                context.name,
+                field.name,
+                ops::abi::name(field.dtype)
+            );
+        }
+    }
+
+    Ok(stored)
+}
+
 impl ModelRunner {
     /// The config of the rank's runner of `model` (step 7): the phases its buckets serve
     /// (`StepRunner::served_phases`), the rank's request slots, pages and longest sequence, and
@@ -1054,6 +1101,63 @@ mod tests {
         // A region with no segment, which the quota holds none of, cannot open.
         let error = plane_segments(2, (1024, 0), PART, GRANULARITY, &[]).unwrap_err();
         assert!(format!("{error:#}").contains("holds none"), "{error:#}");
+    }
+
+    /// A context that holds the model's own encoding (DeepSeek-V4.1's marks and planes in BF16
+    /// containers) keeps its declared types whatever cache type the arena stores the other
+    /// contexts in, and a deployment that states another type for its cache is refused, naming
+    /// the option; one that states the encoding's own type, or none, is laid out.
+    #[test]
+    fn a_stated_cache_type_an_encoded_context_cannot_take_refuses_the_deployment() {
+        use proto::request::PrefixCacheDtype;
+
+        let planes = vec![
+            field("key", DType::BF16, &[1, 16]),
+            field("value", DType::BF16, &[1, 16]),
+            field("plane0", DType::BF16, &[1216]),
+        ];
+        let keys = vec![
+            field("key", DType::BF16, &[2, 128]),
+            field("value", DType::BF16, &[2, 128]),
+        ];
+        let encoded = ContextLayout::appended_planes("rows", (0, 0), 1, planes).encoded(true);
+        let contexts = [
+            encoded.clone(),
+            ContextLayout::appended_planes("kv", (0, 0), 4, keys),
+        ];
+
+        // An FP8 cache stores the plain keys and values in E4M3, and is refused over the encoding.
+        assert_eq!(
+            stored_type(
+                &contexts[1..],
+                DType::BF16,
+                Some(PrefixCacheDtype::Float8E4m3Fn)
+            )
+            .unwrap(),
+            DType::F8E4M3
+        );
+        let refusal = stored_type(&contexts, DType::BF16, Some(PrefixCacheDtype::Float8E4m3Fn))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refusal.contains("kv_cache_config.dtype") && refusal.contains("`rows`"),
+            "{refusal}"
+        );
+
+        // Stated as the encoding's own type, or unstated over activations of another type, the
+        // encoding keeps its declared width beside keys and values in the cache's type.
+        let bf16 = Some(PrefixCacheDtype::BFloat16);
+        assert_eq!(
+            stored_type(&contexts, DType::BF16, bf16).unwrap(),
+            DType::BF16
+        );
+        let stored = stored_type(&contexts, DType::F16, None).unwrap();
+        let layout = CacheLayout::new(&contexts, 64, stored).unwrap();
+        let dtypes: Vec<Vec<DType>> = layout
+            .appended()
+            .map(|(_, appended)| appended.parts.iter().map(|part| part.dtype).collect())
+            .collect();
+        assert_eq!(dtypes, [vec![DType::BF16; 3], vec![DType::F16; 2]]);
     }
 
     #[test]
