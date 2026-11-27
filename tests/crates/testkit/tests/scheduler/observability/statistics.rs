@@ -147,6 +147,30 @@ fn a_session_opened_beside_another_replica_reports_its_arenas_pages() {
     assert_eq!(beside_busy.used, alone_busy.used);
 }
 
+/// The pages of cached blocks no running request holds are reclaimable (SD §7.5): a shortage
+/// gives them up before any request gives way, so they are room for the next request. The
+/// leader routes by the pages a replica's request can take (`Pages::available`): a cache full
+/// of blocks no request reads routes the next request there, rather than holding it at the
+/// leader for room that only a shortage of an admitted request would free. A request that maps
+/// the blocks holds them, and they are no longer room.
+#[test]
+fn the_pages_of_cached_blocks_no_request_holds_are_available_to_the_next_request() {
+    let mut harness = Deployment::tokens().build();
+    let computed = harness.submit(token(1, 13, 1));
+    harness.settle(100);
+    assert!(harness.finished_with(computed, FinishReason::MaxTokens));
+    let cached = harness.next_report().device_pages;
+    assert!(cached.used > 0, "{cached:?}");
+    assert_eq!(cached.reclaimable, cached.used);
+    assert_eq!(cached.available(), cached.capacity);
+
+    let reader = harness.submit(sharing(2, 1, 13, 400));
+    harness.run_until(30, |harness| !harness.tokens(reader).is_empty());
+    let read = harness.next_report().device_pages;
+    assert_eq!(read.reclaimable, 0, "{read:?}");
+    assert!(read.available() < read.capacity, "{read:?}");
+}
+
 /// The warm-up request the engine hands a scheduler (SD §3.2): the prompt `[bos]`, greedy,
 /// ignoring the end of text, seed 0, cache read and write off, two tokens.
 fn warm_up_request() -> GenerationRequest {

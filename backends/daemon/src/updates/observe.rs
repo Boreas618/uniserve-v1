@@ -60,8 +60,9 @@ pub(crate) struct Observer {
     /// How long a sample is kept after it arrived, in nanoseconds; it only grows
     /// ([`Self::retain`]).
     retention_ns: AtomicU64,
-    /// Each scheduler's device pages free in its latest report, of whichever epoch: what the
-    /// leader's schedule reads as a group's free positions.
+    /// Each scheduler's device pages available in its latest report, of whichever epoch: free
+    /// or held by cached blocks no request holds (`Pages::available`), what the leader's
+    /// schedule reads as a group's free positions.
     free: std::sync::Mutex<BTreeMap<u32, u64>>,
     /// Counts the records, which every reader waits on to decide as each one arrives.
     records: watch::Sender<u64>,
@@ -92,10 +93,9 @@ impl Observer {
 
     /// Records the report of scheduler `scheduler` of `epoch`, and notifies the readers.
     pub(crate) fn record(&self, epoch: u64, scheduler: u32, stats: &SchedulerStats) {
-        let free = stats
-            .device_pages
-            .capacity
-            .saturating_sub(stats.device_pages.used);
+        // What a request routed to the scheduler can take: its cached blocks no request holds
+        // count, as its shortages give them up once the request is admitted.
+        let free = stats.device_pages.available();
         service::lock(&self.free).insert(scheduler, free);
         {
             // The sample is stamped under the lock, so the samples stand in the order of their
@@ -131,7 +131,8 @@ impl Observer {
         self.records.send_modify(|records| *records += 1);
     }
 
-    /// The device pages free on `scheduler` in its latest report, or `None` before its first.
+    /// The device pages available on `scheduler` in its latest report (`Pages::available`), or
+    /// `None` before its first.
     pub(crate) fn free_pages(&self, scheduler: u32) -> Option<u64> {
         service::lock(&self.free).get(&scheduler).copied()
     }
@@ -606,6 +607,29 @@ mod tests {
             "{rates:?}"
         );
         assert!(observer.rates_between(3, since, Instant::now()).is_none());
+    }
+
+    /// A scheduler whose device cache is full of blocks no request holds offers the leader's
+    /// schedule those pages as free: its shortages give them up once a request routed there
+    /// runs, and a request held at the leader for free pages would wait for ever, as no
+    /// shortage comes while no request is admitted. Pages a request holds are not offered.
+    #[test]
+    fn the_pages_of_cached_blocks_no_request_holds_are_offered_to_the_route() {
+        let observer = Observer::new(Duration::from_secs(60));
+        assert_eq!(observer.free_pages(0), None);
+        let pages = |used: u64, reclaimable: u64| SchedulerStats {
+            device_pages: proto::report::Pages {
+                used,
+                capacity: 256,
+                reclaimable,
+            },
+            ..Default::default()
+        };
+
+        observer.record(1, 0, &pages(256, 240));
+        assert_eq!(observer.free_pages(0), Some(240));
+        observer.record(1, 0, &pages(200, 0));
+        assert_eq!(observer.free_pages(0), Some(56));
     }
 
     /// Every record changes what a reader waits on, whichever observer of several it reads.

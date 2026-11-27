@@ -305,6 +305,12 @@ impl Recorder {
                 revision,
                 pages.capacity as f64,
             );
+            self.set(
+                "evoserve_kv_cache_reclaimable_pages",
+                &labels,
+                revision,
+                pages.reclaimable as f64,
+            );
         }
 
         let cache = &stats.prefix_cache_stats;

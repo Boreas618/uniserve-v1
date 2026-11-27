@@ -254,6 +254,7 @@ impl Scheduler {
         let device = self.arenas(runtime::Medium::Device);
         let host = self.arenas(runtime::Medium::Host);
         report.device_pages = self.pages(&device);
+        report.device_pages.reclaimable = self.reclaimable_pages(&device);
         report.host_pages = self.pages(&host);
         report.prefix_cache_usage = usage(report.device_pages);
         report.queued_tokens = self.queued_tokens();

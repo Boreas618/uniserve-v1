@@ -221,4 +221,22 @@ pub struct Pages {
     pub used: u64,
     /// Pages the tier's regions hold.
     pub capacity: u64,
+    /// Of `used`, the pages of cached blocks no running request holds: a shortage gives them
+    /// up before any request gives way, so they are room for a request the scheduler admits.
+    pub reclaimable: u64,
+}
+
+impl Pages {
+    /// The pages a request admitted now can take: those no allocation holds and those of the
+    /// cached blocks a shortage gives up ([`Pages::reclaimable`]), within the capacity. A cache
+    /// full of blocks no request holds is room, not a full cache: counting only unheld pages
+    /// would keep a request out until a shortage freed them, and no shortage comes while no
+    /// request is admitted.
+    #[must_use]
+    pub fn available(&self) -> u64 {
+        self.capacity
+            .saturating_sub(self.used)
+            .saturating_add(self.reclaimable)
+            .min(self.capacity)
+    }
 }

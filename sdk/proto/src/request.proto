@@ -1364,6 +1364,7 @@ message Sample {
 message Pages {
   uint64 used = 1;
   uint64 capacity = 2;
+  uint64 reclaimable = 3;
 }
 
 message PrefixCacheStats {
