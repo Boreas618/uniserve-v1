@@ -327,21 +327,6 @@ fn weight(
         return None;
     }
 
-    // Where in the staging the byte at `offset` of a copy's source lies.
-    let staged = |space: Space, rank: u32, offset: u64| -> Option<Position> {
-        match space {
-            Space::Staging { staging } => {
-                let group = sources.get(&staging)?;
-                let (start, at) = placed.get(&(group.rank, group.storage))?;
-                Some(at + group.start - start + group.form.held(offset)?)
-            }
-            Space::Storage { storage: read } => {
-                let (start, at) = placed.get(&(rank, read))?;
-                Some(at + offset - start)
-            }
-        }
-    };
-
     // The canonical bytes of each target staging, run by run, and the weight's stored bytes.
     let mut canonical: BTreeMap<u32, Vec<Option<Position>>> = stagings
         .iter()
@@ -352,21 +337,38 @@ fn weight(
         .collect();
     let mut written: Vec<Option<u32>> = vec![None; (length / run) as usize];
     for copy in &copies {
+        // Where the copy's source lies in the staging, resolved once per copy: a source group's
+        // canonical byte through its form at the group's place, or a storage's byte at the
+        // storage's place.
+        let (at, start, form) = match copy.source.space {
+            Space::Staging { staging } => {
+                let group = sources.get(&staging)?;
+                let (start, at) = placed.get(&(group.rank, group.storage))?;
+                (at + group.start, *start, Some(&group.form))
+            }
+            Space::Storage { storage: read } => {
+                let (start, at) = placed.get(&(copy.source.rank, read))?;
+                (*at, *start, None)
+            }
+        };
+        let mut into_staging = match copy.target.space {
+            Space::Staging { staging } => Some(canonical.get_mut(&staging)?),
+            Space::Storage { .. } => None,
+        };
         for row in 0..copy.rows {
+            let (from, into) = (
+                copy.source.offset + row * copy.source_pitch,
+                copy.target.offset + row * copy.target_pitch,
+            );
             for done in (0..copy.length).step_by(run as usize) {
-                let from = copy.source.offset + row * copy.source_pitch + done;
-                let position = staged(copy.source.space, copy.source.rank, from)?;
-                let into = copy.target.offset + row * copy.target_pitch + done;
-                match copy.target.space {
-                    Space::Staging { staging } => {
-                        *canonical
-                            .get_mut(&staging)?
-                            .get_mut((into / run) as usize)? = Some(position);
-                    }
-                    Space::Storage { .. } => {
-                        *written.get_mut((into / run) as usize)? =
-                            Some(u32::try_from(position / run).ok()?);
-                    }
+                let position = match form {
+                    Some(form) => at + form.held(from + done)? - start,
+                    None => at + from + done - start,
+                };
+                let slot = ((into + done) / run) as usize;
+                match &mut into_staging {
+                    Some(runs) => *runs.get_mut(slot)? = Some(position),
+                    None => *written.get_mut(slot)? = Some(u32::try_from(position / run).ok()?),
                 }
             }
         }
