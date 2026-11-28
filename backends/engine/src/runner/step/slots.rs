@@ -498,12 +498,12 @@ impl Slots {
                     unsafe { ops::external(0, shape.clone(), DType::U32, &ops::meta()) }?;
                 // SAFETY: as above.
                 tables.parents = unsafe { ops::external(0, shape, DType::I32, &ops::meta()) }?;
-                tables.distributions = match distributions {
+                tables.distributions = if distributions {
                     // SAFETY: as above.
-                    true => {
-                        Some(unsafe { ops::external(0, distributed, DType::F32, &ops::meta()) }?)
-                    }
-                    false => None,
+                    let table = unsafe { ops::external(0, distributed, DType::F32, &ops::meta()) }?;
+                    Some(table)
+                } else {
+                    None
                 };
                 None
             }
