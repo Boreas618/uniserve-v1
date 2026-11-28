@@ -24,6 +24,7 @@ MC_Lease ReleaseOnMessage NoUnmappedUse
 MC_Lease ReissueLive NoUnmappedUse
 MC_Contents ReadUnwritten NoUninitRead
 MC_Contents StaleContents NoUninitRead
+MC_Contents PartialFill NoUninitRead
 "
 
 witnesses="

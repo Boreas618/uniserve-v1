@@ -73,6 +73,9 @@ pub struct UseRecord {
     pub batch: u64,
     pub range: usize,
     pub write: bool,
+    /// Whether the use writes every byte of the range (a clear, a whole-page copy); a partial
+    /// write, such as a token's slots of a page, fills nothing.
+    pub fill: bool,
     /// Whether the use is a page move's copy.
     pub moved: bool,
     /// The lease the use holds, for a directly addressed range.
@@ -150,18 +153,22 @@ pub enum Rule {
     Unwritten,
     /// A placement of a range that is no page.
     Page,
+    /// A read that states it fills its range.
+    Access,
 }
 
 /// An operation of the interface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceInput {
-    /// A use of `range` on `stream`, for `batch` of `rank`, holding `lease`.
+    /// A use of `range` on `stream`, for `batch` of `rank`, holding `lease`; `fill` for a write
+    /// of every byte of the range.
     Issue {
         stream: usize,
         rank: Option<usize>,
         batch: u64,
         range: usize,
         write: bool,
+        fill: bool,
         moved: bool,
         lease: Option<usize>,
     },
@@ -354,12 +361,15 @@ impl DeviceModel {
         b: u64,
         x: usize,
         w: bool,
+        f: bool,
         l: Option<usize>,
     ) -> Option<Rule> {
         if s >= self.spec_streams() || x >= self.spec_ranges().len() {
             Some(Rule::Unknown)
         } else if self.spec_items()[s as int].len() >= usize::MAX - 1 || self.spec_uses().len() >= usize::MAX - 1 {
             Some(Rule::Capacity)
+        } else if f && !w {
+            Some(Rule::Access)
         } else if match r {
             None => b != 0,
             Some(rank) => rank >= self.spec_reported().len() || b == 0 || b <= self.spec_reported()[rank as int],
@@ -565,10 +575,11 @@ impl DeviceModel {
         b: u64,
         x: usize,
         w: bool,
+        f: bool,
         m: bool,
         l: Option<usize>,
     ) -> bool {
-        match pre.spec_issue_refusal(s, r, b, x, w, l) {
+        match pre.spec_issue_refusal(s, r, b, x, w, f, l) {
             Some(rule) => Self::spec_refused(pre, post, rule),
             None => {
                 let pos = pre.spec_items()[s as int].len() as usize;
@@ -578,6 +589,7 @@ impl DeviceModel {
                     batch: b,
                     range: x,
                     write: w,
+                    fill: f,
                     moved: m,
                     lease: l,
                     epoch: pre.spec_ranges()[x as int].epoch,
@@ -597,7 +609,7 @@ impl DeviceModel {
                 &&& post.spec_points() == pre.spec_points()
                 &&& post.spec_reported() == pre.spec_reported()
                 &&& post.spec_leases() == pre.spec_leases()
-                &&& post.spec_ranges() == if w {
+                &&& post.spec_ranges() == if w && f {
                     pre.spec_ranges().update(
                         x as int,
                         RangeRecord { written: Some(pre.spec_uses().len() as usize), ..range },
@@ -879,8 +891,8 @@ impl DeviceModel {
     /// `Next` of `Device.tla`, by input.
     pub open spec fn spec_device_next(pre: DeviceModel, post: DeviceModel, input: DeviceInput) -> bool {
         match input {
-            DeviceInput::Issue { stream, rank, batch, range, write, moved, lease } =>
-                Self::spec_issue(pre, post, stream, rank, batch, range, write, moved, lease),
+            DeviceInput::Issue { stream, rank, batch, range, write, fill, moved, lease } =>
+                Self::spec_issue(pre, post, stream, rank, batch, range, write, fill, moved, lease),
             DeviceInput::Record { stream } => Self::spec_record(pre, post, stream),
             DeviceInput::Wait { stream, point } => Self::spec_wait(pre, post, stream, point),
             DeviceInput::Pass { stream } => Self::spec_pass(pre, post, stream),
@@ -958,6 +970,7 @@ impl DeviceModel {
             0 <= u < self.spec_uses().len() && !self.spec_uses()[u].write && self.spec_use_passed(u) ==>
                 match self.spec_uses()[u].source {
                     Some(w) => w < self.spec_uses().len() && self.spec_uses()[w as int].write
+                        && self.spec_uses()[w as int].fill
                         && self.spec_uses()[w as int].range == self.spec_uses()[u].range
                         && self.spec_uses()[w as int].epoch == self.spec_uses()[u].epoch
                         && self.spec_use_passed(w as int),
@@ -1238,13 +1251,13 @@ spec fn sourced(uses: Seq<UseRecord>, ranges: Seq<RangeRecord>) -> bool {
         uses[u].source is None
     } else {
         match uses[u].source {
-            Some(w) => w < u && uses[w as int].write && uses[w as int].range == uses[u].range
-                && uses[w as int].epoch == uses[u].epoch,
+            Some(w) => w < u && uses[w as int].write && uses[w as int].fill
+                && uses[w as int].range == uses[u].range && uses[w as int].epoch == uses[u].epoch,
             None => false,
         }
     }
     &&& forall|x: int| #![trigger ranges[x]] 0 <= x < ranges.len() ==> match ranges[x].written {
-        Some(w) => w < uses.len() && uses[w as int].write && uses[w as int].range == x
+        Some(w) => w < uses.len() && uses[w as int].write && uses[w as int].fill && uses[w as int].range == x
             && uses[w as int].epoch == ranges[x].epoch,
         None => true,
     }
@@ -1421,7 +1434,8 @@ pub proof fn lemma_inv_implies_device(m: DeviceModel)
     reveal(stream_ordered);
     assert forall|u: int| #![trigger m.spec_uses()[u]]
         0 <= u < uses.len() && !uses[u].write && m.spec_use_passed(u) implies match uses[u].source {
-            Some(w) => w < uses.len() && uses[w as int].write && uses[w as int].range == uses[u].range
+            Some(w) => w < uses.len() && uses[w as int].write && uses[w as int].fill
+                && uses[w as int].range == uses[u].range
                 && uses[w as int].epoch == uses[u].epoch && m.spec_use_passed(w as int),
             None => false,
         } by {
@@ -1497,14 +1511,15 @@ proof fn lemma_issue(
     b: u64,
     x: usize,
     w: bool,
+    f: bool,
     m: bool,
     l: Option<usize>,
 )
     requires
         pre.inv(),
         post.outputs.wf(),
-        pre.spec_issue_refusal(s, r, b, x, w, l) is None,
-        DeviceModel::spec_issue(pre, post, s, r, b, x, w, m, l),
+        pre.spec_issue_refusal(s, r, b, x, w, f, l) is None,
+        DeviceModel::spec_issue(pre, post, s, r, b, x, w, f, m, l),
     ensures
         post.inv(),
 {
@@ -1517,7 +1532,7 @@ proof fn lemma_issue(
     reveal(bounded);
     let use_ = uses2[u];
     assert(use_.stream == s && use_.pos == len && use_.range == x && use_.lease == l);
-    assert(use_.write == w && use_.epoch == ranges[x as int].epoch);
+    assert(use_.write == w && use_.fill == f && use_.epoch == ranges[x as int].epoch);
     // A write changes only its range's last write.
     let ranges2 = post.spec_ranges();
     assert(ranges2.len() == ranges.len());
@@ -1525,8 +1540,8 @@ proof fn lemma_issue(
         &&& ranges2[y].direct == ranges[y].direct
         &&& ranges2[y].mapping == ranges[y].mapping
         &&& ranges2[y].epoch == ranges[y].epoch
-        &&& (y != x as int || !w ==> ranges2[y].written == ranges[y].written)
-        &&& (y == x as int && w ==> ranges2[y].written == Some(u as usize))
+        &&& (y != x as int || !(w && f) ==> ranges2[y].written == ranges[y].written)
+        &&& (y == x as int && w && f ==> ranges2[y].written == Some(u as usize))
     } by {};
 
     lemma_horizon_append(items, uses, points, items2, points, s as int, Item::Use(u as usize));
@@ -1587,7 +1602,8 @@ proof fn lemma_issue(
             uses2[v].source is None
         } else {
             match uses2[v].source {
-                Some(k) => k < v && uses2[k as int].write && uses2[k as int].range == uses2[v].range
+                Some(k) => k < v && uses2[k as int].write && uses2[k as int].fill
+                    && uses2[k as int].range == uses2[v].range
                     && uses2[k as int].epoch == uses2[v].epoch,
                 None => false,
             }
@@ -1604,7 +1620,8 @@ proof fn lemma_issue(
             }
         };
         assert forall|y: int| #![trigger ranges2[y]] 0 <= y < ranges2.len() implies match ranges2[y].written {
-            Some(k) => k < uses2.len() && uses2[k as int].write && uses2[k as int].range == y
+            Some(k) => k < uses2.len() && uses2[k as int].write && uses2[k as int].fill
+                && uses2[k as int].range == y
                 && uses2[k as int].epoch == ranges2[y].epoch,
             None => true,
         } by {
@@ -2347,7 +2364,8 @@ proof fn lemma_remap(pre: DeviceModel, post: DeviceModel, x: usize, range: Range
     };
     assert(sourced(uses, ranges2)) by {
         assert forall|y: int| #![trigger ranges2[y]] 0 <= y < ranges2.len() implies match ranges2[y].written {
-            Some(w) => w < uses.len() && uses[w as int].write && uses[w as int].range == y
+            Some(w) => w < uses.len() && uses[w as int].write && uses[w as int].fill
+                && uses[w as int].range == y
                 && uses[w as int].epoch == ranges2[y].epoch,
             None => true,
         } by {};
@@ -2553,6 +2571,7 @@ impl DeviceModel {
         b: u64,
         x: usize,
         w: bool,
+        f: bool,
         m: bool,
         l: Option<usize>,
     )
@@ -2560,7 +2579,7 @@ impl DeviceModel {
             old(self).inv(),
         ensures
             final(self).inv(),
-            Self::spec_issue(*old(self), *final(self), s, r, b, x, w, m, l),
+            Self::spec_issue(*old(self), *final(self), s, r, b, x, w, f, m, l),
     {
         proof {
             lemma_bounds(*self);
@@ -2570,6 +2589,9 @@ impl DeviceModel {
         }
         if self.items[s].len() >= usize::MAX - 1 || self.uses.len() >= usize::MAX - 1 {
             return self.refuse(Rule::Capacity);
+        }
+        if f && !w {
+            return self.refuse(Rule::Access);
         }
         let batched = match r {
             None => b == 0,
@@ -2625,9 +2647,21 @@ impl DeviceModel {
         let number = self.uses.len();
         let epoch = self.ranges[x].epoch;
         let source = if w { None } else { last };
-        let use_ = UseRecord { stream: s, rank: r, batch: b, range: x, write: w, moved: m, lease: l, epoch, pos, source };
+        let use_ = UseRecord {
+            stream: s,
+            rank: r,
+            batch: b,
+            range: x,
+            write: w,
+            fill: f,
+            moved: m,
+            lease: l,
+            epoch,
+            pos,
+            source,
+        };
         self.uses.push(use_);
-        if w {
+        if w && f {
             let mut range = self.ranges[x];
             range.written = Some(number);
             self.ranges.set(x, range);
@@ -2636,9 +2670,9 @@ impl DeviceModel {
         row.push(Item::Use(number));
         self.items.set(s, row);
         proof {
-            assert(pre.spec_issue_refusal(s, r, b, x, w, l) is None);
+            assert(pre.spec_issue_refusal(s, r, b, x, w, f, l) is None);
             assert(self.spec_uses() == pre.spec_uses().push(use_));
-            if w {
+            if w && f {
                 assert(self.spec_ranges() =~= pre.spec_ranges().update(
                     x as int,
                     RangeRecord { written: Some(pre.spec_uses().len() as usize), ..pre.spec_ranges()[x as int] },
@@ -2648,7 +2682,7 @@ impl DeviceModel {
                 s as int,
                 pre.spec_items()[s as int].push(Item::Use(number)),
             ));
-            lemma_issue(pre, *self, s, r, b, x, w, m, l);
+            lemma_issue(pre, *self, s, r, b, x, w, f, m, l);
         }
     }
 
@@ -3207,8 +3241,8 @@ impl Machine for DeviceModel {
 
     fn take(&mut self, input: DeviceInput) {
         match input {
-            DeviceInput::Issue { stream, rank, batch, range, write, moved, lease } =>
-                self.issue(stream, rank, batch, range, write, moved, lease),
+            DeviceInput::Issue { stream, rank, batch, range, write, fill, moved, lease } =>
+                self.issue(stream, rank, batch, range, write, fill, moved, lease),
             DeviceInput::Record { stream } => self.record(stream),
             DeviceInput::Wait { stream, point } => self.wait(stream, point),
             DeviceInput::Pass { stream } => self.pass(stream),

@@ -82,7 +82,8 @@ impl Cuda {
         platform::trace::issue(
             self.stream.raw(),
             platform::trace::Range::Address(self.region.ptr().address()),
-            true,
+            // A forward writes some of its region's bytes, which fills it for no reader.
+            (true, false),
             false,
             self.lease.id(),
         );

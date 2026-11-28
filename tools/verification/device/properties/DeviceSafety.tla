@@ -10,8 +10,9 @@
 (*   passed by the device (a reported end is a device end).                *)
 (* - NoRace: of two uses on two streams that touch one range, one writing, *)
 (*   the later one passes only after the earlier one.                      *)
-(* - NoUninitRead: a read the device passed read bytes a write of the same *)
-(*   mapping or placement had written before it (its source, passed).     *)
+(* - NoUninitRead: a read the device passed read bytes a write that fills *)
+(*   the range, of the same mapping or placement, wrote before it (its    *)
+(*   source, passed).                                                      *)
 (*                                                                         *)
 (* The rules as state properties (stronger; the machine keeps them):       *)
 (* - Truth: the host knows ended only what the device passed.              *)
@@ -56,7 +57,7 @@ NoUninitRead ==
         (~uses[u].write /\ UsePassed(u))
             => LET w == uses[u].source
                IN /\ w \in UseIds
-                  /\ uses[w].write
+                  /\ uses[w].write /\ uses[w].fill
                   /\ uses[w].range = uses[u].range
                   /\ uses[w].epoch = uses[u].epoch
                   /\ UsePassed(w)

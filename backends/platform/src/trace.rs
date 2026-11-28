@@ -14,7 +14,7 @@
 //!
 //! | Record | Fields | What happened |
 //! | --- | --- | --- |
-//! | `issue` | `s`, `rank`, `batch`, `range`, `w`, `move`, `lease` | a use of `range` was enqueued on stream `s`, for batch `batch` of rank `rank` (`-` and 0 for work no batch numbers), writing when `w=1`, a page move's copy when `move=1`, holding lease `lease` (`-` for none) |
+//! | `issue` | `s`, `rank`, `batch`, `range`, `w`, `fill`, `move`, `lease` | a use of `range` was enqueued on stream `s`, for batch `batch` of rank `rank` (`-` and 0 for work no batch numbers), writing when `w=1` (every byte of the range when `fill=1`), a page move's copy when `move=1`, holding lease `lease` (`-` for none) |
 //! | `record` | `s`, `p` | point `p`, a fresh number, was recorded on `s` behind everything issued on it |
 //! | `wait` | `s`, `p` | `s` waits point `p` |
 //! | `observe` | `p` | the host saw the device pass `p` (a query or a synchronize that succeeded) |
@@ -321,9 +321,10 @@ impl Drop for BatchScope {
     }
 }
 
-/// States a use of `range` enqueued on `stream`, writing when `write`, a page move's copy when
-/// `moved`, holding `lease` (0 for none), for the thread's batch.
-pub fn issue(stream: usize, range: Range, write: bool, moved: bool, lease: u64) {
+/// States a use of `range` enqueued on `stream`, writing when `write` (every byte of the range
+/// when `fill`), a page move's copy when `moved`, holding `lease` (0 for none), for the thread's
+/// batch.
+pub fn issue(stream: usize, range: Range, (write, fill): (bool, bool), moved: bool, lease: u64) {
     if !enabled() {
         return;
     }
@@ -338,8 +339,9 @@ pub fn issue(stream: usize, range: Range, write: bool, moved: bool, lease: u64) 
         }
         let _ = write!(
             line,
-            " range={range} w={} move={}",
+            " range={range} w={} fill={} move={}",
             u8::from(write),
+            u8::from(fill),
             u8::from(moved)
         );
         if lease == 0 {

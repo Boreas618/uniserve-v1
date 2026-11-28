@@ -15,7 +15,7 @@ CONSTANT Steps   \* the inputs, in order, each a record of the fields below
 VARIABLE i       \* the next step
 
 Act(st) ==
-    CASE st.a = "issue"   -> Issue(st.s, st.r, st.b, st.x, st.w, st.m, st.l)
+    CASE st.a = "issue"   -> Issue(st.s, st.r, st.b, st.x, st.w, st.f, st.m, st.l)
       [] st.a = "record"  -> Record(st.s)
       [] st.a = "wait"    -> Wait(st.s, st.p)
       [] st.a = "pass"    -> Pass(st.s)

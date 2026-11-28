@@ -828,8 +828,8 @@ impl KvCacheMemory {
         // The memory trace states each move as a read of its source and a write of its target
         // on the batch's stream.
         for (from, to) in moves {
-            platform::trace::issue(stream.raw(), traced(from), false, true, 0);
-            platform::trace::issue(stream.raw(), traced(to), true, true, 0);
+            platform::trace::issue(stream.raw(), traced(from), (false, false), true, 0);
+            platform::trace::issue(stream.raw(), traced(to), (true, true), true, 0);
         }
         let mut batch = CopyBatch::new(SourceOrder::Stream);
         for (from, to) in moves {
@@ -924,8 +924,8 @@ impl KvCacheMemory {
         };
 
         for (source, target) in &pairs {
-            platform::trace::issue(stream.raw(), traced(source), false, false, 0);
-            platform::trace::issue(stream.raw(), traced(target), true, false, 0);
+            platform::trace::issue(stream.raw(), traced(source), (false, false), false, 0);
+            platform::trace::issue(stream.raw(), traced(target), (true, true), false, 0);
         }
         let mut batch = CopyBatch::new(SourceOrder::Stream);
         for (source, target) in pairs {
@@ -1055,8 +1055,8 @@ impl KvCacheMemory {
             }
             for (from, to) in copies {
                 if (from.arena == arena && to.arena == arena) == inside {
-                    platform::trace::issue(on.raw(), traced(from), false, false, 0);
-                    platform::trace::issue(on.raw(), traced(to), true, false, 0);
+                    platform::trace::issue(on.raw(), traced(from), (false, false), false, 0);
+                    platform::trace::issue(on.raw(), traced(to), (true, true), false, 0);
                 }
             }
             let copied = Event::new(EventFlags::default());

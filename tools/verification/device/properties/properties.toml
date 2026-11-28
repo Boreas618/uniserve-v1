@@ -43,6 +43,6 @@ kind = "safety"
 statement = """A read the device passed has as its source a write of the same range under the same \
 mapping or placement, which the device passed before it."""
 formulas = ["NoUninitRead"]
-violated_by = ["ReadUnwritten", "StaleContents"]
+violated_by = ["ReadUnwritten", "StaleContents", "PartialFill"]
 status = "verified_in_place_checked"
 configurations = ["MC_Contents", "MC_Order", "MC_Lease"]
