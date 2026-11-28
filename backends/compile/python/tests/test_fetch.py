@@ -214,3 +214,85 @@ def test_a_compile_job_only_reads_the_cache_and_records_what_it_misses(
     fetch.stage(source, cache, staged, ["data/file.h"])
     (staged / "data" / "file.h").write_bytes(b"changed by the build\n")
     assert cached.read_bytes() == b"pinned\n"
+
+
+class _Flaky:
+    """A repository whose connections break partway through a file's body.
+
+    Each request for a file is answered with the whole file's length, and the
+    first ``breaks`` of them end the connection after ``cut`` bytes of the body;
+    a request with a ``Range`` is answered with that range (206).
+    """
+
+    def __init__(self, files: dict[str, bytes], breaks: int, cut: int):
+        import http.server
+        import threading
+
+        self.requests: list[str | None] = []
+        flaky = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                body = files[self.path.lstrip("/")]
+                wanted = self.headers.get("Range")
+                flaky.requests.append(wanted)
+                start = int(wanted[len("bytes=") : -1]) if wanted else 0
+                rest = body[start:]
+                self.send_response(206 if wanted else 200)
+                self.send_header("Content-Length", str(len(rest)))
+                self.end_headers()
+                if breaks > len(flaky.requests) - 1:
+                    self.wfile.write(rest[:cut])
+                    self.wfile.flush()
+                    self.close_connection = True
+                    self.connection.shutdown(2)
+                    return
+                self.wfile.write(rest)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, daemon=True
+        )
+        self.thread.start()
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}/"
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def test_a_file_whose_connection_breaks_is_resumed_until_it_verifies(
+    tmp_path, monkeypatch
+):
+    """A transient network error never fails a pin's provisioning.
+
+    A connection that breaks while a file's body streams, as a truncated
+    download does (``IncompleteRead``), is asked again for the rest of the
+    file, after a pause, until the file is whole and verifies against the
+    manifest's digest.
+    """
+    import time
+
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+    body = bytes(range(256)) * 4096
+    repository = _Flaky({"lib/kernel.so": body}, breaks=2, cut=100_000)
+    try:
+        pin = fetch.Pin(
+            name="flaky", sha256="0" * 64, origin=fetch.Files(repository.base)
+        )
+        digest = hashlib.sha256(body).hexdigest()
+        pin.origin.fetch(pin, tmp_path, {"lib/kernel.so": digest}, 1)
+    finally:
+        repository.close()
+
+    assert (pin.directory(tmp_path) / "lib/kernel.so").read_bytes() == body
+    # Each break is followed by one request for the rest of the file.
+    first, *resumed = repository.requests
+    assert first is None
+    assert len(resumed) == 2
+    assert all(wanted.startswith("bytes=") for wanted in resumed)
