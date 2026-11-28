@@ -2,7 +2,7 @@
 (* Two streams of one rank and one direct range: leases, unmaps and remapping with work in flight. *)
 EXTENDS DeviceWitness, TLC
 
-CONSTANTS s1, s2, r1, none, d1
+CONSTANTS s1, s2, r1, none, nounit, d1
 
 MCStreams == {s1, s2}
 MCRanks == {r1}

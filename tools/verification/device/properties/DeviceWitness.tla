@@ -36,6 +36,10 @@ NoPlacedRead ==
     ~\E u \in UseIds :
         /\ ~uses[u].write /\ uses[u].range \notin Direct /\ uses[u].epoch > 0 /\ UsePassed(u)
 
+\* A unit given back and grown again while a step read the tables, every entry cleared first.
+NoRegrownRead ==
+    ~(\E u \in Units : grown[u] > 0 /\ \E a \in UseIds : uses[a].entries # {} /\ UsePassed(a))
+
 \* A stream lost with work it never passed.
 NoLostWork == \A s \in lost : passed[s] = Len(items[s])
 

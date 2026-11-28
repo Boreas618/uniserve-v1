@@ -41,6 +41,11 @@
 (*   its source, which the order rule and the stream's order put before   *)
 (*   it. A partial write (a token's slots of a page) fills nothing.        *)
 (*                                                                         *)
+(* - tables: a step reads device-table entries when it runs and touches the *)
+(*   units they name; a table names only held units; a unit is given back *)
+(*   only once no entry names it and every step issued while one did      *)
+(*   ended; a unit is grown (mapped again) only while no entry names it.  *)
+(*                                                                         *)
 (* Index-addressed ranges (KV and state pages, reached through device      *)
 (* tables) carry no lease: the buffer pool's stamps protect them, which    *)
 (* the order rule states. Direct ranges (runner regions, weights, spare    *)
@@ -63,9 +68,15 @@ CONSTANTS
     MaxItems,   \* bound on each stream's items
     MaxLeases,  \* bound on leases granted
     MaxEpoch,   \* bound on the mappings of a direct range
+    Units,      \* the arena's units, which the buffer pool gives back and grows
+    Entries,    \* entries of the device tables, each naming a unit or none
+    NoUnit,     \* what an entry that names no unit holds
+    TableStream,\* the stream table writes and the steps that read them run on
+    MaxGrow,    \* bound on the mappings of a unit
     Hazards     \* active hazard names ({} for the design)
 
-ASSUME Direct \subseteq Ranges /\ NoRank \notin Ranks
+ASSUME Direct \subseteq Ranges /\ NoRank \notin Ranks /\ NoUnit \notin Units
+       /\ TableStream \in Streams
 
 VARIABLES
     items,      \* items[s]: the items issued on s, in order
@@ -79,18 +90,28 @@ VARIABLES
     leases,     \* every lease granted, by number
     mapping,    \* mapping[x]: "free", "owned" or "retiring" (owner gave it up, leases out)
     epoch,      \* epoch[x]: the number of the range's current or last mapping or placement
-    written     \* written[x]: the last write of x since its mapping or placement (0 for none)
+    written,    \* written[x]: the last write of x since its mapping or placement (0 for none)
+    held,       \* held[u]: whether unit u is mapped for the pool
+    grown,      \* grown[u]: the number of unit u's current or last mapping
+    tbl,        \* tbl[e]: the unit and its mapping the host last wrote into entry e
+    dtbl,       \* dtbl[e]: what entry e holds on the device, as the device passed table writes
+    twrites,    \* every table write issued, by number: entry, unit, mapping
+    stamp,      \* stamp[u]: the last use issued while an entry named u (0 for none)
+    fault       \* whether the device passed a step over an entry naming an unheld unit
 
 vars == <<items, passed, lost, uses, points, horizon, observed, reported, leases, mapping, epoch,
-          written>>
+          written, held, grown, tbl, dtbl, twrites, stamp, fault>>
+tables == <<held, grown, tbl, dtbl, twrites, stamp, fault>>
 
 Pages == Ranges \ Direct
 Max(a, b) == IF a >= b THEN a ELSE b
 
-Item == [kind : {"use", "record", "wait"}, id : Nat]
+Item == [kind : {"use", "record", "wait", "table"}, id : Nat]
 Use == [stream : Streams, rank : Ranks \cup {NoRank}, batch : Nat, range : Ranges,
         write : BOOLEAN, fill : BOOLEAN, moved : BOOLEAN, lease : Nat, epoch : Nat, pos : Nat,
-        source : Nat]
+        source : Nat, entries : SUBSET Entries]
+Slot == [unit : Units \cup {NoUnit}, grown : Nat]
+TableWrite == [entry : Entries, unit : Units \cup {NoUnit}, grown : Nat]
 Point == [stream : Streams, pos : Nat, cover : [Streams -> Nat]]
 Lease == [range : Direct, epoch : Nat, live : BOOLEAN]
 
@@ -130,6 +151,13 @@ Init ==
     /\ mapping = [x \in Ranges |-> IF x \in Direct THEN "free" ELSE "owned"]
     /\ epoch = [x \in Ranges |-> 0]
     /\ written = [x \in Ranges |-> 0]
+    /\ held = [u \in Units |-> TRUE]
+    /\ grown = [u \in Units |-> 0]
+    /\ tbl = [e \in Entries |-> [unit |-> NoUnit, grown |-> 0]]
+    /\ dtbl = [e \in Entries |-> [unit |-> NoUnit, grown |-> 0]]
+    /\ twrites = <<>>
+    /\ stamp = [u \in Units |-> 0]
+    /\ fault = FALSE
 
 (***************************************************************************)
 (* Issue: the backend enqueues a use of range x on stream s, for batch b   *)
@@ -137,8 +165,10 @@ Init ==
 (* lease l for a direct range. `moved` marks a page move's copy; `f`      *)
 (* marks a write that fills the range (every byte of it).                  *)
 (***************************************************************************)
-Issue(s, r, b, x, w, f, m, l) ==
+Issue(s, r, b, x, w, f, m, l, E) ==
     /\ Len(uses) < MaxUses
+    \* A step that reads device-table entries runs on the stream the tables are written on.
+    /\ E # {} => s = TableStream
     /\ Len(items[s]) < MaxItems
     /\ f => w
     /\ \/ r = NoRank /\ b = 0
@@ -156,12 +186,13 @@ Issue(s, r, b, x, w, f, m, l) ==
              (uses[a].stream # s /\ uses[a].range = x /\ (uses[a].write \/ w)) => Known(s, a)
     /\ uses' = Append(uses, [stream |-> s, rank |-> r, batch |-> b, range |-> x, write |-> w,
                              fill |-> f, moved |-> m, lease |-> l, epoch |-> epoch[x], pos |-> Len(items[s]),
-                             source |-> IF w THEN 0 ELSE written[x]])
+                             source |-> IF w THEN 0 ELSE written[x], entries |-> E])
     /\ items' = [items EXCEPT ![s] = Append(@, [kind |-> "use", id |-> Len(uses) + 1])]
     \* PartialFill takes a partial write for one that fills the range.
     /\ written' = IF w /\ (f \/ "PartialFill" \in Hazards)
                      THEN [written EXCEPT ![x] = Len(uses) + 1] ELSE written
     /\ UNCHANGED <<passed, lost, points, horizon, observed, reported, leases, mapping, epoch>>
+    /\ UNCHANGED tables
 
 (* Record: a fresh point on stream s, after everything issued on it. *)
 Record(s) ==
@@ -172,6 +203,7 @@ Record(s) ==
                                               IF t = s THEN Len(items[s]) ELSE horizon[s][t]]])
     /\ items' = [items EXCEPT ![s] = Append(@, [kind |-> "record", id |-> Len(points) + 1])]
     /\ UNCHANGED <<passed, lost, uses, horizon, observed, reported, leases, mapping, epoch, written>>
+    /\ UNCHANGED tables
 
 (* Wait: stream s waits point p of another stream. *)
 Wait(s, p) ==
@@ -181,6 +213,7 @@ Wait(s, p) ==
     /\ horizon' = [horizon EXCEPT ![s] = [t \in Streams |-> Max(@[t], points[p].cover[t])]]
     /\ items' = [items EXCEPT ![s] = Append(@, [kind |-> "wait", id |-> p])]
     /\ UNCHANGED <<passed, lost, uses, points, observed, reported, leases, mapping, epoch, written>>
+    /\ UNCHANGED tables
 
 (* Pass: the device passes the next item of stream s. *)
 Pass(s) ==
@@ -189,13 +222,26 @@ Pass(s) ==
     /\ LET item == items[s][passed[s] + 1]
        IN item.kind = "wait" => PointPassed(item.id)
     /\ passed' = [passed EXCEPT ![s] = @ + 1]
+    /\ LET item == items[s][passed[s] + 1]
+       IN /\ dtbl' = IF item.kind = "table"
+                       THEN [dtbl EXCEPT ![twrites[item.id].entry] =
+                                [unit |-> twrites[item.id].unit, grown |-> twrites[item.id].grown]]
+                       ELSE dtbl
+          \* A step touches the unit each entry it reads names when it runs.
+          /\ fault' = \/ fault
+                      \/ /\ item.kind = "use"
+                         /\ \E e \in uses[item.id].entries :
+                               /\ dtbl[e].unit # NoUnit
+                               /\ ~held[dtbl[e].unit] \/ grown[dtbl[e].unit] # dtbl[e].grown
     /\ UNCHANGED <<items, lost, uses, points, horizon, observed, reported, leases, mapping, epoch, written>>
+    /\ UNCHANGED <<held, grown, tbl, twrites, stamp>>
 
 (* Lose: the device of stream s met a sticky error; s passes nothing more. *)
 Lose(s) ==
     /\ s \notin lost
     /\ lost' = lost \cup {s}
     /\ UNCHANGED <<items, passed, uses, points, horizon, observed, reported, leases, mapping, epoch, written>>
+    /\ UNCHANGED tables
 
 (* Observe: the host sees the device passed point p (a query or a synchronize). *)
 Observe(p) ==
@@ -203,6 +249,7 @@ Observe(p) ==
     /\ PointPassed(p)
     /\ observed' = [t \in Streams |-> Max(observed[t], points[p].cover[t])]
     /\ UNCHANGED <<items, passed, lost, uses, points, horizon, reported, leases, mapping, epoch, written>>
+    /\ UNCHANGED tables
 
 (***************************************************************************)
 (* Report: rank r states every batch up to n ended. The completion rule:   *)
@@ -221,6 +268,7 @@ Report(r, n) ==
                    \/ "FailedNotLost" \in Hazards /\ uses[u].stream \in lost
     /\ reported' = [reported EXCEPT ![r] = n]
     /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, leases, mapping, epoch, written>>
+    /\ UNCHANGED tables
 
 (* Grant: the owner of direct range x lends a lease of its current mapping. *)
 Grant(x) ==
@@ -229,6 +277,7 @@ Grant(x) ==
     /\ Len(leases) < MaxLeases
     /\ leases' = Append(leases, [range |-> x, epoch |-> epoch[x], live |-> TRUE])
     /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, mapping, epoch, written>>
+    /\ UNCHANGED tables
 
 (* Return: lease l comes back once every use that held it ended. EarlyReturn takes a drop for that. *)
 Return(l) ==
@@ -237,6 +286,7 @@ Return(l) ==
     /\ "EarlyReturn" \in Hazards \/ \A u \in UseIds : uses[u].lease = l => Ended(u)
     /\ leases' = [leases EXCEPT ![l].live = FALSE]
     /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, mapping, epoch, written>>
+    /\ UNCHANGED tables
 
 (* Map: the owner maps direct range x again. ReissueLive gives out a retiring range's address. *)
 Map(x) ==
@@ -247,6 +297,7 @@ Map(x) ==
     /\ epoch' = [epoch EXCEPT ![x] = @ + 1]
     /\ written' = [written EXCEPT ![x] = 0]
     /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, leases>>
+    /\ UNCHANGED tables
 
 (***************************************************************************)
 (* Place: page x is given to a new holder (the buffer pool places a block *)
@@ -260,6 +311,7 @@ Place(x) ==
     /\ epoch' = [epoch EXCEPT ![x] = @ + 1]
     /\ written' = IF "StaleContents" \in Hazards THEN written ELSE [written EXCEPT ![x] = 0]
     /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, leases, mapping>>
+    /\ UNCHANGED tables
 
 (* Release: the owner gives direct range x up; it is unmapped once unleased. *)
 Release(x) ==
@@ -267,6 +319,7 @@ Release(x) ==
     /\ mapping[x] = "owned"
     /\ mapping' = [mapping EXCEPT ![x] = "retiring"]
     /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, leases, epoch, written>>
+    /\ UNCHANGED tables
 
 (* Unmap: a retiring range with no live lease is unmapped. ReleaseOnMessage unmaps regardless. *)
 Unmap(x) ==
@@ -275,17 +328,66 @@ Unmap(x) ==
     /\ "ReleaseOnMessage" \in Hazards \/ \A l \in LeaseIds : leases[l].range = x => ~leases[l].live
     /\ mapping' = [mapping EXCEPT ![x] = "free"]
     /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, leases, epoch, written>>
+    /\ UNCHANGED tables
+
+(***************************************************************************)
+(* SetEntry: the host writes entry e of a device table to name unit u (or *)
+(* none), a write the device performs in order on the table stream. An    *)
+(* entry names only a held unit. Replacing what e named stamps that unit  *)
+(* with the last use issued: every step issued so far may read the old    *)
+(* entry.                                                                  *)
+(***************************************************************************)
+SetEntry(e, u) ==
+    /\ Len(items[TableStream]) < MaxItems
+    /\ u # NoUnit => held[u]
+    /\ twrites' = Append(twrites, [entry |-> e, unit |-> u, grown |-> IF u = NoUnit THEN 0 ELSE grown[u]])
+    /\ items' = [items EXCEPT ![TableStream] = Append(@, [kind |-> "table", id |-> Len(twrites) + 1])]
+    /\ tbl' = [tbl EXCEPT ![e] = [unit |-> u, grown |-> IF u = NoUnit THEN 0 ELSE grown[u]]]
+    /\ stamp' = IF tbl[e].unit # NoUnit /\ tbl[e].unit # u
+                    THEN [stamp EXCEPT ![tbl[e].unit] = Len(uses)] ELSE stamp
+    /\ UNCHANGED <<passed, lost, uses, points, horizon, observed, reported, leases, mapping, epoch,
+                   written, held, grown, dtbl, fault>>
+
+(***************************************************************************)
+(* GiveBack: the pool gives unit u back to the device (an arena give-back  *)
+(* unmaps it). Only once no entry names it (GiveBackUncleared leaves this *)
+(* out) and every step issued while one did ended, as the pool's stamps   *)
+(* state (UnmapEarly leaves this out).                                     *)
+(***************************************************************************)
+GiveBack(u) ==
+    /\ held[u]
+    /\ "GiveBackUncleared" \in Hazards \/ \A e \in Entries : tbl[e].unit # u
+    /\ "UnmapEarly" \in Hazards \/ \A a \in UseIds : (a <= stamp[u] /\ uses[a].entries # {}) => Ended(a)
+    /\ held' = [held EXCEPT ![u] = FALSE]
+    /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, leases, mapping,
+                   epoch, written, grown, tbl, dtbl, twrites, stamp, fault>>
+
+(***************************************************************************)
+(* Grow: the pool maps unit u again (an arena grow re-creates its segment) *)
+(* for a new holder. Only while no entry names it, on the host or on the   *)
+(* device (GrowReissue leaves this out).                                   *)
+(***************************************************************************)
+Grow(u) ==
+    /\ ~held[u]
+    /\ grown[u] < MaxGrow
+    /\ "GrowReissue" \in Hazards \/ \A e \in Entries : tbl[e].unit # u /\ dtbl[e].unit # u
+    /\ held' = [held EXCEPT ![u] = TRUE]
+    /\ grown' = [grown EXCEPT ![u] = @ + 1]
+    /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, leases, mapping,
+                   epoch, written, tbl, dtbl, twrites, stamp, fault>>
 
 Next ==
     \/ \E s \in Streams, r \in Ranks \cup {NoRank}, b \in 0..MaxBatch, x \in Ranges,
-          w \in BOOLEAN, f \in BOOLEAN, m \in BOOLEAN, l \in 0..MaxLeases :
-          Issue(s, r, b, x, w, f, m, l)
+          w \in BOOLEAN, f \in BOOLEAN, m \in BOOLEAN, l \in 0..MaxLeases, E \in SUBSET Entries :
+          Issue(s, r, b, x, w, f, m, l, E)
     \/ \E s \in Streams : Record(s) \/ Pass(s) \/ Lose(s)
     \/ \E s \in Streams, p \in PointIds : Wait(s, p)
     \/ \E p \in PointIds : Observe(p)
     \/ \E r \in Ranks, n \in 1..MaxBatch : Report(r, n)
     \/ \E x \in Ranges : Grant(x) \/ Map(x) \/ Release(x) \/ Unmap(x) \/ Place(x)
     \/ \E l \in LeaseIds : Return(l)
+    \/ \E e \in Entries, u \in Units \cup {NoUnit} : SetEntry(e, u)
+    \/ \E u \in Units : GiveBack(u) \/ Grow(u)
 
 Spec == Init /\ [][Next]_vars
 

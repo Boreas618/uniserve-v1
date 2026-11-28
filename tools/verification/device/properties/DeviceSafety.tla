@@ -14,6 +14,10 @@
 (*   the range, of the same mapping or placement, wrote before it (its    *)
 (*   source, passed).                                                      *)
 (*                                                                         *)
+(* - NoStaleEntry: the device never passed a step over a device-table    *)
+(*   entry that named a unit given back, or mapped again since the entry   *)
+(*   was written.                                                          *)
+(*                                                                         *)
 (* The rules as state properties (stronger; the machine keeps them):       *)
 (* - Truth: the host knows ended only what the device passed.              *)
 (* - CompletionRule: every use of a reported batch was observed.           *)
@@ -36,6 +40,13 @@ TypeOK ==
     /\ mapping \in [Ranges -> {"free", "owned", "retiring"}]
     /\ epoch \in [Ranges -> 0..MaxEpoch]
     /\ written \in [Ranges -> Nat]
+    /\ held \in [Units -> BOOLEAN]
+    /\ grown \in [Units -> 0..MaxGrow]
+    /\ tbl \in [Entries -> Slot]
+    /\ dtbl \in [Entries -> Slot]
+    /\ twrites \in Seq(TableWrite)
+    /\ stamp \in [Units -> Nat]
+    /\ fault \in BOOLEAN
     /\ \A s \in Streams : passed[s] <= Len(items[s])
 
 NoUnmappedUse ==
@@ -62,6 +73,8 @@ NoUninitRead ==
                   /\ uses[w].epoch = uses[u].epoch
                   /\ UsePassed(w)
 
+NoStaleEntry == ~fault
+
 Truth == \A t \in Streams : observed[t] <= passed[t]
 
 CompletionRule ==
@@ -79,7 +92,7 @@ LeaseRule ==
           leases[l].live => /\ mapping[leases[l].range] # "free"
                             /\ epoch[leases[l].range] = leases[l].epoch
 
-Device == NoUnmappedUse /\ ReportCovers /\ NoRace /\ NoUninitRead
+Device == NoUnmappedUse /\ ReportCovers /\ NoRace /\ NoUninitRead /\ NoStaleEntry
 Rules == Truth /\ CompletionRule /\ LeaseRule
 
 =============================================================================

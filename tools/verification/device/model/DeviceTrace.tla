@@ -15,7 +15,7 @@ CONSTANT Steps   \* the inputs, in order, each a record of the fields below
 VARIABLE i       \* the next step
 
 Act(st) ==
-    CASE st.a = "issue"   -> Issue(st.s, st.r, st.b, st.x, st.w, st.f, st.m, st.l)
+    CASE st.a = "issue"   -> Issue(st.s, st.r, st.b, st.x, st.w, st.f, st.m, st.l, st.E)
       [] st.a = "record"  -> Record(st.s)
       [] st.a = "wait"    -> Wait(st.s, st.p)
       [] st.a = "pass"    -> Pass(st.s)
@@ -28,6 +28,9 @@ Act(st) ==
       [] st.a = "release" -> Release(st.x)
       [] st.a = "unmap"   -> Unmap(st.x)
       [] st.a = "place"   -> Place(st.x)
+      [] st.a = "entry"   -> SetEntry(st.e, st.u)
+      [] st.a = "giveback" -> GiveBack(st.u)
+      [] st.a = "grow"    -> Grow(st.u)
 
 TraceInit == Init /\ i = 1
 
