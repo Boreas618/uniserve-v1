@@ -391,19 +391,22 @@ impl Arena {
             .map_or(0, |device| device.storage.address() + offset)
     }
 
-    /// The device address of the `bytes` from byte `offset` of the arena, checked to lie in it.
+    /// The device address of the `bytes` from byte `offset` of the arena, checked to lie in
+    /// memory the arena maps: the region's held extent or the step pages after the region
+    /// ([`addressable`]), never a unit of a segment the arena gave back.
     ///
     /// # Errors
     ///
-    /// A range past the arena's view, or an arena of no device.
+    /// A range that reaches a given-back unit or past the arena's view, or an arena of no
+    /// device.
     pub(crate) fn range(&self, offset: u64, bytes: u64) -> Result<u64> {
         let device = self.device()?;
-        if offset
-            .checked_add(bytes)
-            .is_none_or(|end| end > self.bytes())
-        {
+        let held = self.held_bytes();
+        if !addressable((held, self.region_bytes(), self.bytes()), offset, bytes) {
             return Err(Error::Invalid(format!(
-                "{bytes} bytes from byte {offset} lie past the arena's {}",
+                "{bytes} bytes from byte {offset} lie outside what the arena maps: its region's \
+                 held extent of {held} bytes and its step pages from byte {} to {}",
+                self.region_bytes(),
                 self.bytes()
             )));
         }
@@ -1076,4 +1079,38 @@ fn split(
         spares,
     };
     Ok((storage, Some(segments), runs, created))
+}
+
+/// Whether the `bytes` from byte `offset` lie whole in memory an arena maps, the arena stated as
+/// `(held, region, end)`: its region's held extent `[0, held)` or its step pages
+/// `[region, end)`. A range that reaches into the units between, which the arena gave back, or
+/// past `end` is not.
+fn addressable((held, region, end): (u64, u64, u64), offset: u64, bytes: u64) -> bool {
+    let Some(last) = offset.checked_add(bytes) else {
+        return false;
+    };
+    last <= held || (offset >= region && last <= end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::addressable;
+
+    /// A range is addressable whole inside the held extent or whole inside the step pages, and
+    /// in no unit the arena gave back between them.
+    #[test]
+    fn a_range_of_a_given_back_unit_is_not_addressable() {
+        // A region of 4 units of 16 bytes, the last given back, then 32 bytes of step pages.
+        let arena = (48, 64, 96);
+        assert!(addressable(arena, 0, 48));
+        assert!(addressable(arena, 64, 32));
+        assert!(!addressable(arena, 40, 16), "into the given-back unit");
+        assert!(!addressable(arena, 48, 16), "the given-back unit");
+        assert!(
+            !addressable(arena, 56, 16),
+            "from the given-back unit into the step pages"
+        );
+        assert!(!addressable(arena, 64, 40), "past the step pages");
+        assert!(!addressable(arena, u64::MAX, 2), "an overflowing range");
+    }
 }

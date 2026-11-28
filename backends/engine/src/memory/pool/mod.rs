@@ -814,7 +814,7 @@ impl KvCacheMemory {
         self.tables.apply(&held, stream)
     }
 
-    /// Resets the whole arena on `stream`: every byte of the region's memory to zero, and every
+    /// Resets the arena on `stream`: every byte of the region's units it holds to zero, and every
     /// page's per-page state as a page placed anew holds it (written flags cleared, scales one).
     /// The resident shadow sandbox begins each probe suite from an arena reset so
     /// (`process::shadow`), so the serving generation's suite and a candidate's read the same
@@ -824,10 +824,11 @@ impl KvCacheMemory {
     ///
     /// An arena that holds no device, or the driver's refusal of the fills.
     pub(crate) fn reset_arena(&self, stream: &Stream) -> Result<()> {
-        let bytes = self.arena.region_bytes();
+        // The region's units the arena holds: a segment it gave back is mapped no more.
+        let bytes = self.arena.held_bytes();
         let address = self.arena.range(0, bytes)?;
-        // SAFETY: the fill spans the arena's region, which this value owns; the batches that
-        // read it after run on the same stream.
+        // SAFETY: the fill spans the region's held units, which this value owns and maps; the
+        // batches that read it after run on the same stream.
         unsafe { memset_d8(address, 0, bytes as usize, stream) }?;
         for per_page in &self.per_page {
             // SAFETY: each fill spans a per-page storage this value owns, `indices` entries long.
