@@ -1079,6 +1079,7 @@ impl Scheduler {
             self.config.prefetch_timeout_per_ki_token,
         );
         loop {
+            let read = service::span::now();
             let response = match self.pair.next_completion(self.executor.as_ref()) {
                 Ok(Some(response)) => response,
                 Ok(None) => break,
@@ -1088,8 +1089,10 @@ impl Scheduler {
                 }
             };
             let (number, request, completion) = response;
+            let applied = service::span::now();
             self.copied(number, request.as_ref(), &completion);
             self.responded(request, completion);
+            spans::completion(number.0, read, applied);
             if self.stopped {
                 return false;
             }

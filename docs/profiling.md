@@ -167,6 +167,8 @@ Every request has a timeline of its own: the stages it passes through in the dae
 | | `place` | batch | The step's placement, before its formation: from the decision asking the buffer pool for the pages its rows write until the pool placed every one and the step launched |
 | | `grow` | request | One growth of the request's pages for a step: from its reservation's `Grow` until the pool's placement or shortage of it was read |
 | | `output` | batch | The application of the batch's outputs: its rows' tokens, commits and events, and the requests they submit; the loop reads no completion of the buffer pool meanwhile |
+| | `read` | submission | One completion of the buffer pool read: the record decoded, the request it answers found, and what it maps passed to the executor |
+| | `respond` | submission | One completion applied: the machine's input and every output it performs, and the requests those submit |
 | | `answer` | question | The answer to one of the buffer pool's questions to the scheduler's allocator: from reading the question until the answer was submitted, the schedule served before the allocator's call within it, with the `bytes` of the pages it asks for |
 | worker | `copy_in` | batch | The batch's columns, slots and inputs, up to the replay |
 | | `launch` | batch | The replay of its graph |

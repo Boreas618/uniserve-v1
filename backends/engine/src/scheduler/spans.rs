@@ -54,6 +54,17 @@ pub(super) fn grown(trace: u64, asked: u64) {
     }
 }
 
+/// The completion of request `number`, read from `read` until `applied` and applied from then
+/// until now (nanoseconds of [`span::now`]); the pool's own completions (number 0) are its
+/// questions and moves, which their answers time.
+pub(super) fn completion(number: u64, read: u64, applied: u64) {
+    if number == 0 {
+        return;
+    }
+    span::interval(Stage::Read, number, read, applied);
+    span::interval(Stage::Respond, number, applied, span::now());
+}
+
 /// The outputs of batch `batch`, applied from `started` (nanoseconds of [`span::now`]) until now.
 pub(super) fn applied(batch: u64, started: u64) {
     span::interval(Stage::Output, batch, started, span::now());
