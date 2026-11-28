@@ -9,11 +9,12 @@ the write end of a pipe at that option and returns a :class:`Server` that
 reads the records, so a test neither chooses a port nor probes one.
 
 A launched server runs with a declared environment (:func:`environment`):
-the search path its programs are found on, the user's home (where the
-Hugging Face cache lies unless the standard ``HF_HOME`` names it), the
-standard Hugging Face variables the run states, and what the caller states
-for the server itself (its runtime directory, the GPUs it may see). Nothing
-else of the test's environment reaches it.
+the search path its programs are found on, the search path of the shared
+libraries the host provides (such as a CUPTI that matches the engine's), the
+user's home (where the Hugging Face cache lies unless the standard
+``HF_HOME`` names it), the standard Hugging Face variables the run states,
+and what the caller states for the server itself (its runtime directory, the
+GPUs it may see). Nothing else of the test's environment reaches it.
 """
 
 from __future__ import annotations
@@ -30,10 +31,11 @@ from typing import Any
 
 #: The test's variables a launched server inherits: the search path its
 #: programs are run from (the cargo a daemon and its engines build the
-#: deployment's module with), the user's home, and Hugging Face's standard
-#: variables, which name the cache, the endpoint, the token and offline
-#: operation.
-INHERITED = ("PATH", "HOME")
+#: deployment's module with), the search path of the shared libraries its
+#: processes load where the host keeps them outside the loader's default
+#: directories, the user's home, and Hugging Face's standard variables, which
+#: name the cache, the endpoint, the token and offline operation.
+INHERITED = ("PATH", "LD_LIBRARY_PATH", "HOME")
 HUGGING_FACE = "HF_"
 
 
