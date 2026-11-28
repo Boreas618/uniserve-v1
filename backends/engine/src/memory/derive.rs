@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::FileExt as _;
 
 use nn::WeightKey;
-use storage::manifest::{Epoch, Manifest, Rank, Request, Space};
+use storage::manifest::{Epoch, Manifest, Rank, Reason, Request, Space};
 use storage::protocol::{Region, Sharing, Span};
 use storage::{Key, Location, Mode};
 
@@ -130,6 +130,30 @@ pub(crate) fn derive(store: &WeightStore, loads: &[(WeightKey, bool, u64)]) -> R
 
     let (derivable, mapped) = derivable(&plan, targets.len());
     outcome.mapped = mapped.len();
+
+    // A region a source retains but no path the host's transfer calibration states reaches: the
+    // load reads that weight from the checkpoint, which the rank states rather than leaving the
+    // migration's absence unseen.
+    let unreachable: BTreeSet<u32> = plan
+        .missing
+        .iter()
+        .filter(|missing| missing.reason == Reason::Unreachable)
+        .map(|missing| missing.storage)
+        .collect();
+    if !unreachable.is_empty() {
+        let bytes: u64 = unreachable
+            .iter()
+            .filter_map(|storage| targets.get(*storage as usize))
+            .map(|(.., storage)| storage.layout.bytes)
+            .sum();
+        tracing::warn!(
+            device = %store.device(),
+            weights = unreachable.len(),
+            bytes,
+            "weights the host's GPUs retain are read from the checkpoint: no copy path the host's \
+             transfer calibration states reaches them (`storage_config.transfer_calibration`)"
+        );
+    }
 
     // Each derivable weight's spans, by the record its destination names.
     let index: BTreeMap<Key, usize> = targets

@@ -812,6 +812,31 @@ fn ranks_on_another_host_receive_over_the_links_from_its_gpus() {
             .all(|load| !matches!(load.source, LinkEnd::Remote { .. }))
     );
     assert!(!manifest.missing.is_empty());
+    // The other host's GPUs hold what is missing: it is unreachable, not absent.
+    assert!(
+        manifest
+            .missing
+            .iter()
+            .all(|missing| missing.reason == Reason::Unreachable),
+        "{:?}",
+        manifest.missing
+    );
+
+    // A source that holds none of the target's weights leaves every region absent.
+    let mut unheld = unmeasured;
+    for rank in &mut unheld.source.ranks {
+        rank.storages.clear();
+    }
+    let manifest = Manifest::compute(&unheld).unwrap();
+    assert!(!manifest.missing.is_empty());
+    assert!(
+        manifest
+            .missing
+            .iter()
+            .all(|missing| missing.reason == Reason::Absent),
+        "{:?}",
+        manifest.missing
+    );
 }
 
 /// A `u32` field of `tokens` positions of 8 channels holding `segments`.
