@@ -76,7 +76,7 @@ pub(crate) fn derive(store: &WeightStore, loads: &[(WeightKey, bool, u64)]) -> R
         if !seen.insert(record) {
             continue;
         }
-        if let Ok(storage) = manifest::storage(key, record, 0) {
+        if let Ok(storage) = manifest::storage(key, record) {
             targets.push((key, record, storage));
         }
     }
@@ -140,6 +140,29 @@ pub(crate) fn derive(store: &WeightStore, loads: &[(WeightKey, bool, u64)]) -> R
         .filter(|missing| missing.reason == Reason::Unreachable)
         .map(|missing| missing.storage)
         .collect();
+    // The rest a derivation cannot produce, by why: a weight copies alone cannot write is read.
+    let staged: BTreeSet<u32> = plan
+        .decodes
+        .iter()
+        .flat_map(|decode| decode.fields.iter().map(|(storage, _)| *storage))
+        .collect();
+    let filled: BTreeSet<u32> = plan.fills.iter().map(|fill| fill.storage).collect();
+    let absent: BTreeSet<u32> = plan
+        .missing
+        .iter()
+        .filter(|missing| missing.reason == Reason::Absent)
+        .map(|missing| missing.storage)
+        .collect();
+    if !(staged.is_empty() && filled.is_empty() && absent.is_empty()) {
+        tracing::info!(
+            device = %store.device(),
+            converted = staged.len(),
+            padded = filled.len(),
+            absent = absent.len(),
+            "weights no copy alone gives are read from the checkpoint: through a conversion \
+             between layouts, with padding, or held by no source"
+        );
+    }
     if !unreachable.is_empty() {
         let bytes: u64 = unreachable
             .iter()
@@ -207,7 +230,11 @@ pub(crate) fn derive(store: &WeightStore, loads: &[(WeightKey, bool, u64)]) -> R
                 client.record_retained([*record]);
             }
             Err(error) => {
-                tracing::warn!(%key, %error, "a weight's derivation failed; the load reads it");
+                tracing::warn!(
+                    %key,
+                    error = %crate::error::report(&error),
+                    "a weight's derivation failed; the load reads it"
+                );
             }
         }
     }
