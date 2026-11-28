@@ -266,12 +266,16 @@ def test_a_tree_stands_along_one_path_that_commit_compacts(
         i32([40, 41, 41, 42]),
         i32([41, 42, 42, 43]),
         i32(parents[0]),
+        # The ids and the token history a slot keeps on the device, which a
+        # commit without a history (HISTORY = 0) neither reads nor writes.
+        u32([0] * WIDTH),
         lengths,
         future,
         future_parents,
         logical,
         sampling,
         penalties,
+        u32([0] * 2).reshape(2, 1),
         *out,
         1,
         WIDTH,
@@ -282,6 +286,8 @@ def test_a_tree_stands_along_one_path_that_commit_compacts(
         PROPOSES=False,
         BLOCK=WIDTH,
         COLUMNS=WIDTH,
+        HISTORY=0,
+        HISTORY_BLOCK=1,
     )
     committed_positions, _, cache_from, cache_into = out
     assert ints(committed_positions) == [3]
