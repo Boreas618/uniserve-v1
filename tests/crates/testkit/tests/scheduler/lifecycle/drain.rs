@@ -421,6 +421,54 @@ fn a_transferring_request_lends_its_prompt_and_its_continuation_imports_it() {
     continued(&harness, id, PROMPT, &batches, &[PROMPT as i32]);
 }
 
+/// P/D of replicas whose host's Storage Server listens at a TCP endpoint, which every lend of
+/// theirs names: a continuation on the lender's host imports the lend from this host's pool. Its
+/// `Import` names no other host's server, the lend ends with the import as a lend of this pool
+/// does, and the continuation decodes its sampled token as its first call (SD §3.6 "Handoff").
+#[test]
+fn a_continuation_on_the_lender_s_host_imports_the_lend_from_this_host_s_pool() {
+    const PROMPT: u32 = 13;
+    const ENDPOINT: &str = "10.0.0.1:7000";
+    // A lease longer than the case: only the import ends the lend.
+    let mut harness = Deployment::tokens()
+        .storage(ENDPOINT)
+        .lease(Duration::from_secs(600))
+        .build();
+    let mut request = token(1, PROMPT, BUDGET);
+    request.transfer = true;
+    let id = harness.submit(request.clone());
+    harness.run_until(50, |harness| harness.terminal(id).is_some());
+
+    let Some(Event::Migratable {
+        cause: MigrationCause::Handoff,
+        lend: Some(lend),
+        ..
+    }) = harness.terminal(id)
+    else {
+        panic!("{:?}", harness.events(id));
+    };
+    assert_eq!(lend.endpoint.as_deref(), Some(ENDPOINT));
+    let generated = harness.tokens(id);
+
+    let mut continuation = request;
+    continuation.transfer = false;
+    continuation.lend = Some(lend.clone());
+    let batches = resubmitted(&mut harness, continuation, generated);
+    assert!(
+        harness.taken().iter().any(|request| matches!(
+            request,
+            Request::Import { lender, .. }
+                if lender.owner.0 == lend.owner && lender.endpoint.is_none()
+        )),
+        "the import names another host's server for a lend of this host's pool"
+    );
+    assert!(
+        !harness.pool.give_back(lend.session, OwnerId(lend.owner)),
+        "the lend stood past its import"
+    );
+    continued(&harness, id, PROMPT, &batches, &[PROMPT as i32]);
+}
+
 /// P/D of a model that keeps a recurrent state: the continuation's import brings the state's
 /// checkpoint at the prompt's last block boundary beside the live state and the attention pages,
 /// and its commit, which publishes that checkpoint as the prompt's snapshot, is taken: the
