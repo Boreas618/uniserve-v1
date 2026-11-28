@@ -24,7 +24,10 @@ vanilla Markov head adds a BF16 base and a BF16 bias in), none for FP32 steps.
 - ``markov_correct``: one program a tile of rows and vocabulary columns: one
   depth's corrected logits on one rank's vocabulary shard;
 - ``markov_sample``: one program a row: one depth's draw from the row's whole
-  corrected logits, and the distribution it was drawn from.
+  corrected logits, and the distribution it was drawn from;
+- ``markov_shard_draw``: one program a row: one depth's draw on one rank's
+  vocabulary shard by the Gumbel-max rule, as the shard's best key and its
+  token, which the ranks reduce to the row's draft without gathering logits.
 """
 
 import triton
@@ -381,3 +384,62 @@ def markov_sample(
         token = tl.where(token == vocabulary, positive, token)
 
     tl.store(tokens + row + tl.arange(0, 1), token.to(tl.uint32))
+
+
+@triton.jit
+def markov_shard_draw(
+    logits,  # *fp32 [rows, stride], this rank's shard of the corrected logits
+    temperatures,  # *fp32 [rows]
+    uniforms,  # *fp32 [rows]
+    best,  # *i32 [rows, 2]
+    stride,
+    columns,
+    first,
+    BLOCK: tl.constexpr,  # noqa: N803
+):
+    """One depth's draw of row ``r`` on one rank's vocabulary shard.
+
+    Writes the shard's best key and its global token, ``best[r] = (key bits,
+    token)``. The key of token ``v`` (global id ``first + j`` of column
+    ``j < columns``) is its corrected logit ``x_v`` at temperature zero, and
+    otherwise ``x_v / T + g_v``, ``g_v = -log(-log(h_v))`` a standard Gumbel
+    variate of ``h_v``, the Philox uniform at offset ``v`` of the stream the
+    row's uniform ``u = uniforms[r]`` seeds by its bits: every rank draws the
+    same variates of its own tokens, and the draw is a function of the
+    request's draft draw alone. The largest key over the whole vocabulary, the
+    lowest token among equals (the ranks' reduction, ``reduce_argmax``), is a
+    draw from ``softmax(x / T)`` by the Gumbel-max rule, and at temperature
+    zero the largest logit: the law ``markov_sample`` draws from, without the
+    whole logits on any rank. Grid: ``[rows]``.
+    """
+    row = tl.program_id(0).to(tl.int64)
+    source = logits + row * stride
+    temperature = tl.load(temperatures + row)
+    seed = tl.load(uniforms + row).to(tl.int32, bitcast=True)
+    sampled = temperature != 0.0
+    scale = tl.where(sampled, 1.0 / temperature, 1.0)
+
+    # The largest key, the lowest column among equals.
+    key_best = tl.full([1], float("-inf"), tl.float32)
+    index_best = tl.full([1], 0, tl.int64)
+    for start in range(0, columns, BLOCK):
+        at = start + tl.arange(0, BLOCK)
+        inside = at < columns
+        x = tl.load(source + at, mask=inside, other=float("-inf"))
+        noise = tl.rand(seed, (first + at).to(tl.uint32))
+        gumbel = -tl.log(-tl.log(noise))
+        key = tl.where(sampled, x * scale + gumbel, x)
+        key = tl.where(inside, key, float("-inf"))
+        largest = tl.max(key, axis=0)
+        index = tl.min(tl.where(key == largest, at, columns), axis=0)
+        take = largest > key_best
+        key_best = tl.where(take, largest, key_best)
+        index_best = tl.where(take, index, index_best)
+
+    pair = tl.arange(0, 2)
+    value = tl.where(
+        pair == 0,
+        key_best.to(tl.int32, bitcast=True),
+        (first + index_best).to(tl.int32),
+    )
+    tl.store(best + row * 2 + pair, value)

@@ -19,11 +19,13 @@
 //! `step` rounds to the chain's step type (`Markov::stepped`): none for an FP32 chain, BF16 for
 //! a chain whose reference adds the BF16 base logits of a BF16 head and a BF16 bias in BF16
 //! (SGLang's `VanillaMarkov`, its step logits in the promoted type of the two). The greedy chain
-//! reduces each depth's argmax over the ranks' vocabulary shards, 8 bytes a row; the sampled
-//! chain gathers each depth's whole corrected logits, draws the depth's draft from them at the
-//! request's temperature with the request's draft draw of that position (`Batch::draws`), and
-//! states the distribution it drew from (`Proposal::drawn_from`), which a verification that reads
-//! distributions judges the draft by.
+//! reduces each depth's argmax over the ranks' vocabulary shards, 8 bytes a row. The sampled
+//! chain draws each depth's draft at the request's temperature with the request's draft draw of
+//! that position (`Batch::draws`). Where the deployment's verifications read the drafts'
+//! distributions it gathers each depth's whole corrected logits, draws from them and states the
+//! distribution it drew from (`Proposal::drawn_from`); where none reads them it draws on each
+//! rank's shard by the Gumbel-max rule and reduces the shards' best keys as the greedy chain's
+//! argmax, 8 bytes a row, from the same law and without gathering logits ([`Markov::draw`]).
 //!
 //! [`Drafter`] is the block drafter of SGLang's `DSparkDraftModel` (a Qwen3 decoder,
 //! `model_type = "qwen3"`), released as a checkpoint of its own and composed as the model's
@@ -47,8 +49,8 @@ use super::layers::{
 use crate::ops::{
     BlockSlots, BlockSlotsArgs, DraftBlock, DraftBlockArgs, KEYS, LocalArgmax, LocalArgmaxArgs,
     MarkovArgmax, MarkovArgmaxArgs, MarkovCorrect, MarkovCorrectArgs, MarkovSample,
-    MarkovSampleArgs, ReduceArgmax, ReduceArgmaxArgs, TensorExt, VocabUnpad, VocabUnpadArgs,
-    concat,
+    MarkovSampleArgs, MarkovShardDraw, MarkovShardDrawArgs, ReduceArgmax, ReduceArgmaxArgs,
+    TensorExt, VocabUnpad, VocabUnpadArgs, concat,
 };
 use crate::prelude::*;
 use crate::quantization::Quantization;
@@ -249,6 +251,52 @@ impl Markov {
                 keeps,
             })?;
             drafts.push(tokens);
+        }
+        Ok(drafts)
+    }
+
+    /// The sampled chain over the depths of `uniforms` where no verification reads the drafts'
+    /// distributions: each depth's draft drawn on this rank's shard by the Gumbel-max rule
+    /// (`MarkovShardDraw`, a draw from the softmax of the whole corrected logits at each row's
+    /// temperature, the largest logit at zero) and reduced over the ranks by `reduce`, as
+    /// [`Markov::greedy`]'s pairs are, `[rows]` U32 a depth.
+    ///
+    /// `base`, `anchors` and `reduce` are [`Markov::greedy`]'s; `temperatures` and `uniforms`
+    /// [`Markov::sample`]'s. A draft is a function of its row's uniform, the same on every rank,
+    /// and follows the law [`Markov::sample`] draws from, by another rule: the drafts of a row at
+    /// a temperature above zero are not [`Markov::sample`]'s drafts of the same uniforms.
+    ///
+    /// # Errors
+    ///
+    /// Any failure of the chain's operators or of `reduce`.
+    pub fn draw(
+        &self,
+        base: &Tensor,
+        anchors: &Tensor,
+        (temperatures, uniforms): (&Tensor, &Tensor),
+        reduce: impl Fn(&Tensor) -> Result<Tensor>,
+    ) -> Result<Vec<Tensor>> {
+        let rows = anchors.len();
+        let depths = uniforms.shape().first().copied().unwrap_or(0);
+        let mut drafts: Vec<Tensor> = Vec::with_capacity(depths);
+        for depth in 0..depths {
+            let prev = match depth {
+                0 => anchors,
+                _ => &drafts[depth - 1],
+            };
+            let corrected = self.correct(base, prev, depth, depths)?;
+            let uniform = uniforms.narrow(0, depth, 1)?.reshape(&[rows])?;
+            let mut best = Tensor::temporary(&[rows, 2], DType::I32);
+            call::<MarkovShardDraw>(MarkovShardDrawArgs {
+                logits: &corrected,
+                temperatures,
+                uniforms: &uniform,
+                best: &mut best,
+                columns: self.shard.len(),
+                first: self.shard.start,
+            })?;
+            drop(corrected);
+            drafts.push(reduce(&best)?);
         }
         Ok(drafts)
     }
@@ -766,16 +814,18 @@ impl Drafter {
             true => Some(Tensor::temporary(&[rows, width, vocabulary], DType::F32)),
             false => None,
         };
-        let drafts = match sampled {
-            true => self.markov.sample(
-                &base,
-                &anchors,
-                (&temperatures, &uniforms),
-                distributions.as_mut(),
-            )?,
-            false => self.markov.greedy(&base, &anchors, width, |best| {
-                reduce_best(best, target.head.ranks(), vocabulary)
-            })?,
+        let reduce = |best: &Tensor| reduce_best(best, target.head.ranks(), vocabulary);
+        let drafts = match (sampled, distributions.as_mut()) {
+            // The verifications read the distributions: drawn from the whole logits.
+            (true, Some(kept)) => {
+                self.markov
+                    .sample(&base, &anchors, (&temperatures, &uniforms), Some(kept))?
+            }
+            (true, None) => {
+                self.markov
+                    .draw(&base, &anchors, (&temperatures, &uniforms), reduce)?
+            }
+            (false, _) => self.markov.greedy(&base, &anchors, width, reduce)?,
         };
         drop((base, anchors, temperatures, uniforms));
 

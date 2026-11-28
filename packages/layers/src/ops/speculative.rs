@@ -1,8 +1,9 @@
 //! The operators of a DSpark drafter (`crate::nn::dspark`): the block it drafts after each row of
 //! a step ([`DraftBlock`]) and the cache slots of that block ([`BlockSlots`]), and the steps of its
 //! Markov chain over one rank's vocabulary shard: the greedy step ([`MarkovArgmax`]), the
-//! corrected logits of one depth ([`MarkovCorrect`]) and one draw of each row from them
-//! ([`MarkovSample`]).
+//! corrected logits of one depth ([`MarkovCorrect`]), one draw of each row from them
+//! ([`MarkovSample`]), and one draw of each row on the rank's shard alone ([`MarkovShardDraw`]),
+//! which the ranks reduce as the greedy step's pairs.
 //!
 //! The chain corrects the base logits of each depth `d`, the target's head over the block's
 //! hidden state at `d`, with the Markov head's bias for the token drafted at the depth before
@@ -75,6 +76,27 @@ operator! {
         distributions: write,
         tokens: write,
         keeps: integer,
+    }
+}
+
+operator! {
+    /// One draw of each row on this rank's vocabulary shard of one depth's corrected logits,
+    /// `logits` `[rows, stride]` F32 (held `columns`, the first `first`'s token id), by the
+    /// Gumbel-max rule: `best` `[rows, 2]` I32 holds the shard's largest key's bits and its global
+    /// token id, the lowest among equals, which the ranks reduce (`ReduceArgmax`) to the row's
+    /// draft. A token's key is its logit at a temperature of zero (`temperatures` `[rows]` F32),
+    /// so the draft is the largest logit as [`MarkovSample`]'s, and otherwise its logit over the
+    /// temperature plus a standard Gumbel variate of the Philox stream the row's uniform
+    /// (`uniforms` `[rows]` F32) seeds, at the token's id: the draft is a draw from
+    /// `softmax(logits / T)`, the law [`MarkovSample`] draws from, a function of the row's
+    /// uniform alone, and no rank holds the whole logits. It states no distribution.
+    MarkovShardDraw, MarkovShardDrawArgs = "markov_shard_draw" {
+        logits: read,
+        temperatures: read,
+        uniforms: read,
+        best: write,
+        columns: integer,
+        first: integer,
     }
 }
 

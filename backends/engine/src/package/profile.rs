@@ -1125,7 +1125,9 @@ fn assert_verification_profiles(what: &str, model: &Model, axes: &[Split], draft
 /// model and on every rank of its tensor split of eight: its prompt and decode steps, which
 /// draft, and its verification, which judges the drafts by the slots' draft distributions and
 /// drafts again. It declares the draft cache beside its two contexts; a rank opened for
-/// greedy drafts under the standard rule profiles too.
+/// greedy drafts under the standard rule profiles too, and so does every rank of the timing
+/// version, sampled drafts under the synthetic rule at 7 tokens a verification, which keeps no
+/// distributions and draws each draft on the ranks' vocabulary shards.
 #[test]
 #[ignore = "reads the checkpoints the deployment tests/deployments/ergo and its drafter name and \
             builds a package for wasm32"]
@@ -1138,13 +1140,27 @@ fn the_ergo_package_drafts_with_its_dspark_drafter_on_one_rank_and_every_rank_of
         rates: Vec::new(),
     };
     let greedy = Acceptance::default();
+    // vLLM's minimum-variance rates of 7 tokens a verification over 8 drafts: the first six
+    // drafts stand, the rest never.
+    let synthetic = Acceptance {
+        rule: Rule::Synthetic,
+        drafting: Drafting::Sampled,
+        rates: vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0],
+    };
     let splits = std::iter::once(("whole", TextSplit::WHOLE, &sampled))
         .chain((0..8).map(|rank| ("tensor rank of 8", tensor_experts_rank(8, rank), &sampled)))
         .chain(std::iter::once((
             "whole, greedy drafts",
             TextSplit::WHOLE,
             &greedy,
-        )));
+        )))
+        .chain((0..8).map(|rank| {
+            (
+                "tensor rank of 8, synthetic acceptance",
+                tensor_experts_rank(8, rank),
+                &synthetic,
+            )
+        }));
     for (index, (shape, split, acceptance)) in splits.enumerate() {
         let what = format!("Ergo with DSpark, {shape} ({index})");
         let package = ergo_drafting(&split, ERGO_DRAFTS, acceptance)
