@@ -204,7 +204,14 @@ impl Local {
                 }
             }
             Some(request::Kind::Claim(claim)) => match self.claims.claim(owner.claimant(), claim) {
-                Ok(claimed) => reply.kind = Some(reply::Kind::Claimed(claimed)),
+                Ok(claimed) => {
+                    // What the claim retired or stopped naming keeps no GPU of the deployment
+                    // from here on. A claim that failed records nothing, so whatever the server
+                    // ended before its failure keeps its GPUs held until a later claim or the
+                    // daemon's stop: held longer, never shared.
+                    self.supervisor.storage_claimed(owner.claimant(), claim);
+                    reply.kind = Some(reply::Kind::Claimed(claimed));
+                }
                 Err(error) => reply.error = format!("{error:#}"),
             },
             Some(request::Kind::PublishEpochs(publish)) => {
