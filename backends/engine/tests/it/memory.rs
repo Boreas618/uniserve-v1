@@ -602,20 +602,20 @@ fn two_epochs_of_one_region_address_the_same_pages() {
     write_device(value, &[1, 2, 3, 4], &stream);
     assert_eq!(read_device(their_value, 4, &stream), [1, 2, 3, 4]);
 
-    // The buffer pool places page 5 of both layers for a block of the target's: its write of the
-    // tables resets the page's written flag.
+    // The buffer pool places a block of the target's at page 5, layer 0's page there and layer
+    // 1's beside it: its write of the tables resets the page's written flag.
     let (_, their_flag) = at(&second);
     write_device(their_flag, &[1], &stream);
-    let page = |index: u64| storage::runtime::Page {
+    let block = storage::runtime::Page {
         arena: 0,
-        offset: index * align,
-        bytes: align,
+        offset: PAGE * align,
+        bytes: layout.appended().next().unwrap().1.block_bytes(),
     };
     let placed = Change {
         slot: 1,
         class: 0,
         position: 0,
-        pages: Some(vec![page(PAGE), page(PAGE + 1)]),
+        pages: Some(vec![block]),
         reset: true,
         writable: true,
     };
@@ -625,8 +625,8 @@ fn two_epochs_of_one_region_address_the_same_pages() {
     let _ = flag;
 }
 
-/// The tables' write resets the written flag of exactly the pages the buffer pool placed, a run of
-/// side-by-side pages and a page apart alike, and leaves every other page's flag as it was.
+/// The tables' write resets the written flag of exactly the pages of the blocks the buffer pool
+/// placed, two blocks apart from each other alike, and leaves every other page's flag as it was.
 #[test]
 #[ignore = "requires a GPU"]
 fn a_tables_write_resets_the_flags_of_the_placed_pages_alone() {
@@ -668,30 +668,29 @@ fn a_tables_write_resets_the_flags_of_the_placed_pages_alone() {
     let flags = engine_address(&written);
     write_device(flags, &[1; PAGES], &stream);
 
-    // A block's page for each of its two layers: pages 1 and 2 placed side by side for slot 1's
-    // first block, then pages 3 and 6 for its second, one beside the run and one apart.
-    let align = layout.appended().next().unwrap().1.align;
-    let page = |index: u64| storage::runtime::Page {
-        arena: 0,
-        offset: index * align,
-        bytes: align,
-    };
-    let placed = |position: u32, pages: &[u64]| Change {
+    // A block holds a page for each of its two layers side by side: slot 1's first block placed
+    // at page 1 (pages 1 and 2), its second at page 5 (pages 5 and 6), apart from the first.
+    let appended = layout.appended().next().unwrap().1;
+    let placed = |position: u32, first: u64| Change {
         slot: 1,
         class: 0,
         position,
-        pages: Some(pages.iter().map(|&index| page(index)).collect()),
+        pages: Some(vec![storage::runtime::Page {
+            arena: 0,
+            offset: first * appended.align,
+            bytes: appended.block_bytes(),
+        }]),
         reset: true,
         writable: true,
     };
     cache
-        .apply(&[placed(0, &[1, 2]), placed(1, &[3, 6])], Some(&stream))
+        .apply(&[placed(0, 1), placed(1, 5)], Some(&stream))
         .unwrap();
     stream.synchronize().unwrap();
 
     assert_eq!(
         read_device(flags, PAGES, &stream),
-        [1, 0, 0, 0, 1, 1, 0, 1],
+        [1, 0, 0, 1, 1, 0, 0, 1],
         "the placed pages' flags are reset and the others kept"
     );
 }
