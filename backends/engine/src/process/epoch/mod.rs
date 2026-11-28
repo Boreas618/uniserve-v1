@@ -578,6 +578,14 @@ fn whole(
 /// ([`grow_regions`]), and every scheduler admits again. The regions a drain shrank grow by
 /// [`grow`].
 ///
+/// A peer's opening (no `head`) restores and reserves nothing itself: the scheduler node's
+/// opening does both on every peer's ranks over their links ([`WeightBinding::restore_graphs`],
+/// [`WeightBinding::reserve_serving`]), and at a start only after its ranks, the peers' included,
+/// gave back the segments their quotas no longer hold beside their warm processes
+/// (`keep_warm_segments`). A peer that reserved its warm process as its own start ended would
+/// measure it beside every segment the scheduler node is about to have it give back, and so
+/// exceed its quota.
+///
 /// The resize is where the epoch's sizes take effect: the start resizes no region, and a parked
 /// engine grows none ([`crate::process::lifecycle::grow`]), so the regions a target of the same
 /// layout shares with the serving engine keep the serving epoch's sizes until the target's
@@ -595,6 +603,11 @@ pub(crate) fn promote(
     head: Option<&Mutex<StorageClient>>,
     binding: &WeightBinding,
 ) -> Result<()> {
+    let Some(head) = head else {
+        resume(schedulers);
+        return Ok(());
+    };
+
     binding
         .restore_graphs()
         .context("restoring the promoted engine's graph pools")?;
@@ -605,11 +618,9 @@ pub(crate) fn promote(
     // The regions are resized first, so the first request admitted finds what the epoch states,
     // and the growth they have outstanding (a target's while the serving epoch's memory returns)
     // is stated before any request is admitted.
-    if let Some(head) = head {
-        grow_regions(schedulers, head).context("resizing the promoted engine's regions")?;
-        state_growth(schedulers, head, binding, false)
-            .context("stating the promoted engine's growth outstanding")?;
-    }
+    grow_regions(schedulers, head).context("resizing the promoted engine's regions")?;
+    state_growth(schedulers, head, binding, false)
+        .context("stating the promoted engine's growth outstanding")?;
     resume(schedulers);
     Ok(())
 }
