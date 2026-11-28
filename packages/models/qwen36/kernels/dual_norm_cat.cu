@@ -6,6 +6,11 @@
 // `evoserve_embed_dual_rms_norm_cat_bf16` additionally fuses the replicated token-embedding
 // gather (`embed_table[ids[row]]`) into `blockIdx.y == 0`, eliminating 3 `embedding` kernel
 // launches and 3 `[tokens, width]` global-memory round-trips per step.
+//
+// The step-produced inputs (`ids`, `left`, `right`) are read only after `griddepcontrol.wait`, with
+// ordinary coherent loads, so they are not `__restrict__`: the compiler would otherwise turn their
+// reads into read-only-path (`ld.global.nc`) loads, which may be served from a non-coherent line
+// fetched before the predecessor's writes and which `ptxas` may move above the wait.
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -23,7 +28,7 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 
 __device__ __forceinline__ void rms_norm_row_bf16(
-    const __nv_bfloat16* __restrict__ src_row,
+    const __nv_bfloat16* src_row,
     const __nv_bfloat16* __restrict__ w_ptr,
     __nv_bfloat16* __restrict__ dst_row,
     int32_t width,
@@ -122,10 +127,10 @@ __device__ __forceinline__ void rms_norm_row_bf16(
 // `out[row, 0..width)`.
 // `blockIdx.y == 1` normalizes `right[row]` with `right_weight` into `out[row, width..2*width)`.
 extern "C" __global__ void __launch_bounds__(256) evoserve_embed_dual_rms_norm_cat_bf16(
-    const uint32_t* __restrict__ ids,
+    const uint32_t* ids,
     const __nv_bfloat16* __restrict__ embed_table,
     const __nv_bfloat16* __restrict__ left_weight,
-    const __nv_bfloat16* __restrict__ right,
+    const __nv_bfloat16* right,
     const __nv_bfloat16* __restrict__ right_weight,
     __nv_bfloat16* __restrict__ out,
     int32_t vocab_size,
@@ -175,9 +180,9 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_embed_dual_rms_norm_c
 // `blockIdx.y == 0` normalizes `left` with `left_weight` into `out[row, 0..width)`.
 // `blockIdx.y == 1` normalizes `right` with `right_weight` into `out[row, width..2*width)`.
 extern "C" __global__ void __launch_bounds__(256) evoserve_dual_rms_norm_cat_bf16(
-    const __nv_bfloat16* __restrict__ left,
+    const __nv_bfloat16* left,
     const __nv_bfloat16* __restrict__ left_weight,
-    const __nv_bfloat16* __restrict__ right,
+    const __nv_bfloat16* right,
     const __nv_bfloat16* __restrict__ right_weight,
     __nv_bfloat16* __restrict__ out,
     int32_t width,

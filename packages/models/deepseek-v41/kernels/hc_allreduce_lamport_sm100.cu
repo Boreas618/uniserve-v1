@@ -903,7 +903,9 @@ __global__ void __launch_bounds__(640, 1) dsv41_ar_hc_lamport(
   const bool swizzle_scales = (flags & static_cast<int32_t>(kFlagSwizzleScales)) != 0;
 
   // Prologue BEFORE griddepcontrol.wait: warm L2 at 1 prefetch per 128B cache line (`(tid & 7) == 0`,
-  // zero LDGs before ACQBULK so dynamic scratch buffers can never observe stale L1/RO lines).
+  // zero LDGs before ACQBULK so dynamic scratch buffers can never observe stale L1/RO lines). The
+  // prefetch returns no data and L2 is the coherence point, so it may name the step-written
+  // residual before the wait.
   __shared__ float s_w[24];
   __shared__ float s_sq[20];
   if ((tid & 7) == 0) {

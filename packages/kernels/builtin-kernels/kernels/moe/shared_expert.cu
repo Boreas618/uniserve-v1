@@ -15,6 +15,13 @@
 //   double-buffered BF16 tensor-core kernel (`mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`).
 // - `evoserve_shared_expert_large_bf16` (`tokens > 512`): 64x64x64 4-warp `cp.async`
 //   double-buffered BF16 tensor-core kernel cutting weight HBM reads 4x vs 32x16.
+//
+// The step-produced operands (`gate`, `up`, `router_gate`, the routed products and their routing)
+// are read only after `griddepcontrol.wait`, with ordinary coherent loads, so they are not
+// `__restrict__`: the compiler would otherwise turn their reads into read-only-path
+// (`ld.global.nc`) loads, which may be served from a non-coherent line fetched before the
+// predecessor's writes and which `ptxas` may move above the wait. `weight` is a model weight and
+// keeps `__ldg`.
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -58,9 +65,9 @@ __device__ __forceinline__ uint4 silu_mul_u4(uint4 gv, uint4 uv) {
 // Grid: `(ceil(n / 8), 1, 1)`, Block: `256` threads (8 warps, 1 warp per output channel).
 // Dynamic shared memory: `tokens * k * 2 + tokens * 4` bytes.
 extern "C" __global__ void __launch_bounds__(256) evoserve_shared_expert_small_bf16(
-    const __nv_bfloat16* __restrict__ gate,
-    const __nv_bfloat16* __restrict__ up,
-    const __nv_bfloat16* __restrict__ router_gate,
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* up,
+    const __nv_bfloat16* router_gate,
     const __nv_bfloat16* __restrict__ weight,
     __nv_bfloat16* __restrict__ target,
     int32_t tokens,
@@ -219,9 +226,9 @@ __device__ __forceinline__ void ldmatrix_x2(
 // and zero bank conflicts across all 32 lanes of `mma.sync.aligned.m16n8k16`.
 template <int kBM, int kBN>
 __device__ __forceinline__ void shared_expert_mma_impl(
-    const __nv_bfloat16* __restrict__ gate,
-    const __nv_bfloat16* __restrict__ up,
-    const __nv_bfloat16* __restrict__ router_gate,
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* up,
+    const __nv_bfloat16* router_gate,
     const __nv_bfloat16* __restrict__ weight,
     __nv_bfloat16* __restrict__ target,
     int32_t tokens,
@@ -486,9 +493,9 @@ __device__ __forceinline__ void shared_expert_mma_impl(
 // Doubles CTA count vs 32x32 (`128` vs `64` CTAs at `n = 2048, tokens = 32`) to saturate B200 SMs.
 // Grid: `(ceil(n / 16), ceil(tokens / 32), 1)`, Block: `128` threads.
 extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_narrow_bf16(
-    const __nv_bfloat16* __restrict__ gate,
-    const __nv_bfloat16* __restrict__ up,
-    const __nv_bfloat16* __restrict__ router_gate,
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* up,
+    const __nv_bfloat16* router_gate,
     const __nv_bfloat16* __restrict__ weight,
     __nv_bfloat16* __restrict__ target,
     int32_t tokens,
@@ -505,9 +512,9 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_narrow_
 // Medium-batch (`32 < tokens <= 512`) 32x32x64 4-warp BF16 Tensor-Core fused shared expert.
 // Grid: `(ceil(n / 32), ceil(tokens / 32), 1)`, Block: `128` threads.
 extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_med_bf16(
-    const __nv_bfloat16* __restrict__ gate,
-    const __nv_bfloat16* __restrict__ up,
-    const __nv_bfloat16* __restrict__ router_gate,
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* up,
+    const __nv_bfloat16* router_gate,
     const __nv_bfloat16* __restrict__ weight,
     __nv_bfloat16* __restrict__ target,
     int32_t tokens,
@@ -524,9 +531,9 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_med_bf1
 // Large-batch (`tokens > 512`) 64x64x64 4-warp BF16 Tensor-Core fused shared expert.
 // Grid: `(ceil(n / 64), ceil(tokens / 64), 1)`, Block: `128` threads.
 extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_large_bf16(
-    const __nv_bfloat16* __restrict__ gate,
-    const __nv_bfloat16* __restrict__ up,
-    const __nv_bfloat16* __restrict__ router_gate,
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* up,
+    const __nv_bfloat16* router_gate,
     const __nv_bfloat16* __restrict__ weight,
     __nv_bfloat16* __restrict__ target,
     int32_t tokens,
@@ -588,13 +595,13 @@ __device__ __forceinline__ uint4 pack_f32x8_to_bf16(const float (&acc)[8]) {
 // `FC2 s6` (215.7 KiB) under Blackwell SM100's 227 KiB dynamic smem limit.
 template <int kBM, int kBN, int kBK>
 __device__ __forceinline__ void combine_shared_expert_mma_impl(
-    const __nv_bfloat16* __restrict__ gate,
-    const __nv_bfloat16* __restrict__ up,
-    const __nv_bfloat16* __restrict__ router_gate,
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* up,
+    const __nv_bfloat16* router_gate,
     const __nv_bfloat16* __restrict__ weight,
-    const __nv_bfloat16* __restrict__ products,
-    const int32_t* __restrict__ expanded_to_permuted,
-    const float* __restrict__ route_weights,
+    const __nv_bfloat16* products,
+    const int32_t* expanded_to_permuted,
+    const float* route_weights,
     __nv_bfloat16* __restrict__ out,
     int32_t tokens,
     int32_t k,
@@ -910,14 +917,14 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
                     const int32_t p5 = s_perm[row][5];
                     const int32_t p6 = s_perm[row][6];
                     const int32_t p7 = s_perm[row][7];
-                    const uint2 v0 = (p0 >= 0) ? __ldg(prod_u2 + static_cast<int64_t>(p0) * n_u2 + col_u2) : zero2;
-                    const uint2 v1 = (p1 >= 0) ? __ldg(prod_u2 + static_cast<int64_t>(p1) * n_u2 + col_u2) : zero2;
-                    const uint2 v2 = (p2 >= 0) ? __ldg(prod_u2 + static_cast<int64_t>(p2) * n_u2 + col_u2) : zero2;
-                    const uint2 v3 = (p3 >= 0) ? __ldg(prod_u2 + static_cast<int64_t>(p3) * n_u2 + col_u2) : zero2;
-                    const uint2 v4 = (p4 >= 0) ? __ldg(prod_u2 + static_cast<int64_t>(p4) * n_u2 + col_u2) : zero2;
-                    const uint2 v5 = (p5 >= 0) ? __ldg(prod_u2 + static_cast<int64_t>(p5) * n_u2 + col_u2) : zero2;
-                    const uint2 v6 = (p6 >= 0) ? __ldg(prod_u2 + static_cast<int64_t>(p6) * n_u2 + col_u2) : zero2;
-                    const uint2 v7 = (p7 >= 0) ? __ldg(prod_u2 + static_cast<int64_t>(p7) * n_u2 + col_u2) : zero2;
+                    const uint2 v0 = (p0 >= 0) ? prod_u2[static_cast<int64_t>(p0) * n_u2 + col_u2] : zero2;
+                    const uint2 v1 = (p1 >= 0) ? prod_u2[static_cast<int64_t>(p1) * n_u2 + col_u2] : zero2;
+                    const uint2 v2 = (p2 >= 0) ? prod_u2[static_cast<int64_t>(p2) * n_u2 + col_u2] : zero2;
+                    const uint2 v3 = (p3 >= 0) ? prod_u2[static_cast<int64_t>(p3) * n_u2 + col_u2] : zero2;
+                    const uint2 v4 = (p4 >= 0) ? prod_u2[static_cast<int64_t>(p4) * n_u2 + col_u2] : zero2;
+                    const uint2 v5 = (p5 >= 0) ? prod_u2[static_cast<int64_t>(p5) * n_u2 + col_u2] : zero2;
+                    const uint2 v6 = (p6 >= 0) ? prod_u2[static_cast<int64_t>(p6) * n_u2 + col_u2] : zero2;
+                    const uint2 v7 = (p7 >= 0) ? prod_u2[static_cast<int64_t>(p7) * n_u2 + col_u2] : zero2;
                     auto acc4 = [&](const uint2& v, float w) {
                         accumulate_routed_pair(v.x, w, a0, a1);
                         accumulate_routed_pair(v.y, w, a2, a3);
@@ -934,7 +941,7 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
                     for (int32_t r = 0; r < top; ++r) {
                         const int32_t p = s_perm[row][r];
                         if (p >= 0) {
-                            const uint2 v = __ldg(prod_u2 + static_cast<int64_t>(p) * n_u2 + col_u2);
+                            const uint2 v = prod_u2[static_cast<int64_t>(p) * n_u2 + col_u2];
                             const float w = s_rw[row][r];
                             accumulate_routed_pair(v.x, w, a0, a1);
                             accumulate_routed_pair(v.y, w, a2, a3);
@@ -988,14 +995,14 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
                 const int32_t p5 = s_perm[row][5];
                 const int32_t p6 = s_perm[row][6];
                 const int32_t p7 = s_perm[row][7];
-                const uint4 v0 = (p0 >= 0) ? __ldg(prod_u4 + static_cast<int64_t>(p0) * n_u4 + col_u4) : zero4;
-                const uint4 v1 = (p1 >= 0) ? __ldg(prod_u4 + static_cast<int64_t>(p1) * n_u4 + col_u4) : zero4;
-                const uint4 v2 = (p2 >= 0) ? __ldg(prod_u4 + static_cast<int64_t>(p2) * n_u4 + col_u4) : zero4;
-                const uint4 v3 = (p3 >= 0) ? __ldg(prod_u4 + static_cast<int64_t>(p3) * n_u4 + col_u4) : zero4;
-                const uint4 v4 = (p4 >= 0) ? __ldg(prod_u4 + static_cast<int64_t>(p4) * n_u4 + col_u4) : zero4;
-                const uint4 v5 = (p5 >= 0) ? __ldg(prod_u4 + static_cast<int64_t>(p5) * n_u4 + col_u4) : zero4;
-                const uint4 v6 = (p6 >= 0) ? __ldg(prod_u4 + static_cast<int64_t>(p6) * n_u4 + col_u4) : zero4;
-                const uint4 v7 = (p7 >= 0) ? __ldg(prod_u4 + static_cast<int64_t>(p7) * n_u4 + col_u4) : zero4;
+                const uint4 v0 = (p0 >= 0) ? prod_u4[static_cast<int64_t>(p0) * n_u4 + col_u4] : zero4;
+                const uint4 v1 = (p1 >= 0) ? prod_u4[static_cast<int64_t>(p1) * n_u4 + col_u4] : zero4;
+                const uint4 v2 = (p2 >= 0) ? prod_u4[static_cast<int64_t>(p2) * n_u4 + col_u4] : zero4;
+                const uint4 v3 = (p3 >= 0) ? prod_u4[static_cast<int64_t>(p3) * n_u4 + col_u4] : zero4;
+                const uint4 v4 = (p4 >= 0) ? prod_u4[static_cast<int64_t>(p4) * n_u4 + col_u4] : zero4;
+                const uint4 v5 = (p5 >= 0) ? prod_u4[static_cast<int64_t>(p5) * n_u4 + col_u4] : zero4;
+                const uint4 v6 = (p6 >= 0) ? prod_u4[static_cast<int64_t>(p6) * n_u4 + col_u4] : zero4;
+                const uint4 v7 = (p7 >= 0) ? prod_u4[static_cast<int64_t>(p7) * n_u4 + col_u4] : zero4;
                 if (p0 >= 0) accumulate_routed_vec8(v0, s_rw[row][0], acc);
                 if (p1 >= 0) accumulate_routed_vec8(v1, s_rw[row][1], acc);
                 if (p2 >= 0) accumulate_routed_vec8(v2, s_rw[row][2], acc);
@@ -1008,7 +1015,7 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
                 for (int32_t r = 0; r < top; ++r) {
                     const int32_t p = s_perm[row][r];
                     if (p >= 0) {
-                        const uint4 v = __ldg(prod_u4 + static_cast<int64_t>(p) * n_u4 + col_u4);
+                        const uint4 v = prod_u4[static_cast<int64_t>(p) * n_u4 + col_u4];
                         accumulate_routed_vec8(v, s_rw[row][r], acc);
                     }
                 }
@@ -1037,7 +1044,7 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
             for (int32_t r = 0; r < top; ++r) {
                 const int32_t p = s_perm[row][r];
                 if (p >= 0) {
-                    const uint32_t v = __ldg(prod2 + static_cast<int64_t>(p) * n_u32 + col_u32);
+                    const uint32_t v = prod2[static_cast<int64_t>(p) * n_u32 + col_u32];
                     accumulate_routed_pair(v, s_rw[row][r], rx, ry);
                 }
             }
@@ -1054,13 +1061,13 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
 }  // namespace
 
 extern "C" __global__ void __launch_bounds__(128) evoserve_combine_shared_expert_narrow_bf16(
-    const __nv_bfloat16* __restrict__ gate,
-    const __nv_bfloat16* __restrict__ up,
-    const __nv_bfloat16* __restrict__ router_gate,
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* up,
+    const __nv_bfloat16* router_gate,
     const __nv_bfloat16* __restrict__ weight,
-    const __nv_bfloat16* __restrict__ products,
-    const int32_t* __restrict__ expanded_to_permuted,
-    const float* __restrict__ route_weights,
+    const __nv_bfloat16* products,
+    const int32_t* expanded_to_permuted,
+    const float* route_weights,
     __nv_bfloat16* __restrict__ out,
     int32_t tokens,
     int32_t k,
@@ -1075,13 +1082,13 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_combine_shared_expert
 }
 
 extern "C" __global__ void __launch_bounds__(128) evoserve_combine_shared_expert_med_bf16(
-    const __nv_bfloat16* __restrict__ gate,
-    const __nv_bfloat16* __restrict__ up,
-    const __nv_bfloat16* __restrict__ router_gate,
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* up,
+    const __nv_bfloat16* router_gate,
     const __nv_bfloat16* __restrict__ weight,
-    const __nv_bfloat16* __restrict__ products,
-    const int32_t* __restrict__ expanded_to_permuted,
-    const float* __restrict__ route_weights,
+    const __nv_bfloat16* products,
+    const int32_t* expanded_to_permuted,
+    const float* route_weights,
     __nv_bfloat16* __restrict__ out,
     int32_t tokens,
     int32_t k,
@@ -1096,13 +1103,13 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_combine_shared_expert
 }
 
 extern "C" __global__ void __launch_bounds__(128) evoserve_combine_shared_expert_large_bf16(
-    const __nv_bfloat16* __restrict__ gate,
-    const __nv_bfloat16* __restrict__ up,
-    const __nv_bfloat16* __restrict__ router_gate,
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* up,
+    const __nv_bfloat16* router_gate,
     const __nv_bfloat16* __restrict__ weight,
-    const __nv_bfloat16* __restrict__ products,
-    const int32_t* __restrict__ expanded_to_permuted,
-    const float* __restrict__ route_weights,
+    const __nv_bfloat16* products,
+    const int32_t* expanded_to_permuted,
+    const float* route_weights,
     __nv_bfloat16* __restrict__ out,
     int32_t tokens,
     int32_t k,

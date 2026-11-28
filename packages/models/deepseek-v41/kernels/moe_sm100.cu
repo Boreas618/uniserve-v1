@@ -555,10 +555,13 @@ __device__ __forceinline__ void load_row_18b_coh(
 #endif  // EVOSERVE_MOE_NATIVE
 
 #ifdef EVOSERVE_KERNEL_ALIGN
+// `routes_ptr` holds the step's routing results and is read after `griddepcontrol.wait`; it is
+// not `__restrict__` so `nvcc` emits ordinary coherent loads for it, never a read-only `.nc`
+// load that may be served from a stale L1 line or hoisted above the wait.
 template <int TOP, int BLOCK_M>
 __device__ __forceinline__ void align_body(
     uint8_t* smem_scratch,
-    const int32_t* __restrict__ routes_ptr,
+    const int32_t* routes_ptr,
     int32_t* __restrict__ out_ptr,
     int64_t routes,
     int64_t capacity,
@@ -682,7 +685,7 @@ __device__ __forceinline__ void align_body(
 // ============================================================================
 #ifdef EVOSERVE_KERNEL_ALIGN
 extern "C" __global__ void __launch_bounds__(256) align_sm100(
-    const int32_t* __restrict__ routes_ptr,
+    const int32_t* routes_ptr,
     int32_t* __restrict__ out_ptr,
     int64_t routes,
     int64_t capacity,

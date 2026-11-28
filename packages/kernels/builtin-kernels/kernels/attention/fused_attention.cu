@@ -11,6 +11,12 @@
 //    Fuses verification output left-alignment un-staging (zeroing padding tokens past
 //    `queries[row]`) + sigmoid output gating `attended * sigmoid(gate)` into a single
 //    launch (1 warp = 32 threads per 256-element tile of one token).
+//
+// Every step-produced input (`queries`, `slots`, `cos`/`sin`, Q/K/V, `attended`, `gate`) is read
+// only after `griddepcontrol.wait`, with ordinary coherent loads, so none is `__restrict__`: the
+// compiler would otherwise turn their reads into read-only-path (`ld.global.nc`) loads, which may
+// be served from a non-coherent line fetched before the predecessor's writes and which `ptxas` may
+// move above the wait. The RMSNorm gains are model parameters and keep `__ldg`.
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -35,10 +41,10 @@ __device__ __forceinline__ float sigmoid_f32(float x) {
 // gain (`1 + w`), applies split-half RoPE to the leading `2 * pairs` channels, and rounds
 // once to BF16 into `dst_row`. Must be called by all 32 lanes of a warp.
 __device__ __forceinline__ void norm_rope_head_bf16(
-    const __nv_bfloat16* __restrict__ src_row,
+    const __nv_bfloat16* src_row,
     const __nv_bfloat16* __restrict__ weight,
-    const float* __restrict__ cos_row,
-    const float* __restrict__ sin_row,
+    const float* cos_row,
+    const float* sin_row,
     __nv_bfloat16* __restrict__ dst_row,
     int32_t head_dim,
     int32_t pairs,
@@ -151,15 +157,15 @@ __device__ __forceinline__ void norm_rope_head_bf16(
 // weight fetch overlaps the upstream `qkv_gate` tail via Blackwell PDL; all step-produced inputs
 // (`queries`, `slots`, `cos`/`sin`, Q/K/V) are read after the wait.
 __device__ __forceinline__ void rope_kv_stage_256_warp(
-    const __nv_bfloat16* __restrict__ query,
-    const __nv_bfloat16* __restrict__ key,
-    const __nv_bfloat16* __restrict__ value,
+    const __nv_bfloat16* query,
+    const __nv_bfloat16* key,
+    const __nv_bfloat16* value,
     const __nv_bfloat16* __restrict__ q_weight,
     const __nv_bfloat16* __restrict__ k_weight,
-    const float* __restrict__ cos,
-    const float* __restrict__ sin,
-    const uint32_t* __restrict__ queries,
-    const uint32_t* __restrict__ slots,
+    const float* cos,
+    const float* sin,
+    const uint32_t* queries,
+    const uint32_t* slots,
     __nv_bfloat16* __restrict__ staged_q,
     __nv_bfloat16* __restrict__ key_cache,
     __nv_bfloat16* __restrict__ value_cache,
@@ -389,15 +395,15 @@ __device__ __forceinline__ void rope_kv_stage_256_warp(
 // Zero-smem specialized `head_dim == 256` 1-warp variant (for small batches `tokens < 64`).
 // Grid: `(tokens, q_heads + kv_heads, 1)`, Block: `32` threads.
 extern "C" __global__ void __launch_bounds__(32) evoserve_rope_kv_stage_256_bf16(
-    const __nv_bfloat16* __restrict__ query,
-    const __nv_bfloat16* __restrict__ key,
-    const __nv_bfloat16* __restrict__ value,
+    const __nv_bfloat16* query,
+    const __nv_bfloat16* key,
+    const __nv_bfloat16* value,
     const __nv_bfloat16* __restrict__ q_weight,
     const __nv_bfloat16* __restrict__ k_weight,
-    const float* __restrict__ cos,
-    const float* __restrict__ sin,
-    const uint32_t* __restrict__ queries,
-    const uint32_t* __restrict__ slots,
+    const float* cos,
+    const float* sin,
+    const uint32_t* queries,
+    const uint32_t* slots,
     __nv_bfloat16* __restrict__ staged_q,
     __nv_bfloat16* __restrict__ key_cache,
     __nv_bfloat16* __restrict__ value_cache,
@@ -431,15 +437,15 @@ extern "C" __global__ void __launch_bounds__(32) evoserve_rope_kv_stage_256_bf16
 // packs 4 consecutive tokens per CTA to unlock 100% SM warp occupancy and cut CTA launches 4x.
 // Grid: `(tokens / 4, q_heads + kv_heads, 1)`, Block: `128` threads.
 extern "C" __global__ void __launch_bounds__(128) evoserve_rope_kv_stage_256_w4_bf16(
-    const __nv_bfloat16* __restrict__ query,
-    const __nv_bfloat16* __restrict__ key,
-    const __nv_bfloat16* __restrict__ value,
+    const __nv_bfloat16* query,
+    const __nv_bfloat16* key,
+    const __nv_bfloat16* value,
     const __nv_bfloat16* __restrict__ q_weight,
     const __nv_bfloat16* __restrict__ k_weight,
-    const float* __restrict__ cos,
-    const float* __restrict__ sin,
-    const uint32_t* __restrict__ queries,
-    const uint32_t* __restrict__ slots,
+    const float* cos,
+    const float* sin,
+    const uint32_t* queries,
+    const uint32_t* slots,
     __nv_bfloat16* __restrict__ staged_q,
     __nv_bfloat16* __restrict__ key_cache,
     __nv_bfloat16* __restrict__ value_cache,
@@ -473,15 +479,15 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_rope_kv_stage_256_w4_
 
 // Grid: `(tokens, q_heads + kv_heads, 1)`, Block: `32` threads (1 warp).
 extern "C" __global__ void __launch_bounds__(32) evoserve_rope_kv_stage_bf16(
-    const __nv_bfloat16* __restrict__ query,
-    const __nv_bfloat16* __restrict__ key,
-    const __nv_bfloat16* __restrict__ value,
+    const __nv_bfloat16* query,
+    const __nv_bfloat16* key,
+    const __nv_bfloat16* value,
     const __nv_bfloat16* __restrict__ q_weight,
     const __nv_bfloat16* __restrict__ k_weight,
-    const float* __restrict__ cos,
-    const float* __restrict__ sin,
-    const uint32_t* __restrict__ queries,
-    const uint32_t* __restrict__ slots,
+    const float* cos,
+    const float* sin,
+    const uint32_t* queries,
+    const uint32_t* slots,
     __nv_bfloat16* __restrict__ staged_q,
     __nv_bfloat16* __restrict__ key_cache,
     __nv_bfloat16* __restrict__ value_cache,
@@ -625,9 +631,9 @@ extern "C" __global__ void __launch_bounds__(32) evoserve_rope_kv_stage_bf16(
 
 // Grid: `(tokens, ceil(width / 256), 1)`, Block: `32` threads (1 warp, 8 elements/lane).
 extern "C" __global__ void __launch_bounds__(32) evoserve_gated_scatter_bf16(
-    const __nv_bfloat16* __restrict__ attended,
-    const __nv_bfloat16* __restrict__ gate,
-    const uint32_t* __restrict__ queries,
+    const __nv_bfloat16* attended,
+    const __nv_bfloat16* gate,
+    const uint32_t* queries,
     __nv_bfloat16* __restrict__ out,
     int64_t gate_row_stride,
     int32_t width,
@@ -727,9 +733,9 @@ extern "C" __global__ void __launch_bounds__(32) evoserve_gated_scatter_bf16(
 // batches (`tokens >= 128`, `width >= 1024`), cutting CTA count 4x and doubling SM warp occupancy.
 // Grid: `(tokens, ceil(width / 1024), 1)`, Block: `128` threads.
 extern "C" __global__ void __launch_bounds__(128) evoserve_gated_scatter_w4_bf16(
-    const __nv_bfloat16* __restrict__ attended,
-    const __nv_bfloat16* __restrict__ gate,
-    const uint32_t* __restrict__ queries,
+    const __nv_bfloat16* attended,
+    const __nv_bfloat16* gate,
+    const uint32_t* queries,
     __nv_bfloat16* __restrict__ out,
     int64_t gate_row_stride,
     int32_t width,

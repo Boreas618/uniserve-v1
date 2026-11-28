@@ -85,7 +85,10 @@ namespace {
 // indices, routing, positions, slots, workspaces, flags) is read or written only after it. Every
 // grid executes the wait before it completes, so its completion implies that of all earlier
 // kernels of the step. An address-only `prefetch.global.L2` returns no data and only warms the
-// coherent L2, so it may name a step-written buffer before the wait.
+// coherent L2, so it may name a step-written buffer before the wait. After the wait, step-written
+// data is read with ordinary coherent loads, never `__ldg` or `ld.global.nc`: a read-only load may
+// be served from an L1 line fetched before the predecessor's writes, and `ptxas` may hoist it above
+// the wait. Weights and constants may use the read-only path.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 #define ROUTER_PDL_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
 #define ROUTER_PDL_RELEASE() asm volatile("griddepcontrol.launch_dependents;" ::: "memory")
