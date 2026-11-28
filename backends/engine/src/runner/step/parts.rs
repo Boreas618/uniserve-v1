@@ -21,7 +21,7 @@ use tensor::Tensor;
 use super::StepRunner;
 use crate::error::{Error, Result};
 use crate::memory::pool::{Blocks, View};
-use crate::package::StepOutput;
+use crate::package::{Proposed, StepOutput};
 use crate::runner::model::Sampling;
 
 /// The rows of each of `parts` parts of a step of `rows` rows: consecutive runs in row order, each
@@ -157,15 +157,24 @@ fn joined(parts: Vec<StepOutput>) -> Result<StepOutput> {
     let commit = cat(parts.iter().map(|part| part.commit.as_ref()))?;
     let proposed = cat(parts
         .iter()
-        .map(|part| part.propose.as_ref().map(|(ids, _)| ids)))?;
+        .map(|part| part.propose.as_ref().map(|proposed| &proposed.tokens)))?;
     let parents = cat(parts
         .iter()
-        .map(|part| part.propose.as_ref().map(|(_, up)| up)))?;
+        .map(|part| part.propose.as_ref().map(|proposed| &proposed.parents)))?;
+    let distributions = cat(parts.iter().map(|part| {
+        part.propose
+            .as_ref()
+            .and_then(|proposed| proposed.distributions.as_ref())
+    }))?;
 
     Ok(StepOutput {
         tokens: tokens.ok_or_else(|| Error::Invariant("a step of no parts".into()))?,
         commit,
-        propose: proposed.zip(parents),
+        propose: proposed.zip(parents).map(|(tokens, parents)| Proposed {
+            tokens,
+            parents,
+            distributions,
+        }),
         hidden: hidden.ok_or_else(|| Error::Invariant("a step of no parts".into()))?,
     })
 }

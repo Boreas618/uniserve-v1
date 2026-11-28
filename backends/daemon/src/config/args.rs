@@ -517,6 +517,44 @@ mod tests {
         assert!(unstated.is_err());
     }
 
+    /// A drafter released as a checkpoint of its own is stated under `speculative_config` as the
+    /// top-level model is, a repository or a directory, never both. Another drafter is a kernel
+    /// generation, whose graph options name the drafter for the model the engines open again.
+    #[test]
+    fn a_separate_drafter_takes_effect_by_a_generation() {
+        let drafting = |options: &str| {
+            package(&format!(
+                "[speculative_config]\nnum_draft_tokens = 7\n{options}"
+            ))
+        };
+        let (own, engine) = lowered(&drafting("")).unwrap();
+        let (separate, drafted) =
+            lowered(&drafting("model_dir = \"/models/Ergo-dspark\"\n")).unwrap();
+        let (released, _) =
+            lowered(&drafting("model = \"Amazon-FMR/Ergo-dspark@dd6ea892\"\n")).unwrap();
+
+        for (from, to) in [(&own, &separate), (&separate, &released), (&released, &own)] {
+            let changes = proto::reload::changes(Some(from), to);
+            assert_eq!(
+                proto::reload::Effects::of(&changes).heaviest(),
+                Some(proto::reload::Effect::Generation)
+            );
+        }
+        let (served, target) = (engine.graph_options(), drafted.graph_options());
+        assert!(target.reshapes(&served));
+        assert_eq!(served.drafter, None);
+        assert_eq!(target.drafter.as_deref(), Some("/models/Ergo-dspark"));
+
+        let both = lowered(&drafting(
+            "model = \"Amazon-FMR/Ergo-dspark\"\nmodel_dir = \"/models/Ergo-dspark\"\n",
+        ));
+        assert!(
+            both.as_ref()
+                .is_err_and(|error| error.to_string().contains("state one of them")),
+            "{both:?}"
+        );
+    }
+
     /// Expert parallelism, prefix caching and the scheduler budgets reach the engine
     /// configuration as stated, and unstated budgets stay unstated for the engine to default.
     #[test]

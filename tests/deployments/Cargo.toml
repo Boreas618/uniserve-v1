@@ -9,6 +9,7 @@ members = [
     "deadline",
     "deepseek-v41",
     "disaggregation",
+    "ergo",
     "handler-trap",
     "hierarchical",
     "minimax-h3",

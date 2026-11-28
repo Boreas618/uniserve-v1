@@ -14,6 +14,7 @@ use layers::prelude::*;
 use evoserve::compute::{self, Arg, Grid, Source, Value};
 use evoserve::context;
 use evoserve::model::Proposal;
+use evoserve::progress::Rule;
 
 use crate::attention::AttentionCoords;
 use crate::config::{Config, LayerType};
@@ -48,6 +49,9 @@ pub struct Mtp {
     /// `[depths]` F32 on the device: the rates a verification accepts the drafts by
     /// (`Checkpoint::acceptance`), read when the drafter opens.
     rates: Tensor,
+    /// The rule a verification judges the drafts by: the target's choices, or the synthetic
+    /// rates.
+    rule: Rule,
 }
 
 /// The draft cache of a 1-layer MTP drafter whose attention keeps `kv` (the rank's slice of the
@@ -85,7 +89,9 @@ impl Mtp {
 
         let norm = RmsNorm::centred(mtp.at("norm"), text.hidden_size, eps)?;
         let acceptance = checkpoint.acceptance();
-        let rates = Tensor::host(&acceptance, &[acceptance.len()])?.to_device(norm.weight())?;
+        let rule = acceptance.by_choices()?;
+        let rates = &acceptance.rates;
+        let rates = Tensor::host(rates, &[rates.len()])?.to_device(norm.weight())?;
 
         Ok(Self {
             pre_fc_norm_embedding: RmsNorm::centred(
@@ -119,6 +125,7 @@ impl Mtp {
             vocab_size: text.vocab_size,
             drafts,
             rates,
+            rule,
         })
     }
 
@@ -142,6 +149,11 @@ impl Mtp {
     /// (`AcceptArgs::rates`).
     pub fn rates(&self) -> &Tensor {
         &self.rates
+    }
+
+    /// The rule a verification judges this drafter's proposals by (`AcceptArgs::rule`).
+    pub fn rule(&self) -> Rule {
+        self.rule
     }
 
     /// One MTP layer pass: `norm(layer(fc(cat(norm_e(embed(ids)), norm_h(hidden)))))`.
@@ -454,9 +466,6 @@ impl Mtp {
         }
         drop((draft_cols, chain_queries));
 
-        Ok(Proposal {
-            tokens: prop_tokens,
-            parents: prop_parents,
-        })
+        Ok(Proposal::new(prop_tokens, prop_parents))
     }
 }

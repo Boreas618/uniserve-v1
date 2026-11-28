@@ -1,0 +1,17 @@
+[package]
+name = "ergo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Amazon Ergo (`ErgoForCausalLM`) as a package: an FP32 residual stream with sandwich norms and gated residuals, GQA attention with per-head QK norms over a 512-key sliding window with adjacent-pair RoPE on three layers in four and full causal attention without positions on the fourth, a dense ReLU² first layer, then sigmoid-routed MXFP4 ReLU² experts whose outputs each expert normalizes, beside a shared expert, and the checkpoint's chat format."
+
+[dependencies]
+chat.workspace = true
+layers.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+evoserve.workspace = true
+
+[lints]
+workspace = true

@@ -1,7 +1,8 @@
 //! Engine launch configuration and checkpoint resolution.
 //!
 //! A configuration's checkpoints are resolved once per revision ([`resolve_checkpoints`]): the
-//! model, its adapter and the base release a pipeline export continues, each to its local
+//! model, its adapter, the base release a pipeline export continues and the drafter released as
+//! a checkpoint of its own (`speculative_config.model`, `model_dir`), each to its local
 //! directory and the lock of the source it was read from ([`proto::checkpoint::Locks`]), and the
 //! model's format by the root file it is classified by ([`proto::checkpoint::RootFile`], the rule
 //! its engines open it by). The revision records the locks, and a revision started again
@@ -151,6 +152,9 @@ pub(crate) struct Checkpoints {
     pub(crate) adapter: Option<Resolved>,
     /// The base release a pipeline export continues, which its contract pins.
     pub(crate) base: Option<Resolved>,
+    /// The drafter released as a checkpoint of its own (`speculative_config.model`,
+    /// `speculative_config.model_dir`).
+    pub(crate) drafter: Option<Resolved>,
 }
 
 impl Checkpoints {
@@ -165,6 +169,20 @@ impl Checkpoints {
             model: locked(&self.model),
             adapter: locked(&self.adapter),
             base: locked(&self.base),
+            drafter: locked(&self.drafter),
+        }
+    }
+
+    /// States in `engine`, an engine configuration of the configuration these checkpoints were
+    /// resolved from, the directory its drafter resolved to in place of the stated reference
+    /// (`SpeculativeConfig::resolve_drafter`): what the engines open, and what a kernel
+    /// generation's graph options name. Every engine configuration the leader launches, records
+    /// as an epoch's or moves a generation to states it so, so two of one drafter compare equal.
+    pub(crate) fn resolve_drafter(&self, engine: &mut proto::config::EngineConfig) {
+        if let Some(drafter) = &self.drafter {
+            engine
+                .speculative
+                .resolve_drafter(drafter.directory.clone());
         }
     }
 
@@ -284,6 +302,32 @@ fn resolve_through(
         cancel,
     )?;
 
+    // A drafter released as a checkpoint of its own is a transformers checkpoint: the engines
+    // open its shard set and `config.json` as the model's `drafter` component.
+    let speculative = &config.speculative_config;
+    let drafter = resolve_one(
+        (
+            speculative.model.as_deref(),
+            speculative.model_dir.as_deref(),
+        ),
+        locks.drafter.as_deref(),
+        &mut download,
+        cancel,
+    )?;
+    if let Some(drafter) = &drafter {
+        let root = RootFile::of(&drafter.directory).with_context(|| {
+            format!(
+                "reading the format of the drafter checkpoint {}",
+                drafter.directory.display()
+            )
+        })?;
+        ensure!(
+            root == RootFile::Config,
+            "the drafter checkpoint {} is no transformers checkpoint: it holds no config.json",
+            drafter.directory.display()
+        );
+    }
+
     // A pipeline export may continue a base release its contract pins; the revision's lock of
     // it, when it recorded one, names the commit the pin resolved to.
     let pin = match (root, locks.base.as_deref()) {
@@ -315,6 +359,7 @@ fn resolve_through(
         root: Some(root),
         adapter,
         base,
+        drafter,
     })
 }
 
@@ -415,7 +460,12 @@ pub(crate) fn prepare_engine(
         engine.model.generation_limits.max_logprobs = u32::MAX;
     }
     engine.model.root = checkpoints.root;
-    engine.model.locks = checkpoints.locks();
+    // The drafter's lock is the revision's alone (`ModelConfig::locks`): a generation changes it.
+    engine.model.locks = proto::checkpoint::Locks {
+        drafter: None,
+        ..checkpoints.locks()
+    };
+    checkpoints.resolve_drafter(&mut engine);
     if let Some(model) = &checkpoints.model {
         let dir = model.directory.as_path();
         engine.model.model = dir.to_string_lossy().into_owned();
@@ -909,6 +959,7 @@ mod tests {
             model: Some(format!("hf://Org/Export@{first}")),
             adapter: Some(format!("hf://Org/Adapter@{first}/vsa")),
             base: Some(format!("hf://Org/Base@{first}")),
+            drafter: None,
         };
         assert_eq!(resolved.locks(), locks);
         let launch = prepare_engine(
@@ -963,6 +1014,81 @@ mod tests {
             followed.locks().base,
             Some(format!("hf://Org/Base@{second}"))
         );
+    }
+
+    /// A drafter released as a checkpoint of its own resolves as the model does: a repository
+    /// to the snapshot of the commit its revision names, locked for the revision, which a restart
+    /// serves again once the branch moved on, and a directory in place, without a lock. The
+    /// launch names the directory its engines open the drafter from, and the drafter's lock is
+    /// the revision's alone. A drafter directory that holds no `config.json` is refused.
+    #[test]
+    fn a_separate_drafter_resolves_as_the_model_does() {
+        let hub = tempfile::tempdir().unwrap();
+        let (first, second) = (
+            "1111111111111111111111111111111111111111",
+            "2222222222222222222222222222222222222222",
+        );
+        let drafter_files = [("config.json", r#"{"architectures": ["DSparkDraftModel"]}"#)];
+        let target = holding(&[("config.json", r#"{"architectures": ["Qwen3ForCausalLM"]}"#)]);
+        let pinned = publish(hub.path(), "Org/Drafter", (first, None), &drafter_files);
+        let mut config = serving_directory(target.path());
+        config.speculative_config.num_draft_tokens = 7;
+        config.speculative_config.model = Some("Org/Drafter".to_owned());
+
+        let resolved = resolve_through(
+            &config,
+            &Locks::default(),
+            None,
+            Some(resolving_in(hub.path())),
+        )
+        .unwrap();
+        let locks = Locks {
+            drafter: Some(format!("hf://Org/Drafter@{first}")),
+            ..Locks::default()
+        };
+        assert_eq!(resolved.locks(), locks);
+        let launch = prepare_engine(
+            &config,
+            &Stated::from_paths(Vec::new()),
+            &resolved,
+            media_installed,
+        )
+        .unwrap();
+        assert_eq!(launch.speculative.drafter(), Some(pinned.as_path()));
+        assert_eq!(launch.speculative.model, None);
+        assert_eq!(
+            launch.graph_options().drafter,
+            Some(pinned.to_string_lossy().into_owned())
+        );
+        assert!(launch.model.locks.is_empty(), "{:?}", launch.model.locks);
+
+        // The branch moves on: the revision's lock serves the snapshot it resolved to.
+        publish(hub.path(), "Org/Drafter", (second, None), &drafter_files);
+        let restored =
+            resolve_through(&config, &locks, None, Some(resolving_in(hub.path()))).unwrap();
+        assert_eq!(restored, resolved);
+
+        let local = holding(&drafter_files);
+        config.speculative_config.model = None;
+        config.speculative_config.model_dir = Some(local.path().to_path_buf());
+        let resolved = resolve_through(&config, &Locks::default(), None, None).unwrap();
+        assert!(
+            resolved.locks().is_empty(),
+            "a directory read in place has no lock"
+        );
+        let launch = prepare_engine(
+            &config,
+            &Stated::from_paths(Vec::new()),
+            &resolved,
+            media_installed,
+        )
+        .unwrap();
+        assert_eq!(launch.speculative.drafter(), Some(local.path()));
+
+        let weights_alone = holding(&[("model.safetensors", "")]);
+        config.speculative_config.model_dir = Some(weights_alone.path().to_path_buf());
+        let error = resolve_through(&config, &Locks::default(), None, None).unwrap_err();
+        assert!(format!("{error:#}").contains("drafter"), "{error:#}");
     }
 
     /// A stand-in for `evoserve-download` that takes its channel and never answers, recording

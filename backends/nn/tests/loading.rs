@@ -211,6 +211,74 @@ fn a_reading_names_the_tensors_a_load_never_asked_for() {
     );
 }
 
+/// A checkpoint released apart from a model's, such as a drafter's, is composed as a component
+/// of the model's: its tensors are read from its own shards, under their own file identities,
+/// and its configuration from its own directory, while the model stays one model's shards. A
+/// component of a name the model's checkpoint composes, or holds tensors below, is refused.
+#[test]
+fn a_checkpoint_released_apart_is_composed_as_a_component() {
+    let (target, drafter) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    write_checkpoint(
+        target.path(),
+        &[&stored(
+            DType::BF16,
+            &[("model.norm.weight", vec![2], vec![1.0, 2.0])],
+        )],
+    );
+    write_checkpoint(
+        drafter.path(),
+        &[&stored(
+            DType::BF16,
+            &[("layers.0.weight", vec![2], vec![3.0, 4.0])],
+        )],
+    );
+    std::fs::write(
+        drafter.path().join("config.json"),
+        r#"{"architectures": ["DSparkDraftModel"], "num_hidden_layers": 1}"#,
+    )
+    .unwrap();
+
+    let composed = Checkpoint::open(target.path())
+        .unwrap()
+        .with_component("drafter", Checkpoint::open(drafter.path()).unwrap())
+        .unwrap();
+    assert!(!composed.is_pipeline());
+    assert_eq!(composed.root(), target.path());
+    assert_eq!(composed.component("drafter"), Some(drafter.path()));
+    assert_eq!(read_bf16(&composed, "model.norm.weight"), [1.0, 2.0]);
+
+    let part = composed.stage("drafter").unwrap();
+    assert_eq!(read_bf16(part, "layers.0.weight"), [3.0, 4.0]);
+    assert_ne!(
+        part.identity("layers.0.weight"),
+        composed.identity("model.norm.weight"),
+        "the part's tensors are kept under its own files"
+    );
+    let config = composed.sidecar("drafter/config.json").unwrap().unwrap();
+    assert_eq!(config["num_hidden_layers"], 1);
+
+    let twice = composed.with_component("drafter", Checkpoint::open(drafter.path()).unwrap());
+    assert!(twice.is_err());
+
+    let shadowing = tempfile::tempdir().unwrap();
+    write_checkpoint(
+        shadowing.path(),
+        &[&stored(
+            DType::BF16,
+            &[("drafter.norm.weight", vec![2], vec![1.0, 2.0])],
+        )],
+    );
+    let refused = Checkpoint::open(shadowing.path())
+        .unwrap()
+        .with_component("drafter", Checkpoint::open(drafter.path()).unwrap())
+        .err()
+        .expect("refused");
+    assert!(
+        refused.to_string().contains("drafter.norm.weight"),
+        "{refused}"
+    );
+}
+
 /// A shard set is read through the names its library declares, one shard or an index of
 /// several; another file is no shard set, and a directory that states both is refused.
 #[test]

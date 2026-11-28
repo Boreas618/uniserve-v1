@@ -211,6 +211,7 @@ def test_a_verification_attends_each_rows_own_queries_at_their_real_positions(
         TILE=tile,
         TENSOR_CORES=True,
         F16_SCORES=False,
+        WINDOW=0,
         num_warps=8,
         num_stages=2,
     )
@@ -367,6 +368,7 @@ def test_a_prefill_over_arena_pages_attends_named_keys_alone(
         # cores over an FP16 one (`TENSOR_CORE_PAIRS`).
         TENSOR_CORES=cache == torch.bfloat16,
         F16_SCORES=False,
+        WINDOW=0,
         num_warps=8,
         num_stages=2,
     )
@@ -428,6 +430,7 @@ def test_a_decode_over_arena_pages_attends_named_keys_alone(
         GROUP=q_heads // kv_heads,
         QUANTIZED=False,
         OUT_BF16=True,
+        WINDOW=0,
         num_warps=4,
         num_stages=3,
     )

@@ -1,5 +1,7 @@
 """Build module for Blackwell `sm_100a` zero-VRAM 2D-TMA DSpark Markov argmax.
 
+The fused greedy step of `layers::nn::dspark::Markov` (`markov_argmax`).
+
 Kept in its own standalone `cuda.native` unit so host-encoded 2D TMA tensor maps
 (`CUtensorMap`, `SWIZZLE_128B`, `L2_EVICT_FIRST`) can stream immutable
 `markov_weight` directly into `tcgen05` SMEM with `0 B` persistent VRAM and zero
@@ -12,19 +14,19 @@ from evoserve_compile import cuda
 
 
 def compile(request):
-    """Compile `dspark_markov_sm100.cu` into a `cuda.native` module."""
+    """Compile `markov_argmax_sm100.cu` into a `cuda.native` module."""
     if not request.target.tensor_memory:
         raise SystemExit(
-            f"dspark_markov_sm100 requires a Blackwell target with tcgen05 "
+            f"markov_argmax_sm100 requires a Blackwell target with tcgen05 "
             f"tensor memory, not {request.target.name}"
         )
 
     kernel = request.field("kernel")
-    if kernel != "dspark_markov_argmax_native":
-        raise SystemExit(f"unknown dspark_markov_sm100 kernel {kernel!r}")
+    if kernel != "markov_argmax":
+        raise SystemExit(f"unknown markov_argmax_sm100 kernel {kernel!r}")
 
     unit = cuda.Unit(
-        source=request.package / "dspark_markov_sm100.cu",
+        source=request.package / "markov_argmax_sm100.cu",
         standard="c++20",
     )
     cuda.native(request, [unit], libraries=["cuda"])

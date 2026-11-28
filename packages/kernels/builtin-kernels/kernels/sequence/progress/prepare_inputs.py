@@ -32,7 +32,10 @@ step:
   proposal there. A draw is Philox4x32-10 at the counter ``[position, 0, stage,
   0]`` under the request's key, its first word's high 24 bits as a uniform in
   ``[0, 1)``: the base's ``philox`` addressing, so a draw does not depend on
-  the batch or the step;
+  the batch or the step. In a deployment whose drafter draws its drafts, each
+  token also takes ``DRAFT_DRAWS`` draft draws, rows ``2 + d`` of ``draws``:
+  stage 2 at its draw position plus ``1 + d``, the draw of the draft at depth
+  ``d`` a drafter proposes after the token the step chooses there;
 - every token states the token after it (``following``, which a context
   whose entry at a position embeds the next token reads): for a staged token
   the next staged token of its row, for a staged row's last token the prompt
@@ -41,9 +44,15 @@ step:
   device, and the prompt's last token); and the position its draws are taken
   at (``drawn``), which ``commit`` continues the slot's sampling position
   from;
+- every token states its row of the slots' draft distributions
+  (``draft_rows``, ``[slots + 1, width - 1, vocabulary]`` read as rows): the
+  distribution a proposed token ``t`` of a row on the device was drawn from,
+  ``slot · (width - 1) + t - 1``, which ``commit`` installed with the
+  proposal; ``-1`` for a token drawn from none (a row's first, a staged
+  token, a column that holds no proposal);
 - a row's tokens past its count, up to its extent in the step's layout, are
   padding: id 0, no parent, position 0, no cache slot, draws 0, no following
-  token, draw position 0;
+  token, draw position 0, no draft row;
 - every row states the pages of its recurrent state, one a layer field of the
   overwritten context: its state table ``state_tables[r, f]`` holds, for field
   ``f``, the live page in column 0 and in column ``k >= 1`` the page that keeps
@@ -82,6 +91,11 @@ NO_PAGE = tl.constexpr(-1)
 
 # The fields of a row of `rows`.
 FIELDS = tl.constexpr(6)
+
+# The Philox stage of a drafter's draws (`ACCEPTANCE_STAGE` + 1 of the base's
+# `philox` addressing): a draft's own, apart from the target's choice (0) and
+# the acceptance draw (1) at the same position.
+DRAFT_STAGE = tl.constexpr(2)
 
 
 @triton.jit
@@ -188,7 +202,7 @@ def prepare_inputs(
     parents,  # *i32 [tokens]
     positions,  # *i32 [tokens]
     slots,  # *u32 [layers, tokens]
-    draws,  # *f32 [2, tokens]
+    draws,  # *f32 [2 + DRAFT_DRAWS, tokens]
     seq_lens,  # *u32 [rows]
     checkpoints,  # *u32 [rows]
     state_pages,  # *i64 [fields, rows]
@@ -196,6 +210,7 @@ def prepare_inputs(
     refused,  # *u32 [rows]
     following,  # *u32 [tokens]
     drawn,  # *i32 [tokens]
+    draft_rows,  # *i32 [tokens]
     tokens,  # the step's tokens: the stride of `draws` and of `slots`
     layers,  # the layers of `tables` and `slots`
     pages,  # columns per row of `tables`
@@ -205,6 +220,7 @@ def prepare_inputs(
     page_tokens: tl.constexpr,
     block: tl.constexpr,
     FIELD_BLOCK: tl.constexpr,  # noqa: N803
+    DRAFT_DRAWS: tl.constexpr,  # noqa: N803
 ):
     row = tl.program_id(0)
     rows_count = tl.num_programs(0)
@@ -347,6 +363,18 @@ def prepare_inputs(
         after = tl.where(t + 1 < count, next_staged, chunk_following)
         after = tl.where(is_staged, after, NONE)
 
+        # The row of the slots' draft distributions a proposed token was drawn
+        # from: the slot's row of `width - 1` columns, the token's column less
+        # the next token's.
+        proposed = (
+            real
+            & (~is_staged)
+            & (t > 0)
+            & (t < width)
+            & (raw_device_id != NONE)
+        )
+        draft_row = slot * (width - 1) + t.to(tl.int64) - 1
+
         sample = _uniform(key0, key1, drawn_at, 0)
         accept = _uniform(key0, key1, drawn_at, 1)
 
@@ -359,6 +387,13 @@ def prepare_inputs(
         )
         tl.store(draws + at, tl.where(real, sample, 0.0), mask=inside)
         tl.store(draws + tokens + at, tl.where(real, accept, 0.0), mask=inside)
+        for depth in range(DRAFT_DRAWS):
+            draft = _uniform(key0, key1, drawn_at + 1 + depth, DRAFT_STAGE)
+            tl.store(
+                draws + (2 + depth) * tokens + at,
+                tl.where(real, draft, 0.0),
+                mask=inside,
+            )
         tl.store(
             following + at,
             tl.where(real, after, NONE).to(tl.uint32),
@@ -366,6 +401,11 @@ def prepare_inputs(
         )
         tl.store(
             drawn + at, tl.where(real, drawn_at, 0).to(tl.int32), mask=inside
+        )
+        tl.store(
+            draft_rows + at,
+            tl.where(proposed, draft_row, -1).to(tl.int32),
+            mask=inside,
         )
 
     tl.store(refused + row, tl.max(denied_any, axis=0).to(tl.uint32))

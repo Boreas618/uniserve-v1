@@ -45,6 +45,13 @@ an infinity where such a value overflowed FP16: decode replaces a hidden lane's
 value by zero before the product (`0 · inf` is NaN), and prefill never loads a
 key past the last one its tile sees.
 
+A sliding-window call (`WINDOW`, a compile-time count; zero for none) shows a
+query at position `p` the keys `p - WINDOW + 1 .. p` alone, as Hugging Face's
+sliding mask does. Both programs start their traversal at the earliest key a
+program's queries see rather than at key zero, so the window bounds what they
+read as well as what they weigh: the context of such a layer releases the
+blocks wholly before the window, and their entries name no page.
+
 A key whose table entry names no page is no key. The tables are read as i32,
 in which the entry that names none (`u32::MAX`, the device arena's `NO_PAGE`)
 is -1: a row whose stated keys run past the pages its table names (a padding
@@ -151,6 +158,7 @@ def _paged_attention_decode_kernel(
     GROUP: tl.constexpr,
     QUANTIZED: tl.constexpr,
     OUT_BF16: tl.constexpr,
+    WINDOW: tl.constexpr,
 ):
     row = tl.program_id(0)
     head = tl.program_id(1)
@@ -194,7 +202,14 @@ def _paged_attention_decode_kernel(
     running_sum = tl.zeros((), tl.float32)
     accumulator = tl.zeros((HEAD_DIM,), tl.float32)
 
-    for index in range(0, pages):
+    # The row's one query is its last key, `seq_len - 1`; a window sees the
+    # keys from `seq_len - WINDOW`, and the pages wholly before that key are
+    # never read (the context may have released them).
+    if WINDOW > 0:
+        first_key = tl.maximum(seq_len - WINDOW, 0)
+    else:
+        first_key = 0
+    for index in range(first_key // PAGE, pages):
         page = tl.load(page_table_ptr + row * max_pages + index).to(tl.int64)
         # An entry that names no page reads -1: none of its lanes is a key.
         named = page >= 0
@@ -232,6 +247,9 @@ def _paged_attention_decode_kernel(
         # normaliser. Their values are zeroed, so a stale non-finite value meets
         # a zero weight as zero rather than as NaN.
         live = (lanes < seq_len - index * PAGE) & named
+        if WINDOW > 0:
+            # The first page read may begin before the window.
+            live = live & (lanes >= first_key - index * PAGE)
         scores = tl.where(live, scores, float("-inf"))
         values = tl.where(live[:, None], values, 0.0)
 
@@ -333,6 +351,7 @@ def _attend(
     QUANTIZED: tl.constexpr,
     F16_SCORES: tl.constexpr,
     MASKED: tl.constexpr,
+    WINDOW: tl.constexpr,
 ):
     """One key tile of the online softmax, on the tensor cores.
 
@@ -341,9 +360,10 @@ def _attend(
 
     `key_heads` and `value_heads` are the planes' bases at the tile's key-value
     head. An unmasked tile (`MASKED` false) lies wholly before every live pair's
-    own key and below `end`, so it needs neither the causal mask nor masked
-    loads; a masked tile loads only its keys below `end` and scores a key after
-    a pair's own key `-inf`.
+    own key, inside every live pair's window and below `end`, so it needs
+    neither mask nor masked loads; a masked tile loads only its keys below
+    `end` and scores `-inf` a key after a pair's own key or, under a `WINDOW`,
+    a key at least `WINDOW` before it.
     """
     keys = key_start + lanes
     present = keys < end
@@ -394,7 +414,11 @@ def _attend(
     if MASKED:
         # A key after a pair's own key is in its future, and a key not loaded is
         # after every live pair's: both score `-inf` and weigh exactly zero.
-        scores = tl.where(keys[None, :] <= own[:, None], scores, float("-inf"))
+        seen = keys[None, :] <= own[:, None]
+        if WINDOW > 0:
+            # So does a key that left the pair's window.
+            seen = seen & (keys[None, :] > own[:, None] - WINDOW)
+        scores = tl.where(seen, scores, float("-inf"))
     # A key of no page scores `-inf` for every pair.
     scores = tl.where(loaded[None, :], scores, float("-inf"))
 
@@ -456,6 +480,7 @@ def _attend_key(
     dims,
     PAGE: tl.constexpr,
     QUANTIZED: tl.constexpr,
+    WINDOW: tl.constexpr,
 ):
     """One key of the online softmax in f32 on the CUDA cores, for every pair.
 
@@ -491,6 +516,8 @@ def _attend_key(
 
     scores = tl.sum(query * decoded_key[None, :], axis=1) * softmax_scale
     visible = (key <= own) & named
+    if WINDOW > 0:
+        visible = visible & (key > own - WINDOW)
     scores = tl.where(visible, scores, float("-inf"))
 
     new_max = tl.maximum(running_max, scores)
@@ -546,6 +573,7 @@ def _paged_attention_prefill_kernel(
     TILE: tl.constexpr,
     TENSOR_CORES: tl.constexpr,
     F16_SCORES: tl.constexpr,
+    WINDOW: tl.constexpr,
 ):
     """One tile of a batch row's query tokens, over the keys they see, causally.
 
@@ -608,6 +636,13 @@ def _paged_attention_prefill_kernel(
     E4M3 page (it holds no infinity) nor a BF16 page of a BF16 model (it cannot
     overflow) holds. The CUDA-core loop replaces a value a pair does not see by
     zero, so an FP16 page's overflow reaches only the pairs that see it.
+
+    **The window.** Under a `WINDOW`, a pair sees the keys `own - WINDOW + 1 ..
+    own`. The tile reads from the tile of keys holding its first live pair's
+    earliest key, so a key before every live pair's window is never loaded and
+    a block the context released before the window is never addressed; the
+    tiles inside every live pair's window and before its first own key run
+    unmasked, and the tiles on either side of them masked.
     """
     BLOCK_M: tl.constexpr = BLOCK_Q * GROUP_PAD
     # The operator's `check` holds every view to a sixteen-byte base and to
@@ -720,12 +755,54 @@ def _paged_attention_prefill_kernel(
     table = page_table_ptr + row * max_pages
     key_heads = key_ptr + kv_head * k_stride_heads
     value_heads = value_ptr + kv_head * v_stride_heads
+    # The earliest key any live pair sees: the first live pair's window start.
+    if WINDOW > 0:
+        earliest = tl.maximum(context + start - WINDOW + 1, 0)
+    else:
+        earliest = 0
     if TENSOR_CORES:
         # The tiles before the first live pair's own key are seen whole by every
-        # live pair and run unmasked.
+        # live pair that sees them at all; under a window, only those from the
+        # last live pair's window start on are seen by every live pair, and
+        # those run unmasked.
         whole = tl.maximum(context + start + 1, 0) // TILE * TILE
         lanes = tl.arange(0, TILE)
-        for key_start in range(0, whole, TILE):
+        if WINDOW > 0:
+            begin = earliest // TILE * TILE
+            clear = tl.minimum(
+                tl.cdiv(tl.maximum(end - WINDOW, 0), TILE) * TILE, whole
+            )
+            for key_start in range(begin, clear, TILE):
+                running_max, running_sum, accumulator = _attend(
+                    query,
+                    own,
+                    running_max,
+                    running_sum,
+                    accumulator,
+                    key_start,
+                    end,
+                    table,
+                    key_heads,
+                    value_heads,
+                    key_scale_ptr,
+                    value_scale_ptr,
+                    k_stride_pages,
+                    k_stride_tokens,
+                    v_stride_pages,
+                    v_stride_tokens,
+                    softmax_scale,
+                    dims,
+                    lanes,
+                    PAGE,
+                    TILE,
+                    QUANTIZED,
+                    F16_SCORES,
+                    True,
+                    WINDOW,
+                )
+        else:
+            clear = 0
+        for key_start in range(clear, whole, TILE):
             running_max, running_sum, accumulator = _attend(
                 query,
                 own,
@@ -751,6 +828,7 @@ def _paged_attention_prefill_kernel(
                 QUANTIZED,
                 F16_SCORES,
                 False,
+                WINDOW,
             )
         for key_start in range(whole, end, TILE):
             running_max, running_sum, accumulator = _attend(
@@ -778,9 +856,10 @@ def _paged_attention_prefill_kernel(
                 QUANTIZED,
                 F16_SCORES,
                 True,
+                WINDOW,
             )
     else:
-        for key in range(0, end):
+        for key in range(earliest, end):
             running_max, running_sum, accumulator = _attend_key(
                 query,
                 own,
@@ -801,6 +880,7 @@ def _paged_attention_prefill_kernel(
                 dims,
                 PAGE,
                 QUANTIZED,
+                WINDOW,
             )
 
     # A pair that saw no key has a zero accumulator and a zero normaliser: it

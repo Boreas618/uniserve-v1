@@ -27,4 +27,8 @@ impl Processor for Qwen3Processor {
     fn parse(&self, completion: &Completion) -> evoserve::Result<Vec<u8>> {
         self.0.parse(completion)
     }
+
+    fn delimiters(&self) -> Vec<String> {
+        self.0.delimiters()
+    }
 }

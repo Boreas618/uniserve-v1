@@ -467,6 +467,7 @@ def test_each_layer_attends_through_its_own_table_in_decode_and_prefill(
             GROUP=group,
             QUANTIZED=False,
             OUT_BF16=True,
+            WINDOW=0,
         )
         torch.cuda.synchronize()
         for row, length in enumerate(lengths):
@@ -527,6 +528,7 @@ def test_each_layer_attends_through_its_own_table_in_decode_and_prefill(
             TILE=tile,
             TENSOR_CORES=True,
             F16_SCORES=False,
+            WINDOW=0,
             num_warps=8,
             num_stages=2,
         )
