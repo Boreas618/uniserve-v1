@@ -261,6 +261,44 @@ impl Op for Sample {
     }
 }
 
+/// Overwrites each row's logits with the distribution [`Sample`] draws that row's token from,
+/// under the same sampling record the step lends (`evoserve::sampling::lent`).
+///
+/// The logits are contiguous `[rows, vocabulary]` F32. Row `r` becomes the probability of each
+/// token: a token of the row's kept set (its shaping, then top-k, nucleus and min-p, ties at the
+/// boundary kept lowest token id first) holds its mass over the kept total, and every other token
+/// zero. A step whose rows are all greedy, which `sample` serves by each row's largest shaped
+/// logit, gets one-hot rows at that choice (an all-zero row where the row holds no numeric
+/// logit). In a step that draws, a row whose kept set is unusable becomes all zero, and the
+/// record's validity reports it as `sample` reports it. A step that lends no record (a
+/// drafter's) gets one-hot rows at each row's largest raw logit.
+///
+/// The operator reads the logits before it overwrites them, so a step that also samples or
+/// scores the same logits calls those operators first.
+pub struct Distribution;
+
+pub struct DistributionArgs<'a> {
+    /// `[rows, vocabulary]` F32, contiguous: read as the rows' logits, written as their
+    /// distributions.
+    pub logits: &'a mut Tensor,
+}
+
+impl Op for Distribution {
+    const NAME: &'static str = "distribution";
+    type Args<'a> = DistributionArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut DistributionArgs<'_>) -> Vec<Arg<'a>> {
+        vec![Arg::Write(arguments.logits)]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<DistributionArgs<'a>> {
+        let [logits] = listed(Self::NAME, arguments)?;
+        Ok(DistributionArgs {
+            logits: logits.write()?,
+        })
+    }
+}
+
 /// `residual = x + residual`, then `out = rms_norm(residual) · weight` (or `· (1 + weight)`).
 pub struct AddRmsNorm;
 
