@@ -3680,12 +3680,13 @@ mod tests {
         for slot in 1..=2 {
             for position in 0..3 {
                 assert!(tables.writable(slot, 0, position));
-                assert_eq!(tables.pages(slot, 0, position).len(), 2);
+                // A block is one page, its layers' pages inside it.
+                assert_eq!(tables.pages(slot, 0, position).len(), 1);
                 pages.extend_from_slice(tables.pages(slot, 0, position));
             }
             assert!(tables.pages(slot, 0, 3).is_empty());
             assert!(tables.writable(slot, 1, 0));
-            assert_eq!(tables.pages(slot, 1, 0).len(), 2);
+            assert_eq!(tables.pages(slot, 1, 0).len(), 1);
             pages.extend_from_slice(tables.pages(slot, 1, 0));
         }
         assert_eq!(
@@ -3711,7 +3712,7 @@ mod tests {
         // Slot 1's next block of the attention context is not where its previous one ends.
         let first = tables.pages(1, 0, 0);
         let next = tables.pages(1, 0, 1);
-        assert_ne!(first[1].offset + first[1].bytes, next[0].offset);
+        assert_ne!(first[0].offset + first[0].bytes, next[0].offset);
     }
 
     #[test]

@@ -2,7 +2,10 @@
 //! address the arena through.
 //!
 //! Every table entry is a page's index in the device arena at its alignment, its byte offset
-//! divided by it, [`NO_PAGE`] where a position holds no page:
+//! divided by it, [`NO_PAGE`] where a position holds no page. A change states the block the buffer
+//! pool placed, one range; each page a kernel reads lies at its offset in it
+//! ([`super::layout::Class::offsets`]), so an entry is the block's offset plus the page's, divided
+//! by the page's alignment:
 //!
 //! | Table | Shape | Entry |
 //! | --- | --- | --- |
@@ -39,10 +42,20 @@ struct Appended {
     layers: usize,
     /// The alignment its pages lie at, which an entry counts in.
     align: u64,
+    /// The bytes of a block, and where each layer's page lies in it.
+    block: u64,
+    offsets: Vec<u64>,
     /// `[layers, slots + 1, width]` row-major.
     pages: Vec<u32>,
     /// `[slots + 1, width]` row-major.
     writable: Vec<u32>,
+}
+
+/// The pages of one overwritten class's block, in the order of its layer fields.
+struct Block {
+    bytes: u64,
+    aligns: Vec<u64>,
+    offsets: Vec<u64>,
 }
 
 /// The device tables: see the module documentation.
@@ -52,8 +65,9 @@ pub(crate) struct PageTables {
     /// The state table's columns: the live page and a checkpoint after every block a row holds.
     columns: usize,
     appended: Vec<Appended>,
-    /// The overwritten classes: each class's number, its first field and its fields' alignments.
-    overwritten: Vec<(u8, usize, Vec<u64>)>,
+    /// The overwritten classes: each class's number, its first field, and its block: its bytes,
+    /// each page's alignment and where each page lies in it.
+    overwritten: Vec<(u8, usize, Block)>,
     /// `[slots + 1, fields, columns]` row-major; empty for a model of no overwritten context.
     state: Vec<u32>,
     /// `[fields]`: every layer field's alignment.
@@ -95,6 +109,10 @@ impl PageTables {
                 class,
                 layers: appended.layers as usize,
                 align: appended.align,
+                block: appended.block_bytes(),
+                offsets: (0..appended.layers)
+                    .map(|layer| appended.layer_offset(layer))
+                    .collect(),
                 pages: vec![NO_PAGE; appended.layers as usize * rows * width],
                 writable: vec![0; rows * width],
             })
@@ -102,8 +120,12 @@ impl PageTables {
         let overwritten = layout
             .overwritten()
             .map(|(class, overwritten)| {
-                let aligns = overwritten.pages().map(|page| page.align).collect();
-                (class, overwritten.first, aligns)
+                let block = Block {
+                    bytes: overwritten.bytes,
+                    aligns: overwritten.pages().map(|page| page.align).collect(),
+                    offsets: overwritten.offsets.clone(),
+                };
+                (class, overwritten.first, block)
             })
             .collect();
         let fields = layout.fields.len();
@@ -320,8 +342,12 @@ impl PageTables {
                 if position >= self.width {
                     return Err(refusal(format!("a row holds {} blocks", self.width)));
                 }
-                let entries = indices(change.pages.as_deref(), appended.layers, |_| appended.align)
-                    .map_err(refusal)?;
+                let entries = indices(
+                    change.pages.as_deref(),
+                    (appended.block, &appended.offsets),
+                    |_| appended.align,
+                )
+                .map_err(refusal)?;
                 let rows = self.slots + 1;
                 for (layer, entry) in entries.into_iter().enumerate() {
                     let word = (layer * rows + row) * self.width + position;
@@ -332,7 +358,7 @@ impl PageTables {
                 continue;
             }
 
-            let Some((_, first, aligns)) = self
+            let Some((_, first, block)) = self
                 .overwritten
                 .iter()
                 .find(|(class, ..)| *class == change.class)
@@ -345,8 +371,12 @@ impl PageTables {
                     self.columns
                 )));
             }
-            let entries = indices(change.pages.as_deref(), aligns.len(), |field| aligns[field])
-                .map_err(refusal)?;
+            let entries = indices(
+                change.pages.as_deref(),
+                (block.bytes, &block.offsets),
+                |field| block.aligns[field],
+            )
+            .map_err(refusal)?;
             let fields = self.aligns.len();
             for (field, entry) in entries.into_iter().enumerate() {
                 let word = (row * fields + first + field) * self.columns + position;
@@ -403,32 +433,39 @@ impl PageTables {
     }
 }
 
-/// The table entries of one block's `pages`, `count` of them, page `i` at alignment `align(i)`:
-/// [`NO_PAGE`] each for no block.
+/// The table entries of the pages of one block, `pages` as the buffer pool placed it: one range
+/// of `bytes`, page `i` at `offsets[i]` in it and at alignment `align(i)`; [`NO_PAGE`] each for
+/// no block.
 fn indices(
     pages: Option<&[Page]>,
-    count: usize,
+    (bytes, offsets): (u64, &[u64]),
     align: impl Fn(usize) -> u64,
 ) -> std::result::Result<Vec<u32>, String> {
     let Some(pages) = pages else {
-        return Ok(vec![NO_PAGE; count]);
+        return Ok(vec![NO_PAGE; offsets.len()]);
     };
-    if pages.len() != count {
-        return Err(format!("{} pages for a block of {count}", pages.len()));
+    let [block] = pages else {
+        return Err(format!("{} pages for a block of one", pages.len()));
+    };
+    if block.bytes != bytes {
+        return Err(format!(
+            "a block of {} bytes for a class of {bytes}",
+            block.bytes
+        ));
     }
 
-    pages
+    offsets
         .iter()
         .enumerate()
-        .map(|(index, page)| {
+        .map(|(index, &offset)| {
             let align = align(index);
-            let entry = page.offset / align.max(1);
+            let at = block.offset + offset;
+            let entry = at / align.max(1);
             match u32::try_from(entry) {
-                Ok(entry) if page.offset.is_multiple_of(align) && entry != NO_PAGE => Ok(entry),
+                Ok(entry) if at.is_multiple_of(align) && entry != NO_PAGE => Ok(entry),
                 _ => Err(format!(
-                    "its page at byte {} does not lie at a multiple of its alignment {align} a \
-                     table entry counts",
-                    page.offset
+                    "its page at byte {at} does not lie at a multiple of its alignment {align} a \
+                     table entry counts"
                 )),
             }
         })
@@ -441,8 +478,8 @@ mod tests {
     use crate::memory::context::{ContextLayout, StateField};
 
     /// A model of two attention layers of one 64-wide head and one recurrent layer of a
-    /// convolution window, in blocks of 16 positions: class 0 its keys and values, 4 KiB a page
-    /// aligned at 4 KiB, class 1 its state, one page of 512 bytes.
+    /// convolution window, in blocks of 16 positions: class 0 its keys and values, a block of two
+    /// pages of 4 KiB aligned at 4 KiB, class 1 its state, a block of one page of 512 bytes.
     fn layout() -> CacheLayout {
         let field = |name: &str, dims: &[usize]| StateField {
             name: name.to_owned(),
@@ -465,7 +502,7 @@ mod tests {
         }
     }
 
-    /// A placed block names its page index in every layer's table and is writable there; a
+    /// A placed block names its layers' page indices in their tables and is writable there; a
     /// state block names its live column; a change to no entry clears both.
     #[test]
     fn a_change_states_each_layer_s_page_index_and_the_block_s_writable_bit() {
@@ -483,15 +520,16 @@ mod tests {
         tables
             .apply(
                 &[
-                    change(0, 1, Some(vec![page(8 << 10, 4096), page(40 << 10, 4096)])),
+                    change(0, 1, Some(vec![page(8 << 10, 8192)])),
                     change(1, 0, Some(vec![page(1536, 512)])),
                 ],
                 None,
             )
             .unwrap();
         let pages = tables.host_pages(0);
-        // Layer `l`, row of slot 2 (row 1) of three rows, block 1.
-        assert_eq!((pages[3 + 1], pages[9 + 3 + 1]), (2, 10));
+        // Layer `l`, row of slot 2 (row 1) of three rows, block 1: the block's first page and
+        // the page after it.
+        assert_eq!((pages[3 + 1], pages[9 + 3 + 1]), (2, 3));
         assert_eq!(tables.appended[0].writable[3 + 1], 1);
         // Slot 2's row of one field of four columns, its live column.
         assert_eq!(tables.host_state()[4], 3);
@@ -501,8 +539,8 @@ mod tests {
         assert_eq!(tables.appended[0].writable[3 + 1], 0);
     }
 
-    /// A page off its alignment, a block of other pages than its class holds and a position past
-    /// a row are refused, and nothing changes.
+    /// A block off its alignment, a block of other bytes than its class's, a block stated as
+    /// several pages and a position past a row are refused, and nothing changes.
     #[test]
     fn a_change_the_tables_cannot_address_changes_nothing() {
         let mut tables = PageTables::meta(&layout(), 2, 3).unwrap();
@@ -515,12 +553,156 @@ mod tests {
             writable: true,
         };
 
-        let misaligned = change(0, vec![page(512, 4096), page(4096, 4096)]);
+        let misaligned = change(0, vec![page(512, 8192)]);
         let short = change(0, vec![page(0, 4096)]);
-        let past = change(3, vec![page(0, 4096), page(4096, 4096)]);
-        for refused in [misaligned, short, past] {
+        let split = change(0, vec![page(0, 4096), page(4096, 4096)]);
+        let past = change(3, vec![page(0, 8192)]);
+        for refused in [misaligned, short, split, past] {
             assert!(tables.apply(&[refused], None).is_err());
         }
         assert!(tables.host_pages(0).iter().all(|&entry| entry == NO_PAGE));
+    }
+
+    /// The tables of `layout` given one block of each class at byte `at`: each page's address as
+    /// a kernel reads it (its entry times its alignment), appended classes' layer by layer, then
+    /// the overwritten classes' layer fields in order.
+    fn addresses(layout: &CacheLayout, at: u64) -> Vec<Vec<u64>> {
+        let mut tables = PageTables::meta(layout, 1, 1).unwrap();
+        let changes: Vec<Change> = layout
+            .classes
+            .iter()
+            .enumerate()
+            .map(|(class, shape)| {
+                let [(bytes, _)] = shape.pages()[..] else {
+                    panic!("a block of class {class} is one page");
+                };
+                Change {
+                    slot: 1,
+                    class: class as u8,
+                    position: 0,
+                    pages: Some(vec![page(at, bytes)]),
+                    reset: false,
+                    writable: true,
+                }
+            })
+            .collect();
+        tables.apply(&changes, None).unwrap();
+
+        let mut addresses: Vec<Vec<u64>> = layout
+            .appended()
+            .map(|(class, appended)| {
+                let entries = tables.host_pages(class);
+                // `[layers, 2 rows, 1 block]`: slot 1's row is row 0.
+                (0..appended.layers as usize)
+                    .map(|layer| u64::from(entries[layer * 2]) * appended.align)
+                    .collect()
+            })
+            .collect();
+        let state = tables.host_state();
+        let columns = 2;
+        addresses.push(
+            layout
+                .fields
+                .iter()
+                .enumerate()
+                .map(|(field, page)| u64::from(state[field * columns]) * page.align)
+                .collect(),
+        );
+        addresses
+    }
+
+    /// A kernel reads each page of a placed block at the block's offset plus the page's place in
+    /// it, the place [`CacheLayout`] states: the same address the tables gave a page the buffer
+    /// pool placed there on its own. Every page lies at a multiple of its alignment, inside its
+    /// block, apart from the block's other pages. Shown for Qwen3.6-35B-A3B on one of four
+    /// tensor ranks (ten attention layers of one 256-wide key and value head in BF16, thirty gated
+    /// delta layers of a 3 x 2048 convolution window and 8 heads of 128 x 128 state matrices) and
+    /// a dense model of 36 attention layers of two 128-wide heads, in blocks of 64 positions.
+    #[test]
+    fn a_kernel_reads_each_page_of_a_block_at_its_place_in_the_block() {
+        let field = |name: &str, dims: &[usize]| StateField {
+            name: name.to_owned(),
+            dtype: DType::BF16,
+            dims: dims.to_vec(),
+        };
+        let attention = |heads: usize, width: usize, layers: u32| {
+            let fields = vec![
+                field("keys", &[heads, width]),
+                field("values", &[heads, width]),
+            ];
+            ContextLayout::appended_planes("kv", (0, 0), layers, fields)
+        };
+        let gated_delta = vec![
+            vec![
+                field("window", &[3, 2048]),
+                field("matrices", &[8, 128, 128])
+            ];
+            30
+        ];
+        let hybrid = [
+            attention(1, 256, 10),
+            ContextLayout::overwritten("gated_delta", 0, gated_delta),
+        ];
+        let dense = [attention(2, 128, 36)];
+
+        // A block 64 MiB into the arena, a multiple of every class's alignment.
+        let at = 64 << 20;
+        for contexts in [&hybrid[..], &dense[..]] {
+            let layout = CacheLayout::new(contexts, 64, DType::BF16).unwrap();
+            let read = addresses(&layout, at);
+
+            let mut placed: Vec<Vec<(u64, u64, u64)>> = layout
+                .appended()
+                .map(|(_, appended)| {
+                    (0..appended.layers)
+                        .map(|layer| {
+                            (
+                                at + appended.layer_offset(layer),
+                                appended.bytes,
+                                appended.align,
+                            )
+                        })
+                        .collect()
+                })
+                .collect();
+            placed.push(
+                layout
+                    .overwritten()
+                    .flat_map(|(_, overwritten)| {
+                        overwritten
+                            .pages()
+                            .zip(&overwritten.offsets)
+                            .map(|(page, &offset)| (at + offset, page.bytes, page.align))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect(),
+            );
+
+            for (class, (read, placed)) in read.iter().zip(&placed).enumerate() {
+                let expected: Vec<u64> = placed.iter().map(|&(address, ..)| address).collect();
+                assert_eq!(read, &expected, "class {class}");
+                let block = layout
+                    .classes
+                    .get(class)
+                    .map_or(0, |shape| shape.pages()[0].0);
+                let mut ranges: Vec<(u64, u64)> = placed
+                    .iter()
+                    .map(|&(address, bytes, align)| {
+                        assert!(
+                            address.is_multiple_of(align),
+                            "a page at {address}, align {align}"
+                        );
+                        (address, address + bytes)
+                    })
+                    .collect();
+                ranges.sort_unstable();
+                for pair in ranges.windows(2) {
+                    assert!(pair[0].1 <= pair[1].0, "pages {pair:?} overlap");
+                }
+                if let (Some(first), Some(last)) = (ranges.first(), ranges.last()) {
+                    assert!(first.0 >= at && (block == 0 || last.1 <= at + block));
+                }
+            }
+        }
     }
 }

@@ -1,15 +1,24 @@
 //! The pages of the contexts a model declares, as the rank lays them out in its device arena.
 //!
-//! The buffer pool places every page of a request's contexts in the arena of its group: a byte
-//! range at a multiple of the page's alignment, which its allocator chose (`evoserve::allocator`).
-//! Which pages a block of a context holds, how many bytes each takes and at which alignment a
-//! kernel reads it are facts of the model's declarations alone, derived here once and stated to
-//! the buffer pool with the session's classes (`storage::runtime::Class::pages`):
+//! The buffer pool places every block of a request's contexts in the arena of its group: a byte
+//! range at a multiple of the block's alignment, which its allocator chose (`evoserve::allocator`).
+//! A block is one range: the pages a kernel reads lie back to back inside it, each at an offset
+//! the layout fixes, so the pool, its allocator and its tables place, move and copy a block of a
+//! context as one page whatever the model's layer count, and a step's growth asks the allocator
+//! one demand per block. Which pages a block of a context holds, how many bytes each takes, where
+//! it lies in the block and at which alignment a kernel reads it are facts of the model's
+//! declarations alone, derived here once; the block's bytes and alignment are stated to the
+//! buffer pool with the session's classes (`storage::runtime::Class::pages`, one page each):
 //!
 //! | Context | Block | Page |
 //! | --- | --- | --- |
-//! | Appended ([`Appended`]) | `positions` positions of the request | One per layer: the layer's entries of every field of the block, each field's part from a multiple of [`PART_ALIGN`] bytes ([`Part`]) |
-//! | Overwritten ([`Overwritten`]) | The request's state | One per layer and field: one request's state of the field ([`StatePage`]) |
+//! | Appended ([`Appended`]) | `positions` positions of the request: its layers' pages in layer order ([`Appended::layer_offset`]) | One per layer: the layer's entries of every field of the block, each field's part from a multiple of [`PART_ALIGN`] bytes ([`Part`]) |
+//! | Overwritten ([`Overwritten`]) | The request's state: its pages in decreasing alignment, each alignment's in layer and field order ([`Overwritten::page_offset`]) | One per layer and field: one request's state of the field ([`StatePage`]) |
+//!
+//! Every page lies at a multiple of its own alignment in the arena: the block lies at a multiple
+//! of the largest of its pages' alignments, an appended block's pages are of one size, and an
+//! overwritten block's pages lie in decreasing alignment, every alignment a power of two that
+//! divides the bytes of every page before it, so no page needs padding before it.
 //!
 //! A page's alignment is the largest power of two dividing its bytes, at most [`MAX_ALIGN`]
 //! ([`align_of`]): a table entry is a page's offset divided by it, so the attention kernels read
@@ -122,6 +131,17 @@ impl Appended {
     pub fn part(&self, name: &str) -> Option<&Part> {
         self.parts.iter().find(|part| part.name == name)
     }
+
+    /// The bytes of one block: every layer's page, back to back.
+    pub fn block_bytes(&self) -> u64 {
+        self.bytes * u64::from(self.layers)
+    }
+
+    /// Where layer `layer`'s page lies in a block, in bytes from the block's first: the pages lie
+    /// back to back in layer order.
+    pub fn layer_offset(&self, layer: u32) -> u64 {
+        self.bytes * u64::from(layer)
+    }
 }
 
 /// One page of an overwritten context: one request's state of one field of one layer.
@@ -157,13 +177,65 @@ pub struct Overwritten {
     /// ([`CacheLayout::fields`]): the row of the state tables and of the step's page columns its first
     /// layer's first field takes.
     pub first: usize,
+    /// Where each page lies in a block, in bytes from the block's first, in the order of
+    /// [`Self::pages`] ([`state_offsets`]).
+    pub offsets: Vec<u64>,
+    /// The bytes of one block: every page's.
+    pub bytes: u64,
+    /// The alignment a block lies at: the largest of its pages'.
+    pub align: u64,
 }
 
 impl Overwritten {
+    /// The context `name`'s pages `layers`, its first page `first` among the layer fields of every
+    /// overwritten context, laid out in one block ([`state_offsets`]).
+    pub fn new(name: String, layers: Vec<Vec<StatePage>>, first: usize) -> Self {
+        let pages: Vec<&StatePage> = layers.iter().flatten().collect();
+        let (offsets, bytes, align) = state_offsets(&pages);
+        Self {
+            name,
+            layers,
+            first,
+            offsets,
+            bytes,
+            align,
+        }
+    }
+
     /// The pages of one block, layer by layer.
     pub fn pages(&self) -> impl Iterator<Item = &StatePage> {
         self.layers.iter().flatten()
     }
+
+    /// Where field `field` of layer `layer` lies in a block, in bytes from the block's first;
+    /// `None` for a page the context does not hold.
+    pub fn page_offset(&self, layer: usize, field: usize) -> Option<u64> {
+        let fields = self.layers.get(layer)?;
+        if field >= fields.len() {
+            return None;
+        }
+        let before: usize = self.layers[..layer].iter().map(Vec::len).sum();
+        self.offsets.get(before + field).copied()
+    }
+}
+
+/// Where each of `pages` (one block's, layer by layer) lies in the block, the block's bytes and
+/// its alignment: the pages in decreasing alignment, those of one alignment in their order, back
+/// to back. Every alignment is a power of two dividing its page's bytes, so the bytes before a
+/// page are a multiple of every alignment at or below its own and no page is padded; the block's
+/// alignment is the largest page's, so every page lies at a multiple of its own in the arena.
+fn state_offsets(pages: &[&StatePage]) -> (Vec<u64>, u64, u64) {
+    let mut order: Vec<usize> = (0..pages.len()).collect();
+    order.sort_by_key(|&index| std::cmp::Reverse(pages[index].align));
+
+    let mut offsets = vec![0; pages.len()];
+    let mut bytes = 0;
+    for index in order {
+        offsets[index] = bytes;
+        bytes += pages[index].bytes;
+    }
+    let align = pages.iter().map(|page| page.align).max().unwrap_or(0);
+    (offsets, bytes, align)
 }
 
 /// One class of the arena: what one context's block holds.
@@ -182,18 +254,25 @@ impl Class {
         }
     }
 
-    /// The pages of one block, `(bytes, alignment)` each, in the order a placement states them
-    /// (`storage::runtime::Completion::Place`): an appended context's layer by layer, an
-    /// overwritten context's layer by layer and each layer's fields in order.
+    /// The pages of one block as the buffer pool places them, `(bytes, alignment)` each
+    /// (`storage::runtime::Class::pages`): the block, one range that holds every page a kernel
+    /// reads ([`Self::offsets`]).
     pub fn pages(&self) -> Vec<(u64, u64)> {
         match self {
-            Self::Appended(appended) => {
-                vec![(appended.bytes, appended.align); appended.layers as usize]
-            }
-            Self::Overwritten(overwritten) => overwritten
-                .pages()
-                .map(|page| (page.bytes, page.align))
+            Self::Appended(appended) => vec![(appended.block_bytes(), appended.align)],
+            Self::Overwritten(overwritten) => vec![(overwritten.bytes, overwritten.align)],
+        }
+    }
+
+    /// Where each page a kernel reads lies in a block, in bytes from the block's first: an
+    /// appended context's layer by layer, an overwritten context's layer by layer and each layer's
+    /// fields in order, the order of the device tables' entries.
+    pub fn offsets(&self) -> Vec<u64> {
+        match self {
+            Self::Appended(appended) => (0..appended.layers)
+                .map(|layer| appended.layer_offset(layer))
                 .collect(),
+            Self::Overwritten(overwritten) => overwritten.offsets.clone(),
         }
     }
 }
@@ -255,11 +334,7 @@ impl CacheLayout {
                             .collect::<Result<Vec<_>>>()
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let overwritten = Overwritten {
-                    name: context.name.clone(),
-                    first: fields.len(),
-                    layers,
-                };
+                let overwritten = Overwritten::new(context.name.clone(), layers, fields.len());
                 fields.extend(overwritten.pages().cloned());
                 Class::Overwritten(overwritten)
             } else if context.is_paged() {
@@ -334,29 +409,39 @@ impl CacheLayout {
             .iter()
             .enumerate()
             .filter_map(|(class, layout)| {
-                let pages = match layout {
+                // One page, the block: each layer's parts at their place in it.
+                let page = match layout {
                     Class::Appended(appended) => {
-                        let parts = appended
-                            .parts
-                            .iter()
-                            .map(|part| part.described(self.positions))
-                            .collect::<Option<Vec<_>>>()?;
-                        let page = ArenaPage {
-                            bytes: appended.bytes,
+                        let mut parts = Vec::new();
+                        for layer in 0..appended.layers {
+                            for part in &appended.parts {
+                                let mut described = part.described(self.positions)?;
+                                described.offset += appended.layer_offset(layer);
+                                parts.push(described);
+                            }
+                        }
+                        ArenaPage {
+                            bytes: appended.block_bytes(),
                             parts,
-                        };
-                        vec![page; appended.layers as usize]
+                        }
                     }
-                    Class::Overwritten(overwritten) => overwritten
-                        .pages()
-                        .map(|page| {
-                            Some(ArenaPage {
-                                bytes: page.bytes,
-                                parts: vec![page.described()?],
+                    Class::Overwritten(overwritten) => {
+                        let parts = overwritten
+                            .pages()
+                            .zip(&overwritten.offsets)
+                            .map(|(page, &offset)| {
+                                let mut described = page.described()?;
+                                described.offset += offset;
+                                Some(described)
                             })
-                        })
-                        .collect::<Option<Vec<_>>>()?,
+                            .collect::<Option<Vec<_>>>()?;
+                        ArenaPage {
+                            bytes: overwritten.bytes,
+                            parts,
+                        }
+                    }
                 };
+                let pages = vec![page];
                 Some(ArenaClass {
                     class: u8::try_from(class).ok()?,
                     pages,
@@ -365,10 +450,11 @@ impl CacheLayout {
             .collect()
     }
 
-    /// The bytes one request's state takes over every overwritten context: the pages of one
-    /// block of each.
+    /// The bytes one request's state takes over every overwritten context: one block of each.
     pub fn state_bytes(&self) -> u64 {
-        self.fields.iter().map(|page| page.bytes).sum()
+        self.overwritten()
+            .map(|(_, overwritten)| overwritten.bytes)
+            .sum()
     }
 
     /// The bytes one block of every appended context takes: what `positions` positions of a
@@ -402,6 +488,11 @@ impl CacheLayout {
     pub fn digest(&self, digest: &mut ::storage::key::Digest) {
         digest.number(u64::from(self.positions));
         for class in &self.classes {
+            // The block the pool places and where each page lies in it.
+            for (bytes, align) in class.pages() {
+                digest.numbers(&[bytes, align]);
+            }
+            digest.numbers(&class.offsets());
             match class {
                 Class::Appended(appended) => {
                     digest.text(&appended.name);
@@ -492,6 +583,8 @@ impl CacheLayout {
             }
             encoding.numbers(&[appended.bytes, appended.align]);
         }
+        // Where each page lies in a block: a block's bytes are its pages' at those places.
+        encoding.numbers(&self.classes[class].offsets());
         encoding.number(u64::from(ranks));
         (content.finish(), encoding.finish())
     }
@@ -663,7 +756,8 @@ mod tests {
     }
 
     /// Qwen3.6's attention context at one rank: 64 positions of two heads of 256 keep 64 KiB of
-    /// keys and 64 KiB of values a layer, one 128 KiB page aligned at its size.
+    /// keys and 64 KiB of values a layer, one 128 KiB page aligned at its size; a block holds the
+    /// ten layers' pages back to back, placed as one range at the pages' alignment.
     #[test]
     fn an_attention_page_holds_its_layer_s_keys_then_values_aligned_at_its_size() {
         let layout = CacheLayout::new(&[keys_values(10, 2, 256)], 64, DType::BF16).unwrap();
@@ -673,7 +767,12 @@ mod tests {
 
         assert_eq!((appended.bytes, appended.align), (128 << 10, 128 << 10));
         assert_eq!(appended.parts[1].offset, 64 << 10);
-        assert_eq!(layout.classes[0].pages(), vec![(128 << 10, 128 << 10); 10]);
+        assert_eq!(
+            layout.classes[0].pages(),
+            vec![(10 * (128 << 10), 128 << 10)]
+        );
+        let offsets: Vec<u64> = (0..10).map(|layer| layer * (128 << 10)).collect();
+        assert_eq!(layout.classes[0].offsets(), offsets);
     }
 
     /// An FP8 cache stores the fields kept at every position in E4M3, and an indexer's keys,
@@ -767,7 +866,8 @@ mod tests {
             arena.iter().map(|class| class.class).collect::<Vec<_>>(),
             [0, 1]
         );
-        // Two layers' pages, each sixteen positions of two E4M3 heads of 64 elements a plane.
+        // One block of two layers' pages of 4096 bytes, each sixteen positions of two E4M3 heads
+        // of 64 elements a plane.
         let plane = |offset| PagePart {
             offset,
             rows: 16,
@@ -775,43 +875,45 @@ mod tests {
             scaled: true,
         };
         let page = ArenaPage {
-            bytes: 4096,
-            parts: vec![plane(0), plane(2048)],
+            bytes: 8192,
+            parts: vec![plane(0), plane(2048), plane(4096), plane(6144)],
         };
-        assert_eq!(arena[0].pages, vec![page; 2]);
+        assert_eq!(arena[0].pages, vec![page]);
 
-        // A layer's window then its matrices, layer after layer.
-        let window = ArenaPage {
-            bytes: 768,
-            parts: vec![PagePart {
-                offset: 0,
-                rows: 3,
-                ranges: vec![
-                    range(0, 40, 20, 20, 2),
-                    range(1, 40, 20, 20, 2),
-                    range(2, 120, 60, 60, 2),
-                ],
-                scaled: false,
-            }],
+        // One block of a layer's window then its matrices, layer after layer: the matrices of
+        // 128 KiB first in the block, then the windows of 768 bytes.
+        let window = |offset| PagePart {
+            offset,
+            rows: 3,
+            ranges: vec![
+                range(0, 40, 20, 20, 2),
+                range(1, 40, 20, 20, 2),
+                range(2, 120, 60, 60, 2),
+            ],
+            scaled: false,
         };
-        let matrices = ArenaPage {
-            bytes: 131_072,
-            parts: vec![PagePart {
-                offset: 0,
-                rows: 1,
-                ranges: vec![range(0, 4, 2, 2, 128 * 128 * 4)],
-                scaled: false,
-            }],
+        let matrices = |offset| PagePart {
+            offset,
+            rows: 1,
+            ranges: vec![range(0, 4, 2, 2, 128 * 128 * 4)],
+            scaled: false,
         };
-        assert_eq!(
-            arena[1].pages,
-            vec![window.clone(), matrices.clone(), window, matrices]
-        );
+        let block = ArenaPage {
+            bytes: 2 * 131_072 + 2 * 768,
+            parts: vec![
+                window(262_144),
+                matrices(0),
+                window(262_144 + 768),
+                matrices(131_072),
+            ],
+        };
+        assert_eq!(arena[1].pages, vec![block]);
         assert_eq!(arena[1].pages[0].parts[0].row_bytes(), 200);
     }
 
-    /// An overwritten context keeps one page per layer and field, each rounded to 256 bytes, and
-    /// its fields follow the earlier overwritten contexts' on the state tables' axis.
+    /// An overwritten context keeps one page per layer and field, each rounded to 256 bytes, in one
+    /// block whose pages lie in decreasing alignment, each at a multiple of its own, and its
+    /// fields follow the earlier overwritten contexts' on the state tables' axis.
     #[test]
     fn an_overwritten_context_keeps_a_page_per_layer_field() {
         let conv = field("conv", DType::BF16, &[3, 100]);
@@ -826,9 +928,27 @@ mod tests {
         assert_eq!(layout.contexts, vec![0, 1, 2]);
         assert_eq!(layout.fields.len(), 7);
         assert_eq!(
-            layout.classes[0].pages()[..2],
-            [(768, 256), (131_072, 131_072)]
+            layout.classes[0].pages(),
+            [(3 * 768 + 3 * 131_072, 131_072)]
         );
+        // The three matrices first, then the three windows, each layer's in order.
+        let Class::Overwritten(gdn) = &layout.classes[0] else {
+            panic!("an overwritten class");
+        };
+        let matrices = 3 * 131_072;
+        assert_eq!(
+            gdn.offsets,
+            [
+                matrices,
+                0,
+                matrices + 768,
+                131_072,
+                matrices + 2 * 768,
+                2 * 131_072
+            ]
+        );
+        assert_eq!(gdn.page_offset(1, 1), Some(131_072));
+        assert_eq!(gdn.page_offset(3, 0), None);
         let Class::Overwritten(ple) = &layout.classes[2] else {
             panic!("an overwritten class");
         };
