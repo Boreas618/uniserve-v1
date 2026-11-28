@@ -15,8 +15,13 @@
 //! - A weight of another layout ([`nn::Layout`]) is encoded: its bytes are a function of the
 //!   whole weight, and each field states its region's affine place in the weight's canonical
 //!   form, the row-major bytes [`nn::canonical`] converts the weight to and [`nn::arrange`]
-//!   converts back. Every field of the weight is of one group (the weight), and every field's
-//!   stored bytes are the whole weight's, which the group's conversion writes as one.
+//!   converts back. A layout converts each matrix of a weight (its last two axes; every leading
+//!   axis a stack of them) on its own, so the encoding group is one matrix: the fields of the
+//!   regions it holds, stored in the matrix's bytes at its place in the weight, and named by what
+//!   it holds (each field's tensor, its indices and its place) in its layout and extents. An
+//!   equal matrix of another weight, as an expert a change of expert parallelism moves whole, is
+//!   then the same encoded group, which the copy manifest copies as it is stored. A weight whose
+//!   regions cross a matrix's bounds (a stack read from one checkpoint tensor) is one group.
 //!
 //! A rank's manifest ([`text`]) lists every weight it retains on one device as a storage of one
 //! chunk: the weight's bytes, under the key the Storage Server retains this GPU's copy by, which
@@ -35,7 +40,6 @@ use storage::manifest::{
 };
 
 use crate::error::{Error, Result};
-use crate::memory::weights::storage_key;
 
 /// The name a field of `region` of the weight `key` gives its logical tensor: the tensor's name
 /// and the hexadecimal digest of what determines its values ([`nn::WeightKey::fingerprint`]).
@@ -126,61 +130,120 @@ pub(crate) fn layout(key: &WeightKey) -> Result<StorageLayout> {
     // Each region's local tensor, back to back from the weight's first byte in the canonical
     // (row-major) form.
     let mut offset = 0;
-    let mut fields = Vec::with_capacity(key.regions.len());
+    let mut placed = Vec::with_capacity(key.regions.len());
     for region in &key.regions {
         let local = region.local();
-        let strides = row_major(&local);
-        let logical = logical(region);
-        let tensor = format!("{}/data", tensor_id(key, region));
-        let dtype = ops::abi::name(key.dtype).to_owned();
-
-        let field = if key.layout == Layout::ROW_MAJOR {
-            Field {
-                tensor,
-                source: region.tensor.clone(),
-                dtype,
-                element,
-                offset,
-                shape: local,
-                strides,
-                logical,
-                encoding: Encoding::Affine,
-            }
-        } else {
-            // The stored bytes are the whole weight's, in its layout; the region is affine in
-            // the canonical form only.
-            let canonical = Canonical {
-                offset,
-                shape: local,
-                strides,
-                logical: logical.clone(),
-                parameters: serde_json::json!({ "shape": key.shape.dims() }),
-            };
-            Field {
-                tensor,
-                source: region.tensor.clone(),
-                dtype,
-                element,
-                offset: 0,
-                shape: held.clone(),
-                strides: row_major(&held),
-                logical,
-                encoding: Encoding::Encoded {
-                    name: key.layout.to_string(),
-                    group: storage_key(key).hex(),
-                    canonical: Some(Box::new(canonical)),
-                },
-            }
+        let field = Field {
+            tensor: format!("{}/data", tensor_id(key, region)),
+            source: region.tensor.clone(),
+            dtype: ops::abi::name(key.dtype).to_owned(),
+            element,
+            offset,
+            strides: row_major(&local),
+            shape: local,
+            logical: logical(region),
+            encoding: Encoding::Affine,
         };
         offset += region.numel() * element;
-        fields.push(field);
+        placed.push(field);
     }
-
+    let fields = if key.layout == Layout::ROW_MAJOR {
+        placed
+    } else {
+        encoded(key, &held, element, placed)
+    };
     let layout = StorageLayout { bytes, fields };
     layout
         .validate()
         .map_err(|error| Error::Invariant(format!("the layout of {key}: {error}")))?;
     Ok(layout)
+}
+
+/// The fields `placed` (each region's affine place in the canonical form of the weight `key`, of
+/// `element`-byte elements held in extents `held`) as the encoded fields of the weight's matrices
+/// (module documentation): each field's stored bytes are its matrix's, and its canonical place is
+/// within that matrix. A weight with a region across a matrix's bounds is one matrix.
+fn encoded(key: &WeightKey, held: &[u64], element: u64, placed: Vec<Field>) -> Vec<Field> {
+    let dims: Vec<u64> = key
+        .shape
+        .dims()
+        .iter()
+        .map(|extent| *extent as u64)
+        .collect();
+    let split = dims.len().saturating_sub(2);
+
+    // The unit each group is: a matrix (its canonical and its stored bytes, its stored extents
+    // and its logical extents) when every field lies within one, or else the whole weight.
+    let matrix_canonical = dims[split..].iter().product::<u64>() * element;
+    let within = |field: &Field| {
+        let end = field.offset + field.shape.iter().product::<u64>() * element;
+        field.offset / matrix_canonical == (end - 1) / matrix_canonical
+    };
+    let (canonical_bytes, stored_bytes, stored, logical) =
+        if split > 0 && matrix_canonical > 0 && placed.iter().all(within) {
+            let stored = held[split..].to_vec();
+            let bytes = stored.iter().product::<u64>() * element;
+            (matrix_canonical, bytes, stored, dims[split..].to_vec())
+        } else {
+            let whole = dims.iter().product::<u64>() * element;
+            (whole, 0, held.to_vec(), dims.clone())
+        };
+    let unit = |field: &Field| field.offset / canonical_bytes.max(1);
+
+    // Each unit's group: what it holds (each field's tensor, place and indices), in its layout
+    // and logical extents.
+    let mut contents: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    for field in &placed {
+        contents.entry(unit(field)).or_default().push(format!(
+            "{}@{}:{:?}",
+            field.tensor,
+            field.offset - unit(field) * canonical_bytes,
+            field.logical.segments
+        ));
+    }
+    let groups: BTreeMap<u64, String> = contents
+        .into_iter()
+        .map(|(unit, contents)| {
+            let mut digest = storage::key::Digest::new(b"evoserve/weight-matrix");
+            digest.text(&key.layout.to_string());
+            digest.numbers(&logical);
+            for content in &contents {
+                digest.text(content);
+            }
+            (unit, hex(&digest.finish()))
+        })
+        .collect();
+
+    placed
+        .into_iter()
+        .map(|field| {
+            let unit = unit(&field);
+            // The stored bytes are the unit's, in its layout; the region is affine in the unit's
+            // canonical form only.
+            let canonical = Canonical {
+                offset: field.offset - unit * canonical_bytes,
+                shape: field.shape,
+                strides: field.strides,
+                logical: field.logical.clone(),
+                parameters: serde_json::json!({ "shape": logical }),
+            };
+            Field {
+                tensor: field.tensor,
+                source: field.source,
+                dtype: field.dtype,
+                element,
+                offset: unit * stored_bytes,
+                shape: stored.clone(),
+                strides: row_major(&stored),
+                logical: field.logical,
+                encoding: Encoding::Encoded {
+                    name: key.layout.to_string(),
+                    group: groups[&unit].clone(),
+                    canonical: Some(Box::new(canonical)),
+                },
+            }
+        })
+        .collect()
 }
 
 /// The storage the weight `key` is, retained on a GPU under `record`: its layout, in one chunk
@@ -270,6 +333,7 @@ mod tests {
     use storage::{Location, Scope};
 
     use super::*;
+    use crate::memory::weights::storage_key;
 
     /// Query rows, key and value rows, output projection and norm of a model of hidden width 8,
     /// whose two query heads and two key-value heads of 4 channels split across tensor-parallel
@@ -615,6 +679,74 @@ mod tests {
             .iter()
             .map(|keys| keys.iter().map(|key| image(&checkpoint, key)).collect())
             .collect();
+        assert_eq!(apply(&request, &manifest, &images), expected);
+    }
+
+    /// The stack of experts `names` (each an `[8, 8]` tensor of [`checkpoint`], read as a matrix
+    /// of 32 rows of 2, the fewest rows the layout takes) a rank of an expert-parallel group loads
+    /// whole, in a layout whose shuffle interleaves each matrix's halves.
+    fn expert_stack(checkpoint: &Checkpoint, names: &[&str]) -> WeightKey {
+        let store = CpuWeights::new();
+        let loader = WeightLoader::new(checkpoint, &store, None);
+        let shape = Shape::from((names.len(), 32, 2));
+        let source = WeightSource::Blocks {
+            parts: names.iter().map(|name| rows(name, 0, 8)).collect(),
+            shape: shape.clone(),
+        };
+        let shuffled = Layout::new(nn::Rows::Shuffled { gated: true }, nn::Tiles::RowMajor);
+        loader
+            .load("experts", &source, shuffled, &shape, None, false)
+            .unwrap();
+        store.keys().pop().unwrap()
+    }
+
+    /// Experts moved whole between ranks, as a change of expert parallelism moves them, copy as
+    /// they are stored: each expert's matrix is the same encoded group in both stacks, so the
+    /// manifest stages and converts nothing, and the copies give the bytes a load of the target's
+    /// stack arranges.
+    #[test]
+    fn experts_moved_whole_copy_as_they_are_stored() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkpoint = checkpoint(directory.path());
+        // Two ranks of two experts each, then four ranks of one.
+        let held = [
+            (gpu(0), vec![expert_stack(&checkpoint, &["q", "k"])]),
+            (gpu(1), vec![expert_stack(&checkpoint, &["v", "o"])]),
+        ];
+        let targets: Vec<WeightKey> = ["q", "k", "v", "o"]
+            .iter()
+            .map(|name| expert_stack(&checkpoint, &[name]))
+            .collect();
+        let source = sources(&held, &targets);
+        let target = Epoch {
+            ranks: targets
+                .iter()
+                .map(|key| Rank {
+                    gpu: None,
+                    storages: vec![storage(key, storage_key(key)).unwrap()],
+                })
+                .collect(),
+        };
+        let request = Request {
+            source,
+            target,
+            gpus: (0..4).map(gpu).collect(),
+            links: links(4),
+        };
+        let manifest = Manifest::compute(&request).unwrap();
+
+        assert!(manifest.missing.is_empty(), "{:?}", manifest.missing);
+        assert!(manifest.encodes.is_empty() && manifest.decodes.is_empty());
+        assert!(manifest.stagings.is_empty() && manifest.fills.is_empty());
+        let arranged = |key: &WeightKey| {
+            let dims = key.shape.dims();
+            nn::arrange(&image(&checkpoint, key), dims, 2, key.layout).unwrap()
+        };
+        let images: Vec<Vec<Vec<u8>>> = held
+            .iter()
+            .map(|(_, keys)| keys.iter().map(arranged).collect())
+            .collect();
+        let expected: Vec<Vec<Vec<u8>>> = targets.iter().map(|key| vec![arranged(key)]).collect();
         assert_eq!(apply(&request, &manifest, &images), expected);
     }
 
