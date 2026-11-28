@@ -76,7 +76,9 @@ use queue::{ClassShape, Pair};
 use serving::{Blocks, Launched, Moving, Pinning, Publishing};
 pub(crate) use types::Budget;
 use types::Relay;
-pub use types::{Bounded, Ceilings, Error, Executor, GraphLimits, Message, Output, ceilings};
+pub use types::{
+    Bounded, Ceilings, Error, Executor, GraphLimits, Message, ModelCheckpoint, Output, ceilings,
+};
 
 /// The time the scheduler's own bounds are read on: the bound of a placement the pool withholds
 /// ([`Scheduler::defer_withheld`]). A serving scheduler reads the wall clock; a scheduler driven
@@ -1030,8 +1032,12 @@ impl Scheduler {
         }
         self.ceilings = ceilings(self.groups.iter().map(|group| &group.capacity));
         self.limits.max_logprobs = limits.max_logprobs;
+        // The model each request is asked of from here on is the generation's: opened over its
+        // checkpoint (another drafter composed into it) at its drafts, again only where either
+        // differs from the one the scheduler asks.
         let drafts = u32::try_from(self.config.draft_tokens).unwrap_or(u32::MAX);
-        self.schedule.set_drafts(drafts);
+        let checkpoint = limits.model.as_ref().map(|model| &model.0);
+        self.schedule.follow_model(checkpoint, drafts);
 
         // The answers given before name the functions and widths of the graphs replaced: none
         // launches from here on, and each request is asked again over the graphs now.

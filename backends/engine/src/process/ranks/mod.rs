@@ -18,7 +18,7 @@ pub(crate) use self::load::{
     load_ranks,
 };
 pub(crate) use self::media::Placement;
-pub(crate) use self::model::{ModelRunner, graph_buckets, members, standby};
+pub(crate) use self::model::{ModelRunner, graph_buckets, members, read_checkpoint, standby};
 pub(crate) use self::open::{
     Place, Placing, bind, capacities, open_ranks, open_shadow_ranks, served, spawn,
 };

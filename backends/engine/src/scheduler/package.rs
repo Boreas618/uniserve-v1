@@ -540,26 +540,42 @@ impl Schedule {
         Ok(())
     }
 
-    /// Updates the speculative draft count seen by the scheduler's `Next` model when a generation
-    /// switch changes `num_draft_tokens`.
-    pub(crate) fn set_drafts(&mut self, drafts: u32) {
-        if self.drafts == drafts {
+    /// Asks every registry from here on what a request computes next of the model `checkpoint`
+    /// is opened as under `drafts` speculative drafts, a generation's graphs' (`None` asks no
+    /// model): the serving registry's model is opened again only when the checkpoint is another
+    /// opening than the one asked, as a generation that composes another drafter reads, or the
+    /// drafts differ. A model that does not open is logged and the one asked stays, as the
+    /// scheduler has no answer to give its generation's switch.
+    pub(crate) fn follow_model(&mut self, checkpoint: Option<&Arc<nn::Checkpoint>>, drafts: u32) {
+        let same_checkpoint = match (checkpoint, &self.checkpoint) {
+            (None, None) => true,
+            (Some(next), Some(asked)) => Arc::ptr_eq(next, asked),
+            _ => false,
+        };
+        if same_checkpoint && self.drafts == drafts {
             return;
         }
+
+        self.checkpoint = checkpoint.cloned();
         self.drafts = drafts;
-        let Some(checkpoint) = self.checkpoint.clone() else {
+        let Some(checkpoint) = checkpoint else {
+            self.binding.serving_mut().model = None;
             return;
         };
         let serving = self.binding.serving();
         match opened(
             &serving.builtins,
             serving.module.as_ref(),
-            &checkpoint,
+            checkpoint,
             drafts,
         ) {
             Ok(model) => self.binding.serving_mut().model = model,
             Err(error) => {
-                tracing::error!(%error, drafts, "reopening scheduler model after draft count change failed");
+                tracing::error!(
+                    %error,
+                    drafts,
+                    "the scheduler's model did not open for a generation's graphs"
+                );
             }
         }
     }
@@ -1144,5 +1160,80 @@ mod tests {
             .map(|id| Err(id as usize));
         let latest = (0..RUNNING as usize).rev().map(Ok);
         assert_eq!(victims, unheld.chain(latest).collect::<Vec<_>>());
+    }
+
+    /// Ergo as the hosts hold it (`Amazon-FMR/Ergo`, revision 368c8664) and its DSpark drafter,
+    /// released as a checkpoint of its own (`Amazon-FMR/Ergo-dspark`, revision dd6ea892).
+    const ERGO: &str = "/workspace/models/Ergo";
+    const ERGO_DRAFTER: &str = "/workspace/models/Ergo-dspark";
+
+    /// A generation that states a drafter released as a checkpoint of its own where the serving
+    /// epoch stated none, and drafts with it, is asked of the model of the generation's
+    /// checkpoint once the scheduler takes the generation's graphs: a decoding Ergo request's next
+    /// step is then a verification of its token and the drafter's eight drafts, as the ranks'
+    /// model computes it. The serving epoch's checkpoint holds no drafter, over which the model
+    /// does not draft, and the scheduler would ask it for a decode of one token.
+    #[test]
+    #[ignore = "reads the checkpoints /workspace/models/Ergo and Ergo-dspark and builds the \
+                package tests/deployments/ergo for wasm32"]
+    fn a_generation_of_another_drafter_is_asked_of_its_checkpoints_model() {
+        const DRAFTS: u32 = 8;
+
+        let builtins = registry::tree_builtins().expect("the built-in packages build");
+        let deployment = proto::config::Package {
+            directory: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/deployments/ergo")
+                .to_string_lossy()
+                .into_owned(),
+            digest: String::new(),
+            kernels: proto::config::Kernels::new(),
+        };
+        let module = crate::package::module(&deployment).expect("the Ergo package builds");
+        let mut schedule = Schedule::new(
+            builtins.clone(),
+            Some(module),
+            proto::config::DEFAULT_SCHEDULE_FUEL.get(),
+        )
+        .expect("the Ergo schedule instantiates");
+
+        // The serving epoch: Ergo alone, no drafts.
+        let open = |drafter: Option<&str>| {
+            let checkpoint = crate::package::open_checkpoint(
+                std::path::Path::new(ERGO),
+                None,
+                drafter.map(std::path::Path::new),
+            )
+            .expect("the checkpoint opens");
+            Arc::new(checkpoint)
+        };
+        schedule
+            .ask_model(open(None), 0)
+            .expect("the serving epoch's model opens");
+
+        // A request that has computed its prompt and the token it sampled last.
+        let decoding = || Waiting {
+            prompt: 16,
+            generated: 1,
+            computed: 16,
+            in_flight: 0,
+            uncomputed: 1,
+            media: None,
+        };
+        let next = |schedule: &mut Schedule| {
+            schedule
+                .next(decoding())
+                .expect("the scheduler asks a model")
+                .expect("the model answers")
+                .expect("the request computes a step")
+        };
+        assert_eq!(next(&mut schedule), Forward::new("forward", 1));
+
+        // The generation composes the drafter into the checkpoint and drafts with it.
+        schedule.follow_model(Some(&open(Some(ERGO_DRAFTER))), DRAFTS);
+        assert_eq!(
+            next(&mut schedule),
+            Forward::new("verify", DRAFTS + 1),
+            "a decoding request verifies its token and the drafter's drafts"
+        );
     }
 }

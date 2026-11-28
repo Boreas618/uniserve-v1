@@ -326,9 +326,16 @@ impl Engine {
         }
 
         limits.features = features;
-        let graphs =
-            super::shapes::Bounds::of(capacities.clone(), ceilings, limits.clone(), scheduling)
-                .scheduling;
+        // The schedulers ask the model of the checkpoint they were opened over until a generation
+        // of other graphs names another.
+        let model = model.map(crate::scheduler::ModelCheckpoint);
+        let graphs = super::shapes::Bounds::of(
+            capacities.clone(),
+            ceilings,
+            limits.clone(),
+            (scheduling, model),
+        )
+        .scheduling;
 
         Ok(Self {
             schedulers,
@@ -1035,10 +1042,13 @@ fn start_peer(
         capacities.clone(),
         ceilings,
         limits.clone(),
-        SchedulerConfig::of(
-            &launch.engine_config,
-            launch.engine_config.scheduler.max_batch.get(),
-            step_budget(&launch.engine_config, &ceilings),
+        (
+            SchedulerConfig::of(
+                &launch.engine_config,
+                launch.engine_config.scheduler.max_batch.get(),
+                step_budget(&launch.engine_config, &ceilings),
+            ),
+            None,
         ),
     )
     .scheduling;

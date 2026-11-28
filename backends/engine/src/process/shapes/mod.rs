@@ -25,8 +25,8 @@ use storage::runtime::GroupId;
 use super::ranks::graph_buckets;
 use crate::batch::{Capacity, Shape};
 use crate::runner::GraphOptions;
-use crate::scheduler::GraphLimits;
 use crate::scheduler::{Ceilings, ceilings};
+use crate::scheduler::{GraphLimits, ModelCheckpoint};
 
 /// The options the runners of a deployment of `config` take under `options`, a generation's
 /// graph options: the buckets of their sizes within the deployment's bounds, laid out for the
@@ -74,13 +74,14 @@ pub(crate) struct Bounds {
 
 impl Bounds {
     /// The bounds of an engine whose groups state `capacities`, whose shapes bound a step to
-    /// `ceilings`, and whose schedulers were configured with `scheduling`, as it starts: `limits`
-    /// are the generation limits it checks requests against.
+    /// `ceilings`, and whose schedulers were configured with `scheduling` and ask the model of
+    /// `model` (none for schedulers that ask no model), as it starts: `limits` are the generation
+    /// limits it checks requests against.
     pub(crate) fn of(
         capacities: Vec<(GroupId, Capacity)>,
         ceilings: Ceilings,
         limits: GenerationLimits,
-        scheduling: SchedulerConfig,
+        (scheduling, model): (SchedulerConfig, Option<ModelCheckpoint>),
     ) -> Self {
         let buckets = capacities
             .iter()
@@ -100,6 +101,7 @@ impl Bounds {
                 buckets,
                 functions,
                 max_logprobs,
+                model,
             }),
         }
     }
@@ -177,6 +179,9 @@ impl Bounds {
                     .map(|(group, capacity)| (*group, capacity.functions.clone()))
                     .collect(),
                 max_logprobs,
+                // The serving checkpoint, which a generation that composes another drafter
+                // replaces once it opened the generation's (`Main::prepare`).
+                model: self.scheduling.model.clone(),
             }),
             capacities,
             ceilings,

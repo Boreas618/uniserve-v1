@@ -506,6 +506,34 @@ struct Prepared {
     numerics: Numerics,
 }
 
+/// Has `shaped`, a generation's graph options and bounds, name the checkpoint its schedulers ask
+/// what each request computes next ([`crate::scheduler::GraphLimits::model`]) when its options
+/// state another drafter than `serving`'s: the checkpoint of a deployment of `config` with the
+/// generation's drafter composed, the one its ranks' model reads. A generation of the serving
+/// drafter keeps the serving checkpoint, and an engine whose schedulers ask no model asks none.
+///
+/// # Errors
+///
+/// The generation's checkpoint does not open or its drafter does not compose.
+fn asked_model(
+    shaped: &mut Shaped,
+    serving: &proto::config::GraphOptions,
+    config: &proto::config::EngineConfig,
+) -> Result<()> {
+    if shaped.options.drafter == serving.drafter || shaped.bounds.scheduling.model.is_none() {
+        return Ok(());
+    }
+
+    let mut drafting = config.clone();
+    drafting.speculative.model_dir = shaped.options.drafter.as_ref().map(PathBuf::from);
+    let checkpoint = ranks::read_checkpoint(&drafting)
+        .context("opening the checkpoint the generation's schedulers ask")?;
+    let mut limits = (*shaped.bounds.scheduling).clone();
+    limits.model = Some(crate::scheduler::ModelCheckpoint(Arc::new(checkpoint)));
+    shaped.bounds.scheduling = Arc::new(limits);
+    Ok(())
+}
+
 /// The engine's controller runtime in `slot`, opened over `builtins` and the deployment's
 /// `package` when it holds none yet (the first `TuneControllers` or `ReadTargetLost`, and the
 /// first after a program swap emptied it).
@@ -3178,7 +3206,7 @@ impl MainProcess {
                 .recv()
                 .map_err(|_| anyhow::anyhow!("the engine ended before making room"))?
         };
-        let shaped = shaped.map(|(_, shaped)| shaped);
+        let mut shaped = shaped.map(|(_, shaped)| shaped);
         self.work(Box::new(move || {
             // Resolve package probes on the preparation worker thread rather than the control loop
             // so building wasm modules never stalls HTTP intake or `/v1/models`.
@@ -3226,6 +3254,12 @@ impl MainProcess {
                 &room,
             )
             .and_then(|sources| {
+                // A generation that composes another drafter has the schedulers ask the model of
+                // its checkpoint, as its ranks' model reads it; opened here, beside serving, so
+                // its switch reads no file.
+                if let Some(shaped) = shaped.as_mut() {
+                    asked_model(shaped, &serving_options, &engine_config)?;
+                }
                 let schedule = generation::schedule(&builtins, package.as_ref())?;
                 let slices = crate::modules::slices(&builtins, package.as_ref())
                     .context("building the generation's device slices")?;

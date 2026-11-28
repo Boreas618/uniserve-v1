@@ -779,7 +779,8 @@ mod tests {
                 outputs,
                 thread: std::thread::spawn(|| {}),
             }],
-            graphs: shapes::Bounds::of(Vec::new(), ceilings, limits.clone(), scheduling).scheduling,
+            graphs: shapes::Bounds::of(Vec::new(), ceilings, limits.clone(), (scheduling, None))
+                .scheduling,
             limits,
             capacities: Vec::new(),
             ceilings,

@@ -270,13 +270,6 @@ impl ModelRunner {
             .map(Path::new)
     }
 
-    /// The directory of the drafter released as a checkpoint of its own, which the checkpoint
-    /// composes as its `drafter` component (`speculative_config.model_dir`); `None` for a model
-    /// that drafts with the drafter its own checkpoint carries.
-    pub(super) fn drafter(&self) -> Option<&Path> {
-        self.launch.engine_config.speculative.drafter()
-    }
-
     /// The stages of this rank's pipeline, one for a rank of no pipeline.
     pub(crate) fn pipeline_stages(&self) -> u32 {
         self.member.pipeline_parallel
@@ -686,17 +679,33 @@ pub(crate) fn member(rank: usize, ranks: usize) -> (u64, u64) {
     }
 }
 
+/// The checkpoint the model of a deployment of `config` reads: its model's checkpoint
+/// (`model.model`, continuing `model.base` where it states one), with the drafter
+/// `speculative.model_dir` states as a checkpoint of its own composed as its `drafter` component;
+/// its configuration alone under `load_format = "dummy"`. A rank opens its model over it, and the
+/// schedulers ask theirs what each request computes next.
+///
+/// # Errors
+///
+/// A checkpoint or drafter that does not open or compose.
+pub(crate) fn read_checkpoint(config: &proto::config::EngineConfig) -> Result<nn::Checkpoint> {
+    let root = Path::new(&config.model.model);
+    let base = config.model.base.as_deref().map(Path::new);
+    let drafter = config.speculative.drafter();
+    let opened = if config.load.format == "dummy" {
+        crate::package::config_checkpoint(root, drafter)
+    } else {
+        crate::package::open_checkpoint(root, base, drafter)
+    };
+    opened.with_context(|| format!("opening the checkpoint {}", root.display()))
+}
+
 impl ModelRunner {
     /// The checkpoint the deployment's model reads, with the drafter it states as a checkpoint
     /// of its own composed as its `drafter` component; its configuration alone under
     /// `load_format = "dummy"`.
     pub(crate) fn checkpoint_read(&self) -> Result<nn::Checkpoint> {
-        let opened = if self.engine_config().load.format == "dummy" {
-            crate::package::config_checkpoint(self.checkpoint(), self.drafter())
-        } else {
-            crate::package::open_checkpoint(self.checkpoint(), self.base(), self.drafter())
-        };
-        opened.with_context(|| format!("opening the checkpoint {}", self.checkpoint().display()))
+        read_checkpoint(self.engine_config())
     }
 
     /// The deployment's configuration of this rank's worker group.
