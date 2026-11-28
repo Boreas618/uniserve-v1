@@ -328,6 +328,11 @@ impl StorageClient {
         self.epoch
     }
 
+    /// The deployment the connection belongs to.
+    pub fn deployment(&self) -> &str {
+        &self.deployment
+    }
+
     /// Makes one request on the connection, as the rank doing `what`.
     ///
     /// # Errors

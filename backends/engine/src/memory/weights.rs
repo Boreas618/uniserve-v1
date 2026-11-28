@@ -241,6 +241,8 @@ struct State {
     from_store: usize,
     /// How many weights this rank published.
     published: usize,
+    /// The bytes of the weights it published from its load's reads ([`WeightStore::publish`]).
+    checkpoint_bytes: u64,
     /// Of the weights published, how many were packed, and the allocations they share.
     packed: usize,
     packed_allocations: usize,
@@ -682,6 +684,38 @@ impl WeightStore {
     /// How many weights this rank read back from the Storage Server instead of converting them.
     pub fn from_store(&self) -> usize {
         lock(&self.state).from_store
+    }
+
+    /// The bytes of the weights this rank published from what its load read from the
+    /// checkpoint: zero for a load whose every weight the Storage Server already held, mapped in
+    /// place or derived from another epoch's copies ([`super::derive`]).
+    pub fn checkpoint_bytes(&self) -> u64 {
+        lock(&self.state).checkpoint_bytes
+    }
+
+    /// The key the Storage Server retains this device's copy of `weight` under.
+    pub(crate) fn record(&self, weight: &WeightKey) -> Key {
+        self.key(weight)
+    }
+
+    /// The GPU of the store's device.
+    pub(crate) fn gpu(&self) -> [u8; 16] {
+        self.gpu
+    }
+
+    /// The connection the store retains its weights over.
+    pub(crate) fn client(&self) -> &Arc<StorageClient> {
+        &self.client
+    }
+
+    /// Whether the store publishes nothing ([`Self::new_readonly`]).
+    pub(crate) fn is_readonly(&self) -> bool {
+        self.readonly.is_some()
+    }
+
+    /// Whether `key` lies in the host storage of an offloaded layer stack.
+    pub(crate) fn is_offloaded(&self, key: &WeightKey) -> bool {
+        self.offloaded(key).is_some()
     }
 
     /// How many weights this rank published to the Storage Server.
@@ -1411,6 +1445,8 @@ impl RetainedWeights for WeightStore {
     }
 
     fn publish(&self, key: &WeightKey, shape: &Shape, bytes: &[u8]) -> nn::Result<Tensor> {
+        // The bytes a load publishes are the ones it read and converted from the checkpoint.
+        lock(&self.state).checkpoint_bytes += bytes.len() as u64;
         if let Some(layers) = self.offloaded(key) {
             let tensor = layers
                 .publish(key, shape, bytes)
