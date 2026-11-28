@@ -702,6 +702,9 @@ pub(crate) fn start(
     }
     let registers = |group: GroupId| head.completed_registers(group, &pairs);
     let (route, workers) = spawn(&mut ranks, (&open, &opened), &registers, remotes.clone())?;
+    // Until the engine holds the workers, a failure of the start closes all their queues before
+    // any worker is joined: an expert union's workers end together (`Closing`).
+    let closing = crate::worker::Closing::new(&workers);
 
     // A peer's ranks warm up at once with these: the captures of a group's ranks reach its
     // collectives together.
@@ -812,6 +815,7 @@ pub(crate) fn start(
         session,
     )?;
 
+    closing.release();
     engine.workers = workers;
     engine.groups = Some(route);
     engine.binding = binding;
@@ -956,6 +960,9 @@ fn start_peer(
         &|_| Ok(Vec::new()),
         Vec::new(),
     )?;
+    // Until the engine holds the workers, a failure of the start closes all their queues before
+    // any worker is joined: an expert union's workers end together (`Closing`).
+    let closing = crate::worker::Closing::new(&workers);
     warm_up(&workers)?;
 
     let streams: Vec<(&'static str, platform::Stream)> = ranks
@@ -1019,6 +1026,7 @@ fn start_peer(
         ),
     )
     .scheduling;
+    closing.release();
     Ok(Engine {
         schedulers: Vec::new(),
         limits,

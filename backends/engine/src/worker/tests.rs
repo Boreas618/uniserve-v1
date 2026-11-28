@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::batch::{
@@ -19,7 +19,7 @@ use storage::runtime::{self, Completion, GroupId, Medium, OwnerId, Page, Request
 use tensor::{DType, Tensor};
 
 use super::watchdog::Watchdog;
-use super::{Change, Sequences, Worker};
+use super::{Change, Closing, Sequences, Worker};
 use crate::executor::Route;
 use crate::executor::peers::{Liveness, Remote, accept, register};
 use crate::executor::upstream::Upstream;
@@ -125,6 +125,17 @@ struct LoggingRunner {
     /// For a runner that states the tables' changes it is passed, the writes it still refuses
     /// before it accepts them; `None` for a runner that accepts every write and states none.
     writes: Option<usize>,
+    /// Where the runner's end meets the ends of other workers' runners, as the members of an
+    /// expert union meet as their workers retire; `None` for a runner that ends alone.
+    meets: Option<Arc<Barrier>>,
+}
+
+impl Drop for LoggingRunner {
+    fn drop(&mut self) {
+        if let Some(meets) = &self.meets {
+            meets.wait();
+        }
+    }
 }
 
 impl LoggingRunner {
@@ -151,6 +162,7 @@ impl LoggingRunner {
             in_flight: None,
             launched: Vec::new(),
             writes: None,
+            meets: None,
         };
         // A start profiles every runner of a rank before its worker captures the runner's
         // buckets (`process::ranks`), so the workers here are handed profiled runners too.
@@ -210,6 +222,7 @@ impl Runner for LoggingRunner {
             in_flight: None,
             launched: Vec::new(),
             writes: None,
+            meets: None,
         }))
     }
 
@@ -2064,4 +2077,32 @@ fn passing_rank_waits_for_single_rank_batch_before_collective_but_not_for_anothe
     let _ = output_of(&sub3);
     let _ = output_of(&sub4);
     assert_eq!(sequences.completed(), 4);
+}
+
+/// The workers a failed start spawned all end, whatever order they are dropped in: dropped
+/// through [`Closing`], every queue closes before any worker is joined, so workers whose ends
+/// meet one another (the members of an expert union, whose transports' releases meet) end
+/// together rather than the first waiting in its join for a member whose queue stays open.
+#[test]
+fn a_failed_starts_workers_end_together() {
+    let log = Log::default();
+    let (mut runners, kernels) = ranks(2, &log);
+    let meeting = Arc::new(Barrier::new(2));
+    for runner in &mut runners {
+        runner.meets = Some(Arc::clone(&meeting));
+    }
+    let (route, workers, _sequences) = group((runners, kernels), Vec::new());
+    let closing = Closing::new(&workers);
+
+    // The start's error path drops what it holds in reverse order of its making.
+    let (ended, ending) = crossbeam_channel::bounded(1);
+    std::thread::spawn(move || {
+        drop(closing);
+        drop(route);
+        drop(workers);
+        let _ = ended.send(());
+    });
+    ending
+        .recv_timeout(LONG)
+        .expect("a worker's end waited for a worker whose queue stayed open");
 }
