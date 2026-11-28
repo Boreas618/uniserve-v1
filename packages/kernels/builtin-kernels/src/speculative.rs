@@ -431,9 +431,14 @@ impl Kernel<DraftBlock> for Block {
             [_, columns] => columns,
             _ => 0,
         };
-        let draws = match a.draws.shape()[..] {
-            [stages, _] if a.draws.is_bound() => stages.saturating_sub(2),
-            _ => 0,
+        // The step's draft draws, after each token's two; a step that lends no draws (a greedy
+        // drafter reads none) holds none.
+        let draws = match a.draws.is_bound() {
+            true => match a.draws.shape()[..] {
+                [stages, _] => stages.saturating_sub(2),
+                _ => 0,
+            },
+            false => 0,
         };
         // The uniforms the step's draws hold: a step of a deployment that draws no drafts
         // holds none, and its rows' uniforms are left unwritten.

@@ -637,11 +637,16 @@ impl Drafter {
         let width = self.drafts;
         let vocabulary = target.head.vocabulary();
         let sampled = self.drafting == Drafting::Sampled;
-        let draft_draws = step
-            .draws
-            .shape()
-            .first()
-            .map_or(0, |held| held.saturating_sub(2));
+        // A sampled chain reads a draft draw a depth after each token's two; a greedy one reads
+        // none of the step's draws.
+        let draft_draws = match sampled {
+            true => step
+                .draws
+                .shape()
+                .first()
+                .map_or(0, |held| held.saturating_sub(2)),
+            false => 0,
+        };
         if sampled && draft_draws < width {
             return Err(Error::new(format!(
                 "a sampled chain of {width} drafts from {draft_draws} draft draws a token"
