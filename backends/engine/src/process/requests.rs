@@ -778,6 +778,7 @@ mod tests {
                 inbox,
                 outputs,
                 thread: std::thread::spawn(|| {}),
+                idle: true,
             }],
             graphs: shapes::Bounds::of(Vec::new(), ceilings, limits.clone(), scheduling).scheduling,
             limits,

@@ -525,3 +525,48 @@ fn requests_cancelled_at_every_point_of_their_life_each_end_once() {
         assert_eq!(*reason, FinishReason::Cancelled);
     }
 }
+
+/// Whether the scheduler held no request, as each `Output::Idle` it sent stated, in order.
+fn idle_reports(harness: &Harness) -> Vec<bool> {
+    harness
+        .outputs()
+        .iter()
+        .filter_map(|output| match output {
+            Output::Idle(idle) => Some(*idle),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The scheduler states each change of whether it holds any request (`Output::Idle`), which the
+/// engine grants its GPUs to work beside serving by: it holds one from the step its first
+/// request arrived in, whatever arrives after it, and none once every request ended; a scheduler
+/// that never held a request states nothing.
+#[test]
+fn the_scheduler_states_each_change_of_holding_no_request() {
+    let mut harness = Deployment::tokens().build();
+    harness.step();
+    assert!(idle_reports(&harness).is_empty(), "{}", harness.summary());
+
+    harness.submit(token(1, 10, 4));
+    harness.step();
+    assert_eq!(idle_reports(&harness), [false], "{}", harness.summary());
+
+    harness.submit(token(2, 10, 4));
+    harness.settle(100);
+    assert_eq!(
+        idle_reports(&harness),
+        [false, true],
+        "{}",
+        harness.summary()
+    );
+
+    harness.submit(token(3, 10, 4));
+    harness.settle(100);
+    assert_eq!(
+        idle_reports(&harness),
+        [false, true, false, true],
+        "{}",
+        harness.summary()
+    );
+}
