@@ -151,6 +151,7 @@ impl Local {
         host: String,
         handoff: LocalHandoff,
         descriptors: &mut std::vec::IntoIter<OwnedFd>,
+        adopted_launches: &[proto::config::EngineArgs],
     ) -> anyhow::Result<Self> {
         let claims: Vec<OwnedFd> = descriptors
             .by_ref()
@@ -165,11 +166,13 @@ impl Local {
                 && processes.len() == handoff.process_descriptors,
             "the service's handoff lacks descriptors"
         );
-        Ok(Self::new(
-            Supervisor::adopt(host.clone(), handoff.processes, processes)?,
-            ClaimHolder::adopt(host, handoff.address, handoff.claims, claims)?,
-            handoff.address,
-        ))
+        let mut supervisor = Supervisor::adopt(host.clone(), handoff.processes, processes)?;
+        let mut claims = ClaimHolder::adopt(host, handoff.address, handoff.claims, claims)?;
+        if supervisor.has_unaccounted_gpus() {
+            let retained = claims.retained_device_epochs();
+            supervisor.reconstruct_adopted(adopted_launches, retained.as_ref());
+        }
+        Ok(Self::new(supervisor, claims, handoff.address))
     }
 
     /// Replies to one request for this node, served for `owner` as `asker` asked: a launch's exit
@@ -2345,6 +2348,7 @@ pub(crate) fn resume(
     descriptors: Vec<OwnedFd>,
     updater: Updater,
     network: Option<super::Network>,
+    adopted_launches: Vec<proto::config::EngineArgs>,
     stop: &mut Stop,
 ) -> anyhow::Result<Ended> {
     let mut descriptors = descriptors.into_iter();
@@ -2409,7 +2413,7 @@ pub(crate) fn resume(
                 });
             }
             let mut rest: std::vec::IntoIter<OwnedFd> = descriptors.collect::<Vec<_>>().into_iter();
-            let mut local = Local::adopt(host.clone(), local, &mut rest)?;
+            let mut local = Local::adopt(host.clone(), local, &mut rest, &adopted_launches)?;
             let mut next_connection = next_connection;
             if let Some(network) = network {
                 anyhow::ensure!(
@@ -2505,7 +2509,7 @@ pub(crate) fn resume(
         } => {
             let leader = leader.resume(next()?)?;
             let mut rest: std::vec::IntoIter<OwnedFd> = descriptors.collect::<Vec<_>>().into_iter();
-            let local = Local::adopt(host, local, &mut rest)?;
+            let local = Local::adopt(host, local, &mut rest, &adopted_launches)?;
             tracing::info!("the service goes on from the previous daemon");
             serve_member(local, leader, version, lease, stop)
         }

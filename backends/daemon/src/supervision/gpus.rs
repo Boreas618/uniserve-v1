@@ -327,6 +327,51 @@ impl Gpus {
         &self.held
     }
 
+    /// Whether this daemon holds GPUs inherited from an older image without a retention record.
+    pub(crate) fn has_unaccounted(&self) -> bool {
+        !self.retention.unaccounted.is_empty()
+    }
+
+    /// Reconstructs retention records after adopting claims from an older image that predates
+    /// per-GPU release (`handoff.retention == None`).
+    ///
+    /// Each entry in `placements` supplies `(epoch, claimant, ranks)` from an adopted launch on
+    /// this node. `retained_epochs` lists every epoch currently retaining device storage at this
+    /// node's Storage Server (empty when no Storage Server is running; `None` if the server could
+    /// not be queried). Unaccounted GPUs are cleared only once every retained device epoch is
+    /// covered by the reconstructed placements; otherwise unaccounted GPUs stay conservatively
+    /// pinned until the daemon stops.
+    pub(crate) fn reconstruct(
+        &mut self,
+        placements: impl IntoIterator<Item = (u64, storage::Claimant, Vec<(Scope, u32)>)>,
+        retained_epochs: Option<&BTreeSet<u64>>,
+    ) {
+        if self.retention.unaccounted.is_empty() {
+            return;
+        }
+        let mut accounted_epochs = BTreeSet::new();
+        for (epoch, claimant, ranks) in placements {
+            accounted_epochs.insert(epoch);
+            for (scope, gpu) in ranks {
+                self.retention.placed.insert(Placed {
+                    epoch,
+                    scope: scope.clone(),
+                    gpu,
+                });
+                self.retention.named.insert(Named {
+                    epoch,
+                    claimant,
+                    scope,
+                });
+            }
+        }
+        if let Some(retained) = retained_epochs
+            && retained.is_subset(&accounted_epochs)
+        {
+            self.retention.unaccounted.clear();
+        }
+    }
+
     /// The holder `gpu`'s slot names.
     fn named(&self, gpu: u32) -> io::Result<String> {
         let mut slot = vec![0; SLOT as usize];
@@ -828,6 +873,62 @@ mod tests {
         let mut next = Gpus::adopt(older, descriptor);
         assert!(next.release(&BTreeSet::new()).is_empty());
         assert_eq!(next.held(), &BTreeSet::from([1]));
+    }
+
+    /// Adopting from an older image without a retention record reconstructs GPU retention from
+    /// the adopted launches once every epoch retaining device storage at the Storage Server is
+    /// accounted for, allowing GPUs to be released when that epoch later retires. If the Storage
+    /// Server retains an unaccounted epoch (or cannot be queried), GPUs stay conservatively held.
+    #[test]
+    fn an_older_images_claims_are_reconstructed_and_released_on_retirement() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(NODE);
+        let mut previous = Gpus::open(&path, "first").unwrap();
+        serve(&mut previous, 1, 1, &[0, 1]);
+        let (handoff, descriptor) = previous.hand_over().unwrap();
+        drop(previous);
+
+        // Strip `retention` to simulate an older daemon image.
+        let mut stated = serde_json::to_value(&handoff).unwrap();
+        stated.as_object_mut().unwrap().remove("retention");
+        let older: Handoff = serde_json::from_value(stated).unwrap();
+        let mut next = Gpus::adopt(older.clone(), descriptor);
+        assert!(next.has_unaccounted());
+
+        let ranks = vec![(scope("engine", 0), 0), (scope("engine", 1), 1)];
+
+        // Unknown extra retained epoch at the Storage Server keeps GPUs conservatively pinned.
+        next.reconstruct(
+            [
+                (1, storage::Claimant::Head, ranks.clone()),
+                (1, storage::Claimant::Engine(1), ranks.clone()),
+            ],
+            Some(&BTreeSet::from([1, 99])),
+        );
+        assert!(next.has_unaccounted());
+        assert!(next.release(&BTreeSet::new()).is_empty());
+
+        // Once every retained device epoch is accounted for, unaccounted clears; epoch 1 still
+        // keeps GPUs 0 and 1 until retired, then releases both.
+        next.reconstruct(
+            [
+                (1, storage::Claimant::Head, ranks.clone()),
+                (1, storage::Claimant::Engine(1), ranks),
+            ],
+            Some(&BTreeSet::from([1])),
+        );
+        assert!(!next.has_unaccounted());
+        assert!(next.release(&BTreeSet::new()).is_empty());
+
+        next.claimed(StorageClaim {
+            claimant: storage::Claimant::Head,
+            epoch: 2,
+            scopes: &[],
+            retire: &[1],
+            release: &[],
+        });
+        assert_eq!(next.release(&BTreeSet::new()), vec![0, 1]);
+        assert!(next.held().is_empty());
     }
 
     /// A launch's ordinal names the device the daemon's visible devices list at it.

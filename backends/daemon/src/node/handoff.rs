@@ -1119,6 +1119,11 @@ async fn restore(
         elapsed_ms = elapsed_ms(),
         "this image goes on with the listeners and the engines' links"
     );
+    let adopted_launches: Vec<proto::config::EngineArgs> = replicas
+        .iter()
+        .filter(|(replica, _)| replica.engine != 0)
+        .map(|(replica, _)| replica.served.clone())
+        .collect();
     let daemon = Daemon::resume(
         crate::config::leader_host(&config),
         Some(processes.clone()),
@@ -1126,6 +1131,7 @@ async fn restore(
         service_fds,
         config.admin_config.node_lease,
         network,
+        adopted_launches,
     )
     .context("resuming the node's daemon service")?;
     info!(
