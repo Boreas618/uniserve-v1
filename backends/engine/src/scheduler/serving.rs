@@ -1659,7 +1659,7 @@ impl Scheduler {
             parts: submitted,
         };
         if submitted == 0 {
-            self.finish_launch(launched);
+            self.finish_launch(launched, None);
         } else {
             self.launched.insert(key, launched);
         }
@@ -1767,7 +1767,7 @@ impl Scheduler {
     }
 
     /// The end of a launched step: every row's outcome, a row with none failed.
-    fn finish_launch(&mut self, launched: Launched) {
+    fn finish_launch(&mut self, launched: Launched, batch: Option<u64>) {
         let requests: Vec<RequestId> = launched
             .launch
             .rows()
@@ -1793,8 +1793,13 @@ impl Scheduler {
                 _ => None,
             })
             .collect();
+        let taking = service::span::now();
         self.take(launched.launch.finished(outcomes));
+        let performing = service::span::now();
         self.perform();
+        if let Some(batch) = batch {
+            super::spans::finished(batch, taking, performing);
+        }
         // A chunk that samples nothing states the position its request's contexts reached, which
         // the daemon keeps in the request's record (`Event::Commit`); a chunk that samples states
         // its position by its token. Only what the machine committed is stated: a request that
@@ -5396,7 +5401,7 @@ impl Scheduler {
         if launched.parts == 0
             && let Some(launched) = self.launched.remove(&key)
         {
-            self.finish_launch(launched);
+            self.finish_launch(launched, Some(batch.id.0));
         }
     }
 }
