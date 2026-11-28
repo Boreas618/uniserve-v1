@@ -679,6 +679,7 @@ pub(crate) fn load_with_format(
         vocabulary: vocabulary as u32,
         dtype,
         history,
+        acceptance: acceptance.clone(),
         backings,
         open_keys,
     }))
@@ -993,10 +994,22 @@ pub struct StepOutput {
     pub tokens: Tensor,
     /// Per-token commit flags (`[tokens]` U32, `1` = standing, `0` = rejected) on verification steps.
     pub commit: Option<Tensor>,
-    /// Next-step speculative proposal `(tokens [rows, drafts] U32, parents [rows, drafts] I32)`.
-    pub propose: Option<(Tensor, Tensor)>,
+    /// Next-step speculative proposal.
+    pub propose: Option<Proposed>,
     /// Final normalized hidden states `[tokens, hidden]`.
     pub hidden: Tensor,
+}
+
+/// The tokens a step proposes for its rows' next steps (`evoserve::model::Proposal`).
+pub struct Proposed {
+    /// `[rows, drafts]` U32: each row's proposed tokens.
+    pub tokens: Tensor,
+    /// `[rows, drafts]` I32: each proposed token's parent among them, −1 for one that follows the
+    /// row's next token.
+    pub parents: Tensor,
+    /// `[rows, drafts, vocabulary]` F32: the distribution each proposed token was drawn from;
+    /// `None` for tokens chosen without one.
+    pub distributions: Option<Tensor>,
 }
 
 /// A model package's model on a rank, as the causal runner computes with it.
@@ -1039,6 +1052,9 @@ pub struct PackageModel {
     dtype: DType,
     /// The ids before each entry the model's forward reads, which every step lends it.
     history: Option<TokenHistory>,
+    /// How the deployment's verifications accept the model's drafts, as the model opened with it
+    /// (`Checkpoint::acceptance`).
+    acceptance: evoserve::progress::Acceptance,
     /// What backs each context the model declares, by name, in its order.
     backings: Vec<ContextLayout>,
     /// The image processor of a model that encodes images (one that declares a context keyed by
@@ -1148,7 +1164,7 @@ impl PackageModel {
                     handle,
                     ENCODE,
                     0u32,
-                    [0u32; 8],
+                    [0u32; 10],
                     contexts,
                     &requests[..],
                     NO_WORKSPACE,
@@ -1441,6 +1457,7 @@ impl PackageModel {
             vocabulary: self.vocabulary,
             dtype: self.dtype,
             history: self.history,
+            acceptance: self.acceptance.clone(),
             backings: self.backings.clone(),
             open_keys: self.open_keys.clone(),
         }))
@@ -1474,6 +1491,15 @@ impl PackageModel {
                 Some(following) => host.lend(handles, following.clone(), Access::Read),
                 None => 0,
             };
+            // The slots' draft distributions, read in place by a verification's acceptance.
+            let draft = match &batch.draft {
+                Some(draft) => host.lend(handles, draft.clone(), Access::Read),
+                None => 0,
+            };
+            let draft_rows = match &batch.draft_rows {
+                Some(rows) => host.lend(handles, rows.clone(), Access::Read),
+                None => 0,
+            };
             let inputs = [
                 host.lend(handles, ids.clone(), Access::Read),
                 parents,
@@ -1483,6 +1509,8 @@ impl PackageModel {
                 draws,
                 host.lend(handles, parameters.clone(), Access::Read),
                 following,
+                draft,
+                draft_rows,
             ];
 
             let mut first = 0;
@@ -1644,7 +1672,16 @@ impl PackageModel {
                     let prop_parents = host
                         .take(handles, proposal.parents.handle())
                         .map_err(refused)?;
-                    Ok::<_, nn::Error>((prop_tokens, prop_parents))
+                    let distributions = proposal
+                        .distributions
+                        .as_ref()
+                        .map(|tensor| host.take(handles, tensor.handle()).map_err(refused))
+                        .transpose()?;
+                    Ok::<_, nn::Error>(Proposed {
+                        tokens: prop_tokens,
+                        parents: prop_parents,
+                        distributions,
+                    })
                 })
                 .transpose()?;
             for (_, tensor) in outputs.outputs() {
@@ -1745,6 +1782,12 @@ impl PackageModel {
 
     pub fn token_history(&self) -> Option<TokenHistory> {
         self.history
+    }
+
+    /// Whether the request slots keep the distributions the model's proposed drafts were drawn
+    /// from, which its verifications read in place (`Acceptance::keeps_distributions`).
+    pub fn keeps_distributions(&self) -> bool {
+        self.acceptance.keeps_distributions()
     }
 
     pub fn content_context(&self) -> Option<&ContextLayout> {

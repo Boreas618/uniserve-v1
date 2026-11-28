@@ -15,7 +15,8 @@ The rule (``RULE``, ``AcceptArgs::rule``) decides which drafts stand:
   sampling (Leviathan et al., 2023, https://arxiv.org/abs/2211.17192) along the
   row's chain. The draft ``x`` at ``j`` stands when its parent stands and
   ``u * q(x) < p(x)``, ``u`` the parent's acceptance draw, ``p`` the target's
-  and ``q`` the drafter's distribution at the parent. The last standing
+  distribution at the parent and ``q`` the one ``x`` was drawn from (``q_k``
+  below for the draft after position ``k``). The last standing
   position ``k`` commits a token drawn from ``max(p_k - q_k, 0)`` normalized
   when its child was rejected, and from ``p_k`` when it has no child;
 - synthetic (``RULE == 1``, vLLM 0.34.0's ``"synthetic"`` method):
@@ -33,12 +34,15 @@ The rule (``RULE``, ``AcceptArgs::rule``) decides which drafts stand:
   kept drafts is at least speculative sampling's.
 
 The distribution rules read the target's distribution at every position
-(``target``, ``[tokens, vocabulary]`` F32) and the drafter's at every parent
-(``draft``, the distribution the child's token was drawn from); without
-``draft`` (``HAS_DRAFT`` false) the drafter proposed its argmax, whose
-distribution is one-hot at the child's token. They hold over a chain: position
-``j`` is a draft when its parent is ``j - 1``, and the first position that is
-not ends the chain. Draft ``j``'s acceptance draw is
+(``target``, ``[tokens, vocabulary]`` F32) and the distribution each draft was
+drawn from in place: row ``draft_rows[start + j]`` of ``draft``
+(``[entries, vocabulary]`` F32, the slots' draft distributions the base keeps
+between the step that proposed the drafts and this one); without ``draft``
+(``HAS_DRAFT`` false) the drafter proposed its argmax, whose distribution is
+one-hot at the draft. They hold over a chain: position ``j`` is a draft when
+its parent is ``j - 1`` and, given ``draft``, it names a row of it
+(``draft_rows[start + j] >= 0``); the first position that is not ends the
+chain. Draft ``j``'s acceptance draw is
 ``draws[1, start + j - 1]``, its parent's; the token committed after the kept
 drafts at position ``k`` draws ``draws[0, start + k]`` by inverse transform
 sampling in token order, the masses summed in FP32.
@@ -64,16 +68,33 @@ BLOCK_VERIFICATION = tl.constexpr(2)
 
 
 @triton.jit
+def _draft_row(
+    draft_rows_ptr,
+    child,
+    HAS_DRAFT: tl.constexpr,  # noqa: N803
+):
+    """The row of ``draft`` the draft at step token ``child`` was drawn from.
+
+    Zero without ``HAS_DRAFT``, where no row is read.
+    """
+    if HAS_DRAFT:
+        return tl.load(draft_rows_ptr + child).to(tl.int64)
+    return child * 0
+
+
+@triton.jit
 def _draft_probability(
     draft_ptr,
     draft_stride,
-    parent,
+    draft_row,
     token,
     HAS_DRAFT: tl.constexpr,  # noqa: N803
 ):
-    """``q(token)`` at row ``parent``: one for a one-hot (argmax) drafter."""
+    """``q(token)`` at ``draft_row``: one for a one-hot (argmax) drafter."""
     if HAS_DRAFT:
-        return tl.load(draft_ptr + parent * draft_stride + token).to(tl.float32)
+        return tl.load(draft_ptr + draft_row * draft_stride + token).to(
+            tl.float32
+        )
     return 1.0
 
 
@@ -84,6 +105,7 @@ def _residual_tile(
     draft_ptr,
     draft_stride,
     position,
+    draft_row,
     scale,
     onehot,
     columns,
@@ -93,9 +115,9 @@ def _residual_tile(
 ):
     """The residual mass ``max(scale * p(x) - q(x), 0)`` over one tile.
 
-    The tile is ``columns`` of row ``position``; ``q`` is zero without
-    ``WITH_DRAFT``, the stored row with ``HAS_DRAFT``, and one-hot at ``onehot``
-    otherwise.
+    The tile is ``columns`` of the target's row ``position``; ``q`` is zero
+    without ``WITH_DRAFT``, ``draft``'s row ``draft_row`` with ``HAS_DRAFT``,
+    and one-hot at ``onehot`` otherwise.
     """
     inside = columns < vocabulary
     p = tl.load(
@@ -105,7 +127,7 @@ def _residual_tile(
     if WITH_DRAFT:
         if HAS_DRAFT:
             q = tl.load(
-                draft_ptr + position * draft_stride + columns,
+                draft_ptr + draft_row * draft_stride + columns,
                 mask=inside,
                 other=0.0,
             ).to(tl.float32)
@@ -122,6 +144,7 @@ def _residual_mass(
     draft_ptr,
     draft_stride,
     position,
+    draft_row,
     scale,
     onehot,
     vocabulary,
@@ -139,6 +162,7 @@ def _residual_mass(
             draft_ptr,
             draft_stride,
             position,
+            draft_row,
             scale,
             onehot,
             columns,
@@ -156,6 +180,7 @@ def _residual_draw(
     draft_ptr,
     draft_stride,
     position,
+    draft_row,
     scale,
     onehot,
     draw,
@@ -177,6 +202,7 @@ def _residual_draw(
         draft_ptr,
         draft_stride,
         position,
+        draft_row,
         scale,
         onehot,
         vocabulary,
@@ -196,6 +222,7 @@ def _residual_draw(
             draft_ptr,
             draft_stride,
             position,
+            draft_row,
             scale,
             onehot,
             columns,
@@ -224,6 +251,7 @@ def _distribution_row(
     target_stride,
     draft_ptr,
     draft_stride,
+    draft_rows_ptr,
     commit_ptr,
     committed_ptr,
     start,
@@ -239,12 +267,19 @@ def _distribution_row(
 
     The rules are the module docstring's.
     """
-    # The chain's drafts: positions 1.. whose parent is the position before.
+    # The chain's drafts: positions 1.. whose parent is the position before
+    # and, given the drafter's distributions, that name the one they were
+    # drawn from.
     drafts = 0
     open_chain = count > 0
     for j in range(1, BLOCK):
         parent = tl.load(parents_ptr + start + j, mask=j < count, other=-1)
         open_chain = open_chain & (j < count) & (parent == j - 1)
+        if HAS_DRAFT:
+            drawn_from = tl.load(
+                draft_rows_ptr + start + j, mask=j < count, other=-1
+            )
+            open_chain = open_chain & (drawn_from >= 0)
         drafts += open_chain.to(tl.int32)
 
     # `kept`: the drafts that stand; `scale`: the residual's `c_kept` (one under
@@ -260,7 +295,11 @@ def _distribution_row(
                     target_ptr + (start + i - 1) * target_stride + token
                 )
                 q = _draft_probability(
-                    draft_ptr, draft_stride, start + i - 1, token, HAS_DRAFT
+                    draft_ptr,
+                    draft_stride,
+                    _draft_row(draft_rows_ptr, start + i, HAS_DRAFT),
+                    token,
+                    HAS_DRAFT,
                 )
                 ratio = tl.where(
                     q > 0.0, p / q, tl.where(p > 0.0, float("inf"), 0.0)
@@ -275,6 +314,7 @@ def _distribution_row(
                         draft_ptr,
                         draft_stride,
                         start + i,
+                        _draft_row(draft_rows_ptr, start + i + 1, HAS_DRAFT),
                         joint,
                         following,
                         vocabulary,
@@ -297,14 +337,19 @@ def _distribution_row(
                     target_ptr + (start + j - 1) * target_stride + token
                 )
                 q = _draft_probability(
-                    draft_ptr, draft_stride, start + j - 1, token, HAS_DRAFT
+                    draft_ptr,
+                    draft_stride,
+                    _draft_row(draft_rows_ptr, start + j, HAS_DRAFT),
+                    token,
+                    HAS_DRAFT,
                 )
                 u = tl.load(draws_ptr + tokens + start + j - 1)
                 walking = u * q < p
                 kept = tl.where(walking, j, kept)
 
     # The token after the kept drafts: from the residual where a draft was
-    # rejected, from the target's distribution after the last draft.
+    # rejected, against the distribution the rejected draft was drawn from;
+    # from the target's distribution after the last draft.
     position = start + kept
     rejected = kept < drafts
     following = tl.load(ids_ptr + position + 1, mask=rejected, other=0).to(
@@ -318,6 +363,7 @@ def _distribution_row(
             draft_ptr,
             draft_stride,
             position,
+            _draft_row(draft_rows_ptr, position + 1, HAS_DRAFT),
             scale,
             following,
             draw,
@@ -333,6 +379,7 @@ def _distribution_row(
             draft_ptr,
             draft_stride,
             position,
+            0,
             1.0,
             following,
             draw,
@@ -362,6 +409,7 @@ def accept(
     draws_ptr,
     target_ptr,
     draft_ptr,
+    draft_rows_ptr,
     commit_ptr,
     committed_ptr,
     rows,
@@ -395,6 +443,7 @@ def accept(
                 target_stride,
                 draft_ptr,
                 draft_stride,
+                draft_rows_ptr,
                 commit_ptr,
                 committed_ptr,
                 start,

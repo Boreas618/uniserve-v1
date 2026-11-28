@@ -13,7 +13,11 @@ base's ``commit`` operator commits as a prefix of the row.
 
 The distribution rules are held to the property that makes them lossless: the
 tokens a verification commits are distributed as the target's, whatever the
-drafter's distribution, which a chi-square test over many rows checks.
+drafter's distribution, which a chi-square test over many rows checks. They
+read the distribution each draft was drawn from in place, in the table the
+request slots keep (``AcceptArgs::draft``), at the row each token names
+(``AcceptArgs::draft_rows``), which the base's ``commit`` operator installs
+with each row's proposal.
 """
 
 from __future__ import annotations
@@ -118,6 +122,7 @@ def accept(
         torch.tensor([[0.0] * tokens, acceptance], dtype=torch.float32).cuda(),
         unused,
         unused,
+        i32([-1]),
         commit,
         committed,
         rows,
@@ -271,52 +276,183 @@ def test_a_tree_stands_along_one_path_that_commit_compacts(
     )
     assert tied == [[1, 1, 0, 0]]
 
-    commit = load(COMMIT)
-    lengths = i32([40, 0])
-    future = u32([0] * 2 * WIDTH).reshape(2, WIDTH)
-    future_parents = i32([0] * 2 * WIDTH).reshape(2, WIDTH)
-    logical = i32([0, 0])
-    sampling = i32([0, 0])
-    penalties = i32([0] * 64).reshape(1, 64)
-    out = [u32([9]), i32([9]), i32([9] * WIDTH), i32([9] * WIDTH)]
-    tokens = u32(committed[0])
-    commit.commit[(1,)](
-        u32([0, 0, WIDTH, WIDTH, 0, NONE]).reshape(1, 6),
-        u32([0, WIDTH, 1]).reshape(1, 3),
-        tokens,
-        u32(flags[0]),
-        tokens,
-        lengths,
-        i32([40, 41, 41, 42]),
-        i32([41, 42, 42, 43]),
-        i32(parents[0]),
-        lengths,
-        future,
-        future_parents,
-        logical,
-        sampling,
-        penalties,
-        *out,
-        1,
-        WIDTH,
-        WIDTH,
-        64,
-        WIDTH=WIDTH,
-        STANDS_ALL=False,
-        PROPOSES=False,
-        BLOCK=WIDTH,
-        COLUMNS=WIDTH,
+    slots = Slots(1, 64)
+    slots.lengths[0] = 40
+    committed_positions, _, cache_from, cache_into = launch_commit(
+        load(COMMIT),
+        slots,
+        rows=[[0, 0, WIDTH, WIDTH, 0, NONE]],
+        sampled=[[0, WIDTH, 1]],
+        tokens=committed[0],
+        flags=flags[0],
+        prepared=([40, 41, 41, 42], [41, 42, 42, 43], parents[0], ids[0]),
     )
-    committed_positions, _, cache_from, cache_into = out
     assert ints(committed_positions) == [3]
     assert ints(cache_from) == [-1, 2, 3, -1]
     assert ints(cache_into) == [-1, 1, 2, -1]
     # The slot continues after token 3 with the token chosen there, the
     # drafts 21 and 22 and that token counted.
-    assert ints(lengths) == [43, 0]
-    assert ints(future[0]) == [23, NONE, NONE, NONE]
-    assert ints(logical) == [43, 0]
-    assert [int(v) for v in penalties[0, [21, 22, 23]].cpu()] == [1, 1, 1]
+    assert ints(slots.lengths) == [43, 0]
+    assert ints(slots.future[0]) == [23, NONE, NONE, NONE]
+    assert ints(slots.logical) == [43, 0]
+    assert [int(v) for v in slots.penalties[0, [21, 22, 23]].cpu()] == [1, 1, 1]
+
+
+class Slots:
+    """The request slots' progress ``commit`` advances, zeroed: ``count`` slots
+    and the padding row, of ``WIDTH`` future tokens over ``vocabulary``
+    tokens, with the draft distributions table when ``distributions``.
+    """  # noqa: D205
+
+    def __init__(
+        self, count: int, vocabulary: int, distributions: bool = False
+    ) -> None:
+        held = count + 1
+        self.vocabulary = vocabulary
+        self.lengths = i32([0] * held)
+        self.future = u32([0] * held * WIDTH).reshape(held, WIDTH)
+        self.future_parents = i32([0] * held * WIDTH).reshape(held, WIDTH)
+        self.logical = i32([0] * held)
+        self.sampling = i32([0] * held)
+        self.penalties = i32([0] * count * vocabulary).reshape(
+            count, vocabulary
+        )
+        self.distributions = (
+            torch.full(
+                (held, WIDTH - 1, vocabulary), -1.0, dtype=torch.float32
+            ).cuda()
+            if distributions
+            else None
+        )
+
+
+def launch_commit(
+    module: ModuleType,
+    slots: Slots,
+    rows: list[list[int]],
+    sampled: list[list[int]],
+    tokens: list[int],
+    flags: list[int],
+    prepared: tuple[list[int], list[int], list[int], list[int]],
+    proposal: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+) -> list[torch.Tensor]:
+    """The step's ``commit`` into ``slots``, as the base's launcher issues it.
+
+    ``rows`` and ``sampled`` are the step's rows and their logits rows,
+    ``tokens`` and ``flags`` each logits row's chosen token and commit flag,
+    ``prepared`` each token's rotary and draw positions, parent and id, and
+    ``proposal`` each row's proposed tokens, their parents and the
+    distributions they were drawn from. A model of no token history. Where
+    ``slots`` keep the draft distributions and the step proposes, the copy of
+    the proposal's distributions follows on the stream. Returns the rows'
+    committed counts and state sources and the tokens' entry moves.
+    """
+    positions, drawn, parents, ids = prepared
+    count, token_count, logit_count = len(rows), len(parents), len(tokens)
+    out = [
+        u32([9] * count),
+        i32([9] * count),
+        i32([9] * token_count),
+        i32([9] * token_count),
+    ]
+    stated = u32(tokens)
+    parents_of = i32(parents)
+    rows_of = u32(sum(rows, [])).reshape(count, 6)
+    sampled_of = u32(sum(sampled, [])).reshape(count, 3)
+    module.commit[(count,)](
+        rows_of,
+        sampled_of,
+        stated,
+        u32(flags),
+        proposal[0] if proposal else stated,
+        proposal[1] if proposal else parents_of,
+        i32(positions),
+        i32(drawn),
+        parents_of,
+        u32(ids),
+        slots.lengths,
+        slots.future,
+        slots.future_parents,
+        slots.logical,
+        slots.sampling,
+        slots.penalties,
+        stated,
+        *out,
+        slots.penalties.shape[0],
+        token_count,
+        logit_count,
+        slots.vocabulary,
+        WIDTH=WIDTH,
+        STANDS_ALL=False,
+        PROPOSES=proposal is not None,
+        BLOCK=128,
+        COLUMNS=WIDTH,
+        HISTORY=0,
+        HISTORY_BLOCK=1,
+    )
+    if proposal is not None and slots.distributions is not None:
+        # Tiles of 32 tokens, so a distribution spans several programs.
+        tile = 32
+        module.commit_distributions[
+            (count, WIDTH - 1, -(-slots.vocabulary // tile))
+        ](
+            rows_of,
+            sampled_of,
+            out[0],
+            proposal[2],
+            slots.distributions,
+            slots.penalties.shape[0],
+            slots.vocabulary,
+            WIDTH=WIDTH,
+            BLOCK=tile,
+        )
+    return out
+
+
+def test_commit_installs_each_proposal_s_distributions_in_its_slot() -> None:
+    # Three slots over 80 tokens. Row 0 continues slot 2 from the device and
+    # keeps its first draft; row 1 is a prompt chunk of slot 0 that samples;
+    # row 2 is a bucket's padding; row 3 continues slot 1, and its standing
+    # tokens are no path from its root, a row error.
+    vocabulary = 80
+    slots = Slots(3, vocabulary, distributions=True)
+    generator = torch.Generator().manual_seed(5)
+    drawn_from = torch.rand(
+        (4, WIDTH - 1, vocabulary), generator=generator
+    ).cuda()
+    proposal = (
+        u32([7, 8, 9] * 4).reshape(4, WIDTH - 1),
+        i32([-1, 0, 1] * 4).reshape(4, WIDTH - 1),
+        drawn_from,
+    )
+    committed, _, _, _ = launch_commit(
+        load(COMMIT),
+        slots,
+        rows=[
+            [2, 0, WIDTH, WIDTH, 0, NONE],
+            [0, 4, 3, 3, 10, 10],
+            [NONE, 7, 0, 0, 0, NONE],
+            [1, 7, WIDTH, WIDTH, 0, NONE],
+        ],
+        sampled=[[0, WIDTH, 0], [4, 1, 0], [5, 0, 0], [5, WIDTH, 0]],
+        tokens=[11, 12, 13, 14, 15, 16, 17, 18, 19],
+        flags=[1, 1, 0, 0, 1, 0, 1, 0, 0],
+        prepared=(
+            [0, 1, 2, 3, 10, 11, 12, 0, 1, 2, 3],
+            [0, 1, 2, 3, 10, 11, 12, 0, 1, 2, 3],
+            [-1, 0, 1, 2, -1, 0, 1, -1, 0, 1, 2],
+            [3, 4, 5, 6, 3, 4, 5, 3, 4, 5, 6],
+        ),
+        proposal=proposal,
+    )
+
+    assert ints(committed) == [2, 3, 0, NONE]
+    table = slots.distributions.cpu()
+    assert torch.equal(table[2], drawn_from[0].cpu())
+    assert torch.equal(table[0], drawn_from[1].cpu())
+    # The row error's slot and the padding row keep what they held.
+    assert bool((table[1] == -1.0).all())
+    assert bool((table[3] == -1.0).all())
 
 
 #: The vocabulary of the distribution rules' tests: small enough that every
@@ -349,28 +485,56 @@ def verify(
     """``SAMPLES`` verifications of chains drafted from ``draft``.
 
     The chains are drafted from ``draft`` (its argmax at each depth when
-    ``None``) and verified against ``target``, the target's
-    distribution at every position whatever the prefix. Returns each row's
-    drafts kept, ``[SAMPLES]``, and the first two tokens the row's generation
-    commits, ``[SAMPLES, 2]``: the second, when the row kept no draft, drawn
-    from the target at position 1 as the next step would.
+    ``None``): ``[WIDTH, VOCABULARY]``, one distribution a depth for every
+    row, or ``[SAMPLES, WIDTH - 1, VOCABULARY]``, each row's own. They are
+    verified against ``target``, the target's distribution at every position
+    whatever the prefix, the drafts' distributions read in place from a table
+    of slots as the request slots keep them: row ``r``'s on a slot of a
+    random permutation, the padding row a distribution no draft was drawn
+    from. Returns each row's drafts kept, ``[SAMPLES]``, and the first two
+    tokens the row's generation commits, ``[SAMPLES, 2]``: the second, when
+    the row kept no draft, drawn from the target at position 1 as the next
+    step would.
     """
     rows, tokens = SAMPLES, SAMPLES * WIDTH
     if draft is None:
         drafts = target.new_zeros((rows, WIDTH - 1), dtype=torch.int64)
         drafts[:] = target[: WIDTH - 1].argmax(dim=1)
-        drafting = target
+        drawn_from = None
     else:
+        if draft.dim() == 2:
+            draft = (
+                draft[: WIDTH - 1]
+                .expand(rows, WIDTH - 1, VOCABULARY)
+                .contiguous()
+            )
         drafts = torch.stack(
             [
                 torch.multinomial(
-                    draft[depth], rows, replacement=True, generator=generator
-                )
+                    draft[:, depth], 1, generator=generator
+                ).squeeze(1)
                 for depth in range(WIDTH - 1)
             ],
             dim=1,
         )
-        drafting = draft
+        drawn_from = draft
+
+    # The slots' table, `[rows + 1, WIDTH - 1, VOCABULARY]`, and each token's
+    # row of it: `slot * (WIDTH - 1) + j - 1` for draft `j`, -1 for the root.
+    slot = torch.randperm(rows, generator=generator)
+    table = torch.full(
+        (rows + 1, WIDTH - 1, VOCABULARY), 1.0 / VOCABULARY, dtype=torch.float32
+    )
+    if drawn_from is not None:
+        table[slot] = drawn_from.float()
+    depth = torch.arange(WIDTH - 1).unsqueeze(0)
+    draft_rows = torch.cat(
+        [
+            torch.full((rows, 1), -1, dtype=torch.int64),
+            slot.unsqueeze(1) * (WIDTH - 1) + depth,
+        ],
+        dim=1,
+    )
     ids = torch.cat([torch.zeros((rows, 1), dtype=torch.int64), drafts], dim=1)
     draws = torch.rand((2, tokens), generator=generator)
     commit = torch.zeros(tokens, dtype=torch.int64).to(torch.uint32).cuda()
@@ -387,7 +551,8 @@ def verify(
         torch.zeros(1, dtype=torch.float32).cuda(),
         draws.cuda(),
         target.repeat(rows, 1).contiguous().cuda(),
-        drafting.repeat(rows, 1).contiguous().cuda(),
+        table.reshape(-1, VOCABULARY).contiguous().cuda(),
+        draft_rows.reshape(-1).to(torch.int32).cuda(),
         commit,
         committed,
         rows,
@@ -493,3 +658,29 @@ def test_a_greedy_target_keeps_exactly_the_drafts_its_argmax_equals(
     kept, first, second = verify(kernel, rule, target, draft, generator)
     assert bool((first == argmax[0]).all())
     assert bool((second == argmax[1]).all())
+
+
+@pytest.mark.parametrize("rule", [STANDARD, BLOCK])
+def test_drafts_drawn_from_each_row_s_own_distributions_commit_the_target_s(
+    kernel: ModuleType, rule: int
+) -> None:
+    # Each row's drafts are drawn from distributions of its own, which the
+    # kernel reads from the row's slot of the table: a row judged by another
+    # row's distributions would no longer commit the target's.
+    generator = torch.Generator().manual_seed(29 + rule)
+    target = distributions(generator, 1.0)
+    gamma = torch.distributions.Gamma(torch.full((VOCABULARY,), 0.3), 1.0)
+    torch.manual_seed(int(torch.randint(1 << 30, (1,), generator=generator)))
+    own = gamma.sample((SAMPLES, WIDTH - 1))
+    own = own / own.sum(dim=2, keepdim=True)
+
+    kept, first, second = verify(kernel, rule, target, own, generator)
+    assert_target_distributed(first, second, target)
+
+    # Speculative sampling keeps row r's first draft with probability
+    # sum(min(p, q_r)) at its root.
+    if rule == STANDARD:
+        rates = torch.minimum(target[0], own[:, 0]).sum(dim=1).double()
+        error = math.sqrt(float((rates * (1 - rates)).sum())) / SAMPLES
+        mean = float((kept >= 1).double().mean())
+        assert abs(mean - float(rates.mean())) < 4.5 * error

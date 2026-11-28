@@ -1,7 +1,9 @@
 //! The kernels of the requests' progress on the device (`evoserve::progress`): the operator every
 //! step begins with (`PrepareInputs`), a step's inputs from the progress, one Triton program a row;
 //! and the two the base calls after the step's forward, the commit of the step's commit flags and
-//! proposal into the progress (`Commit`), one Triton program a row, and the moves of the cache
+//! proposal into the progress (`Commit`), one Triton program a row, with the copy of the proposal's
+//! distributions into the slots that keep them, one Triton program a tile of a proposed column of a
+//! row, and the moves of the cache
 //! entries of a tree path it compacted (`CompactEntries`), one Triton program a row, field view and
 //! chunk of an entry.
 
@@ -30,6 +32,12 @@ const COMMIT: Source = Source::Triton {
     kernel: "commit",
 };
 
+const COMMIT_DISTRIBUTIONS: Source = Source::Triton {
+    files: &[kernel_file!("commit.py", "sequence/commit/commit.py")],
+    module: "commit",
+    kernel: "commit_distributions",
+};
+
 const COMPACT_ENTRIES: Source = Source::Triton {
     files: &[kernel_file!(
         "compact_entries.py",
@@ -46,6 +54,9 @@ const BLOCK: usize = 64;
 /// The fewest and the most tokens one pass of a `commit` program covers: a verification's row in
 /// one pass, a prompt chunk's moves cleared in turns.
 const COMMIT_BLOCK: (usize, usize) = (128, 1024);
+
+/// The tokens of a distribution one `commit_distributions` program copies.
+const DISTRIBUTION_BLOCK: usize = 2048;
 
 /// The views one `compact_entries` launch moves the entries of: the program's pointer parameters.
 const VIEWS: usize = 32;
@@ -274,6 +285,12 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
             DType::I32,
             &[Some(tokens)],
         )?;
+        operand(
+            "the draft rows",
+            args.draft_rows,
+            DType::I32,
+            &[Some(tokens)],
+        )?;
         if rows == 0 {
             return Ok(());
         }
@@ -307,6 +324,7 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
                 ("refused", pointer(DType::U32)),
                 ("following", pointer(DType::U32)),
                 ("drawn", pointer(DType::I32)),
+                ("draft_rows", pointer(DType::I32)),
                 ("tokens", INTEGER),
                 ("layers", INTEGER),
                 ("pages", INTEGER),
@@ -349,6 +367,7 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
                 Arg::Write(args.refused),
                 Arg::Write(args.following),
                 Arg::Write(args.drawn),
+                Arg::Write(args.draft_rows),
                 Arg::from(tokens),
                 Arg::from(layers),
                 Arg::from(pages),
@@ -412,6 +431,25 @@ impl Kernel<Commit> for CommitTriton {
             operand("the proposal", args.proposal, DType::U32, &proposal)?;
             let parents = args.proposal_parents;
             operand("the proposal's parents", parents, DType::I32, &proposal)?;
+        }
+        // The distributions a row's proposed tokens were drawn from and the slots' table of
+        // them, `[rows, width − 1, vocabulary]` and `[slots + 1, width − 1, vocabulary]`: copied
+        // when both are lent, nothing otherwise.
+        let distributed = args.proposal_distributions.is_bound() && args.distributions.is_some();
+        if args.proposal_distributions.is_bound() && !proposes {
+            return Err(refused(
+                Commit::NAME,
+                "a proposal's distributions are lent with its tokens".to_owned(),
+            ));
+        }
+        if distributed {
+            let shape = [Some(rows), Some(width - 1), Some(args.vocabulary)];
+            let drawn = args.proposal_distributions;
+            operand("the proposal's distributions", drawn, DType::F32, &shape)?;
+        }
+        if let Some(table) = args.distributions.as_deref() {
+            let shape = [Some(slots + 1), Some(width - 1), Some(args.vocabulary)];
+            operand("the draft distributions", table, DType::F32, &shape)?;
         }
         operand("the positions", args.positions, DType::I32, &[Some(tokens)])?;
         operand(
@@ -563,6 +601,47 @@ impl Kernel<Commit> for CommitTriton {
                 Arg::from(slots),
                 Arg::from(tokens),
                 Arg::from(logits),
+                Arg::from(args.vocabulary),
+            ],
+        )?;
+
+        // Behind the commit on the stream, the distributions of every row whose proposal it
+        // installed (`commit.py`, `commit_distributions`), which reads the rows' committed counts.
+        let (Some(table), true) = (args.distributions, distributed) else {
+            return Ok(());
+        };
+        if width < 2 {
+            return Ok(());
+        }
+        let module = compute::module(
+            COMMIT_DISTRIBUTIONS,
+            &[
+                ("rows", pointer(DType::U32)),
+                ("sampled", pointer(DType::U32)),
+                ("committed", pointer(DType::U32)),
+                ("proposal_distributions", pointer(DType::F32)),
+                ("distributions", pointer(DType::F32)),
+                ("slots", INTEGER),
+                ("vocabulary", INTEGER),
+                ("WIDTH", Value::from(width)),
+                ("BLOCK", Value::from(DISTRIBUTION_BLOCK)),
+                ("num_warps", Value::Integer(4)),
+            ],
+        )?;
+        compute::launch(
+            &module,
+            Grid::new([
+                rows,
+                width - 1,
+                args.vocabulary.div_ceil(DISTRIBUTION_BLOCK),
+            ]),
+            &mut [
+                Arg::Read(args.rows),
+                Arg::Read(args.sampled),
+                Arg::Read(args.committed),
+                Arg::Read(args.proposal_distributions),
+                Arg::Write(table),
+                Arg::from(slots),
                 Arg::from(args.vocabulary),
             ],
         )

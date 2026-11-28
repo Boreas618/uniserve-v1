@@ -1843,6 +1843,8 @@ mod tests {
             parents: None,
             draws: None,
             following: None,
+            draft: None,
+            draft_rows: None,
         };
         // One layer of one head of 8 BF16 elements in blocks of 4 positions, the rows on their
         // slots, each token's slot stated.

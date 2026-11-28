@@ -189,6 +189,8 @@ fn token_batch(columns: [Tensor; 5], rows: usize, bound: u32) -> TokenBatch {
         parents: None,
         draws: None,
         following: None,
+        draft: None,
+        draft_rows: None,
     }
 }
 

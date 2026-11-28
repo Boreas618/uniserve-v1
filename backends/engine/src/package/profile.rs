@@ -56,7 +56,7 @@ fn batch_reading(
     history: Option<&nn::family::TokenHistory>,
 ) -> nn::TokenBatch {
     // Every step is lent the token after each token, which a context whose positions depend on
-    // the input after them embeds.
+    // the input after them embeds, and each token's row of the draft distributions.
     record(&[], || {
         let batch = text::batch(
             decode,
@@ -77,6 +77,9 @@ fn batch_reading(
         );
         Ok(nn::TokenBatch {
             following: Some(meta(tokens, DType::U32)),
+            // Each token's row of the draft distributions; the meta profile's deployment keeps
+            // none (`Acceptance::default`), so no table is lent.
+            draft_rows: Some(meta(tokens, DType::I32)),
             ..batch
         })
     })

@@ -115,6 +115,10 @@ pub struct PrepareArgs {
     /// `[tokens]` i32: receives each token's draw position.
     #[written]
     pub drawn: Operand,
+    /// `[tokens]` i32: receives each token's row of the slots' draft distributions, `slot ·
+    /// (width − 1) + t − 1` for a proposed token `t` of a row on the device, −1 for none.
+    #[written]
+    pub draft_rows: Operand,
 }
 
 /// Prepare a step's inputs from the requests' progress.
@@ -149,6 +153,9 @@ pub struct CommitArgs {
     /// `[rows, width - 1]` i32: each proposed token's parent among the proposal, −1 for one that
     /// follows the next token; lent with `proposal`.
     pub proposal_parents: Lent,
+    /// `[rows, width - 1, vocabulary]` f32: the distribution each proposed token was drawn from;
+    /// unlent, none.
+    pub proposal_distributions: Lent,
     /// `[tokens]` i32: each token's rotary position ([`PrepareArgs::positions`]).
     pub positions: Operand,
     /// `[tokens]` i32: each token's draw position ([`PrepareArgs::drawn`]).
@@ -167,6 +174,11 @@ pub struct CommitArgs {
     /// `[slots + 1, width]` i32: each future token's parent.
     #[written]
     pub future_parents: Operand,
+    /// `[slots + 1, width - 1, vocabulary]` f32: the distribution each slot's proposed future
+    /// tokens were drawn from, which a row installs with its proposal; unlent where the slots keep
+    /// none.
+    #[written]
+    pub distributions: Lent,
     /// `[slots + 1]` i32: the rotary position of each slot's first future token.
     #[written]
     pub logical: Operand,
