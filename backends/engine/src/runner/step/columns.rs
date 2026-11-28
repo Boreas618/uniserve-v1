@@ -49,7 +49,7 @@
 //! | [`Column::Seeds`] | U32 `[R, 2]` | each row's random stream, its key's low and high words | `0` |
 //! | [`Column::StagedIds`] | U32 `[T]` | the ids the host stages, a prompt's; [`NOT_STAGED`] for a token its slot's progress supplies | [`NOT_STAGED`] |
 //! | [`Column::StagedFollowing`] | U32 `[R]` | the prompt token after each staged row's last token (`evoserve::progress::PrepareArgs::staged_following`); [`NO_SLOT`] where the row's own choice comes next | [`NO_SLOT`] |
-//! | [`Column::Bound`] | I64 `[1]` | the bytes of the arena's region it held when the step was staged, which a table entry may name (`evoserve::progress::PrepareArgs::bound`) | |
+//! | [`Column::Bound`] | I64 `[3]` | the bytes of the arena's region it held when the step was staged, which a table entry may name, then the first byte and the end of the mapped step pages the runner's token pages lie in (`evoserve::progress::PrepareArgs::bound`) | |
 //!
 //! ## Token ids
 //!
@@ -91,13 +91,15 @@
 //! whose entries name no page, and write nothing; neither does the commit or the recurrent state
 //! of any of its rows.
 //!
-//! Every entry `prepare_inputs` turns into an address, a KV page or a state page, is checked on
-//! the device against [`Column::Bound`]: the extent of the arena's region it held when the step
-//! was staged (`crate::memory::pool::Extent`). A column, not a word the arena writes, so every
-//! replay reads the extent of its own step, in the order the worker issued the steps and the
-//! arena's changes of segments: a give-back shrinks the extent before it unmaps a segment, and a
-//! restore grows it only once the segment is mapped again. An entry past it takes no slot and no
-//! page, and fails its row's call by name (`output::deny`).
+//! Every page `prepare_inputs` turns into an address is checked on the device against
+//! [`Column::Bound`]: a KV page or a state page against the extent of the arena's region it held
+//! when the step was staged (`crate::memory::pool::Extent`), a strided step's token page against
+//! the mapped step pages the runner's state lies in, the arena's own or a spare segment's. A
+//! column, not a word the arena writes, so every replay reads the bounds of its own step, in the
+//! order the worker issued the steps and the arena's changes of segments: a give-back shrinks the
+//! extent before it unmaps a segment, and a restore grows it only once the segment is mapped
+//! again. A page outside them takes no slot and no page, and fails its row's call by name
+//! (`output::deny`).
 //!
 //! ## Request slots
 //!
@@ -155,6 +157,10 @@ pub(crate) enum Column {
     Bound,
 }
 
+/// The words of [`Column::Bound`]: the arena's held extent, then the first byte and the end of
+/// the mapped step pages.
+pub(crate) const BOUNDS: usize = 3;
+
 /// The fields of a row of [`Column::Sampled`], as `evoserve::progress::CommitArgs::sampled`
 /// states them.
 pub(crate) const SAMPLED_FIELDS: usize = 3;
@@ -188,7 +194,8 @@ impl Column {
             Self::Parameters => logits * PARAMETER_COLUMNS as usize,
             Self::Adjustments => logits * 2,
             Self::Sampled => rows * SAMPLED_FIELDS,
-            Self::LiveTokens | Self::Bound => 1,
+            Self::LiveTokens => 1,
+            Self::Bound => BOUNDS,
             Self::Progress => rows * PROGRESS_FIELDS,
             Self::Seeds => rows * 2,
             _ => rows,
@@ -545,7 +552,8 @@ pub(crate) fn without_writes(columns: &Columns, refused: &[Refusal]) -> Result<C
 ///
 /// `slots` is the runner's request slots, whose count is also the padding row of the pooled
 /// page tables and of the slot state; `vocabulary` is the width of a logit row; `bound` the
-/// bytes of the arena's region it holds now ([`Column::Bound`]).
+/// bounds of the step's pages ([`Column::Bound`]): the bytes of the arena's region it holds now,
+/// then the first byte and the end of the mapped step pages.
 ///
 /// # Errors
 ///
@@ -555,7 +563,7 @@ pub(crate) fn without_writes(columns: &Columns, refused: &[Refusal]) -> Result<C
 /// length or offset, or columns the sampler's encoders refuse; [`Error::Invariant`] for a
 /// bucket larger than the layout or a mapping of more tokens than the bucket's.
 pub(crate) fn fill(
-    (layout, slots, vocabulary, bound): (&Layout, u32, u32, u64),
+    (layout, slots, vocabulary, bound): (&Layout, u32, u32, [u64; BOUNDS]),
     columns: &Columns,
     bucket: &Bucket,
     block: &mut [u8],
@@ -759,10 +767,14 @@ pub(crate) fn fill(
         layout.put(block, Column::StagedFollowing, &following)?;
     }
 
-    // The arena's extent as the worker issues the step: what its tables' entries may name.
-    let bound =
-        i64::try_from(bound).map_err(|_| Error::Invariant(format!("an arena of {bound} bytes")))?;
-    layout.put(block, Column::Bound, &[bound])?;
+    // The arena's bounds as the worker issues the step: what its tables' entries and its token
+    // pages may name.
+    let mut bounds = [0_i64; BOUNDS];
+    for (word, held) in bounds.iter_mut().zip(bound) {
+        *word = i64::try_from(held)
+            .map_err(|_| Error::Invariant(format!("an arena bound of {held} bytes")))?;
+    }
+    layout.put(block, Column::Bound, &bounds)?;
 
     // ---- Logits columns: what each logits row samples under ----
 
@@ -932,7 +944,7 @@ mod tests {
     use storage::runtime::GroupId;
 
     /// The arena's extent the tests' steps are staged with.
-    const BOUND: u64 = 1 << 40;
+    const BOUND: [u64; BOUNDS] = [1 << 40, 1 << 40, 1 << 41];
 
     /// A call of `function` on `slot` owning row `row`.
     fn call(function: &'static str, slot: u32, row: u32) -> Row {

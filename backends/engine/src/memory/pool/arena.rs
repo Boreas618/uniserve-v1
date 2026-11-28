@@ -43,11 +43,16 @@
 //! unmapped addresses; it is not where the step pages or the spare segments lie, which no entry
 //! names, and a segment reserved but not mapped is outside it.
 //!
-//! The check covers the entries `prepare_inputs` turns into the step's cache slots and state and
-//! checkpoint pages, which every kernel that writes a page reads them through. It does not see
-//! an address a kernel computes otherwise: an attention kernel that reads a row's pages through
-//! its block table itself, or a wild offset a consumer kernel derives from a slot or page it was
-//! given, reaches the address unchecked.
+//! The step pages are checked the same way against their own mapped segment: a strided step's
+//! token pages must lie whole inside the step pages its runner's state lies in, the arena's own
+//! after the region or a spare segment's storage, which `prepare_inputs` checks into the pages
+//! the step's kernels are lent and the host checks when it lends them.
+//!
+//! The checks cover the entries `prepare_inputs` turns into the step's cache slots, state and
+//! checkpoint pages and token pages, which every kernel that writes a page reads them through.
+//! They do not see an address a kernel computes otherwise: an attention kernel that reads a
+//! row's pages through its block table itself, or a wild offset a consumer kernel derives from a
+//! slot or page it was given, reaches the address unchecked.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

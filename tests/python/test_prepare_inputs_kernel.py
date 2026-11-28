@@ -144,6 +144,8 @@ def launch(
     state_bytes: torch.Tensor | None = None,
     staged_following: torch.Tensor | None = None,
     bound: int = UNBOUNDED,
+    steps: tuple[int, int] = (0, UNBOUNDED),
+    token_pages: torch.Tensor | None = None,
     align: int = 256,
     page_bytes: int = 256,
     block: int = 4,
@@ -154,7 +156,9 @@ def launch(
     input the call is not given is empty or inert, and every output is filled
     with a sentinel first. ``bound`` is the bytes of the arena a table entry
     may name, ``align`` and ``page_bytes`` a KV page's alignment and bytes;
-    a state page's bytes default to its field's alignment.
+    a state page's bytes default to its field's alignment. ``steps`` is the
+    first byte and the end of the mapped step pages, and ``token_pages``
+    ``[fields, tokens]`` each token's step page, none by default.
     """
     count = rows.shape[0]
     layers, _, pages = tables.shape
@@ -188,6 +192,9 @@ def launch(
         state_bytes = state_aligns.to(torch.int64)
     if staged_following is None:
         staged_following = u32([NONE] * count)
+    if token_pages is None:
+        token_pages = torch.empty((max(fields, 1), 0), dtype=torch.int64).cuda()
+    token_columns = token_pages.shape[1]
 
     outputs = {
         "ids": u32([9] * tokens),
@@ -207,6 +214,7 @@ def launch(
         "following": u32([9] * tokens),
         "drawn": torch.full((tokens,), 9, dtype=torch.int32).cuda(),
     }
+    step_pages = torch.full(token_pages.shape, 9, dtype=torch.int64).cuda()
     kernel.prepare_inputs[(count,)](
         lengths,
         future,
@@ -223,8 +231,12 @@ def launch(
         state_aligns,
         staged_following,
         *outputs.values(),
-        i64([bound]),
+        i64([bound, *steps]),
         state_bytes,
+        token_pages,
+        step_pages,
+        token_columns,
+        token_pages.stride(0),
         align,
         page_bytes,
         tokens,
@@ -237,6 +249,7 @@ def launch(
         block=block,
         FIELD_BLOCK=4,
     )
+    outputs["step_pages"] = step_pages
     return outputs
 
 
@@ -618,3 +631,44 @@ def test_a_state_page_past_the_arenas_bound_is_no_page_and_refuses_its_row(
     # Every row writes no KV entry: their tables name no page, a denial of
     # each; rows 1 and 2 name a state page past the bound.
     assert as_int(out["refused"]) == [DENIED, DENIED | BEYOND, DENIED | BEYOND]
+
+
+def test_a_token_page_outside_the_mapped_step_pages_is_no_page_and_refuses(
+    kernel: ModuleType,
+) -> None:
+    # Two verification rows of two tokens each over two layer fields of pages
+    # of 512 bytes, whose step pages are mapped at [8192, 10240). Field 0:
+    # row 0's tokens keep their state in pages 8192 and 8704; row 1's token 1
+    # names 9728, whose page ends at the mapped end, and its token 0 a page
+    # 150 GiB past it, as a wild offset into a reserved spare segment would.
+    # Field 1's pages all lie inside. The token pages are the head of pages
+    # laid out for six tokens, as a runner lends a narrower step's.
+    wild = 8192 + 150 * (1 << 30)
+    laid = i64(
+        [8192, 8704, wild, 9728, 0, 0]
+        + [9216, 9728, 9216, 8704, 0, 0]
+    ).reshape(2, 6)  # fmt: skip
+    rows = u32(
+        [
+            0, 0, 2, 2, 0, NONE,
+            1, 2, 2, 2, 0, NONE,
+        ]
+    ).reshape(2, 6)  # fmt: skip
+    out = launch(
+        kernel,
+        rows=rows,
+        tables=u32([5, NONE, 6, NONE]).reshape(1, 2, 2),
+        tokens=4,
+        width=2,
+        page=4,
+        state_tables=u32([3, NONE, 3, NONE, 4, NONE, 4, NONE]).reshape(2, 2, 2),
+        state_aligns=u32([512, 512]),
+        steps=(8192, 10240),
+        token_pages=laid[:, :4],
+    )
+
+    assert as_int(out["step_pages"].flatten()) == [
+        8192, 8704, NO_PAGE, 9728,
+        9216, 9728, 9216, 8704,
+    ]  # fmt: skip
+    assert as_int(out["refused"]) == [0, BEYOND]

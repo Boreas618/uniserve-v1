@@ -235,13 +235,45 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
             DType::U32,
             &[Some(rows)],
         )?;
-        operand("the arena's bound", args.bound, DType::I64, &[Some(1)])?;
+        operand("the arena's bound", args.bound, DType::I64, &[Some(3)])?;
         operand(
             "the state page bytes",
             args.state_bytes,
             DType::I64,
             &[Some(fields)],
         )?;
+        // A step keeps a token page of every field for every token, or none.
+        let token_columns = args.token_pages.shape().get(1).copied().unwrap_or(0);
+        if token_columns != 0 && token_columns != tokens {
+            return Err(refused(
+                PrepareInputs::NAME,
+                format!(
+                    "token pages of {token_columns} tokens for a step of {tokens}: every token's \
+                     or none expected"
+                ),
+            ));
+        }
+        let token_shape = [Some(fields), Some(token_columns)];
+        // The token pages are the head of the runner's pages of its largest strided step: each
+        // field's row is contiguous, the rows `token_stride` apart.
+        let token_pages = args.token_pages;
+        let token_stride = token_pages.strides().first().copied().unwrap_or(0);
+        if token_pages.dtype() != DType::I64
+            || token_pages.shape() != [fields, token_columns]
+            || (token_columns > 1 && token_pages.strides().get(1) != Some(&1))
+        {
+            return Err(refused(
+                PrepareInputs::NAME,
+                format!(
+                    "the token pages are {} {:?} at strides {:?}, the kernel reads I64 \
+                     {token_shape:?} of rows each contiguous",
+                    token_pages.dtype().name(),
+                    token_pages.shape(),
+                    token_pages.strides()
+                ),
+            ));
+        }
+        operand("the step pages", args.step_pages, DType::I64, &token_shape)?;
         operand("the ids", args.ids, DType::U32, &[Some(tokens)])?;
         operand("the parents", args.parents, DType::I32, &[Some(tokens)])?;
         operand("the positions", args.positions, DType::I32, &[Some(tokens)])?;
@@ -329,6 +361,10 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
                 ("drawn", pointer(DType::I32)),
                 ("bound", pointer(DType::I64)),
                 ("state_bytes", pointer(DType::I64)),
+                ("token_pages", pointer(DType::I64)),
+                ("step_pages", pointer(DType::I64)),
+                ("token_columns", INTEGER),
+                ("token_stride", INTEGER),
                 ("align", INTEGER),
                 ("page_bytes", INTEGER),
                 ("tokens", INTEGER),
@@ -375,6 +411,10 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
                 Arg::Write(args.drawn),
                 Arg::Read(args.bound),
                 Arg::Read(args.state_bytes),
+                Arg::Read(args.token_pages),
+                Arg::Write(args.step_pages),
+                Arg::from(token_columns),
+                Arg::from(token_stride),
                 Arg::from(args.align),
                 Arg::from(args.page_bytes),
                 Arg::from(tokens),

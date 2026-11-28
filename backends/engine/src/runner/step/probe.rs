@@ -168,7 +168,7 @@ impl StepRunner {
                 &self.layout,
                 self.config.slots,
                 self.model.vocabulary(),
-                self.extent.bytes(),
+                self.bounds(),
             ),
             columns,
             bucket,
