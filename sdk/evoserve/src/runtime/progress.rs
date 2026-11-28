@@ -150,7 +150,8 @@ pub struct PrepareArgs<'a> {
     /// which, placed on the device, names an entry it may not write (past the table, without a
     /// page, or whose writable bit is clear) and so writes nothing; bit 1 for a row an entry of
     /// which, of `tables` or of `state_tables`, names a page whose bytes reach past `bound`,
-    /// which takes no slot or page. The base fails the row's call on either.
+    /// or a token page outside the step pages, which takes no slot or page. The base fails the
+    /// row's call on either.
     pub refused: &'a mut Tensor,
     /// The positions of a page of `tables`, and between two columns of `state_tables`.
     pub page: usize,
@@ -164,13 +165,23 @@ pub struct PrepareArgs<'a> {
     /// `[tokens]` I32: receives each token's draw position, the position of the token its choice
     /// is (`drawn[t]` of the module documentation), which the step's commit reads.
     pub drawn: &'a mut Tensor,
-    /// `[1]` I64: the bytes of the device arena, from its start, that a table entry may name:
-    /// the pages the arena holds now. Read when the operator runs, never when it is recorded:
-    /// the arena gives memory back and takes it again between the replays of one graph.
+    /// `[3]` I64, read when the operator runs, never when it is recorded, since the arena
+    /// gives memory back and takes it again between the replays of one graph: the bytes of the
+    /// device arena, from its start, that a table entry may name (the region's pages the arena
+    /// holds now), then the first byte and the end of the mapped step pages the step's
+    /// `token_pages` lie in.
     pub bound: &'a Tensor,
     /// `[fields]` I64: the bytes of a page of each layer field; an entry of field `f` names the
     /// bytes from `index · state_aligns[f]` on.
     pub state_bytes: &'a Tensor,
+    /// `[fields, tokens]` I64: the byte offset of the step page each token keeps each layer
+    /// field's state after it in, for a step that keeps them (a stride above one); of no column
+    /// otherwise.
+    pub token_pages: &'a Tensor,
+    /// `[fields, tokens]` I64, the extents of `token_pages`: receives each token page that lies
+    /// whole inside `[bound[1], bound[2])`, `u64::MAX` for one that does not, which refuses the
+    /// row of its token (bit 1 of `refused`).
+    pub step_pages: &'a mut Tensor,
     /// The byte alignment of a page of `tables`, which an entry counts in.
     pub align: usize,
     /// The bytes of a page of `tables`: an entry names the bytes from `index · align` on.
@@ -212,6 +223,8 @@ impl Op for PrepareInputs {
             Arg::Write(arguments.drawn),
             Arg::Read(arguments.bound),
             Arg::Read(arguments.state_bytes),
+            Arg::Read(arguments.token_pages),
+            Arg::Write(arguments.step_pages),
             Arg::from(arguments.align),
             Arg::from(arguments.page_bytes),
         ]
@@ -248,6 +261,8 @@ impl Op for PrepareInputs {
             drawn,
             bound,
             state_bytes,
+            token_pages,
+            step_pages,
             align,
             page_bytes,
         ] = listed(Self::NAME, arguments)?;
@@ -281,6 +296,8 @@ impl Op for PrepareInputs {
             drawn: drawn.write()?,
             bound: bound.read()?,
             state_bytes: state_bytes.read()?,
+            token_pages: token_pages.read()?,
+            step_pages: step_pages.write()?,
             align: align.integer()?,
             page_bytes: page_bytes.integer()?,
         })
@@ -704,7 +721,7 @@ mod tests {
 
     #[test]
     fn prepare_inputs_lists_its_arguments_in_order_and_reads_each_back_into_its_field() {
-        let mut held = tensors::<28>();
+        let mut held = tensors::<30>();
         let [
             lengths,
             future,
@@ -734,6 +751,8 @@ mod tests {
             drawn,
             bound,
             state_bytes,
+            token_pages,
+            step_pages,
         ] = &mut held;
         let mut arguments = PrepareArgs {
             lengths,
@@ -765,13 +784,15 @@ mod tests {
             drawn,
             bound,
             state_bytes,
+            token_pages,
+            step_pages,
             align: 4096,
             page_bytes: 12288,
         };
 
         // The 13 tensors read, the 10 written and the page, then the following token's tensor
-        // read and the two written, then the arena's bound and the state page bytes read, and
-        // the KV page's alignment and bytes.
+        // read and the two written, then the arena's bound, the state page bytes and the token
+        // pages read, the checked step pages written, and the KV page's alignment and bytes.
         let list = PrepareInputs::arguments(&mut arguments);
         let runs = [
             Run::Read(13),
@@ -779,7 +800,8 @@ mod tests {
             Run::Integer(16),
             Run::Read(1),
             Run::Write(2),
-            Run::Read(2),
+            Run::Read(3),
+            Run::Write(1),
             Run::Integer(4096),
             Run::Integer(12288),
         ];
@@ -815,6 +837,8 @@ mod tests {
             read.drawn.handle(),
             read.bound.handle(),
             read.state_bytes.handle(),
+            read.token_pages.handle(),
+            read.step_pages.handle(),
         ];
         assert_eq!(fields, std::array::from_fn(|index| index as u32 + 1));
         assert_eq!(read.page, 16);

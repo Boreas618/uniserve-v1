@@ -211,6 +211,13 @@ impl ShapePages {
     pub(crate) fn token_pages(&self, tokens: u32) -> Option<Vec<i64>> {
         self.pages.token_pages(&self.layout, tokens)
     }
+
+    /// The first byte and the end of the storage mapped for the pages in their spare segment,
+    /// bytes of the arena: every token page lies whole inside.
+    pub(crate) fn steps(&self) -> (u64, u64) {
+        let first = self.spare.offset();
+        (first, first + self.spare.bytes())
+    }
 }
 
 /// One appended class's per-page state on the device.
@@ -564,6 +571,13 @@ impl KvCacheMemory {
     /// `None` when the rank keeps fewer.
     pub(crate) fn token_pages(&self, tokens: u32) -> Option<Vec<i64>> {
         self.step.token_pages(&self.config.layout, tokens)
+    }
+
+    /// The first byte and the end of the arena's own step pages, after the region's memory: the
+    /// step pages part, which the arena maps for as long as it lives.
+    pub(crate) fn steps(&self) -> (u64, u64) {
+        let (first, bytes) = self.step.range;
+        (first, first + bytes)
     }
 
     /// Where the Storage Server retains every unit of the region's memory, for copies between

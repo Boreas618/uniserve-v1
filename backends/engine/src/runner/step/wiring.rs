@@ -195,6 +195,11 @@ fn state(
     let counts = StepRunner::step_counts(config, true);
 
     let bytes: Vec<i64> = layout.fields.iter().map(|page| page.bytes as i64).collect();
+    // The mapped step pages the token pages lie in: the shape's spare segment's, or the arena's.
+    let steps = match &pages {
+        Some(pages) => pages.steps(),
+        None => cache.steps(),
+    };
     let tokens = match counts.tokens {
         0 => None,
         count => {
@@ -202,12 +207,14 @@ fn state(
                 Some(pages) => pages.token_pages(count),
                 None => cache.token_pages(count),
             };
-            Some(held.ok_or_else(|| {
+            let held = held.ok_or_else(|| {
                 Error::Invalid(format!(
                     "the step pages keep fewer token pages than a strided step of {count} \
                      tokens takes"
                 ))
-            })?)
+            })?;
+            check_token_pages(&held, &bytes, steps)?;
+            Some(held)
         }
     };
 
@@ -236,9 +243,38 @@ fn state(
         aligns,
         bytes,
         tokens,
+        steps,
         constants: storage,
         pages,
     }))
+}
+
+/// Checks that every token page of `pages`, `[fields, tokens]` byte offsets, lies whole inside
+/// the mapped step pages `steps` (first byte, end), each field's page of `bytes[f]` bytes: the
+/// host never lends a token page the device would refuse (`evoserve::progress::PrepareArgs::
+/// step_pages`).
+///
+/// # Errors
+///
+/// [`Error::Invariant`] naming the first page outside them.
+fn check_token_pages(pages: &[i64], bytes: &[i64], (first, end): (u64, u64)) -> Result<()> {
+    let tokens = pages.len().checked_div(bytes.len()).unwrap_or(0);
+    for (index, page) in pages.iter().enumerate() {
+        let span = bytes[index / tokens.max(1)];
+        let inside = u64::try_from(*page).is_ok_and(|page| {
+            page >= first
+                && page
+                    .checked_add(span as u64)
+                    .is_some_and(|last| last <= end)
+        });
+        if !inside {
+            return Err(Error::Invariant(format!(
+                "token page {index} at byte {page} of {span} bytes lies outside the mapped step \
+                 pages [{first}, {end})"
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl State {
@@ -384,4 +420,31 @@ pub(crate) fn state_copies(
         }
     }
     Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_token_pages;
+
+    /// A token page is lent only whole inside the mapped step pages: one that starts before
+    /// them, ends past them, or lies in a spare segment past them is refused.
+    #[test]
+    fn a_token_page_outside_the_mapped_step_pages_is_refused() {
+        // Two fields of 512 and 1024 bytes, two tokens each, step pages at [8192, 12288).
+        let bytes = [512, 1024];
+        let steps = (8192, 12288);
+        assert!(check_token_pages(&[8192, 8704, 10240, 11264], &bytes, steps).is_ok());
+
+        for pages in [
+            [8192, 8704, 10240, 11265],
+            [7680, 8704, 10240, 11264],
+            [8192, 8704, 10240, 12288 + (150 << 30)],
+            [8192, -1, 10240, 11264],
+        ] {
+            assert!(
+                check_token_pages(&pages, &bytes, steps).is_err(),
+                "{pages:?}"
+            );
+        }
+    }
 }

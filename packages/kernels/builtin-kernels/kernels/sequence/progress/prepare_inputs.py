@@ -56,18 +56,26 @@ step:
   page none otherwise. A page is stated as its byte offset in the arena,
   ``index · align``, and ``NO_PAGE`` (-1 as an int64) for none.
 
-Every entry turned into an address is checked against the arena the step may
-address: ``bound[0]`` is the bytes of the arena, from its start, whose pages a
-table names (the region's units the arena holds; the step pages and the spare
-segments past them are no table's), read on every replay, since the arena gives
-units back and takes them again while graphs replay. A KV entry ``index`` names
-the bytes ``[index · align, index · align + page_bytes)``, ``align`` and
-``page_bytes`` the call's page alignment and page bytes, and a state entry of
-field ``f`` the bytes ``[index · state_aligns[f], index · state_aligns[f] +
-state_bytes[f])``: an entry whose bytes reach past the bound takes no cache slot
-(``NONE``) or no page (``NO_PAGE``), so no kernel writes through it, and sets
-bit 1 of its row's ``refused``, whichever token or field it is; the base fails
-the row's call naming it. Bit 0 of ``refused`` is the denial below.
+Every page turned into an address is checked against the arena the step may
+address, ``bound``, read on every replay, since the arena gives units back and
+takes them again while graphs replay:
+
+- ``bound[0]`` is the bytes of the arena, from its start, whose pages a table
+  names: the region's units the arena holds. A KV entry ``index`` names the
+  bytes ``[index · align, index · align + page_bytes)``, ``align`` and
+  ``page_bytes`` the call's page alignment and page bytes, and a state entry
+  of field ``f`` the bytes ``[index · state_aligns[f], index ·
+  state_aligns[f] + state_bytes[f])``; each must end within ``bound[0]``.
+- ``[bound[1], bound[2])`` is the mapped segment of the step pages the step
+  addresses: the arena's own after its region, or a spare segment's. Token
+  ``t``'s page of field ``f`` in ``token_pages[f, t]`` (a byte offset; the
+  call lends ``token_pages`` of no column when its step keeps none) must lie
+  whole in it; the checked page goes to ``step_pages[f, t]``.
+
+A page that fails its check takes no cache slot (``NONE``) or no page
+(``NO_PAGE``), so no kernel writes through it, and sets bit 1 of its row's
+``refused``, whichever token or field it is; the base fails the row's call
+naming it. Bit 0 of ``refused`` is the denial below.
 
 ``rows[r] = (slot, first, count, extent, draw, start)``: the row's slot (its
 row of the slot tables), its first token in the step, its tokens, the tokens it
@@ -236,8 +244,12 @@ def prepare_inputs(
     refused,  # *u32 [rows]
     following,  # *u32 [tokens]
     drawn,  # *i32 [tokens]
-    bound,  # *i64 [1]: the bytes of the arena a table entry may name
+    bound,  # *i64 [3]: the held region end; the step pages' first byte, end
     state_bytes,  # *i64 [fields]: the bytes of a page of each layer field
+    token_pages,  # *i64 [fields, token_columns]: each token's step page
+    step_pages,  # *i64 [fields, token_columns]: receives the checked pages
+    token_columns,  # `tokens` for a step that keeps token pages, 0 otherwise
+    token_stride,  # the elements between two fields' rows of `token_pages`
     align,  # the byte alignment of a page of `tables`, which an entry counts in
     page_bytes,  # the bytes of a page of `tables`
     tokens,  # the step's tokens: the stride of `draws` and of `slots`
@@ -283,6 +295,8 @@ def prepare_inputs(
     # The bytes of the arena a table entry may name, as the arena holds them
     # now: read at every replay, never captured.
     held_bytes = tl.load(bound)
+    step_first = tl.load(bound + 1)
+    step_end = tl.load(bound + 2)
     page_align = align.to(tl.int64)
     page_span = page_bytes.to(tl.int64)
 
@@ -402,6 +416,24 @@ def prepare_inputs(
             denied = real & (~is_staged) & (~writes)
             denied_any = tl.maximum(denied_any, denied.to(tl.int32))
             beyond_any = tl.maximum(beyond_any, beyond.to(tl.int32))
+
+        # Each field's step page of the token, whole inside the mapped step
+        # pages: a token page outside them is no page, and refuses its row.
+        stepped = inside & (at < token_columns)
+        for f in range(fields):
+            span = tl.load(state_bytes + f)
+            at_page = f * token_columns + at
+            at_token = f * token_stride + at
+            step_page = tl.load(token_pages + at_token, mask=stepped, other=0)
+            outside = stepped & (
+                (step_page < step_first) | (step_page + span > step_end)
+            )
+            tl.store(
+                step_pages + at_page,
+                tl.where(outside, NO_PAGE, step_page),
+                mask=stepped,
+            )
+            beyond_any = tl.maximum(beyond_any, outside.to(tl.int32))
 
         # The token after each token: a staged token's next staged token
         # within the row, the row's last the prompt token after the chunk; a

@@ -238,6 +238,9 @@ struct Stated<'a> {
     /// `[fields, rows]` I64: each row's live page of each layer field, for a model that keeps a
     /// recurrent state: what the state after each row's last standing token is copied into.
     state_pages: Option<&'a Tensor>,
+    /// `[fields, tokens]` I64: at a stride above one, the step page each token kept each layer
+    /// field's state in, as `prepare_inputs` checked it: what that state is copied from.
+    step_pages: Option<&'a Tensor>,
 }
 
 /// `tensor`, lent to an operator that takes it when it is bound, or as no tensor.
@@ -363,14 +366,10 @@ impl StepRunner {
                 })?;
             }
             if let (Some(state), Some(live)) = (self.state.as_ref(), step.state_pages) {
-                let token_pages = state
-                    .tokens
-                    .as_ref()
-                    .ok_or_else(|| {
-                        Error::Invariant("a strided step of a runner of no token pages".into())
-                    })?
-                    .narrow(1, 0, tokens)?;
-                copy_pages(state, (live, &token_pages), &state_from)?;
+                let token_pages = step.step_pages.ok_or_else(|| {
+                    Error::Invariant("a strided step whose token pages were not checked".into())
+                })?;
+                copy_pages(state, (live, token_pages), &state_from)?;
             }
         }
         Ok(committed)
@@ -441,8 +440,9 @@ impl StepRunner {
         // ---- The rows' inputs, from their staged values and their slots' progress ----
         let table_rows = self.column(Column::TableRows, rows)?;
         let mut pages = self.gathered_pages(&table_rows)?;
-        let prepared = self.prepare((rows, tokens), &mut pages)?;
+        let prepared = self.prepare((rows, tokens, stride), &mut pages)?;
         let Prepared {
+            step_pages,
             ids,
             parents,
             positions,
@@ -462,7 +462,7 @@ impl StepRunner {
             (Some(state), Some(live)) => Some(self.state_columns(
                 state,
                 (live, &checkpoints, &checkpoint_pages),
-                (rows, tokens, stride),
+                (step_pages.as_ref(), stride),
             )?),
             _ => None,
         };
@@ -629,6 +629,7 @@ impl StepRunner {
             prepared: (&positions, &drawn, &parents),
             ids: &ids,
             state_pages: state_pages.as_ref(),
+            step_pages: lent_state.as_ref().and_then(|lent| lent.tokens.as_ref()),
         };
         let committed = self.commit(&step, (rows, tokens), &pages)?;
 
@@ -685,7 +686,7 @@ impl Forward for StepRunner {
                 &self.layout,
                 self.config.slots,
                 self.model.vocabulary(),
-                self.extent.bytes(),
+                self.bounds(),
             ),
             &idle,
             bucket,

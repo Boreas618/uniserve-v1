@@ -275,6 +275,10 @@ pub(crate) struct State {
     /// `[fields, tokens]` I64: the token pages of the largest strided step, the state after token
     /// `t` of field `f` at `[f, t]`; `None` for a runner of no strided bucket.
     pub(crate) tokens: Option<Tensor>,
+    /// The first byte and the end of the mapped step pages `tokens` lie in, bytes of the arena:
+    /// every token page lies whole inside them, which each step checks on the device
+    /// ([`Column::Bound`]).
+    pub(crate) steps: (u64, u64),
     /// The device storage `bytes` and `tokens` lie in; `None` for a
     /// runner that holds no device.
     pub(crate) constants: Option<Arc<crate::memory::allocation::Storage>>,
@@ -571,6 +575,14 @@ impl StepRunner {
 }
 
 impl StepRunner {
+    /// The bounds every step of the runner is staged with ([`Column::Bound`]): the arena's held
+    /// extent now, then the first byte and the end of the mapped step pages its state's token
+    /// pages lie in (none for a runner of no recurrent state, whose steps keep no token page).
+    fn bounds(&self) -> [u64; columns::BOUNDS] {
+        let (first, end) = self.state.as_ref().map_or((0, 0), |state| state.steps);
+        [self.extent.bytes(), first, end]
+    }
+
     /// The inputs of a join (`forward`): the idle columns of a decode of one row, whose row
     /// holds no token, so its routed layers dispatch no route.
     fn join_inputs(&self, columns: &mut [u8]) -> Result<()> {
@@ -581,7 +593,7 @@ impl StepRunner {
                 &self.layout,
                 self.config.slots,
                 self.model.vocabulary(),
-                self.extent.bytes(),
+                self.bounds(),
             ),
             &idle,
             &joined,
@@ -1309,7 +1321,7 @@ impl StepRunner {
                 &self.layout,
                 self.config.slots,
                 self.model.vocabulary(),
-                self.extent.bytes(),
+                self.bounds(),
             ),
             &batch.columns,
             bucket,
@@ -1493,11 +1505,27 @@ pub(super) struct LentState {
     pub(super) tokens: Option<Tensor>,
 }
 
+/// What `prepare_inputs` reads of a step's recurrent state ([`StepRunner::prepare_over`]).
+pub(super) struct StateTables {
+    /// `[rows, fields, columns]` U32: the rows' gathered state table rows.
+    tables: Tensor,
+    /// `[fields]` U32 and I64: each layer field's alignment and page bytes.
+    aligns: Tensor,
+    bytes: Tensor,
+    /// `[fields, tokens]` I64: the token pages of a step of a stride above one, which the call
+    /// checks into the step's; `None` for a step that keeps none.
+    token_pages: Option<Tensor>,
+}
+
 /// The inputs of a step's rows, computed on the device from their progress
 /// ([`StepRunner::prepare`]): each a function of the row's slot and position alone.
 pub(super) struct Prepared {
     /// `[tokens]` U32: each token's id, a staged one or its slot's future token.
     pub(super) ids: Tensor,
+    /// `[fields, tokens]` I64: at a stride above one, the step page that keeps each layer
+    /// field's state after each token, as `prepare_inputs` checked it inside the mapped step
+    /// pages (`u64::MAX` for one outside them); `None` for a step that keeps none.
+    pub(super) step_pages: Option<Tensor>,
     /// `[tokens]` I32: each token's parent among its row's tokens, −1 for the first.
     pub(super) parents: Tensor,
     /// `[tokens]` I32: each token's rotary position.
@@ -1542,18 +1570,35 @@ impl StepRunner {
     /// appended context.
     pub(super) fn prepare(
         &self,
-        (rows, tokens): (usize, usize),
+        (rows, tokens, stride): (usize, usize, usize),
         pages: &mut [Blocks],
     ) -> Result<Prepared> {
         let page = self.config.page_size;
         let state = match &self.state {
             Some(state) => {
                 let slot_rows = self.column(Column::SlotRows, rows)?;
-                Some((
-                    state.table.index_select(&slot_rows, 0)?,
-                    state.aligns.clone(),
-                    state.bytes.clone(),
-                ))
+                // A step of a stride above one keeps the state after each of its tokens in the
+                // head of the token pages of the largest strided step.
+                let token_pages = match stride > 1 {
+                    true => Some(
+                        state
+                            .tokens
+                            .as_ref()
+                            .ok_or_else(|| {
+                                Error::Invariant(format!(
+                                    "a step of stride {stride} over a runner of no token pages"
+                                ))
+                            })?
+                            .narrow(1, 0, tokens)?,
+                    ),
+                    false => None,
+                };
+                Some(StateTables {
+                    tables: state.table.index_select(&slot_rows, 0)?,
+                    aligns: state.aligns.clone(),
+                    bytes: state.bytes.clone(),
+                    token_pages,
+                })
             }
             None => None,
         };
@@ -1571,28 +1616,26 @@ impl StepRunner {
 
     /// The state a step's overwritten contexts read and write (module documentation): the rows'
     /// live pages `live` and the checkpoints `prepare_inputs` stated, and at a stride above one
-    /// the token pages.
+    /// the token pages it checked (`step_pages`).
     ///
     /// # Errors
     ///
-    /// A strided step over a runner of no token pages.
+    /// A strided step whose token pages `prepare_inputs` did not check.
     pub(super) fn state_columns(
         &self,
         state: &State,
         (live, checkpoints, checkpoint_pages): (&Tensor, &Tensor, &Tensor),
-        (_, tokens, stride): (usize, usize, usize),
+        (step_pages, stride): (Option<&Tensor>, usize),
     ) -> Result<LentState> {
         let tokens = match stride > 1 {
             true => Some(
-                state
-                    .tokens
-                    .as_ref()
+                step_pages
                     .ok_or_else(|| {
                         Error::Invariant(format!(
-                            "a step of stride {stride} over a runner of no token pages"
+                            "a step of stride {stride} whose token pages were not checked"
                         ))
                     })?
-                    .narrow(1, 0, tokens)?,
+                    .clone(),
             ),
             false => None,
         };
@@ -1607,17 +1650,16 @@ impl StepRunner {
 
     /// [`StepRunner::prepare`] over one appended context `context` of the rows, its tables
     /// gathered: `lengths` states the position each slot's first future token takes in it,
-    /// `[slots + 1]` I32, and `page` the positions of one of its blocks. When `state` is
-    /// `Some((state_tables, state_aligns, state_bytes))`, the rows' gathered state table rows and
-    /// the fields' alignments and page bytes, the rows' state pages and checkpoints are computed
-    /// from them; when `None`, the call states no field. Every entry the call turns into an
-    /// address is checked against the arena's extent the step was staged with
+    /// `[slots + 1]` I32, and `page` the positions of one of its blocks. When `state` is `Some`,
+    /// the rows' state pages and checkpoints are computed from its tables, and its token pages
+    /// checked into the step's; when `None`, the call states no field. Every page the call
+    /// turns into an address is checked against the bounds the step was staged with
     /// ([`Column::Bound`]). Returns the inputs and the context's `[layers, tokens]` cache slots.
     pub(super) fn prepare_over(
         &self,
         (rows, tokens): (usize, usize),
         (lengths, context, page): (&Tensor, &Blocks, u32),
-        state: Option<&(Tensor, Tensor, Tensor)>,
+        state: Option<&StateTables>,
     ) -> Result<(Prepared, Tensor)> {
         let layers = context.layers();
         let ids = ops::empty(tokens, DType::U32)?;
@@ -1632,7 +1674,11 @@ impl StepRunner {
         let drawn = ops::empty(tokens, DType::I32)?;
         // A call that states no field reads a table of no field and writes columns of none.
         let (state_tables, state_aligns, state_bytes) = match state {
-            Some((tables, aligns, bytes)) => (tables.clone(), aligns.clone(), bytes.clone()),
+            Some(state) => (
+                state.tables.clone(),
+                state.aligns.clone(),
+                state.bytes.clone(),
+            ),
             None => (
                 ops::empty((rows, 0, 1), DType::U32)?,
                 ops::empty(0, DType::U32)?,
@@ -1640,6 +1686,13 @@ impl StepRunner {
             ),
         };
         let fields = state_aligns.dim(0)?;
+        // The token pages the call checks, of no column for a step that keeps none, and the
+        // step's checked pages.
+        let token_pages = match state.and_then(|state| state.token_pages.as_ref()) {
+            Some(pages) => pages.clone(),
+            None => ops::empty((fields, 0), DType::I64)?,
+        };
+        let step_pages = ops::empty(token_pages.dims(), DType::I64)?;
         let state_pages = ops::empty((fields, rows), DType::I64)?;
         let checkpoint_pages = ops::empty((fields, rows), DType::I64)?;
 
@@ -1671,13 +1724,17 @@ impl StepRunner {
             staged_following: ops::operand(&self.column(Column::StagedFollowing, rows)?)?,
             following: ops::operand(&following)?,
             drawn: ops::operand(&drawn)?,
-            bound: ops::operand(&self.column(Column::Bound, 1)?)?,
+            bound: ops::operand(&self.column(Column::Bound, columns::BOUNDS)?)?,
             state_bytes: ops::operand(&state_bytes)?,
+            token_pages: ops::operand(&token_pages)?,
+            step_pages: ops::operand(&step_pages)?,
             align: context.layout.align,
             page_bytes: context.layout.bytes,
         })?;
 
+        let stepped = state.is_some_and(|state| state.token_pages.is_some());
         let prepared = Prepared {
+            step_pages: stepped.then_some(step_pages),
             ids,
             parents,
             positions,
