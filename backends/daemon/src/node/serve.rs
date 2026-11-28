@@ -164,6 +164,22 @@ struct Submission {
     executed: bool,
 }
 
+/// Whether this daemon's image locates another sysroot in an environment that states `named`
+/// than the one it serves with: a command of the same executable that names another sysroot,
+/// or none where this daemon's environment names one.
+///
+/// # Errors
+///
+/// The command's environment names a directory that is no sysroot, which its executable refuses
+/// too, or this daemon locates none.
+fn other_sysroot(named: &compile::sysroot::Named) -> Result<bool, String> {
+    let stated = named.locate().map_err(|error| format!("{error:#}"))?;
+    let own = compile::sysroot::locate().map_err(|error| format!("{error:#}"))?;
+    let canonical =
+        |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Ok(canonical(stated.path()) != canonical(own.path()))
+}
+
 /// Whether `image`, the executable a command ran, is another image than this daemon's.
 fn other_image(image: &std::path::Path) -> bool {
     match crate::package::image_digest(image) {
@@ -516,10 +532,11 @@ impl CommandService for Node {
         &self,
         address: String,
         image: PathBuf,
+        sysroot: Option<compile::sysroot::Named>,
         held: CancellationToken,
         connection: Option<OwnedFd>,
     ) -> BoxFuture<'_, Result<Record, String>> {
-        Box::pin(self.submit_package(address, image, held, connection))
+        Box::pin(self.submit_package(address, image, sysroot, held, connection))
     }
 
     fn phases(&self) -> Option<tokio::sync::watch::Receiver<Option<(u64, Phase)>>> {
@@ -586,20 +603,33 @@ impl Node {
         )
     }
 
-    /// Applies the package at `address`, which a command running `image` submitted. When `image`
-    /// is another executable than this daemon's, the package is that image's to read: this daemon
-    /// hands the address to it through an exec ([`Next::Apply`]), and the image reads, validates
+    /// Applies the package at `address`, which a command running `image` in an environment that
+    /// states `sysroot` submitted. When `image` is another executable than this daemon's, or this
+    /// daemon's image locates another sysroot than this daemon's in that environment, the package
+    /// is that image's to read in that sysroot: this daemon hands the address to it through an
+    /// exec ([`Next::Apply`]) with the sysroot the command states, and the image reads, validates
     /// and applies it, so an option it adds is never interpreted by a configuration that lacks
-    /// it. Otherwise this daemon reads and applies it.
+    /// it and the deployment serves the built-in packages, compile environment and engines of the
+    /// command's sysroot. Otherwise this daemon reads and applies it. A command whose environment
+    /// could not be read (`None`) states this daemon's sysroot.
     async fn submit_package(
         &self,
         address: String,
         image: PathBuf,
+        sysroot: Option<compile::sysroot::Named>,
         held: CancellationToken,
         connection: Option<OwnedFd>,
     ) -> Result<Record, String> {
-        if other_image(&image) {
-            return Err(self.hand_submission(address, image, connection).await);
+        let moves = match &sysroot {
+            Some(named) => other_sysroot(named)?,
+            None => false,
+        };
+        if other_image(&image) || moves {
+            let next = sysroot.map_or_else(compile::sysroot::Named::of_process, Ok);
+            return Err(match next {
+                Ok(next) => self.hand_submission(address, image, next, connection).await,
+                Err(error) => format!("{error:#}"),
+            });
         }
         let submission = Submission {
             held,
@@ -644,6 +674,7 @@ impl Node {
         &self,
         address: String,
         image: PathBuf,
+        sysroot: compile::sysroot::Named,
         connection: Option<OwnedFd>,
     ) -> String {
         let _turn = self.applying.lock().await;
@@ -669,6 +700,7 @@ impl Node {
                     None,
                     Next::Apply(submitted),
                     image,
+                    Some(sysroot),
                     Some(own),
                     connection,
                 ))
@@ -1753,6 +1785,7 @@ impl Node {
                             Some(config),
                             Next::Converge(change),
                             image,
+                            None,
                             Some(own),
                             connection,
                         ))
@@ -1915,7 +1948,7 @@ impl Node {
     /// the one the handoff goes back to should `previous` refuse it, so the deployment goes on
     /// either way.
     async fn execute_previous(&self, previous: handoff::Previous) {
-        let (previous, _within) = previous.into_parts();
+        let (previous, sysroot, _within) = previous.into_parts();
         let current = self
             .revisions
             .current()
@@ -1939,6 +1972,7 @@ impl Node {
                     Some(current.config),
                     Next::Serve,
                     previous,
+                    sysroot,
                     Some(own),
                     None,
                 ))

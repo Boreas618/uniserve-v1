@@ -7,6 +7,12 @@
 //! sends one [`Submit`] line and reads [`Report`] lines until the change ended. A command that
 //! reads the deployment's time series (`evoserve stats`) sends a [`Submit::Stats`] line and
 //! reads one [`Report::Series`].
+//!
+//! A submitted package is applied as the command's executable serves it, in the sysroot that
+//! executable locates in the command's environment (`compile::sysroot::Named`). The socket is
+//! its owner's alone, so the command is a process of the daemon's user, and the daemon reads what
+//! its environment names of the sysroot from the process the socket's peer credentials name
+//! ([`stated_sysroot`]), which every command states whatever its version.
 
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::path::PathBuf;
@@ -70,12 +76,14 @@ pub enum Report {
 
 /// What the command listener asks of the node serving the deployment.
 pub(crate) trait CommandService: Send + Sync + 'static {
-    /// Submits the package at `address` from executable `image`, held on trial until `held` is
+    /// Submits the package at `address` from executable `image`, whose command's environment
+    /// states `sysroot` (`None` when it could not be read), held on trial until `held` is
     /// cancelled, carrying `connection` across an exec if one occurs.
     fn submit(
         &self,
         address: String,
         image: PathBuf,
+        sysroot: Option<compile::sysroot::Named>,
         held: CancellationToken,
         connection: Option<OwnedFd>,
     ) -> BoxFuture<'_, Result<Record, String>>;
@@ -213,7 +221,47 @@ async fn write<W: tokio::io::AsyncWrite + Unpin>(
     writer.flush().await.context("writing a report")
 }
 
+/// What the environment of the process `pid`, a command of this daemon's user, names of the
+/// sysroot: its `EVOSERVE_SYSROOT`, a relative path resolved against the process's working
+/// directory, as that process's executable resolves it.
+///
+/// # Errors
+///
+/// The process's environment or working directory cannot be read (it ended), or the path cannot
+/// be made absolute.
+pub(crate) fn stated_sysroot(pid: u32) -> anyhow::Result<compile::sysroot::Named> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let process = PathBuf::from(format!("/proc/{pid}"));
+    let environment = std::fs::read(process.join("environ"))
+        .with_context(|| format!("reading the environment of process {pid}"))?;
+    let directory = std::fs::read_link(process.join("cwd"))
+        .with_context(|| format!("reading the working directory of process {pid}"))?;
+    // `environ` holds the process's initial environment, each `NAME=value` ended by a NUL.
+    let prefix = format!("{}=", compile::sysroot::VARIABLE);
+    let value = environment
+        .split(|&byte| byte == 0)
+        .find_map(|entry| entry.strip_prefix(prefix.as_bytes()))
+        .map(std::ffi::OsStr::from_bytes);
+    compile::sysroot::Named::stated(value, &directory)
+}
+
 async fn respond(stream: UnixStream, service: Arc<dyn CommandService>) {
+    // What the command's environment names of the sysroot, read while the command waits on the
+    // connection for its reports. A command whose process cannot be read is applied in this
+    // daemon's sysroot.
+    let sysroot = match stream.peer_cred().map(|credentials| credentials.pid()) {
+        Ok(Some(pid)) => u32::try_from(pid)
+            .map_err(anyhow::Error::from)
+            .and_then(stated_sysroot)
+            .inspect_err(|error| warn!("reading the command's sysroot failed: {error:#}"))
+            .ok(),
+        Ok(None) => None,
+        Err(error) => {
+            warn!(%error, "reading the command's credentials failed");
+            None
+        }
+    };
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
     let mut line = String::new();
@@ -259,7 +307,7 @@ async fn respond(stream: UnixStream, service: Arc<dyn CommandService>) {
                 let _ = tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut rest).await;
                 watched.cancel();
             });
-            let submitted = service.submit(address, image, held.clone(), connection);
+            let submitted = service.submit(address, image, sysroot, held.clone(), connection);
             tokio::pin!(submitted);
             let mut phases = service.phases();
             let mut last = None;
@@ -403,5 +451,52 @@ impl Connection {
             },
         };
         let _ = write(&mut *self.writer.lock().await, &report).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sysroot a command states is what its process's environment names, a relative path
+    /// resolved against the command's working directory, or nothing when the variable is unset.
+    #[test]
+    fn a_commands_environment_states_its_sysroot() {
+        let directory = tempfile::tempdir().unwrap();
+        let stated = |named: Option<&str>| {
+            let mut command = std::process::Command::new("sleep");
+            command.arg("30").current_dir(directory.path());
+            match named {
+                Some(named) => command.env(compile::sysroot::VARIABLE, named),
+                None => command.env_remove(compile::sysroot::VARIABLE),
+            };
+            let mut child = command.spawn().unwrap();
+            // A command connects once its executable runs; until the child's exec its
+            // environment is still this process's.
+            let cmdline = format!("/proc/{}/cmdline", child.id());
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !std::fs::read(&cmdline)
+                .unwrap_or_default()
+                .starts_with(b"sleep\0")
+            {
+                assert!(std::time::Instant::now() < deadline, "the child runs sleep");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let stated = stated_sysroot(child.id());
+            child.kill().unwrap();
+            child.wait().unwrap();
+            stated.unwrap()
+        };
+
+        assert_eq!(
+            stated(Some("sysroot")),
+            compile::sysroot::Named::Path(directory.path().canonicalize().unwrap().join("sysroot"))
+        );
+        assert_eq!(
+            stated(Some("/srv/sysroot")),
+            compile::sysroot::Named::Path(PathBuf::from("/srv/sysroot"))
+        );
+        assert_eq!(stated(None), compile::sysroot::Named::Unset);
+        assert_eq!(stated(Some("")), compile::sysroot::Named::Unset);
     }
 }
