@@ -42,7 +42,7 @@ typedef struct evoserve_dspark_markov_call {
 } evoserve_dspark_markov_call;
 
 static_assert(sizeof(evoserve_dspark_markov_call) == 624,
-              "evoserve_dspark_markov_call size must match dspark_markov_sm100_build.py");
+              "evoserve_dspark_markov_call size must match markov_argmax_sm100_build.py");
 static_assert(offsetof(evoserve_dspark_markov_call, error) == 112,
               "evoserve_dspark_markov_call::error offset must match metadata.json");
 
@@ -789,29 +789,29 @@ extern "C" int32_t evoserve_launch(evoserve_dspark_markov_call* call, void* raw_
   const cudaStream_t stream = static_cast<cudaStream_t>(raw_stream);
   int device = 0;
   if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) {
-    return fail_markov(call, "dspark_markov_argmax_native: invalid CUDA device");
+    return fail_markov(call, "markov_argmax: invalid CUDA device");
   }
   DeviceState& state = device_state(device);
 
   if (call->markov_embed_ptr == nullptr || call->prev_ids_ptr == nullptr ||
       call->markov_weight_ptr == nullptr || call->local_base_ptr == nullptr ||
       call->partial_ptr == nullptr || call->out_best_ptr == nullptr) {
-    return fail_markov(call, "dspark_markov_argmax_native: null operand pointer");
+    return fail_markov(call, "markov_argmax: null operand pointer");
   }
   if (call->rows > 64 || call->vocab <= 0 || call->parts <= 0 || call->drafts <= 0 ||
       call->step < 0 || call->step >= call->drafts || call->shard_stride < call->valid_cols) {
-    return fail_markov(call, "dspark_markov_argmax_native: invalid shape parameters");
+    return fail_markov(call, "markov_argmax: invalid shape parameters");
   }
   if ((reinterpret_cast<uintptr_t>(call->markov_weight_ptr) & 15u) != 0u ||
       (reinterpret_cast<uintptr_t>(call->markov_embed_ptr) & 15u) != 0u ||
       (reinterpret_cast<uintptr_t>(call->partial_ptr) & 7u) != 0u ||
       (reinterpret_cast<uintptr_t>(call->out_best_ptr) & 7u) != 0u) {
-    return fail_markov(call, "dspark_markov_argmax_native: operand pointer alignment violation");
+    return fail_markov(call, "markov_argmax: operand pointer alignment violation");
   }
 
   CUtensorMap w_tmap{};
   if (!encode_tmap_w_2d(&w_tmap, call->markov_weight_ptr, static_cast<uint64_t>(call->valid_cols))) {
-    return fail_markov(call, "dspark_markov_argmax_native: cuTensorMapEncodeTiled failed");
+    return fail_markov(call, "markov_argmax: cuTensorMapEncodeTiled failed");
   }
 
   const int64_t n_tiles = (call->valid_cols + 127) / 128;
