@@ -284,6 +284,13 @@ impl StorageClient {
         division::unreserved(quota, scope, self.epoch, kept, process, free)
     }
 
+    /// Bytes this rank's weight load may add under `quota` before the rank reserves anything,
+    /// within the device's `free` bytes (`division::load_room`).
+    pub(crate) fn load_room(&self, quota: &Quota, free: u64) -> Result<u64> {
+        let scope = self.rank_scope()?;
+        Ok(division::load_room(quota, scope, self.epoch, free))
+    }
+
     /// Absolute room (`Room::quota` and `Room::free`) required for [`Self::unreserved`] to reach
     /// `target` (`division::room_needed`).
     pub(crate) fn room_needed(

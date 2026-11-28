@@ -22,7 +22,6 @@ use crate::memory::reload::MetaWeights;
 use crate::memory::room::RoomAsk;
 use crate::memory::weights::WeightStore;
 use crate::parallel::{HostGroup, Rendezvous};
-use crate::process::binding;
 use crate::runner::graphs::{Graphs, Profiles};
 use crate::runner::media::MediaRunner;
 use crate::runner::step::content::ContentState;
@@ -1203,13 +1202,13 @@ fn load_rank(
     // Step 10: the weights, retained at the Storage Server and mapped on the device. A start
     // beside a serving epoch asks it at once for the room of every weight the load adds, which a
     // meta load of the model states; a publication the GPU's quota still refuses asks for its
-    // own room and is published again.
+    // own room and is published again. A relaunch of a lost rank loads into the reservations the
+    // Storage Server kept for it, which no serving epoch can give back (`division::load_room`).
     let store =
         Arc::new(WeightStore::new(Arc::clone(&client), device)?.with_room(Arc::clone(room)));
     let available = {
         let (quota, _) = client.usage(device)?;
-        let room = binding::Room::of(&quota, device.memory_info()?.free, client.epoch());
-        room.quota.min(room.free)
+        client.load_room(&quota, device.memory_info()?.free)?
     };
     // A rank whose blocks keep their weights in host storage holds its layer stack's matrices
     // there, as the meta load places them, before the load reads any (`memory::offload`).
