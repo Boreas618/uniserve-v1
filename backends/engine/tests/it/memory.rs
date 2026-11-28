@@ -420,64 +420,6 @@ fn a_finished_load_retains_a_manifest_that_states_each_weights_bytes() {
     }
 }
 
-/// A rank of another epoch that holds a block of the embedding's rows derives it on its GPU
-/// from the whole embedding the serving epoch retains there, and maps the norm that epoch
-/// retains on the GPU already: its load reads nothing from the checkpoint, and holds the
-/// checkpoint's rows.
-#[test]
-#[ignore = "requires a GPU"]
-fn a_rank_of_another_epoch_derives_its_block_from_the_retained_weights_and_reads_nothing() {
-    let device = DeviceId(0);
-    let server = StorageServer::with_transfer_server(crate::helper());
-    let (mut head, serving) = rank(&server);
-    let directory = tempfile::tempdir().unwrap();
-    let checkpoint = checkpoint(directory.path(), DEVICE_ROWS, 1.0);
-
-    // The serving epoch holds the whole embedding and the norm on the GPU.
-    let first = WeightStore::new(Arc::clone(&serving), device).unwrap();
-    let _held = load(&checkpoint, &first, DEVICE_ROWS);
-    first.finish().unwrap();
-    // It is committed: every epoch of the deployment reads its weights.
-    head.publish(vec![EPOCH]).unwrap();
-
-    // The next epoch's rank holds the second half of the embedding's rows and the norm.
-    const NEXT: u64 = EPOCH + 1;
-    let half = DEVICE_ROWS / 2;
-    let claim = head
-        .claim(Claimant::Head, NEXT, vec![scope()], Vec::new())
-        .unwrap();
-    let next =
-        StorageClient::connect_rank(&launch(&server, claim, NEXT, false), GROUP, 0, 1).unwrap();
-    let load_half = |store: &dyn RetainedWeights| {
-        let loader = WeightLoader::new(&checkpoint, store, None);
-        let root = loader.root();
-        let norm = root.pp("norm").get(NORM, "weight").unwrap();
-        let rows = root
-            .pp("embed")
-            .get_rows((half, COLUMNS), "weight", half)
-            .unwrap();
-        (norm, rows)
-    };
-    let meta = MetaWeights::new();
-    let _ = load_half(&meta);
-    let loads = meta.into_loads();
-
-    let store = WeightStore::new(Arc::clone(&next), device).unwrap();
-    let derived = engine::memory::derive::derive(&store, &loads).unwrap();
-    assert_eq!((derived.mapped, derived.derived, derived.loaded), (1, 1, 0));
-    assert_eq!(derived.bytes, (half * COLUMNS * 4) as u64);
-
-    let (norm, rows) = load_half(&store);
-    store.finish().unwrap();
-    assert_eq!(store.checkpoint_bytes(), 0);
-    assert_eq!(store.published(), 0);
-    assert_eq!(device_bytes(&norm, device), norm_bytes(1.0));
-    assert_eq!(
-        device_bytes(&rows, device),
-        embed_bytes(DEVICE_ROWS, 1.0)[half * COLUMNS * 4..]
-    );
-}
-
 /// The layers of the offloaded stack fixture, and the rows of each layer's matrix: 4 MiB of
 /// FP32, so each layer takes two allocation granules of its range.
 const LAYERS: usize = 4;

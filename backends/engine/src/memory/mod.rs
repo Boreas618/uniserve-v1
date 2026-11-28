@@ -51,7 +51,7 @@
 pub(crate) mod allocation;
 pub mod client;
 pub mod context;
-pub mod derive;
+pub(crate) mod derive;
 pub mod division;
 pub mod exclusive;
 pub mod graph_pool;
