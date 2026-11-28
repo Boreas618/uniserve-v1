@@ -14,7 +14,7 @@ use evoserve::{Error, Result, kernel_file, register};
 use layers::ops::{
     BlockSlots, BlockSlotsArgs, DraftBlock, DraftBlockArgs, Gemm, GemmArgs, IndexSelect,
     IndexSelectArgs, MarkovArgmax, MarkovArgmaxArgs, MarkovCorrect, MarkovCorrectArgs,
-    MarkovSample, MarkovSampleArgs,
+    MarkovSample, MarkovSampleArgs, MarkovShardDraw, MarkovShardDrawArgs,
 };
 
 /// The drafter's block (`speculative/dspark.py`).
@@ -43,6 +43,14 @@ const MARKOV_SAMPLE: Source = Source::Triton {
     files: &[kernel_file!("dspark.py", "speculative/dspark.py")],
     module: "dspark",
     kernel: "markov_sample",
+};
+
+/// One depth's draw on a rank's vocabulary shard, reduced over the ranks as the greedy step's
+/// pairs.
+const MARKOV_SHARD_DRAW: Source = Source::Triton {
+    files: &[kernel_file!("dspark.py", "speculative/dspark.py")],
+    module: "dspark",
+    kernel: "markov_shard_draw",
 };
 
 /// The fused greedy step on Blackwell: a `cuda.native` module that streams the Markov head's
@@ -417,6 +425,69 @@ impl Kernel<MarkovSample> for MarkovDraw {
     }
 }
 
+/// `markov_shard_draw` on its Triton program, one program a row.
+struct ShardDraw;
+
+impl Kernel<MarkovShardDraw> for ShardDraw {
+    fn launch(&self, a: MarkovShardDrawArgs<'_>) -> Result<()> {
+        const NAME: &str = MarkovShardDraw::NAME;
+        let [rows, stride] = a.logits.shape()[..] else {
+            return Err(Error::new(format!(
+                "{NAME}: logits {:?}, [rows, stride] expected",
+                a.logits.shape()
+            )));
+        };
+        operand(NAME, "the logits", a.logits, DType::F32)?;
+        operand(NAME, "the temperatures", a.temperatures, DType::F32)?;
+        operand(NAME, "the uniforms", a.uniforms, DType::F32)?;
+        operand(NAME, "the best pairs", a.best, DType::I32)?;
+        if [a.temperatures.len(), a.uniforms.len(), a.best.len()] != [rows; 3]
+            || a.best.shape().last() != Some(&2)
+            || a.columns > stride
+        {
+            return Err(Error::new(format!(
+                "{NAME}: {} temperatures, {} uniforms and best {:?} for {rows} rows of {} \
+                 columns held of {stride}",
+                a.temperatures.len(),
+                a.uniforms.len(),
+                a.best.shape(),
+                a.columns
+            )));
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+
+        let module = compute::module(
+            MARKOV_SHARD_DRAW,
+            &[
+                ("logits", pointer(DType::F32)),
+                ("temperatures", pointer(DType::F32)),
+                ("uniforms", pointer(DType::F32)),
+                ("best", pointer(DType::I32)),
+                ("stride", INTEGER),
+                ("columns", INTEGER),
+                ("first", INTEGER),
+                ("BLOCK", Value::from(SAMPLE_BLOCK)),
+                ("num_warps", Value::Integer(8)),
+            ],
+        )?;
+        compute::launch(
+            &module,
+            Grid::linear(rows),
+            &mut [
+                Arg::Read(a.logits),
+                Arg::Read(a.temperatures),
+                Arg::Read(a.uniforms),
+                Arg::Write(a.best),
+                Arg::from(stride),
+                Arg::from(a.columns),
+                Arg::from(a.first),
+            ],
+        )
+    }
+}
+
 /// `draft_block` on its Triton program, one program a row.
 struct Block;
 
@@ -615,6 +686,7 @@ pub(crate) fn register() {
     register::kernel::<MarkovArgmax>("", MarkovGreedy);
     register::kernel::<MarkovCorrect>("", MarkovCorrection);
     register::kernel::<MarkovSample>("", MarkovDraw);
+    register::kernel::<MarkovShardDraw>("", ShardDraw);
     register::kernel::<DraftBlock>("", Block);
     register::kernel::<BlockSlots>("", Slots);
 }

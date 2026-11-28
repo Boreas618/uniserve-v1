@@ -19,6 +19,10 @@ speculative``), each launched as the package's operators launch it:
   uniform, and the distribution written beside it, which the draws must
   follow: Pearson's chi-square test, as the acceptance kernel's tests hold
   its committed tokens to the target's distribution, with their threshold;
+- the sampled chain's draw on vocabulary shards (``markov_shard_draw``): each
+  rank's best Gumbel-max key over its shard, the ranks' keys reduced as the
+  greedy chain's pairs, whose drafts must follow the same softmax and be one
+  function of the row's uniform on every split;
 - the block each row drafts (``draft_block``) and its cache slots
   (``block_slots``).
 """
@@ -615,6 +619,91 @@ def test_a_row_at_temperature_zero_drafts_its_argmax_one_hot(
     expected = torch.zeros_like(written)
     expected[torch.arange(3), tokens] = 1.0
     assert torch.equal(written, expected)
+
+
+def shard_draw(
+    dspark: ModuleType,
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    uniforms: torch.Tensor,
+    parts: int,
+    block: int,
+) -> torch.Tensor:
+    """Each row's draft from ``logits`` split over ``parts`` ranks.
+
+    Each rank's ``markov_shard_draw`` runs over its shard (held columns in a
+    shard padded wider, as a vocabulary-parallel head pads its last one), then
+    the ranks' best keys are reduced as ``reduce_argmax`` states: the largest
+    key, the lowest token among equals.
+    """
+    rows, vocabulary = logits.shape
+    share = triton_cdiv(vocabulary, parts)
+    stride = share + 5
+    pairs = []
+    for rank in range(parts):
+        first = rank * share
+        columns = max(0, min(share, vocabulary - first))
+        shard = torch.full((rows, stride), float("-inf"), dtype=torch.float32)
+        shard[:, :columns] = logits[:, first : first + columns]
+        best = torch.full((rows, 2), -1, dtype=torch.int32, device="cuda")
+        dspark.markov_shard_draw[(rows,)](
+            shard.cuda().contiguous(),
+            temperatures.cuda().contiguous(),
+            uniforms.cuda().contiguous(),
+            best,
+            stride,
+            columns,
+            first,
+            BLOCK=block,
+            num_warps=8,
+        )
+        pairs.append(best.cpu())
+    keys = torch.stack([pair[:, 0].view(torch.float32) for pair in pairs], 1)
+    tokens = torch.stack([pair[:, 1].to(torch.int64) for pair in pairs], 1)
+    largest = keys.max(dim=1, keepdim=True).values
+    return torch.where(keys == largest, tokens, vocabulary).min(dim=1).values
+
+
+@pytest.mark.parametrize("parts", [1, 4])
+def test_a_draw_on_vocabulary_shards_follows_the_softmax_of_the_whole_logits(
+    dspark: ModuleType, parts: int
+) -> None:
+    # One row's corrected logits split over the ranks, drawn SAMPLES times,
+    # each by its own uniform: the drafts follow the softmax of the whole
+    # logits at the row's temperature, no rank holding them whole.
+    vocabulary, temperature = 3000, 0.7
+    generator = torch.Generator().manual_seed(53)
+    row = torch.randn(vocabulary, generator=generator) * 3.0
+    tokens = shard_draw(
+        dspark,
+        row.expand(SAMPLES, vocabulary),
+        torch.full((SAMPLES,), temperature),
+        torch.rand(SAMPLES, generator=generator),
+        parts,
+        block=512,
+    )
+    law = torch.softmax(row.double() / temperature, dim=0)
+    observed = torch.bincount(tokens, minlength=vocabulary).double()
+    assert chi_square_z(observed, law * SAMPLES) < THRESHOLD
+
+
+def test_a_draw_on_vocabulary_shards_is_its_uniform_s_on_every_split(
+    dspark: ModuleType,
+) -> None:
+    # A draft is a function of its row's uniform: the same on one rank and on
+    # three, and at temperature zero the largest logit, the lowest token among
+    # equals, whatever the uniform.
+    vocabulary, rows = 5000, 4096
+    generator = torch.Generator().manual_seed(59)
+    logits = torch.randn(rows, vocabulary, generator=generator) * 2.0
+    logits[0, 4321] = logits[0, 4999] = 50.0
+    logits[1, 7] = 50.0
+    temperatures = torch.where(torch.arange(rows) < 3, 0.0, 1.3)
+    uniforms = torch.rand(rows, generator=generator)
+    whole = shard_draw(dspark, logits, temperatures, uniforms, 1, block=1024)
+    split = shard_draw(dspark, logits, temperatures, uniforms, 3, block=256)
+    assert torch.equal(whole, split)
+    assert whole[:3].tolist() == [4321, 7, int(logits[2].argmax())]
 
 
 def test_a_verification_s_block_follows_its_last_standing_token(
