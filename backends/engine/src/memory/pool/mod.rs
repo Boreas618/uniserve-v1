@@ -468,7 +468,7 @@ impl KvCacheMemory {
     /// device does not hold.
     pub(crate) fn shape_pages(&self, counts: StepCounts, map: bool) -> Result<ShapePages> {
         let bytes = StepPages::new(&self.config.layout, counts, 0).bytes();
-        let spare = self.arena.spare(bytes, map)?;
+        let spare = self.arena.spare(bytes, map, counts.tokens)?;
         let pages = StepPages::new(&self.config.layout, counts, spare.offset());
         let view = self.arena.view_through(spare.offset() + spare.bytes());
         let spare = Arc::new(spare);
