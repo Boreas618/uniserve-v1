@@ -6,6 +6,10 @@
 (* `current`, a start after a crash included (`ServesCurrent`). A change   *)
 (* ends unconverged only while no other committed update is in flight: it  *)
 (* waits for that update to end (`WaitsForCommitted`).                    *)
+(*                                                                         *)
+(* C11, a committed revision is never reverted: `current` only moves to a *)
+(* later revision, across a leader's crash and a handover of the leader   *)
+(* role alike (`CurrentKept`).                                             *)
 (***************************************************************************)
 EXTENDS Revisions
 
@@ -27,4 +31,6 @@ WaitsForCommitted ==
     [][\A n \in DOMAIN d.revs :
          (d.revs[n].result = "converging" /\ n \in DOMAIN d'.revs /\ d'.revs[n].result = "rolled_back")
             => ~(d.active /\ d.u.n # n /\ d.u.phase = "committed")]_vars
+
+CurrentKept == [][d'.cur >= d.cur]_vars
 =============================================================================

@@ -16,7 +16,7 @@ statement = """`current` names only a stored, converged revision whose update ne
 nor was abandoned; the deployment executes the stored package of `current`, a start after the \
 leader's crash included."""
 formulas = ["CurrentConverged", "CurrentCommitted", "ServesCurrent"]
-configurations = ["MC_Revisions"]
+configurations = ["MC_Revisions", "MC_Leadership"]
 violated_by = ["EarlyCurrent", "PruneCurrent", "UncheckedConverge", "ConvergeInFlight", "StartNewest"]
 status = "proved"
 assumes = ["Design", "Sizes"]
@@ -31,7 +31,7 @@ statement = """One batch runs one generation's graphs on every rank, on graphs t
 no batch runs a generation after a rollback of it, and no request computes on a rolled-back \
 target after the rollback ended; the earlier graphs are released only after the commit."""
 formulas = ["OneGeneration", "HeldGraphs", "NoNewAfterRollback", "ReleasedAfterCommit"]
-configurations = ["MC_Generation", "MC_GenerationWake", "MC_GenerationUndeliver", "MC_GenerationTwice", "MC_GenerationTwiceUndeliver", "MC_Program", "MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_ReplicasUnproven", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery"]
+configurations = ["MC_Generation", "MC_GenerationWake", "MC_GenerationUndeliver", "MC_GenerationTwice", "MC_GenerationTwiceUndeliver", "MC_Program", "MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_ReplicasUnproven", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery", "MC_Handover"]
 violated_by = ["PerRankSwitch", "RollbackPerRank", "UninstalledSwitch", "ReleaseAtSwitch", "EarlyRolledBack"]
 status = "checked"
 
@@ -45,7 +45,7 @@ epoch switches per replica, role switches, drains that migrate and give memory b
 retirement of an epoch's storage; a request under way holds its page in its epoch's storage, \
 and no claim or retention reclaims the storage of an engine whose stop ended without proof."""
 formulas = ["Faithful", "Holding"]
-configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_ReplicasUnproven", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery"]
+configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_ReplicasUnproven", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery", "MC_Handover"]
 violated_by = ["RetireEarly", "ShrinkHeld", "KeepPublishes", "Rebind", "RoleFlush", "ReclaimUnproven", "RetainUnproven"]
 status = "checked"
 
@@ -57,7 +57,7 @@ kind = "action"
 statement = """Requests are routed only to an epoch an engine of which started: a target that \
 reported serving, a previous engine serving again, or a replica's engine a recovery started."""
 formulas = ["RoutedStarted"]
-configurations = ["MC_Program", "MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_ReplicasUnproven", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery"]
+configurations = ["MC_Program", "MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_ReplicasUnproven", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery", "MC_Handover"]
 violated_by = ["ServeUnstarted"]
 status = "proved"
 assumes = ["Design", "ConstantsOK", "PlanAssumption", "RestartAssumption", "RelaunchAssumption"]
@@ -103,6 +103,46 @@ configurations = ["MC_Program"]
 violated_by = ["ProgramUncopied"]
 status = "checked"
 
+[[property]]
+id = "C9"
+file = "LeadershipSafety.tla"
+name = "One leader"
+kind = "safety"
+statement = """At most one node leads, applying packages and routing requests, across a planned \
+handover of the leader role and a crash of either side during it; one node leads or hands the \
+leadership over; a node leads only while `current` names a package whose `hosts` name it first. \
+`HandoverSafety.tla` states the first two of the daemons composed with the engines, requests and \
+storage."""
+formulas = ["OneLeader", "Authority", "LeaderStated"]
+configurations = ["MC_Leadership", "MC_Handover"]
+violated_by = ["KeepApplying", "ResumeUnasked"]
+status = "checked"
+
+[[property]]
+id = "C10"
+file = "HandoverSafety.tla"
+name = "Nothing left on the old host"
+kind = "safety"
+statement = """Once the node that handed the leadership over ended, every process it ran is \
+proven ended, no epoch's storage holds a page of its host, and the leader asks nothing of it: \
+its storage is released only after its processes were proven ended."""
+formulas = ["OldEmpty"]
+configurations = ["MC_Handover"]
+violated_by = ["ReclaimRunning"]
+status = "checked"
+
+[[property]]
+id = "C11"
+file = "RevisionsSafety.tla"
+name = "A committed revision is kept"
+kind = "action"
+statement = """`current` only moves to a later revision: no crash, start or handover of the leader \
+role reverts a converged revision."""
+formulas = ["CurrentKept"]
+configurations = ["MC_Revisions", "MC_Leadership"]
+violated_by = ["KeepApplying"]
+status = "checked"
+
 # The guarantees the data plane's model assumes of convergence
 # (tools/verification/data-plane/README.md).
 
@@ -127,7 +167,7 @@ kind = "action"
 statement = """A replica's switch to another epoch changes the epoch its new requests go to and \
 moves no page: the epochs of a replica share its pages through its Storage Server."""
 formulas = ["SwitchMovesNoBlock"]
-configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_ReplicasUnproven", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery"]
+configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_ReplicasUnproven", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery", "MC_Handover"]
 violated_by = []
 status = "proved"
 assumes = ["Design"]
@@ -140,7 +180,7 @@ name = "A request keeps its epochs"
 kind = "action"
 statement = "A request under way keeps the epoch it was routed to; one that migrates arrives again as a new request."
 formulas = ["KeptEpoch"]
-configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_ReplicasUnproven", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery"]
+configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_ReplicasUnproven", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery", "MC_Handover"]
 violated_by = ["Rebind"]
 status = "proved"
 assumes = ["Design", "ConstantsOK"]
@@ -154,7 +194,7 @@ kind = "action"
 statement = """Replicas switch one at a time, each following the routed epoch on its own, and no \
 switch waits for the data plane: replicas of two seeds serve together."""
 formulas = ["OneAtATime"]
-configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_ReplicasUnproven", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery"]
+configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_ReplicasUnproven", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery", "MC_Handover"]
 violated_by = []
 status = "proved"
 assumes = ["Design"]
