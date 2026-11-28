@@ -436,7 +436,7 @@ impl Replay<'_> {
             }
             // What spare segments and captured graphs' views are, for reading beside the device's
             // faults; the machine's ranges and leases state what it checks of them.
-            "spare" | "capture" | "captured" | "view" => return Ok(None),
+            "arena" | "spare" | "capture" | "captured" | "view" => return Ok(None),
             other => return Err(format!("line {}: no record kind {other}", record.line)),
         };
         self.take(input)
