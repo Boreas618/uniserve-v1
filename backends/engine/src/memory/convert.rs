@@ -192,9 +192,9 @@ mod tests {
     use super::*;
 
     /// The gather of runs on a GPU gives the bytes [`nn::arrange`] and [`nn::canonical`] give on
-    /// the host, for every layout a weight is held in, each element width a weight is stored in
-    /// and padded shapes, over a stack of matrices: a weight converted on its device is
-    /// bit-exact with one a load arranges.
+    /// the host, for every layout a weight is held in (padded to the products' tiles among them),
+    /// each element width a weight is stored in and padded shapes, over a stack of matrices: a
+    /// weight converted on its device is bit-exact with one a load arranges.
     #[test]
     #[ignore = "requires a GPU and the compile environment"]
     fn the_device_converts_every_layout_as_the_host_does() {
@@ -219,11 +219,14 @@ mod tests {
             nn::Tiles::Swizzled,
         ];
         let matrices = 3;
+        // Each layout unpadded and padded to the products' tiles, as tensor-split expert stacks
+        // are held.
         for layout in rows
             .iter()
             .flat_map(|rows| tiles.iter().map(|tiles| nn::Layout::new(*rows, *tiles)))
+            .flat_map(|layout| [layout, layout.padded(128, 1), layout.padded(1, 64)])
         {
-            for &(r, c) in &[(32, 64), (160, 6), (128, 192), (256, 2048)] {
+            for &(r, c) in &[(32, 64), (160, 6), (128, 192), (96, 384), (256, 2048)] {
                 if nn::check_arrange("", &[r, c], layout).is_err() {
                     continue;
                 }
