@@ -7,8 +7,8 @@
 //! `serving` to its standard output once the daemon serves, and serves until the process is
 //! killed.
 //!
-//! With `--host NAME --nnodes N --node-rank R --join ENDPOINT`, the daemon is node `R` on host
-//! `NAME` of a deployment of `N` nodes. Its leader (node 0) binds its join listener at `ENDPOINT`
+//! With `--host NAME --nnodes N --node-rank R --join ENDPOINT`, the daemon is node `R` named
+//! `NAME` of a deployment of `N` nodes, reached at `--address ADDRESS` (127.0.0.1 unless named). Its leader (node 0) binds its join listener at `ENDPOINT`
 //! (port 0 picks one) and writes `joining ENDPOINT`, the endpoint it bound, before it waits for
 //! its members; a member joins its leader at `ENDPOINT`. The leader writes `address ADDRESS`,
 //! where engines reach it, after `serving`. The process's runtime directory (`XDG_RUNTIME_DIR`) is
@@ -54,6 +54,13 @@ fn main() -> anyhow::Result<()> {
         .map(|endpoint| endpoint.parse())
         .transpose()
         .map_err(|error| anyhow::anyhow!("--join names no endpoint: {error}"))?;
+    // A node of several is reached at its address; one node at none.
+    let address: Option<std::net::IpAddr> = match option(&arguments, "--address")? {
+        Some(address) => Some(address.parse().context("--address names no IP address")?),
+        None => join
+            .is_some()
+            .then_some(std::net::Ipv4Addr::LOCALHOST.into()),
+    };
 
     // The leader of several nodes binds where its members join before it waits for them.
     let (listener, dist_init_addr) = match join {
@@ -74,6 +81,7 @@ fn main() -> anyhow::Result<()> {
             nnodes,
             node_rank,
             host,
+            address,
             dist_init_addr,
             socket: PathBuf::from(required(&arguments, "--socket")?),
             join_timeout: daemon::JOIN_TIMEOUT,

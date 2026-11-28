@@ -42,6 +42,9 @@ pub(crate) struct ClaimHolder {
     runtime: service::RuntimeDirectory,
     /// The deployment this node's daemon serves, whose Storage Server it claims.
     deployment: String,
+    /// This node's name in the deployment, its entry of `hosts`, which its Storage Server
+    /// serves the node as.
+    node: String,
     /// Whether processes on other nodes reach this node's server (their
     /// engine's page requests, their Transfer Servers' reads of its
     /// storage): the server it starts then also listens on TCP.
@@ -91,6 +94,7 @@ impl ClaimHolder {
     pub(crate) fn new(
         runtime: service::RuntimeDirectory,
         deployment: String,
+        node: String,
         remote_pages: bool,
         address: Option<std::net::IpAddr>,
         settings: storage::Settings,
@@ -98,6 +102,7 @@ impl ClaimHolder {
         Self {
             runtime,
             deployment,
+            node,
             remote_pages,
             address,
             settings,
@@ -163,8 +168,9 @@ impl ClaimHolder {
         prefix.push(storage::SERVICE.to_owned());
         let program = storage_server::Program::running(prefix)
             .context("opening this daemon's image for the storage server's children")?;
-        let storage = storage_server::Storage::serve(&socket, self.settings.clone(), program)
-            .with_context(|| format!("starting the storage server of {}", self.deployment))?;
+        let storage =
+            storage_server::Storage::serve(&socket, &self.node, self.settings.clone(), program)
+                .with_context(|| format!("starting the storage server of {}", self.deployment))?;
         tracing::info!(
             deployment = %self.deployment,
             socket = %socket.display(),
@@ -578,13 +584,15 @@ impl ClaimHolder {
     }
 
     /// Goes on with the storage server and the claim the daemon's previous image passed on,
-    /// with their descriptors; `address` is this node's.
+    /// with their descriptors; `node` is this node's name in the deployment and `address` the
+    /// address the other nodes reach it at.
     ///
     /// # Errors
     ///
     /// Fails when the descriptors are not the handoff's, this build does not read the server's
     /// state, or the claim's connection cannot be resumed.
     pub(crate) fn adopt(
+        node: String,
         address: Option<std::net::IpAddr>,
         handoff: Handoff,
         descriptors: Vec<OwnedFd>,
@@ -593,6 +601,7 @@ impl ClaimHolder {
         let mut holder = Self::new(
             handoff.runtime,
             handoff.deployment,
+            node,
             handoff.remote_pages,
             address,
             handoff.settings,
@@ -619,7 +628,11 @@ impl ClaimHolder {
             prefix.push(storage::SERVICE.to_owned());
             let program = storage_server::Program::running(prefix)
                 .context("opening this daemon's image for the storage server's children")?;
-            holder.storage = Some(storage_server::Storage::resume(handoff, program)?);
+            holder.storage = Some(storage_server::Storage::resume(
+                handoff,
+                &holder.node,
+                program,
+            )?);
         }
         holder.claim = claim;
         holder.peer_secret = handoff.peer_secret;

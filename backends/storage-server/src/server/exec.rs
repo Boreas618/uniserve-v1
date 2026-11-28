@@ -397,15 +397,20 @@ impl Server {
     ///
     /// Fails when this build does not speak a version the state was written in, naming it, or
     /// the state does not read; the descriptors close with the error.
-    pub fn thaw(handoff: Handoff, program: Option<Program>) -> io::Result<(Self, SocketLock)> {
+    pub fn thaw(
+        handoff: Handoff,
+        node: String,
+        program: Option<Program>,
+    ) -> io::Result<(Self, SocketLock)> {
         let image: Image = ::storage::protocol::decode(&handoff.state)?;
         speaks(&image.protocol, &image.runtime, image.format).map_err(io::Error::other)?;
-        Self::rebuild(image.handoff, handoff.descriptors, program)
+        Self::rebuild(image.handoff, handoff.descriptors, node, program)
     }
 
     fn rebuild(
         handoff: State,
         descriptors: Vec<OwnedFd>,
+        node: String,
         program: Option<Program>,
     ) -> io::Result<(Self, SocketLock)> {
         let mut descriptors = descriptors.into_iter();
@@ -495,7 +500,7 @@ impl Server {
         let sessions = Sessions::resume(handoff.sessions, queues, &handoff.settings.server)?;
         let shootdowns = ShootDowns::new(handoff.settings.server.shoot_down())?;
         let mut children = program
-            .map(|program| crate::Children::of(program, &handoff.settings))
+            .map(|program| crate::Children::of(program, &node, &handoff.settings))
             .transpose()
             .map_err(io::Error::other)?;
         // A Transfer Server that runs by no calibration goes on with the contexts the previous
@@ -537,8 +542,9 @@ impl Server {
             readiness: None,
             // The directory is not passed on: every node, this one among them, states its
             // pages again with its next report, on the connections the server goes on with.
-            directory: crate::directory::Directory::new(crate::host_name()?, &handoff.settings)?,
+            directory: crate::directory::Directory::new(node.clone(), &handoff.settings)?,
             settings: handoff.settings.clone(),
+            node,
         };
         server.watch_pools(handoff.settings.server.buffer_pool_trace.clone());
         // The trace goes on in a new file, whose first record is the state the server resumed
@@ -613,7 +619,7 @@ mod tests {
             },
             connector: None,
         };
-        Server::new(listener, settings, None).unwrap()
+        Server::new(listener, "node".to_owned(), settings, None).unwrap()
     }
 
     /// A server passed on across an exec goes on serving its clients' connections, the tensors
@@ -701,7 +707,7 @@ mod tests {
         });
         assert!(matches!(reserved, super::super::ledger::Answer::Done(_)));
         let handoff = server.freeze(settings, lock.hand_over()).unwrap();
-        let (server, _lock) = Server::thaw(handoff, None).unwrap();
+        let (server, _lock) = Server::thaw(handoff, "node".to_owned(), None).unwrap();
         assert_eq!(server.socket().unwrap(), path);
         let control = Arc::new(Control::new().unwrap());
         let thread = running(server, Arc::clone(&control));
@@ -963,7 +969,7 @@ mod tests {
         control.ask_exec(None);
         let (server, settings) = thread.join().unwrap().unwrap();
         let handoff = server.freeze(settings, lock.hand_over()).unwrap();
-        let (server, _lock) = Server::thaw(handoff, None).unwrap();
+        let (server, _lock) = Server::thaw(handoff, "node".to_owned(), None).unwrap();
         assert_eq!(server.socket().unwrap(), path);
         let control = Arc::new(Control::new().unwrap());
         let thread = running(server, Arc::clone(&control));

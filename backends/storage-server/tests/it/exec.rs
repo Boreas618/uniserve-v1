@@ -45,7 +45,7 @@ fn an_exec_under_load_hands_everything_over() {
         },
         connector: None,
     };
-    let children = Children::of(stand_in_program(), &settings).unwrap();
+    let children = Children::of(stand_in_program(), crate::server::NODE, &settings).unwrap();
     let mut server = Running::with_settings_and_children(settings, Some(children));
     let first = transfer_pid(&server.socket, None);
 

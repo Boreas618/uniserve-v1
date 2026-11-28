@@ -5,7 +5,7 @@
 
 use ::storage::runtime::{Completion, RequestId};
 use storage_server::buffer_pool::replay::replay;
-use storage_server::buffer_pool::trace::{files, host_directory};
+use storage_server::buffer_pool::trace::{files, node_directory};
 
 use crate::server::Running;
 use crate::sessions::{grow_into_segments, import_through_the_transfer_server, serve_a_session};
@@ -22,7 +22,7 @@ fn a_recorded_run_replays_with_every_completion_equal_and_an_altered_one_is_caug
         let server = Running::configured(move |server| server.watch_pools(Some(recorded)));
         serve_a_session(&server);
     }
-    let (inputs, completions) = files(&host_directory(&trace), "model");
+    let (inputs, completions) = files(&node_directory(&trace, crate::server::NODE), "model");
 
     // Every request the scenario submitted on its two schedulers' queue pairs is an input of the
     // trace: seven asked or submitted, one written to the queue pair by hand, and the prefill
@@ -66,7 +66,7 @@ fn a_run_with_refused_withdrawals_replays_with_every_response_equal() {
         let server = Running::configured(move |server| server.watch_pools(Some(recorded)));
         grow_into_segments(&server);
     }
-    let (inputs, _) = files(&host_directory(&trace), "model");
+    let (inputs, _) = files(&node_directory(&trace, crate::server::NODE), "model");
     replay(&inputs, None).unwrap();
 
     // The refused withdrawal's record (kind 23: the segment, the response, the
@@ -113,7 +113,7 @@ fn a_handoff_s_lend_ends_after_the_pool_took_its_import_s_end() {
         });
         import_through_the_transfer_server(&server);
     }
-    let (inputs, _) = files(&host_directory(&trace), "model");
+    let (inputs, _) = files(&node_directory(&trace, crate::server::NODE), "model");
     let mut states = Vec::new();
     replay(&inputs, Some(&mut states)).unwrap();
     let states = String::from_utf8(states).unwrap();

@@ -18,7 +18,7 @@ E=$PWD/docs/minimax_h3/evaluation
 EVOSERVE=$(command -v evoserve)            # the executable every EvoServe server runs
 INPUTS=${INPUTS:?name the directory of the referenced workloads' media}
 MODELS=${MODELS:?name the directory holding the local checkpoints}
-export LEADER=$(uname -n)                 # a two-host layout's leader; SECOND (exported) its other host
+export LEADER=${LEADER:?name a two-host layout's leader by its address}   # SECOND (exported) its other host
 
 # words WORD...: the words as a TOML array of literal strings.
 words() {

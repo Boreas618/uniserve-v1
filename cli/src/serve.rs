@@ -44,18 +44,30 @@ pub(crate) fn run(args: ServeArgs, log: &LogLevels) -> Result<ExitCode> {
     let address = args
         .address
         .context("`serve` takes the address of the package")?;
+    // A daemon that serves the deployment on this node already is the node it started as, so the
+    // update, which goes to it, names no node.
+    let updates = |name: &str| {
+        anyhow::ensure!(
+            args.node.is_none(),
+            "a daemon serves {name} on this node, so this command is its update, which takes no \
+             `--node`: the node a daemon is is stated as it starts"
+        );
+        Ok(())
+    };
     // Fast path for updating a live local deployment: peek `[package].name` from `Cargo.toml`
     // and submit directly to the running daemon so `cargo metadata` and source hashing run once
     // in the daemon rather than once in the CLI and again in the daemon.
     if let Some((name, directory)) = Package::peek_local_name(&address) {
         let socket = daemon::connections::command::socket(&name)?;
         if let Ok(stream) = UnixStream::connect(&socket) {
+            updates(&name)?;
             return update(stream, &name, &directory.to_string_lossy(), None);
         }
     }
     let package = Package::read(&address)?;
     let socket = daemon::connections::command::socket(&package.name)?;
     if let Ok(stream) = UnixStream::connect(&socket) {
+        updates(&package.name)?;
         return update(
             stream,
             &package.name,
@@ -71,7 +83,9 @@ pub(crate) fn run(args: ServeArgs, log: &LogLevels) -> Result<ExitCode> {
         .map(service::ReadyFd::inherit)
         .transpose()
         .context("taking the readiness descriptor")?;
-    run_daemon(log, |shutdown| daemon::serve(package, ready, shutdown))
+    run_daemon(log, |shutdown| {
+        daemon::serve(package, args.node, ready, shutdown)
+    })
 }
 
 /// Initializes daemon logging, builds the Tokio runtime, and drives `serve` with the process's

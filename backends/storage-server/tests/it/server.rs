@@ -30,6 +30,10 @@ pub(crate) fn helper() -> Program {
     .unwrap()
 }
 
+/// The node a test's server serves, by an address of this host, at which the test's other
+/// servers reach its Transfer Engine.
+pub(crate) const NODE: &str = "127.0.0.1";
+
 /// The Transfer Server a test's server runs from the helper, with the options of the server's
 /// `settings` and `calibration`, which states the GPUs it copies on.
 pub(crate) fn transfer_child(
@@ -38,9 +42,11 @@ pub(crate) fn transfer_child(
 ) -> Children {
     Children {
         program: helper(),
+        node: NODE.to_owned(),
         connector: None,
         transfer: Some(storage_server::transfer::Options::of(
             settings,
+            NODE,
             Some(calibration),
         )),
     }
@@ -156,7 +162,7 @@ impl Running {
         } else {
             bound.to_string()
         };
-        let mut server = Server::new(listener, settings, children).unwrap();
+        let mut server = Server::new(listener, NODE.to_owned(), settings, children).unwrap();
         configure(&mut server);
         server.listen_tcp(tcp).unwrap();
         let record = server.prepare_readiness(&socket, Some(address.parse().unwrap()));
@@ -210,7 +216,7 @@ impl Running {
             .expect("the server stopped instead of passing itself on");
         self.control = Arc::new(Control::new().unwrap());
         self.thread = Some(Self::serve(Arc::clone(&self.control), move || {
-            Server::thaw(handoff, program).unwrap()
+            Server::thaw(handoff, NODE.to_owned(), program).unwrap()
         }));
     }
 }
@@ -449,9 +455,11 @@ pub(crate) fn stand_in_transfer() -> Children {
     let settings = ::storage::ServerSettings::default();
     Children {
         program: stand_in_program(),
+        node: NODE.to_owned(),
         connector: None,
         transfer: Some(storage_server::transfer::Options::of(
             &settings,
+            NODE,
             Some(crate::transfer::calibration(crate::transfer::Paths::HOST)),
         )),
     }

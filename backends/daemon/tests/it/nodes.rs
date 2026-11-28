@@ -32,13 +32,16 @@ impl Deployment {
         // The leader's join listener, bound on a port the kernel picks; the member joins at the
         // endpoint it bound.
         let (join, endpoint) = Daemon::bind_join(&"127.0.0.1:0".parse().unwrap()).unwrap();
-        let options = |node_rank: u32, host: &str| DaemonOptions {
+        // Each node's address, as its deployment states it: the member's is another address of
+        // this machine than the one it joins the leader at.
+        let options = |node_rank: u32, host: &str, address: [u8; 4]| DaemonOptions {
             deployment: crate::support::DEPLOYMENT.to_owned(),
             runtime: runtime(&directory.path().join(host)),
             gpus: directory.path().join(format!("{host}.gpus")),
             nnodes: 2,
             node_rank,
             host: host.to_owned(),
+            address: Some(address.into()),
             dist_init_addr: Some(endpoint.clone()),
             socket: directory.path().join(format!("{host}.sock")),
             join_timeout: daemon::JOIN_TIMEOUT,
@@ -50,10 +53,10 @@ impl Deployment {
         // The leader's start returns once every member joined, and a
         // member's once it joined, so they start together.
         let leader_daemon = std::thread::spawn({
-            let options = options(0, "leader");
+            let options = options(0, "leader", [127, 0, 0, 1]);
             move || Daemon::start(options, Some(join)).unwrap()
         });
-        let member_daemon = Daemon::start(options(1, "member"), None).unwrap();
+        let member_daemon = Daemon::start(options(1, "member", [127, 0, 0, 2]), None).unwrap();
         let leader_daemon = leader_daemon.join().unwrap();
         assert_eq!(
             member_daemon.address(),
@@ -96,11 +99,11 @@ fn the_leader_routes_each_node_s_requests_to_its_daemon() {
         }
     );
 
-    // A socket other nodes connect to is named by the address the leader
-    // reaches the member at.
+    // A socket other nodes connect to is named by the address the deployment states for the
+    // member, not the one its connection to the leader comes from.
     let reserved = engine.reserve("member", "group", true);
     assert!(
-        reserved.address.starts_with("127.0.0.1:"),
+        reserved.address.starts_with("127.0.0.2:"),
         "{reserved:?} names the member's address"
     );
 
@@ -206,6 +209,7 @@ fn a_member_whose_heartbeats_go_unrenewed_ends_its_processes() {
             nnodes: 2,
             node_rank: 1,
             host: "member".to_owned(),
+            address: Some(std::net::Ipv4Addr::LOCALHOST.into()),
             dist_init_addr: Some(endpoint),
             socket: directory.path().join("member.sock"),
             join_timeout: daemon::JOIN_TIMEOUT,
@@ -310,6 +314,7 @@ fn a_node_joins_a_running_deployment_and_the_next_engine_runs_processes_there() 
         nnodes,
         node_rank,
         host: host.to_owned(),
+        address: Some(std::net::Ipv4Addr::LOCALHOST.into()),
         dist_init_addr: Some(endpoint.clone()),
         socket: directory.path().join(format!("{host}.sock")),
         join_timeout: daemon::JOIN_TIMEOUT,

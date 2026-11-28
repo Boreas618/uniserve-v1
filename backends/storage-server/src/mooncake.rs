@@ -134,10 +134,11 @@ struct Shared {
     wake: OwnedFd,
 }
 
-/// Connect to Mooncake with `settings`, say hello on `channel`, the connection the Storage Server
-/// made for its connector, and run the server's tasks until the server closes the connection.
-pub fn run(channel: service::Connection, settings: &Settings) -> Result<(), Error> {
-    let hostname = crate::host_name()?;
+/// Connect to Mooncake with `settings` as the node `node` names, say hello on `channel`, the
+/// connection the Storage Server made for its connector, and run the server's tasks until the
+/// server closes the connection. Mooncake's other clients reach this node's segment at `node`:
+/// the node's entry of its deployment's `hosts`, which every node resolves.
+pub fn run(channel: service::Connection, node: &str, settings: &Settings) -> Result<(), Error> {
     // Mooncake Store's C API is opened by its soname, checked to be the object of that name and
     // to export every entry point the binding calls (`crate::dlopen`) before any store exists;
     // the binding's environment-variable lookup is never asked.
@@ -152,7 +153,7 @@ pub fn run(channel: service::Connection, settings: &Settings) -> Result<(), Erro
     })?;
     let store = MooncakeStore::new()?;
     store.setup(
-        &hostname,
+        node,
         &settings.metadata.to_string(),
         settings.segment_bytes(),
         LOCAL_BUFFER_BYTES,

@@ -43,6 +43,9 @@ pub fn unlaunched_kernel() -> Arc<ops::Image> {
 /// The deployment [`launch`] serves, and the one a test's sessions are of.
 pub const DEPLOYMENT: &str = "model";
 
+/// The node the test's Storage Server serves, by an address of this host.
+const NODE: &str = "127.0.0.1";
+
 /// The request slots [`launch`]'s one rank holds.
 pub const SLOTS: u32 = 4;
 
@@ -95,7 +98,7 @@ impl StorageServer {
         reason = "test support fails the test that starts it"
     )]
     pub fn with_transfer_server(program: storage_server::Program) -> Self {
-        let children = storage_server::Children::of(program, &settings()).unwrap();
+        let children = storage_server::Children::of(program, NODE, &settings()).unwrap();
         let server = Self::serve(Some(children));
 
         // The Transfer Server connects once it has measured each GPU's bare context, and states
@@ -147,7 +150,9 @@ impl StorageServer {
         let thread = std::thread::spawn(move || {
             // The socket's lock is held for as long as the server serves.
             let _lock = lock;
-            let mut server = storage_server::Server::new(listener, settings(), children).unwrap();
+            let mut server =
+                storage_server::Server::new(listener, NODE.to_owned(), settings(), children)
+                    .unwrap();
             server.run(&serving).unwrap();
         });
 
