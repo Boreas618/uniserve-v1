@@ -893,36 +893,73 @@ pub(crate) async fn resume_handoff(
         .collect();
     if let Some(reason) = handoff.refused.clone() {
         warn!(%reason, "the next image refused the handoff; this image goes on as it was");
-        return Box::pin(restore(handoff, taken, shutdown, Some(reason), began)).await;
+        return Box::pin(restore(handoff, taken, shutdown, Some(reason), began, None)).await;
     }
-    if let Err(reason) = accepts(&handoff) {
-        warn!("this image refuses the handoff: {reason:#}");
-        let previous = handoff
-            .previous
-            .and_then(|at| taken.get(at).and_then(Option::as_ref))
-            .map(OwnedFd::try_clone)
-            .transpose()
-            .context("duplicating the previous image's descriptor")?;
-        let Some(previous) = previous else {
-            return Err(reason.context("the handoff names no image to go back to"));
-        };
-        let mut handoff = handoff;
-        handoff.refused = Some(format!("{reason:#}"));
-        handoff.previous = None;
-        let descriptors = Descriptors(taken);
-        let sysroot = handoff.sysroot.clone();
-        return Err(execute(
-            &mut handoff,
-            &descriptors,
-            &previous,
-            sysroot.as_ref(),
-        ));
+    let reason = match accepts(&handoff).and_then(|()| bind_network(&handoff)) {
+        Ok(network) => {
+            info!(
+                elapsed_ms = began.elapsed().as_millis() as u64,
+                "this image accepts the handoff"
+            );
+            return Box::pin(restore(handoff, taken, shutdown, None, began, network)).await;
+        }
+        Err(reason) => reason,
+    };
+    warn!("this image refuses the handoff: {reason:#}");
+    let previous = handoff
+        .previous
+        .and_then(|at| taken.get(at).and_then(Option::as_ref))
+        .map(OwnedFd::try_clone)
+        .transpose()
+        .context("duplicating the previous image's descriptor")?;
+    let Some(previous) = previous else {
+        return Err(reason.context("the handoff names no image to go back to"));
+    };
+    let mut handoff = handoff;
+    handoff.refused = Some(format!("{reason:#}"));
+    handoff.previous = None;
+    let descriptors = Descriptors(taken);
+    let sysroot = handoff.sysroot.clone();
+    Err(execute(
+        &mut handoff,
+        &descriptors,
+        &previous,
+        sysroot.as_ref(),
+    ))
+}
+
+/// The sockets the other nodes reach this node at, bound when the configuration this image serves
+/// with makes a leader that accepted no other node the leader of several: an update that lists
+/// several `hosts` where the deployment was one node takes the daemon's exec
+/// (`config::hosts_effect`), and this image binds, as a leader of several binds at its start, the
+/// join listener at `admin_config.join` and the process socket on the address its entry, the
+/// first of `hosts`, resolves to ([`supervision::Network`]). Returned with the endpoint members
+/// join at; `None` for any other handoff. They are bound before this image takes anything over,
+/// so one that cannot be bound refuses the handoff and the previous image goes on as it was.
+///
+/// # Errors
+///
+/// Fails when the configuration does not read, the first host resolves to no address, or a
+/// socket cannot be bound.
+fn bind_network(
+    handoff: &Handoff,
+) -> anyhow::Result<Option<(supervision::Network, service::Endpoint)>> {
+    if !handoff.service.leads_alone() {
+        return Ok(None);
     }
-    info!(
-        elapsed_ms = began.elapsed().as_millis() as u64,
-        "this image accepts the handoff"
-    );
-    Box::pin(restore(handoff, taken, shutdown, None, began)).await
+    let config = read_config(&handoff.config)?;
+    let identity = crate::config::leader_identity(&config)?;
+    let (Some(join), Some(address)) = (&identity.join, identity.address) else {
+        return Ok(None);
+    };
+    let bound = supervision::Network::bind(address, join).with_context(|| {
+        format!(
+            "this node leads the deployment's {} nodes as {}, the first of `hosts`, and binds the \
+             sockets the other nodes reach it at",
+            identity.nodes, identity.host
+        )
+    })?;
+    Ok(Some(bound))
 }
 
 fn accepts(handoff: &Handoff) -> anyhow::Result<()> {
@@ -974,12 +1011,15 @@ fn accepts(handoff: &Handoff) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Goes on with what `handoff` passed on: `network` is the sockets a leader that began to lead
+/// several nodes bound for them ([`bind_network`]), with the endpoint members join at.
 async fn restore(
     handoff: Handoff,
     mut taken: Vec<Option<OwnedFd>>,
     shutdown: &CancellationToken,
     refused: Option<String>,
     began: std::time::Instant,
+    network: Option<(supervision::Network, service::Endpoint)>,
 ) -> anyhow::Result<Resumed> {
     let elapsed_ms = || began.elapsed().as_millis() as u64;
     let Handoff {
@@ -1039,6 +1079,22 @@ async fn restore(
         &deployment,
     )?;
     let commanded = commanded.map(|at| take(&mut taken, at)).transpose()?;
+    // A leader that leads several nodes from now on serves its process socket on its address,
+    // where every node's engines reach it; members join it at its join listener, which its
+    // readiness record states as one that accepted nodes before does.
+    let (network, join) = match network {
+        Some((network, join)) => (Some(network), Some(join)),
+        None => (
+            None,
+            service.join_port().map(|port| service::Endpoint::Tcp {
+                host: crate::config::leader_host(&config),
+                port,
+            }),
+        ),
+    };
+    let processes = network.as_ref().map_or(processes, |network| {
+        network.processes.endpoint().to_string()
+    });
     let control = EngineControl::resume(
         take(&mut taken, requests.at)?,
         &requests.value,
@@ -1069,6 +1125,7 @@ async fn restore(
         service,
         service_fds,
         config.admin_config.node_lease,
+        network,
     )
     .context("resuming the node's daemon service")?;
     info!(
@@ -1186,7 +1243,7 @@ async fn restore(
     ready.set_endpoints(
         Some(listener_resumed.endpoint()?),
         Some(service::Endpoint::unix(instance.path().join("admin.sock"))),
-        None,
+        join,
     );
 
     let conn_fds = connection_fds

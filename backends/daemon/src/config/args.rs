@@ -607,10 +607,27 @@ mod tests {
             config.server_config.egress,
             ["127.0.0.1:5557", "collector:4318", "unix:/run/otel.sock"]
         );
-        assert!(lowered(&package("")).unwrap().0.server_config.egress.is_empty());
-        for refused in ["127.0.0.1", ":80", "host:0", "host:65536", "tcp://host:80", "unix:run.sock"] {
+        assert!(
+            lowered(&package(""))
+                .unwrap()
+                .0
+                .server_config
+                .egress
+                .is_empty()
+        );
+        for refused in [
+            "127.0.0.1",
+            ":80",
+            "host:0",
+            "host:65536",
+            "tcp://host:80",
+            "unix:run.sock",
+        ] {
             assert!(
-                lowered(&package(&format!("[server_config]\negress = [{refused:?}]\n"))).is_err(),
+                lowered(&package(&format!(
+                    "[server_config]\negress = [{refused:?}]\n"
+                )))
+                .is_err(),
                 "{refused} is refused"
             );
         }
@@ -705,6 +722,56 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    /// A change that makes the one node of a deployment the leader of several takes the daemon's
+    /// exec, whose next image serves with the new `hosts` and so accepts the other nodes, and the
+    /// rest of the change is the epoch that follows; a change of the nodes of a deployment of
+    /// several, or of a deployment that stays one node, is an epoch; an update keeps the leader
+    /// of several nodes, the first of its hosts.
+    #[test]
+    fn a_deployment_that_becomes_several_nodes_takes_the_daemons_exec() {
+        use proto::reload::{Effect, Effects, Reload as _, changes};
+
+        let hosts = |hosts: &[&str]| -> Vec<String> {
+            hosts.iter().map(|host| (*host).to_owned()).collect()
+        };
+        let deployment = |listed: &[&str]| Config {
+            model: Some("m".to_owned()),
+            hosts: hosts(listed),
+            ..Config::default()
+        };
+        let effect = |from: &[&str], to: &[&str]| {
+            Effects::of(&changes(Some(&deployment(from)), &deployment(to))).heaviest()
+        };
+
+        assert_eq!(effect(&[], &["a", "b"]), Some(Effect::Daemon));
+        assert_eq!(effect(&["a"], &["a", "b"]), Some(Effect::Daemon));
+        assert_eq!(effect(&["a", "b"], &["a", "b", "c"]), Some(Effect::Epoch));
+        assert_eq!(effect(&["a", "b"], &["a"]), Some(Effect::Epoch));
+        assert_eq!(effect(&[], &["a"]), Some(Effect::Epoch));
+        assert_eq!(effect(&["a", "b"], &["a", "b"]), None);
+
+        // The daemon's next image serves with the new hosts, and the engines' change, a layout
+        // that places ranks on the new node, is left to the epoch it converges.
+        let mut grown = deployment(&["a", "b"]);
+        grown.engine_host = Some("b".to_owned());
+        let mut next = deployment(&[]);
+        next.take(&grown, Effect::Daemon);
+        assert_eq!(next.hosts, hosts(&["a", "b"]));
+        assert_eq!(next.engine_host, None);
+        assert_eq!(
+            Effects::of(&changes(Some(&next), &grown)).heaviest(),
+            Some(Effect::Epoch)
+        );
+
+        let check = |from: &[&str], to: &[&str]| {
+            crate::config::check_hosts_change(&hosts(from), &hosts(to))
+        };
+        assert!(check(&[], &["a", "b"]).is_ok());
+        assert!(check(&["a", "b"], &["a", "c", "b"]).is_ok());
+        let error = check(&["a", "b"], &["b", "a"]).unwrap_err();
+        assert!(error.to_string().contains("leader is a"), "{error}");
     }
 
     /// A node's place is its entry's position in `hosts`; the first entry leads and accepts the

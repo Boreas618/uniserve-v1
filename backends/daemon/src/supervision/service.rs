@@ -137,6 +137,14 @@ impl Local {
         Ok(handoff)
     }
 
+    /// Has the other nodes reach this node at `address` from now on, as a leader that begins to
+    /// lead several nodes ([`super::Network`]): the sockets it reserves for a world that spans
+    /// hosts are bound there, and its Storage Server is reached there.
+    fn reach(&mut self, address: IpAddr) {
+        self.address = Some(address);
+        self.claims.reach(address);
+    }
+
     /// Goes on with the handoff of [`Local::hand_over`], taking its
     /// descriptors from `descriptors`.
     fn adopt(
@@ -383,14 +391,21 @@ pub(crate) struct Joins {
     /// The lease a member that agreed on `proto::LEASES` or later runs its processes under
     /// (`admin_config.node_lease`).
     lease: std::time::Duration,
+    /// How long a request for a node that has not joined waits for its join ([`Held`]).
+    wait: std::time::Duration,
 }
 
 impl Joins {
-    pub(crate) fn new(listener: Listener, lease: std::time::Duration) -> Self {
+    pub(crate) fn new(
+        listener: Listener,
+        lease: std::time::Duration,
+        wait: std::time::Duration,
+    ) -> Self {
         Self {
             listener,
             connecting: Vec::new(),
             lease,
+            wait,
         }
     }
 
@@ -774,9 +789,34 @@ pub(crate) fn serve_leader(
             pending: HashMap::new(),
             spawning: HashMap::new(),
             in_doubt: Vec::new(),
+            held: Vec::new(),
             updater,
         },
         stop,
+    )
+}
+
+/// A request that starts something on a node of the deployment that has not joined the leader
+/// yet ([`places`]): the service holds it until the node joins, and routes it then, or until its
+/// wait ([`Joins::wait`]) ended, and refuses it then, naming the node. A node joins a running
+/// deployment once `evoserve serve` runs there with the deployment's package, as after an update
+/// that added it to `hosts`, whose epoch places its engines there.
+struct Held {
+    owner: Owner,
+    asker: Asker,
+    request: Request,
+    /// When the wait ends.
+    until: std::time::Instant,
+}
+
+/// Whether `request` is a step of starting a world on the node it names: the copy of the module's
+/// source, a reserved socket and a process's start, which a node that has not joined yet is
+/// waited for ([`Held`]). A claim comes from an engine that runs on its node, or follows the
+/// start of one there; it, a query of a node and a change of what it holds are answered at once.
+fn places(request: &Request) -> bool {
+    matches!(
+        request.kind,
+        Some(request::Kind::Spawn(_) | request::Kind::Reserve(_) | request::Kind::CopySource(_))
     )
 }
 
@@ -808,6 +848,8 @@ pub(crate) struct LeaderService {
     /// The launches of the nodes this leader lost, whose end no stop can prove until their
     /// node's lease expired.
     in_doubt: Vec<InDoubt>,
+    /// The requests awaiting the join of the node they name, in arrival order.
+    held: Vec<Held>,
     updater: Updater,
 }
 
@@ -872,6 +914,9 @@ impl LeaderService {
                 self.members.push(member);
             }
         }
+        // The requests that awaited a node that joined now go to it; those whose wait ended are
+        // refused.
+        self.serve_held();
 
         // The daemon's commands down to an engine: each goes to its engine's process link, and
         // a connection that cannot be written closes below.
@@ -1081,6 +1126,8 @@ impl LeaderService {
             .retain(|&(asker, _), _| asker != Asker::Connection(connection));
         self.spawning
             .retain(|&(asker, _), _| asker != Asker::Connection(connection));
+        self.held
+            .retain(|held| held.asker != Asker::Connection(connection));
         self.local.supervisor.release(connection, engine);
         for member in &mut self.members {
             let _ = member.connection.deliver(&ToMember {
@@ -1325,10 +1372,18 @@ impl LeaderService {
                 .flat_map(|member| member.connection.poll_fds()),
         );
         descriptors.extend(self.local.descriptors().map(readable));
-        let timeout = match (self.local.supervisor.next_look(), self.next_expiry()) {
-            (Some(look), Some(expiry)) => Some(look.min(expiry)),
-            (look, expiry) => look.or(expiry),
-        };
+        let held = self
+            .held
+            .iter()
+            .map(|held| {
+                held.until
+                    .saturating_duration_since(std::time::Instant::now())
+            })
+            .min();
+        let timeout = [self.local.supervisor.next_look(), self.next_expiry(), held]
+            .into_iter()
+            .flatten()
+            .min();
         service::wait_ready(&mut descriptors, timeout)?;
         stop.waker.drain();
         Ok(())
@@ -1571,6 +1626,41 @@ impl LeaderService {
         None
     }
 
+    /// Routes each held request whose node joined since ([`Held`]), and refuses each whose wait
+    /// ended, naming its node; the others wait on. A reply that comes at once goes to its asker,
+    /// as a member's reply would, with the spawn it answers followed to its process.
+    fn serve_held(&mut self) {
+        let now = std::time::Instant::now();
+        for held in std::mem::take(&mut self.held) {
+            let host = target_host(&held.request).unwrap_or_default().to_owned();
+            let reply = if self.members.iter().any(|member| member.host == host) {
+                self.route(held.owner, held.asker, &held.request)
+            } else if held.until <= now {
+                let wait = self
+                    .joins
+                    .as_ref()
+                    .map(|joins| joins.wait)
+                    .unwrap_or_default();
+                Some(failed(
+                    &held.request,
+                    format!(
+                        "node {host} did not join the deployment within {wait:?}: run `evoserve \
+                         serve` with the deployment's package there"
+                    ),
+                ))
+            } else {
+                self.held.push(held);
+                continue;
+            };
+            if let Some(reply) = reply {
+                if let Some((spawn, epoch)) = self.spawning.remove(&(held.asker, reply.id)) {
+                    self.started(&spawn, epoch, &reply);
+                }
+                self.deliver(held.asker, reply);
+            }
+        }
+    }
+
     /// Routes one request, served for `owner` as `asker` asked: served here for this node,
     /// forwarded to the node's daemon otherwise, whose reply comes back later. A stop applies to
     /// every node and gets its reply once every node replied to it: it waits in `stops` for this
@@ -1584,6 +1674,28 @@ impl LeaderService {
                 })),
                 ..Reply::default()
             });
+        }
+        // A request that starts something on a node that has not joined waits for its join while
+        // nodes may join.
+        if let Some(joins) = &self.joins
+            && let Some(target) = target_host(request)
+            && places(request)
+            && target != self.host
+            && !self.members.iter().any(|member| member.host == target)
+        {
+            tracing::info!(
+                host = target,
+                request = request.id,
+                wait = ?joins.wait,
+                "a request awaits its node's join"
+            );
+            self.held.push(Held {
+                owner,
+                asker,
+                request: request.clone(),
+                until: std::time::Instant::now() + joins.wait,
+            });
+            return None;
         }
         let stated = match self.stated(request) {
             Ok(stated) => stated,
@@ -1864,6 +1976,10 @@ pub(crate) fn serve_member(
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ServiceHandoff {
     Leader {
+        /// The leader's node as this image names it, which earlier builds name the resumed
+        /// leader by. This build names it as the configuration the next image serves with does
+        /// ([`resume`]): the same name, unless the change the exec serves made the node the
+        /// leader of several, whose entry of `hosts` names it from then on.
         host: String,
         /// The process socket's endpoint; its descriptor comes first.
         listener: ::service::Endpoint,
@@ -1924,6 +2040,25 @@ pub(crate) struct StopLeaseHandoff {
 }
 
 impl ServiceHandoff {
+    /// Whether the service is a leader's that accepts no other node: one started as the only
+    /// node of its deployment, whose next image binds its [`super::Network`] when the
+    /// configuration it serves with lists several.
+    pub(crate) fn leads_alone(&self) -> bool {
+        matches!(self, Self::Leader { joins: None, .. })
+    }
+
+    /// The port of the join listener of a leader that accepts other nodes, which its readiness
+    /// record states.
+    pub(crate) fn join_port(&self) -> Option<u16> {
+        match self {
+            Self::Leader {
+                joins: Some(endpoint),
+                ..
+            } => endpoint.port(),
+            _ => None,
+        }
+    }
+
     /// The storage server's state the handoff carries, once the node started one: what the next
     /// image checks it reads before it goes on with anything.
     pub(crate) fn storage_state(&self) -> Option<&[u8]> {
@@ -2065,6 +2200,9 @@ impl LeaderService {
             // engines the previous image's daemon adopted.
             spawning: _,
             in_doubt,
+            // A held request is a step of a start this daemon asked for itself (its engine control
+            // or its updater), which the exec ends with this image.
+            held: _,
             // The next image makes its own updater's ends when it resumes (`ProcessCommands`); an
             // exec that does not happen gives these back to the service.
             updater,
@@ -2187,12 +2325,19 @@ pub(crate) struct Passed {
 }
 
 /// Goes on with the service the previous image passed on, with its descriptors in the handoff's
-/// order, until `stop`: on the leader with the updater's ends `updater`.
+/// order, until `stop`: on the leader with the updater's ends `updater`, naming its node `host`,
+/// as the configuration this image serves with does.
+///
+/// A leader given `network` ([`super::Network`]) accepted no other node and leads several from
+/// now on: it joins nodes at its join listener, serves its process socket on its address, the
+/// connections that already waited at the previous one becoming its connections, and its node is
+/// reached at that address. Every connection, process and claim it held goes on as it was.
 pub(crate) fn resume(
     host: String,
     handoff: ServiceHandoff,
     descriptors: Vec<OwnedFd>,
     updater: Updater,
+    network: Option<super::Network>,
     stop: &mut Stop,
 ) -> anyhow::Result<Ended> {
     let mut descriptors = descriptors.into_iter();
@@ -2203,7 +2348,9 @@ pub(crate) fn resume(
     };
     match handoff {
         ServiceHandoff::Leader {
-            host: leader_host,
+            // The node's name follows the configuration this image serves with (`host`), which
+            // an update that makes it the leader of several nodes changes to its entry of `hosts`.
+            host: _,
             listener: endpoint,
             joins,
             peers,
@@ -2217,12 +2364,13 @@ pub(crate) fn resume(
             node_lease,
             local,
         } => {
-            let listener = Listener::resume(next()?, &endpoint)?;
-            let joins = joins
+            let mut listener = Listener::resume(next()?, &endpoint)?;
+            let mut joins = joins
                 .map(|endpoint| {
                     anyhow::Ok(Joins::new(
                         Listener::resume(next()?, &endpoint)?,
                         node_lease,
+                        super::JOIN_WAIT,
                     ))
                 })
                 .transpose()?;
@@ -2254,11 +2402,48 @@ pub(crate) fn resume(
                 });
             }
             let mut rest: std::vec::IntoIter<OwnedFd> = descriptors.collect::<Vec<_>>().into_iter();
-            let local = Local::adopt(host, local, &mut rest)?;
-            let nodes = nodes
+            let mut local = Local::adopt(host.clone(), local, &mut rest)?;
+            let mut next_connection = next_connection;
+            if let Some(network) = network {
+                anyhow::ensure!(
+                    joins.is_none(),
+                    "the leader accepts other nodes already: it binds no other join listener"
+                );
+                // A connection that reached the previous process socket before it closes is
+                // served as every other one; later ones reach the socket on the node's address.
+                while let Some(connection) = listener.try_accept()? {
+                    adopted.insert(
+                        next_connection,
+                        Peer {
+                            connection,
+                            role: Role::Greeting,
+                            version: 0,
+                        },
+                    );
+                    next_connection += 1;
+                }
+                tracing::info!(
+                    processes = %network.processes.endpoint(),
+                    join = %network.join.endpoint(),
+                    address = %network.address,
+                    "the leader accepts the deployment's other nodes from now on"
+                );
+                listener = network.processes;
+                joins = Some(Joins::new(network.join, node_lease, super::JOIN_WAIT));
+                local.reach(network.address);
+            }
+            let mut nodes = nodes
                 .iter()
                 .map(|node| Node::decode(node.as_slice()))
                 .collect::<Result<Vec<_>, _>>()?;
+            // The leader is node rank 0, named and reached as this image's configuration states.
+            for node in nodes.iter_mut().filter(|node| node.node_rank == 0) {
+                node.host.clone_from(&host);
+                node.address = local
+                    .address
+                    .map(|address| address.to_string())
+                    .unwrap_or_default();
+            }
             let stops = stops
                 .into_iter()
                 .map(|(asker, request, reply, awaiting)| {
@@ -2286,7 +2471,7 @@ pub(crate) fn resume(
             );
             run_leader(
                 LeaderService {
-                    host: leader_host,
+                    host,
                     local,
                     listener,
                     joins,
@@ -2299,6 +2484,7 @@ pub(crate) fn resume(
                     pending: HashMap::new(),
                     spawning: HashMap::new(),
                     in_doubt,
+                    held: Vec::new(),
                     updater,
                 },
                 stop,

@@ -320,8 +320,10 @@ pub struct Config {
     /// serve` with the same package, finds itself as the entry that resolves to an address of
     /// its own, or as the entry it is started as (`--node`) ([`node`]), and joins the leader at
     /// `admin_config.join` of the first entry. Empty, the deployment is one node on whichever
-    /// host serves it.
-    #[reload(epoch)]
+    /// host serves it. A change that makes the node serving the API the leader of several nodes
+    /// takes the daemon's exec, whose next image accepts the other nodes; any other change is a
+    /// new epoch ([`hosts_effect`]).
+    #[reload(by = hosts_effect)]
     pub hosts: Vec<String>,
     /// Host running the engine and ranks whose configuration omits a host.
     /// Unset uses the leader's host. The engine can move to another
@@ -980,6 +982,39 @@ fn storage_effect(
         Some(previous) if !previous.restarts(next) => proto::reload::Effect::Step,
         _ => proto::reload::Effect::Daemon,
     }
+}
+
+/// How a change of `hosts` from `previous` to `next` takes effect: across the daemon's exec when
+/// it makes the node serving the API, the one node of the deployment so far, the leader of
+/// several, which then binds the sockets the other nodes reach it at (its join listener and its
+/// process socket on its address) and names its node by its entry, the first of `next`; as a new
+/// epoch otherwise, whose engines run on the nodes the configuration places them on. The rest of
+/// a change that adds nodes converges once the daemon's next image serves: its epoch's engines
+/// start on the new nodes as they join the leader.
+pub fn hosts_effect(previous: Option<&Vec<String>>, next: &[String]) -> proto::reload::Effect {
+    match previous {
+        Some(previous) if previous.len() < 2 && next.len() > 1 => proto::reload::Effect::Daemon,
+        _ => proto::reload::Effect::Epoch,
+    }
+}
+
+/// Refuses a change of `hosts` from `previous` to `next` that an update does not make: a change of
+/// the node that serves the API, the first of the hosts of a deployment of several nodes, which
+/// an update keeps as the leader.
+///
+/// # Errors
+///
+/// Fails, naming both nodes, when both list several hosts and their first entries differ.
+pub fn check_hosts_change(previous: &[String], next: &[String]) -> anyhow::Result<()> {
+    if let ([leader, _, ..], [named, _, ..]) = (previous, next) {
+        anyhow::ensure!(
+            leader == named,
+            "the deployment's leader is {leader}, the first of its `hosts`, which serves the API \
+             and stays the leader across updates; the package names {named} first: list {leader} \
+             first"
+        );
+    }
+    Ok(())
 }
 
 /// How a change of `worker_groups` from `previous` to `next` takes effect, delegating to the
