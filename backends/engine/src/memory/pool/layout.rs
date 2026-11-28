@@ -207,6 +207,33 @@ impl Overwritten {
         self.layers.iter().flatten()
     }
 
+    /// Each distinct field of the context with the element type and extents of one request's
+    /// state of it and the layers that keep it, in declaration order: `"conv bf16 [3, 2048] x 30,
+    /// recurrent f32 [8, 128, 128] x 30"`. The precision a deployment keeps its recurrent states
+    /// in, as the rank states it at its start.
+    pub fn fields(&self) -> String {
+        let mut fields: Vec<(&StateField, usize)> = Vec::new();
+        for page in self.pages() {
+            match fields.iter_mut().find(|(field, _)| **field == page.field) {
+                Some((_, layers)) => *layers += 1,
+                None => fields.push((&page.field, 1)),
+            }
+        }
+
+        fields
+            .iter()
+            .map(|(field, layers)| {
+                format!(
+                    "{} {} {:?} x {layers}",
+                    field.name,
+                    field.dtype.as_str(),
+                    field.dims
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     /// Where field `field` of layer `layer` lies in a block, in bytes from the block's first;
     /// `None` for a page the context does not hold.
     pub fn page_offset(&self, layer: usize, field: usize) -> Option<u64> {
@@ -973,5 +1000,24 @@ mod tests {
         };
         assert_eq!(ple.first, 6);
         assert_eq!(layout.state_bytes(), 4 * 768 + 3 * 131_072);
+    }
+
+    #[test]
+    fn an_overwritten_context_states_each_field_s_element_type_once() {
+        let fields = vec![
+            vec![
+                field("conv", DType::BF16, &[3, 100]),
+                field("recurrent", DType::F32, &[2, 128, 128]),
+            ];
+            3
+        ];
+        let contexts = [ContextLayout::overwritten("gdn", 0, fields)];
+        let layout = CacheLayout::new(&contexts, 64, DType::BF16).unwrap();
+
+        let (_, gdn) = layout.overwritten().next().unwrap();
+        assert_eq!(
+            gdn.fields(),
+            "conv bf16 [3, 100] x 3, recurrent f32 [2, 128, 128] x 3"
+        );
     }
 }
