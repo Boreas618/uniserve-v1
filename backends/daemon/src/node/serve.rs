@@ -1468,6 +1468,10 @@ impl Node {
             return Ok(record.clone());
         }
         let previous = stored.as_ref().map(|(previous, _)| previous);
+        if let Some(previous) = previous {
+            crate::config::check_hosts_change(&previous.config.hosts, &package.config.hosts)
+                .map_err(ChangeError::state)?;
+        }
         let changes =
             proto::reload::changes(previous.map(|previous| &previous.config), &package.config);
         // A submission this image was executed for changed the daemon's image with it.

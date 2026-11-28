@@ -273,6 +273,22 @@ impl ClaimHolder {
         Ok((!tcp.is_empty()).then_some(tcp))
     }
 
+    /// Has the other nodes reach this node's server at `address` from now on, as a leader that
+    /// begins to lead several nodes: the server, passed on to this image with settings that have
+    /// it accept other hosts, is reached there, and the claim held states that endpoint to every
+    /// engine that claims the node from now on.
+    pub(crate) fn reach(&mut self, address: std::net::IpAddr) {
+        self.remote_pages = true;
+        self.address = Some(address);
+        let tcp = self
+            .storage
+            .as_ref()
+            .map(|storage| self.tcp(storage.record()));
+        if let (Some((_, endpoint)), Some(tcp)) = (&mut self.claim, tcp) {
+            *endpoint = tcp;
+        }
+    }
+
     /// The `host:port` other nodes reach the server of `record` at: this node's address, on the
     /// port it bound; empty when they reach it not.
     fn tcp(&self, record: &storage::Readiness) -> String {
