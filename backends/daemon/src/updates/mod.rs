@@ -1035,6 +1035,24 @@ impl Updater {
         }
     }
 
+    /// How update `number` ended, once it committed, rolled back or was abandoned: `Committed`
+    /// as soon as it commits, while the effects that release what it kept may still be in
+    /// flight. `None` for a number the updater never ran an update of, or once the updater
+    /// ended.
+    pub(crate) async fn ended(&self, number: u64) -> Option<Phase> {
+        let mut phases = self.phase.subscribe();
+        loop {
+            phases.borrow_and_update();
+            match self.phase_of(number)? {
+                ended @ (Phase::Committed | Phase::RolledBack | Phase::Abandoned) => {
+                    return Some(ended);
+                }
+                Phase::Preparing | Phase::Switching | Phase::Trial => {}
+            }
+            phases.changed().await.ok()?;
+        }
+    }
+
     /// The phase of update `number`: where it is while it is in flight, and how it ended
     /// afterwards, however many updates ended since (the updater keeps every end); `None` only
     /// for a number the updater never ran an update of.
