@@ -344,7 +344,9 @@ impl Replay<'_> {
     /// Checks a give-back (`unmap`) or a grow (`map`) of `unit` against the device tables
     /// (`GiveBack` and `Grow` of `Device.tla`).
     fn unit(&mut self, record: &Record, unit: &str, grow: bool) {
-        if self.tbl.values().any(|named| named == unit) {
+        // A unit unmapped because its owner dropped took the tables that named it along.
+        let dropped = record.field("drop") == Ok("1");
+        if !dropped && self.tbl.values().any(|named| named == unit) {
             let finding = match grow {
                 true => "a unit mapped again while an entry names it",
                 false => "a unit given back while an entry names it",
