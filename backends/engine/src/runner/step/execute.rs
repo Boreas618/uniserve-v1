@@ -1333,7 +1333,8 @@ pub(super) fn check_state(
             "the model keeps a recurrent state and the runner was lent none".into(),
         )),
         (fields, Some(state)) => {
-            let stated = state.table.dims().get(1).copied();
+            // `[slots + 1, columns, fields]`: a column's fields side by side.
+            let stated = state.table.dims().get(2).copied();
             if stated != Some(fields) || state.aligns.dims() != [fields] {
                 return Err(Error::Invalid(format!(
                     "the state table {:?} with alignments {:?} for a model of {fields} layer \

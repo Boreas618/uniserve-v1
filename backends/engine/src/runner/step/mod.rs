@@ -1684,7 +1684,7 @@ impl StepRunner {
                 state.bytes.clone(),
             ),
             None => (
-                ops::empty((rows, 0, 1), DType::U32)?,
+                ops::empty((rows, 1, 0), DType::U32)?,
                 ops::empty(0, DType::U32)?,
                 ops::empty(0, DType::I64)?,
             ),
