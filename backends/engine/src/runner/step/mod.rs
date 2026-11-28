@@ -231,8 +231,12 @@ pub enum PageWork<'a> {
     Tables(&'a [Change]),
     /// The moves of pages that start with the next batch ([`BlockTables::start_moves`]): each
     /// page copied to its new place on the runner's stream, ahead of the table write that
-    /// repoints it.
-    Moves(&'a [(storage::runtime::Page, storage::runtime::Page)]),
+    /// repoints it. The hook sets the wait that ends once the device ran the copies, the moves'
+    /// completion, or leaves `None` when it issued none on a device.
+    Moves(
+        &'a [(storage::runtime::Page, storage::runtime::Page)],
+        &'a mut Option<CopyWait>,
+    ),
     /// The copies of blocks that start with the next batch ([`BlockTables::start_copy`]): each
     /// from its first page to its second, returning this batch's [`CopyWait`] handles.
     Copies(&'a [BlockCopy], &'a mut Vec<Arc<CopyWait>>),

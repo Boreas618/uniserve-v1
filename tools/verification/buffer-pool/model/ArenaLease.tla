@@ -149,7 +149,7 @@ Open(p) ==
        THEN Handover(p)
        ELSE UNCHANGED <<lessee, unmovable, question, asker, answerer>>
     /\ freed' = {}
-    /\ UNCHANGED <<held, completed, writers, flights, nextId, size, reached, ownerOf, named, pinned>>
+    /\ UNCHANGED <<held, completed, writers, flights, nextId, size, reached, ownerOf, named, pinned, copying>>
 
 (* `Lease`: an open principal that maps the arena takes the lease (a      *)
 (* promotion), from a lessee whose session is open or closed.              *)
@@ -158,7 +158,7 @@ Lease(p) ==
     /\ p # lessee
     /\ Handover(p)
     /\ freed' = {}
-    /\ UNCHANGED <<held, completed, writers, flights, nextId, size, reached, opened, ownerOf, named, pinned>>
+    /\ UNCHANGED <<held, completed, writers, flights, nextId, size, reached, opened, ownerOf, named, pinned, copying>>
 
 (* A session closes: it lets go of every block it owns or pins, and each  *)
 (* block it held the last reference to is released under the last batch   *)
@@ -199,7 +199,7 @@ Close(p) ==
           /\ unmovable' = unmovable \ last
     /\ named' = [named EXCEPT ![p] = {}]
     /\ pinned' = [pinned EXCEPT ![p] = {}]
-    /\ UNCHANGED <<completed, writers, nextId, size, reached, lessee, asker, answerer>>
+    /\ UNCHANGED <<completed, writers, nextId, size, reached, lessee, asker, answerer, copying>>
 
 (* A step of principal `p`'s group: its batch writes its pages, and it    *)
 (* asks pages for a block when no question is open. The ledger asks the   *)
@@ -250,7 +250,7 @@ LAnswer ==
                                     pages |-> question.pages]
                     /\ nextId' = nextId + 1
                     /\ UNCHANGED <<asker, answerer>>
-    /\ UNCHANGED <<completed, writers, flights, size, reached, lessee, opened, unmovable, pinned>>
+    /\ UNCHANGED <<completed, writers, flights, size, reached, lessee, opened, unmovable, pinned, copying>>
 
 (* The lessee's allocator answers the open `migrate` question with at most *)
 (* one move of a live page that does not move and is not unmovable (with  *)
@@ -290,7 +290,7 @@ LMigrated ==
                                     pages |-> question.pages, flight |-> nextId]
                     /\ UNCHANGED <<asker, answerer>>
     /\ freed' = {}
-    /\ UNCHANGED <<completed, writers, size, reached, lessee, opened, ownerOf, named, unmovable, pinned>>
+    /\ UNCHANGED <<completed, writers, size, reached, lessee, opened, ownerOf, named, unmovable, pinned, copying>>
 
 (* A move ends: the workers of the principal that carries it, whose       *)
 (* session is open, report its end by its number, and repoint their own  *)
@@ -328,7 +328,8 @@ LRelease ==
                  /\ unmovable' = unmovable \ {b}
             ELSE UNCHANGED <<held, flights, unmovable>>
     /\ freed' = {}
-    /\ UNCHANGED <<completed, writers, question, nextId, size, reached, lessee, opened, asker, answerer, pinned>>
+    /\ UNCHANGED <<completed, writers, question, nextId, size, reached, lessee, opened, asker, answerer, pinned,
+                   copying>>
 
 (* Principal `q` pins a live block that the owner or a pin still holds:   *)
 (* its tables name the block's pages as they are. A block a principal     *)
@@ -345,7 +346,7 @@ Pin(q) ==
          /\ unmovable' = IF q # lessee /\ "PinMovable" \notin Hazards THEN unmovable \cup {b} ELSE unmovable
     /\ freed' = {}
     /\ UNCHANGED <<held, completed, writers, flights, question, nextId, size, reached,
-                   lessee, opened, ownerOf, named, asker, answerer>>
+                   lessee, opened, ownerOf, named, asker, answerer, copying>>
 
 (* Principal `q` lets a block it pins go: its tables name it no more. The *)
 (* block's pages are released when no owner and no other pin holds it.    *)
@@ -360,13 +361,15 @@ Unpin(q) ==
             ELSE UNCHANGED <<held, flights, unmovable>>
     /\ freed' = {}
     /\ UNCHANGED <<completed, writers, question, nextId, size, reached, lessee, opened, ownerOf, named,
-                   asker, answerer>>
+                   asker, answerer, copying>>
 
 (* A batch ends: every retired range whose readers' stamp it reaches      *)
 (* returns; with no question open and an open lessee, the lessee's        *)
-(* allocator is asked for its moves.                                       *)
+(* allocator is asked for its moves. It ends once the device ran the       *)
+(* copies of the moves carried with it (unless "UnawaitedCopy").           *)
 LAdvance ==
     /\ completed < writers
+    /\ "UnawaitedCopy" \in Hazards \/ \A c \in copying : c.at > completed + 1
     /\ completed' = completed + 1
     /\ LET due(r) == r.hold.kind = "retired" /\ r.hold.at <= completed + 1
        IN /\ held' = [a \in Arenas |-> {r \in held[a] : ~due(r)}]
@@ -377,10 +380,16 @@ LAdvance ==
             /\ asker' = lessee
             /\ answerer' = lessee
        ELSE UNCHANGED <<question, nextId, asker, answerer>>
-    /\ UNCHANGED <<writers, flights, size, reached, lessee, opened, ownerOf, named, unmovable, pinned>>
+    /\ UNCHANGED <<writers, flights, size, reached, lessee, opened, ownerOf, named, unmovable, pinned,
+                   copying>>
 
 LResize ==
     /\ Resize
+    /\ UNCHANGED leaseVars
+
+(* The device runs a move's copy (`Copied`).                                *)
+LCopied ==
+    /\ Copied
     /\ UNCHANGED leaseVars
 
 (* The pool reads a word again at the end of an input that gave pages up:  *)
@@ -398,12 +407,12 @@ Resume ==
                   THEN {[f EXCEPT !.by = lessee] : f \in flights}
                   ELSE flights
     /\ freed' = {}
-    /\ UNCHANGED <<held, completed, writers, question, nextId, size, reached>>
+    /\ UNCHANGED <<held, completed, writers, question, nextId, size, reached, copying>>
     /\ UNCHANGED leaseVars
 
 LNext ==
     \/ \E p \in Principals : Open(p) \/ Lease(p) \/ Close(p) \/ LStep(p) \/ Pin(p) \/ Unpin(p)
-    \/ LAnswer \/ LMigrated \/ LFinish \/ LRelease \/ LAdvance \/ LReturn \/ LResize \/ Resume
+    \/ LAnswer \/ LMigrated \/ LFinish \/ LRelease \/ LCopied \/ LAdvance \/ LReturn \/ LResize \/ Resume
 
 LSpec == LInit /\ [][LNext]_allVars
 

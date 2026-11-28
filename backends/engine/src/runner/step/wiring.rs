@@ -263,7 +263,9 @@ impl State {
 ///
 /// - [`PageWork::Tables`]: the arena applies the tables' changes: the per-page state of the pages
 ///   placed since is reset and the table rows that changed are written.
-/// - [`PageWork::Moves`]: the arena copies each moved page to its new place.
+/// - [`PageWork::Moves`]: the arena copies each moved page to its new place, and the wait on the
+///   event behind the copies is handed back: the moves' completion, which the worker's end of
+///   the carrying batch waits for.
 /// - [`PageWork::Copies`]: the arena issues the copies of the pages the batch takes; their
 ///   events are kept for [`PageWork::Ended`].
 /// - [`PageWork::BeforeReplay`]: the batch's state restores are resolved through the tables
@@ -282,7 +284,9 @@ pub(crate) fn page_work(cache: Arc<Mutex<KvCacheMemory>>, stream: Option<Stream>
 
         match work {
             PageWork::Tables(changes) => cache.apply(changes, stream.as_ref())?,
-            PageWork::Moves(moves) => cache.move_pages(moves, stream.as_ref())?,
+            PageWork::Moves(moves, completion) => {
+                *completion = cache.move_pages(moves, stream.as_ref())?.map(CopyWait::new);
+            }
             PageWork::Copies(copies, waits) => {
                 // The arena copies a page's bytes as its own layout holds them: a copy of another
                 // encoding is refused, and the worker reports it failed.

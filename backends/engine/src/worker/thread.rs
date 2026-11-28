@@ -21,9 +21,9 @@ use super::{
 use crate::batch::{Batch, BatchOutput};
 use crate::memory::tables::{BlockCopy, BlockTables};
 use crate::profiling;
-use crate::runner::Runner;
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::{Graph, Retargeted};
+use crate::runner::{CopyWait, Runner};
 
 /// The retarget plans of a generation's modules, each by the key of the module it replaces.
 type Retargets = Vec<(Key, crate::runner::graphs::RetargetPlan)>;
@@ -83,10 +83,31 @@ pub(super) struct Thread {
     /// Gates for earlier subset-dispatched local jobs (such as `encode_image` on a sibling TP
     /// rank) that this worker passed; drained before entering any subsequent collective batch.
     pending_passes: Vec<PassGate>,
-    /// By the number of the batch they launched with, the `Moved` of the moves the rank carried
-    /// out, which return with that batch's end, stamped with it: the move's copy ran on the
-    /// batch's stream ahead of it.
-    moved: BTreeMap<u64, Vec<Request>>,
+    /// By the number of the batch they launched with, the moves the rank carried out: their
+    /// `Moved`, stamped with that batch, and the waits on their copies' completion. They return
+    /// with the batch's end once the device ran the copies, and the batch ends no earlier.
+    moved: BTreeMap<u64, Carried>,
+}
+
+/// The moves carried out with one batch: their `Moved`, and the waits that end once the device
+/// ran their copies. The batch's stamp on a `Moved` lets the buffer pool give the move's source
+/// out again once the group's `completed` passes the batch, so the batch's end, and with it
+/// `completed`, waits for these: the batch itself may run no device work behind the copies (a
+/// batch with no rows), or end failed.
+#[derive(Default)]
+struct Carried {
+    moved: Vec<Request>,
+    copies: Vec<CopyWait>,
+}
+
+impl Carried {
+    /// Returns once the device ran every copy of these moves.
+    fn wait(&self) -> Result<()> {
+        for copy in &self.copies {
+            copy.wait()?;
+        }
+        Ok(())
+    }
 }
 
 impl Thread {
@@ -608,6 +629,11 @@ impl Thread {
             for &index in &sync_issuers {
                 self.runners[index].wait_copies()?;
             }
+            // The copies of the moves carried with the batch end on the device before the batch
+            // does: its end lets the buffer pool give their sources out again.
+            if let Some(carried) = self.moved.get(&sequence) {
+                carried.wait()?;
+            }
             Ok(output)
         });
         let mut output = match output {
@@ -617,7 +643,8 @@ impl Thread {
 
         // The batch ended, and the copies and moves with it.
         let mut finished = self.finish(copies, sequence)?;
-        finished.extend(self.moved.remove(&sequence).unwrap_or_default());
+        let carried = self.moved.remove(&sequence).unwrap_or_default();
+        finished.extend(carried.moved);
 
         // The runner states the step's device and host time; the wait in the queue is the
         // worker's to state.
@@ -710,24 +737,25 @@ impl Thread {
     /// The failure of a batch, numbered `sequence` when it is a numbered one, whose runner failed
     /// with `error` after `copies` started with it.
     ///
-    /// Once the device has passed everything the runners issued, their copies included
-    /// ([`Thread::settle`]), each copy is reported failed: its result is unknown, and the
-    /// scheduler learns it with the batch instead of at its bound. The failure then carries their `Finish { ok: false }`, stamped
-    /// with this batch ([`Error::Copies`]). While the device's progress is unknown it carries
-    /// none: the batch stays open, the group's `completed` stays below it, and whatever later
-    /// gives the copies up is covered by a stamp no lower than the batch's.
+    /// Once the device has passed everything the runners issued, their copies and the copies of
+    /// the moves carried with the batch included ([`Thread::settle`]), each copy is reported
+    /// failed: its result is unknown, and the scheduler learns it with the batch instead of at
+    /// its bound. The failure then carries their `Finish { ok: false }`, stamped with this batch,
+    /// and the moves' `Moved` ([`Error::Copies`]). While the device's progress is unknown it
+    /// carries none: the batch stays open, the group's `completed` stays below it, and whatever
+    /// later gives the copies up is covered by a stamp no lower than the batch's.
     fn failed(
         &mut self,
         error: Error,
         sequence: Option<u64>,
         copies: Vec<(RequestId, bool)>,
     ) -> Error {
-        let moved = sequence
-            .and_then(|sequence| self.moved.remove(&sequence))
-            .unwrap_or_default();
-        if copies.is_empty() && moved.is_empty() {
+        let carries = sequence.is_some_and(|sequence| self.moved.contains_key(&sequence));
+        if copies.is_empty() && !carries {
             return error;
         }
+        // The moves stay the batch's until the device passed their copies: a batch whose device
+        // work cannot be awaited keeps them, and `Thread::end`'s settling waits for them again.
         if let Err(unsettled) = self.settle() {
             tracing::error!(
                 device = ?self.device,
@@ -743,9 +771,12 @@ impl Thread {
         let given_up = copies.into_iter().map(|(copy, _)| (copy, false)).collect();
         match self.finish(given_up, sequence.unwrap_or(self.launched)) {
             Ok(mut finished) => {
-                // A move's copy ran on the batch's stream, which the device passed: its entries
-                // name the new place, and it is reported as carried out.
-                finished.extend(moved);
+                // The device ran each move's copy (`settle`): its entries name the new place, and
+                // it is reported as carried out.
+                let carried = sequence
+                    .and_then(|sequence| self.moved.remove(&sequence))
+                    .unwrap_or_default();
+                finished.extend(carried.moved);
                 Error::Copies {
                     error: Box::new(error),
                     finished,
@@ -785,8 +816,9 @@ impl Thread {
     /// both places copies each page on its stream, behind every batch launched before and ahead
     /// of this one, and the tables repoint every entry that names the page, which the table write
     /// before this batch states. Each move's `Moved` returns with the batch's end, stamped with
-    /// it. A move whose copy no runner issues, or whose places the rank holds one of alone, is
-    /// reported not carried out, and its entries keep the page they name.
+    /// it, and the batch ends only once the device ran the copies ([`Carried`]), whatever device
+    /// work the batch itself runs. A move whose copy no runner issues, or whose places the rank
+    /// holds one of alone, is reported not carried out, and its entries keep the page they name.
     fn carry_moves(&mut self, index: usize, (sequence, budget): (u64, u64)) {
         if !self.tables.has_moves() {
             return;
@@ -801,6 +833,7 @@ impl Thread {
             .filter(|moved| moved.copies)
             .map(|moved| (moved.page, moved.to))
             .collect();
+        let mut completion = None;
         let issued = match copied.first() {
             None => true,
             Some((page, to)) => {
@@ -815,15 +848,21 @@ impl Thread {
                         page.arena
                     ))),
                 };
-                if let Err(error) = &result {
-                    tracing::error!(
-                        device = ?self.device,
-                        %error,
-                        moves = copied.len(),
-                        "the moves of a batch were not issued and are reported not carried out"
-                    );
+                match result {
+                    Ok(copies) => {
+                        completion = copies;
+                        true
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            device = ?self.device,
+                            %error,
+                            moves = copied.len(),
+                            "the moves of a batch were not issued and are reported not carried out"
+                        );
+                        false
+                    }
                 }
-                result.is_ok()
             }
         };
 
@@ -835,7 +874,9 @@ impl Thread {
             add_stamp(&mut request, group, sequence);
             moved.push(request);
         }
-        self.moved.entry(sequence).or_default().extend(moved);
+        let carried = self.moved.entry(sequence).or_default();
+        carried.moved.extend(moved);
+        carried.copies.extend(completion);
     }
 
     /// Starts, for the batch runner `index` runs next, the oldest copies no batch has started
@@ -1594,12 +1635,16 @@ impl Thread {
     }
 
     /// Waits for the device to pass everything the runners issued: the last forward of every
-    /// runner's graphs and every copy a runner issued ([`Runner::wait_copies`]). What a job that
-    /// needs nothing in flight on the device starts with.
+    /// runner's graphs, every copy a runner issued ([`Runner::wait_copies`]) and the copy of
+    /// every move carried with a batch that has not ended. What a job that needs nothing in
+    /// flight on the device starts with.
     fn settle(&mut self) -> Result<()> {
         for runner in &mut self.runners {
             runner.graphs().wait()?;
             runner.wait_copies()?;
+        }
+        for carried in self.moved.values() {
+            carried.wait()?;
         }
         Ok(())
     }

@@ -764,13 +764,21 @@ impl KvCacheMemory {
     /// Copies each page of `moves` to its new place, `(from, to)` in the arena's region, with the
     /// per-page state of every page in an appended class's block, on `stream`, the batch's:
     /// behind every batch that read the page before, ahead of the table write that repoints it
-    /// and of every batch that reads it after. An arena of no device checks them and issues
-    /// nothing.
+    /// and of every batch that reads it after. Returns the event recorded on `stream` behind the
+    /// copies: the moves' own completion, which the device reaches once every copy read its
+    /// source and wrote its destination. Nothing else marks that point: a batch that carries the
+    /// moves may run no device work behind them, so a source may be given out again only once
+    /// this event completed. An arena of no device checks them, issues nothing and returns
+    /// `None`.
     ///
     /// # Errors
     ///
     /// A page past the arena's region, two places of other bytes, or the driver's refusal.
-    pub(crate) fn move_pages(&self, moves: &[(Page, Page)], stream: Option<&Stream>) -> Result<()> {
+    pub(crate) fn move_pages(
+        &self,
+        moves: &[(Page, Page)],
+        stream: Option<&Stream>,
+    ) -> Result<Option<Event>> {
         let region = self.arena.region_bytes();
         for (from, to) in moves {
             if from.bytes != to.bytes
@@ -784,7 +792,7 @@ impl KvCacheMemory {
             }
         }
         let Some(stream) = stream else {
-            return Ok(());
+            return Ok(None);
         };
 
         let mut batch = CopyBatch::new(SourceOrder::Stream);
@@ -830,9 +838,11 @@ impl KvCacheMemory {
         }
         // SAFETY: every range lies in storage this value owns, checked above; the stream orders
         // the copies after the batches that read the sources and before those that read the
-        // destinations.
+        // destinations; the event below marks their end, which a source's return waits for.
         unsafe { batch.submit(stream) }?;
-        Ok(())
+        let copied = Event::new(EventFlags::default());
+        copied.record(stream)?;
+        Ok(Some(copied))
     }
 
     /// Issues `restores`, a batch's state restores, each the pages of a checkpoint and the live
