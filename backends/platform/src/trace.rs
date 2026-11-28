@@ -64,17 +64,26 @@ impl fmt::Display for Range {
     }
 }
 
-/// A rank whose batches are numbered: its worker group and its place in it.
+/// A rank whose batches are numbered: the process's numbering of its batches (`instance`, one
+/// per worker group's sequences), its worker group and its place in it. Named
+/// `<instance>:<group>.<rank>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rank {
+    pub instance: u32,
     pub group: u32,
     pub rank: u32,
 }
 
 impl fmt::Display for Rank {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}.{}", self.group, self.rank)
+        write!(formatter, "{}:{}.{}", self.instance, self.group, self.rank)
     }
+}
+
+/// A fresh number of a numbering of batches, never reused in a process.
+pub fn instance() -> u32 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    u32::try_from(NEXT.fetch_add(1, Ordering::Relaxed)).unwrap_or(u32::MAX)
 }
 
 /// The state of a directly addressed range as the trace stated it, so a block a pool gives out
@@ -83,6 +92,7 @@ impl fmt::Display for Rank {
 enum Held {
     Owned,
     Retiring,
+    Unmapped,
 }
 
 struct Trace {
@@ -266,24 +276,38 @@ pub fn map(range: Range) {
     });
 }
 
-/// States that `range`'s owner gave it up; it stays mapped until [`unmap`].
+/// States that `range`'s owner gave it up; it stays mapped until [`unmap`]. A range given up
+/// or unmapped already is not stated again.
 pub fn release(range: Range) {
     let Range::Address(address) = range else {
         return;
     };
+    let Some(trace) = trace() else {
+        return;
+    };
+    let held = lock(trace).mapped.get(&address).copied();
+    if matches!(held, Some(Held::Retiring | Held::Unmapped)) {
+        return;
+    }
     append("release", |trace, line| {
         trace.mapped.insert(address, Held::Retiring);
         let _ = write!(line, " range={range}");
     });
 }
 
-/// States that `range` was unmapped.
+/// States that `range` was unmapped. A range unmapped already is not stated again.
 pub fn unmap(range: Range) {
     let Range::Address(address) = range else {
         return;
     };
+    let Some(trace) = trace() else {
+        return;
+    };
+    if lock(trace).mapped.get(&address) == Some(&Held::Unmapped) {
+        return;
+    }
     append("unmap", |trace, line| {
-        trace.mapped.remove(&address);
+        trace.mapped.insert(address, Held::Unmapped);
         let _ = write!(line, " range={range}");
     });
 }

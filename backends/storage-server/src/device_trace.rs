@@ -479,7 +479,7 @@ pub struct Joined {
 /// Checks each `completed` word in `words` (`(time, group, value)`, from a buffer pool's trace)
 /// against the reports of the engine traces beside it: a word the pool acted on at a time is at
 /// most the smallest, over the group's ranks, of the last batch each had reported by then. The
-/// ranks are named `<group>.<rank>` (`platform::trace::Rank`).
+/// ranks are named `<instance>:<group>.<rank>` (`platform::trace::Rank`).
 pub fn join(words: &[(u64, u8, u64)], reports: &BTreeMap<String, Vec<(u64, u64)>>) -> Joined {
     let mut joined = Joined {
         words: words.len(),
@@ -487,10 +487,11 @@ pub fn join(words: &[(u64, u8, u64)], reports: &BTreeMap<String, Vec<(u64, u64)>
         ahead: Vec::new(),
     };
     for &(at, group, value) in words {
-        let prefix = format!("{group}.");
+        // A rank is named `<instance>:<group>.<rank>`.
+        let named = format!(":{group}.");
         let ranks: Vec<_> = reports
             .iter()
-            .filter(|(rank, _)| rank.starts_with(&prefix))
+            .filter(|(rank, _)| rank.contains(&named))
             .collect();
         if ranks.is_empty() {
             joined.unmatched += 1;
@@ -599,8 +600,8 @@ return t=8 l=5
     #[test]
     fn a_word_above_what_a_rank_of_its_group_reported_fails_the_join() {
         let reports = BTreeMap::from([
-            ("3.0".to_owned(), vec![(10, 4)]),
-            ("3.1".to_owned(), vec![(10, 2), (30, 4)]),
+            ("1:3.0".to_owned(), vec![(10, 4)]),
+            ("1:3.1".to_owned(), vec![(10, 2), (30, 4)]),
         ]);
         let joined = join(&[(20, 3, 2), (25, 3, 3), (40, 3, 4), (40, 9, 1)], &reports);
         assert_eq!(joined.words, 4);

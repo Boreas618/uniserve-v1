@@ -864,6 +864,12 @@ impl Drop for VirtualPool {
             .as_ref()
             .map(|quota| (quota.kind, Arc::clone(&quota.budget)));
         let (address, reserved) = (self.address, self.reserved);
+        // The memory trace states every block the pool gave out unmapped when the pool drops.
+        for chunk in &self.chunks {
+            let block = crate::trace::Range::Address(address + chunk.offset);
+            crate::trace::release(block);
+            crate::trace::unmap(block);
+        }
         let mapped: Vec<(u64, usize, u64)> = self
             .chunks
             .iter()
