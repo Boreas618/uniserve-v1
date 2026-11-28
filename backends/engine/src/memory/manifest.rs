@@ -212,13 +212,7 @@ pub(crate) fn storage(key: &WeightKey, record: Key, offset: u64) -> Result<Stora
 ///
 /// When the manifest cannot be encoded.
 pub(crate) fn text(retained: &[(&WeightKey, Storage)]) -> Result<String> {
-    let mut fingerprints = BTreeMap::new();
-    for (key, _) in retained {
-        for region in &key.regions {
-            let id = tensor_id(key, region);
-            fingerprints.insert(id, hex(&key.fingerprint(&region.tensor)));
-        }
-    }
+    let fingerprints = fingerprints(retained.iter().map(|(key, _)| *key));
     let storages: Vec<RetainedStorage> = retained
         .iter()
         .map(|(_, storage)| RetainedStorage {
@@ -233,6 +227,23 @@ pub(crate) fn text(retained: &[(&WeightKey, Storage)]) -> Result<String> {
         "storages": storages,
     }))
     .map_err(|error| Error::Invariant(format!("encoding a weights manifest: {error}")))
+}
+
+/// Every field's tensor of the weights `keys` with its fingerprint, as a manifest states them
+/// and [`storage::manifest::weights::sources`] selects source fields by.
+pub(crate) fn fingerprints<'k>(
+    keys: impl IntoIterator<Item = &'k WeightKey>,
+) -> BTreeMap<String, String> {
+    let mut fingerprints = BTreeMap::new();
+    for key in keys {
+        for region in &key.regions {
+            fingerprints.insert(
+                tensor_id(key, region),
+                hex(&key.fingerprint(&region.tensor)),
+            );
+        }
+    }
+    fingerprints
 }
 
 /// The key a manifest of `text` is retained under: the digest of its text, so a rank whose
@@ -603,6 +614,95 @@ mod tests {
             .map(|keys| keys.iter().map(|key| image(&checkpoint, key)).collect())
             .collect();
         assert_eq!(apply(&request, &manifest, &images), expected);
+    }
+
+    /// Each rank of a new tensor-parallel degree computes its own manifest on its own GPU, as a
+    /// starting rank does ([`crate::memory::derive`]): every weight it holds is mapped where its
+    /// GPU retains it already and derived from copies of the GPUs holding it otherwise, its spans
+    /// write the weight's record on the rank's GPU, and the copies give the bytes a cold load
+    /// would.
+    #[test]
+    fn each_rank_of_another_degree_derives_every_weight_on_its_own_gpu() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkpoint = checkpoint(directory.path());
+        let ranks: Vec<(Gpu, Vec<WeightKey>)> = (0..2)
+            .map(|rank| (gpu(rank as usize), rank_keys(&checkpoint, 2, rank)))
+            .collect();
+        let held: Vec<WeightKey> = ranks.iter().flat_map(|(_, keys)| keys.clone()).collect();
+        for rank in 0..4 {
+            let keys = rank_keys(&checkpoint, 4, rank);
+            let own = gpu(rank as usize);
+            let request = Request {
+                source: sources(&ranks, &keys),
+                target: Epoch {
+                    ranks: vec![Rank {
+                        gpu: Some(own),
+                        storages: keys
+                            .iter()
+                            .map(|key| storage(key, record(key, own), 0).unwrap())
+                            .collect(),
+                    }],
+                },
+                gpus: vec![own],
+                links: links(4),
+            };
+            let manifest = Manifest::compute(&request).unwrap();
+            let (derivable, mapped) = crate::memory::derive::derivable(&manifest, keys.len());
+            // A weight the rank's GPU retains already (one both degrees hold whole) is mapped in
+            // place; every other is derived.
+            for (position, key) in keys.iter().enumerate() {
+                let here = ranks
+                    .iter()
+                    .any(|(gpu, held)| *gpu == own && held.contains(key));
+                assert_eq!(
+                    mapped.contains(&(position as u32)),
+                    here,
+                    "rank {rank}: {key}"
+                );
+                assert_eq!(derivable[position], !here, "rank {rank}: {key}");
+            }
+
+            let records: Vec<Key> = keys.iter().map(|key| record(key, own)).collect();
+            for span in manifest.bind(&request, &request.source).spans() {
+                match span.unwrap().destination {
+                    storage::protocol::Region::Tensor { key, at } => {
+                        assert!(records.contains(&key), "rank {rank} writes {key:?}");
+                        assert_eq!(at, Some(Location::Device { gpu: own }));
+                    }
+                    other => panic!("rank {rank} writes {other:?}"),
+                }
+            }
+
+            let images: Vec<Vec<Vec<u8>>> = request
+                .source
+                .ranks
+                .iter()
+                .map(|source| {
+                    source
+                        .storages
+                        .iter()
+                        .map(|storage| {
+                            let key = held
+                                .iter()
+                                .find(|key| layout(key).unwrap() == storage.layout)
+                                .unwrap();
+                            image(&checkpoint, key)
+                        })
+                        .collect()
+                })
+                .collect();
+            // The derived weights hold a cold load's bytes; a mapped one is the source's own.
+            let copied = apply(&request, &manifest, &images);
+            for (position, key) in keys.iter().enumerate() {
+                if derivable[position] {
+                    assert_eq!(
+                        copied[0][position],
+                        image(&checkpoint, key),
+                        "rank {rank}: {key}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
