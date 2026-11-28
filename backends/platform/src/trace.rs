@@ -316,19 +316,37 @@ pub fn unmap(range: Range) {
 /// work over the range keeps for as long as that work may run.
 pub struct Lease {
     id: u64,
+    /// The stream the holder's work runs on, for a lease given back only once the device passed
+    /// that work ([`Lease::behind`]).
+    behind: Option<crate::Stream>,
 }
 
 impl Lease {
     /// Takes a lease of `range` (none in an untraced process).
     pub fn grant(range: Range) -> Self {
         if !enabled() {
-            return Self { id: 0 };
+            return Self {
+                id: 0,
+                behind: None,
+            };
         }
         let id = fresh();
         append("grant", |_, line| {
             let _ = write!(line, " l={id} range={range}");
         });
-        Self { id }
+        Self { id, behind: None }
+    }
+
+    /// This lease given back, when dropped, only once the device passed everything issued on
+    /// `stream` by then: a point recorded there at the drop is observed on the reclaimer before
+    /// the return is stated, as a captured graph's recording returns the leases of the memory it
+    /// addresses only after its last replay.
+    pub fn behind(self, stream: crate::Stream) -> Self {
+        let mut lease = self;
+        if lease.id != 0 {
+            lease.behind = Some(stream);
+        }
+        lease
     }
 
     /// The lease's number, which a use holding it states (0 in an untraced process).
@@ -343,8 +361,24 @@ impl Drop for Lease {
             return;
         }
         let id = self.id;
-        append("return", |_, line| {
-            let _ = write!(line, " l={id}");
+        let give_back = move || {
+            append("return", |_, line| {
+                let _ = write!(line, " l={id}");
+            });
+        };
+        let Some(stream) = self.behind.take() else {
+            return give_back();
+        };
+        let point = crate::Event::new(crate::EventFlags::default());
+        if point.record(&stream).is_err() {
+            // A stream that takes no record never passes the holder's work: the lease stays out.
+            return;
+        }
+        crate::reclaim::defer(move || {
+            // A point the device never passes keeps the lease out, as its memory would be kept.
+            point.synchronize()?;
+            give_back();
+            Ok(())
         });
     }
 }
