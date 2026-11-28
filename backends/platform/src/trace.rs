@@ -22,6 +22,7 @@
 //! | `grant` | `l`, `range` | lease `l` of `range`'s mapping was taken |
 //! | `return` | `l` | lease `l` was given back |
 //! | `map`, `release`, `unmap` | `range` | `range` was mapped; its owner gave it up; it was unmapped |
+//! | `place` | `range` | page `range` was given to a new holder, whose bytes it is not until written |
 //!
 //! A range is `page:<arena>:<offset>` for a page of the buffer pool's memory (reached through
 //! device tables, protected by stamps) or `addr:<address>` for a directly addressed range
@@ -272,6 +273,14 @@ pub fn map(range: Range) {
     }
     append("map", |trace, line| {
         trace.mapped.insert(address, Held::Owned);
+        let _ = write!(line, " range={range}");
+    });
+}
+
+/// States that page `range` was given to a new holder: its bytes are the previous holder's
+/// until the new one writes them.
+pub fn place(range: Range) {
+    append("place", |_, line| {
         let _ = write!(line, " range={range}");
     });
 }

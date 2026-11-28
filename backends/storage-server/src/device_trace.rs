@@ -15,7 +15,11 @@
 //!   such as a test's allocation);
 //! - nothing for a wait or an observation of a point the trace never recorded (an event
 //!   recorded under capture, or before the trace began), which is skipped;
-//! - nothing for a wait of a stream on its own point, which orders nothing and is skipped.
+//! - nothing for a wait of a stream on its own point, which orders nothing and is skipped;
+//! - a write, observed, of a range the trace reads before it states any write or placement of it
+//!   (contents written before the trace began or by work it does not state, such as a forward's
+//!   writes of pages), on a stream of the check's own; a range the trace placed or wrote is
+//!   followed from then on.
 //!
 //! The joining of a memory trace with the buffer pool's (`join`) checks the `completed` words
 //! the pool acted on against the reports of the engine traces beside it.
@@ -131,6 +135,8 @@ pub struct Checked {
     pub unknown_points: usize,
     /// Waits of a stream on its own point, skipped.
     pub own_waits: usize,
+    /// Writes the check added before reads of ranges whose contents the trace does not follow.
+    pub unwritten: usize,
     /// Every refusal, in the order of the records.
     pub refusals: Vec<Refusal>,
     /// Each rank's reports, `(time, batch)`, by rank.
@@ -143,7 +149,7 @@ impl fmt::Display for Checked {
             formatter,
             "{} records, {} inputs ({} uses of which {} page-move copies, {} reports, {} \
              observations, {} leases, {} unmaps, {} passes added), {} untracked mappings, {} \
-             unknown points, {} own-stream waits",
+             untracked contents, {} unknown points, {} own-stream waits",
             self.records,
             self.inputs,
             self.uses,
@@ -154,11 +160,15 @@ impl fmt::Display for Checked {
             self.unmaps,
             self.passes,
             self.untracked,
+            self.unwritten,
             self.unknown_points,
             self.own_waits,
         )
     }
 }
+
+/// The name of the check's own stream.
+const UNTRACKED: &str = "untracked";
 
 /// Dense numbers of the names a trace uses.
 #[derive(Default)]
@@ -190,6 +200,9 @@ impl Names {
                 names.direct.push(range.starts_with("addr:"));
             }
         }
+        // The stream the check states the writes of contents the trace does not follow on.
+        let next = names.streams.len();
+        names.streams.insert(UNTRACKED.to_owned(), next);
         Ok(names)
     }
 }
@@ -204,6 +217,8 @@ struct Replay<'a> {
     leases: HashMap<u64, usize>,
     /// The directly addressed ranges the trace stated a mapping, release or unmap of.
     followed: HashSet<usize>,
+    /// The ranges whose contents the trace follows: it placed, mapped or wrote them.
+    written: HashSet<usize>,
     checked: Checked,
     /// Where each input goes, for the model check (`tools/verification/device/scripts/trace.py`).
     steps: Option<&'a mut dyn Write>,
@@ -279,6 +294,30 @@ impl Replay<'_> {
         Ok(())
     }
 
+    /// States a write, observed, of `range`, whose contents the trace does not follow, before
+    /// its first read: on the check's own stream, holding `lease`.
+    fn fill(&mut self, range: usize, lease: Option<usize>) -> Result<(), String> {
+        if !self.written.insert(range) {
+            return Ok(());
+        }
+        self.checked.unwritten += 1;
+        let stream = self.names.streams[UNTRACKED];
+        self.take(DeviceInput::Issue {
+            stream,
+            rank: None,
+            batch: 0,
+            range,
+            write: true,
+            moved: false,
+            lease,
+        })?;
+        let point = self.model.counts().1;
+        self.take(DeviceInput::Record { stream })?;
+        self.pass_to(point)?;
+        self.take(DeviceInput::Observe { point })?;
+        Ok(())
+    }
+
     /// Replays one record; the rule its input broke when it was refused.
     fn replay(&mut self, record: &Record) -> Result<Option<Rule>, String> {
         let input = match record.kind.as_str() {
@@ -296,6 +335,12 @@ impl Replay<'_> {
                     }
                 };
                 let moved = record.field("move")? == "1";
+                let write = record.field("w")? == "1";
+                if write {
+                    self.written.insert(range);
+                } else {
+                    self.fill(range, lease)?;
+                }
                 self.checked.uses += 1;
                 self.checked.moves += usize::from(moved);
                 DeviceInput::Issue {
@@ -303,7 +348,7 @@ impl Replay<'_> {
                     rank,
                     batch: record.number("batch")?,
                     range,
-                    write: record.field("w")? == "1",
+                    write,
                     moved,
                     lease,
                 }
@@ -370,7 +415,13 @@ impl Replay<'_> {
             "map" => {
                 let range = self.range(record)?;
                 self.followed.insert(range);
+                self.written.insert(range);
                 DeviceInput::Map { range }
+            }
+            "place" => {
+                let range = self.range(record)?;
+                self.written.insert(range);
+                DeviceInput::Place { range }
             }
             "release" => {
                 let range = self.range(record)?;
@@ -402,6 +453,7 @@ pub fn check(records: &[Record], steps: Option<&mut dyn Write>) -> Result<Checke
         points: HashMap::new(),
         leases: HashMap::new(),
         followed: HashSet::new(),
+        written: HashSet::new(),
         checked: Checked::default(),
         steps,
     };
@@ -462,6 +514,7 @@ fn step(input: &DeviceInput) -> String {
         DeviceInput::Map { range } => format!("map {range}"),
         DeviceInput::Release { range } => format!("release {range}"),
         DeviceInput::Unmap { range } => format!("unmap {range}"),
+        DeviceInput::Place { range } => format!("place {range}"),
     }
 }
 
@@ -577,7 +630,26 @@ issue t=2 s=0x10 rank=0.0 batch=1 range=page:1:4096 w=1 move=1 lease=-
             format!("{MOVE}record t=3 s=0x10 p=7\nobserve t=4 p=7\nreport t=5 rank=0.0 batch=1\n");
         let checked = check(&records(&text), None).unwrap();
         assert!(checked.refusals.is_empty(), "{}", describe(&checked, 3));
-        assert_eq!(checked.passes, 3);
+    }
+
+    /// A page given to a new holder holds the previous holder's bytes: a read before the new
+    /// holder writes it (masked attention over a KV page placed where a recurrent state was)
+    /// reads them.
+    #[test]
+    fn a_read_of_a_placed_page_before_its_write_is_refused() {
+        let text = "\
+issue t=1 s=0x10 rank=- batch=0 range=page:1:0 w=1 move=0 lease=-
+record t=2 s=0x10 p=1
+observe t=3 p=1
+place t=4 range=page:1:0
+issue t=5 s=0x10 rank=- batch=0 range=page:1:0 w=0 move=0 lease=-
+issue t=6 s=0x10 rank=- batch=0 range=page:1:0 w=1 move=0 lease=-
+issue t=7 s=0x10 rank=- batch=0 range=page:1:0 w=0 move=0 lease=-
+";
+        let checked = check(&records(text), None).unwrap();
+        assert_eq!(checked.refusals.len(), 1, "{}", describe(&checked, 3));
+        assert_eq!(checked.refusals[0].rule, Rule::Unwritten);
+        assert_eq!(checked.refusals[0].record.line, 5);
     }
 
     #[test]

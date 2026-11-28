@@ -69,7 +69,7 @@ def parse(path, limit):
             step.update(p=int(args[0]) + 1)
         elif kind == "report":
             step.update(r=int(args[0]), b=int(args[1]))
-        elif kind in ("grant", "map", "release", "unmap"):
+        elif kind in ("grant", "map", "release", "unmap", "place"):
             step.update(x=int(args[0]))
         elif kind == "return":
             step.update(l=int(args[0]) + 1)
@@ -91,7 +91,7 @@ def write_module(work, name, streams, ranks, direct, steps):
     issues = sum(step["a"] == "issue" for step in steps)
     records = sum(step["a"] == "record" for step in steps)
     grants = sum(step["a"] == "grant" for step in steps)
-    maps = sum(step["a"] == "map" for step in steps)
+    maps = sum(step["a"] in ("map", "place") for step in steps)
     items = {}
     for step in steps:
         if step["a"] in ("issue", "record", "wait") and not step["refused"]:

@@ -31,6 +31,11 @@ NoReuseByStamp ==
 \* A lease returned after its holder's uses ended.
 NoReturn == \A l \in LeaseIds : leases[l].live
 
+\* A page placed again and read after a write of its new holder passed.
+NoPlacedRead ==
+    ~\E u \in UseIds :
+        /\ ~uses[u].write /\ uses[u].range \notin Direct /\ uses[u].epoch > 0 /\ UsePassed(u)
+
 \* A stream lost with work it never passed.
 NoLostWork == \A s \in lost : passed[s] = Len(items[s])
 

@@ -34,7 +34,11 @@
 (* - address: a range is mapped again (a new mapping at the same address)  *)
 (*   only once it was unmapped, so only after every lease of the previous  *)
 (*   mapping returned;                                                     *)
-(* - truth: nothing but an observed point raises `observed`.               *)
+(* - truth: nothing but an observed point raises `observed`;              *)
+(* - contents: a use reads a range only once a write of it was issued     *)
+(*   since the range was last mapped or placed (given to a new holder): a *)
+(*   read names that write as its source, which the order rule and the    *)
+(*   stream's order put before it.                                         *)
 (*                                                                         *)
 (* Index-addressed ranges (KV and state pages, reached through device      *)
 (* tables) carry no lease: the buffer pool's stamps protect them, which    *)
@@ -73,16 +77,18 @@ VARIABLES
     reported,   \* reported[r]: the last batch rank r reported ended
     leases,     \* every lease granted, by number
     mapping,    \* mapping[x]: "free", "owned" or "retiring" (owner gave it up, leases out)
-    epoch       \* epoch[x]: the number of the range's current or last mapping
+    epoch,      \* epoch[x]: the number of the range's current or last mapping or placement
+    written     \* written[x]: the last write of x since its mapping or placement (0 for none)
 
-vars == <<items, passed, lost, uses, points, horizon, observed, reported, leases, mapping, epoch>>
+vars == <<items, passed, lost, uses, points, horizon, observed, reported, leases, mapping, epoch,
+          written>>
 
 Pages == Ranges \ Direct
 Max(a, b) == IF a >= b THEN a ELSE b
 
 Item == [kind : {"use", "record", "wait"}, id : Nat]
 Use == [stream : Streams, rank : Ranks \cup {NoRank}, batch : Nat, range : Ranges,
-        write : BOOLEAN, moved : BOOLEAN, lease : Nat, epoch : Nat, pos : Nat]
+        write : BOOLEAN, moved : BOOLEAN, lease : Nat, epoch : Nat, pos : Nat, source : Nat]
 Point == [stream : Streams, pos : Nat, cover : [Streams -> Nat]]
 Lease == [range : Direct, epoch : Nat, live : BOOLEAN]
 
@@ -121,6 +127,7 @@ Init ==
     /\ leases = <<>>
     /\ mapping = [x \in Ranges |-> IF x \in Direct THEN "free" ELSE "owned"]
     /\ epoch = [x \in Ranges |-> 0]
+    /\ written = [x \in Ranges |-> 0]
 
 (***************************************************************************)
 (* Issue: the backend enqueues a use of range x on stream s, for batch b   *)
@@ -137,13 +144,17 @@ Issue(s, r, b, x, w, m, l) ==
                /\ leases[l].live
                /\ leases[l].range = x
           ELSE l = 0
+    \* The contents rule, which the hazard ReadUnwritten leaves out.
+    /\ w \/ written[x] # 0 \/ "ReadUnwritten" \in Hazards
     \* The order rule, which the hazard UnorderedReuse leaves out.
     /\ "UnorderedReuse" \in Hazards
        \/ \A a \in UseIds :
              (uses[a].stream # s /\ uses[a].range = x /\ (uses[a].write \/ w)) => Known(s, a)
     /\ uses' = Append(uses, [stream |-> s, rank |-> r, batch |-> b, range |-> x, write |-> w,
-                             moved |-> m, lease |-> l, epoch |-> epoch[x], pos |-> Len(items[s])])
+                             moved |-> m, lease |-> l, epoch |-> epoch[x], pos |-> Len(items[s]),
+                             source |-> IF w THEN 0 ELSE written[x]])
     /\ items' = [items EXCEPT ![s] = Append(@, [kind |-> "use", id |-> Len(uses) + 1])]
+    /\ written' = IF w THEN [written EXCEPT ![x] = Len(uses) + 1] ELSE written
     /\ UNCHANGED <<passed, lost, points, horizon, observed, reported, leases, mapping, epoch>>
 
 (* Record: a fresh point on stream s, after everything issued on it. *)
@@ -154,7 +165,7 @@ Record(s) ==
                                  cover |-> [t \in Streams |->
                                               IF t = s THEN Len(items[s]) ELSE horizon[s][t]]])
     /\ items' = [items EXCEPT ![s] = Append(@, [kind |-> "record", id |-> Len(points) + 1])]
-    /\ UNCHANGED <<passed, lost, uses, horizon, observed, reported, leases, mapping, epoch>>
+    /\ UNCHANGED <<passed, lost, uses, horizon, observed, reported, leases, mapping, epoch, written>>
 
 (* Wait: stream s waits point p of another stream. *)
 Wait(s, p) ==
@@ -163,7 +174,7 @@ Wait(s, p) ==
     /\ Len(items[s]) < MaxItems
     /\ horizon' = [horizon EXCEPT ![s] = [t \in Streams |-> Max(@[t], points[p].cover[t])]]
     /\ items' = [items EXCEPT ![s] = Append(@, [kind |-> "wait", id |-> p])]
-    /\ UNCHANGED <<passed, lost, uses, points, observed, reported, leases, mapping, epoch>>
+    /\ UNCHANGED <<passed, lost, uses, points, observed, reported, leases, mapping, epoch, written>>
 
 (* Pass: the device passes the next item of stream s. *)
 Pass(s) ==
@@ -172,20 +183,20 @@ Pass(s) ==
     /\ LET item == items[s][passed[s] + 1]
        IN item.kind = "wait" => PointPassed(item.id)
     /\ passed' = [passed EXCEPT ![s] = @ + 1]
-    /\ UNCHANGED <<items, lost, uses, points, horizon, observed, reported, leases, mapping, epoch>>
+    /\ UNCHANGED <<items, lost, uses, points, horizon, observed, reported, leases, mapping, epoch, written>>
 
 (* Lose: the device of stream s met a sticky error; s passes nothing more. *)
 Lose(s) ==
     /\ s \notin lost
     /\ lost' = lost \cup {s}
-    /\ UNCHANGED <<items, passed, uses, points, horizon, observed, reported, leases, mapping, epoch>>
+    /\ UNCHANGED <<items, passed, uses, points, horizon, observed, reported, leases, mapping, epoch, written>>
 
 (* Observe: the host sees the device passed point p (a query or a synchronize). *)
 Observe(p) ==
     /\ p \in PointIds
     /\ PointPassed(p)
     /\ observed' = [t \in Streams |-> Max(observed[t], points[p].cover[t])]
-    /\ UNCHANGED <<items, passed, lost, uses, points, horizon, reported, leases, mapping, epoch>>
+    /\ UNCHANGED <<items, passed, lost, uses, points, horizon, reported, leases, mapping, epoch, written>>
 
 (***************************************************************************)
 (* Report: rank r states every batch up to n ended. The completion rule:   *)
@@ -203,7 +214,7 @@ Report(r, n) ==
                    \/ "UnawaitedMove" \in Hazards /\ uses[u].moved
                    \/ "FailedNotLost" \in Hazards /\ uses[u].stream \in lost
     /\ reported' = [reported EXCEPT ![r] = n]
-    /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, leases, mapping, epoch>>
+    /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, leases, mapping, epoch, written>>
 
 (* Grant: the owner of direct range x lends a lease of its current mapping. *)
 Grant(x) ==
@@ -211,7 +222,7 @@ Grant(x) ==
     /\ mapping[x] = "owned"
     /\ Len(leases) < MaxLeases
     /\ leases' = Append(leases, [range |-> x, epoch |-> epoch[x], live |-> TRUE])
-    /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, mapping, epoch>>
+    /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, mapping, epoch, written>>
 
 (* Return: lease l comes back once every use that held it ended. EarlyReturn takes a drop for that. *)
 Return(l) ==
@@ -219,7 +230,7 @@ Return(l) ==
     /\ leases[l].live
     /\ "EarlyReturn" \in Hazards \/ \A u \in UseIds : uses[u].lease = l => Ended(u)
     /\ leases' = [leases EXCEPT ![l].live = FALSE]
-    /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, mapping, epoch>>
+    /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, mapping, epoch, written>>
 
 (* Map: the owner maps direct range x again. ReissueLive gives out a retiring range's address. *)
 Map(x) ==
@@ -228,14 +239,28 @@ Map(x) ==
     /\ epoch[x] < MaxEpoch
     /\ mapping' = [mapping EXCEPT ![x] = "owned"]
     /\ epoch' = [epoch EXCEPT ![x] = @ + 1]
+    /\ written' = [written EXCEPT ![x] = 0]
     /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, leases>>
+
+(***************************************************************************)
+(* Place: page x is given to a new holder (the buffer pool places a block *)
+(* there, a table maps it): its bytes are the previous holder's until     *)
+(* written. StaleContents keeps the previous holder's write as if it      *)
+(* initialised the page for the new one.                                   *)
+(***************************************************************************)
+Place(x) ==
+    /\ x \in Pages
+    /\ epoch[x] < MaxEpoch
+    /\ epoch' = [epoch EXCEPT ![x] = @ + 1]
+    /\ written' = IF "StaleContents" \in Hazards THEN written ELSE [written EXCEPT ![x] = 0]
+    /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, leases, mapping>>
 
 (* Release: the owner gives direct range x up; it is unmapped once unleased. *)
 Release(x) ==
     /\ x \in Direct
     /\ mapping[x] = "owned"
     /\ mapping' = [mapping EXCEPT ![x] = "retiring"]
-    /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, leases, epoch>>
+    /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, leases, epoch, written>>
 
 (* Unmap: a retiring range with no live lease is unmapped. ReleaseOnMessage unmaps regardless. *)
 Unmap(x) ==
@@ -243,7 +268,7 @@ Unmap(x) ==
     /\ mapping[x] = "retiring"
     /\ "ReleaseOnMessage" \in Hazards \/ \A l \in LeaseIds : leases[l].range = x => ~leases[l].live
     /\ mapping' = [mapping EXCEPT ![x] = "free"]
-    /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, leases, epoch>>
+    /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, leases, epoch, written>>
 
 Next ==
     \/ \E s \in Streams, r \in Ranks \cup {NoRank}, b \in 0..MaxBatch, x \in Ranges,
@@ -253,7 +278,7 @@ Next ==
     \/ \E s \in Streams, p \in PointIds : Wait(s, p)
     \/ \E p \in PointIds : Observe(p)
     \/ \E r \in Ranks, n \in 1..MaxBatch : Report(r, n)
-    \/ \E x \in Ranges : Grant(x) \/ Map(x) \/ Release(x) \/ Unmap(x)
+    \/ \E x \in Ranges : Grant(x) \/ Map(x) \/ Release(x) \/ Unmap(x) \/ Place(x)
     \/ \E l \in LeaseIds : Return(l)
 
 Spec == Init /\ [][Next]_vars
