@@ -737,24 +737,26 @@ const WITH_VISION: TextSplit = TextSplit {
     ..TextSplit::WHOLE
 };
 
-/// The Qwen3.6 package's vision tower encodes a 28 x 42 patch grid of 294 rows into its content
-/// fields (`features`, `coordinates`): the same kernels on every run.
+/// The Qwen3.6 package's vision tower encodes a 448 x 672 image, a 28 x 42 patch grid of 294
+/// rows, into its content fields (`features`, `coordinates`): the same kernels on every run.
+///
+/// The package is lent what serving lends it: the frame the base decodes from the client's
+/// bytes, a host `[height, width, 3]` tensor of 8-bit RGB.
 #[test]
 #[ignore = "reads the Hugging Face release Qwen/Qwen3.6-35B-A3B and builds a package for wasm32"]
 fn the_qwen36_package_encodes_an_image() {
     let package = model(QWEN3_6_35B_A3B, Some("qwen36"), &WITH_VISION);
     assert!(package.content_context().is_some());
 
-    let (t, h, w) = (1usize, 28usize, 42usize);
-    let rows = (h / 2) * (w / 2);
-    let tubelet = 3 * 2 * 16 * 16;
-    let elem = package.dtype().size_in_bytes().expect("activation width");
-    let mut payload_bytes = vec![0u8; 12 + t * h * w * tubelet * elem];
-    payload_bytes[0..4].copy_from_slice(&(t as u32).to_le_bytes());
-    payload_bytes[4..8].copy_from_slice(&(h as u32).to_le_bytes());
-    payload_bytes[8..12].copy_from_slice(&(w as u32).to_le_bytes());
-    let payload = Tensor::from_slice(&payload_bytes, payload_bytes.len(), &tensor::Device::Cpu)
-        .expect("host payload");
+    // Sides that are multiples of the checkpoint's 32-pixel merged patch (16-pixel patches
+    // merged 2 x 2) and hold a pixel count inside its processor's bounds, so the processor keeps
+    // the image's size: a grid of 448 / 16 = 28 by 672 / 16 = 42 patches, one row per 2 x 2
+    // merged block.
+    let (height, width) = (448_usize, 672_usize);
+    let rows = (height / 32) * (width / 32);
+    let rgb = vec![0_u8; height * width * 3];
+    let payload =
+        Tensor::from_slice(&rgb, (height, width, 3), &tensor::Device::Cpu).expect("host frame");
 
     profiled("an image of 28x42 patches", || {
         let (encoded, recording) = record(&[], || {
