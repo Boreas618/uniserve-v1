@@ -169,8 +169,10 @@ Every request has a timeline of its own: the stages it passes through in the dae
 | | `output` | batch | The application of the batch's outputs: its rows' tokens, commits and events, and the requests they submit; the loop reads no completion of the buffer pool meanwhile |
 | | `read` | submission | One completion of the buffer pool read: the record decoded, the request it answers found, and what it maps passed to the executor |
 | | `respond` | submission | One completion applied: the machine's input and every output it performs, and the requests those submit |
+| | `queued` | batch | The batch in its group's queue: from its formation until it was submitted to the executor, once fewer of the group's batches than its queue depth were in flight and no row waited for a pin's or a clone's answer |
 | | `answer` | question | The answer to one of the buffer pool's questions to the scheduler's allocator: from reading the question until the answer was submitted, the schedule served before the allocator's call within it, with the `bytes` of the pages it asks for |
-| worker | `copy_in` | batch | The batch's columns, slots and inputs, up to the replay |
+| worker | `wait` | batch | The batch in its worker's queue: from its submission until the worker took it, behind the jobs submitted before it |
+| | `copy_in` | batch | The batch's columns, slots and inputs, up to the replay |
 | | `launch` | batch | The replay of its graph |
 | | `copy_out` | batch | From the issue of its outputs' copy until the host holds them |
 | | `postprocess` | batch | The calls' outputs assembled on the host: sampled tokens, stop conditions, logprobs |

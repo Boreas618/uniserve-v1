@@ -214,6 +214,9 @@ pub struct Scheduler {
     /// The same instant in nanoseconds of `service::span::now`: the start of the `place` stage of
     /// each batch the answer launches.
     answer_asked_ns: u64,
+    /// When each batch in a group's queue was formed (nanoseconds of `service::span::now`), until
+    /// it is submitted: its `queued` stage.
+    queued_at: HashMap<u64, u64>,
     /// The time the scheduler's bounds are read on ([`Clock`]).
     clock: Clock,
     /// The `Migratable` terminal of each request that left while commits of its owner were on
@@ -663,6 +666,7 @@ impl Scheduler {
             grow_asked: HashMap::new(),
             answer_asked: None,
             answer_asked_ns: 0,
+            queued_at: HashMap::new(),
             clock: Clock::default(),
             migrations: HashMap::new(),
             deferred_places: Vec::new(),

@@ -219,6 +219,13 @@ impl Thread {
             let counted = job.runs_forwards();
             let launched = if counted { self.launches() } else { 0 };
             let started = Instant::now();
+            // A batch's first turn ends its wait in the queue (`wait` stage).
+            if let Job::Execute { batch, .. } = &job {
+                let waited = started.saturating_duration_since(submitted);
+                let now = service::span::now();
+                let since = now.saturating_sub(u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX));
+                service::span::interval(service::span::Stage::Wait, batch.id.0, since, now);
+            }
 
             // A timeline shows each turn's host work beside the kernels it issues, under the
             // batch it belongs to (`docs/profiling.md`); the range closes with the turn.
