@@ -209,6 +209,12 @@ stages! {
     /// executor, once fewer of the group's batches than its queue depth were in flight and no
     /// row of it waited for a pin's or a clone's answer.
     Queued = 42, "queued", Scheduler, Batch;
+    /// The serving machine's taking of a launched step's end: its rows' outcomes, as the
+    /// application of the last of its batches' outputs gives them.
+    Finish = 43, "finish", Scheduler, Batch;
+    /// The performing of every output the machine gave for that step's end: its commits,
+    /// publishes, releases, events and the requests they submit.
+    Perform = 44, "perform", Scheduler, Batch;
     /// The worker copied the batch's inputs from the host to the device.
     CopyIn = 64, "copy_in", Worker, Batch;
     /// The worker launched the batch's graph or its eager forward.

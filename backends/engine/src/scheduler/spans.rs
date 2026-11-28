@@ -65,6 +65,14 @@ pub(super) fn completion(number: u64, read: u64, applied: u64) {
     span::interval(Stage::Respond, number, applied, span::now());
 }
 
+/// The step whose last batch is `batch` ended: the machine took its end from `taking` until
+/// `performing`, and its outputs were performed from then until now (nanoseconds of
+/// [`span::now`]).
+pub(super) fn finished(batch: u64, taking: u64, performing: u64) {
+    span::interval(Stage::Finish, batch, taking, performing);
+    span::interval(Stage::Perform, batch, performing, span::now());
+}
+
 /// Batch `batch`, formed at `formed` (nanoseconds of [`span::now`]), was submitted to the
 /// executor now: its wait in its group's queue.
 pub(super) fn submitted(batch: u64, formed: u64) {

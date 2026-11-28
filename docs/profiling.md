@@ -170,6 +170,8 @@ Every request has a timeline of its own: the stages it passes through in the dae
 | | `read` | submission | One completion of the buffer pool read: the record decoded, the request it answers found, and what it maps passed to the executor |
 | | `respond` | submission | One completion applied: the machine's input and every output it performs, and the requests those submit |
 | | `queued` | batch | The batch in its group's queue: from its formation until it was submitted to the executor, once fewer of the group's batches than its queue depth were in flight and no row waited for a pin's or a clone's answer |
+| | `finish` | batch | The serving machine taking a launched step's end, at the application of its last batch's outputs: its rows' outcomes |
+| | `perform` | batch | The performing of every output the machine gave for that step's end: commits, publishes, releases, events and the requests they submit |
 | | `answer` | question | The answer to one of the buffer pool's questions to the scheduler's allocator: from reading the question until the answer was submitted, the schedule served before the allocator's call within it, with the `bytes` of the pages it asks for |
 | worker | `wait` | batch | The batch in its worker's queue: from its submission until the worker took it, behind the jobs submitted before it |
 | | `copy_in` | batch | The batch's columns, slots and inputs, up to the replay |
