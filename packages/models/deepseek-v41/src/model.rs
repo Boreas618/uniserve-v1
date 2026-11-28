@@ -586,6 +586,7 @@ impl Model for DeepseekV41 {
                 draws,
                 target: &Tensor::unbound(),
                 draft: &Tensor::unbound(),
+                draft_rows: &Tensor::unbound(),
                 commit: &mut commit,
                 committed: &mut committed,
             })?;

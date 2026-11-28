@@ -141,6 +141,15 @@ pub struct TokenBatch {
     /// the device, a prompt's last token). Produced by `prepare_inputs` and lent to
     /// `Model::forward` as `Batch::following`.
     pub following: Option<Tensor>,
+    /// `[entries, vocabulary]` F32: the distributions the batch's proposed tokens were drawn
+    /// from, as the request slots keep them between the step that proposed the tokens and the
+    /// one that verifies them; the whole table, whatever rows the batch holds. Lent to
+    /// `Model::forward` as `Batch::draft`; `None` where the deployment's verification reads no
+    /// draft distribution.
+    pub draft: Option<Tensor>,
+    /// `[tokens]` I32: each token's row of `draft`, −1 for a token drawn from none. Produced by
+    /// `prepare_inputs` and lent to `Model::forward` as `Batch::draft_rows`.
+    pub draft_rows: Option<Tensor>,
 }
 
 /// Staged content-keyed context fields lent to a step (`TokenBatch::content`): each declared
@@ -301,6 +310,31 @@ impl TokenBatch {
             ));
         }
 
+        if let Some(rows) = &self.draft_rows
+            && (rows.elem_count() != tokens || rows.dtype() != DType::I32)
+        {
+            return Err(Error::shape(
+                OWNER,
+                format!(
+                    "draft_rows is {} {} elements, {tokens} i32 expected",
+                    rows.elem_count(),
+                    ops::abi::name(rows.dtype())
+                ),
+            ));
+        }
+        if let Some(draft) = &self.draft
+            && (draft.dims().len() != 2 || draft.dtype() != DType::F32)
+        {
+            return Err(Error::shape(
+                OWNER,
+                format!(
+                    "draft is {} {:?}, f32 [entries, vocabulary] expected",
+                    ops::abi::name(draft.dtype()),
+                    draft.dims()
+                ),
+            ));
+        }
+
         if let Some(live) = &self.live_tokens
             && (live.elem_count() != 1 || live.dtype() != DType::U32)
         {
@@ -455,6 +489,9 @@ impl TokenBatch {
             token_pages: pages(&self.token_pages, (start, tokens))?,
             parents: by_token(&self.parents)?,
             following: by_token(&self.following)?,
+            // The table the rows' tokens name rows of is the batch's whole.
+            draft: self.draft.clone(),
+            draft_rows: by_token(&self.draft_rows)?,
             // `[2, tokens]`: each draw's row, its part's tokens laid out whole.
             draws: self
                 .draws
@@ -754,6 +791,8 @@ mod tests {
             parents: None,
             draws: None,
             following: None,
+            draft: None,
+            draft_rows: None,
         }
     }
 

@@ -41,9 +41,15 @@ step:
   device, and the prompt's last token); and the position its draws are taken
   at (``drawn``), which ``commit`` continues the slot's sampling position
   from;
+- every token states its row of the slots' draft distributions
+  (``draft_rows``, ``[slots + 1, width - 1, vocabulary]`` read as rows): the
+  distribution a proposed token ``t`` of a row on the device was drawn from,
+  ``slot · (width - 1) + t - 1``, which ``commit`` installed with the
+  proposal; ``-1`` for a token drawn from none (a row's first, a staged
+  token, a column that holds no proposal);
 - a row's tokens past its count, up to its extent in the step's layout, are
   padding: id 0, no parent, position 0, no cache slot, draws 0, no following
-  token, draw position 0;
+  token, draw position 0, no draft row;
 - every row states the pages of its recurrent state, one a layer field of the
   overwritten context: its state table ``state_tables[r, f]`` holds, for field
   ``f``, the live page in column 0 and in column ``k >= 1`` the page that keeps
@@ -196,6 +202,7 @@ def prepare_inputs(
     refused,  # *u32 [rows]
     following,  # *u32 [tokens]
     drawn,  # *i32 [tokens]
+    draft_rows,  # *i32 [tokens]
     tokens,  # the step's tokens: the stride of `draws` and of `slots`
     layers,  # the layers of `tables` and `slots`
     pages,  # columns per row of `tables`
@@ -347,6 +354,18 @@ def prepare_inputs(
         after = tl.where(t + 1 < count, next_staged, chunk_following)
         after = tl.where(is_staged, after, NONE)
 
+        # The row of the slots' draft distributions a proposed token was drawn
+        # from: the slot's row of `width - 1` columns, the token's column less
+        # the next token's.
+        proposed = (
+            real
+            & (~is_staged)
+            & (t > 0)
+            & (t < width)
+            & (raw_device_id != NONE)
+        )
+        draft_row = slot * (width - 1) + t.to(tl.int64) - 1
+
         sample = _uniform(key0, key1, drawn_at, 0)
         accept = _uniform(key0, key1, drawn_at, 1)
 
@@ -366,6 +385,11 @@ def prepare_inputs(
         )
         tl.store(
             drawn + at, tl.where(real, drawn_at, 0).to(tl.int32), mask=inside
+        )
+        tl.store(
+            draft_rows + at,
+            tl.where(proposed, draft_row, -1).to(tl.int32),
+            mask=inside,
         )
 
     tl.store(refused + row, tl.max(denied_any, axis=0).to(tl.uint32))

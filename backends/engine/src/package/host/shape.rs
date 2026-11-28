@@ -463,7 +463,7 @@ impl ShapeHost {
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         contexts: &[(String, evoserve::context::Context)],
-    ) -> ([u32; 8], Vec<(String, u32, u32)>) {
+    ) -> ([u32; 10], Vec<(String, u32, u32)>) {
         self.opening = false;
         let inputs = [
             lend_meta(
@@ -505,6 +505,13 @@ impl ShapeHost {
             lend_meta(
                 handles,
                 MetaTensor::contiguous(vec![1], DType::U32),
+                Access::Read,
+            ),
+            // No draft distributions: the one token was drawn from none.
+            0,
+            lend_meta(
+                handles,
+                MetaTensor::contiguous(vec![1], DType::I32),
                 Access::Read,
             ),
         ];

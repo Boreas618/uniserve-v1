@@ -145,13 +145,15 @@
 //! live in this process alone: an epoch that starts with such a shape lays its step pages out for
 //! it at its open.
 //!
-//! A slot's future holds as many tokens as the
-//! widest stride of the shape it was made for. A shape of a wider stride (a generation that starts
-//! speculating, or speculates over more drafts) holds a future of its own, made beside the
-//! serving one while that serves ([`Slots::with_width`]); the switch hands each slot's next token
-//! to it on the stream, behind the steps launched before, and a rollback hands it back
-//! ([`Slots::carry`]), a proposal in the handed-over future being dropped, so the slot's next
-//! step verifies no drafts.
+//! A slot's future holds as many tokens as the widest stride of the shape it was made for, and,
+//! where the shape's verifications read them, the distributions its proposed tokens were drawn
+//! from. A shape of a wider stride (a generation that starts speculating, or speculates over more
+//! drafts), or one whose verifications read distributions the serving future keeps none of,
+//! holds a future of its own, made beside the serving one while that serves
+//! ([`Slots::with_future`]); the switch hands each slot's next token to it on the stream, behind
+//! the steps launched before, and a rollback hands it back ([`Slots::carry`]), a proposal in the
+//! handed-over future being dropped with its distributions, so the slot's next step verifies no
+//! drafts.
 
 mod columns;
 mod execute;
@@ -617,8 +619,8 @@ impl StepRunner {
 
     /// The bytes of device memory the request slots' state takes for a runner of `model` under
     /// `config`: the count and bias tables over the model's vocabulary, the commit state, the
-    /// ban masks, and the contexts where its forwards read them, which the runner allocates
-    /// when its graphs hold a device.
+    /// ban masks, the contexts where its forwards read them, and the draft distributions where
+    /// its verifications read them, which the runner allocates when its graphs hold a device.
     ///
     /// # Errors
     ///
@@ -634,7 +636,7 @@ impl StepRunner {
             model.vocabulary(),
             layout.logits() as u32,
             layout.width() as u32,
-            model.token_history(),
+            (model.token_history(), model.keeps_distributions()),
         ))
     }
 
@@ -701,7 +703,7 @@ impl StepRunner {
             vocabulary,
             layout.logits() as u32,
             layout.width() as u32,
-            model.token_history(),
+            (model.token_history(), model.keeps_distributions()),
         )?;
         if config.candidates > vocabulary {
             return Err(Error::Invalid(format!(
@@ -941,12 +943,15 @@ impl StepRunner {
             false => self.slots.shared().with_rows(layout.logits() as u32)?,
         };
         // A shape whose rows continue from more next input tokens than the slots' future holds
-        // (a generation that starts speculating, or speculates over more drafts) holds a future
-        // of its own, which the switch hands the slots' next tokens to (`Slots::carry`).
+        // (a generation that starts speculating, or speculates over more drafts), or whose
+        // verifications read draft distributions the serving future keeps none of, holds a
+        // future of its own, which the switch hands the slots' next tokens to (`Slots::carry`).
+        // A shape whose verifications read none leaves the distributions the slots keep alone.
         let width = layout.width() as u32;
-        let slots = match width > serving.width() {
-            true => serving.with_width(width)?,
-            false => serving,
+        let distributed = model.keeps_distributions();
+        let slots = match serving.holds_less(width, distributed) {
+            true => serving.with_future(width, distributed)?,
+            false => serving.keeping(distributed),
         };
         if config.candidates > model.vocabulary() {
             return Err(Error::Invalid(format!(
@@ -990,8 +995,9 @@ impl StepRunner {
     }
 
     /// The device bytes `shape` allocates beside its graphs' region: its ban masks when they
-    /// are not the serving shape's, its future tokens and their parents when its rows continue
-    /// from more next input tokens than the serving slots hold, a content staging buffer
+    /// are not the serving shape's, its future tokens, their parents and their distributions
+    /// when its rows continue from more next input tokens than the serving slots hold or read
+    /// draft distributions the serving slots keep none of, a content staging buffer
     /// larger than the serving one, and the constants of its recurrent state with the step pages
     /// it holds of its own when it steps through more than the arena laid out.
     fn shape_bytes(&self, shape: &Form) -> Result<u64> {
@@ -1003,10 +1009,10 @@ impl StepRunner {
             Slots::ban_bytes(vocabulary, rows)
         };
         let width = shape.layout.width() as u32;
-        let future = if width > self.slots.width() {
-            self.slots.future_bytes(width)
-        } else {
-            0
+        let distributed = shape.model.keeps_distributions();
+        let future = match self.slots.holds_less(width, distributed) {
+            true => self.slots.future_bytes(width, distributed),
+            false => 0,
         };
         let content = match &self.content {
             Some(_) if shape.layout.tokens() > self.layout.tokens() => {
@@ -1504,6 +1510,9 @@ pub(super) struct Prepared {
     pub(super) following: Tensor,
     /// `[tokens]` I32: each token's draw position, the position of the token its choice is.
     pub(super) drawn: Tensor,
+    /// `[tokens]` I32: each token's row of the slots' draft distributions, the one it was drawn
+    /// from, −1 for none (`nn::TokenBatch::draft_rows`).
+    pub(super) draft_rows: Tensor,
 }
 
 impl StepRunner {
@@ -1609,6 +1618,7 @@ impl StepRunner {
         let refused = ops::empty(rows, DType::U32)?;
         let following = ops::empty(tokens, DType::U32)?;
         let drawn = ops::empty(tokens, DType::I32)?;
+        let draft_rows = ops::empty(tokens, DType::I32)?;
         // A call that states no field reads a table of no field and writes columns of none.
         let (state_tables, state_aligns) = match state {
             Some((tables, aligns)) => (tables.clone(), aligns.clone()),
@@ -1649,6 +1659,7 @@ impl StepRunner {
             staged_following: ops::operand(&self.column(Column::StagedFollowing, rows)?)?,
             following: ops::operand(&following)?,
             drawn: ops::operand(&drawn)?,
+            draft_rows: ops::operand(&draft_rows)?,
         })?;
 
         let prepared = Prepared {
@@ -1663,6 +1674,7 @@ impl StepRunner {
             refused,
             following,
             drawn,
+            draft_rows,
         };
         Ok((prepared, slots))
     }

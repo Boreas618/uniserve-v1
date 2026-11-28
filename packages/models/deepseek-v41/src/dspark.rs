@@ -841,10 +841,7 @@ impl Dspark {
             vocab_cap,
         })?;
 
-        Ok(Proposal {
-            tokens: prop_tokens,
-            parents: prop_parents,
-        })
+        Ok(Proposal::new(prop_tokens, prop_parents))
     }
 }
 

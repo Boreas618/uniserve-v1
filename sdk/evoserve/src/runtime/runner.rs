@@ -78,10 +78,10 @@ impl Interface for dyn Runner {
             }
 
             // run(forward, batch, [ids, parents, positions, offsets, logits, draws, sampling,
-            // following], requests): the step's function and tokens, and the batch's inputs lent
-            // for the call.
+            // following, draft, draft_rows], requests): the step's function and tokens, and the
+            // batch's inputs lent for the call.
             2 => {
-                type Lent = (Forward, u32, [u32; 8], Vec<Request>);
+                type Lent = (Forward, u32, [u32; 10], Vec<Request>);
                 let (forward, id, inputs, requests): Lent = abi::decode(input)?;
                 let [
                     ids,
@@ -92,6 +92,8 @@ impl Interface for dyn Runner {
                     draws,
                     sampling,
                     following,
+                    draft,
+                    draft_rows,
                 ] = inputs.map(Tensor::from_handle);
 
                 runner.run(&mut Batch {
@@ -103,6 +105,8 @@ impl Interface for dyn Runner {
                     draws: &draws,
                     sampling: &sampling,
                     following: &following,
+                    draft: &draft,
+                    draft_rows: &draft_rows,
                     requests: &requests,
                     contexts: &mut (),
                     // A runner's batch is a token step: it lends no media request's buffers.

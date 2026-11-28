@@ -86,7 +86,7 @@ pub mod process {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, SAMPLED_DRAFTS);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, DRAFT_DISTRIBUTIONS);
 
 // NAME-PENDING: `FETCH`.
 /// The version of the engine interface in which the handler of an admin request reads the
@@ -245,6 +245,16 @@ pub const MEDIA_URLS: u32 = 35;
 /// method, so its drafter proposes its argmax, whose verification keeps the target's
 /// distribution.
 pub const SAMPLED_DRAFTS: u32 = 36;
+
+/// The version of the engine interface in which the request slots keep the distributions their
+/// proposed drafts were drawn from, where the deployment's drafter draws its drafts
+/// (`GraphOptions::draft_sample_method` probabilistic) under a rule that judges them by those
+/// distributions: a model states them with its proposal (`evoserve::model::Proposal::drawn_from`),
+/// the commit installs them beside the proposal in the slot, and the next verification's forward
+/// is lent them in place with each token's row of them (`evoserve::model::Batch::draft`,
+/// `draft_rows`). They come out of the memory the engine gives its cache. A model package built
+/// for an engine of an earlier version is lent neither and states none.
+pub const DRAFT_DISTRIBUTIONS: u32 = 37;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the
