@@ -1,22 +1,45 @@
 //! The model: open, declare, next, forward.
 
+use evoserve::checkpoint::DRAFTER;
+use evoserve::progress::Rule;
+use layers::nn::dspark::{self, Drafter};
 use layers::nn::{
     Attention, Embedding, Head, Heads, Linear, Moe, Rotary, Rotation, Routing, RowLinear, Scoring,
-    StackedNames, UngatedMlp, attention_context, sample,
+    StackedNames, UngatedMlp, attention_context, distribution, sample,
 };
-use layers::ops::{GatedResidualNorm, GatedResidualNormArgs, activation};
+use layers::ops::{Accept, AcceptArgs, GatedResidualNorm, GatedResidualNormArgs, activation};
 use layers::prelude::*;
 use layers::quantization::Quantization;
 
 use crate::config::Config;
 
+/// The function of a step that verifies a request's drafts and drafts its next ones.
+const VERIFY: &str = "verify";
+
+/// The drafter's configuration in the checkpoint the deployment composes it into
+/// (`speculative_config.model`, the drafter component).
+const DRAFTER_CONFIG: &str = "drafter/config.json";
+
 /// What one request keeps on the device.
-#[derive(Contexts)]
 pub struct ErgoState {
     /// The sliding-window layers' keys and values: the last positions of their window.
     pub local: Context,
     /// The global layers' keys and values: every position of the request.
     pub global: Context,
+    /// The DSpark drafter's keys and values of its context entries and blocks (the draft cache),
+    /// declared when the deployment composes the drafter, whether or not it drafts
+    /// (`Drafter::context`).
+    pub drafter: Option<Context>,
+}
+
+impl Contexts for ErgoState {
+    fn named(&mut self) -> Vec<(&'static str, &mut Context)> {
+        let mut contexts = vec![("local", &mut self.local), ("global", &mut self.global)];
+        if let Some(drafter) = &mut self.drafter {
+            contexts.push(("drafter", drafter));
+        }
+        contexts
+    }
 }
 
 /// One norm's FP32 weight, `[width]`, at `weights` (its module).
@@ -239,6 +262,22 @@ fn boundary(
     Ok(input)
 }
 
+/// The DSpark drafter of a deployment that drafts, and how its verifications judge the drafts.
+struct Speculation {
+    drafter: Drafter,
+    /// The target layers whose states the drafter reads, ascending: the order the forward
+    /// passes them and the drafter's `fc` reads them.
+    targets: Vec<usize>,
+    /// The rule a verification judges the drafts by, and its rates (`Checkpoint::acceptance`).
+    rule: Rule,
+    rates: Tensor,
+    /// Whether the rule reads the target's distribution at every position.
+    reads: bool,
+    /// Whether the drafts' distributions are kept from the step that proposes them to the one
+    /// that verifies them (`Acceptance::keeps_distributions`).
+    keeps: bool,
+}
+
 /// Ergo on one rank.
 pub struct Ergo {
     embed_tokens: Embedding,
@@ -251,6 +290,11 @@ pub struct Ergo {
     /// The rank's slice of each layer's key/value heads, their width, and each context's
     /// layers and the positions its window keeps (zero for every position).
     kv: (Slice, usize, [(usize, usize); 2]),
+    /// The drafter the deployment composes, whose draft cache the model declares, and the
+    /// rank's tensor split it declares it over.
+    drafter: Option<(dspark::Config, Split)>,
+    /// The drafter and its verification rule, when the deployment drafts.
+    speculation: Option<Speculation>,
 }
 
 impl Model for Ergo {
@@ -279,6 +323,19 @@ impl Model for Ergo {
             })
             .collect::<Result<Vec<_>>>()?;
 
+        // The drafter a deployment composes (`speculative_config.model`); one that drafts states
+        // it, and one that does not may state it to lay out its draft cache.
+        let drafter = match checkpoint.file(DRAFTER_CONFIG) {
+            Ok(json) => Some(dspark::Config::read(&json)?),
+            Err(_) if drafts == 0 => None,
+            Err(error) => return Err(error),
+        };
+        let norm = norm_weight(weights.at("norm"), hidden)?;
+        let speculation = match (&drafter, drafts) {
+            (Some(drafter), 1..) => Some(speculation(&config, drafter, (checkpoint, mesh), &norm)?),
+            _ => None,
+        };
+
         // A sliding-window layer's context keeps its window behind a step's first query, and a
         // verification's queries reach `drafts` positions past it.
         let window = config.local_attention_window + drafts;
@@ -290,7 +347,7 @@ impl Model for Ergo {
                 mesh.tensor,
             )?,
             layers,
-            norm: norm_weight(weights.at("norm"), hidden)?,
+            norm,
             lm_head: Head::vocab_parallel(
                 weights.at("output"),
                 &Quantization::DENSE,
@@ -306,23 +363,39 @@ impl Model for Ergo {
                 config.head_dim,
                 [(counts[0], window), (counts[1], 0)],
             ),
+            drafter: drafter.map(|drafter| (drafter, mesh.tensor)),
+            speculation,
         })
     }
 
     fn contexts(&self) -> ErgoState {
         let (heads, head_dim, [(local, window), (global, _)]) = self.kv;
+        let drafts = self
+            .speculation
+            .as_ref()
+            .map_or(0, |speculation| speculation.drafter.drafts());
         ErgoState {
             local: attention_context(local, heads, head_dim, DType::Bf16).window(window),
             global: attention_context(global, heads, head_dim, DType::Bf16),
+            drafter: self
+                .drafter
+                .as_ref()
+                .map(|(config, split)| Drafter::context(config, *split, DType::Bf16, drafts)),
         }
     }
 
     /// The prompt positions no step was issued for, as one prompt step; once every prompt
-    /// position is issued, a decode of the token the request continues from.
+    /// position is issued, a verification of the token the request continues from and the
+    /// drafter's proposals after it, or a decode of that token alone without a drafter. The
+    /// choice reads the host's facts only (`unissued`), so it waits for no step in flight.
     fn next(&self, request: &Request) -> Option<Forward> {
-        match request.unissued() {
-            0 => Some(Forward::new("forward", 1)),
-            left => Some(Forward::new("forward", left)),
+        match (request.unissued(), &self.speculation) {
+            (0, Some(speculation)) => Some(Forward::new(
+                VERIFY,
+                speculation.drafter.drafts() as u32 + 1,
+            )),
+            (0, None) => Some(Forward::new("forward", 1)),
+            (left, _) => Some(Forward::new("forward", left)),
         }
     }
 
@@ -345,6 +418,14 @@ impl Model for Ergo {
         // The sliding-window layers turn their queries and keys by adjacent pairs of the
         // batch's positions; the global layers encode no position.
         let (cos, sin) = self.rotary.forward(batch.positions)?;
+
+        // The residual stream after each of the drafter's target layers, in BF16 as the
+        // reference's drafter reads it.
+        let targets = self
+            .speculation
+            .as_ref()
+            .map_or(&[][..], |speculation| &speculation.targets[..]);
+        let mut captured = Vec::with_capacity(targets.len());
 
         for (index, layer) in self.layers.iter().enumerate() {
             let next_norm = match self.layers.get(index + 1) {
@@ -395,13 +476,57 @@ impl Model for Ergo {
                     )?
                 }
             };
+            if targets.contains(&index) {
+                captured.push(residual.to_dtype(DType::Bf16)?);
+            }
         }
         drop((cos, sin, residual));
 
         let logits = self.lm_head.forward(&input, batch.logits)?;
-        let tokens = sample(&logits, batch.sampling)?;
+        let chosen = sample(&logits, batch.sampling)?;
+        let Some(speculation) = &self.speculation else {
+            return Ok(Outputs::tokens(chosen).hidden(input));
+        };
 
-        Ok(Outputs::tokens(tokens).hidden(input))
+        // A verification judges the drafts that stand and commits the token after them; its
+        // drafter, like a prompt chunk's, then drafts after the token the step committed last.
+        let (tokens, commit) = match batch.function() == VERIFY {
+            true => {
+                let (committed, commit) = self.accept(speculation, batch, chosen, logits)?;
+                (committed, Some(commit))
+            }
+            false => (chosen, None),
+        };
+        let captured = concat(&captured.iter().collect::<Vec<_>>(), 1)?;
+        let context =
+            batch.contexts.drafter.as_mut().ok_or_else(|| {
+                Error::new("the DSpark drafter drafts without a lent draft cache")
+            })?;
+        let proposal = speculation.drafter.propose(
+            &dspark::Step {
+                captured: &captured,
+                positions: batch.positions,
+                offsets: batch.offsets,
+                logits: batch.logits,
+                following: batch.following,
+                chosen: &tokens,
+                commit: commit.as_ref(),
+                parameters: batch.sampling,
+                draws: batch.draws,
+            },
+            &dspark::Target {
+                embedding: &self.embed_tokens,
+                head: &self.lm_head,
+            },
+            context,
+        )?;
+        drop(captured);
+
+        let outputs = Outputs::tokens(tokens).propose(proposal).hidden(input);
+        Ok(match commit {
+            Some(commit) => outputs.commit(commit),
+            None => outputs,
+        })
     }
 
     /// The head's FP32 logits of normalized hidden rows, as the forward projects its chosen
@@ -409,4 +534,103 @@ impl Model for Ergo {
     fn compute_logits(&self, hidden: &Tensor) -> Result<Tensor> {
         self.lm_head.project(hidden)
     }
+}
+
+impl Ergo {
+    /// Which drafts of a verification stand, by `speculation`'s rule over the target's `chosen`
+    /// tokens, or over its distributions (its `logits`, `[tokens, vocabulary]` F32, overwritten
+    /// with the distribution its sampler draws each position's token from) and the drafts'
+    /// distributions the slots keep: the committed token after each position and each
+    /// position's commit flag, `[tokens]` U32 each.
+    fn accept(
+        &self,
+        speculation: &Speculation,
+        batch: &Batch<'_, ErgoState>,
+        chosen: Tensor,
+        mut logits: Tensor,
+    ) -> Result<(Tensor, Tensor)> {
+        let tokens = batch.ids.len();
+        let unbound = Tensor::unbound();
+        if speculation.reads {
+            distribution(&mut logits)?;
+        }
+
+        let mut commit = Tensor::temporary(&[tokens], DType::U32);
+        let mut committed = Tensor::temporary(&[tokens], DType::U32);
+        call::<Accept>(AcceptArgs {
+            chosen: if speculation.reads { &unbound } else { &chosen },
+            ids: batch.ids,
+            parents: batch.parents,
+            offsets: batch.offsets,
+            rule: speculation.rule,
+            rates: &speculation.rates,
+            draws: batch.draws,
+            target: if speculation.reads { &logits } else { &unbound },
+            draft: if speculation.keeps {
+                batch.draft
+            } else {
+                &unbound
+            },
+            draft_rows: if speculation.keeps {
+                batch.draft_rows
+            } else {
+                &unbound
+            },
+            commit: &mut commit,
+            committed: &mut committed,
+        })?;
+        Ok((committed, commit))
+    }
+}
+
+/// The DSpark drafter of `drafter`'s configuration at the checkpoint's drafter component, for the
+/// deployment's drafts and acceptance, over Ergo of `config` on the rank `mesh` places: its target
+/// layers each a layer of Ergo, read in the order the forward passes them. The acceptance rates
+/// go to the device of `device`.
+fn speculation(
+    config: &Config,
+    drafter: &dspark::Config,
+    (checkpoint, mesh): (&Checkpoint, &DeviceMesh),
+    device: &Tensor,
+) -> Result<Speculation> {
+    let mut targets = drafter.dflash_config.target_layer_ids.clone();
+    targets.sort_unstable();
+    targets.dedup();
+    if targets.len() != drafter.dflash_config.target_layer_ids.len()
+        || targets
+            .last()
+            .is_some_and(|layer| *layer >= config.num_hidden_layers)
+        || drafter.hidden_size != config.hidden_size
+    {
+        return Err(Error::new(format!(
+            "a DSpark drafter of hidden size {} reading layers {:?} of Ergo's {} of {}: distinct \
+             layers of a target of its width expected",
+            drafter.hidden_size,
+            drafter.dflash_config.target_layer_ids,
+            config.num_hidden_layers,
+            config.hidden_size
+        )));
+    }
+
+    let acceptance = checkpoint.acceptance();
+    let keeps = acceptance.keeps_distributions();
+    let drafted = acceptance.drafting == evoserve::progress::Drafting::Sampled;
+    let opened = Drafter::open(
+        drafter,
+        &checkpoint.weights(DType::Bf16).at(DRAFTER),
+        mesh,
+        (config.vocab_size, checkpoint.drafts()),
+        (acceptance.drafting, keeps),
+    )?;
+    let rates = &acceptance.rates;
+    let rates = Tensor::host(rates, &[rates.len()])?;
+
+    Ok(Speculation {
+        drafter: opened,
+        targets,
+        rule: acceptance.rule,
+        rates: rates.to_device(device)?,
+        reads: acceptance.rule.reads_distributions(drafted),
+        keeps,
+    })
 }
