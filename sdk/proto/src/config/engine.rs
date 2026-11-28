@@ -251,7 +251,8 @@ pub struct SchedulerConfig {
     #[reload(step)]
     pub lease: Duration,
     /// The TCP endpoint of the Storage Server of the scheduler's host, which a handoff's lend
-    /// names; `None` for a server that listens on none. Resolved from the engine's launch.
+    /// names and by which an import tells a lend of this host's pool; `None` for a server that
+    /// listens on none. Resolved from the engine's launch.
     #[serde(skip)]
     #[reload(epoch)]
     pub storage: Option<String>,

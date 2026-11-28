@@ -92,6 +92,9 @@ pub(crate) struct Deployment {
     kv_units: u32,
     /// How long a lend's KV is kept for its importer (`kv_cache_config.lease`).
     lease: Duration,
+    /// The TCP endpoint the Storage Server of the scheduler's host listens at, which its lends
+    /// name (`SchedulerConfig::storage`); `None` for a server that listens on none.
+    storage: Option<String>,
     /// The pages of one block of each appended cache group, a KV unit each (a model lays out a
     /// page per layer).
     pages: usize,
@@ -151,6 +154,7 @@ impl Deployment {
             drafts: 0,
             kv_units: 256,
             lease: proto::config::DEFAULT_LEASE,
+            storage: None,
             pages: 1,
             latent_units: 1 << 12,
             host_units: 0,
@@ -276,6 +280,13 @@ impl Deployment {
     /// Lends whose KV is kept for `lease` (`kv_cache_config.lease`).
     pub(crate) fn lease(mut self, lease: Duration) -> Self {
         self.lease = lease;
+        self
+    }
+
+    /// A Storage Server of the scheduler's host that listens at the TCP endpoint `endpoint`,
+    /// which every lend of the scheduler names.
+    pub(crate) fn storage(mut self, endpoint: &str) -> Self {
+        self.storage = Some(endpoint.to_owned());
         self
     }
 
@@ -823,6 +834,7 @@ impl Deployment {
                 .map_or(proto::config::DEFAULT_BLOCK_SIZE, NonZeroU32::get),
             starvation_timeout: proto::config::DEFAULT_STARVATION_TIMEOUT,
             lease: self.lease,
+            storage: self.storage.clone(),
             ..SchedulerConfig::default()
         }
     }
