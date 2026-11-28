@@ -27,6 +27,7 @@ Act(st) ==
       [] st.a = "map"     -> Map(st.x)
       [] st.a = "release" -> Release(st.x)
       [] st.a = "unmap"   -> Unmap(st.x)
+      [] st.a = "place"   -> Place(st.x)
 
 TraceInit == Init /\ i = 1
 

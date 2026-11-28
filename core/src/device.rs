@@ -81,6 +81,9 @@ pub struct UseRecord {
     pub epoch: u64,
     /// The use's position on its stream.
     pub pos: usize,
+    /// For a read, the write of the range since its mapping or placement that it reads after;
+    /// `None` for a write.
+    pub source: Option<usize>,
 }
 
 /// One point: a record of a fresh event at position `pos` of `stream`. It covers every item of
@@ -106,8 +109,10 @@ pub struct LeaseRecord {
 pub struct RangeRecord {
     pub direct: bool,
     pub mapping: Mapping,
-    /// The number of the range's current or last mapping.
+    /// The number of the range's current or last mapping or placement.
     pub epoch: u64,
+    /// The last write of the range since that mapping or placement, if any.
+    pub written: Option<usize>,
 }
 
 /// The rule an input broke.
@@ -141,6 +146,10 @@ pub enum Rule {
     Lost,
     /// A number past what the machine counts.
     Capacity,
+    /// A read of a range no write was issued for since it was mapped or placed.
+    Unwritten,
+    /// A placement of a range that is no page.
+    Page,
 }
 
 /// An operation of the interface.
@@ -179,6 +188,8 @@ pub enum DeviceInput {
     Release { range: usize },
     /// `range` is unmapped.
     Unmap { range: usize },
+    /// Page `range` is given to a new holder: its bytes are unwritten for it.
+    Place { range: usize },
 }
 
 /// What the machine states: an input it refused, with the rule it broke.
@@ -363,6 +374,8 @@ impl DeviceModel {
             Some(Rule::Lease)
         } else if !self.spec_ranges()[x as int].direct && l.is_some() {
             Some(Rule::Lease)
+        } else if !w && self.spec_ranges()[x as int].written is None {
+            Some(Rule::Unwritten)
         } else if !(forall|a: int|
             0 <= a < self.spec_uses().len()
                 && self.spec_uses()[a].stream != s
@@ -507,6 +520,18 @@ impl DeviceModel {
         }
     }
 
+    pub open spec fn spec_place_refusal(&self, x: usize) -> Option<Rule> {
+        if x >= self.spec_ranges().len() {
+            Some(Rule::Unknown)
+        } else if self.spec_ranges()[x as int].direct {
+            Some(Rule::Page)
+        } else if self.spec_ranges()[x as int].epoch == u64::MAX {
+            Some(Rule::Capacity)
+        } else {
+            None
+        }
+    }
+
     // ------------------------------------------------------------------------------------------
     // The actions of `Device.tla`, each taken when its refusal is `None`.
     // ------------------------------------------------------------------------------------------
@@ -557,7 +582,9 @@ impl DeviceModel {
                     lease: l,
                     epoch: pre.spec_ranges()[x as int].epoch,
                     pos,
+                    source: if w { None } else { pre.spec_ranges()[x as int].written },
                 };
+                let range = pre.spec_ranges()[x as int];
                 &&& post.spec_uses() == pre.spec_uses().push(use_)
                 &&& post.spec_items() == pre.spec_items().update(
                     s as int,
@@ -570,7 +597,14 @@ impl DeviceModel {
                 &&& post.spec_points() == pre.spec_points()
                 &&& post.spec_reported() == pre.spec_reported()
                 &&& post.spec_leases() == pre.spec_leases()
-                &&& post.spec_ranges() == pre.spec_ranges()
+                &&& post.spec_ranges() == if w {
+                    pre.spec_ranges().update(
+                        x as int,
+                        RangeRecord { written: Some(pre.spec_uses().len() as usize), ..range },
+                    )
+                } else {
+                    pre.spec_ranges()
+                }
                 &&& post.spec_outputs() == pre.spec_outputs()
             },
         }
@@ -766,13 +800,9 @@ impl DeviceModel {
         pre: DeviceModel,
         post: DeviceModel,
         x: usize,
-        mapping: Mapping,
-        epoch: u64,
+        range: RangeRecord,
     ) -> bool {
-        &&& post.spec_ranges() == pre.spec_ranges().update(
-            x as int,
-            RangeRecord { direct: true, mapping, epoch },
-        )
+        &&& post.spec_ranges() == pre.spec_ranges().update(x as int, range)
         &&& post.spec_items() == pre.spec_items()
         &&& post.spec_passed() == pre.spec_passed()
         &&& post.spec_lost() == pre.spec_lost()
@@ -793,8 +823,12 @@ impl DeviceModel {
                 pre,
                 post,
                 x,
-                Mapping::Owned,
-                (pre.spec_ranges()[x as int].epoch + 1) as u64,
+                RangeRecord {
+                    direct: true,
+                    mapping: Mapping::Owned,
+                    epoch: (pre.spec_ranges()[x as int].epoch + 1) as u64,
+                    written: None,
+                },
             ),
         }
     }
@@ -803,7 +837,12 @@ impl DeviceModel {
     pub open spec fn spec_release(pre: DeviceModel, post: DeviceModel, x: usize) -> bool {
         match pre.spec_release_refusal(x) {
             Some(rule) => Self::spec_refused(pre, post, rule),
-            None => Self::spec_remapped(pre, post, x, Mapping::Retiring, pre.spec_ranges()[x as int].epoch),
+            None => Self::spec_remapped(
+                pre,
+                post,
+                x,
+                RangeRecord { mapping: Mapping::Retiring, ..pre.spec_ranges()[x as int] },
+            ),
         }
     }
 
@@ -811,7 +850,29 @@ impl DeviceModel {
     pub open spec fn spec_unmap(pre: DeviceModel, post: DeviceModel, x: usize) -> bool {
         match pre.spec_unmap_refusal(x) {
             Some(rule) => Self::spec_refused(pre, post, rule),
-            None => Self::spec_remapped(pre, post, x, Mapping::Free, pre.spec_ranges()[x as int].epoch),
+            None => Self::spec_remapped(
+                pre,
+                post,
+                x,
+                RangeRecord { mapping: Mapping::Free, ..pre.spec_ranges()[x as int] },
+            ),
+        }
+    }
+
+    /// `Place(x)`.
+    pub open spec fn spec_place(pre: DeviceModel, post: DeviceModel, x: usize) -> bool {
+        match pre.spec_place_refusal(x) {
+            Some(rule) => Self::spec_refused(pre, post, rule),
+            None => Self::spec_remapped(
+                pre,
+                post,
+                x,
+                RangeRecord {
+                    epoch: (pre.spec_ranges()[x as int].epoch + 1) as u64,
+                    written: None,
+                    ..pre.spec_ranges()[x as int]
+                },
+            ),
         }
     }
 
@@ -831,6 +892,7 @@ impl DeviceModel {
             DeviceInput::Map { range } => Self::spec_map(pre, post, range),
             DeviceInput::Release { range } => Self::spec_release(pre, post, range),
             DeviceInput::Unmap { range } => Self::spec_unmap(pre, post, range),
+            DeviceInput::Place { range } => Self::spec_place(pre, post, range),
         }
     }
 
@@ -852,6 +914,7 @@ impl DeviceModel {
                 direct: direct[x],
                 mapping: if direct[x] { Mapping::Free } else { Mapping::Owned },
                 epoch: 0,
+                written: None,
             },
         )
         &&& m.spec_outputs() == Seq::<DeviceOutput>::empty()
@@ -889,6 +952,19 @@ impl DeviceModel {
                 && self.spec_use_passed(b) ==> self.spec_use_passed(a)
     }
 
+    /// `NoUninitRead`.
+    pub open spec fn spec_no_uninit_read(&self) -> bool {
+        forall|u: int| #![trigger self.spec_uses()[u]]
+            0 <= u < self.spec_uses().len() && !self.spec_uses()[u].write && self.spec_use_passed(u) ==>
+                match self.spec_uses()[u].source {
+                    Some(w) => w < self.spec_uses().len() && self.spec_uses()[w as int].write
+                        && self.spec_uses()[w as int].range == self.spec_uses()[u].range
+                        && self.spec_uses()[w as int].epoch == self.spec_uses()[u].epoch
+                        && self.spec_use_passed(w as int),
+                    None => false,
+                }
+    }
+
     /// The inductive invariant: the parts below, over the machine's variables.
     pub closed spec fn spec_inv(&self) -> bool {
         let (items, passed, lost, horizon, observed) = (
@@ -922,6 +998,8 @@ impl DeviceModel {
         &&& ordered(uses, passed, items, points)
         &&& completion(uses, reported, observed)
         &&& leased(uses, ranges, leases, observed)
+        &&& sourced(uses, ranges)
+        &&& stream_ordered(uses)
     }
 }
 
@@ -1151,6 +1229,34 @@ spec fn leased(
             && ranges[leases[l].range as int].epoch == leases[l].epoch
 }
 
+/// Every read names as its source an earlier write of its range under the same mapping or
+/// placement, a write names none, and a range's last write is a write of it under its current
+/// mapping or placement.
+#[verifier::opaque]
+spec fn sourced(uses: Seq<UseRecord>, ranges: Seq<RangeRecord>) -> bool {
+    &&& forall|u: int| #![trigger uses[u]] 0 <= u < uses.len() ==> if uses[u].write {
+        uses[u].source is None
+    } else {
+        match uses[u].source {
+            Some(w) => w < u && uses[w as int].write && uses[w as int].range == uses[u].range
+                && uses[w as int].epoch == uses[u].epoch,
+            None => false,
+        }
+    }
+    &&& forall|x: int| #![trigger ranges[x]] 0 <= x < ranges.len() ==> match ranges[x].written {
+        Some(w) => w < uses.len() && uses[w as int].write && uses[w as int].range == x
+            && uses[w as int].epoch == ranges[x].epoch,
+        None => true,
+    }
+}
+
+/// Uses of one stream lie on it in the order they were issued.
+#[verifier::opaque]
+spec fn stream_ordered(uses: Seq<UseRecord>) -> bool {
+    forall|a: int, b: int| #![trigger uses[a], uses[b]]
+        0 <= a < b < uses.len() && uses[a].stream == uses[b].stream ==> uses[a].pos < uses[b].pos
+}
+
 // ----------------------------------------------------------------------------------------------
 // Lemmas.
 // ----------------------------------------------------------------------------------------------
@@ -1280,6 +1386,7 @@ pub proof fn lemma_inv_implies_device(m: DeviceModel)
         m.spec_no_unmapped_use(),
         m.spec_report_covers(),
         m.spec_no_race(),
+        m.spec_no_uninit_read(),
 {
     let (items, passed, observed) = (m.spec_items(), m.spec_passed(), m.spec_observed());
     let (uses, points, ranges, leases) = (m.spec_uses(), m.spec_points(), m.spec_ranges(), m.spec_leases());
@@ -1309,6 +1416,21 @@ pub proof fn lemma_inv_implies_device(m: DeviceModel)
     assert forall|a: int, b: int|
         0 <= a < b < uses.len() && m.spec_conflict(a, b) && m.spec_use_passed(b) implies m.spec_use_passed(a) by {
         lemma_horizon_passed(items, uses, points, passed, uses[b].stream as int, uses[b].pos as int, uses[a].stream as int);
+    };
+    reveal(sourced);
+    reveal(stream_ordered);
+    assert forall|u: int| #![trigger m.spec_uses()[u]]
+        0 <= u < uses.len() && !uses[u].write && m.spec_use_passed(u) implies match uses[u].source {
+            Some(w) => w < uses.len() && uses[w as int].write && uses[w as int].range == uses[u].range
+                && uses[w as int].epoch == uses[u].epoch && m.spec_use_passed(w as int),
+            None => false,
+        } by {
+        let w = uses[u].source.unwrap() as int;
+        if uses[w].stream == uses[u].stream {
+            assert(uses[w].pos < uses[u].pos);
+        } else {
+            assert(m.spec_conflict(w, u));
+        }
     };
 }
 
@@ -1395,6 +1517,17 @@ proof fn lemma_issue(
     reveal(bounded);
     let use_ = uses2[u];
     assert(use_.stream == s && use_.pos == len && use_.range == x && use_.lease == l);
+    assert(use_.write == w && use_.epoch == ranges[x as int].epoch);
+    // A write changes only its range's last write.
+    let ranges2 = post.spec_ranges();
+    assert(ranges2.len() == ranges.len());
+    assert forall|y: int| #![trigger ranges2[y]] 0 <= y < ranges.len() implies {
+        &&& ranges2[y].direct == ranges[y].direct
+        &&& ranges2[y].mapping == ranges[y].mapping
+        &&& ranges2[y].epoch == ranges[y].epoch
+        &&& (y != x as int || !w ==> ranges2[y].written == ranges[y].written)
+        &&& (y == x as int && w ==> ranges2[y].written == Some(u as usize))
+    } by {};
 
     lemma_horizon_append(items, uses, points, items2, points, s as int, Item::Use(u as usize));
     assert(bounded(items2, uses2.len(), points.len(), leases.len())) by {
@@ -1436,7 +1569,67 @@ proof fn lemma_issue(
             }
         };
     };
-    assert(uses_valid(uses2, ranges, reported, leases)) by {
+    assert(leases_valid(leases, ranges2)) by {
+        reveal(leases_valid);
+        assert forall|k: int| #![trigger leases[k]] 0 <= k < leases.len() implies
+            leases[k].range < ranges2.len() && ranges2[leases[k].range as int].direct by {
+            assert(ranges2[leases[k].range as int].direct == ranges[leases[k].range as int].direct);
+        };
+    };
+    assert(ranges_valid(ranges2)) by {
+        reveal(ranges_valid);
+        assert forall|y: int| #![trigger ranges2[y]] 0 <= y < ranges2.len() && !ranges2[y].direct implies
+            ranges2[y].mapping == Mapping::Owned by {};
+    };
+    assert(sourced(uses2, ranges2)) by {
+        reveal(sourced);
+        assert forall|v: int| #![trigger uses2[v]] 0 <= v < uses2.len() implies if uses2[v].write {
+            uses2[v].source is None
+        } else {
+            match uses2[v].source {
+                Some(k) => k < v && uses2[k as int].write && uses2[k as int].range == uses2[v].range
+                    && uses2[k as int].epoch == uses2[v].epoch,
+                None => false,
+            }
+        } by {
+            if v < u {
+                assert(uses2[v] == uses[v]);
+                match uses[v].source {
+                    Some(k) => assert(uses2[k as int] == uses[k as int]),
+                    None => {},
+                }
+            } else if !w {
+                let k = ranges[x as int].written.unwrap() as int;
+                assert(uses2[k] == uses[k]);
+            }
+        };
+        assert forall|y: int| #![trigger ranges2[y]] 0 <= y < ranges2.len() implies match ranges2[y].written {
+            Some(k) => k < uses2.len() && uses2[k as int].write && uses2[k as int].range == y
+                && uses2[k as int].epoch == ranges2[y].epoch,
+            None => true,
+        } by {
+            match ranges2[y].written {
+                Some(k) => {
+                    if k < u {
+                        assert(uses2[k as int] == uses[k as int]);
+                    }
+                },
+                None => {},
+            }
+        };
+    };
+    assert(stream_ordered(uses2)) by {
+        reveal(stream_ordered);
+        reveal(uses_placed);
+        assert forall|a: int, c: int| #![trigger uses2[a], uses2[c]]
+            0 <= a < c < uses2.len() && uses2[a].stream == uses2[c].stream implies uses2[a].pos < uses2[c].pos by {
+            assert(uses2[a] == uses[a]);
+            if c < u {
+                assert(uses2[c] == uses[c]);
+            }
+        };
+    };
+    assert(uses_valid(uses2, ranges2, reported, leases)) by {
         reveal(uses_valid);
         reveal(leases_valid);
         reveal(leased);
@@ -1566,14 +1759,19 @@ proof fn lemma_issue(
             }
         };
     };
-    assert(leased(uses2, ranges, leases, observed)) by {
+    assert(leased(uses2, ranges2, leases, observed)) by {
         reveal(leased);
         assert forall|v: int| #![trigger uses2[v]]
-            0 <= v < uses2.len() && ranges[uses2[v].range as int].direct && !ended(uses2, observed, v) implies
+            0 <= v < uses2.len() && ranges2[uses2[v].range as int].direct && !ended(uses2, observed, v) implies
             leases[uses2[v].lease.unwrap() as int].live by {
             if v < u {
                 assert(uses2[v] == uses[v]);
             }
+        };
+        assert forall|k: int| #![trigger leases[k]] 0 <= k < leases.len() && leases[k].live implies
+            ranges2[leases[k].range as int].mapping != Mapping::Free
+                && ranges2[leases[k].range as int].epoch == leases[k].epoch by {
+            reveal(leases_valid);
         };
     };
 }
@@ -2095,16 +2293,23 @@ proof fn lemma_return(pre: DeviceModel, post: DeviceModel, l: usize)
 
 /// The invariant after range `x` changed to `mapping` under `epoch`: a change that frees the
 /// range or changes its mapping leaves no live lease of it.
-proof fn lemma_remap(pre: DeviceModel, post: DeviceModel, x: usize, mapping: Mapping, epoch: u64)
+/// The invariant after range `x` became `range` (`Map`, `Release`, `Unmap`, `Place`): it keeps
+/// whether it is directly addressed; a page stays mapped; a change that frees a direct range or
+/// changes its mapping leaves no live lease of it; and a range whose mapping or placement changes
+/// is unwritten for it.
+proof fn lemma_remap(pre: DeviceModel, post: DeviceModel, x: usize, range: RangeRecord)
     requires
         pre.inv(),
         post.outputs.wf(),
         x < pre.spec_ranges().len(),
-        pre.spec_ranges()[x as int].direct,
-        (mapping == Mapping::Free || epoch != pre.spec_ranges()[x as int].epoch) ==>
+        range.direct == pre.spec_ranges()[x as int].direct,
+        !range.direct ==> range.mapping == Mapping::Owned,
+        range.epoch == pre.spec_ranges()[x as int].epoch ==> range.written == pre.spec_ranges()[x as int].written,
+        range.epoch != pre.spec_ranges()[x as int].epoch ==> range.written is None,
+        range.direct && (range.mapping == Mapping::Free || range.epoch != pre.spec_ranges()[x as int].epoch) ==>
             forall|l: int| 0 <= l < pre.spec_leases().len() && pre.spec_leases()[l].range == x ==>
                 !pre.spec_leases()[l].live,
-        DeviceModel::spec_remapped(pre, post, x, mapping, epoch),
+        DeviceModel::spec_remapped(pre, post, x, range),
     ensures
         post.inv(),
 {
@@ -2114,6 +2319,7 @@ proof fn lemma_remap(pre: DeviceModel, post: DeviceModel, x: usize, mapping: Map
     reveal(leases_valid);
     reveal(ranges_valid);
     reveal(leased);
+    reveal(sourced);
     assert forall|y: int| 0 <= y < ranges.len() implies (#[trigger] ranges2[y]).direct == ranges[y].direct by {};
     assert(uses_valid(uses, ranges2, pre.spec_reported(), leases)) by {
         assert forall|v: int| #![trigger uses[v]] 0 <= v < uses.len() implies
@@ -2135,7 +2341,16 @@ proof fn lemma_remap(pre: DeviceModel, post: DeviceModel, x: usize, mapping: Map
         };
         assert forall|k: int| #![trigger leases[k]] 0 <= k < leases.len() && leases[k].live implies
             ranges2[leases[k].range as int].mapping != Mapping::Free
-                && ranges2[leases[k].range as int].epoch == leases[k].epoch by {};
+                && ranges2[leases[k].range as int].epoch == leases[k].epoch by {
+            assert(ranges[leases[k].range as int].direct);
+        };
+    };
+    assert(sourced(uses, ranges2)) by {
+        assert forall|y: int| #![trigger ranges2[y]] 0 <= y < ranges2.len() implies match ranges2[y].written {
+            Some(w) => w < uses.len() && uses[w as int].write && uses[w as int].range == y
+                && uses[w as int].epoch == ranges2[y].epoch,
+            None => true,
+        } by {};
     };
 }
 
@@ -2220,6 +2435,7 @@ impl DeviceModel {
                         direct: direct@[k],
                         mapping: if direct@[k] { Mapping::Free } else { Mapping::Owned },
                         epoch: 0,
+                        written: None,
                     },
                 ),
             decreases direct@.len() - x,
@@ -2229,6 +2445,7 @@ impl DeviceModel {
                 direct: leased,
                 mapping: if leased { Mapping::Free } else { Mapping::Owned },
                 epoch: 0,
+                written: None,
             });
             x += 1;
             proof {
@@ -2238,6 +2455,7 @@ impl DeviceModel {
                         direct: direct@[k],
                         mapping: if direct@[k] { Mapping::Free } else { Mapping::Owned },
                         epoch: 0,
+                        written: None,
                     },
                 ));
             }
@@ -2280,6 +2498,8 @@ impl DeviceModel {
             reveal(ordered);
             reveal(completion);
             reveal(leased);
+            reveal(sourced);
+            reveal(stream_ordered);
             assert forall|k: int, t: int| #![trigger m.spec_horizon()[k][t]] 0 <= k < n && 0 <= t < n implies
                 m.spec_horizon()[k][t] as int == horizon_at(m.spec_items(), m.spec_points(), k, m.spec_items()[k].len() as int, t) by {
                 assert(m.spec_items()[k].len() == 0);
@@ -2371,6 +2591,10 @@ impl DeviceModel {
         } else if l.is_some() {
             return self.refuse(Rule::Lease);
         }
+        let last = self.ranges[x].written;
+        if !w && last.is_none() {
+            return self.refuse(Rule::Unwritten);
+        }
 
         let ghost before = *self;
         let mut a = 0;
@@ -2400,14 +2624,26 @@ impl DeviceModel {
         let pos = self.items[s].len();
         let number = self.uses.len();
         let epoch = self.ranges[x].epoch;
-        let use_ = UseRecord { stream: s, rank: r, batch: b, range: x, write: w, moved: m, lease: l, epoch, pos };
+        let source = if w { None } else { last };
+        let use_ = UseRecord { stream: s, rank: r, batch: b, range: x, write: w, moved: m, lease: l, epoch, pos, source };
         self.uses.push(use_);
+        if w {
+            let mut range = self.ranges[x];
+            range.written = Some(number);
+            self.ranges.set(x, range);
+        }
         let mut row = vec_replace(&mut self.items, s, Vec::new());
         row.push(Item::Use(number));
         self.items.set(s, row);
         proof {
             assert(pre.spec_issue_refusal(s, r, b, x, w, l) is None);
             assert(self.spec_uses() == pre.spec_uses().push(use_));
+            if w {
+                assert(self.spec_ranges() =~= pre.spec_ranges().update(
+                    x as int,
+                    RangeRecord { written: Some(pre.spec_uses().len() as usize), ..pre.spec_ranges()[x as int] },
+                ));
+            }
             assert(self.spec_items() =~= pre.spec_items().update(
                 s as int,
                 pre.spec_items()[s as int].push(Item::Use(number)),
@@ -2778,22 +3014,26 @@ impl DeviceModel {
     }
 
     /// Changes range `x` to `mapping` under `epoch`; the caller's refusal check passed.
-    fn remap(&mut self, x: usize, mapping: Mapping, epoch: u64)
+    fn remap(&mut self, x: usize, range: RangeRecord)
         requires
             old(self).inv(),
             x < old(self).spec_ranges().len(),
-            old(self).spec_ranges()[x as int].direct,
-            (mapping == Mapping::Free || epoch != old(self).spec_ranges()[x as int].epoch) ==>
+            range.direct == old(self).spec_ranges()[x as int].direct,
+            !range.direct ==> range.mapping == Mapping::Owned,
+            range.epoch == old(self).spec_ranges()[x as int].epoch ==>
+                range.written == old(self).spec_ranges()[x as int].written,
+            range.epoch != old(self).spec_ranges()[x as int].epoch ==> range.written is None,
+            range.direct && (range.mapping == Mapping::Free || range.epoch != old(self).spec_ranges()[x as int].epoch) ==>
                 forall|l: int| 0 <= l < old(self).spec_leases().len() && old(self).spec_leases()[l].range == x ==>
                     !old(self).spec_leases()[l].live,
         ensures
             final(self).inv(),
-            Self::spec_remapped(*old(self), *final(self), x, mapping, epoch),
+            Self::spec_remapped(*old(self), *final(self), x, range),
     {
         let ghost pre = *self;
-        self.ranges.set(x, RangeRecord { direct: true, mapping, epoch });
+        self.ranges.set(x, range);
         proof {
-            lemma_remap(pre, *self, x, mapping, epoch);
+            lemma_remap(pre, *self, x, range);
         }
     }
 
@@ -2818,7 +3058,7 @@ impl DeviceModel {
             // A live lease's range is mapped, so a free range has none.
             reveal(leased);
         }
-        self.remap(x, Mapping::Owned, range.epoch + 1);
+        self.remap(x, RangeRecord { direct: true, mapping: Mapping::Owned, epoch: range.epoch + 1, written: None });
     }
 
     fn release(&mut self, x: usize)
@@ -2835,7 +3075,7 @@ impl DeviceModel {
         if !range.direct || !matches!(range.mapping, Mapping::Owned) {
             return self.refuse(Rule::Owner);
         }
-        self.remap(x, Mapping::Retiring, range.epoch);
+        self.remap(x, RangeRecord { mapping: Mapping::Retiring, ..range });
     }
 
     #[verifier::loop_isolation(false)]
@@ -2872,7 +3112,30 @@ impl DeviceModel {
             }
             l += 1;
         }
-        self.remap(x, Mapping::Free, range.epoch);
+        self.remap(x, RangeRecord { mapping: Mapping::Free, ..range });
+    }
+
+    fn place(&mut self, x: usize)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_place(*old(self), *final(self), x),
+    {
+        if x >= self.ranges.len() {
+            return self.refuse(Rule::Unknown);
+        }
+        let range = self.ranges[x];
+        if range.direct {
+            return self.refuse(Rule::Page);
+        }
+        if range.epoch == u64::MAX {
+            return self.refuse(Rule::Capacity);
+        }
+        proof {
+            reveal(ranges_valid);
+        }
+        self.remap(x, RangeRecord { epoch: range.epoch + 1, written: None, ..range });
     }
 
     /// The number of streams, points, uses and leases: what the next `Record` and `Grant` are
@@ -2957,6 +3220,7 @@ impl Machine for DeviceModel {
             DeviceInput::Map { range } => self.map(range),
             DeviceInput::Release { range } => self.release(range),
             DeviceInput::Unmap { range } => self.unmap(range),
+            DeviceInput::Place { range } => self.place(range),
         }
     }
 

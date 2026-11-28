@@ -10,6 +10,8 @@
 (*   passed by the device (a reported end is a device end).                *)
 (* - NoRace: of two uses on two streams that touch one range, one writing, *)
 (*   the later one passes only after the earlier one.                      *)
+(* - NoUninitRead: a read the device passed read bytes a write of the same *)
+(*   mapping or placement had written before it (its source, passed).     *)
 (*                                                                         *)
 (* The rules as state properties (stronger; the machine keeps them):       *)
 (* - Truth: the host knows ended only what the device passed.              *)
@@ -32,6 +34,7 @@ TypeOK ==
     /\ leases \in Seq(Lease)
     /\ mapping \in [Ranges -> {"free", "owned", "retiring"}]
     /\ epoch \in [Ranges -> 0..MaxEpoch]
+    /\ written \in [Ranges -> Nat]
     /\ \A s \in Streams : passed[s] <= Len(items[s])
 
 NoUnmappedUse ==
@@ -47,6 +50,16 @@ ReportCovers ==
 NoRace ==
     \A a, b \in UseIds :
         (a < b /\ Conflict(a, b) /\ UsePassed(b)) => UsePassed(a)
+
+NoUninitRead ==
+    \A u \in UseIds :
+        (~uses[u].write /\ UsePassed(u))
+            => LET w == uses[u].source
+               IN /\ w \in UseIds
+                  /\ uses[w].write
+                  /\ uses[w].range = uses[u].range
+                  /\ uses[w].epoch = uses[u].epoch
+                  /\ UsePassed(w)
 
 Truth == \A t \in Streams : observed[t] <= passed[t]
 
@@ -65,7 +78,7 @@ LeaseRule ==
           leases[l].live => /\ mapping[leases[l].range] # "free"
                             /\ epoch[leases[l].range] = leases[l].epoch
 
-Device == NoUnmappedUse /\ ReportCovers /\ NoRace
+Device == NoUnmappedUse /\ ReportCovers /\ NoRace /\ NoUninitRead
 Rules == Truth /\ CompletionRule /\ LeaseRule
 
 =============================================================================

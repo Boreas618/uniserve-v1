@@ -12,7 +12,7 @@ parts=${*:-design hazards witnesses verus}
 mkdir -p "$TLC_LOGS"
 results="$TLC_LOGS/suite.txt"; : > "$results"
 
-device="NoUnmappedUse ReportCovers NoRace"
+device="NoUnmappedUse ReportCovers NoRace NoUninitRead"
 
 hazards="
 MC_Order UnawaitedMove ReportCovers
@@ -22,17 +22,20 @@ MC_Order UnorderedReuse NoRace
 MC_Lease EarlyReturn NoUnmappedUse
 MC_Lease ReleaseOnMessage NoUnmappedUse
 MC_Lease ReissueLive NoUnmappedUse
+MC_Contents ReadUnwritten NoUninitRead
+MC_Contents StaleContents NoUninitRead
 "
 
 witnesses="
 MC_Order NoMoveReported NoOrderedByWait NoReuseByStamp NoLostWork
 MC_Lease NoRemap NoReturn
+MC_Contents NoPlacedRead
 "
 
 for part in $parts; do
     case $part in
         design)
-            for cfg in MC_Lease MC_Order; do
+            for cfg in MC_Lease MC_Contents MC_Order; do
                 TLC_WORKERS=${TLC_WORKERS:-16} TLC_HEAP=${TLC_HEAP:-24g} tlc_expect "$results" "$cfg" "$cfg" none
             done ;;
         hazards)
