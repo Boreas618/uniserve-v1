@@ -81,7 +81,8 @@ pub struct PrepareArgs {
     /// `[layers, tokens]` u32: receives each token's cache slot in each layer.
     #[written]
     pub slots: Operand,
-    /// `[2, tokens]` f32: receives each token's sampling and acceptance draws.
+    /// `[2 + drafts, tokens]` f32: receives each token's sampling and acceptance draws, then the
+    /// draft draws of a deployment whose drafter draws its drafts, one a depth.
     #[written]
     pub draws: Operand,
     /// `[sequences]` u32: receives the keys each of the first `sequences` rows' last token sees.

@@ -132,7 +132,8 @@ pub struct TokenBatch {
     /// `[tokens]` I32: each token's parent among its row's tokens (`-1` for a root token),
     /// produced by `prepare_inputs` and lent to `Model::forward` as `Batch::parents`.
     pub parents: Option<Tensor>,
-    /// `[2, tokens]` F32: per-token sampling and acceptance Philox draws, produced by
+    /// `[2 + drafts, tokens]` F32: per-token sampling and acceptance Philox draws, then, for a
+    /// deployment whose drafter draws its drafts, one draft draw a depth; produced by
     /// `prepare_inputs` and lent to `Model::forward` as `Batch::draws`.
     pub draws: Option<Tensor>,
     /// `[tokens]` U32: the token after each token where the step does not choose it: a staged

@@ -42,6 +42,8 @@
 //!                              write: a staged token's is a recomputed one, which refuses nothing)
 //!               seq_lens[r]  = start + count
 //!               draws[s, t]  = Philox(key, drawn[t], stage s)     s = 0 sampling, 1 acceptance
+//!               draws[2 + d, t] = Philox(key, drawn[t] + 1 + d, stage 2)    d < drafts, for a
+//!                              drafter that draws its drafts (Drafting::Sampled)
 //!               state_pages[f, r]      = state_tables[r, f, 0] · state_aligns[f]
 //!               checkpoints[r]         = the last b = k · page in (start, start + count] whose
 //!                                        column k holds a page of every field f; 0 for none
@@ -57,6 +59,11 @@
 //! `following` is the input a context declared [`after`](crate::context::Context::after) its
 //! positions embeds: the prompt's token after each staged token is known on the host, and a
 //! token whose successor the step itself chooses (a device row's, a prompt's last) has none yet.
+//!
+//! A drafter that draws its drafts ([`Drafting::Sampled`]) draws the draft at depth `d` after
+//! the token a step chooses at token `t` with `draws[2 + d, t]`: the drafts take positions
+//! `drawn[t] + 1 + d`, and their draws are the request's at those positions in a stage of their
+//! own, so a draft, like a choice, is a function of the request's key and its position alone.
 //!
 //! `draft_rows` names, for each proposed token of a device row, its row of the **draft
 //! distributions**, `[slots + 1, width − 1, vocabulary]` F32 read as `[(slots + 1) · (width − 1),
@@ -143,8 +150,11 @@ pub struct PrepareArgs<'a> {
     /// layer; `u32::MAX` past its row's tokens and where the layer's table holds no page it may
     /// write.
     pub slots: &'a mut Tensor,
-    /// `[2, tokens]` F32: receives each token's sampling and acceptance draws, at the position
-    /// of the token its choice is.
+    /// `[2 + drafts, tokens]` F32: receives each token's sampling and acceptance draws, at the
+    /// position of the token its choice is; then, for a deployment whose drafter draws its
+    /// drafts ([`Drafting::Sampled`]), row `2 + d` the draw of the draft at depth `d` a drafter
+    /// proposes after the token the step chooses there, at that position plus `1 + d` in the
+    /// drafter's stage (2). A deployment that drafts no samples has the two rows alone.
     pub draws: &'a mut Tensor,
     /// `[rows]` U32: receives the keys each row's last token sees, its length and its tokens.
     pub seq_lens: &'a mut Tensor,

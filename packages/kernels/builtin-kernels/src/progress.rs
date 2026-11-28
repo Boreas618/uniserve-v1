@@ -242,12 +242,21 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
             DType::U32,
             &[Some(layers), Some(tokens)],
         )?;
-        operand(
-            "the draws",
-            args.draws,
-            DType::F32,
-            &[Some(2), Some(tokens)],
-        )?;
+        // Two draws a token, then the draft draws of a deployment whose drafter draws its
+        // drafts, one a depth (`PrepareArgs::draws`).
+        operand("the draws", args.draws, DType::F32, &[None, Some(tokens)])?;
+        let draft_draws = match args.draws.shape()[..] {
+            [stages, _] if stages >= 2 => stages - 2,
+            _ => {
+                return Err(refused(
+                    PrepareInputs::NAME,
+                    format!(
+                        "draws {:?}: at least the sampling and acceptance draws of each token",
+                        args.draws.shape()
+                    ),
+                ));
+            }
+        };
         operand(
             "the sequence lengths",
             args.seq_lens,
@@ -334,6 +343,7 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
                 ("page_tokens", Value::from(args.page)),
                 ("block", Value::from(BLOCK)),
                 ("FIELD_BLOCK", Value::from(FIELD_BLOCK)),
+                ("DRAFT_DRAWS", Value::from(draft_draws)),
                 ("num_warps", Value::Integer(2)),
             ],
         )?;

@@ -1828,6 +1828,12 @@ impl PackageModel {
         self.acceptance.keeps_distributions()
     }
 
+    /// Whether the model's drafter draws its drafts (`Drafting::Sampled`), each by a draw the
+    /// step prepares beside the token's own (`PrepareArgs::draws`, the drafter's stage).
+    pub fn draws_drafts(&self) -> bool {
+        self.acceptance.drafting == evoserve::progress::Drafting::Sampled
+    }
+
     pub fn content_context(&self) -> Option<&ContextLayout> {
         self.backings.iter().find(|ctx| ctx.is_content())
     }
