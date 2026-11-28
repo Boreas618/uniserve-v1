@@ -19,9 +19,9 @@
 //!   stored bytes are the whole weight's, which the group's conversion writes as one.
 //!
 //! A rank's manifest ([`text`]) lists every weight it retains on one device as a storage of one
-//! chunk: the weight's bytes, under the key the Storage Server retains this GPU's copy by, at its
-//! offset in the allocation that holds it (an allocation of its own, or one shared with other
-//! small weights). It is JSON text in host storage under the name
+//! chunk: the weight's bytes, under the key the Storage Server retains this GPU's copy by, which
+//! names the weight's bytes alone whether it has an allocation of its own or shares one with
+//! other small weights. It is JSON text in host storage under the name
 //! [`storage::manifest::weights::NAME`], which [`storage::manifest::weights::sources`] reads as
 //! the source epoch of a copy manifest.
 
@@ -183,19 +183,21 @@ pub(crate) fn layout(key: &WeightKey) -> Result<StorageLayout> {
     Ok(layout)
 }
 
-/// The storage the weight `key` is, retained on a GPU under `record` at byte `offset` of the
-/// allocation that holds it: its layout, in one chunk of its bytes.
+/// The storage the weight `key` is, retained on a GPU under `record`: its layout, in one chunk
+/// of its bytes. The chunk's bytes are the record's own from its first, wherever the record lies
+/// in the allocation that holds it (an allocation of its own, or one shared with other small
+/// weights): a region of a retained tensor counts its offsets from the tensor's first byte.
 ///
 /// # Errors
 ///
 /// As [`layout`].
-pub(crate) fn storage(key: &WeightKey, record: Key, offset: u64) -> Result<Storage> {
+pub(crate) fn storage(key: &WeightKey, record: Key) -> Result<Storage> {
     let layout = layout(key)?;
     let chunk = Chunk {
         offset: 0,
         length: layout.bytes,
         key: record,
-        storage_offset: offset,
+        storage_offset: 0,
         binding: Binding::Rank,
     };
     Ok(Storage {
@@ -408,7 +410,7 @@ mod tests {
         for (gpu, keys) in ranks {
             let retained: Vec<(&WeightKey, Storage)> = keys
                 .iter()
-                .map(|key| (key, storage(key, record(key, *gpu), 0).unwrap()))
+                .map(|key| (key, storage(key, record(key, *gpu)).unwrap()))
                 .collect();
             for key in keys {
                 tensors.push(listed(
@@ -530,7 +532,7 @@ mod tests {
                     gpu: Some(*gpu),
                     storages: keys
                         .iter()
-                        .map(|key| storage(key, record(key, *gpu), 0).unwrap())
+                        .map(|key| storage(key, record(key, *gpu)).unwrap())
                         .collect(),
                 })
                 .collect(),
@@ -576,7 +578,7 @@ mod tests {
                     gpu: None,
                     storages: keys
                         .iter()
-                        .map(|key| storage(key, storage_key(key), 0).unwrap())
+                        .map(|key| storage(key, storage_key(key)).unwrap())
                         .collect(),
                 })
                 .collect(),
@@ -639,7 +641,7 @@ mod tests {
                         gpu: Some(own),
                         storages: keys
                             .iter()
-                            .map(|key| storage(key, record(key, own), 0).unwrap())
+                            .map(|key| storage(key, record(key, own)).unwrap())
                             .collect(),
                     }],
                 },

@@ -545,11 +545,11 @@ impl WeightStore {
                 continue;
             }
             let record = self.key(key);
-            let Some(mapping) = state.mapped.get(&record) else {
+            if !state.mapped.contains_key(&record) {
                 continue;
-            };
+            }
             if listed.insert(record) {
-                retained.push((key, manifest::storage(key, record, mapping.offset)?));
+                retained.push((key, manifest::storage(key, record)?));
             }
         }
         if retained.is_empty() {
