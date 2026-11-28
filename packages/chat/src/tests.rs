@@ -110,6 +110,51 @@ fn a_completion_parses_into_its_tool_calls() {
     assert_eq!(reasoning["reasoning_content"], "plan");
 }
 
+/// A processor declares the tokens its formats' delimiters are written with, a tool-call
+/// format's tags without the newlines around them, and its parse consumes every one of them.
+#[test]
+fn the_formats_declare_the_delimiter_tokens_their_parse_consumes() {
+    let control = Formats {
+        reasoning: Some(crate::output::CONTROL),
+        tool_calls: Some(ToolCallFormat::ControlJson),
+        images: None,
+    };
+    assert_eq!(
+        control.delimiters(),
+        ["<ctrl1>", "<ctrl2>", "<ctrl3>", "<ctrl4>"]
+    );
+    let json = Formats {
+        tool_calls: Some(ToolCallFormat::Json),
+        ..FORMATS
+    };
+    assert_eq!(
+        json.delimiters(),
+        ["<think>", "</think>", "<tool_call>", "</tool_call>"]
+    );
+    assert_eq!(chat().delimiters(), FORMATS.delimiters());
+    let plain = Formats {
+        reasoning: None,
+        tool_calls: None,
+        images: None,
+    };
+    assert!(plain.delimiters().is_empty());
+
+    let chat = Chat::new(control, Some(TEMPLATE.to_owned()), None).unwrap();
+    let tools = json!([{"type": "function", "function": {"name": "f", "parameters": {
+        "type": "object", "properties": {"x": {"type": "integer"}}}}}]);
+    let text = r#"plan<ctrl2>answer<ctrl3>{"name":"f","arguments":{"x":1}}<ctrl4>"#;
+    let completion = Completion::new(text, true, true).with_tools(Some(tools.to_string()));
+    let message = parsed(&chat, &completion);
+    assert_eq!(message["reasoning_content"], "plan");
+    assert_eq!(message["content"], "answer");
+    assert_eq!(message["tool_calls"][0]["function"]["name"], "f");
+    assert_eq!(
+        message["tool_calls"][0]["function"]["arguments"],
+        r#"{"x":1}"#
+    );
+    assert!(!message.to_string().contains("<ctrl"), "{message}");
+}
+
 /// An image part is an input of the model's `encode`, standing at its placeholder; a model that
 /// takes no image refuses one.
 #[test]

@@ -54,6 +54,25 @@ pub struct Formats {
     pub images: Option<ImageMarkup>,
 }
 
+impl Formats {
+    /// The tokens the formats' delimiters are written with, which the model's parse reads
+    /// (`Processor::delimiters`): the reasoning format's opening and closing text, and the
+    /// tool-call format's opening and closing tag. A tool-call delimiter's surrounding newlines
+    /// belong to the format but are text of their own, so its token is the tag alone.
+    pub fn delimiters(&self) -> Vec<String> {
+        let reasoning = self
+            .reasoning
+            .into_iter()
+            .flat_map(|format| [format.open, format.close]);
+        let tool_calls = self.tool_calls.into_iter().flat_map(|format| {
+            let (open, close) = format.delimiters();
+            [open.trim(), close.trim()]
+        });
+
+        reasoning.chain(tool_calls).map(str::to_owned).collect()
+    }
+}
+
 /// How a chat model's prompts take images.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageMarkup {
@@ -196,6 +215,13 @@ impl Chat {
     /// tool-call format.
     pub fn parse(&self, completion: &Completion) -> evoserve::Result<Vec<u8>> {
         parse(&self.formats, completion)
+    }
+
+    /// The tokens the model's formats delimit its reasoning and tool calls with
+    /// ([`Formats::delimiters`]), which the base keeps in the completion it hands [`Self::parse`]
+    /// where they are special tokens of the checkpoint's tokenizer.
+    pub fn delimiters(&self) -> Vec<String> {
+        self.formats.delimiters()
     }
 
     /// Whether `prompt` ends opening the model's reasoning: the last of its reasoning

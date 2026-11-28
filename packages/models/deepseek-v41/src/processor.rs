@@ -118,6 +118,10 @@ impl Processor for Encoding {
 
         chat::parse(&FORMATS, &trimmed)
     }
+
+    fn delimiters(&self) -> Vec<String> {
+        FORMATS.delimiters()
+    }
 }
 
 /// One turn of a conversation as the encoding writes it: its role, its text, and an assistant

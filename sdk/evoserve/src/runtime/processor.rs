@@ -20,6 +20,10 @@
 //! message JSON ◀──parse── Completion { text, finished, reasoning, tools }
 //! ```
 //!
+//! The completion's text keeps the special tokens the processor parses as delimiters
+//! ([`Processor::delimiters`]), such as Ergo's control pieces, whether or not the request skips
+//! special tokens; every other special token is decoded as the request asks.
+//!
 //! A media model's processor lowers a media generation request ([`Processor::process`]): the base
 //! parses the client's request into a [`Video`], its references' containers fetched, and the
 //! processor probes them, resolves what the request generates and how each reference conditions
@@ -78,6 +82,21 @@ pub trait Processor: Sized + 'static {
     ///
     /// Text that breaks the format the model writes in, such as a malformed tool call.
     fn parse(&self, completion: &Completion) -> Result<Vec<u8>>;
+
+    /// The tokens of the model's vocabulary that delimit what [`Processor::parse`] reads: the
+    /// texts its reasoning and tool-call delimiters are written with.
+    ///
+    /// The base decodes the completion it hands `parse` keeping each of these that is a special
+    /// token of the checkpoint's tokenizer, also when the request skips special tokens
+    /// (`skip_special_tokens`), and dropping every other special token as the request asks; the
+    /// parse consumes the delimiters, so the message never states them. A token that is no
+    /// special token of the tokenizer decodes as text whatever the request asks, and a text that
+    /// is not one token of the vocabulary is no delimiter the base can keep. The base asks once
+    /// per opened processor generation. The default declares none, for a model whose parse reads
+    /// no special token.
+    fn delimiters(&self) -> Vec<String> {
+        Vec::new()
+    }
 
     // NAME-PENDING: `mux`, `Decoded`, `Muxing`.
     /// How the base writes what a media model's decoders generated for one request into its
@@ -397,6 +416,9 @@ pub trait Processing {
     /// `Processor::parse` of the opened processor.
     fn parse(&self, processor: &dyn Any, completion: &Completion) -> Result<Vec<u8>>;
 
+    /// `Processor::delimiters` of the opened processor.
+    fn delimiters(&self, processor: &dyn Any) -> Result<Vec<String>>;
+
     /// `Processor::mux` of the opened processor.
     fn mux(&self, processor: &dyn Any, decoded: &Decoded) -> Result<Muxing>;
 
@@ -425,8 +447,10 @@ impl Interface for dyn Processing {
         "process",
         "capabilities",
         "dummy_requests",
+        "delimiters",
     ];
     const ACCESS: &'static [interface::Access] = &[
+        interface::Access::Read,
         interface::Access::Read,
         interface::Access::Read,
         interface::Access::Read,
@@ -488,6 +512,14 @@ impl Interface for dyn Processing {
                 output(&processing.dummy_requests(opened(processor), &served)?)
             }
 
+            // delimiters(processor) -> the delimiter tokens `parse` reads. A module built before
+            // the method answers this ordinal with `unknown`, which the base reads as none.
+            7 => {
+                let (processor, ()): (u64, ()) = abi::decode(input)?;
+
+                output(&processing.delimiters(opened(processor))?)
+            }
+
             other => Err(unknown(Self::NAME, other)),
         }
     }
@@ -535,6 +567,10 @@ impl<P: Processor> Processing for Typed<P> {
 
     fn parse(&self, processor: &dyn Any, completion: &Completion) -> Result<Vec<u8>> {
         Self::processor(processor)?.parse(completion)
+    }
+
+    fn delimiters(&self, processor: &dyn Any) -> Result<Vec<String>> {
+        Ok(Self::processor(processor)?.delimiters())
     }
 
     fn mux(&self, processor: &dyn Any, decoded: &Decoded) -> Result<Muxing> {
