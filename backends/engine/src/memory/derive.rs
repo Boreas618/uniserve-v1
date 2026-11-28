@@ -188,12 +188,13 @@ pub(crate) fn derive(store: &WeightStore, loads: &[(WeightKey, bool, u64)]) -> R
     }
     outcome.loaded = targets.len() - outcome.mapped - outcome.derived;
 
-    // The sources the rank does not map itself were retained for the copies alone.
+    // The sources the rank does not map itself, now or once its load ends, were retained for the
+    // copies alone: a reload's sources include the weights the rank serves, which stay retained.
     let own: BTreeSet<Key> = targets.iter().map(|(_, record, _)| *record).collect();
     let copy_only: BTreeSet<Key> = read
         .into_values()
         .flatten()
-        .filter(|key| !own.contains(key))
+        .filter(|key| !own.contains(key) && !store.maps(*key))
         .collect();
     client.end_retention(
         &copy_only,

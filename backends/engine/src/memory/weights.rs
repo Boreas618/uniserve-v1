@@ -698,6 +698,12 @@ impl WeightStore {
         self.key(weight)
     }
 
+    /// Whether this rank maps the record `record`: a weight it serves, whose retention by the
+    /// rank's epoch outlives any one load.
+    pub(crate) fn maps(&self, record: Key) -> bool {
+        lock(&self.state).mapped.contains_key(&record)
+    }
+
     /// The GPU of the store's device.
     pub(crate) fn gpu(&self) -> [u8; 16] {
         self.gpu
@@ -756,6 +762,9 @@ impl WeightStore {
         bytes: &[u8],
         replaced: &WeightKey,
     ) -> Result<Tensor> {
+        // The bytes a reload publishes are the ones it read from the checkpoint, as a first
+        // load's are.
+        lock(&self.state).checkpoint_bytes += bytes.len() as u64;
         self.publish_bytes(key, shape, bytes, Some(replaced))
     }
 
