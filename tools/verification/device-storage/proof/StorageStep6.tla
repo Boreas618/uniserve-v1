@@ -778,8 +778,8 @@ THEOREM DeriveInvStep ==
                \/ \E t \in Tasks :
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
-                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities :
-                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, {src}, prio)
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
     <2>1. PICK p \in Procs :
                \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)
                \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
@@ -800,8 +800,8 @@ THEOREM DeriveInvStep ==
                \/ \E t \in Tasks :
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
-                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities :
-                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, {src}, prio)
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
       BY <1>2
     <2>2. CASE Disconnect(p)
       BY <2>2, DeriveDisconnect
@@ -816,13 +816,13 @@ THEOREM DeriveInvStep ==
         OBVIOUS
       <3> QED
         BY <3>1, <3>2, DeriveSubmit
-    <2>5. CASE \E t \in Tasks : "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities :
-                 (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, {src}, prio)
-      <3>1. PICK t \in Tasks, k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities :
-              (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, {src}, prio)
+    <2>5. CASE \E t \in Tasks : "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                 (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
+      <3>1. PICK t \in Tasks, k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+              (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
         BY <2>5
-      <3>2. FreeStorage \in Storages /\ {src} \in SUBSET Ids
-        BY <3>1 DEF FreeStorage
+      <3>2. FreeStorage \in Storages /\ R \in SUBSET Ids
+        BY <3>1 DEF FreeStorage, SourceSets
       <3> QED
         BY <3>1, <3>2, StepDerive, DeriveDst DEF IndInv
     <2>6. CASE \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)

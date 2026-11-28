@@ -175,14 +175,14 @@ mod device {
     use ::storage::protocol::{
         Extent, FabricExport, Link, LinkEnd, Priority, Region, Span, TaskFailure, TaskStatus,
     };
-    use ::storage::{Claimant, Client, Sharing};
+    use ::storage::{Claimant, Client, Location, Sharing};
     use platform::{DeviceAllocation, DeviceId, HandleType, PeerMapping, ShareableHandle};
 
     use super::{endpoint, first_difference, rdma_host};
     use crate::server::{
-        PEER_SECRET, Running, helper, host, key, peer_head, scope, tensor, worker,
+        PEER_SECRET, Running, epoch_worker, helper, host, key, peer_head, scope, tensor, worker,
     };
-    use crate::transfer::device::{device_bytes, gpus, publish_device_whole, record};
+    use crate::transfer::device::{device_bytes, gpus, mapped, publish_device_whole, record};
     use crate::transfer::{end_of, pattern, remote_region, span, tensor_region, transfer_pid};
 
     /// The bytes each span of the READ test moves: many chunks of a READ.
@@ -851,6 +851,71 @@ mod device {
              imports still",
             ended.elapsed()
         );
+    }
+
+    /// A worker of an epoch on one host derives a read-only weight from another host's
+    /// read-only copy, which that host's epoch retains: the derivation names no source of its own
+    /// host, its span READs the other host's tensor (over the NVLink fabric, by the handle the
+    /// exposure names), and the weight is published, read-only and whole, once the copy landed.
+    #[test]
+    #[ignore = "requires a CUDA device whose allocations export fabric handles (IMEX), a usable RDMA port and NIXL"]
+    fn a_weight_is_derived_from_another_hosts_copy() {
+        let source_host = rdma_host(true);
+        let destination_host = rdma_host(true);
+        let [first] = gpus::<1>();
+        let last = DeviceId(DeviceId::count().unwrap() - 1);
+        let granularity = DeviceAllocation::granularity(first).unwrap();
+        let bytes = 4 * granularity;
+        let contents = pattern(bytes, 17);
+
+        let mut source_head = peer_head(&source_host.socket);
+        let claim = source_head
+            .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+            .unwrap();
+        let mut source_worker = epoch_worker(&source_host.socket, scope("text", 0), 1, claim);
+        let at = Location::Device {
+            gpu: first.uuid().unwrap().0,
+        };
+        let _source = publish_device_whole(
+            &mut source_worker,
+            vec![tensor(key(1), "weight", 0, 0, Sharing::Shared)],
+            &[(record(first, bytes), &contents)],
+        );
+
+        let mut destination_head = peer_head(&destination_host.socket);
+        let claim = destination_head
+            .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
+            .unwrap();
+        let mut destination_worker =
+            epoch_worker(&destination_host.socket, scope("text", 0), 2, claim);
+        let target = Location::Device {
+            gpu: last.uuid().unwrap().0,
+        };
+        let mut derived = tensor(key(9), "weight", 0, 0, Sharing::Shared);
+        derived.bytes = bytes as u64;
+        let read = span(
+            remote_region(
+                &endpoint(&source_host.socket),
+                Region::Tensor {
+                    key: key(1),
+                    at: Some(at),
+                },
+            ),
+            0,
+            Region::Tensor {
+                key: key(9),
+                at: Some(target),
+            },
+            0,
+            bytes as u64,
+        );
+        let observed = destination_worker
+            .derive(target, derived, vec![read])
+            .unwrap();
+        assert!(observed >= bytes as u64, "{observed}");
+        let (held, access) = mapped(&mut destination_worker, key(9), target);
+        assert_eq!(access, Sharing::Shared);
+        assert_eq!(first_difference(&held, &contents), None);
     }
 
     /// The fabric handles a Transfer Server exported end with its process: once the source

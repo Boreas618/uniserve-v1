@@ -1,10 +1,13 @@
 //! Derived storage: a worker's read-only tensor on a GPU, filled from read-only tensors of this
-//! host its scope and epoch retains (`Request::Derive`): a weight of a new parallel
-//! configuration resharded from the copies the previous epoch holds.
+//! host its scope and epoch retains, or of another host (`Request::Derive`): a weight of a new
+//! parallel configuration resharded from the copies the previous epoch holds, on this host or on
+//! the host the deployment moves from.
 //!
-//! The ledger admits the derivation ([`Input::Derive`]): every source a read-only tensor the
-//! worker's epoch retains, the key with no copy at the location, the storage counted on its
-//! deployment's quota at once. This module carries out the ledger's [`Derive`]: the Transfer
+//! The ledger admits the derivation ([`Input::Derive`]): every source of this host a read-only
+//! tensor the worker's epoch retains, the key with no copy at the location, the storage counted
+//! on its deployment's quota at once. A source of another host ([`Region::Remote`]) is that
+//! host's to check: its server exposes the range for the copy only while it holds the tensor
+//! there, read-only, and a copy that finds it gone fails the derivation. This module carries out the ledger's [`Derive`]: the Transfer
 //! Server creates the device storage, then copies the request's spans into it as one task, and
 //! the task's end goes back to the ledger ([`Derive::done`] once every copy landed,
 //! [`Derive::failed`] otherwise). Only then does the key lie in the storage, read-only, retained
@@ -86,8 +89,10 @@ impl Server {
             key: tensor.key,
             at: Some(location),
         };
-        // The sources, each a tensor of this host at a location the span states: the ledger
-        // admits the derivation only when the worker's epoch retains every one, read-only.
+        // The sources of this host, each a tensor at a location the span states: the ledger
+        // admits the derivation only when the worker's epoch retains every one, read-only. A
+        // source of another host is a tensor there, which that host's server checks as it
+        // exposes the range to this host's Transfer Server.
         let mut sources: BTreeSet<TensorId> = BTreeSet::new();
         for span in spans {
             if span.destination != target {
@@ -95,12 +100,18 @@ impl Server {
                     "{what}: a span writes the derived tensor alone"
                 )));
             }
-            let Region::Tensor { key, at: Some(at) } = &span.source else {
-                return Err(invalid(&format!(
-                    "{what}: a span reads a tensor of this host at a stated location"
-                )));
-            };
-            sources.insert((*key, self.names.location_id(*at)?));
+            match &span.source {
+                Region::Tensor { key, at: Some(at) } => {
+                    sources.insert((*key, self.names.location_id(*at)?));
+                }
+                Region::Remote { region, .. } if matches!(**region, Region::Tensor { .. }) => {}
+                _ => {
+                    return Err(invalid(&format!(
+                        "{what}: a span reads a tensor of this host at a stated location, or a \
+                         tensor of another host"
+                    )));
+                }
+            }
         }
         let location_id = self.names.location_id(location)?;
         let tag = self.derives.next;

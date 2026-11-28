@@ -2206,9 +2206,10 @@ pub open spec fn spec_deriving(state: StorageState) -> bool {
 
 /// `Derive(p, t, k, l, s, bytes, srcs, prio)` in `DeviceStorage.tla`: storage `storage` of `bytes`
 /// is created at `location` for `proc_id`'s derivation of the read-only `key`, which has no copy
-/// there, from `sources`, read-only tensors `proc_id`'s scope and epoch retains (a get before);
-/// the quota counts it at once and refuses a derivation past it. Nothing lies in the storage
-/// until the derivation ends (`spec_derived`).
+/// there, from `sources`, read-only tensors of this host `proc_id`'s scope and epoch retains (a
+/// get before), or none when the derivation's copies read another host's storage alone; the
+/// quota counts it at once and refuses a derivation past it. Nothing lies in the storage until
+/// the derivation ends (`spec_derived`).
 pub open spec fn spec_derive(
     pre: DeviceStorageSpec,
     post: DeviceStorageSpec,
@@ -2223,7 +2224,6 @@ pub open spec fn spec_derive(
     &&& pre.is_held(proc_id)
     &&& !pre.storages.contains_key(storage)
     &&& !pre.tensors.contains_key((key, location))
-    &&& !sources.is_empty()
     &&& forall|x: TensorId| #[trigger] sources.contains(x) ==> {
         &&& pre.tensors.contains_key(x)
         &&& pre.tensors[x].access == TensorAccess::Shared

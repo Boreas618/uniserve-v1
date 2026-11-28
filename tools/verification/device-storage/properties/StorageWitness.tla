@@ -34,6 +34,8 @@ NoRelocation == ~\E id \in Ids : Exists(id) /\ sto[ten[id].sto].origin # None
 NoPrune == ~\E p \in Procs : proc[p].st = "gone"
 \* A derived tensor is published.
 NoDerived == ~\E t \in Tasks : task[t].dst = "published"
+\* A derivation that names no source of this host (its copies read another host) publishes.
+NoRemoteDerived == ~\E t \in Tasks : task[t].dst = "published" /\ task[t].regions = {}
 \* A derivation fails with chunks left that no one cancelled: its Transfer Server was lost mid-copy.
 NoLostDerive == ~\E t \in Tasks : task[t].dst = "failed" /\ task[t].left > 0 /\ ~task[t].cancel
 \* A session opened under the claim closes after its opener's connection closed.

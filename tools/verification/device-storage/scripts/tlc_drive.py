@@ -225,6 +225,8 @@ SimCancel(p, t) == TRUE /\ Cancel(p, t) /\ Same
 SimSubmit(p, t, src, dst, prio, dl) == TRUE /\ Submit(p, t, {{src}}, {{dst}}, prio, dl) /\ Same
 SimDerive(p, t, k, l, b, src, prio) ==
     "derive" \in Env /\ Free # {{}} /\ Derive(p, t, k, l, FreeStorage, b, {{src}}, prio) /\ Same
+SimDeriveRemote(p, t, k, l, b, prio) ==
+    "derive" \in Env /\ Free # {{}} /\ Derive(p, t, k, l, FreeStorage, b, {{}}, prio) /\ Same
 (* A derivation's end that publishes its key, and one that frees its storage. *)
 SimDerivePublish(t, b) == DeriveEnd(t, b) /\ task'[t].dst = "published" /\ Same
 SimDeriveFail(t, b) == DeriveEnd(t, b) /\ task'[t].dst = "failed" /\ Same
@@ -353,6 +355,10 @@ SIM_NEXT: tuple[tuple[str, str], ...] = (
     (
         "Derive",
         r"\E p \in Procs, t \in Tasks, k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities : SimDerive(p, t, k, l, b, src, prio)",
+    ),
+    (
+        "DeriveRemote",
+        r"\E p \in Procs, t \in Tasks, k \in Keys, l \in Locs, b \in Sizes, prio \in Priorities : SimDeriveRemote(p, t, k, l, b, prio)",
     ),
     ("DerivePublish", r"\E t \in Tasks, b \in Sizes : SimDerivePublish(t, b)"),
     ("DeriveFail", r"\E t \in Tasks, b \in Sizes : SimDeriveFail(t, b)"),
@@ -661,13 +667,17 @@ fn input(w: &[&str]) -> Input {
             key: Key([num(w[2]); 32]),
             location: num(w[3]),
             bytes: num(w[4]),
-            sources: w[5]
-                .split(',')
-                .map(|x| {
-                    let f: Vec<&str> = x.split(':').collect();
-                    (Key([num(f[0]); 32]), num(f[1]))
-                })
-                .collect(),
+            sources: if w[5] == "-" {
+                Vec::new()
+            } else {
+                w[5]
+                    .split(',')
+                    .map(|x| {
+                        let f: Vec<&str> = x.split(':').collect();
+                        (Key([num(f[0]); 32]), num(f[1]))
+                    })
+                    .collect()
+            },
             meta: Vec::new(),
             tag: num(w[6]),
         },
@@ -2216,6 +2226,33 @@ class Replay:
         src: Any,
         prio: int,
     ) -> Any:
+        return self._derive(pre, post, p, t, k, loc, b, frozenset({src}), prio)
+
+    def on_derive_remote(
+        self,
+        pre: Tla,
+        post: Tla,
+        p: Any,
+        t: Any,
+        k: Any,
+        loc: Any,
+        b: int,
+        prio: int,
+    ) -> Any:
+        return self._derive(pre, post, p, t, k, loc, b, frozenset(), prio)
+
+    def _derive(
+        self,
+        pre: Tla,
+        post: Tla,
+        p: Any,
+        t: Any,
+        k: Any,
+        loc: Any,
+        b: int,
+        srcs: frozenset[Any],
+        prio: int,
+    ) -> Any:
         # The server admits a derivation's task beside the machine: its Transfer Server
         # connected and the task free; the machine admits the derivation itself.
         sym = self.sym
@@ -2226,15 +2263,24 @@ class Replay:
         s = post.task[t]["dsto"]
         tag = self.next_tag()
         self.derive_tag[t] = tag
+        src_arg = (
+            ",".join(
+                f"{sym.key[src[0]]}:{sym.loc[src[1]]}"
+                for src in sorted(
+                    srcs, key=lambda x: (sym.key[x[0]], sym.loc[x[1]])
+                )
+            )
+            if srcs
+            else "-"
+        )
         resp = self.take(
-            f"derive {sym.proc[p]} {sym.key[k]} {sym.loc[loc]} {b} "
-            f"{sym.key[src[0]]}:{sym.loc[src[1]]} {tag}"
+            f"derive {sym.proc[p]} {sym.key[k]} {sym.loc[loc]} {b} {src_arg} {tag}"
         )
         self.task[t] = {
             "st": "run",
             "owner": p,
             "prio": prio,
-            "regions": frozenset({src}),
+            "regions": srcs,
             "cancel": False,
             "deadline": False,
             "left": sym.chunks,
