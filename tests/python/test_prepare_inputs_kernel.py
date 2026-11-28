@@ -43,6 +43,12 @@ NONE = 0xFFFFFFFF
 MASK = 0xFFFFFFFF
 #: A page column's value that names no page, as an int64.
 NO_PAGE = -1
+#: The bits of a row's ``refused`` word: a token names an entry it may not
+#: write; an entry names a page past the arena's bound.
+DENIED = 1
+BEYOND = 2
+#: An arena bound past every page a test's tables name.
+UNBOUNDED = 1 << 62
 
 
 def philox4x32_10(counter: list[int], key: list[int]) -> list[int]:
@@ -135,14 +141,20 @@ def launch(
     seeds: torch.Tensor | None = None,
     state_tables: torch.Tensor | None = None,
     state_aligns: torch.Tensor | None = None,
+    state_bytes: torch.Tensor | None = None,
     staged_following: torch.Tensor | None = None,
+    bound: int = UNBOUNDED,
+    align: int = 256,
+    page_bytes: int = 256,
     block: int = 4,
 ) -> dict[str, torch.Tensor]:
     """One launch over ``rows`` and ``tables``, its outputs by name.
 
     ``rows`` is ``[rows, 6]`` and ``tables`` ``[layers, rows, pages]``; every
     input the call is not given is empty or inert, and every output is filled
-    with a sentinel first.
+    with a sentinel first. ``bound`` is the bytes of the arena a table entry
+    may name, ``align`` and ``page_bytes`` a KV page's alignment and bytes;
+    a state page's bytes default to its field's alignment.
     """
     count = rows.shape[0]
     layers, _, pages = tables.shape
@@ -172,6 +184,8 @@ def launch(
         fields, columns = 0, 1
     else:
         _, fields, columns = state_tables.shape
+    if state_bytes is None:
+        state_bytes = state_aligns.to(torch.int64)
     if staged_following is None:
         staged_following = u32([NONE] * count)
 
@@ -209,6 +223,10 @@ def launch(
         state_aligns,
         staged_following,
         *outputs.values(),
+        i64([bound]),
+        state_bytes,
+        align,
+        page_bytes,
         tokens,
         layers,
         pages,
@@ -517,3 +535,86 @@ def test_a_row_states_its_live_pages_and_the_last_boundary_every_field_holds(
         for f, align in enumerate(aligns)
         for index in (tables[0][f][1], tables[1][f][3], NONE, NONE)
     ]
+
+
+def test_a_kv_page_past_the_arenas_bound_takes_no_slot_and_refuses_its_row(
+    kernel: ModuleType,
+) -> None:
+    page, align, page_bytes = 4, 1024, 3072
+    # Three decode rows of one token at position 5, in each row's page 1. The
+    # arena holds 10 · 1024 bytes: row 0's index 7 spans [7168, 10240), the
+    # last page inside; row 1's index 8 spans [8192, 11264), reaching past the
+    # bound by one page's tail; row 2's index 4000 lies far past it, as an
+    # entry of a page the arena gave back does. Row 2 is staged: the bound
+    # refuses a staged row too.
+    lengths = torch.tensor([5, 5, 0, 0], dtype=torch.int32).cuda()
+    positions_of = torch.tensor([5, 5, 0, 0], dtype=torch.int32).cuda()
+    rows = u32(
+        [
+            0, 0, 1, 1, 0, NONE,
+            1, 1, 1, 1, 0, NONE,
+            2, 2, 1, 1, 5, 5,
+        ]
+    ).reshape(3, 6)  # fmt: skip
+    out = launch(
+        kernel,
+        rows=rows,
+        tables=u32([0, 7, 0, 8, 0, 4000]).reshape(1, 3, 2),
+        tokens=3,
+        width=1,
+        page=page,
+        lengths=lengths,
+        logical=positions_of,
+        sampling=positions_of,
+        future=u32([11, 12, 0, 0]).reshape(4, 1),
+        future_parents=torch.full((4, 1), -1, dtype=torch.int32).cuda(),
+        staged=u32([NONE, NONE, 99]),
+        bound=10 * 1024,
+        align=align,
+        page_bytes=page_bytes,
+    )
+
+    assert as_int(out["slots"][0]) == [7 * 4 + 1, NONE, NONE]
+    assert as_int(out["refused"]) == [0, DENIED | BEYOND, BEYOND]
+
+
+def test_a_state_page_past_the_arenas_bound_is_no_page_and_refuses_its_row(
+    kernel: ModuleType,
+) -> None:
+    page, columns = 4, 2
+    # One layer field of pages aligned at 256 that span 512 bytes, in an arena
+    # that holds 4096 bytes. Row 0's live page 7 spans [1792, 2304), inside;
+    # row 1's live page 15 spans [3840, 4352), past the bound; row 2's live
+    # page 3 is inside, its checkpoint after position 4 at page 64 past it.
+    tables = [[[7, NONE]], [[15, NONE]], [[3, 64]]]
+    flat = [entry for row in tables for field in row for entry in field]
+    rows = u32(
+        [
+            0, 0, 1, 1, 0, NONE,
+            1, 1, 1, 1, 0, NONE,
+            2, 2, 2, 2, 0, NONE,
+        ]
+    ).reshape(3, 6)  # fmt: skip
+    out = launch(
+        kernel,
+        rows=rows,
+        tables=u32([NONE] * 3).reshape(1, 3, 1),
+        tokens=4,
+        width=2,
+        page=page,
+        lengths=torch.tensor([1, 1, 3, 0], dtype=torch.int32).cuda(),
+        state_tables=u32(flat).reshape(3, 1, columns),
+        state_aligns=u32([256]),
+        state_bytes=i64([512]),
+        bound=4096,
+    )
+
+    assert as_int(out["state_pages"].flatten()) == [7 * 256, NO_PAGE, 3 * 256]
+    assert as_int(out["checkpoint_pages"].flatten()) == [
+        NO_PAGE,
+        NO_PAGE,
+        NO_PAGE,
+    ]
+    # Every row writes no KV entry: their tables name no page, a denial of
+    # each; rows 1 and 2 name a state page past the bound.
+    assert as_int(out["refused"]) == [DENIED, DENIED | BEYOND, DENIED | BEYOND]

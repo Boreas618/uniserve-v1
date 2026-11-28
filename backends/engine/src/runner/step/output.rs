@@ -350,29 +350,63 @@ pub(crate) fn calls_output(
     Ok(output)
 }
 
-/// Fails every call one of whose `prepare_inputs` rows the device refused (`denied[row]` set):
-/// a token of the row the device placed named an entry it may not write and wrote nothing, so
-/// the call fails as an invariant violation, as one the host refused ([`refuse`]). A step's
-/// `prepare_inputs` rows are the batch's rows, which their calls own.
+/// The bit of a `prepare_inputs` row's refusals (`evoserve::progress::PrepareArgs::refused`)
+/// for a token the device placed that names an entry it may not write.
+pub(crate) const DENIED: u32 = 1;
+
+/// The bit of a `prepare_inputs` row's refusals for an entry that names a page past the arena's
+/// held extent (`crate::memory::pool::Extent`).
+pub(crate) const BEYOND: u32 = 2;
+
+/// What a call one of whose entries names a page past the arena's held extent is failed with.
+pub(crate) const PAST_EXTENT: &str = "a page table entry names a page past the arena's held extent";
+
+/// Fails every call one of whose `prepare_inputs` rows the device refused (`denied[row]`
+/// nonzero), as an invariant violation, as one the host refused ([`refuse`]):
+///
+/// - [`BEYOND`]: an entry of the row's tables names a page whose bytes reach past the extent of
+///   the arena the step was staged with, which took no slot or page; the call states
+///   [`PAST_EXTENT`];
+/// - [`DENIED`]: a token of the row the device placed named an entry it may not write, and wrote
+///   nothing.
+///
+/// A step's `prepare_inputs` rows are the batch's rows, which their calls own.
 pub(crate) fn deny(calls: &mut [CallOutput], columns: &Columns, denied: &[u32]) {
     for (index, call) in columns.rows.calls.iter().enumerate() {
         let rows = call.rows.start as usize..call.rows.end as usize;
         let refused = rows
             .into_iter()
-            .any(|row| denied.get(row).is_some_and(|flag| *flag != 0));
-        if !refused {
+            .filter_map(|row| denied.get(row))
+            .fold(0, |bits, flag| bits | flag);
+        if refused == 0 {
             continue;
         }
 
-        tracing::error!(
-            call = index,
-            slot = call.slot,
-            "the device refused a write of a call outside the entries its owner may write"
-        );
+        let message = if refused & BEYOND != 0 {
+            tracing::error!(call = index, slot = call.slot, "{PAST_EXTENT}");
+            Some(PAST_EXTENT.to_owned())
+        } else if refused & DENIED != 0 {
+            tracing::error!(
+                call = index,
+                slot = call.slot,
+                "the device refused a write of a call outside the entries its owner may write"
+            );
+            None
+        } else {
+            // A bit the kernel does not state: the call fails all the same.
+            tracing::error!(
+                call = index,
+                slot = call.slot,
+                refused,
+                "the device refused a call's row for a reason the base does not know"
+            );
+            None
+        };
         if let Some(entry) = calls.get_mut(index) {
             *entry = CallOutput {
                 status: CallStatus::Error,
                 error_code: Some(ErrorCode::InvariantViolation),
+                error_message: message,
                 ..performed()
             };
         }
@@ -466,10 +500,22 @@ mod tests {
         let completed = || vec![performed(), performed()];
 
         let mut calls = completed();
-        deny(&mut calls, &columns, &[0, 0, 1]);
+        deny(&mut calls, &columns, &[0, 0, DENIED]);
         assert_eq!(calls[0].status, CallStatus::Ok);
         assert_eq!(calls[1].status, CallStatus::Error);
         assert_eq!(calls[1].error_code, Some(ErrorCode::InvariantViolation));
+        assert_eq!(calls[1].error_message, None);
+
+        // A row whose entry names a page past the arena's extent fails its call by name, whatever
+        // else the row was refused.
+        for refused in [BEYOND, BEYOND | DENIED] {
+            let mut calls = completed();
+            deny(&mut calls, &columns, &[refused, 0, 0]);
+            assert_eq!(calls[0].status, CallStatus::Error);
+            assert_eq!(calls[0].error_code, Some(ErrorCode::InvariantViolation));
+            assert_eq!(calls[0].error_message.as_deref(), Some(PAST_EXTENT));
+            assert_eq!(calls[1].status, CallStatus::Ok);
+        }
 
         let mut calls = completed();
         deny(&mut calls, &columns, &[0, 0, 0]);

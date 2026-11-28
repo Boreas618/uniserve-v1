@@ -159,6 +159,19 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
                 ),
             ));
         }
+        // A KV entry names the bytes `[index · align, index · align + page_bytes)` of the arena,
+        // which the kernel checks against the bound: at no alignment every entry would name the
+        // arena's first page, and a page of no bytes would be checked by its start alone.
+        if args.align == 0 || args.page_bytes == 0 {
+            return Err(refused(
+                PrepareInputs::NAME,
+                format!(
+                    "pages of {} bytes at an alignment of {}: a page of bytes at an alignment \
+                     expected",
+                    args.page_bytes, args.align
+                ),
+            ));
+        }
 
         operand("the lengths", args.lengths, DType::I32, &[Some(slots)])?;
         operand(
@@ -221,6 +234,13 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
             args.staged_following,
             DType::U32,
             &[Some(rows)],
+        )?;
+        operand("the arena's bound", args.bound, DType::I64, &[Some(1)])?;
+        operand(
+            "the state page bytes",
+            args.state_bytes,
+            DType::I64,
+            &[Some(fields)],
         )?;
         operand("the ids", args.ids, DType::U32, &[Some(tokens)])?;
         operand("the parents", args.parents, DType::I32, &[Some(tokens)])?;
@@ -307,6 +327,10 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
                 ("refused", pointer(DType::U32)),
                 ("following", pointer(DType::U32)),
                 ("drawn", pointer(DType::I32)),
+                ("bound", pointer(DType::I64)),
+                ("state_bytes", pointer(DType::I64)),
+                ("align", INTEGER),
+                ("page_bytes", INTEGER),
                 ("tokens", INTEGER),
                 ("layers", INTEGER),
                 ("pages", INTEGER),
@@ -349,6 +373,10 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
                 Arg::Write(args.refused),
                 Arg::Write(args.following),
                 Arg::Write(args.drawn),
+                Arg::Read(args.bound),
+                Arg::Read(args.state_bytes),
+                Arg::from(args.align),
+                Arg::from(args.page_bytes),
                 Arg::from(tokens),
                 Arg::from(layers),
                 Arg::from(pages),

@@ -56,6 +56,19 @@ step:
   page none otherwise. A page is stated as its byte offset in the arena,
   ``index · align``, and ``NO_PAGE`` (-1 as an int64) for none.
 
+Every entry turned into an address is checked against the arena the step may
+address: ``bound[0]`` is the bytes of the arena, from its start, whose pages a
+table names (the region's units the arena holds; the step pages and the spare
+segments past them are no table's), read on every replay, since the arena gives
+units back and takes them again while graphs replay. A KV entry ``index`` names
+the bytes ``[index · align, index · align + page_bytes)``, ``align`` and
+``page_bytes`` the call's page alignment and page bytes, and a state entry of
+field ``f`` the bytes ``[index · state_aligns[f], index · state_aligns[f] +
+state_bytes[f])``: an entry whose bytes reach past the bound takes no cache slot
+(``NONE``) or no page (``NO_PAGE``), so no kernel writes through it, and sets
+bit 1 of its row's ``refused``, whichever token or field it is; the base fails
+the row's call naming it. Bit 0 of ``refused`` is the denial below.
+
 ``rows[r] = (slot, first, count, extent, draw, start)``: the row's slot (its
 row of the slot tables), its first token in the step, its tokens, the tokens it
 takes in the step's layout, and, for a staged row, the draw and cache positions
@@ -63,9 +76,9 @@ of its first token; a row whose ``start`` is ``NONE`` continues at its slot's
 length. A row's ``length + count`` is the keys its last token sees.
 ``tables[l, r]`` is row ``r``'s page table in layer ``l``, the call's own, and
 ``writable[r]`` its writable bits, nonzero where a batch may write the entry's
-block. ``refused[r]`` is 1 when a token of row ``r`` that the device places
-would write an entry it may not, 0 otherwise; the host fails the row's call on
-it.
+block. Bit 0 of ``refused[r]`` is set when a token of row ``r`` that the device
+places would write an entry it may not, bit 1 when an entry of the row names a
+page past ``bound`` (above); the host fails the row's call on either.
 """
 
 import triton
@@ -82,6 +95,11 @@ NO_PAGE = tl.constexpr(-1)
 
 # The fields of a row of `rows`.
 FIELDS = tl.constexpr(6)
+
+# The bits of a row's `refused` word: a token the device places names an
+# entry it may not write; an entry names a page past the arena's bound.
+DENIED = tl.constexpr(1)
+BEYOND = tl.constexpr(2)
 
 
 @triton.jit
@@ -103,15 +121,20 @@ def _state_pages(
     count,
     state_tables,
     state_aligns,
+    state_bytes,
     checkpoints,
     state_pages,
     checkpoint_pages,
     fields,
     columns,
+    bound,
     page_tokens: tl.constexpr,
     FIELD_BLOCK: tl.constexpr,  # noqa: N803
 ):
     """Row ``row``'s live and checkpoint pages of every layer field.
+
+    Returns ``BEYOND`` when a page of them lies past ``bound`` bytes of the
+    arena, 0 otherwise: such a page is stated as ``NO_PAGE``.
 
     ``state_tables`` is ``[rows, fields, columns]``: the table of row ``row``
     and field ``f`` begins at ``(row · fields + f) · columns``. A boundary ``b``
@@ -148,11 +171,14 @@ def _state_pages(
     tl.store(checkpoints + row, checkpoint.to(tl.uint32))
 
     # Each field's live page (column 0) and the kept checkpoint's page, as
-    # byte offsets: `index · align` in int64, `NO_PAGE` for none.
+    # byte offsets: `index · align` in int64, `NO_PAGE` for none and for a page
+    # whose bytes reach past the bound.
+    beyond_any = tl.zeros([FIELD_BLOCK], dtype=tl.int32)
     for start in range(0, fields, FIELD_BLOCK):
         f = start + tl.arange(0, FIELD_BLOCK)
         inside = f < fields
         align = tl.load(state_aligns + f, mask=inside, other=0).to(tl.int64)
+        span = tl.load(state_bytes + f, mask=inside, other=0)
         live = tl.load(
             table + f.to(tl.int64) * columns, mask=inside, other=NONE
         )
@@ -161,11 +187,25 @@ def _state_pages(
             mask=inside & (kept > 0),
             other=NONE,
         )
-        live_page = tl.where(live == NONE, NO_PAGE, live.to(tl.int64) * align)
-        held_page = tl.where(held == NONE, NO_PAGE, held.to(tl.int64) * align)
+        live_beyond = (
+            inside & (live != NONE) & (live.to(tl.int64) * align + span > bound)
+        )
+        held_beyond = (
+            inside & (held != NONE) & (held.to(tl.int64) * align + span > bound)
+        )
+        live_page = tl.where(
+            (live == NONE) | live_beyond, NO_PAGE, live.to(tl.int64) * align
+        )
+        held_page = tl.where(
+            (held == NONE) | held_beyond, NO_PAGE, held.to(tl.int64) * align
+        )
         at = f.to(tl.int64) * rows_count + row
         tl.store(state_pages + at, live_page, mask=inside)
         tl.store(checkpoint_pages + at, held_page, mask=inside)
+        beyond_any = tl.maximum(
+            beyond_any, (live_beyond | held_beyond).to(tl.int32)
+        )
+    return tl.where(tl.max(beyond_any, axis=0) > 0, BEYOND, 0)
 
 
 @triton.jit
@@ -196,6 +236,10 @@ def prepare_inputs(
     refused,  # *u32 [rows]
     following,  # *u32 [tokens]
     drawn,  # *i32 [tokens]
+    bound,  # *i64 [1]: the bytes of the arena a table entry may name
+    state_bytes,  # *i64 [fields]: the bytes of a page of each layer field
+    align,  # the byte alignment of a page of `tables`, which an entry counts in
+    page_bytes,  # the bytes of a page of `tables`
     tokens,  # the step's tokens: the stride of `draws` and of `slots`
     layers,  # the layers of `tables` and `slots`
     pages,  # columns per row of `tables`
@@ -236,24 +280,34 @@ def prepare_inputs(
     end_pos = length + count
     tl.store(seq_lens + row, end_pos.to(tl.uint32))
 
-    _state_pages(
+    # The bytes of the arena a table entry may name, as the arena holds them
+    # now: read at every replay, never captured.
+    held_bytes = tl.load(bound)
+    page_align = align.to(tl.int64)
+    page_span = page_bytes.to(tl.int64)
+
+    state_beyond = _state_pages(
         row,
         rows_count,
         length,
         count,
         state_tables,
         state_aligns,
+        state_bytes,
         checkpoints,
         state_pages,
         checkpoint_pages,
         fields,
         columns,
+        held_bytes,
         page_tokens,
         FIELD_BLOCK,
     )
 
-    # Whether a token the device places names an entry it may not write.
+    # Whether a token the device places names an entry it may not write, and
+    # whether any token names a page past the arena's bound.
     denied_any = tl.zeros([block], dtype=tl.int32)
+    beyond_any = tl.zeros([block], dtype=tl.int32)
     for start in range(0, extent, block):
         t = start + tl.arange(0, block)
         inside = t < extent
@@ -327,9 +381,19 @@ def prepare_inputs(
                 table + layer * layer_stride + page, mask=in_table, other=NONE
             ).to(tl.int64)
             entry = index * page_tokens + within
+            # A page whose bytes reach past the arena's bound is no page the
+            # arena holds: the token writes nothing there, and its row is
+            # refused whatever the token is.
+            beyond = (
+                real
+                & (index != NONE)
+                & (index * page_align + page_span > held_bytes)
+            )
             # A slot is a u32 below `NONE`; the host sizes the arena so every
             # page's slots are, and an entry past them writes nothing.
-            writes = (index != NONE) & (allowed != 0) & (entry < NONE)
+            writes = (
+                (index != NONE) & (~beyond) & (allowed != 0) & (entry < NONE)
+            )
             tl.store(
                 slots + layer * tokens + at,
                 tl.where(writes, entry, NONE).to(tl.uint32),
@@ -337,6 +401,7 @@ def prepare_inputs(
             )
             denied = real & (~is_staged) & (~writes)
             denied_any = tl.maximum(denied_any, denied.to(tl.int32))
+            beyond_any = tl.maximum(beyond_any, beyond.to(tl.int32))
 
         # The token after each token: a staged token's next staged token
         # within the row, the row's last the prompt token after the chunk; a
@@ -368,4 +433,8 @@ def prepare_inputs(
             drawn + at, tl.where(real, drawn_at, 0).to(tl.int32), mask=inside
         )
 
-    tl.store(refused + row, tl.max(denied_any, axis=0).to(tl.uint32))
+    denied_bit = tl.where(tl.max(denied_any, axis=0) > 0, DENIED, 0)
+    beyond_bit = tl.where(tl.max(beyond_any, axis=0) > 0, BEYOND, 0)
+    tl.store(
+        refused + row, (denied_bit | beyond_bit | state_beyond).to(tl.uint32)
+    )

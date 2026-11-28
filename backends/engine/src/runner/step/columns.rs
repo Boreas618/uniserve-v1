@@ -49,6 +49,7 @@
 //! | [`Column::Seeds`] | U32 `[R, 2]` | each row's random stream, its key's low and high words | `0` |
 //! | [`Column::StagedIds`] | U32 `[T]` | the ids the host stages, a prompt's; [`NOT_STAGED`] for a token its slot's progress supplies | [`NOT_STAGED`] |
 //! | [`Column::StagedFollowing`] | U32 `[R]` | the prompt token after each staged row's last token (`evoserve::progress::PrepareArgs::staged_following`); [`NO_SLOT`] where the row's own choice comes next | [`NO_SLOT`] |
+//! | [`Column::Bound`] | I64 `[1]` | the bytes of the arena's region it held when the step was staged, which a table entry may name (`evoserve::progress::PrepareArgs::bound`) | |
 //!
 //! ## Token ids
 //!
@@ -89,6 +90,14 @@
 //! out on no request slot ([`without_writes`]), so they gather the padding row of every table,
 //! whose entries name no page, and write nothing; neither does the commit or the recurrent state
 //! of any of its rows.
+//!
+//! Every entry `prepare_inputs` turns into an address, a KV page or a state page, is checked on
+//! the device against [`Column::Bound`]: the extent of the arena's region it held when the step
+//! was staged (`crate::memory::pool::Extent`). A column, not a word the arena writes, so every
+//! replay reads the extent of its own step, in the order the worker issued the steps and the
+//! arena's changes of segments: a give-back shrinks the extent before it unmaps a segment, and a
+//! restore grows it only once the segment is mapped again. An entry past it takes no slot and no
+//! page, and fails its row's call by name (`output::deny`).
 //!
 //! ## Request slots
 //!
@@ -143,6 +152,7 @@ pub(crate) enum Column {
     Seeds,
     StagedIds,
     StagedFollowing,
+    Bound,
 }
 
 /// The fields of a row of [`Column::Sampled`], as `evoserve::progress::CommitArgs::sampled`
@@ -155,13 +165,17 @@ impl Column {
         match self {
             Self::Positions => DType::I32,
             Self::Parameters => DType::F32,
+            Self::Bound => DType::I64,
             _ => DType::U32,
         }
     }
 
-    /// The bytes of one element: every column's elements are four bytes.
+    /// The bytes of one element: four, but the arena's eight-byte extent.
     const fn element(self) -> u64 {
-        4
+        match self {
+            Self::Bound => 8,
+            _ => 4,
+        }
     }
 
     /// The elements of the column in a layout of `rows` rows, `logits` logits rows and `tokens`
@@ -174,7 +188,7 @@ impl Column {
             Self::Parameters => logits * PARAMETER_COLUMNS as usize,
             Self::Adjustments => logits * 2,
             Self::Sampled => rows * SAMPLED_FIELDS,
-            Self::LiveTokens => 1,
+            Self::LiveTokens | Self::Bound => 1,
             Self::Progress => rows * PROGRESS_FIELDS,
             Self::Seeds => rows * 2,
             _ => rows,
@@ -530,7 +544,8 @@ pub(crate) fn without_writes(columns: &Columns, refused: &[Refusal]) -> Result<C
 /// empty when no row bans a token).
 ///
 /// `slots` is the runner's request slots, whose count is also the padding row of the pooled
-/// page tables and of the slot state; `vocabulary` is the width of a logit row.
+/// page tables and of the slot state; `vocabulary` is the width of a logit row; `bound` the
+/// bytes of the arena's region it holds now ([`Column::Bound`]).
 ///
 /// # Errors
 ///
@@ -540,7 +555,7 @@ pub(crate) fn without_writes(columns: &Columns, refused: &[Refusal]) -> Result<C
 /// length or offset, or columns the sampler's encoders refuse; [`Error::Invariant`] for a
 /// bucket larger than the layout or a mapping of more tokens than the bucket's.
 pub(crate) fn fill(
-    (layout, slots, vocabulary): (&Layout, u32, u32),
+    (layout, slots, vocabulary, bound): (&Layout, u32, u32, u64),
     columns: &Columns,
     bucket: &Bucket,
     block: &mut [u8],
@@ -744,6 +759,11 @@ pub(crate) fn fill(
         layout.put(block, Column::StagedFollowing, &following)?;
     }
 
+    // The arena's extent as the worker issues the step: what its tables' entries may name.
+    let bound =
+        i64::try_from(bound).map_err(|_| Error::Invariant(format!("an arena of {bound} bytes")))?;
+    layout.put(block, Column::Bound, &[bound])?;
+
     // ---- Logits columns: what each logits row samples under ----
 
     // A packed step's logits row `r` is its row `r`'s, the logits of the last token of the row's
@@ -911,6 +931,9 @@ mod tests {
     use std::borrow::Cow;
     use storage::runtime::GroupId;
 
+    /// The arena's extent the tests' steps are staged with.
+    const BOUND: u64 = 1 << 40;
+
     /// A call of `function` on `slot` owning row `row`.
     fn call(function: &'static str, slot: u32, row: u32) -> Row {
         Row {
@@ -1036,7 +1059,7 @@ mod tests {
         for (bucket, columns) in cases {
             let layout = Layout::of([&bucket]).unwrap();
             let mut block = vec![0xff; layout.bytes() as usize];
-            fill((&layout, 16, 128), &columns, &bucket, &mut block).unwrap();
+            fill((&layout, 16, 128, BOUND), &columns, &bucket, &mut block).unwrap();
 
             let progress = read(
                 &layout,
@@ -1075,7 +1098,7 @@ mod tests {
         let layout = Layout::of([&bucket]).unwrap();
         let mut block = vec![0xff; layout.bytes() as usize];
         let columns = progress(&[4, 2]);
-        fill((&layout, 16, 128), &columns, &bucket, &mut block).unwrap();
+        fill((&layout, 16, 128, BOUND), &columns, &bucket, &mut block).unwrap();
 
         let laid = read(&layout, &mut block, Column::Progress, 4 * PROGRESS_FIELDS);
         let (rows, _) = laid.as_chunks::<PROGRESS_FIELDS>();
@@ -1115,7 +1138,7 @@ mod tests {
         // A row of more tokens than the stride is refused.
         let mut block = vec![0; layout.bytes() as usize];
         let wide = progress(&[5]);
-        assert!(fill((&layout, 16, 128), &wide, &bucket, &mut block).is_err());
+        assert!(fill((&layout, 16, 128, BOUND), &wide, &bucket, &mut block).is_err());
     }
 
     /// A staged row states the prompt token after its last where its request holds it, and a
@@ -1148,7 +1171,13 @@ mod tests {
             (Vec::new(), [NO_SLOT; 4]),
         ] {
             let mut block = vec![0xff; layout.bytes() as usize];
-            fill((&layout, 16, 128), &prefill(following), &bucket, &mut block).unwrap();
+            fill(
+                (&layout, 16, 128, BOUND),
+                &prefill(following),
+                &bucket,
+                &mut block,
+            )
+            .unwrap();
             assert_eq!(
                 read(&layout, &mut block, Column::StagedFollowing, 4),
                 expected
@@ -1178,7 +1207,7 @@ mod tests {
         let bucket = Bucket::decode(2, true);
         let layout = Layout::of([&bucket]).unwrap();
         let mut block = vec![0; layout.bytes() as usize];
-        fill((&layout, 16, 128), &inert, &bucket, &mut block).unwrap();
+        fill((&layout, 16, 128, BOUND), &inert, &bucket, &mut block).unwrap();
         let progress = read(&layout, &mut block, Column::Progress, 2 * PROGRESS_FIELDS);
         assert_eq!(
             progress[PROGRESS_FIELDS], 16,

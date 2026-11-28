@@ -71,7 +71,7 @@ use tensor::{DType, Tensor};
 
 use self::arena::Arena;
 pub use self::arena::View;
-pub(crate) use self::arena::{SplitRelease, SplitRestore};
+pub(crate) use self::arena::{Extent, SplitRelease, SplitRestore};
 pub use self::blocks::Blocks;
 use self::host::HostTier;
 pub use self::layout::CacheLayout;
@@ -583,6 +583,12 @@ impl KvCacheMemory {
         self.arena.mapped_bytes()
     }
 
+    /// The bytes of the region the arena holds now, which a table entry may name, as a handle
+    /// that follows every change of its segments (`arena`, "The held extent").
+    pub(crate) fn extent(&self) -> Extent {
+        self.arena.extent()
+    }
+
     /// Whether `region` is the arena's, as [`Self::set_regions`] stated it.
     fn is_arena(&self, region: u8) -> bool {
         self.regions
@@ -686,8 +692,9 @@ impl KvCacheMemory {
     ///
     /// # Errors
     ///
-    /// What the tables refuse; a page past the arena's region; a stream stated for an arena that
-    /// holds no device, or the reverse; the driver's refusal.
+    /// What the tables refuse; a page past the arena's held extent (a page of a segment it gave
+    /// back, or past its region); a stream stated for an arena that holds no device, or the
+    /// reverse; the driver's refusal.
     pub fn apply(&mut self, changes: &[Change], stream: Option<&Stream>) -> Result<()> {
         let classes = self.config.layout.classes.len();
         let held: Vec<Change> = changes
@@ -696,8 +703,28 @@ impl KvCacheMemory {
             .cloned()
             .collect();
 
-        // The resets, checked before anything is written: a placed block of the region's memory,
-        // each page a kernel reads in it at its place there.
+        // Every page an entry is to name lies in the region's memory the arena holds now, checked
+        // before anything is written: the device refuses an entry past it at every step
+        // (`arena`, "The held extent"), and the host never writes one.
+        let extent = self.arena.held_bytes();
+        for change in &held {
+            for page in change.pages.iter().flatten() {
+                if page
+                    .offset
+                    .checked_add(page.bytes)
+                    .is_none_or(|end| end > extent)
+                {
+                    return Err(Error::Invalid(format!(
+                        "a page of {} bytes at byte {} of class {} of request slot {} lies past \
+                         the arena's held extent of {extent} bytes",
+                        page.bytes, page.offset, change.class, change.slot
+                    )));
+                }
+            }
+        }
+
+        // The resets: a placed block of the region's memory, each page a kernel reads in it at
+        // its place there.
         let mut resets = Vec::new();
         let mut cleared: Vec<(u64, u64)> = Vec::new();
         let clears = self.config.layout.clears_placed_pages();
@@ -707,14 +734,6 @@ impl KvCacheMemory {
             };
             let offsets = self.config.layout.classes[usize::from(change.class)].offsets();
             for page in change.pages.iter().flatten() {
-                if page.offset + page.bytes > self.arena.region_bytes() {
-                    return Err(Error::Invalid(format!(
-                        "a page of {} bytes at byte {} lies past the arena's region of {}",
-                        page.bytes,
-                        page.offset,
-                        self.arena.region_bytes()
-                    )));
-                }
                 for offset in &offsets {
                     let index = (page.offset + offset) / per_page.align;
                     resets.push((change.class, index as usize));
@@ -1289,8 +1308,11 @@ fn traced(page: &Page) -> platform::trace::Range {
 mod tests {
     use tensor::DType;
 
+    use storage::runtime::Page;
+
     use super::{KvCacheMemory, StepCounts, meta_arena};
     use crate::memory::context::{ContextLayout, StateField};
+    use crate::memory::tables::Change;
 
     /// The arena of a model that keeps a recurrent state of two layers of one field each, laid
     /// out for strided steps of `tokens` tokens.
@@ -1355,5 +1377,44 @@ mod tests {
         assert!(cache.token_pages(4).is_some());
         assert!(cache.token_pages(tokens).is_none());
         assert_eq!(cache.step_counts().tokens, 4);
+    }
+
+    /// The tables never name a page past the arena's held extent: a change whose block reaches
+    /// past it is refused with every change beside it, and nothing is written; a block inside it
+    /// is written.
+    #[test]
+    fn a_change_of_a_page_past_the_held_extent_is_refused_and_writes_nothing() {
+        let mut cache = arena(4);
+        let extent = cache.extent().bytes();
+        // An arena that does not split holds its whole region.
+        assert_eq!(extent, cache.arena.region_bytes());
+        let (class, block) = cache
+            .layout()
+            .overwritten()
+            .map(|(class, overwritten)| (class, overwritten.bytes))
+            .next()
+            .unwrap();
+        let change = |slot, offset| Change {
+            slot,
+            class,
+            position: 0,
+            pages: Some(vec![Page {
+                arena: 0,
+                offset,
+                bytes: block,
+            }]),
+            reset: false,
+            writable: true,
+        };
+
+        // The arena's first block, then the block at the extent: the step pages' bytes, which no
+        // table names.
+        let refused = cache.apply(&[change(1, 0), change(2, extent)], None);
+        assert!(refused.is_err());
+        assert_eq!(cache.tables.live(1, 0).unwrap(), None);
+        assert_eq!(cache.tables.live(2, 0).unwrap(), None);
+
+        cache.apply(&[change(1, 0)], None).unwrap();
+        assert_eq!(cache.tables.live(1, 0).unwrap(), Some(0));
     }
 }

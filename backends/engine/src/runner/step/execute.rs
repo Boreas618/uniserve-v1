@@ -681,7 +681,12 @@ impl Forward for StepRunner {
 
         let idle = columns::idle(bucket, self.config.page_size, self.config.max_kv_len);
         columns::fill(
-            (&self.layout, self.config.slots, self.model.vocabulary()),
+            (
+                &self.layout,
+                self.config.slots,
+                self.model.vocabulary(),
+                self.extent.bytes(),
+            ),
             &idle,
             bucket,
             columns,

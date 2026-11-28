@@ -146,9 +146,11 @@ pub struct PrepareArgs<'a> {
     /// `[fields, rows]` I64: receives the byte offset of the page each row's checkpoint of each
     /// layer field goes into, `u64::MAX` where the row keeps none.
     pub checkpoint_pages: &'a mut Tensor,
-    /// `[rows]` U32: receives 1 for a row a token of which, placed on the device, names an entry
-    /// it may not write (past the table, without a page, or whose writable bit is clear) and so
-    /// writes nothing; 0 for every other row. The base fails the row's call on it.
+    /// `[rows]` U32: receives each row's refusals, 0 for none. Bit 0 is set for a row a token of
+    /// which, placed on the device, names an entry it may not write (past the table, without a
+    /// page, or whose writable bit is clear) and so writes nothing; bit 1 for a row an entry of
+    /// which, of `tables` or of `state_tables`, names a page whose bytes reach past `bound`,
+    /// which takes no slot or page. The base fails the row's call on either.
     pub refused: &'a mut Tensor,
     /// The positions of a page of `tables`, and between two columns of `state_tables`.
     pub page: usize,
@@ -162,6 +164,17 @@ pub struct PrepareArgs<'a> {
     /// `[tokens]` I32: receives each token's draw position, the position of the token its choice
     /// is (`drawn[t]` of the module documentation), which the step's commit reads.
     pub drawn: &'a mut Tensor,
+    /// `[1]` I64: the bytes of the device arena, from its start, that a table entry may name:
+    /// the pages the arena holds now. Read when the operator runs, never when it is recorded:
+    /// the arena gives memory back and takes it again between the replays of one graph.
+    pub bound: &'a Tensor,
+    /// `[fields]` I64: the bytes of a page of each layer field; an entry of field `f` names the
+    /// bytes from `index · state_aligns[f]` on.
+    pub state_bytes: &'a Tensor,
+    /// The byte alignment of a page of `tables`, which an entry counts in.
+    pub align: usize,
+    /// The bytes of a page of `tables`: an entry names the bytes from `index · align` on.
+    pub page_bytes: usize,
 }
 
 impl Op for PrepareInputs {
@@ -197,6 +210,10 @@ impl Op for PrepareInputs {
             Arg::Read(arguments.staged_following),
             Arg::Write(arguments.following),
             Arg::Write(arguments.drawn),
+            Arg::Read(arguments.bound),
+            Arg::Read(arguments.state_bytes),
+            Arg::from(arguments.align),
+            Arg::from(arguments.page_bytes),
         ]
     }
 
@@ -229,6 +246,10 @@ impl Op for PrepareInputs {
             staged_following,
             following,
             drawn,
+            bound,
+            state_bytes,
+            align,
+            page_bytes,
         ] = listed(Self::NAME, arguments)?;
         Ok(PrepareArgs {
             lengths: lengths.read()?,
@@ -258,6 +279,10 @@ impl Op for PrepareInputs {
             staged_following: staged_following.read()?,
             following: following.write()?,
             drawn: drawn.write()?,
+            bound: bound.read()?,
+            state_bytes: state_bytes.read()?,
+            align: align.integer()?,
+            page_bytes: page_bytes.integer()?,
         })
     }
 }
@@ -679,7 +704,7 @@ mod tests {
 
     #[test]
     fn prepare_inputs_lists_its_arguments_in_order_and_reads_each_back_into_its_field() {
-        let mut held = tensors::<26>();
+        let mut held = tensors::<28>();
         let [
             lengths,
             future,
@@ -707,6 +732,8 @@ mod tests {
             staged_following,
             following,
             drawn,
+            bound,
+            state_bytes,
         ] = &mut held;
         let mut arguments = PrepareArgs {
             lengths,
@@ -736,10 +763,15 @@ mod tests {
             staged_following,
             following,
             drawn,
+            bound,
+            state_bytes,
+            align: 4096,
+            page_bytes: 12288,
         };
 
         // The 13 tensors read, the 10 written and the page, then the following token's tensor
-        // read and the two written.
+        // read and the two written, then the arena's bound and the state page bytes read, and
+        // the KV page's alignment and bytes.
         let list = PrepareInputs::arguments(&mut arguments);
         let runs = [
             Run::Read(13),
@@ -747,6 +779,9 @@ mod tests {
             Run::Integer(16),
             Run::Read(1),
             Run::Write(2),
+            Run::Read(2),
+            Run::Integer(4096),
+            Run::Integer(12288),
         ];
         assert_eq!(described(&list), expected(&runs));
 
@@ -778,9 +813,12 @@ mod tests {
             read.staged_following.handle(),
             read.following.handle(),
             read.drawn.handle(),
+            read.bound.handle(),
+            read.state_bytes.handle(),
         ];
         assert_eq!(fields, std::array::from_fn(|index| index as u32 + 1));
         assert_eq!(read.page, 16);
+        assert_eq!((read.align, read.page_bytes), (4096, 12288));
     }
 
     #[test]
