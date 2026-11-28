@@ -1277,6 +1277,10 @@ impl Drop for SegmentedMapping {
         // segments queues one reclaimer job rather than thousands.
         for (index, (offset, bytes, handle, _)) in self.segments.iter_mut().enumerate() {
             if let Some(handle) = handle.take() {
+                // The memory trace states the segment unmapped when its owner gives it up.
+                let segment = crate::trace::Range::Address(self.address + *offset as u64);
+                crate::trace::release(segment);
+                crate::trace::unmap(segment);
                 match Arc::into_inner(handle) {
                     Some(raw) => {
                         self.range
