@@ -382,7 +382,10 @@ impl Stream {
     pub fn synchronize(&self) -> Result<()> {
         let driver = driver()?;
         // The memory trace states the wait as a point behind everything queued, observed.
-        let point = crate::trace::record(self.raw());
+        let point = match crate::trace::wants("record") {
+            true => crate::trace::record(self.raw()),
+            false => 0,
+        };
         driver.check(
             // SAFETY: self is a live stream.
             unsafe { (driver.stream_synchronize)(self.raw) },
@@ -414,7 +417,7 @@ impl Stream {
             "cuStreamWaitEvent",
         )?;
         // A wait captured into a graph orders the graph's nodes, not this stream.
-        if crate::trace::enabled() && self.capture_status()? == CaptureStatus::None {
+        if crate::trace::wants("wait") && self.capture_status()? == CaptureStatus::None {
             crate::trace::wait(self.raw(), event.point.load(Ordering::Acquire));
         }
         Ok(())
@@ -669,7 +672,7 @@ impl Event {
         )?;
         // A record under capture is a node of the graph, not a point of the stream; the lock
         // on `current` orders this point against any other record of the event.
-        if crate::trace::enabled() && stream.capture_status()? == CaptureStatus::None {
+        if crate::trace::wants("record") && stream.capture_status()? == CaptureStatus::None {
             self.point
                 .store(crate::trace::record(stream.raw()), Ordering::Release);
         }

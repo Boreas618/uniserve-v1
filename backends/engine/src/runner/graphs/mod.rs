@@ -1975,6 +1975,13 @@ impl Graphs {
         let began = Instant::now();
         let captured = {
             let _guard = cuda.launching.enter();
+            // The memory trace names the arena views this capture takes by the graph.
+            let _traced = platform::trace::capture(
+                cuda.stream.device().0,
+                cuda.region.ptr().address(),
+                bucket,
+                kernels.number(),
+            );
             capture::capture(&*backend, || {
                 // A captured forward carries the range markers of the modules it enters and the
                 // probes of the kernels its generation places, which every replay then runs; the

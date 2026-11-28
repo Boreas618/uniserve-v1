@@ -200,6 +200,30 @@ impl Arena {
             }
         };
 
+        // The memory trace states the reservation's layout, to place a device's fault in it.
+        if platform::trace::enabled() {
+            let base = storage.address();
+            let spares: Vec<(u64, u64)> = segments.as_ref().map_or_else(Vec::new, |segments| {
+                let mut at: u64 = segments.parts.iter().map(|part| part.length as u64).sum();
+                segments
+                    .spares
+                    .iter()
+                    .map(|&length| {
+                        let spare = (base + at, length as u64);
+                        at += length as u64;
+                        spare
+                    })
+                    .collect()
+            });
+            platform::trace::arena(
+                device.0,
+                base,
+                base + region_bytes,
+                base + region_bytes + step_bytes,
+                &spares,
+            );
+        }
+
         for (offset, bytes) in &created {
             // SAFETY: each range lies in the storage just taken, mapped since it was created for
             // this rank; the stream is drained below.
@@ -368,7 +392,7 @@ impl Arena {
     /// [`Error::Unsupported`] for an arena that reserved no spare segment or whose spare
     /// segments are held, or for more bytes than a spare segment reserves; the driver's
     /// refusal of the storage, such as a device out of memory.
-    pub(crate) fn spare(&self, bytes: u64, map: bool) -> Result<Spare> {
+    pub(crate) fn spare(&self, bytes: u64, map: bool, tokens: u32) -> Result<Spare> {
         let bytes = self.spare_bytes(bytes)?;
         let device = match &self.device {
             Some(device) if map => device,
@@ -378,6 +402,7 @@ impl Arena {
                     index: 0,
                     offset: self.bytes().next_multiple_of(super::layout::MAX_ALIGN),
                     bytes,
+                    tokens,
                 });
             }
         };
@@ -408,6 +433,13 @@ impl Arena {
             let length = usize::try_from(bytes)
                 .map_err(|_| Error::Invalid("step pages larger than memory".into()))?;
             device.storage.create_within(index, length)?;
+            platform::trace::spare(
+                true,
+                device.device.0,
+                index,
+                (device.storage.address() + offset, bytes),
+                tokens,
+            );
             tracing::info!(
                 device = device.device.0,
                 spare,
@@ -419,6 +451,7 @@ impl Arena {
                 index,
                 offset,
                 bytes,
+                tokens,
             });
         }
         Err(Error::Unsupported(format!(
@@ -648,6 +681,8 @@ pub(crate) struct Spare {
     offset: u64,
     /// The bytes mapped there.
     bytes: u64,
+    /// The token pages of the shape the step pages are for, which the memory trace states.
+    tokens: u32,
 }
 
 impl Spare {
@@ -673,6 +708,13 @@ impl Drop for Spare {
         let Some(storage) = &self.storage else {
             return;
         };
+        platform::trace::spare(
+            false,
+            storage.device().map_or(-1, |device| device.0),
+            self.index,
+            (storage.address() + self.offset, self.bytes),
+            self.tokens,
+        );
         match storage.release_segments(&[self.index]) {
             Ok(()) => tracing::info!(
                 bytes = self.bytes,
@@ -777,6 +819,8 @@ impl View {
             (last as u64 + 1) * size
         };
         let window = lease.narrow(address, span)?;
+        // A captured graph addresses this window for as long as it can replay.
+        platform::trace::view(address, span, self.offset + (address - self.address));
         // SAFETY: the view lies inside the arena's memory, which the window's lease keeps
         // mapped; what writes its pages is ordered by the buffer pool's stamps.
         Ok(unsafe {

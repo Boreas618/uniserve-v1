@@ -23,6 +23,9 @@
 //! | `return` | `l` | lease `l` was given back |
 //! | `map`, `release`, `unmap` | `range` | `range` was mapped; its owner gave it up; it was unmapped |
 //! | `place` | `range` | page `range` was given to a new holder, whose bytes it is not until written |
+//! | `spare` | `op`, `device`, `segment`, `range`, `bytes` | an arena's spare segment was mapped (`op=map`) for a shape's step pages, or given up (`op=drop`) |
+//! | `capture`, `captured` | `g`, `region`, `bucket`, `generation` | graph `g` of a runner over `region` began and ended its capture |
+//! | `view` | `g`, `range`, `bytes`, `offset` | graph `g`'s capture took an arena view of `bytes` from `range`, the arena's byte `offset` |
 //!
 //! A range is `page:<arena>:<offset>` for a page of the buffer pool's memory (reached through
 //! device tables, protected by stamps) or `addr:<address>` for a directly addressed range
@@ -46,6 +49,12 @@ use crate::lock;
 
 /// The variable that names the directory a traced process writes its trace into.
 pub const DIRECTORY: &str = "EVOSERVE_MEMORY_TRACE";
+
+/// The variable that limits a trace to the record kinds it names, comma-separated (all when
+/// unset): a diagnostic run that must disturb the process as little as possible keeps only the
+/// layout records (`arena,spare,capture,captured,view`). A trace so limited is no run
+/// `device-verify` can check.
+pub const RECORDS: &str = "EVOSERVE_MEMORY_TRACE_RECORDS";
 
 /// A named range of memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -144,9 +153,30 @@ pub fn enabled() -> bool {
     trace().is_some()
 }
 
+/// Whether this process traces records of `kind` ([`RECORDS`]).
+pub fn wants(kind: &str) -> bool {
+    static KINDS: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    enabled()
+        && KINDS
+            .get_or_init(|| {
+                let named = std::env::var(RECORDS).ok()?;
+                Some(
+                    named
+                        .split(',')
+                        .map(|kind| kind.trim().to_owned())
+                        .collect(),
+                )
+            })
+            .as_ref()
+            .is_none_or(|kinds| kinds.iter().any(|named| named == kind))
+}
+
 /// Appends one record of `kind`, whose fields `fields` writes, under the trace's lock, which
 /// also guards the ranges' state a mapping's record keeps.
 fn append(kind: &str, fields: impl FnOnce(&mut Trace, &mut String)) {
+    if !wants(kind) {
+        return;
+    }
     let Some(trace) = trace() else {
         return;
     };
@@ -169,6 +199,108 @@ fn fresh() -> u64 {
 thread_local! {
     /// The numbered batch the thread issues work for: its rank and its number.
     static BATCH: Cell<Option<(Rank, u64)>> = const { Cell::new(None) };
+    /// The number of the graph the thread captures, 0 while it captures none.
+    static CAPTURE: Cell<u64> = const { Cell::new(0) };
+}
+
+/// While the returned guard lives, the thread captures a graph: a `capture` record states its
+/// number, the runner region its graphs address (`region`, a first address), its bucket and its
+/// kernel generation, and every arena view the capture takes ([`view`]) names it; a `captured`
+/// record states its end. Nothing in an untraced process.
+pub fn capture(
+    device: i32,
+    region: u64,
+    bucket: &dyn fmt::Display,
+    generation: u64,
+) -> CaptureScope {
+    if !wants("capture") && !wants("view") {
+        return CaptureScope { id: 0, previous: 0 };
+    }
+    let id = fresh();
+    // A record's fields are separated by spaces, so the bucket's name carries none.
+    let bucket = bucket.to_string().replace(char::is_whitespace, "_");
+    append("capture", |_, line| {
+        let _ = write!(
+            line,
+            " g={id} device={device} region={} bucket={bucket} generation={generation}",
+            Range::Address(region)
+        );
+    });
+    let previous = CAPTURE.with(|current| current.replace(id));
+    CaptureScope { id, previous }
+}
+
+/// The scope of [`capture`].
+pub struct CaptureScope {
+    id: u64,
+    previous: u64,
+}
+
+impl Drop for CaptureScope {
+    fn drop(&mut self) {
+        if self.id == 0 {
+            return;
+        }
+        CAPTURE.with(|current| current.set(self.previous));
+        let id = self.id;
+        append("captured", |_, line| {
+            let _ = write!(line, " g={id}");
+        });
+    }
+}
+
+/// States, when the thread captures a graph, the arena view the capture takes: `bytes` from
+/// `address`, the arena's byte `offset` there. A view outside a capture states nothing.
+pub fn view(address: u64, bytes: u64, offset: u64) {
+    if !wants("view") {
+        return;
+    }
+    let graph = CAPTURE.with(Cell::get);
+    if graph == 0 {
+        return;
+    }
+    append("view", |_, line| {
+        let _ = write!(
+            line,
+            " g={graph} range={} bytes={bytes} offset={offset}",
+            Range::Address(address)
+        );
+    });
+}
+
+/// States that a spare segment of an arena was mapped (`mapped`) for the step pages of a shape
+/// of `tokens` token pages, or given up: segment `segment` of the arena's reservation on
+/// `device`, `bytes` from `address`.
+pub fn spare(mapped: bool, device: i32, segment: usize, (address, bytes): (u64, u64), tokens: u32) {
+    let op = if mapped { "map" } else { "drop" };
+    append("spare", |_, line| {
+        let _ = write!(
+            line,
+            " op={op} device={device} segment={segment} range={} bytes={bytes} tokens={tokens}",
+            Range::Address(address)
+        );
+    });
+}
+
+/// States an arena's reservation on `device`: its first address, where its region's units end,
+/// where its step pages end, and each spare segment's first address and bytes.
+pub fn arena(device: i32, base: u64, region_end: u64, step_end: u64, spares: &[(u64, u64)]) {
+    append("arena", |_, line| {
+        let _ = write!(
+            line,
+            " device={device} base={} region_end={} step_end={} spares=",
+            Range::Address(base),
+            Range::Address(region_end),
+            Range::Address(step_end)
+        );
+        for (index, (address, bytes)) in spares.iter().enumerate() {
+            let comma = if index == 0 { "" } else { "," };
+            let _ = write!(line, "{comma}{address:#x}+{bytes}");
+        }
+        if spares.is_empty() {
+            line.push('-');
+        }
+    });
 }
 
 /// While the returned guard lives, the uses this thread issues belong to batch `batch` of
