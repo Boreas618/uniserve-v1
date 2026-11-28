@@ -36,7 +36,8 @@
 //!   slot, ties to the highest first slab (the run the scan keeps last), and the vacant slots of
 //!   all its runs;
 //! - a bitset of the free slabs and their count, searched a word at a time for the lowest free
-//!   window;
+//!   window, and the fewest slabs side by side a search found no window of, so pages of a size
+//!   that finds no room walk the bitset once until a slab is freed, not once each;
 //! - while a migration ranks the windows it may empty, a heap of them by their live bytes, from
 //!   which it takes only the windows ranked before the one it empties. A window whose runs are
 //!   each one slab is judged before any page moves, by counting the vacant slots of each size and
@@ -440,6 +441,12 @@ struct Mirror {
     free: Vec<u64>,
     /// The free slabs before `end`.
     unused: usize,
+    /// The fewest slabs side by side that no window of free slabs before `end` is known to hold,
+    /// or `usize::MAX` while none is known: a search that walked the whole bitset and found no
+    /// window of `span` free slabs records `span` here, and every later search for `span` or
+    /// more answers at once. Taking slabs only narrows the windows, so the fact stands until a
+    /// slab becomes free ([`Self::set_free`]), which forgets it.
+    short: usize,
     /// The runs of each slot size the arena has held, in the order the sizes came: an arena
     /// holds pages of a few sizes, which a search of this list finds sooner than a map would.
     classes: Vec<Class>,
@@ -464,6 +471,7 @@ impl Mirror {
             end: count,
             free,
             unused: count,
+            short: usize::MAX,
             classes: Vec::new(),
             pinned: BTreeMap::new(),
         };
@@ -532,6 +540,8 @@ impl Mirror {
         if free {
             *word |= bit;
             self.unused += 1;
+            // A slab freed may join others into a window the last failed search did not find.
+            self.short = usize::MAX;
         } else {
             *word &= !bit;
             self.unused -= 1;
@@ -623,13 +633,26 @@ impl Mirror {
     }
 
     /// The lowest first slab of `span` free slabs side by side outside `skip`.
-    fn first_free(&self, span: usize, skip: &Range<usize>) -> Option<usize> {
+    ///
+    /// A search that finds no window walks the whole bitset, `slabs / 64` words, which is the
+    /// arena's work and not a page's: when the free slabs lie apart (single slabs left between
+    /// runs as pages of many sizes come and go), every page of a size whose runs span more slabs
+    /// than any window would walk it again, and a call of thousands of such pages would spend
+    /// the arena's walk on each of them. The search records the span it failed for
+    /// ([`Mirror::short`]), so a call walks the bitset once for each span it finds no room for,
+    /// until a slab is freed.
+    fn first_free(&mut self, span: usize, skip: &Range<usize>) -> Option<usize> {
+        // No window of `span` free slabs anywhere: none outside `skip` either.
+        if span == 0 || span >= self.short {
+            return None;
+        }
+
         // The free slabs outside `skip` bound every run of them, which settles a full arena at
         // once.
         let skipped: usize = (skip.start / 64..skip.end.div_ceil(64).min(self.free.len()))
             .map(|word| (self.free[word] & bits_in(word, skip)).count_ones() as usize)
             .sum();
-        if span == 0 || self.unused - skipped < span {
+        if self.unused - skipped < span {
             return None;
         }
 
@@ -656,6 +679,11 @@ impl Mirror {
             carried = word.leading_ones() as usize;
         }
 
+        // The walk saw every free slab: with nothing skipped, no window of `span` or more
+        // exists until a slab is freed.
+        if skip.is_empty() {
+            self.short = span;
+        }
         None
     }
 
