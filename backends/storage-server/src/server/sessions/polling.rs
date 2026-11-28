@@ -826,10 +826,30 @@ impl Carry<'_> {
                 return None;
             }
             output => match self.outstanding.take(output) {
-                Ok((queue, completion)) => (queue, RequestId(0), completion),
+                Ok((queue, completion)) => {
+                    if let Completion::Ask {
+                        question, demands, ..
+                    } = &completion
+                    {
+                        // The question is open from here until its reply is taken
+                        // ([`Turn::request`]).
+                        let id = service::span::pool_id(queue.0, *question);
+                        let bytes = demands.iter().map(|demand| demand.bytes).sum();
+                        service::span::bytes(service::span::Stage::Question, id, bytes);
+                        service::span::begin(service::span::Stage::Question, id);
+                    }
+                    (queue, RequestId(0), completion)
+                }
                 Err(output) => return Some(*output),
             },
         };
+        // A request's completion ends its stay in the pool; number 0 responds to no request.
+        if id.0 != 0 {
+            service::span::end(
+                service::span::Stage::Held,
+                service::span::pool_id(queue.0, id.0),
+            );
+        }
         if let Some(served) = self.queues.get_mut(&queue) {
             let mut record = Vec::new();
             completion.encode(id, &mut record);
@@ -1000,6 +1020,10 @@ impl Turn<'_> {
                 .acted(deployment, || Input::Request(id, record.clone()));
             match Request::decode(&self.record) {
                 Ok((_, request)) if Outstanding::replies(&request) => {
+                    if let Request::Answer { question, .. } = &request {
+                        let question = service::span::pool_id(id.0, *question);
+                        service::span::end(service::span::Stage::Question, question);
+                    }
                     if let Some(input) = self.to.outstanding.reply(id, request) {
                         return Some(input);
                     }
@@ -1011,6 +1035,8 @@ impl Turn<'_> {
                     );
                 }
                 Ok((number, request)) => {
+                    let held = service::span::pool_id(id.0, number.0);
+                    service::span::begin(service::span::Stage::Held, held);
                     self.again = matches!(
                         request,
                         Request::Detach { .. } | Request::Release { .. } | Request::Evict { .. }
