@@ -675,6 +675,7 @@ impl Daemon {
         descriptors: Vec<OwnedFd>,
         node_lease: Duration,
         network: Option<Network>,
+        adopted_launches: Vec<proto::config::EngineArgs>,
     ) -> anyhow::Result<Self> {
         if let ServiceHandoff::Leader {
             node_lease: granted,
@@ -704,7 +705,15 @@ impl Daemon {
         let thread = std::thread::Builder::new()
             .name("daemon".into())
             .spawn(move || {
-                let served = service::resume(host, service, descriptors, ends, network, &mut stop);
+                let served = service::resume(
+                    host,
+                    service,
+                    descriptors,
+                    ends,
+                    network,
+                    adopted_launches,
+                    &mut stop,
+                );
                 (served, stop)
             })
             .context("starting the daemon's service")?;
@@ -788,7 +797,15 @@ impl Daemon {
         let thread = std::thread::Builder::new()
             .name("daemon".into())
             .spawn(move || {
-                let served = service::resume(host, handoff, descriptors, updater, None, &mut stop);
+                let served = service::resume(
+                    host,
+                    handoff,
+                    descriptors,
+                    updater,
+                    None,
+                    Vec::new(),
+                    &mut stop,
+                );
                 (served, stop)
             })
             .context("starting the daemon's service again")?;
@@ -1352,6 +1369,7 @@ mod tests {
             descriptors,
             lease::DEFAULT_NODE_LEASE,
             Some(network),
+            Vec::new(),
         )
         .unwrap();
         assert_eq!(leader.address(), Some(processes.as_str()));
@@ -1598,6 +1616,7 @@ mod tests {
                     descriptors,
                     lease::DEFAULT_NODE_LEASE,
                     None,
+                    Vec::new(),
                 )
                 .unwrap()
             }

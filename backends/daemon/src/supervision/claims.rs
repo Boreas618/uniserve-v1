@@ -538,6 +538,43 @@ impl ClaimHolder {
         Ok(())
     }
 
+    /// The epochs currently retaining device storage on this node's Storage Server, used to verify
+    /// reconstructed GPU retention when adopting from an older daemon image. Returns an empty set
+    /// when no Storage Server is running, and `None` when the server cannot be queried.
+    pub(crate) fn retained_device_epochs(&mut self) -> Option<std::collections::BTreeSet<u64>> {
+        if self.storage.is_none() {
+            return Some(std::collections::BTreeSet::new());
+        }
+        let socket = match self.socket() {
+            Ok(socket) => socket,
+            Err(error) => {
+                tracing::warn!(%error, "could not locate Storage Server socket while reconstructing GPU retention");
+                return None;
+            }
+        };
+        let mut operator = match storage::Client::connect(&socket, storage::Role::Operator) {
+            Ok(client) => client,
+            Err(error) => {
+                tracing::warn!(%error, "could not connect to Storage Server while reconstructing GPU retention");
+                return None;
+            }
+        };
+        match operator.list() {
+            Ok(listing) => Some(
+                listing
+                    .device_bytes
+                    .into_iter()
+                    .filter(|entry| entry.scope.deployment == self.deployment)
+                    .map(|entry| entry.epoch)
+                    .collect(),
+            ),
+            Err(error) => {
+                tracing::warn!(%error, "could not list Storage Server while reconstructing GPU retention");
+                None
+            }
+        }
+    }
+
     /// The quotas this node's Storage Server keeps for `deployment`, one
     /// per GPU of the node it uses, what the host admits of new host
     /// storage, and what the deployment's tasks copied on the host by

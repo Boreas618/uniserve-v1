@@ -372,6 +372,64 @@ impl Supervisor {
         &self.host
     }
 
+    /// Whether any held GPU came from an older daemon image without a retention record.
+    pub(crate) fn has_unaccounted_gpus(&self) -> bool {
+        self.gpus.has_unaccounted()
+    }
+
+    /// Reconstructs per-process GPU sets and epoch retention records from `launches` (the adopted
+    /// replicas' launches) after adopting from an older image that predates per-GPU release,
+    /// cross-checked against `retained_epochs` from the local Storage Server.
+    pub(crate) fn reconstruct_adopted(
+        &mut self,
+        launches: &[proto::config::EngineArgs],
+        retained_epochs: Option<&BTreeSet<u64>>,
+    ) {
+        if !self.gpus.has_unaccounted() {
+            return;
+        }
+        let mut placements = Vec::new();
+        for launch in launches {
+            let local_child = self
+                .children
+                .keys()
+                .any(|key| key.generation == launch.engine)
+                || self
+                    .ending
+                    .iter()
+                    .any(|ending| ending.key.generation == launch.engine);
+            if !local_child && launch.host != self.host {
+                continue;
+            }
+            let Ok(placement) = Placement::of(launch) else {
+                continue;
+            };
+            let gpu_set: BTreeSet<u32> = placement.gpus.iter().copied().collect();
+            for (key, child) in &mut self.children {
+                if key.generation == launch.engine {
+                    child.gpus = gpu_set.clone();
+                }
+            }
+            for ending in &mut self.ending {
+                if ending.key.generation == launch.engine {
+                    ending.child.gpus = gpu_set.clone();
+                }
+            }
+            placements.push((
+                placement.epoch,
+                storage::Claimant::Head,
+                placement.ranks.clone(),
+            ));
+            placements.push((
+                placement.epoch,
+                storage::Claimant::Engine(launch.engine),
+                placement.ranks,
+            ));
+        }
+        self.gpus.reconstruct(placements, retained_epochs);
+        self.release_unused_gpus();
+    }
+
     /// The launch the engine `spawn` starts reads ([`crate::engine::launch::memfd`]), once the
     /// GPUs it names are claimed for the deployment, and where it places the deployment on the
     /// node ([`Placement`]).
