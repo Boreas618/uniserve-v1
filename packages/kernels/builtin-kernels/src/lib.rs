@@ -16,6 +16,7 @@ mod quantized_moe;
 mod recurrent;
 mod rows;
 mod sampling;
+mod speculative;
 mod tensor;
 mod triton;
 
@@ -39,4 +40,5 @@ pub fn register() {
     attention::register();
     indexed::register();
     functional::register();
+    speculative::register();
 }

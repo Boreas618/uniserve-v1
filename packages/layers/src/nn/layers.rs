@@ -16,8 +16,8 @@ use crate::ops::{
     AddRmsNorm, AddRmsNormArgs, AllReduce, AllReduceAddRmsNorm, AllReduceAddRmsNormArgs,
     AllReduceArgmax, AllReduceArgmaxArgs, AllReduceArgs, Distribution, DistributionArgs,
     Embedding as EmbeddingOp, EmbeddingArgs, IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs,
-    KEYS, LocalArgmax, LocalArgmaxArgs, PagedAttention, PagedAttentionArgs, QkNormRope,
-    QkNormRopeArgs, ReduceArgmax, ReduceArgmaxArgs, RmsNorm as RmsNormOp, RmsNormArgs,
+    KEYS, KvWrite, KvWriteArgs, LocalArgmax, LocalArgmaxArgs, PagedAttention, PagedAttentionArgs,
+    QkNormRope, QkNormRopeArgs, ReduceArgmax, ReduceArgmaxArgs, RmsNorm as RmsNormOp, RmsNormArgs,
     RopeFrequencies, RopeFrequenciesArgs, Rotary as RotaryOp, RotaryArgs, RotaryFactors,
     RotaryFactorsArgs, Sample, SampleArgs, SiluAndMul, SiluAndMulArgs, TensorExt, VALUES,
     VocabUnpad, VocabUnpadArgs, concat, made,
@@ -731,6 +731,26 @@ pub enum Rotation {
     None,
 }
 
+/// Where one layer's queries of a step lie in its context in place of the coordinates the
+/// context lends ([`Attention::forward_at`]): a drafter's block, which attends positions past
+/// the step's own tokens. Each row holds `queries[r]` queries, the last at position
+/// `lengths[r] − 1`, its keys through it; its queries begin at `offsets[r]` in the step's
+/// layout, `span` a row when strided (0 packed); `slots` names each query token's cache slot in
+/// the layer, which the layer writes its key and value at where the row's table gives the
+/// token's position (`PagedAttentionArgs::slots`).
+pub struct Placement<'a> {
+    /// `[rows]` U32: the keys each row holds once the step's are written.
+    pub lengths: &'a Tensor,
+    /// `[rows + 1]` U32: where each row's queries begin, with the total after the last.
+    pub offsets: &'a Tensor,
+    /// `[rows]` U32: the queries each row holds.
+    pub queries: &'a Tensor,
+    /// `[tokens]` U32: each query token's cache slot in the layer, `u32::MAX` for none.
+    pub slots: &'a Tensor,
+    /// The tokens of a row in a strided layout, 0 for a packed one.
+    pub span: usize,
+}
+
 /// Causal self-attention with per-head Q/K RMSNorm, a position encoding ([`Rotation`]) and a
 /// paged KV context, attending every earlier key or a sliding window of them
 /// ([`Attention::window`]).
@@ -934,6 +954,110 @@ impl Attention {
         context: &mut Context,
         layer: usize,
     ) -> Result<Partial> {
+        self.attend(x, rope, context, layer, None)
+    }
+
+    /// [`Attention::forward`] of queries `placement` places in the context: a drafter's block,
+    /// past the positions the step's own tokens take. `rope` holds the queries' own factors.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Attention::forward`].
+    pub fn forward_at(
+        &self,
+        x: &Tensor,
+        rope: Option<(&Tensor, &Tensor)>,
+        context: &mut Context,
+        layer: usize,
+        placement: &Placement<'_>,
+    ) -> Result<Partial> {
+        self.attend(x, rope, context, layer, Some(placement))
+    }
+
+    /// Writes the keys and values of `x`'s rows into the context at the step's own tokens'
+    /// slots, attending nothing: the context entries of a drafter that attends them from later
+    /// queries (a DSpark drafter's projection of the target's hidden states). The keys are
+    /// normalized and turned as [`Attention::forward`] turns them, by `rope` at the tokens'
+    /// positions.
+    ///
+    /// # Errors
+    ///
+    /// A rotating layer given no factors, and any failure of the layer's operators.
+    pub fn write(
+        &self,
+        x: &Tensor,
+        rope: Option<(&Tensor, &Tensor)>,
+        context: &mut Context,
+        layer: usize,
+    ) -> Result<()> {
+        let Heads {
+            kv_heads, head_dim, ..
+        } = self.heads;
+        let factors = self.factors(rope, layer)?;
+        let tokens = x.len();
+
+        let mut key = self
+            .key
+            .forward(x)?
+            .reshape(&[tokens, kv_heads, head_dim])?;
+        let value = self
+            .value
+            .forward(x)?
+            .reshape(&[tokens, kv_heads, head_dim])?;
+
+        // The key's norm and turn, the same operator over the same weights as the queries'
+        // keys: the normalized copy in the query's place is dropped.
+        let mut companion = key.contiguous()?;
+        let unbound = Tensor::unbound();
+        let (cos, sin) = factors.unwrap_or((&unbound, &unbound));
+        call::<QkNormRope>(QkNormRopeArgs {
+            query: &mut companion,
+            key: &mut key,
+            query_weight: self.key_norm.weight(),
+            key_weight: self.key_norm.weight(),
+            cos,
+            sin,
+            eps: self.key_norm.eps(),
+            centred: self.key_norm.is_centred(),
+            interleaved: self.rotation == Rotation::Pairs,
+        })?;
+        drop(companion);
+
+        let (past, present) = context.split();
+        call::<KvWrite>(KvWriteArgs {
+            key: &key,
+            value: &value,
+            past,
+            present,
+            layer,
+        })
+    }
+
+    /// The rotary factors a layer of this rotation turns by: `rope` for a rotating layer, none
+    /// for a layer of [`Rotation::None`].
+    fn factors<'r>(
+        &self,
+        rope: Option<(&'r Tensor, &'r Tensor)>,
+        layer: usize,
+    ) -> Result<Option<(&'r Tensor, &'r Tensor)>> {
+        match (self.rotation, rope) {
+            (Rotation::None, _) => Ok(None),
+            (_, Some(rope)) => Ok(Some(rope)),
+            (rotation, None) => Err(evoserve::Error::new(format!(
+                "attention layer {layer} rotates by {rotation:?} and was given no rotary factors"
+            ))),
+        }
+    }
+
+    /// The layer's output over `x` at the context's lent coordinates or at `placement`.
+    fn attend(
+        &self,
+        x: &Tensor,
+        rope: Option<(&Tensor, &Tensor)>,
+        context: &mut Context,
+        layer: usize,
+        placement: Option<&Placement<'_>>,
+    ) -> Result<Partial> {
         let Heads {
             heads,
             kv_heads,
@@ -957,21 +1081,13 @@ impl Attention {
             )));
         }
 
-        let factors = match (self.rotation, rope) {
-            (Rotation::None, _) => None,
-            (_, Some(rope)) => Some(rope),
-            (rotation, None) => {
-                return Err(evoserve::Error::new(format!(
-                    "attention layer {layer} rotates by {rotation:?} and was given no rotary \
-                     factors"
-                )));
-            }
-        };
+        let factors = self.factors(rope, layer)?;
         let own = x.len();
-        let tokens = match rope {
-            Some((cos, _)) => cos.len(),
+        let tokens = match (rope, placement) {
+            (Some((cos, _)), _) => cos.len(),
+            (None, Some(placed)) => placed.slots.len(),
             // The step writes one slot a token, its whole sequence's under a sequence split.
-            None => evoserve::context::pages(context.split().1, layer, KEYS)?
+            (None, None) => evoserve::context::pages(context.split().1, layer, KEYS)?
                 .slots
                 .len(),
         };
@@ -999,6 +1115,23 @@ impl Attention {
         let (past, present) = context.split();
         let mut attended = query.like();
 
+        // The context's lent coordinates, or the ones the caller places the queries at.
+        let (lengths, offsets, queries, slots, span) = match placement {
+            Some(placed) => (
+                placed.lengths,
+                placed.offsets,
+                placed.queries,
+                placed.slots,
+                placed.span,
+            ),
+            None => (
+                &unbound,
+                &unbound,
+                &unbound,
+                &unbound,
+                crate::ops::DEFAULT_SPAN,
+            ),
+        };
         call::<PagedAttention>(PagedAttentionArgs {
             query: &query,
             key: &key,
@@ -1009,11 +1142,11 @@ impl Attention {
             scale: self.scale,
             max_kv_len,
             out: &mut attended,
-            lengths: &unbound,
-            offsets: &unbound,
-            queries: &unbound,
-            slots: &unbound,
-            span: crate::ops::DEFAULT_SPAN,
+            lengths,
+            offsets,
+            queries,
+            slots,
+            span,
             window: self.window,
         })?;
         drop((query, key, value));
@@ -1321,6 +1454,58 @@ impl Head {
         Ok(tokens)
     }
 
+    /// The rows of the vocabulary this rank's logits hold: the first token id of its shard and
+    /// the shard's held columns, `(first, columns)`; the whole vocabulary on one rank.
+    pub fn shard(&self) -> (usize, usize) {
+        let step = self.vocabulary.div_ceil(self.ranks);
+        let first = self.rank * step;
+        (first, step.min(self.vocabulary.saturating_sub(first)))
+    }
+
+    /// The rows of the whole vocabulary.
+    pub fn vocabulary(&self) -> usize {
+        self.vocabulary
+    }
+
+    /// The ranks the vocabulary is split over.
+    pub fn ranks(&self) -> usize {
+        self.ranks
+    }
+
+    /// This rank's logits of every row of `hidden` over its shard of the vocabulary ([`Head::shard`]),
+    /// `[rows, shard]` in the head's product type, gathering nothing: what a computation that
+    /// reduces over the vocabulary on each rank (a distributed argmax, a drafter's chain) reads.
+    pub fn local(&self, hidden: &Tensor) -> Result<Tensor> {
+        match self.product {
+            None => self.projection.forward(hidden),
+            Some(dtype) => self.projection.forward_as(hidden, dtype),
+        }
+    }
+
+    /// The whole logits of `local` rows, every rank's shard of them ([`Head::local`]) gathered
+    /// over the tensor axis, `[rows, vocabulary]` F32.
+    pub fn gather(&self, local: &Tensor) -> Result<Tensor> {
+        let rows = local.len();
+        let gathered;
+        let shards = match self.ranks {
+            1 => local,
+            ranks => {
+                let mut shards = Tensor::temporary(&[rows, local.width() * ranks], local.dtype());
+                collective::all_gather(Axis::Tensor, local, &mut shards)?;
+                gathered = shards;
+                &gathered
+            }
+        };
+        let mut logits = Tensor::temporary(&[rows, self.vocabulary], DType::F32);
+        call::<VocabUnpad>(VocabUnpadArgs {
+            projected: shards,
+            vocabulary: self.vocabulary,
+            ranks: self.ranks,
+            out: &mut logits,
+        })?;
+        Ok(logits)
+    }
+
     pub fn forward(&self, hidden: &Tensor, rows: &Tensor) -> Result<Tensor> {
         let mut gathered = Tensor::temporary(&[rows.len(), hidden.width()], hidden.dtype());
 
@@ -1334,31 +1519,7 @@ impl Head {
     }
 
     pub fn project(&self, hidden: &Tensor) -> Result<Tensor> {
-        let rows = hidden.len();
-        let projected = match self.product {
-            None => self.projection.forward(hidden)?,
-            Some(dtype) => self.projection.forward_as(hidden, dtype)?,
-        };
-
-        let shards = match self.ranks {
-            1 => projected,
-            ranks => {
-                let width = self.projection.features();
-                let mut shards = Tensor::temporary(&[rows, width * ranks], projected.dtype());
-                collective::all_gather(Axis::Tensor, &projected, &mut shards)?;
-                shards
-            }
-        };
-        let mut logits = Tensor::temporary(&[rows, self.vocabulary], DType::F32);
-
-        call::<VocabUnpad>(VocabUnpadArgs {
-            projected: &shards,
-            vocabulary: self.vocabulary,
-            ranks: self.ranks,
-            out: &mut logits,
-        })?;
-
-        Ok(logits)
+        self.gather(&self.local(hidden)?)
     }
 }
 

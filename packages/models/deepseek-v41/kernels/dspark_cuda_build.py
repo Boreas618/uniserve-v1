@@ -3,33 +3,6 @@
 from evoserve_compile import cuda
 
 KERNELS = {
-    "dsv41_dspark_local_argmax": (
-        8,
-        {
-            "local_base": "*fp32",
-            "local_mk": "*fp32",
-            "out_best": "*i32",
-            "shard_stride": "i64",
-            "valid_cols": "i64",
-            "rank_base": "i64",
-            "step": "i64",
-            "drafts": "i64",
-        },
-    ),
-    "dsv41_dspark_local_argmax_part": (
-        8,
-        {
-            "local_base": "*fp32",
-            "local_mk": "*fp32",
-            "out_partial": "*i32",
-            "shard_stride": "i64",
-            "valid_cols": "i64",
-            "rank_base": "i64",
-            "step": "i64",
-            "drafts": "i64",
-            "parts": "i64",
-        },
-    ),
     "dsv41_local_argmax_f32": (
         8,
         {
@@ -192,24 +165,6 @@ KERNELS = {
             "parents_out_ptr": "*i32",
             "rows": "i64",
             "vocab_cap": "i64",
-        },
-    ),
-    "dsv41_dspark_markov_argmax_gemv_sm100": (
-        8,
-        {
-            "markov_embed_ptr": "*bf16",
-            "prev_ids_ptr": "*u32",
-            "markov_weight_ptr": "*bf16",
-            "local_base_ptr": "*fp32",
-            "out_partial_ptr": "*i32",
-            "rows": "i64",
-            "shard_stride": "i64",
-            "valid_cols": "i64",
-            "rank_base": "i64",
-            "step": "i64",
-            "drafts": "i64",
-            "vocab": "i64",
-            "parts": "i64",
         },
     ),
 }
