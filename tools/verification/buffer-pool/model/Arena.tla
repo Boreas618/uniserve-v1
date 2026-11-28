@@ -23,7 +23,16 @@
 (*                arena shrinks under ranges it holds);                    *)
 (*   "OneReach"   a step asks pages for a block of any context class up to *)
 (*                the furthest position it reaches in any class, not the   *)
-(*                position it reaches in the block's own class.            *)
+(*                position it reaches in the block's own class;            *)
+(*   "UnawaitedCopy" `completed` passes the batch a move was carried with  *)
+(*                whatever the device did with the move's copy (a batch    *)
+(*                with no rows, or a failed one, ends without waiting for  *)
+(*                the copy it carried).                                    *)
+(*                                                                         *)
+(* A move's copy runs on the device (`Copied`) after the worker issued it  *)
+(* with a batch and before `completed` passes that batch: its end is       *)
+(* stamped with the batch, so its readers' stamp covers the copy only as   *)
+(* long as the executor's `completed` waits for the copy (A3 for moves).   *)
 (*                                                                         *)
 (* A block is the block at index `IndexOf[b]` of context class            *)
 (* `ClassOf[b]`. A step states, for each class, the position it reaches   *)
@@ -55,9 +64,12 @@ VARIABLES held,       \* per arena, the set of held ranges
           nextId,     \* the next number of a question or a move
           freed,      \* the places the step deallocated (for DeallocFree)
           size,       \* per arena, its cells
-          reached     \* per class, the furthest reach a step stated for it
+          reached,    \* per class, the furthest reach a step stated for it
+          copying     \* the copies of moves that ended well which the device has not
+                      \* run: each its source, its destination and the batch it was
+                      \* carried with
 
-vars == <<held, completed, writers, flights, question, nextId, freed, size, reached>>
+vars == <<held, completed, writers, flights, question, nextId, freed, size, reached, copying>>
 
 NONE == "none"
 (* A move to a tier: its destination is no place of an arena.              *)
@@ -95,6 +107,7 @@ TypeOK ==
     /\ nextId \in 0 .. MaxId + 1
     /\ \A a \in Arenas : size[a] \in Sizes \cup {Cells}
     /\ reached \in [Classes -> 0 .. MaxReach]
+    /\ \A c \in copying : c.at \in 0 .. MaxStamp
 
 Init ==
     /\ held = [a \in Arenas |-> {}]
@@ -106,6 +119,7 @@ Init ==
     /\ freed = {}
     /\ size = [a \in Arenas |-> Cells]
     /\ reached = [c \in Classes |-> 0]
+    /\ copying = {}
 
 (* The position, in blocks, up to which a step that reaches `rs` asks     *)
 (* pages of block `b`'s class.                                             *)
@@ -121,7 +135,7 @@ Step ==
     /\ writers < MaxStamp
     /\ writers' = writers + 1
     /\ freed' = {}
-    /\ UNCHANGED <<held, completed, flights, size>>
+    /\ UNCHANGED <<held, completed, flights, size, copying>>
     /\ \E rs \in [Classes -> 0 .. MaxReach] :
          /\ reached' = [c \in Classes |-> Max(reached[c], rs[c])]
          /\ \/ /\ IsIdle
@@ -174,7 +188,7 @@ Answer ==
                     /\ question' = [kind |-> "migrate", id |-> nextId, block |-> b,
                                     pages |-> question.pages]
                     /\ nextId' = nextId + 1
-    /\ UNCHANGED <<completed, writers, flights, size, reached>>
+    /\ UNCHANGED <<completed, writers, flights, size, reached, copying>>
 
 (* The allocator's moves for the open `migrate` question: at most one, from *)
 (* a live page that does not move, to a tier or to free cells of an arena  *)
@@ -210,32 +224,38 @@ Migrated ==
                            ELSE [kind |-> "waiting", block |-> question.block,
                                  pages |-> question.pages, flight |-> nextId]
     /\ freed' = {}
-    /\ UNCHANGED <<completed, writers, size, reached>>
+    /\ UNCHANGED <<completed, writers, size, reached, copying>>
 
 (* A move ended, `ok` or not, with the stamp of the last batch launched    *)
-(* with the page's old place.                                              *)
+(* with the page's old place. A move that ended well was carried with that *)
+(* batch, a batch launched: its copy runs on the device from then on, and  *)
+(* has run once `completed` reached the batch (unless "UnawaitedCopy").    *)
 Finish ==
     /\ \E f \in flights, ok \in BOOLEAN, after \in 0 .. MaxStamp :
-         LET readers == IF f.released = Unreleased THEN after ELSE Max(after, f.released)
-             retire == ok \/ f.released # Unreleased
-             src == f.from
-             srcRange == Range(src.off, src.len, Live(f.block))
-             dstHold == IF ok /\ f.released = Unreleased THEN Live(f.block) ELSE Retired(readers)
-         IN /\ flights' = flights \ {f}
-            /\ held' = [a \in Arenas |->
-                 LET s1 == IF retire /\ a = src.arena
-                           THEN (held[a] \ {srcRange}) \cup {Range(src.off, src.len, Retired(readers))}
-                           ELSE held[a]
-                 IN IF f.to # Tier /\ a = f.to.arena
-                    THEN LET d == {r \in s1 : r.off = f.to.off /\ r.len = f.to.len}
-                         IN IF ok THEN (s1 \ d) \cup {Range(f.to.off, f.to.len, dstHold)}
-                            ELSE s1 \ d
-                    ELSE s1]
-            /\ freed' = IF ~ok /\ f.to # Tier THEN {f.to} ELSE {}
-            /\ question' = IF question.kind = "waiting" /\ question.flight = f.id
-                           THEN [kind |-> "allocate", id |-> question.flight, block |-> question.block,
-                                 pages |-> question.pages, second |-> TRUE]
-                           ELSE question
+         /\ ok => after <= writers
+         /\ copying' = IF ok /\ ("UnawaitedCopy" \in Hazards \/ after > completed)
+                       THEN copying \cup {[from |-> f.from, to |-> f.to, at |-> after]}
+                       ELSE copying
+         /\ LET readers == IF f.released = Unreleased THEN after ELSE Max(after, f.released)
+                retire == ok \/ f.released # Unreleased
+                src == f.from
+                srcRange == Range(src.off, src.len, Live(f.block))
+                dstHold == IF ok /\ f.released = Unreleased THEN Live(f.block) ELSE Retired(readers)
+            IN /\ flights' = flights \ {f}
+               /\ held' = [a \in Arenas |->
+                    LET s1 == IF retire /\ a = src.arena
+                              THEN (held[a] \ {srcRange}) \cup {Range(src.off, src.len, Retired(readers))}
+                              ELSE held[a]
+                    IN IF f.to # Tier /\ a = f.to.arena
+                       THEN LET d == {r \in s1 : r.off = f.to.off /\ r.len = f.to.len}
+                            IN IF ok THEN (s1 \ d) \cup {Range(f.to.off, f.to.len, dstHold)}
+                               ELSE s1 \ d
+                       ELSE s1]
+               /\ freed' = IF ~ok /\ f.to # Tier THEN {f.to} ELSE {}
+               /\ question' = IF question.kind = "waiting" /\ question.flight = f.id
+                              THEN [kind |-> "allocate", id |-> question.flight, block |-> question.block,
+                                    pages |-> question.pages, second |-> TRUE]
+                              ELSE question
     /\ UNCHANGED <<completed, writers, nextId, size, reached>>
 
 (* The block gives its pages up; `after` is the stamp of the last batch    *)
@@ -249,12 +269,22 @@ Release ==
          /\ flights' = {IF f.block = b /\ f.released = Unreleased THEN [f EXCEPT !.released = after] ELSE f
                         : f \in flights}
     /\ freed' = {}
-    /\ UNCHANGED <<completed, writers, question, nextId, size, reached>>
+    /\ UNCHANGED <<completed, writers, question, nextId, size, reached, copying>>
+
+(* The device runs the copy of a move that ended well: it reads its source *)
+(* and writes its destination no more.                                      *)
+Copied ==
+    /\ \E c \in copying : copying' = copying \ {c}
+    /\ freed' = {}
+    /\ UNCHANGED <<held, completed, writers, flights, question, nextId, size, reached>>
 
 (* A batch ends: every retired range whose readers' stamp it reaches        *)
 (* returns; with no question open, the allocator is asked for its moves.   *)
+(* It ends once the device ran the copies of the moves carried with it     *)
+(* (unless "UnawaitedCopy").                                               *)
 Advance ==
     /\ completed < writers
+    /\ "UnawaitedCopy" \in Hazards \/ \A c \in copying : c.at > completed + 1
     /\ completed' = completed + 1
     /\ LET due(r) == r.hold.kind = "retired" /\ ("EarlyFree" \in Hazards \/ r.hold.at <= completed + 1)
        IN /\ held' = [a \in Arenas |-> {r \in held[a] : ~due(r)}]
@@ -263,7 +293,7 @@ Advance ==
        THEN /\ question' = [kind |-> "migrate", id |-> nextId, block |-> NONE, pages |-> <<>>]
             /\ nextId' = nextId + 1
        ELSE UNCHANGED <<question, nextId>>
-    /\ UNCHANGED <<writers, flights, size, reached>>
+    /\ UNCHANGED <<writers, flights, size, reached, copying>>
 
 (* The pool reads a word the ledger holds again, at the end of an input   *)
 (* that gave pages up (`BufferPool::return_due`): no word rises, every     *)
@@ -275,7 +305,7 @@ Return ==
        IN /\ \E a \in Arenas : \E r \in held[a] : due(r)
           /\ held' = [a \in Arenas |-> {r \in held[a] : ~due(r)}]
           /\ freed' = UNION {{PlaceOf(a, r) : r \in {x \in held[a] : due(x)}} : a \in Arenas}
-    /\ UNCHANGED <<completed, writers, flights, question, nextId, size, reached>>
+    /\ UNCHANGED <<completed, writers, flights, question, nextId, size, reached, copying>>
 
 (* The quota of an arena changed: it takes the new size when no range it   *)
 (* holds reaches past it, and keeps its size otherwise.                    *)
@@ -285,9 +315,9 @@ Resize ==
                     IF "EarlyShrink" \in Hazards \/ \A r \in held[a] : r.off + r.len <= n
                     THEN n ELSE @]
     /\ freed' = {}
-    /\ UNCHANGED <<held, completed, writers, flights, question, nextId, reached>>
+    /\ UNCHANGED <<held, completed, writers, flights, question, nextId, reached, copying>>
 
-Next == Step \/ Answer \/ Migrated \/ Finish \/ Release \/ Advance \/ Return \/ Resize
+Next == Step \/ Answer \/ Migrated \/ Finish \/ Release \/ Copied \/ Advance \/ Return \/ Resize
 
 Spec == Init /\ [][Next]_vars
 
@@ -324,6 +354,13 @@ DeallocFree == \A p \in freed : FreePlace(p)
 ReturnedAfterReaders ==
     [][\A a \in Arenas : \A r \in held[a] :
          (r.hold.kind = "retired" /\ r \notin held'[a]) => r.hold.at <= completed']_vars
+
+(* A move's copy and returned ranges, as a property of every step: no step *)
+(* returns the source or the destination of a move's copy the device has   *)
+(* not run, so no allocator places them again while the copy reads or      *)
+(* writes them.                                                            *)
+ReturnedAfterCopy ==
+    [][\A c \in copying : c.from \notin freed' /\ c.to \notin freed']_vars
 
 PlacedInFree ==
     [][\A a \in Arenas : \A r \in held'[a] :

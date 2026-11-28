@@ -26,7 +26,8 @@ use crate::executor::upstream::Upstream;
 use crate::memory::tables::{BlockCopy, BlockTables, Run};
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Graphs;
-use crate::runner::{Forward, Runner};
+use crate::runner::step::{PageWork, PageWorkHook};
+use crate::runner::{CopyWait, Forward, Runner};
 use crate::worker::completion::{Status, Submission, Waker};
 use crate::worker::{Error, Result};
 use service::lock;
@@ -128,6 +129,10 @@ struct LoggingRunner {
     /// Where the runner's end meets the ends of other workers' runners, as the members of an
     /// expert union meet as their workers retire; `None` for a runner that ends alone.
     meets: Option<Arc<Barrier>>,
+    /// The page-work hook over a device arena that a step runner issues its moves through
+    /// (`runner::step::wiring::page_work`), when the test gives the runner one; `None` for a
+    /// runner that maps no arena and refuses every move.
+    page_work: Option<PageWorkHook>,
 }
 
 impl Drop for LoggingRunner {
@@ -163,6 +168,7 @@ impl LoggingRunner {
             launched: Vec::new(),
             writes: None,
             meets: None,
+            page_work: None,
         };
         // A start profiles every runner of a rank before its worker captures the runner's
         // buckets (`process::ranks`), so the workers here are handed profiled runners too.
@@ -223,6 +229,7 @@ impl Runner for LoggingRunner {
             launched: Vec::new(),
             writes: None,
             meets: None,
+            page_work: None,
         }))
     }
 
@@ -343,6 +350,21 @@ impl Runner for LoggingRunner {
 
     fn maps(&mut self, region: u8) -> bool {
         self.regions.contains(&region)
+    }
+
+    /// Issues the moves through the page-work hook a step runner issues them through, when the
+    /// test gave the runner one; refuses them otherwise, as a runner that maps no arena does.
+    fn move_pages(&mut self, moves: &[(Page, Page)]) -> Result<Option<CopyWait>> {
+        match self.page_work.as_mut() {
+            Some(hook) => {
+                let mut completion = None;
+                hook(PageWork::Moves(moves, &mut completion))?;
+                Ok(completion)
+            }
+            None => Err(Error::Unsupported(
+                "this runner holds no arena to move pages in".into(),
+            )),
+        }
     }
 
     fn copy(&mut self, copies: &[BlockCopy]) -> Result<()> {
@@ -2105,4 +2127,252 @@ fn a_failed_starts_workers_end_together() {
     ending
         .recv_timeout(LONG)
         .expect("a worker's end waited for a worker whose queue stayed open");
+}
+
+/// The bytes of a device test's page and the pages a held move copies: the source, which a
+/// block's bytes fill, and its new place.
+const PAGE_BYTES: u64 = 128 << 10;
+const SOURCE: u64 = 1;
+const TARGET: u64 = 5;
+
+/// A rank's arena on GPU 0 whose stream the test holds: a runner over it issues its page work
+/// through the page-work hook every step runner issues it through, on `stream`, which runs
+/// nothing queued after [`HeldArena::hold`] until [`HeldArena::release`].
+struct HeldArena {
+    stream: platform::Stream,
+    /// What the stream waits for: it runs on once the flag holds 1.
+    flag: platform::DeviceAllocation,
+    /// The arena's memory, which the hooks it hands out share.
+    cache: Arc<Mutex<crate::memory::pool::KvCacheMemory>>,
+    /// The device address of the arena's first byte.
+    base: u64,
+}
+
+impl HeldArena {
+    /// An arena of eight units of the device's allocation granularity on GPU 0, laid out for
+    /// one appended context of one layer, in storage the process allocates for itself.
+    fn open() -> Self {
+        use crate::memory::context::{ContextLayout, StateField};
+        use crate::memory::pool::{CacheLayout, KvCacheConfig, KvCacheMemory};
+
+        let device = platform::DeviceId(0);
+        let stream = platform::Stream::new(device).unwrap();
+        let field = |name: &str| StateField {
+            name: name.to_owned(),
+            dtype: DType::BF16,
+            dims: vec![2, 256],
+        };
+        let keys =
+            ContextLayout::appended_planes("kv", (0, 0), 1, vec![field("keys"), field("values")]);
+        let layout = Arc::new(CacheLayout::new(&[keys], 64, DType::BF16).unwrap());
+        assert_eq!(layout.appended().next().unwrap().1.align, PAGE_BYTES);
+        let granularity = platform::DeviceAllocation::granularity(device).unwrap() as u64;
+        let config = KvCacheConfig {
+            layout,
+            units: 8,
+            unit_bytes: granularity,
+            slots: 2,
+            width: 4,
+            segments: None,
+            workspace_bytes: 1 << 20,
+            step: Default::default(),
+        };
+        let cache = KvCacheMemory::open(
+            config,
+            (device, &[], 1),
+            &crate::memory::exclusive::LocalStorage,
+            &stream,
+        )
+        .unwrap();
+        let arena = cache.view().typed(DType::U8).unwrap();
+        let base = ops::operand(&arena).unwrap().ptr.address();
+
+        Self {
+            stream,
+            flag: platform::DeviceAllocation::linear(device, 4).unwrap(),
+            cache: Arc::new(Mutex::new(cache)),
+            base,
+        }
+    }
+
+    /// The page of the arena at page index `index`, as a completion names it.
+    fn page(index: u64) -> Page {
+        Page {
+            arena: u32::from(DEVICE),
+            offset: index * PAGE_BYTES,
+            bytes: PAGE_BYTES,
+        }
+    }
+
+    /// Fills page `index` with `byte` on a stream of its own, and waits for it.
+    fn fill(&self, index: u64, byte: u8) {
+        let side = platform::Stream::new(platform::DeviceId(0)).unwrap();
+        // SAFETY: the page lies inside the arena, which `self` keeps mapped; the fill is waited
+        // for before this returns.
+        unsafe {
+            platform::memset_d8(
+                self.base + index * PAGE_BYTES,
+                byte,
+                PAGE_BYTES as usize,
+                &side,
+            )
+            .unwrap();
+        }
+        side.synchronize().unwrap();
+    }
+
+    /// The bytes of page `index`, once the arena's stream has run everything queued on it.
+    fn read(&self, index: u64) -> Vec<u8> {
+        let mut bytes = vec![0_u8; PAGE_BYTES as usize];
+        self.stream.synchronize().unwrap();
+        // SAFETY: the page lies inside the arena, which `self` keeps mapped; the vector holds
+        // its bytes and is read after the synchronization.
+        unsafe {
+            platform::memcpy_async(
+                bytes.as_mut_ptr() as u64,
+                self.base + index * PAGE_BYTES,
+                bytes.len(),
+                &self.stream,
+            )
+            .unwrap();
+        }
+        self.stream.synchronize().unwrap();
+        bytes
+    }
+
+    /// Holds the arena's stream: nothing queued on it from now on runs before the release.
+    fn hold(&self) {
+        // SAFETY: the flag lies inside its allocation, which `self` keeps until the stream ran
+        // its wait; the fill ends before the wait is queued.
+        unsafe { platform::memset_d32(self.flag.address(), 0, 1, &self.stream) }.unwrap();
+        self.stream.synchronize().unwrap();
+        let flag = platform::DevicePtr::from_address(self.flag.address());
+        self.stream
+            .wait_value32(flag, 1, platform::WaitValue::Equal)
+            .unwrap();
+    }
+
+    /// Releases the arena's stream from another stream, and waits until it ran what it held.
+    fn release(&self) {
+        let side = platform::Stream::new(platform::DeviceId(0)).unwrap();
+        let flag = platform::DevicePtr::from_address(self.flag.address());
+        side.write_value32(flag, 1).unwrap();
+        side.synchronize().unwrap();
+        self.stream.synchronize().unwrap();
+    }
+}
+
+/// Carries a move of page [`SOURCE`] to page [`TARGET`] with `batch`, the first batch of a
+/// worker on GPU 0 over a held arena, while the device runs nothing of the arena's stream.
+/// Whenever the group's `completed` word reaches the batch before the release, the source is
+/// refilled on a stream of its own, as the buffer pool may then return it and a host tier's load
+/// write it. Returns the batch's submission, which has ended, whether `completed` reached the
+/// batch while its move was held, and the moved page's bytes.
+fn carry_a_held_move(batch: Batch) -> (Submission, bool, Vec<u8>) {
+    let arena = HeldArena::open();
+    arena.fill(SOURCE, 0x11);
+    arena.fill(TARGET, 0);
+
+    let log = Log::default();
+    let kernels = serving();
+    let mut runner = LoggingRunner::new("a", "decode", Arc::clone(&kernels), &log);
+    runner.page_work = Some(crate::runner::step::wiring::page_work(
+        Arc::clone(&arena.cache),
+        Some(arena.stream.clone()),
+    ));
+    let sequences = Sequences::new(GROUP, 1, Vec::new());
+    let tables = BlockTables::new(GROUP, &[(DEVICE, PAGE_BYTES)], &[0; 4]);
+    let worker = Worker::spawn(
+        Some(platform::DeviceId(0)),
+        vec![Box::new(runner)],
+        Arc::clone(&kernels),
+        tables,
+        Arc::clone(&sequences),
+        0,
+    )
+    .unwrap();
+
+    // The buffer pool asks for the move; the batch carries it out on the held stream.
+    let moved = Completion::Move {
+        id: 7,
+        page: HeldArena::page(SOURCE),
+        to: runtime::Location::Page(HeldArena::page(TARGET)),
+        after: Vec::new(),
+    };
+    returned_by(
+        &worker
+            .map(u32::MAX, runtime::RequestId(0), None, moved)
+            .unwrap(),
+    );
+    arena.hold();
+    let submission = worker.submit(1, batch).unwrap();
+
+    // The device runs nothing of the move until the release: `completed` may not reach its batch
+    // meanwhile. Once it does, the source is the buffer pool's to give out again.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut passed = false;
+    while Instant::now() < deadline && !passed {
+        passed = sequences.completed() >= 1;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if passed {
+        arena.fill(SOURCE, 0x22);
+    }
+
+    arena.release();
+    assert!(
+        submission.wait_timeout(LONG).is_some(),
+        "the batch did not end once its move ran"
+    );
+    let bytes = arena.read(TARGET);
+    worker.close().unwrap();
+    (submission, passed, bytes)
+}
+
+/// A batch with no rows that carries a move computes nothing on the device, and its end waits
+/// for the move's copy all the same: its `Moved`, stamped with the batch, and the group's
+/// `completed` word pass the batch only once the device has copied the page, so the moved page
+/// holds the source's bytes whatever is written into the source after that.
+#[test]
+#[ignore = "requires a GPU"]
+fn a_batch_with_no_rows_ends_only_once_the_move_it_carries_was_copied() {
+    let mut empty = batch(1, "decode", 0);
+    empty.requests.clear();
+
+    let (submission, passed, bytes) = carry_a_held_move(empty);
+    assert!(
+        bytes.iter().all(|byte| *byte == 0x11),
+        "the moved page holds bytes written into its source after `completed` passed the \
+         move's batch"
+    );
+    assert!(
+        !passed,
+        "`completed` passed the batch before the device ran its move"
+    );
+
+    let (_, requests) = returned_by(&submission);
+    let moved = Request::Moved {
+        id: 7,
+        ok: true,
+        after: vec![(GROUP, 1)],
+    };
+    assert_eq!(requests, [moved]);
+}
+
+/// A batch that fails after it carried a move reports the move carried out, and its failure ends
+/// the batch, only once the device has copied the page.
+#[test]
+#[ignore = "requires a GPU"]
+fn a_failed_batch_ends_only_once_the_move_it_carries_was_copied() {
+    let (submission, passed, bytes) = carry_a_held_move(batch(REFUSED, "decode", 1));
+    assert!(
+        bytes.iter().all(|byte| *byte == 0x11),
+        "the moved page holds bytes written into its source after `completed` passed the \
+         move's batch"
+    );
+    assert!(
+        !passed,
+        "`completed` passed the batch before the device ran its move"
+    );
+    assert!(failure_of(&submission).contains("refuses"));
 }

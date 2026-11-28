@@ -1147,14 +1147,19 @@ impl Runner for StepRunner {
     }
 
     /// Copies the pages of `moves` to their new places through the page-work hook
-    /// ([`PageWork::Moves`]), on the runner's stream ahead of the next batch.
+    /// ([`PageWork::Moves`]), on the runner's stream ahead of the next batch, and returns the
+    /// wait on their completion.
     fn move_pages(
         &mut self,
         moves: &[(storage::runtime::Page, storage::runtime::Page)],
-    ) -> Result<()> {
+    ) -> Result<Option<CopyWait>> {
         match self.page_work.as_mut() {
-            Some(hook) => hook(PageWork::Moves(moves)),
-            None if moves.is_empty() => Ok(()),
+            Some(hook) => {
+                let mut copied = None;
+                hook(PageWork::Moves(moves, &mut copied))?;
+                Ok(copied)
+            }
+            None if moves.is_empty() => Ok(None),
             None => Err(Error::Invalid(format!(
                 "{} moves of pages reach a runner that was given nothing that issues them",
                 moves.len()

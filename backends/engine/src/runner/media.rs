@@ -2141,7 +2141,8 @@ impl Runner for MediaRunner {
     fn move_pages(
         &mut self,
         moves: &[(storage::runtime::Page, storage::runtime::Page)],
-    ) -> Result<()> {
-        lock(&self.cache).move_pages(moves, self.stream.as_ref())
+    ) -> Result<Option<super::CopyWait>> {
+        let completion = lock(&self.cache).move_pages(moves, self.stream.as_ref())?;
+        Ok(completion.map(super::CopyWait::new))
     }
 }
