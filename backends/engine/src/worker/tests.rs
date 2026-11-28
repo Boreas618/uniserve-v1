@@ -1934,14 +1934,17 @@ fn a_group_s_ranks_on_another_host_take_its_jobs_and_state_what_they_ended() {
     let address = listener.endpoint().to_string();
 
     // The peer: an engine process holding the group's one rank, serving the scheduler node's
-    // jobs until the test closes the link.
+    // jobs until the test closes the link. Its rank's kernels are made here, before any bounded
+    // wait: making them builds the tree's built-in packages on a process's first use
+    // (`registry::tree_builtins`), a cargo build that may take longer than a wait's bound when
+    // the build is cold or another process holds the build's lock.
     let (release, released) = crossbeam_channel::bounded::<()>(1);
     let peer = {
-        let log = Arc::clone(&log);
+        let peer_ranks = ranks(1, &log);
 
         std::thread::spawn(move || {
             let channel = register(&address, 0, 7, LONG).unwrap();
-            let (ranks, _, _) = group(ranks(1, &log), Vec::new());
+            let (ranks, _, _) = group(peer_ranks, Vec::new());
             let liveness = Liveness::new(Arc::new(|| {}));
             // This test's scheduler node runs no operation of the data plane.
             let operate: crate::executor::upstream::Operate =
