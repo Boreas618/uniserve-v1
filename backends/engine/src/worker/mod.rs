@@ -1378,6 +1378,38 @@ impl Drop for Worker {
     }
 }
 
+/// The queues of a set of workers, all closed when this is dropped unless it was released: what a
+/// start holds beside the workers it spawned until the engine takes them.
+///
+/// A worker's drop closes its own queue and joins its thread, and the thread's end releases the
+/// transports of its runners' members of an expert union, a release that meets the union's other
+/// members (`thread::retire`). A union's workers dropped one at a time would wait in the first
+/// worker's join for members whose queues are still open, so a start that fails after its
+/// workers spawned would never return its error. Closing every queue first lets every worker's
+/// thread end on its own, whatever order the workers are then dropped in, as the engine's
+/// orderly close does (`Engine::close`).
+pub(crate) struct Closing(Vec<Arc<Worker>>);
+
+impl Closing {
+    /// Closes the queues of `workers` when it is dropped.
+    pub(crate) fn new(workers: &[Arc<Worker>]) -> Self {
+        Self(workers.to_vec())
+    }
+
+    /// Lets go of the workers without closing their queues: their holder ends them in order.
+    pub(crate) fn release(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        for worker in &self.0 {
+            worker.close_queue();
+        }
+    }
+}
+
 impl std::fmt::Debug for Worker {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
