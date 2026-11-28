@@ -1,5 +1,6 @@
-//! The parser of the JSON tool-call format (`crate::ToolCallFormat::Json`): one JSON object
-//! per call between the format's delimiters, naming the function and its arguments.
+//! The parser of the JSON tool-call formats (`crate::ToolCallFormat::Json`, and `ControlJson`,
+//! the same objects between other delimiters): one JSON object per call between the format's
+//! delimiters, naming the function and its arguments.
 //!
 //! ```text
 //! <tool_call>
@@ -31,20 +32,19 @@ use super::{ToolCallDelta, ToolParser, ToolParserOutput, text_before};
 use crate::output::{Error, Result};
 use crate::output::ToolCallFormat;
 
-/// The format this module parses.
-const FORMAT: ToolCallFormat = ToolCallFormat::Json;
-
-/// A malformed call's failure.
-fn malformed(message: impl Into<String>) -> Error {
+/// A malformed call of `format`'s failure.
+fn malformed(format: ToolCallFormat, message: impl Into<String>) -> Error {
     Error::ToolCall {
-        format: FORMAT.name(),
+        format: format.name(),
         message: message.into(),
         source: None,
     }
 }
 
-/// The parser of the JSON tool-call format.
+/// The parser of a JSON tool-call format.
 pub struct JsonToolParser {
+    /// The format whose delimiters bound a call.
+    format: ToolCallFormat,
     /// Input after the text emitted and the call's consumed body: a partial start delimiter
     /// outside a call, or the end delimiter's prefix after a call's object closed.
     buffer: String,
@@ -61,9 +61,15 @@ impl Default for JsonToolParser {
 }
 
 impl JsonToolParser {
-    /// A parser before any input.
+    /// A parser of [`ToolCallFormat::Json`] before any input.
     pub fn new() -> Self {
+        Self::of(ToolCallFormat::Json)
+    }
+
+    /// A parser of the JSON format `format` before any input.
+    pub fn of(format: ToolCallFormat) -> Self {
         Self {
+            format,
             buffer: String::new(),
             call: None,
             started: 0,
@@ -72,7 +78,7 @@ impl JsonToolParser {
 
     /// Advances over the buffered input as far as it completes the grammar.
     fn advance(&mut self, output: &mut ToolParserOutput) -> Result<()> {
-        let (start, end) = FORMAT.delimiters();
+        let (start, end) = self.format.delimiters();
         loop {
             match self.call.as_mut() {
                 None => {
@@ -83,7 +89,7 @@ impl JsonToolParser {
                         return Ok(());
                     }
                     self.buffer.drain(..text + start.len());
-                    self.call = Some(Call::new(self.started));
+                    self.call = Some(Call::new(self.format, self.started));
                     self.started += 1;
                 }
                 Some(call) if call.step == Step::End => {
@@ -94,6 +100,7 @@ impl JsonToolParser {
                         return Ok(());
                     } else {
                         return Err(malformed(
+                            self.format,
                             "the call's object is not followed by the end delimiter",
                         ));
                     }
@@ -120,7 +127,7 @@ impl ToolParser for JsonToolParser {
 
     fn finish(&mut self) -> Result<ToolParserOutput> {
         if self.call.is_some() {
-            return Err(malformed("the text ended inside a call"));
+            return Err(malformed(self.format, "the text ended inside a call"));
         }
         let mut output = ToolParserOutput::default();
         output.push_text(&std::mem::take(&mut self.buffer));
@@ -155,6 +162,8 @@ enum Step {
 
 /// One call's object as far as it was read.
 struct Call {
+    /// The format whose call this is, which a malformed call's failure names.
+    format: ToolCallFormat,
     /// The call's index among the turn's calls.
     index: usize,
     /// The push parser over the call's body.
@@ -170,9 +179,10 @@ struct Call {
 }
 
 impl Call {
-    /// The call of index `index`, right after its start delimiter.
-    fn new(index: usize) -> Self {
+    /// The call of `format` of index `index`, right after its start delimiter.
+    fn new(format: ToolCallFormat, index: usize) -> Self {
         Self {
+            format,
             index,
             json: JsonParser::new(PushJsonFeeder::new()),
             body: String::new(),
@@ -194,8 +204,9 @@ impl Call {
         loop {
             pushed += self.json.feeder.push_bytes(&bytes[pushed..]);
             loop {
+                let format = self.format;
                 let event = self.json.next_event().map_err(|error| Error::ToolCall {
-                    format: FORMAT.name(),
+                    format: format.name(),
                     message: "the call's object is not JSON".to_owned(),
                     source: Some(Box::new(error)),
                 })?;
@@ -212,7 +223,7 @@ impl Call {
                     }
                     // The object's end is seen before its text ends, so the parser never
                     // reaches the end of its input.
-                    None => return Err(malformed("the call's object ended twice")),
+                    None => return Err(malformed(self.format, "the call's object ended twice")),
                 }
             }
             if pushed == bytes.len() {
@@ -241,11 +252,12 @@ impl Call {
         offset: usize,
         output: &mut ToolParserOutput,
     ) -> Result<()> {
+        let format = self.format;
         let text = |json: &JsonParser<PushJsonFeeder>| {
             json.current_str()
                 .map(str::to_owned)
                 .map_err(|error| Error::ToolCall {
-                    format: FORMAT.name(),
+                    format: format.name(),
                     message: "a string of the call's object is not UTF-8".to_owned(),
                     source: Some(Box::new(error)),
                 })
@@ -256,19 +268,27 @@ impl Call {
                 self.depth = 1;
                 Step::NameKey
             }
-            (Step::Object, _) => return Err(malformed("a call is a JSON object")),
+            (Step::Object, _) => return Err(malformed(self.format, "a call is a JSON object")),
             (Step::NameKey, JsonEvent::FieldName) if text(&self.json)? == "name" => Step::Name,
-            (Step::NameKey, _) => return Err(malformed("the call's object states `name` first")),
+            (Step::NameKey, _) => {
+                return Err(malformed(
+                    self.format,
+                    "the call's object states `name` first",
+                ));
+            }
             (Step::Name, JsonEvent::ValueString) => {
                 self.name = text(&self.json)?;
                 Step::ArgumentsKey
             }
-            (Step::Name, _) => return Err(malformed("the function's name is a string")),
+            (Step::Name, _) => {
+                return Err(malformed(self.format, "the function's name is a string"));
+            }
             (Step::ArgumentsKey, JsonEvent::FieldName) if text(&self.json)? == "arguments" => {
                 Step::Arguments
             }
             (Step::ArgumentsKey, _) => {
                 return Err(malformed(
+                    self.format,
                     "the call's object states `arguments` after `name`",
                 ));
             }
@@ -284,7 +304,9 @@ impl Call {
                     emitted: offset - 1,
                 }
             }
-            (Step::Arguments, _) => return Err(malformed("the call's arguments are an object")),
+            (Step::Arguments, _) => {
+                return Err(malformed(self.format, "the call's arguments are an object"));
+            }
             (Step::Streaming { emitted }, JsonEvent::StartObject | JsonEvent::StartArray) => {
                 self.depth += 1;
                 Step::Streaming { emitted }
@@ -309,10 +331,11 @@ impl Call {
             }
             (Step::Close, _) => {
                 return Err(malformed(
+                    self.format,
                     "the call's object states `name` and `arguments` alone",
                 ));
             }
-            (Step::End, _) => return Err(malformed("the call's object ended twice")),
+            (Step::End, _) => return Err(malformed(self.format, "the call's object ended twice")),
         };
         Ok(())
     }
