@@ -413,6 +413,7 @@ pub(crate) fn placeholder_record() -> (res: StorageRecord)
         owner: 0,
         state: StorageState::Retained,
         origin: None,
+        derivation: None,
         members: DenseMap::new(),
     }
 }
@@ -1102,6 +1103,7 @@ impl DeviceStorage {
         owner: DeploymentId,
         state: StorageState,
         origin: Option<LocationId>,
+        derivation: Option<Derivation>,
     )
         requires
             old(self).wf_ledger(),
@@ -1111,14 +1113,15 @@ impl DeviceStorage {
         ensures
             final(self).wf_ledger(),
             storages_view(final(self).storages) =~= storages_view(old(self).storages).insert(
-                s, SpecStorage { location, size: size as nat, owner, state, origin }),
+                s, SpecStorage { location, size: size as nat, owner, state, origin, derive: derivation_view(derivation) }),
             tensors_view(final(self).tensors) =~= tensors_view(old(self).tensors),
             final(self).next_storage == old(self).next_storage,
             final(self).same_small(old(self)),
     {
         let ghost pre = *old(self);
         let cur = self.storage_bytes_of(owner, location);
-        let rec = StorageRecord { location, size, owner, state, origin, members: DenseMap::new() };
+        let ghost dv = derivation_view(derivation);
+        let rec = StorageRecord { location, size, owner, state, origin, derivation, members: DenseMap::new() };
         let ghost st = rec.spec_view();
         self.storages.insert(s, rec);
         self.bytes.insert((owner, location), cur + size);
@@ -1132,7 +1135,7 @@ impl DeviceStorage {
             assert(self.storages.map_view() =~= pre.storages.map_view().insert(s, rec));
             assert(self.storages.map_view().dom() =~= self.storages.dom_spec());
             assert(stos1 =~= stos0.insert(s, st));
-            assert(st == SpecStorage { location, size: size as nat, owner, state, origin });
+            assert(st == SpecStorage { location, size: size as nat, owner, state, origin, derive: dv });
             assert(rec.members.dom_spec() =~= Set::empty()) by {
                 assert(rec.members.map_view().dom() =~= rec.members.dom_spec());
             };
@@ -1247,6 +1250,91 @@ impl DeviceStorage {
             assert(pre.pending.map_view().dom() =~= pre.pending.dom_spec());
             assert(pend =~= pre.pending.dom_spec().remove(s));
         }
+    }
+
+    /// Takes storage `s`'s derivation out of its record, its other facts kept.
+    pub(crate) fn take_derivation(&mut self, s: StorageId) -> (res: Option<Derivation>)
+        requires
+            old(self).wf_ledger(),
+            storages_view(old(self).storages).contains_key(s),
+        ensures
+            final(self).wf_ledger(),
+            derivation_view(res) == storages_view(old(self).storages)[s].derive,
+            storages_view(final(self).storages) =~= storages_view(old(self).storages).insert(
+                s, SpecStorage { derive: None, ..storages_view(old(self).storages)[s] }),
+            members_view(final(self).storages) =~= members_view(old(self).storages),
+            tensors_view(final(self).tensors) =~= tensors_view(old(self).tensors),
+            final(self).pending == old(self).pending,
+            final(self).next_storage == old(self).next_storage,
+            final(self).same_small(old(self)),
+    {
+        let ghost pre = *old(self);
+        proof {
+            assert(pre.storages.map_view().dom() =~= pre.storages.dom_spec());
+        }
+        let idx = match self.storages.find(&s) {
+            Some(i) => i,
+            None => {
+                proof { assert(false); }
+                return None;
+            }
+        };
+        proof {
+            pre.storages.lemma_map_view_at(idx as int);
+        }
+        // The record is taken out and put back at its index, so the storage keeps its position.
+        let mut rec = placeholder_record();
+        self.storages.swap_val(idx, &mut rec);
+        let ghost stos0 = storages_view(pre.storages);
+        let ghost rec0 = rec;
+        let mut taken: Option<Derivation> = None;
+        core::mem::swap(&mut rec.derivation, &mut taken);
+        let ghost st = rec.spec_view();
+        let ghost rec1 = rec;
+        self.storages.swap_val(idx, &mut rec);
+        proof {
+            lemma_dense_update(pre.storages, self.storages, idx as int, rec1);
+            let stos1 = storages_view(self.storages);
+            assert(rec0.spec_view() == stos0[s]);
+            assert(derivation_view(taken) == stos0[s].derive);
+            assert(self.storages.map_view() =~= pre.storages.map_view().insert(s, rec1));
+            assert(self.storages.map_view().dom() =~= self.storages.dom_spec());
+            assert(stos1 =~= stos0.insert(s, st));
+            assert(st == SpecStorage { derive: None, ..stos0[s] });
+            let mem0 = members_view(pre.storages);
+            let mem1 = members_view(self.storages);
+            assert(mem1 =~= mem0);
+            assert forall|t: StorageId| #[trigger] self.storages.dom_spec().contains(t) implies self.storages.map_view()[t].members.wf() by {};
+            let tens = tensors_view(self.tensors);
+            assert forall|y: TensorId| #[trigger] tens.contains_key(y) implies {
+                &&& stos1.contains_key(tens[y].storage)
+                &&& mem1[tens[y].storage].contains(y)
+                &&& self.locations@.contains(y.1)
+            } by {};
+            assert forall|d: DeploymentId, g: LocationId|
+                #![trigger count_of(self.bytes.map_view(), (d, g))]
+                #![trigger owned_bytes(stos1, d, g)]
+                count_of(self.bytes.map_view(), (d, g)) == owned_bytes(stos1, d, g) by {
+                let mid = stos0.remove(s);
+                assert(mid.dom().finite());
+                lemma_owned_bytes_remove(stos0, s, d, g);
+                assert(stos1 =~= mid.insert(s, st));
+                lemma_owned_bytes_insert(mid, s, st, d, g);
+                assert(count_of(pre.bytes.map_view(), (d, g)) == owned_bytes(stos0, d, g));
+            };
+            let pend = self.pending.dom_spec();
+            assert forall|t: StorageId| #[trigger] pend.contains(t) implies stos1.contains_key(t) && stos1[t].pending() by {
+                if t != s {
+                    assert(stos1[t] == stos0[t]);
+                }
+            };
+            assert forall|t: StorageId| #[trigger] stos1.contains_key(t) && stos1[t].pending() implies pend.contains(t) by {
+                if t != s {
+                    assert(stos1[t] == stos0[t]);
+                }
+            };
+        }
+        taken
     }
 
     /// Storage `s` takes `size` bytes and lifecycle `state`, its other facts kept.

@@ -567,6 +567,25 @@ impl Client {
         }
     }
 
+    /// See [`Request::Derive`]: derive `tensor` at `location` from the tensors `spans` copy.
+    /// Blocks until every copy landed and the tensor is published; returns its storage's size.
+    pub fn derive(
+        &mut self,
+        location: Location,
+        tensor: TensorRecord,
+        spans: Vec<Span>,
+    ) -> Result<u64> {
+        let request = Request::Derive {
+            location,
+            tensor,
+            spans,
+        };
+        match self.request(&request, &[])?.0 {
+            Response::Derived { bytes } => Ok(bytes),
+            other => Err(unexpected("derive", &other)),
+        }
+    }
+
     /// See [`Request::Promote`].
     pub fn promote(&mut self, keys: Vec<Key>) -> Result<()> {
         match self.request(&Request::Promote { keys }, &[])?.0 {
