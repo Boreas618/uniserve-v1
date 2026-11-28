@@ -81,6 +81,7 @@ mod tests {
                 commit: None,
                 digest: "digest".to_owned(),
                 kernels: Default::default(),
+                module: false,
             },
             config,
             stated: Stated::from_paths(paths.iter().map(|path| (*path).to_owned()).collect()),
