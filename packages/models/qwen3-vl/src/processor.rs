@@ -1121,8 +1121,8 @@ mod tests {
             0
         }
 
-        fn acceptance(&self) -> Vec<f32> {
-            Vec::new()
+        fn acceptance(&self) -> evoserve::progress::Acceptance {
+            evoserve::progress::Acceptance::default()
         }
     }
 
