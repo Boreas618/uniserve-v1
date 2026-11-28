@@ -121,9 +121,8 @@ fn key(directory: &Path, file: &str, tensor: &str) -> WeightKey {
         dtype: DType::F32,
         layout: Layout::ROW_MAJOR,
         tensors: vec![tensor.to_owned()],
-        start: 0,
         shape: Shape::from((ROWS, COLUMNS)),
-        stride: None,
+        regions: vec![nn::Region::whole(tensor, &[ROWS as u64, COLUMNS as u64])],
         provenance: None,
     }
 }

@@ -17,8 +17,9 @@
 
 use std::sync::Arc;
 
-use ops::{Arguments, Image, LaunchGrid};
-use platform::{DeviceAllocation, DeviceId, DevicePtr, Stream};
+use ops::{Arguments, Image, LaunchGrid, Operand};
+use platform::{DeviceAllocation, DeviceId, DevicePtr, DeviceRange, Lender, Stream};
+use tensor::DType;
 
 use crate::error::{Error, Result};
 
@@ -141,12 +142,24 @@ impl Converter {
             return Ok(());
         }
 
-        let address = DevicePtr::from_address;
+        // The launch's operands, each leased for the launch from a lender of this call: the
+        // caller keeps the three ranges mapped until the stream passes the launch, and no capture
+        // is in progress, so no recording holds a lease past it.
+        let lender = Lender::new();
+        let operand = |address: u64, bytes: u64| -> Result<Operand> {
+            let range = DeviceRange::new(DevicePtr::from_address(address), bytes as usize);
+            // SAFETY: as above; the leases drop with this call.
+            let lease = unsafe { lender.lease(range) };
+            Ok(Operand::leased(&lease, DType::U8, &[bytes])?)
+        };
+        let index = operand(runs.index.address(), runs.runs * 4)?;
+        let source = operand(source, runs.input * matrices)?;
+        let target = operand(target, runs.output * matrices)?;
         let mut arguments = Arguments::new("gather_runs");
         arguments
-            .pointer("index", address(runs.index.address()))
-            .pointer("source", address(source))
-            .pointer("target", address(target))
+            .pointer("index", &index)
+            .pointer("source", &source)
+            .pointer("target", &target)
             .i64("runs", runs.runs as i64)
             .i64("run_bytes", runs.run as i64)
             .i64("input", runs.input as i64)

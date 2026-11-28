@@ -440,21 +440,57 @@ impl WeightStore {
         let bytes = tensor.bytes;
         let derive =
             |client: &mut storage::Client| client.derive(location, tensor.clone(), spans.clone());
-        let Some(room) = &self.room else {
-            return self.client.call(what, derive);
+        // The derived storage counts on the GPU's quota as an allocation does, against the
+        // remaining load the store planned ([`Self::ask_room`]).
+        let consume = || {
+            let _ =
+                self.planned_remaining
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |rem| {
+                        Some(rem.saturating_sub(bytes))
+                    });
         };
-        match self.client.call_within_quota(what, derive)? {
-            Ok(derived) => Ok(derived),
-            Err(refused) => {
-                room.ask(&[(self.gpu, bytes)]).map_err(|reason| {
+        let Some(room) = &self.room else {
+            let derived = self.client.call(what, derive)?;
+            consume();
+            return Ok(derived);
+        };
+        let refused = match self.client.call_within_quota(what, derive)? {
+            Ok(derived) => {
+                consume();
+                return Ok(derived);
+            }
+            Err(refused) => refused,
+        };
+
+        // As an allocation the quota refuses ([`Self::allocate`]): room for the rest of the load
+        // first, then for this storage alone.
+        let ask = bytes.max(self.planned_remaining.load(Ordering::Relaxed));
+        if let Err(reason) = room.ask(&[(self.gpu, ask)]) {
+            if ask > bytes {
+                room.ask(&[(self.gpu, bytes)]).map_err(|exact_reason| {
                     Error::Unsupported(format!(
                         "{what}: the GPU's quota refused {bytes} bytes ({refused}), and no room \
-                         was made for them: {reason}"
+                         was made for them: {exact_reason}"
                     ))
                 })?;
-                self.client.call(what, derive)
+            } else {
+                return Err(Error::Unsupported(format!(
+                    "{what}: the GPU's quota refused {bytes} bytes ({refused}), and no room was \
+                     made for them: {reason}"
+                )));
             }
         }
+        let derived = self
+            .client
+            .call_within_quota(what, derive)?
+            .map_err(|refused| {
+                Error::Unsupported(format!(
+                    "{what}: the GPU's quota refused {bytes} bytes again once room was made for \
+                     them: {refused}"
+                ))
+            })?;
+        consume();
+        Ok(derived)
     }
 
     /// Runs `read` over the device address and length of the record `key` the Storage Server
