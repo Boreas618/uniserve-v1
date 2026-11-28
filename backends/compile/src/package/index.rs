@@ -99,10 +99,11 @@ struct Entry {
 
 /// The path graph `cargo metadata --offline` resolved for a root package's directory: its
 /// workspace's root, the sorted directories of every path package it depends on transitively,
-/// and the SHA-256 of the lockfile and of every one of their manifests (without the deployment's
-/// options) it was resolved from. While the lockfile and every manifest hold what they held,
-/// which every edit of options or of sources leaves, the graph is the one cargo would resolve,
-/// and no cargo runs to read the package again, in this process or in the next.
+/// whether its normal dependencies reach the interface crate, and the SHA-256 of the lockfile and
+/// of every one of their manifests (without the deployment's options) it was resolved from.
+/// While the lockfile and every manifest hold what they held, which every edit of options or of
+/// sources leaves, the graph is the one cargo would resolve, and no cargo runs to read the
+/// package again, in this process or in the next.
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Graph {
     pub(super) workspace_root: PathBuf,
@@ -111,6 +112,10 @@ pub(super) struct Graph {
     #[serde(with = "hex_manifests")]
     pub(super) manifests: Vec<(PathBuf, [u8; 32])>,
     pub(super) directories: Vec<PathBuf>,
+    /// Whether the root package reaches the interface crate (`super::INTERFACE`) through its
+    /// normal dependencies, directly or through another package: whether it has a module.
+    #[serde(default = "stated")]
+    pub(super) interface: bool,
 }
 
 /// What the base reads of a manifest (`Cargo.toml`), kept by the SHA-256 of its bytes: what
@@ -129,8 +134,12 @@ pub(super) struct Manifest {
     pub(super) package: bool,
     /// The name its `[package]` states.
     pub(super) name: Option<String>,
-    /// Whether its `[dependencies]` name the interface crate (`super::INTERFACE`).
-    pub(super) interface: bool,
+    /// Whether it states a dependency its module is built with (`[dependencies]`, or a
+    /// target's): a package that states none cannot reach the interface crate, has no module
+    /// and needs no resolution. `None` only in a record kept before the index read this fact,
+    /// which [`manifest`] does not return, so the manifest is parsed again.
+    #[serde(default)]
+    pub(super) dependencies: Option<bool>,
     /// `package.include` and `package.exclude`, each pattern as stated; `None` when unstated or
     /// empty.
     pub(super) include: Option<Vec<String>>,
@@ -138,6 +147,12 @@ pub(super) struct Manifest {
     /// The save that last confirmed it, as [`Entry::confirmed`]: set by the index.
     #[serde(default)]
     pub(super) confirmed: u64,
+}
+
+/// The value of [`Graph::interface`] in a graph kept before the index recorded it: true, since
+/// only a root whose own `[dependencies]` named the interface crate had its graph kept then.
+fn stated() -> bool {
+    true
 }
 
 /// The index as a process holds it.
@@ -248,7 +263,10 @@ pub(super) fn digest_if_present(path: &Path) -> anyhow::Result<Option<(u64, [u8;
 pub(super) fn manifest(digest: &[u8; 32]) -> Option<Manifest> {
     let mut index = service::lock(index());
     let confirmed = index.saves + 1;
-    let manifest = index.manifests.get_mut(&crate::key::hex(digest))?;
+    let manifest = index
+        .manifests
+        .get_mut(&crate::key::hex(digest))
+        .filter(|manifest| manifest.dependencies.is_some())?;
     manifest.confirmed = confirmed;
     Some(manifest.clone())
 }
