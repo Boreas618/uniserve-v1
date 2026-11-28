@@ -27,6 +27,7 @@ import pathlib
 import shutil
 import subprocess
 import sys
+import threading
 
 import pytest
 import torch
@@ -273,6 +274,13 @@ class NativeModule:
         ``None`` a null pointer, and an error buffer inside the signature is
         passed as ``b""``.
         """  # noqa: D205
+        self.bind(*arguments)()
+
+    def bind(self, *arguments):
+        """The launch of ``arguments`` (as ``launch`` takes them) on the
+        current stream, as a function that runs it: the call structure is
+        packed once, so a run costs little more than the entry's own work.
+        """  # noqa: D205
         words = [
             0
             if argument is None
@@ -283,8 +291,13 @@ class NativeModule:
         ]
         call = self.call(*words)
         stream = torch.cuda.current_stream().cuda_stream
-        status = self.library.evoserve_launch(ctypes.byref(call), stream)
-        assert status == 0, call.error.decode()
+        entry = self.library.evoserve_launch
+
+        def run():
+            status = entry(ctypes.byref(call), stream)
+            assert status == 0, call.error.decode()
+
+        return run
 
 
 class LoadCall(ctypes.Structure):
@@ -496,11 +509,23 @@ def nvfp4_gemm(root, x, x_scale, values, scales, scale, bias):
 
 
 def fp8_gemm(root, x, x_scale, weight, scale, bias):
-    rows, k = x.shape
+    codes = fp8_quantize(root, x, x_scale)
+    out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device="cuda")
+    fp8_product(root, codes, x_scale, weight, scale, bias, x.dtype)(out)()
+    return out
+
+
+def fp8_product(root, codes, x_scale, weight, scale, bias, dtype):
+    """The per-tensor FP8 product of ``codes`` (``[m, k]`` E4M3 under
+    ``x_scale``) and ``weight`` (``[n, k]`` E4M3 under ``scale``), as a
+    function that binds its launch into an ``[m, n]`` output of ``dtype`` on
+    the current stream (``NativeModule.bind``), launched as
+    ``src/quantized.rs`` launches it: with the cuBLASLt workspace the
+    caller's, allocated here once for every launch.
+    """  # noqa: D205
+    rows, k = codes.shape
     n = weight.shape[0]
-    output = {torch.bfloat16: "CUDA_R_16BF", torch.float16: "CUDA_R_16F"}[
-        x.dtype
-    ]
+    output = {torch.bfloat16: "CUDA_R_16BF", torch.float16: "CUDA_R_16F"}[dtype]
     product = module(
         root,
         "cuda",
@@ -515,37 +540,48 @@ def fp8_gemm(root, x, x_scale, weight, scale, bias):
         },
         f"fp8-gemm-{output}-{int(bias is not None)}",
     )
-    codes = fp8_quantize(root, x, x_scale)
-    out = torch.empty(rows, n, dtype=x.dtype, device="cuda")
     # The product's scratch is the caller's: the 32 MiB a forward offers it.
     workspace_bytes = 32 << 20
     workspace = torch.empty(workspace_bytes, dtype=torch.uint8, device="cuda")
-    product.launch(
-        out,
-        codes,
-        weight,
-        bias,
-        scale,
-        x_scale,
-        workspace,
-        rows,
-        n,
-        k,
-        k,
-        k,
-        n,
-        workspace_bytes,
-        1.0,
-    )
-    return out
+
+    def bind(out: torch.Tensor):
+        return product.bind(
+            out,
+            codes,
+            weight,
+            bias,
+            scale,
+            x_scale,
+            workspace,
+            rows,
+            n,
+            k,
+            k,
+            k,
+            n,
+            workspace_bytes,
+            1.0,
+        )
+
+    return bind
 
 
 def mxfp8_gemm(root, codes, a_scale, weight, w_scale, groups, dtype):
+    out = torch.empty(
+        codes.shape[0], weight.shape[0], dtype=dtype, device="cuda"
+    )
+    mxfp8_product(root, codes, a_scale, weight, w_scale, groups, dtype)(out)()
+    return out
+
+
+def mxfp8_product(root, codes, a_scale, weight, w_scale, groups, dtype):
     """The MXFP8 block-scaled product of ``codes`` (``[m, groups * k]`` E4M3,
     UE8M0 ``a_scale`` per 32 of them) and ``weight`` (``[groups * n, k]``
-    E4M3, UE8M0 ``w_scale`` per 32 columns of 1 or 32 rows), launched as
-    ``src/core.rs`` launches it: with the swizzled scales' scratch and the
-    cuBLASLt workspace the caller's.
+    E4M3, UE8M0 ``w_scale`` per 32 columns of 1 or 32 rows), as a function
+    that binds its launch into an ``[m, groups * n]`` output of ``dtype`` on
+    the current stream (``NativeModule.bind``), launched as ``src/core.rs``
+    launches it: with the swizzled scales' scratch and the cuBLASLt workspace
+    the caller's, allocated here once for every launch.
     """  # noqa: D205
     rows, total_k = codes.shape
     total_n, k = weight.shape
@@ -575,27 +611,28 @@ def mxfp8_gemm(root, codes, a_scale, weight, w_scale, groups, dtype):
     workspace_bytes = 32 << 20
     workspace = torch.empty(workspace_bytes, dtype=torch.uint8, device="cuda")
 
-    out = torch.empty(rows, total_n, dtype=dtype, device="cuda")
-    product.launch(
-        out,
-        codes,
-        a_scale,
-        weight,
-        w_scale,
-        swizzled_a,
-        swizzled_w,
-        workspace,
-        rows,
-        n,
-        k,
-        groups,
-        total_k,
-        a_scale.stride(0),
-        block_n,
-        total_n,
-        workspace_bytes,
-    )
-    return out
+    def bind(out: torch.Tensor):
+        return product.bind(
+            out,
+            codes,
+            a_scale,
+            weight,
+            w_scale,
+            swizzled_a,
+            swizzled_w,
+            workspace,
+            rows,
+            n,
+            k,
+            groups,
+            total_k,
+            a_scale.stride(0),
+            block_n,
+            total_n,
+            workspace_bytes,
+        )
+
+    return bind
 
 
 def ue8m0(exponents: torch.Tensor, block: int, rows: int = 1) -> torch.Tensor:
@@ -785,6 +822,51 @@ def normal(*shape, dtype=torch.bfloat16, scale=1.0):
     return (torch.randn(*shape, device="cuda") * scale).to(dtype)
 
 
+def capture_concurrently(products, outs) -> list[torch.cuda.CUDAGraph]:
+    """The launches of each of ``products`` into each of its ``outs`` captured
+    into a CUDA graph of its own, each from its own host thread on its own
+    stream, every capture open before any thread launches: the engine's
+    warm-up capturers capture graphs of one shape at once in the same way.
+    ``products[i](out)`` binds a launch on the current stream
+    (``NativeModule.bind``); binding before the capture leaves the threads
+    little but the entry's own work to run, so their launches overlap.
+    Returns the graphs in the order of ``products``; the first failure of a
+    thread is raised.
+    """  # noqa: D205
+    barrier = threading.Barrier(len(products))
+    graphs = [torch.cuda.CUDAGraph() for _ in products]
+    failures = []
+
+    def capture(graph, product, outs):
+        try:
+            with torch.cuda.stream(torch.cuda.Stream()):
+                runs = [product(out) for out in outs]
+                # A thread-local capture forbids unsafe CUDA calls only on
+                # the capturing thread, so concurrent captures may coexist.
+                graph.capture_begin(capture_error_mode="thread_local")
+                try:
+                    barrier.wait()
+                    for run in runs:
+                        run()
+                finally:
+                    graph.capture_end()
+        except BaseException as error:  # noqa: BLE001 - reraised below
+            barrier.abort()
+            failures.append(error)
+
+    threads = [
+        threading.Thread(target=capture, args=arguments)
+        for arguments in zip(graphs, products, outs, strict=True)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if failures:
+        raise failures[0]
+    return graphs
+
+
 # ---------------------------------------------------------------------------
 # The tests.
 
@@ -943,6 +1025,148 @@ def test_mxfp8_gemm_is_the_product_of_the_block_scaled_encodings(
             torch.cuda.synchronize()
             assert_rounded(
                 out[:, group * n : (group + 1) * n],
+                a @ w.T,
+                a.abs() @ w.abs().T,
+                k,
+            )
+
+
+#: The launches each concurrently captured graph holds, from one thread per
+#: graph: as many threads as the engine's warm-up capturers on one device, and
+#: enough launches of one shape that a launch reading another capture's
+#: per-call operands all but certainly occurs in one of them.
+CAPTURERS = 4
+CAPTURED_LAUNCHES = 256
+
+
+def replay_each(graphs, outs):
+    """Replays each graph once over outputs filled with NaN, so that every
+    value checked afterwards was written by a replay.
+    """  # noqa: D205
+    for graph, out in zip(graphs, outs, strict=True):
+        out.fill_(torch.nan)
+        graph.replay()
+    torch.cuda.synchronize()
+
+
+def test_fp8_gemm_graphs_captured_at_once_keep_their_own_scales_and_bias(
+    workspace,
+):
+    torch.manual_seed(8)
+    rows, n, k = 77, 384, 1024
+    dtype = torch.bfloat16
+    # Operand sets of one shape whose magnitudes, and so whose scales and
+    # biases, differ tenfold from one set to the next: a product that read
+    # another set's scale or bias pointer is off by at least that factor.
+    products, outs, references = [], [], []
+    for capturer in range(CAPTURERS):
+        magnitude = 0.01 * 10.0**capturer
+        weight = normal(n, k, dtype=dtype, scale=magnitude)
+        scale = scalar(weight.float().abs().max().item() / FP8_RANGE)
+        w_codes = e4m3(divide(weight.float(), scale))
+        x = normal(rows, k, dtype=dtype, scale=magnitude)
+        x_scale = scalar(x.float().abs().max().item() / FP8_RANGE)
+        x_codes = fp8_quantize(workspace, x, x_scale)
+        bias = normal(n, dtype=dtype, scale=magnitude)
+
+        products.append(
+            fp8_product(
+                workspace, x_codes, x_scale, w_codes, scale, bias, dtype
+            )
+        )
+        outs.append(
+            torch.empty(CAPTURED_LAUNCHES, rows, n, dtype=dtype, device="cuda")
+        )
+        alpha = x_scale * scale
+        references.append(
+            (
+                (x_codes.float() @ w_codes.float().T) * alpha + bias.float(),
+                (x_codes.float().abs() @ w_codes.float().abs().T) * alpha,
+            )
+        )
+
+    # The shape's first launch runs outside a capture, as the engine's
+    # rehearsal makes it.
+    for product, out in zip(products, outs, strict=True):
+        product(out[0])()
+    torch.cuda.synchronize()
+
+    graphs = capture_concurrently(products, outs)
+    replay_each(graphs, outs)
+
+    for out, (reference, spread) in zip(outs, references, strict=True):
+        assert_rounded(out, reference, spread, k)
+
+
+@pytest.mark.parametrize("groups", [1, 2])
+def test_mxfp8_gemm_graphs_captured_at_once_keep_their_own_scales(
+    workspace, groups
+):
+    torch.manual_seed(7)
+    rows, n, k = 77, 256, 256
+    dtype = torch.bfloat16
+    # Operand sets of one shape whose UE8M0 exponents lie in disjoint ranges
+    # of eight, one range apart: a product that read another set's swizzled
+    # scales is off by at least a factor of four in every element.
+    products, outs, decoded = [], [], []
+    for capturer in range(CAPTURERS):
+        low = 104 + 9 * capturer
+        weight = e4m3(normal(groups * n, k, dtype=torch.float32, scale=100.0))
+        w_exponents = torch.randint(
+            low,
+            low + 8,
+            (groups * n, k // 32),
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        codes = e4m3(normal(rows, groups * k, dtype=torch.float32, scale=100.0))
+        a_exponents = torch.randint(
+            low,
+            low + 8,
+            (rows, groups * k // 32),
+            dtype=torch.uint8,
+            device="cuda",
+        )
+
+        products.append(
+            mxfp8_product(
+                workspace,
+                codes,
+                a_exponents,
+                weight,
+                w_exponents,
+                groups,
+                dtype,
+            )
+        )
+        outs.append(
+            torch.empty(
+                CAPTURED_LAUNCHES, rows, groups * n, dtype=dtype, device="cuda"
+            )
+        )
+        decoded.append(
+            (
+                codes.float() * ue8m0(a_exponents, 32),
+                weight.float() * ue8m0(w_exponents, 32),
+            )
+        )
+
+    # The shape's first launch runs outside a capture, as the engine's
+    # rehearsal makes it: it builds the shape's plan and leaves each set's
+    # swizzled scales in that set's own scratch.
+    for product, out in zip(products, outs, strict=True):
+        product(out[0])()
+    torch.cuda.synchronize()
+
+    graphs = capture_concurrently(products, outs)
+    replay_each(graphs, outs)
+
+    for out, (a_decoded, w_decoded) in zip(outs, decoded, strict=True):
+        for group in range(groups):
+            a = a_decoded[:, group * k : (group + 1) * k]
+            w = w_decoded[group * n : (group + 1) * n]
+            assert_rounded(
+                out[:, :, group * n : (group + 1) * n],
                 a @ w.T,
                 a.abs() @ w.abs().T,
                 k,
