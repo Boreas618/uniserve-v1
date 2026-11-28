@@ -858,6 +858,7 @@ fn layout(
             .ahead(positions(context.ahead_positions())?)
             .after(positions(context.after_positions())?)
             .encoded(context.is_encoded())
+            .draft(draft)
             .strides(
                 context
                     .strides()

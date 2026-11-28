@@ -10,6 +10,7 @@
 
 use evoserve::context::Shard;
 use evoserve_core::contexts::{ContextDecl, Kind};
+use proto::config::ContextKind;
 use tensor::DType;
 
 use crate::error::{Error, Result};
@@ -90,6 +91,9 @@ pub struct ContextLayout {
     /// (`evoserve::context::Context::encoded`): the arena stores them in those types, not in the
     /// deployment's cache element type (`crate::memory::pool::layout`).
     pub encoded: bool,
+    /// Whether this appended context is the model's draft cache
+    /// (`evoserve::context::Context::draft`), which only its drafter writes.
+    pub draft: bool,
 }
 
 impl ContextLayout {
@@ -114,6 +118,7 @@ impl ContextLayout {
             ahead: 0,
             after: 0,
             encoded: false,
+            draft: false,
         }
     }
 
@@ -136,6 +141,7 @@ impl ContextLayout {
             ahead: 0,
             after: 0,
             encoded: false,
+            draft: false,
         }
     }
 
@@ -158,6 +164,7 @@ impl ContextLayout {
             ahead: 0,
             after: 0,
             encoded: false,
+            draft: false,
         }
     }
 
@@ -176,6 +183,7 @@ impl ContextLayout {
             ahead: 0,
             after: 0,
             encoded: false,
+            draft: false,
         }
     }
 
@@ -216,6 +224,27 @@ impl ContextLayout {
     pub fn encoded(mut self, encoded: bool) -> Self {
         self.encoded = encoded;
         self
+    }
+
+    /// This appended context, the model's draft cache when `draft`
+    /// (`evoserve::context::Context::draft`).
+    #[must_use]
+    pub fn draft(mut self, draft: bool) -> Self {
+        self.draft = draft;
+        self
+    }
+
+    /// What this context keeps, by which a deployment states its cache element type
+    /// (`kv_cache_config.dtypes`): the draft cache whatever its window, a windowed context the
+    /// last positions of its window, and any other the request's every position.
+    pub fn kind(&self) -> ContextKind {
+        if self.draft {
+            ContextKind::Draft
+        } else if self.decl.window > 0 {
+            ContextKind::SlidingWindow
+        } else {
+            ContextKind::FullAttention
+        }
     }
 
     /// Whether this context is keyed by content.
