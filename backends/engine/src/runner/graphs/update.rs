@@ -125,6 +125,33 @@ pub(super) struct State {
     pub(super) pending: HashMap<(Bucket, Option<u64>), u64>,
     /// The operator launches counted from `pending` and not yet taken.
     pub(super) kernels: BTreeMap<KernelLaunch, u64>,
+    /// What the instantiation of a first share of the graphs took of the device, with the kernel
+    /// nodes it covered ([`Graphs::probe`]); `None` before a probe, and for graphs that hold no
+    /// device.
+    pub(super) probed: Option<Probed>,
+}
+
+/// The device bytes the instantiation of some graphs took, both executables of each (the graph's
+/// own and its copy for the standing update room), and the kernel nodes those graphs launch: the
+/// measured cost of a kernel node's instantiation on the device ([`Graphs::probe`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Probed {
+    /// The fall of the device's free memory across the instantiations.
+    pub bytes: u64,
+    /// The kernel nodes of the graphs instantiated.
+    pub nodes: u64,
+}
+
+impl Probed {
+    /// The device bytes the instantiation of graphs of `nodes` kernel nodes takes at the
+    /// measured cost per node, both executables of each.
+    pub fn projected(&self, nodes: u64) -> u64 {
+        if self.nodes == 0 {
+            return 0;
+        }
+        let bytes = u128::from(nodes) * u128::from(self.bytes) / u128::from(self.nodes);
+        u64::try_from(bytes).unwrap_or(u64::MAX)
+    }
 }
 
 /// The step prepared for a bucket ([`Graphs::prepare_inputs`]).
@@ -1232,6 +1259,7 @@ impl State {
             eager: 0,
             pending: HashMap::new(),
             kernels: BTreeMap::new(),
+            probed: None,
         }
     }
 

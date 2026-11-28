@@ -64,6 +64,7 @@ impl ReplyKind {
             | DataOperation::SuspendGraphs
             | DataOperation::RestoreGraphs
             | DataOperation::ReserveServing
+            | DataOperation::InstantiateGraphs
             | DataOperation::LoadModules { .. }
             | DataOperation::Reclaim => Self::Unit,
             DataOperation::AwaitModules { .. } => Self::Bool,

@@ -460,6 +460,34 @@ impl WeightBinding {
         Ok(fitting)
     }
 
+    /// What the rest of the warm-up's instantiation is projected to add to this process on each
+    /// of its ranks' devices (`Graphs::instantiation_ahead`), from the cost of a kernel node the
+    /// warm-up's probe measured there: what the warm process counts beside what it holds now, so
+    /// that the start gives back the cache segments the graphs need before it instantiates them.
+    /// Zero once every graph is instantiated.
+    ///
+    /// # Errors
+    ///
+    /// A rank whose worker closed.
+    pub(super) fn instantiations_ahead(&self) -> Result<BTreeMap<DeviceId, u64>> {
+        let ahead = self.each("reading the warm-up's instantiation ahead", |_, rank| {
+            let device = rank.device;
+            Box::new(move |runners: &mut [Box<dyn Runner>]| {
+                let bytes = runners
+                    .iter()
+                    .map(|runner| runner.graphs().instantiation_ahead())
+                    .sum::<u64>();
+                Ok((device, bytes))
+            })
+        })?;
+        let mut devices: BTreeMap<DeviceId, u64> = BTreeMap::new();
+        for (device, bytes) in ahead {
+            let total = devices.entry(device).or_default();
+            *total = total.saturating_add(bytes);
+        }
+        Ok(devices)
+    }
+
     /// How many of the segments of device region `region` the ranks of the worker groups `groups`
     /// hold, counted from the first, every such rank, the peers' included, holds beside its warm
     /// process in its GPU's quota: what a start keeps, once its ranks are warm, of the segments
@@ -498,6 +526,7 @@ impl WeightBinding {
         }
         let nvml = Arc::new(Nvml::init()?);
         let devices = self.device_pools();
+        let ahead = self.instantiations_ahead()?;
         let kept = self.each_of(
             Some(groups),
             "measuring the warm process beside the KV planes",
@@ -507,6 +536,7 @@ impl WeightBinding {
                 let client = Arc::clone(&rank.client);
                 let device = rank.device;
                 let (pools, unattributed) = devices.get(&device).cloned().unwrap_or_default();
+                let ahead = ahead.get(&device).copied().unwrap_or(0);
 
                 Box::new(move |_: &mut [Box<dyn Runner>]| {
                     let Some(cache) = cache else {
@@ -516,9 +546,11 @@ impl WeightBinding {
                         return Ok(None);
                     };
 
-                    // The process as its reservation will state it, and by how much the quota's
-                    // reservations would pass its limit with it.
-                    let process = measure(&nvml, device, &pools, unattributed)?;
+                    // The process as its reservation will state it once the warm-up's graphs are
+                    // all instantiated, and by how much the quota's reservations would pass its
+                    // limit with it.
+                    let process =
+                        measure(&nvml, device, &pools, unattributed)?.saturating_add(ahead);
                     let (quota, _) = client.usage(device)?;
                     let epoch = client.epoch();
                     let excess = division::excess(&quota, epoch, process)?;
@@ -607,10 +639,13 @@ impl WeightBinding {
 
         let nvml = Nvml::init()?;
         let pools = self.device_pools();
+        let ahead = self.instantiations_ahead()?;
         let mut rooms = Vec::new();
         for (device, (client, own)) in devices {
             let (graphs, unattributed) = pools.get(&device).cloned().unwrap_or_default();
-            let process = measure(&nvml, device, &graphs, unattributed)?;
+            // The warm process once the warm-up's graphs are all instantiated.
+            let process = measure(&nvml, device, &graphs, unattributed)?
+                .saturating_add(ahead.get(&device).copied().unwrap_or(0));
             let (quota, _) = client.usage(device)?;
             let excess = division::excess(&quota, client.epoch(), process)?;
             let lacking = room::warm_lacking(excess, own);

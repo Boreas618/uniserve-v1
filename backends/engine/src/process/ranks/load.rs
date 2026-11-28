@@ -416,8 +416,9 @@ impl LoadedRank {
                 .with_context(|| format!("creating device {}'s stream", device.0))?,
             // A communicator states no bytes NVML attributes to no process (`ops::Group`).
             unattributed: 0,
-            // The start instantiated every graph before it binds the ranks
-            // (`Worker::instantiate`): their bytes are the graphs part of the standing update room.
+            // What the graphs the warm-up's probe instantiated took: the start instantiates the
+            // rest once the ranks are bound, and states the room of every graph then
+            // (`WeightBinding::instantiate_graphs`).
             update_reserve: worker.update_bytes(crate::worker::Recaptured::Every, Vec::new())?,
             model: Arc::new(RankModel::new(self.model_runner.clone())),
             serving: self.weights.clone(),

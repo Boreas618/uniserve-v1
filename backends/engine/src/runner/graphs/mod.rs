@@ -95,7 +95,7 @@ use self::update::{
     check_steady_for_next, first_uses, needs_generation_capture, same_launches, shadowed,
     split_region,
 };
-pub use self::update::{Graph, Launches};
+pub use self::update::{Graph, Launches, Probed};
 pub(crate) use self::update::{RetargetPlan, Retargeted};
 
 use std::borrow::Cow;
@@ -211,6 +211,11 @@ pub trait Forward: Send {
     /// and releases at a batch boundary, or the graphs of a capture instance.
     fn graphs(&self) -> &Graphs;
 }
+
+/// The device bytes a probe of the warm-up's instantiation measures at least before it stops
+/// ([`Graphs::probe`]): many times the 2 MiB chunks the driver's memory grows by, so that the
+/// cost per kernel node read from it is not the rounding of a few chunks.
+pub const PROBE_BYTES: u64 = 256 << 20;
 
 /// What one capture cost, as the capture thread measured it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -914,6 +919,116 @@ impl Graphs {
         buckets.sort_by(|a, b| a.0.cmp(&b.0));
         buckets.dedup_by(|a, b| a.0 == b.0);
         buckets
+    }
+
+    /// Instantiates the largest graphs not yet instantiated, both executables of each (the
+    /// graph's own and the copy [`Graphs::instantiate`] makes for the standing update room),
+    /// until the device's free memory fell by at least [`PROBE_BYTES`] or none is left, and
+    /// keeps what that took with the kernel nodes it covered ([`Probed`]): the measured cost of
+    /// a kernel node's instantiation on this device, for this model and these kernels, from which
+    /// the warm-up projects what the rest of its instantiation takes
+    /// ([`Graphs::instantiation_ahead`]) before the start makes room for it. A second probe
+    /// returns the first's figure. `None` for graphs that hold no device.
+    ///
+    /// # Errors
+    ///
+    /// When the driver refuses an instantiation or the device's memory cannot be read.
+    pub fn probe(&self) -> Result<Option<Probed>> {
+        let Some(cuda) = &self.device else {
+            return Ok(None);
+        };
+        let device = cuda.stream.device();
+
+        let mut state = self.state.borrow_mut();
+        if let Some(probed) = state.probed {
+            return Ok(Some(probed));
+        }
+        let mut pending: Vec<&mut Graph> = state
+            .graphs
+            .values_mut()
+            .filter(|graph| !graph.at_first_replay)
+            .filter(|graph| {
+                graph
+                    .executable
+                    .as_ref()
+                    .is_some_and(|executable| executable.renewed().is_none())
+            })
+            .collect();
+        // The largest first: the fewest instantiations reach the probe's bytes.
+        pending.sort_by_key(|graph| {
+            std::cmp::Reverse(
+                graph
+                    .executable
+                    .as_ref()
+                    .map_or(0, Executable::kernel_nodes),
+            )
+        });
+
+        let began = device.memory_info()?.free;
+        let mut nodes = 0_u64;
+        // The copies are held until the figure is read, as `instantiate` holds its own; the
+        // driver keeps their memory once they are destroyed, for the instantiations after them.
+        let mut copies = Vec::new();
+        for graph in pending {
+            let Some(executable) = graph.executable.as_mut() else {
+                continue;
+            };
+            Self::refresh_executable(device, executable, &mut graph.costs)?;
+            let mut copy = executable.clone_templates()?;
+            copy.instantiate()?;
+            copies.push(copy);
+            nodes = nodes.saturating_add(executable.kernel_nodes());
+            if began.saturating_sub(device.memory_info()?.free) >= PROBE_BYTES {
+                break;
+            }
+        }
+        let bytes = began.saturating_sub(device.memory_info()?.free);
+        drop(copies);
+
+        let probed = Probed { bytes, nodes };
+        state.probed = Some(probed);
+        Ok(Some(probed))
+    }
+
+    /// The device bytes the instantiation of every graph not yet instantiated takes, both
+    /// executables of each, at the cost per kernel node the probe measured
+    /// ([`Graphs::probe`]): what the rest of the warm-up's instantiation adds to the process.
+    /// Zero before a probe, once every graph is instantiated, and for graphs that hold no device.
+    pub fn instantiation_ahead(&self) -> u64 {
+        let state = self.state.borrow();
+        let Some(probed) = state.probed else {
+            return 0;
+        };
+        let nodes = state
+            .graphs
+            .values()
+            .filter(|graph| !graph.at_first_replay)
+            .filter_map(|graph| graph.executable.as_ref())
+            .filter(|executable| executable.renewed().is_none())
+            .map(Executable::kernel_nodes)
+            .sum();
+        probed.projected(nodes)
+    }
+
+    /// The graphs the warm-up has yet to instantiate, and the kernel nodes they launch: what a
+    /// start that cannot make room for them names.
+    pub fn instantiation_left(&self) -> (usize, u64) {
+        let state = self.state.borrow();
+        state
+            .graphs
+            .values()
+            .filter(|graph| !graph.at_first_replay)
+            .filter_map(|graph| graph.executable.as_ref())
+            .filter(|executable| executable.renewed().is_none())
+            .fold((0, 0), |(graphs, nodes), executable| {
+                (graphs + 1, nodes + executable.kernel_nodes())
+            })
+    }
+
+    /// What the probe of these graphs' instantiation measured ([`Graphs::probe`]); `None` before
+    /// it, and for graphs that hold no device.
+    pub fn probed(&self) -> Option<Probed> {
+        self.state.borrow().probed
     }
 
     /// Instantiates every graph these graphs hold that is not instantiated, each measuring the

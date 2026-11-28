@@ -736,16 +736,32 @@ pub(crate) fn start(
     // peer. A standby commits nothing until it is promoted. A peer kept its media groups' slots
     // before it responded.
     let binding = weight_binding(launch, &model_runner, &ranks, &workers, remotes.clone())?;
-    if !standby(launch) {
-        // Beside a serving epoch that holds the quota, the warm processes may pass it by more
-        // than this start's own segments give back: the serving epoch gives the rest first.
-        // If we share KV regions with that serving epoch, any tail segments it withdrew remain
-        // retained by us until we release them too before reserving our warm process.
-        let asked_warm_room = epoch::ask_warm_room(&head, &binding, room.as_ref())?;
-        epoch::keep_warm_segments(&mut head, &binding)?;
-        if asked_warm_room && shares_regions == Some(true) {
-            epoch::release_withdrawn_shared(&mut head, &binding)?;
+    // Beside a serving epoch that holds the quota, the warm processes may pass it by more than
+    // this start's own segments give back: the serving epoch gives the rest first. If we share
+    // KV regions with that serving epoch, any tail segments it withdrew remain retained by us
+    // until we release them too before reserving our warm process. A standby keeps what it maps
+    // of its predecessor and gives nothing back.
+    let keep_warm = |head: &mut StorageClient| -> Result<()> {
+        if standby(launch) {
+            return Ok(());
         }
+        let asked_warm_room = epoch::ask_warm_room(head, &binding, room.as_ref())?;
+        epoch::keep_warm_segments(head, &binding)?;
+        if asked_warm_room && shares_regions == Some(true) {
+            epoch::release_withdrawn_shared(head, &binding)?;
+        }
+        Ok(())
+    };
+    // The warm processes as the probes project them once every graph is instantiated, here and
+    // on every peer: the segments they leave no room for are given back before the graphs are
+    // instantiated, which the device's memory outside the quota need not hold. Then the warm
+    // processes as they are, which the projection may have missed by a little.
+    keep_warm(&mut head)?;
+    binding
+        .instantiate_graphs()
+        .context("instantiating the warm-up's graphs")?;
+    keep_warm(&mut head)?;
+    if !standby(launch) {
         binding
             .reserve_serving()
             .context("reserving the warm processes in their GPUs' quotas")?;
@@ -1056,18 +1072,24 @@ fn start_peer(
 
 /// Captures every bucket of every worker's runners, each worker's on its capture thread, all
 /// workers at once, and waits for each: a capture runs nothing, and a rehearsal meets no other
-/// rank, so no worker's warm-up waits for another's.
+/// rank, so no worker's warm-up waits for another's. Each worker then probes the instantiation of
+/// its graphs (`Worker::probe`): it instantiates its largest graphs until the measured fall of
+/// its device's free memory gives the cost of a kernel node's instantiation there.
 ///
 /// The start creates its storage before the warm-up, as much of each GPU's quota as holds it, so
 /// what the warm-up adds to a process (instantiated graphs, the libraries' state) lies in the
 /// device's memory outside the quota until the start gives back what no longer fits beside the
-/// warm process (`epoch::keep_warm_segments`). Where other deployments' storage or other
-/// processes hold that memory, a warm-up allocation fails, and so does the start: the failure
-/// names the bytes the device had free as the warm-up began.
+/// warm process (`epoch::keep_warm_segments`). The graphs' instantiation, both executables of
+/// each graph, can take more than the memory outside the quota holds (an expert union captures
+/// every shape at every step capacity), so the start counts the instantiation the probe projects
+/// in the warm process, gives back the segments it leaves no room for, and only then
+/// instantiates the rest (`WeightBinding::instantiate_graphs`). Where other deployments' storage
+/// or other processes hold the memory outside the quota, a warm-up allocation fails, and so does
+/// the start: the failure names the bytes the device had free as the warm-up began.
 ///
 /// # Errors
 ///
-/// The first worker whose warm-up failed or was cancelled.
+/// The first worker whose warm-up failed or was cancelled, or whose probe the driver refused.
 fn warm_up(workers: &[Arc<Worker>]) -> Result<()> {
     // What each worker's device has free as the warm-up begins: the room its growth has.
     let free: Vec<Option<(i32, u64)>> = workers
@@ -1101,28 +1123,37 @@ fn warm_up(workers: &[Arc<Worker>]) -> Result<()> {
         "every worker captured its buckets"
     );
 
-    // Every graph is instantiated before the ranks serve, each worker on its own thread: no
-    // replay instantiates one on the serving thread, and the bytes of every serving graph are
-    // known when the ranks reserve their standing update rooms (`WeightBinding::reserve_serving`),
-    // which the warm measurement of each process counts the executables in.
+    // Each worker probes on its own thread, all at once.
     let began = std::time::Instant::now();
-    std::thread::scope(|scope| {
-        let instantiations: Vec<_> = workers
+    let probed = std::thread::scope(|scope| {
+        let probes: Vec<_> = workers
             .iter()
-            .map(|worker| scope.spawn(|| worker.instantiate()))
+            .map(|worker| scope.spawn(|| worker.probe()))
             .collect();
-        instantiations
+        probes
             .into_iter()
             .enumerate()
-            .try_for_each(|(index, instantiation)| match instantiation.join() {
-                Ok(result) => result.with_context(|| format!("rank {index}'s graph instantiation")),
-                Err(_) => bail!("rank {index}'s graph instantiation panicked"),
+            .map(|(index, probe)| match probe.join() {
+                Ok(result) => result.with_context(|| format!("rank {index}'s instantiation probe")),
+                Err(_) => bail!("rank {index}'s instantiation probe panicked"),
             })
+            .collect::<Result<Vec<_>>>()
     })?;
+    for (index, probed) in probed.iter().enumerate() {
+        for probe in probed {
+            tracing::info!(
+                rank = index,
+                bytes = probe.bytes,
+                nodes = probe.nodes,
+                bytes_per_node = probe.bytes.checked_div(probe.nodes).unwrap_or(0),
+                "the warm-up's probe measured the instantiation of a kernel node"
+            );
+        }
+    }
     tracing::info!(
         workers = workers.len(),
         elapsed_ms = began.elapsed().as_millis() as u64,
-        "every worker instantiated its graphs"
+        "every worker probed the instantiation of its graphs"
     );
     Ok(())
 }

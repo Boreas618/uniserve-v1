@@ -253,6 +253,8 @@ pub enum DataOperation {
     RestoreGraphs,
     /// Reserves what the ranks' processes hold beside their pools in their GPUs' quotas.
     ReserveServing,
+    /// Instantiates every graph of the ranks' warm-up the probe left (`WeightBinding::instantiate_graphs`).
+    InstantiateGraphs,
     /// Puts the redistribution of the routed experts made for `order` in place. Responds to each
     /// rank's report.
     CommitExperts { order: BTreeMap<String, Vec<u32>> },
@@ -872,6 +874,7 @@ mod link_tests {
             DataOperation::SuspendGraphs,
             DataOperation::RestoreGraphs,
             DataOperation::ReserveServing,
+            DataOperation::InstantiateGraphs,
             DataOperation::CommitExperts { order },
             DataOperation::ServingOrder,
             DataOperation::Rank(RankOperation::LoadAdapter {

@@ -965,20 +965,27 @@ impl Worker {
         Ok(self.readiness.wait(self.first, None).joined(vec![capture]))
     }
 
-    /// Instantiates every graph of the worker's runners that is not instantiated, each
-    /// measuring the device bytes its instantiation takes (`Graphs::instantiate`): what a start
-    /// does once the warm-up installed every graph, before the rank serves. Returns once the
-    /// worker thread instantiated them.
+    /// Probes the instantiation of the worker's runners' graphs (`Graphs::probe`): instantiates
+    /// the largest of them, both executables of each, until the device's free memory fell by
+    /// the probe's bytes, and returns what that took with the kernel nodes it covered, for each
+    /// runner that holds a device. What a start does once the warm-up installed every graph, so
+    /// that it can make room for the rest before the rank instantiates them
+    /// (`WeightBinding::instantiate_graphs`).
     ///
     /// # Errors
     ///
     /// The driver's refusal of an instantiation, or the close of the queue.
-    pub(crate) fn instantiate(&self) -> Result<()> {
-        self.call("instantiating the warm-up's graphs", |runners| {
-            runners
-                .iter()
-                .try_for_each(|runner| runner.graphs().instantiate())
-        })
+    pub(crate) fn probe(&self) -> Result<Vec<crate::runner::graphs::Probed>> {
+        self.call(
+            "probing the instantiation of the warm-up's graphs",
+            |runners| {
+                let mut probed = Vec::new();
+                for runner in runners.iter() {
+                    probed.extend(runner.graphs().probe()?);
+                }
+                Ok(probed)
+            },
+        )
     }
 
     /// Submits the preparation of generation `next` ([`Job::Prepare`]): it begins on every
