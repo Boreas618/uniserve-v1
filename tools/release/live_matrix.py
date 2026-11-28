@@ -42,13 +42,17 @@ elsewhere is recorded ``pending`` with that defect and not run.
 
 The driver holds the GPU lock files of the devices it uses for its whole life
 (``specs/gpu-locks``; the peer's through an ssh process on the peer) and
-refuses to start below the host memory and root-disk floors.
+refuses to start below the host memory and root-disk floors. Each host's lock
+files are named by the host's ssh alias, never by its host name, which hosts
+of different clusters may share: this host's by ``--lock-host`` (or the
+``LOCKHOST`` environment variable), the peer's by ``--peer``.
 
 Usage, from the repository root::
 
     PYTHONPATH=tests/support/src python3 tools/release/live_matrix.py run \\
         --plan qwen3-moe-host --evoserve target/release/evoserve \\
-        --out artifacts/release/live-matrix/qwen3-moe-host --devices 0,1,2,3
+        --out artifacts/release/live-matrix/qwen3-moe-host --devices 0,1,2,3 \\
+        --lock-host rank-0
     PYTHONPATH=tests/support/src python3 tools/release/live_matrix.py report \\
         artifacts/release/live-matrix
 
@@ -603,9 +607,9 @@ class Settings:
     cache: Path
 
 
-def gpu_processes(peer: str | None, gpus: list[int]) -> list[str]:
+def gpu_processes(host: str, peer: str | None, gpus: list[int]) -> list[str]:
     """The compute processes on this host's (or `peer`'s) GPUs `gpus`, as
-    ``gpu <index>: pid <pid> <command>``.
+    ``<host> gpu <index>: pid <pid> <command>``, this host named `host`.
     """  # noqa: D205
     script = (
         "nvidia-smi --query-gpu=index,uuid --format=csv,noheader; echo --; "
@@ -637,9 +641,9 @@ def gpu_processes(peer: str | None, gpus: list[int]) -> list[str]:
                 text=True,
                 check=False,
             ).stdout.strip()
-            host = peer or os.uname().nodename
             found.append(
-                f"{host} gpu {index_of[uuid]}: pid {pid} {command[:120]}"
+                f"{peer or host} gpu {index_of[uuid]}: pid {pid} "
+                f"{command[:120]}"
             )
     return found
 
@@ -1637,6 +1641,14 @@ def run(arguments: argparse.Namespace) -> int:
             ),
         )
     out = Path(arguments.out).resolve()
+    # The lock files name this host by its ssh alias, which no other
+    # cluster's host shares: refused before the run leaves anything.
+    lock_host = arguments.lock_host or os.environ.get("LOCKHOST")
+    if not lock_host:
+        raise SystemExit(
+            "name this host's ssh alias, which names its lock files: "
+            "--lock-host or LOCKHOST"
+        )
     out.mkdir(parents=True, exist_ok=True)
     cells_path = out / "cells.jsonl"
     if cells_path.exists():
@@ -1645,6 +1657,8 @@ def run(arguments: argparse.Namespace) -> int:
         raise SystemExit(f"{cells_path} exists; move the earlier run out first")
     (out / "command").write_text(shlex.join(sys.argv) + "\n")
 
+    # The deployment names its hosts by their host names: each node finds
+    # itself in `hosts` by `uname -n`.
     leader = os.uname().nodename
     hosts = Hosts(leader, arguments.peer if plan.two_hosts else None)
     gpus = [int(value) for value in arguments.devices.split(",")]
@@ -1675,7 +1689,7 @@ def run(arguments: argparse.Namespace) -> int:
         # locks: shared, or exclusive for a large load.
         large = any(name in plan.model for name in LARGE_LOADS)
         owned.enter_context(
-            held_host_lock(leader, large, arguments.wait_for_locks)
+            held_host_lock(lock_host, large, arguments.wait_for_locks)
         )
         if hosts.peer is not None:
             owned.enter_context(
@@ -1684,7 +1698,7 @@ def run(arguments: argparse.Namespace) -> int:
         if not arguments.locks_held:
             owned.enter_context(
                 held_locks(
-                    leader,
+                    lock_host,
                     gpus,
                     (hosts.peer, peer_gpus, tag) if hosts.peer else None,
                     arguments.wait_for_locks,
@@ -1695,9 +1709,9 @@ def run(arguments: argparse.Namespace) -> int:
         # deployment left on a GPU (a server whose case ended without
         # stopping it) holds the GPU without its lock, and the deployment's
         # start would fail claiming it. The run ends at once naming it.
-        occupied = gpu_processes(None, gpus)
+        occupied = gpu_processes(lock_host, None, gpus)
         if hosts.peer is not None:
-            occupied += gpu_processes(hosts.peer, peer_gpus)
+            occupied += gpu_processes(lock_host, hosts.peer, peer_gpus)
         if occupied:
             failure = (
                 "GPUs this run holds the locks of run other processes: "
@@ -2191,6 +2205,12 @@ def main() -> int:
     )
     running.add_argument(
         "--devices", default="0,1,2,3", help="this host's GPUs"
+    )
+    running.add_argument(
+        "--lock-host",
+        default=None,
+        help="this host's ssh alias, which names its GPU and host lock "
+        "files (default: the LOCKHOST environment variable)",
     )
     running.add_argument(
         "--peer", default=None, help="the second host (ssh destination)"
