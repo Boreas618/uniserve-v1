@@ -234,7 +234,8 @@ struct Replay<'a> {
     followed: HashSet<usize>,
     /// The ranges whose contents the trace follows: it placed, mapped or wrote them.
     written: HashSet<usize>,
-    /// Each device-table entry the host wrote, by its stream and name: the unit it names.
+    /// Each device-table entry the host wrote, by its stream and its arena and name: the unit
+    /// it names.
     tbl: HashMap<(String, String), String>,
     /// Each unit's stamp: the number of uses issued when an entry last stopped naming it.
     stamp: HashMap<String, usize>,
@@ -371,7 +372,12 @@ impl Replay<'_> {
     /// Replays one record; the rule its input broke when it was refused.
     fn replay(&mut self, record: &Record) -> Result<Option<Rule>, String> {
         if record.kind == "entry" {
-            let key = (record.field("s")?.to_owned(), record.field("e")?.to_owned());
+            // An entry is one of an arena's tables, written and read on one stream.
+            let arena = record.field("arena").unwrap_or("-");
+            let key = (
+                record.field("s")?.to_owned(),
+                format!("{arena}/{}", record.field("e")?),
+            );
             let unit = record.field("unit")?;
             let previous = match unit {
                 "-" => self.tbl.remove(&key),

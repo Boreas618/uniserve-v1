@@ -23,7 +23,7 @@
 //! | `return` | `l` | lease `l` was given back |
 //! | `map`, `release`, `unmap` | `range` | `range` was mapped; its owner gave it up; it was unmapped |
 //! | `place` | `range` | page `range` was given to a new holder, whose bytes it is not until written |
-//! | `entry` | `s`, `e`, `unit` | the host wrote device-table entry `e` (class.slot.position), read by later work on `s`, to name the arena unit at `unit` (`-`: none) |
+//! | `entry` | `s`, `arena`, `e`, `unit` | the host wrote entry `e` (class.slot.position) of the device tables of the arena at `arena`, read by later work on `s`, to name the arena unit at `unit` (`-`: none) |
 //! | `issue … tables=1` | as `issue` | a step that reads the device tables written on its stream |
 //! | `spare` | `op`, `device`, `segment`, `range`, `bytes` | an arena's spare segment was mapped (`op=map`) for a shape's step pages, or given up (`op=drop`) |
 //! | `capture`, `captured` | `g`, `region`, `bucket`, `generation` | graph `g` of a runner over `region` began and ended its capture |
@@ -311,13 +311,18 @@ pub fn arena(
     });
 }
 
-/// States that the host wrote entry `entry` of a device table, on `stream` (whose later work
-/// reads it), to name the arena unit whose storage starts at `unit` (`None`: no unit). Entries
-/// are named `<class>.<slot>.<position>` of a rank's tables.
-pub fn entry(stream: usize, entry: (u8, u32, u32), unit: Option<u64>) {
+/// States that the host wrote entry `entry` of the device tables of the arena at `arena`, on
+/// `stream` (whose later work reads it), to name the arena unit whose storage starts at `unit`
+/// (`None`: no unit). Entries are named `<class>.<slot>.<position>` of the arena's tables, every
+/// worker group's (a draft cache's included) that the arena holds.
+pub fn entry(stream: usize, arena: u64, entry: (u8, u32, u32), unit: Option<u64>) {
     let (class, slot, position) = entry;
     append("entry", |_, line| {
-        let _ = write!(line, " s={stream:#x} e={class}.{slot}.{position} unit=");
+        let _ = write!(
+            line,
+            " s={stream:#x} arena={} e={class}.{slot}.{position} unit=",
+            Range::Address(arena)
+        );
         match unit {
             Some(unit) => {
                 let _ = write!(line, "{}", Range::Address(unit));
