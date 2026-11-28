@@ -90,7 +90,7 @@ use evoserve_core::Machine;
 use evoserve_core::machine::{Backend, run};
 use serde::{Deserialize, Serialize};
 use service::{Wake, Waker};
-use storage::protocol::{BufferPoolListing, Key, Lent, Segment};
+use storage::protocol::{BufferPoolListing, ErrorKind, Key, Lent, RetainedWeights, Segment};
 use storage::runtime::{Cause, Completion, GroupId, Open, Opened, Registers, Request, RequestId};
 use storage::{Interest, QueueDescriptors, QueuePair, Signals};
 
@@ -167,6 +167,13 @@ pub(super) enum Notice {
         deployment: String,
         region: String,
     },
+    /// The helper thread asking another host's Storage Server for its retained weights and
+    /// weights manifests ([`storage::protocol::Request::PeerWeights`]) finished.
+    PeerWeights {
+        client: crate::ClientId,
+        request: u64,
+        result: Result<RetainedWeights, (ErrorKind, String)>,
+    },
 }
 
 /// A host part as a task names it: the host, as the session's layout names
@@ -195,7 +202,7 @@ pub(super) struct Copy {
 /// What sends the main loop notices and wakes it: the buffer pool's
 /// thread, and the helpers that talk to other hosts for its tasks.
 #[derive(Clone)]
-pub(super) struct Notifier {
+pub(in crate::server) struct Notifier {
     notices: mpsc::Sender<Notice>,
     /// The write end of the main loop's wake pipe.
     wake: Arc<OwnedFd>,
@@ -207,6 +214,20 @@ impl Notifier {
         if self.notices.send(notice).is_ok() {
             let _ = rustix::io::write(&*self.wake, b"n");
         }
+    }
+
+    /// Delivers the answer of a helper thread reading another host's retained weights.
+    pub(in crate::server) fn peer_weights(
+        &self,
+        client: crate::ClientId,
+        request: u64,
+        result: Result<RetainedWeights, (ErrorKind, String)>,
+    ) {
+        self.send(Notice::PeerWeights {
+            client,
+            request,
+            result,
+        });
     }
 }
 

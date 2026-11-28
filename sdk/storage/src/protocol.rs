@@ -219,9 +219,11 @@ use crate::runtime::{Open, Opened};
 /// it released ([`Request::Released`]), and a request whose handling freed such storage is
 /// responded once they are released, so its storage has left the GPU. In version 44 a worker
 /// derives a read-only tensor on a GPU from the read-only tensors its epoch retains
-/// ([`Request::Derive`]), which the server publishes only once every copy landed. No earlier
-/// version is spoken.
-pub const VERSIONS: service::Versions = service::Versions::new(39, 44);
+/// ([`Request::Derive`]), which the server publishes only once every copy landed. In version 45 a
+/// worker asks its server for the shared tensors and weights manifests another host's server
+/// retains for its deployment ([`Request::PeerWeights`]), which this server relays as a
+/// [`Role::Peer`] of the deployment ([`Request::Weights`]). No earlier version is spoken.
+pub const VERSIONS: service::Versions = service::Versions::new(39, 45);
 
 /// The bytes of a peer's live exposures on one host beyond which the peer exposes nothing more
 /// until one of them ends, unless it has none live ([`Request::Expose`]): the bound of the
@@ -386,6 +388,19 @@ pub enum Request {
     Release { keys: Vec<Key> },
     /// Every tensor, storage and claim the server holds.
     List,
+    /// From a worker on this host (version 45): ask the Storage Server at `endpoint`, as a
+    /// [`Role::Peer`] of the caller's deployment proving its peer secret, for the shared tensors
+    /// and weights manifests that host retains for the deployment ([`Request::Weights`]). Engines
+    /// hold no peer secret; their server relays the read on a helper thread. Responded with
+    /// [`Response::Weights`]. Refused when this server holds no peer secret of the deployment,
+    /// when `endpoint` cannot be reached or refuses the proof, or when the peer speaks a version
+    /// before 45.
+    PeerWeights { endpoint: String },
+    /// From another host's Storage Server ([`Role::Peer`] of `deployment`, version 45): the
+    /// shared tensors `deployment` retains on this host and the UTF-8 texts of its retained
+    /// weights manifests (`crate::manifest::weights::NAME`). Responded with
+    /// [`Response::Weights`]; refused for any deployment other than the peer's own.
+    Weights { deployment: String },
     /// Serve with `settings` from now on, every one of which the running server takes
     /// (`ServerSettings::restarts` holds of none): the host reserve at the next admission, the
     /// deadlines at the next task's start, the Transfer Server's chunk and progress period at its
@@ -888,6 +903,9 @@ pub enum Response {
     Promoted,
     Released,
     Listing(Listing),
+    /// The shared tensors and weights manifests a host retains for a deployment
+    /// ([`Request::PeerWeights`], [`Request::Weights`]).
+    Weights(RetainedWeights),
     /// The server serves with the settings of a [`Request::Configure`].
     Configured,
     /// What a [`Request::Status`] asks.
