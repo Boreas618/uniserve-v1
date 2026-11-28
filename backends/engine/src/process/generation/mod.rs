@@ -1902,9 +1902,10 @@ pub(crate) fn commit(
 ///
 /// # Errors
 ///
-/// A device that did not roll back, which has no consistent generation, so the epoch must end;
-/// a region or a model not given back; a scheduler that stopped or whose previous
-/// schedule faults again. Each part is done whatever another did.
+/// A device that did not roll back, which has no consistent generation, so the epoch must end:
+/// the generation's regions and models are then kept, as a device may still serve it, and go
+/// with the epoch; a region or a model not given back; a scheduler that stopped or whose
+/// previous schedule faults again. Each other part is done whatever another did.
 pub(crate) fn rollback(
     schedulers: &[Sender<Message>],
     route: Option<&Route>,
@@ -1931,12 +1932,12 @@ pub(crate) fn rollback(
         };
         let schedules = ask(schedulers, Message::RollbackSchedule)
             .and_then(|replies| every(replies, "the previous schedule"));
-        let regions = binding
-            .release_regions(generation)
-            .with_context(|| format!("giving back the regions of generation {generation}"));
-        let models = binding
-            .release_models(generation)
-            .with_context(|| format!("giving back the models of generation {generation}"));
+        // A device that did not roll back may still serve the generation: its regions and
+        // models stay until the epoch ends.
+        let (regions, models) = match &devices {
+            Ok(()) => give_back(binding, generation),
+            Err(_) => (Ok(()), Ok(())),
+        };
         if devices.is_ok()
             && let Err(error) = reclaim_inside_boundary(workers, binding)
         {
@@ -2100,7 +2101,8 @@ pub(crate) fn reclaim_at_boundary(
 ///
 /// # Errors
 ///
-/// A device that did not release the generation, or a region that was not given back.
+/// A device that did not release the generation, which keeps its regions and models until the
+/// epoch ends, or a region that was not given back.
 pub(crate) fn discard(
     workers: &[Arc<Worker>],
     binding: &WeightBinding,
@@ -2113,13 +2115,25 @@ pub(crate) fn discard(
             .collect(),
         &format!("discarding generation {generation}"),
     );
+    // A device that did not release the generation may still hold its shapes: its regions and
+    // models stay until the epoch ends.
+    let (regions, models) = match &released {
+        Ok(()) => give_back(binding, generation),
+        Err(_) => (Ok(()), Ok(())),
+    };
+    released.and(regions).and(models)
+}
+
+/// Gives back the regions and the models of generation `generation`, which no device serves or
+/// holds any longer: each whatever the other did.
+fn give_back(binding: &WeightBinding, generation: u64) -> (Result<()>, Result<()>) {
     let regions = binding
         .release_regions(generation)
         .with_context(|| format!("giving back the regions of generation {generation}"));
     let models = binding
         .release_models(generation)
         .with_context(|| format!("giving back the models of generation {generation}"));
-    released.and(regions).and(models)
+    (regions, models)
 }
 
 /// The submission of `job` on every rank of `route`, this node's and its peers' (`Route::switch`);

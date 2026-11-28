@@ -11,7 +11,7 @@ use platform::Lease;
 
 use nn::{DType, FileIdentity, Layout, RetainedWeights as _, Source, WeightKey};
 use platform::{DeviceId, Stream};
-use storage::{Claimant, Client, Role, Scope};
+use storage::{Claimant, Client, Item, Role, Scope};
 use tensor::{Shape, Tensor};
 use testkit::StorageServer;
 
@@ -157,12 +157,19 @@ fn device_bytes(tensor: &Tensor, device: DeviceId) -> Vec<u8> {
     bytes
 }
 
+/// The device bytes of the weights the Storage Server retains on `device`.
+fn retained(client: &StorageClient, device: DeviceId) -> u64 {
+    let (quota, _) = client.usage(device).unwrap();
+    quota.bytes(|reservation| reservation.item == Item::Weights)
+}
+
 /// One rank's binding over a GPU: the rank's store, which published `shared` and `dropped` for the
 /// model that serves, and `added` for generation 2's, whose load reads `shared` and `added`; the
 /// runner's region and the region generation 2 mapped for its shape.
 struct Bench {
     binding: WeightBinding,
     graphs: Arc<Mutex<GraphPool>>,
+    client: Arc<StorageClient>,
     /// A tensor over `dropped`, which only the serving model reads: what a graph of it holds.
     dropped: Tensor,
     /// The runner's region, as a graph of the serving shape holds it.
@@ -240,6 +247,7 @@ impl Bench {
         Self {
             binding,
             graphs,
+            client,
             dropped: dropped_tensor,
             region,
             _server: server,
@@ -287,4 +295,29 @@ fn a_commit_keeps_what_a_kept_graph_holds_until_it_lets_go() {
     pool.reap().unwrap();
     assert_eq!(pool.retiring(), 0);
     assert_eq!(pool.mapped(), mapped - kept);
+}
+
+/// A generation a device did not discard may still be held there: its region and the weights its
+/// load added stay until the epoch ends. A discard every device took gives them back.
+#[test]
+#[ignore = "requires a GPU"]
+fn a_failed_discard_keeps_the_generation_s_region_and_models() {
+    let bench = Bench::open();
+    let device = DeviceId(0);
+    let (mapped, retained_before) = (bench.mapped(), retained(&bench.client, device));
+
+    // A worker that takes no job any longer refuses the generation's release.
+    let node = crate::process::operations::tests::Node::start();
+    node.workers[0].close_queue();
+    let failed = crate::process::generation::discard(&node.workers, &bench.binding, 2);
+    assert!(failed.is_err());
+    platform::reclaim::flush().unwrap();
+    assert_eq!(bench.mapped(), mapped);
+    assert_eq!(retained(&bench.client, device), retained_before);
+
+    // Every device took it: the region and the added weight go back.
+    crate::process::generation::discard(&[], &bench.binding, 2).unwrap();
+    platform::reclaim::flush().unwrap();
+    assert!(bench.mapped() < mapped);
+    assert!(retained(&bench.client, device) < retained_before);
 }
