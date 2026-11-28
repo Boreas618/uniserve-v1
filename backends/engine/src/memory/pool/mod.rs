@@ -678,9 +678,11 @@ impl KvCacheMemory {
     /// Applies `changes`, the host tables' changes since they were last written
     /// (`BlockTables::changes`), on `stream` for an arena on a device and with `None` for one
     /// that holds none: the per-page state of each page placed since is reset (written flags
-    /// cleared, scales set to one; a page is written before it is read), and the table rows that
-    /// changed are written. A change of a class the arena does not hold (a media product, a
-    /// stored trajectory) is no table's and is skipped.
+    /// cleared, scales set to one), the bytes of those pages are cleared when the layout asks
+    /// for it ([`CacheLayout::clears_placed_pages`]: the attention kernels read a block's
+    /// positions past a row's last), and the table rows that changed are written. A change of a
+    /// class the arena does not hold (a media product, a stored trajectory) is no table's and is
+    /// skipped.
     ///
     /// # Errors
     ///
@@ -697,6 +699,8 @@ impl KvCacheMemory {
         // The resets, checked before anything is written: a placed block of the region's memory,
         // each page a kernel reads in it at its place there.
         let mut resets = Vec::new();
+        let mut cleared: Vec<(u64, u64)> = Vec::new();
+        let clears = self.config.layout.clears_placed_pages();
         for change in held.iter().filter(|change| change.reset) {
             let Ok(per_page) = self.per_page(change.class) else {
                 continue;
@@ -715,10 +719,23 @@ impl KvCacheMemory {
                     let index = (page.offset + offset) / per_page.align;
                     resets.push((change.class, index as usize));
                 }
+                // The whole block is cleared: every page of it lies inside it.
+                if clears {
+                    cleared.push((page.offset, page.offset + page.bytes));
+                }
             }
         }
 
         if let Some(stream) = stream {
+            // One fill per range of side-by-side placed blocks, as for the flags below.
+            for (start, end) in byte_runs(cleared) {
+                let address = self.arena.range(start, end - start)?;
+                // SAFETY: the range is placed blocks of the arena's region, checked above, which
+                // no table entry named before this write; the batch that reads them follows on
+                // the same stream.
+                unsafe { memset_d8(address, 0, (end - start) as usize, stream) }?;
+            }
+
             // One fill per run of consecutive page indices of a class: a block's pages lie side by
             // side, so a prefill's thousands of placed pages are a few hundred runs, where a fill
             // per page issued thousands of driver calls a step.
@@ -1142,6 +1159,21 @@ pub fn meta_arena(
         workspace_bytes: 1 << 10,
         step,
     })
+}
+
+/// The byte ranges `[start, end)` of `pages`, side-by-side and overlapping ranges joined, in
+/// order: each range one fill.
+fn byte_runs(mut pages: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    pages.sort_unstable();
+
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for (start, end) in pages {
+        match runs.last_mut() {
+            Some((_, last)) if start <= *last => *last = (*last).max(end),
+            _ => runs.push((start, end)),
+        }
+    }
+    runs
 }
 
 /// The runs of consecutive page indices among `resets`, `(class, index)` pairs in any order with
