@@ -589,8 +589,9 @@ impl Default for UpdateConfig {
 
 /// The configuration this deployment's epoch engines are built from.
 ///
-/// The engines' build is the one this daemon's image starts, [`proto::ENGINE_BUILD`]: a daemon starts every engine
-/// from its own image. An epoch a daemon of another image started states the build its
+/// The engines' build is the one this daemon's image starts with this daemon's sysroot
+/// ([`compile::sysroot::engine_build`]): a daemon starts every engine from its own image, in its
+/// own environment. An epoch a daemon of another image or sysroot started states the build its
 /// engines reported, so a configuration of this build differs from it (`epoch::change`).
 pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineConfig> {
     let engine_host = config
@@ -608,7 +609,7 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
         )?,
     };
     let engine = proto::config::EngineConfig {
-        executable: proto::ENGINE_BUILD.to_owned(),
+        executable: compile::sysroot::engine_build(),
         model: proto::config::ModelConfig {
             // The stated sources; the leader resolves each to the directory its engines
             // open when it resolves the checkpoint (`leader::prepare::prepare_engine`).
