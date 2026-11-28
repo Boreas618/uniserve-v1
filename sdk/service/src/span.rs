@@ -98,6 +98,12 @@ pub enum Owner {
     Request,
     /// A batch, by its id.
     Batch,
+    /// A buffer pool's question to a scheduler's allocator, by the pool's number of it on the
+    /// scheduler's queue pair ([`pool_id`] on the Storage Server's side).
+    Question,
+    /// A request a scheduler submitted to the buffer pool, by its number on the scheduler's queue
+    /// pair ([`pool_id`]).
+    Submission,
 }
 
 /// Declares the stages: each with its point, its name, its process and what its id names.
@@ -185,6 +191,10 @@ stages! {
     /// One request's growth for a step: from its reservation's `Grow` until the pool's placement
     /// or shortage of it was read.
     Grow = 37, "grow", Scheduler, Request;
+    /// The scheduler's answer to one of the buffer pool's questions to its allocator: from reading
+    /// the question until the answer was submitted, with the bytes of the pages it asks for. The
+    /// schedule is served before the allocator is called, within it.
+    Answer = 38, "answer", Scheduler, Question;
     /// The worker copied the batch's inputs from the host to the device.
     CopyIn = 64, "copy_in", Worker, Batch;
     /// The worker launched the batch's graph or its eager forward.
@@ -198,6 +208,16 @@ stages! {
     /// A prefill-to-decode handoff: the buffer pool copied the request's blocks into its decode
     /// group's memory, with the bytes it copied.
     Handoff = 96, "handoff", Storage, Request;
+    /// One of the buffer pool's questions to a scheduler's allocator: from the pool stating it on
+    /// the scheduler's queue pair until it took the reply, with the bytes of the pages it asks
+    /// for. A queue pair has one question open at a time, so the questions of a step's placement
+    /// follow one another.
+    Question = 97, "question", Storage, Question;
+    /// A request in the buffer pool: from the pool taking it from its submission queue until the
+    /// pool wrote its completion, held meanwhile behind its owner's earlier requests, behind the
+    /// pool's questions, or (a stamped request) until its group's `completed` word reaches its
+    /// stamp. A request the pool completes with no completion makes no span.
+    Held = 98, "held", Storage, Submission;
 }
 
 impl Stage {
@@ -471,6 +491,14 @@ pub fn interval(stage: Stage, id: u64, start: u64, end: u64) {
     }
 }
 
+/// The id of a question or request `number` of the queue pair of session `session` on the Storage
+/// Server's side: the session's number in bits 32 to 47 and the low 32 bits of `number`, so that
+/// the spans of sessions a pool thread serves at once never pair with each other. A scheduler
+/// records its own questions' answers under the plain number: its spans carry its label.
+pub fn pool_id(session: u32, number: u64) -> u64 {
+    (u64::from(session) & 0xffff) << 32 | (number & 0xffff_ffff)
+}
+
 /// The request of trace id `request` is a member of batch `batch`: written by the scheduler as
 /// it forms the batch, between the batch's [`Stage::Batch`] begin and end.
 pub fn member(request: u64, batch: u64) {
@@ -583,7 +611,14 @@ pub struct Span {
     pub request: Option<u64>,
     /// The batch id, for a stage of a batch and a membership record.
     pub batch: Option<u64>,
-    /// The bytes the stage moved, when it states them.
+    /// The question's number, for a stage of a buffer pool's question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<u64>,
+    /// The submitted request's number, for a stage of a request in the buffer pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission: Option<u64>,
+    /// The bytes the stage moved, or the bytes of the pages a buffer pool's question asks for,
+    /// when it states them.
     pub bytes: Option<u64>,
 }
 
@@ -673,6 +708,8 @@ pub fn spans(records: &[(Label, Vec<Record>)]) -> Vec<Span> {
             name,
             request: (owner == Owner::Request).then_some(edge.id),
             batch: (owner == Owner::Batch).then_some(edge.id),
+            question: (owner == Owner::Question).then_some(edge.id),
+            submission: (owner == Owner::Submission).then_some(edge.id),
             bytes: edge.bytes,
         });
     }
@@ -693,6 +730,8 @@ pub fn spans(records: &[(Label, Vec<Record>)]) -> Vec<Span> {
                 name: Name::Stage(Stage::Batch.name().to_owned()),
                 request: Some(request),
                 batch: Some(batch % IDS),
+                question: None,
+                submission: None,
                 bytes: None,
             });
         }
@@ -992,6 +1031,8 @@ mod tests {
                 name: stage("receive"),
                 request: Some(at),
                 batch: None,
+                question: None,
+                submission: None,
                 bytes: None,
             })
             .collect();
@@ -1034,6 +1075,8 @@ mod tests {
             name: stage("receive"),
             request: Some(request),
             batch: None,
+            question: None,
+            submission: None,
             bytes: None,
         };
         let spans = vec![span(1, 10), span(2, 10), span(3, 10), span(4, 20)];

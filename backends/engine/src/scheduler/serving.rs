@@ -4273,13 +4273,17 @@ impl Scheduler {
                 demands,
                 held,
             } => {
+                let read = service::span::now();
                 let inputs = self.inputs();
                 self.schedule.serve(inputs);
                 let owners = &self.owners_index();
-                self.allocator
+                let answers = self
+                    .allocator
                     .answer((question, migrate), &demands, held, |owner| {
                         owners.get(&owner).copied()
-                    })
+                    });
+                super::spans::answered(question, &demands, read);
+                answers
             }
             Completion::Freed { pages } => {
                 let answers = self.allocator.freed(&pages);

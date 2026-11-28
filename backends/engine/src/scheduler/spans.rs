@@ -1,5 +1,6 @@
 //! The scheduler's stages of a request's timeline (`service::span`, `docs/profiling.md`): a
-//! request's admission and each growth of its pages for a step, and for each batch the call of
+//! request's admission and each growth of its pages for a step, each answer to the buffer pool's
+//! questions to the allocator, and for each batch the call of
 //! the schedule that decided it, its placement, its formation, and a membership record of each
 //! traced request in it, which joins the request to the batch and so to the batch's worker
 //! spans.
@@ -52,6 +53,14 @@ pub(super) fn grown(trace: u64, asked: u64) {
     if trace != 0 {
         span::interval(Stage::Grow, trace, asked, span::now());
     }
+}
+
+/// The buffer pool's question `question` over `demands`, read at `read` (nanoseconds of
+/// [`span::now`]), was answered now, with the bytes of the pages it asks for.
+pub(super) fn answered(question: u64, demands: &[storage::runtime::Demand], read: u64) {
+    let bytes = demands.iter().map(|demand| demand.bytes).sum();
+    span::bytes(Stage::Answer, question, bytes);
+    span::interval(Stage::Answer, question, read, span::now());
 }
 
 /// `batch` was formed from `began` (nanoseconds of [`span::now`]) until now, of the requests
