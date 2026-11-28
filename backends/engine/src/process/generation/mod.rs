@@ -417,8 +417,22 @@ fn stage_kernels(
     binding: &WeightBinding,
     room: &dyn Fn(&[Recaptured], &Shapes) -> Result<()>,
 ) -> Result<Option<Staged>> {
-    // A region of a generation before this one that a peer's process could not give back as its
-    // rollback was told, since its ranks still addressed it, is given back now.
+    // What a peer's process could not give back as the rollback or the commit of a generation
+    // before this one was told, since its ranks still addressed it, is given back now, once
+    // every worker of the process ended that generation's update: the scheduler node commits
+    // or rolls back the peer's ranks, and nothing orders its job before this preparation (the
+    // daemon ends an update as it sends the commit). A worker that ended it serves no graph of
+    // the generation it kept. On the scheduler node, whose own commit or rollback ran before
+    // this, the wait ends at once.
+    for earlier in binding.held_before(generation) {
+        ended(
+            workers
+                .iter()
+                .map(|worker| Ok(worker.ended(earlier)))
+                .collect(),
+            &format!("waiting for the ranks to end generation {earlier}'s update"),
+        )?;
+    }
     binding
         .release_regions_before(generation)
         .context("giving back the regions of earlier generations")?;

@@ -263,3 +263,32 @@ fn a_module_another_runner_still_launches_is_not_superseded() {
     let next = relaunched::<Keys>(&serving, None, |keys| keys).unwrap();
     assert!(unreached(&serving, &next).is_empty());
 }
+
+/// A rank states the end of a generation's update once it took the generation's commit or
+/// rollback, and at once for a generation it began no preparation of: what a peer's process
+/// waits for before it gives back what the generation kept.
+#[test]
+fn a_rank_states_the_end_of_an_update_once_it_rolled_the_generation_back() {
+    let node = Node::start();
+    let worker = &node.workers[0];
+    let unprepared = worker.ended(3);
+    assert!(matches!(
+        unprepared.wait_timeout(LONG),
+        Some(Status::Success(_))
+    ));
+
+    assert!(prepares(&node, 2));
+    let ended = worker.ended(2);
+    assert!(
+        ended
+            .wait_timeout(std::time::Duration::from_millis(200))
+            .is_none()
+    );
+
+    let rolled = worker.rollback(2).unwrap();
+    assert!(matches!(
+        rolled.wait_timeout(LONG),
+        Some(Status::Success(_))
+    ));
+    assert!(matches!(ended.wait_timeout(LONG), Some(Status::Success(_))));
+}

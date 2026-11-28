@@ -122,6 +122,11 @@ pub struct GraphPool {
     /// The regions kernel generations mapped for shapes of their runners beside the runners'
     /// own ([`GraphPool::open_region`]), each with the generation's number.
     spare: Vec<(RunnerId, u64, Buffer)>,
+    /// The regions a generation's commit replaced on a peer's process, each with the
+    /// generation's number ([`GraphPool::adopt_regions`]): the peer's ranks may address them
+    /// until the scheduler node's commit reaches them, so they are given back with the regions
+    /// of the generations before a later one ([`GraphPool::release_regions_before`]).
+    replaced: Vec<(u64, Buffer)>,
 }
 
 impl GraphPool {
@@ -201,6 +206,7 @@ impl GraphPool {
             usage,
             regions: mapped,
             spare: Vec::new(),
+            replaced: Vec::new(),
         })
     }
 
@@ -266,23 +272,44 @@ impl GraphPool {
     ///
     /// The driver's refusal to unmap a region; the rest are given back all the same.
     pub fn commit_regions(&mut self, generation: u64) -> Result<()> {
-        let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.spare)
-            .into_iter()
-            .partition(|(_, number, _)| *number == generation);
-        self.spare = kept;
-
         let mut released = Ok(());
-        for (runner, _, buffer) in taken {
-            let Some(held) = self.regions.iter_mut().find(|(held, _)| *held == runner) else {
-                continue;
-            };
-            let replaced = std::mem::replace(&mut held.1, buffer);
+        for replaced in self.take_over(generation) {
             let result = self.allocator.release(replaced);
             if released.is_ok() {
                 released = result;
             }
         }
         Ok(released?)
+    }
+
+    /// Generation `generation` committed on a peer's process: each region it mapped becomes its
+    /// runner's, as [`GraphPool::commit_regions`] makes it, and the region it replaces stays
+    /// mapped. The peer's ranks replay the kept generation's graphs until the scheduler node's
+    /// commit reaches them, which nothing orders before this, so the replaced regions are given
+    /// back with those of the generations before a later one, at its preparation
+    /// ([`GraphPool::release_regions_before`]).
+    pub fn adopt_regions(&mut self, generation: u64) {
+        for replaced in self.take_over(generation) {
+            self.replaced.push((generation, replaced));
+        }
+    }
+
+    /// Makes each region generation `generation` mapped its runner's region and returns the
+    /// regions they replace.
+    fn take_over(&mut self, generation: u64) -> Vec<Buffer> {
+        let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.spare)
+            .into_iter()
+            .partition(|(_, number, _)| *number == generation);
+        self.spare = kept;
+
+        let mut replaced = Vec::with_capacity(taken.len());
+        for (runner, _, buffer) in taken {
+            let Some(held) = self.regions.iter_mut().find(|(held, _)| *held == runner) else {
+                continue;
+            };
+            replaced.push(std::mem::replace(&mut held.1, buffer));
+        }
+        replaced
     }
 
     /// Gives back every region generation `generation` mapped, which it never served from or
@@ -295,8 +322,9 @@ impl GraphPool {
         self.release_where(|number| number == generation)
     }
 
-    /// Gives back every region a kernel generation before `generation` mapped, whose update
-    /// ended: one a peer's process kept past its rollback while its ranks still addressed it.
+    /// Gives back every region a kernel generation before `generation` mapped or replaced, whose
+    /// update ended: one a peer's process kept past the generation's rollback or commit while its
+    /// ranks still addressed it ([`GraphPool::adopt_regions`]).
     ///
     /// # Errors
     ///
@@ -305,21 +333,40 @@ impl GraphPool {
         self.release_where(|number| number < generation)
     }
 
-    /// Gives back every region of a generation `given` names.
+    /// Gives back every region a generation `given` names mapped or replaced.
     fn release_where(&mut self, given: impl Fn(u64) -> bool) -> Result<()> {
         let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.spare)
             .into_iter()
             .partition(|(_, number, _)| given(*number));
         self.spare = kept;
+        let (replaced, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.replaced)
+            .into_iter()
+            .partition(|(number, _)| given(*number));
+        self.replaced = kept;
 
+        let buffers = taken
+            .into_iter()
+            .map(|(_, _, buffer)| buffer)
+            .chain(replaced.into_iter().map(|(_, buffer)| buffer));
         let mut released = Ok(());
-        for (_, _, buffer) in taken {
+        for buffer in buffers {
             let result = self.allocator.release(buffer);
             if released.is_ok() {
                 released = result;
             }
         }
         Ok(released?)
+    }
+
+    /// The generations whose regions the pool holds beside the runners': mapped for their
+    /// shapes ([`GraphPool::open_region`]) or replaced by their commit on a peer's process
+    /// ([`GraphPool::adopt_regions`]).
+    pub fn generations(&self) -> std::collections::BTreeSet<u64> {
+        self.spare
+            .iter()
+            .map(|(_, number, _)| *number)
+            .chain(self.replaced.iter().map(|(number, _)| *number))
+            .collect()
     }
 
     /// The region of `runner`: what [`Graphs::new`](crate::runner::graphs::Graphs::new) takes. It
