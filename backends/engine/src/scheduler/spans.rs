@@ -1,9 +1,8 @@
 //! The scheduler's stages of a request's timeline (`service::span`, `docs/profiling.md`): a
 //! request's admission and each growth of its pages for a step, each answer to the buffer pool's
-//! questions to the allocator, and for each batch the call of
-//! the schedule that decided it, its placement, its formation, and a membership record of each
-//! traced request in it, which joins the request to the batch and so to the batch's worker
-//! spans.
+//! questions to the allocator, and for each batch the call of the schedule that decided it, its
+//! placement, its formation, the application of its outputs, and a membership record of each
+//! traced request in it, which joins the request to the batch and so to the batch's worker spans.
 //!
 //! The driver calls these at the points it performs (`super::serving`); a request nothing traces
 //! (trace id 0, such as a warm-up request) records nothing.
@@ -53,6 +52,11 @@ pub(super) fn grown(trace: u64, asked: u64) {
     if trace != 0 {
         span::interval(Stage::Grow, trace, asked, span::now());
     }
+}
+
+/// The outputs of batch `batch`, applied from `started` (nanoseconds of [`span::now`]) until now.
+pub(super) fn applied(batch: u64, started: u64) {
+    span::interval(Stage::Output, batch, started, span::now());
 }
 
 /// The buffer pool's question `question` over `demands`, read at `read` (nanoseconds of
