@@ -681,12 +681,14 @@ impl KvCacheMemory {
             .cloned()
             .collect();
 
-        // The resets, checked before anything is written: a placed page of the region's memory.
+        // The resets, checked before anything is written: a placed block of the region's memory,
+        // each page a kernel reads in it at its place there.
         let mut resets = Vec::new();
         for change in held.iter().filter(|change| change.reset) {
             let Ok(per_page) = self.per_page(change.class) else {
                 continue;
             };
+            let offsets = self.config.layout.classes[usize::from(change.class)].offsets();
             for page in change.pages.iter().flatten() {
                 if page.offset + page.bytes > self.arena.region_bytes() {
                     return Err(Error::Invalid(format!(
@@ -696,14 +698,17 @@ impl KvCacheMemory {
                         self.arena.region_bytes()
                     )));
                 }
-                resets.push((change.class, (page.offset / per_page.align) as usize));
+                for offset in &offsets {
+                    let index = (page.offset + offset) / per_page.align;
+                    resets.push((change.class, index as usize));
+                }
             }
         }
 
         if let Some(stream) = stream {
-            // One fill per run of consecutive page indices of a class: the pool places a block's
-            // pages side by side, so a prefill's thousands of placed pages are a few hundred
-            // runs, where a fill per page issued thousands of driver calls a step.
+            // One fill per run of consecutive page indices of a class: a block's pages lie side by
+            // side, so a prefill's thousands of placed pages are a few hundred runs, where a fill
+            // per page issued thousands of driver calls a step.
             for (class, first, count) in index_runs(resets) {
                 let per_page = self.per_page(class)?;
                 // SAFETY: each entry of the run is a page index's entry of a storage this value
@@ -757,9 +762,10 @@ impl KvCacheMemory {
     }
 
     /// Copies each page of `moves` to its new place, `(from, to)` in the arena's region, with the
-    /// per-page state of an appended class's page, on `stream`, the batch's: behind every batch
-    /// that read the page before, ahead of the table write that repoints it and of every batch
-    /// that reads it after. An arena of no device checks them and issues nothing.
+    /// per-page state of every page in an appended class's block, on `stream`, the batch's:
+    /// behind every batch that read the page before, ahead of the table write that repoints it
+    /// and of every batch that reads it after. An arena of no device checks them and issues
+    /// nothing.
     ///
     /// # Errors
     ///
@@ -788,8 +794,8 @@ impl KvCacheMemory {
                 self.arena.range(from.offset, from.bytes)?,
                 from.bytes as usize,
             );
-            // A page of an appended class carries its per-page state: the class is the one whose
-            // pages are of its bytes and alignment.
+            // A block of an appended class carries the per-page state of each of its layers'
+            // pages: the class is the one whose blocks are of its bytes and alignment.
             for per_page in &self.per_page {
                 let Some((_, appended)) = self
                     .config
@@ -799,22 +805,26 @@ impl KvCacheMemory {
                 else {
                     continue;
                 };
-                if appended.bytes != from.bytes
+                if appended.block_bytes() != from.bytes
                     || !from.offset.is_multiple_of(appended.align)
                     || !to.offset.is_multiple_of(appended.align)
                 {
                     continue;
                 }
-                let (source, target) = (from.offset / appended.align, to.offset / appended.align);
-                if let Some(written) = &per_page.written {
-                    batch.push(written.address() + target, written.address() + source, 1);
-                }
-                for scales in per_page.scales.iter().flatten() {
-                    batch.push(
-                        scales.address() + 4 * target,
-                        scales.address() + 4 * source,
-                        4,
-                    );
+                for layer in 0..appended.layers {
+                    let offset = appended.layer_offset(layer);
+                    let source = (from.offset + offset) / appended.align;
+                    let target = (to.offset + offset) / appended.align;
+                    if let Some(written) = &per_page.written {
+                        batch.push(written.address() + target, written.address() + source, 1);
+                    }
+                    for scales in per_page.scales.iter().flatten() {
+                        batch.push(
+                            scales.address() + 4 * target,
+                            scales.address() + 4 * source,
+                            4,
+                        );
+                    }
                 }
             }
         }

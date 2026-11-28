@@ -1,8 +1,9 @@
 //! The copies of a handoff's arena pages between replicas of other tensor-parallel layouts.
 //!
 //! A page of a device arena lies inside a rank's units, at any offset its allocator chose, and
-//! holds one layer's part of a context: an attention layer's keys and values of a block's
-//! positions, a recurrent layer's state of one field. Each rank states, per class the model
+//! holds a block of a context: every attention layer's keys and values of the block's positions,
+//! or every recurrent layer's state of each field, each layer's part at its place in the page.
+//! Each rank states, per class the model
 //! splits over the tensor-parallel group, which ranges of the model's axes the bytes of each
 //! page hold (`storage::protocol::UnitLayout::arena`): a page's parts, each `rows` rows that
 //! concatenate ranges of the field's axes (a key/value plane's row is one position's heads, a
@@ -19,8 +20,8 @@
 //! cross the end of a run of the rank's units (a storage of its own) is split there. Spans that
 //! continue one another are joined.
 //!
-//! Each side's pages of a block are numbered as the session's class states them: the appended
-//! context's one per layer, the overwritten context's one per layer and field. An FP8 part is
+//! Each side's pages of a block are numbered as the session's class states them (one, the block),
+//! and a page's parts in the order each rank describes them, layer by layer. An FP8 part is
 //! refused: its scale lies outside the page's bytes, in the engine's per-page state, so no copy
 //! of the page carries it.
 
