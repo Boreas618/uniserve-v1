@@ -115,21 +115,30 @@ impl Form {
     }
 }
 
-/// The layout a weight's encoding names (its `nn::Layout` written out).
+/// The layout a weight's encoding names (its `nn::Layout` written out): a row order beside a tile
+/// packing, and the padding's multiples when it pads (`_padded_<rows>x<columns>`).
 fn layout_named(name: &str) -> Option<nn::Layout> {
+    let (base, padding) = match name.split_once("_padded_") {
+        Some((base, padding)) => {
+            let (rows, columns) = padding.split_once('x')?;
+            (base, Some((rows.parse().ok()?, columns.parse().ok()?)))
+        }
+        None => (name, None),
+    };
     let rows = [
         nn::Rows::Stored,
         nn::Rows::Shuffled { gated: false },
         nn::Rows::Shuffled { gated: true },
     ];
-    let tiles = [
-        nn::Tiles::RowMajor,
-        nn::Tiles::BlockMajorK,
-        nn::Tiles::Swizzled,
-    ];
-    rows.iter()
+    let tiles = [nn::Tiles::RowMajor, nn::Tiles::BlockMajorK, nn::Tiles::Swizzled];
+    let layout = rows
+        .iter()
         .flat_map(|rows| tiles.iter().map(|tiles| nn::Layout::new(*rows, *tiles)))
-        .find(|layout| layout.to_string() == name)
+        .find(|layout| layout.to_string() == base)?;
+    Some(match padding {
+        Some((rows, columns)) => layout.padded(rows, columns),
+        None => layout,
+    })
 }
 
 /// One encoded group a conversion reads or writes: the storage holding it, its stored bytes'
@@ -427,6 +436,20 @@ mod tests {
     use super::*;
     use crate::memory::manifest::storage;
     use crate::memory::weights::storage_key;
+
+    /// Every layout's name reads back as the layout, padded ones among them.
+    #[test]
+    fn a_layout_is_read_back_from_its_name() {
+        for layout in [
+            Layout::ROW_MAJOR,
+            UP_GATE,
+            UP_GATE.padded(128, 1),
+            Layout::new(Rows::Shuffled { gated: false }, Tiles::BlockMajorK).padded(1, 64),
+            Layout::new(Rows::Stored, Tiles::Swizzled),
+        ] {
+            assert_eq!(layout_named(&layout.to_string()), Some(layout), "{layout}");
+        }
+    }
 
     /// The layout trtllm-gen holds a gated expert stack's first product in.
     const UP_GATE: Layout = Layout::new(Rows::Shuffled { gated: true }, Tiles::BlockMajorK);

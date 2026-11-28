@@ -978,7 +978,10 @@ pub(crate) mod device {
 
     /// The derivation of `key(9)` at `target`, two rows of `ROW` bytes from read-only `key(1)`
     /// at `source`, 1 KiB apart there and packed in the derived tensor: its record and its span.
-    fn derivation(source: Location, target: Location) -> (::storage::TensorRecord, Vec<::storage::protocol::Span>) {
+    fn derivation(
+        source: Location,
+        target: Location,
+    ) -> (::storage::TensorRecord, Vec<::storage::protocol::Span>) {
         const ROW: u64 = 256;
         let mut derived = tensor(key(9), "derived", 0, 0, Sharing::Shared);
         derived.bytes = 2 * ROW;
@@ -1006,7 +1009,11 @@ pub(crate) mod device {
     }
 
     /// The bytes of `key`'s copy at `at`, as `worker` maps it read-only, and its access.
-    fn mapped(worker: &mut ::storage::Client, key: ::storage::Key, at: Location) -> (Vec<u8>, Sharing) {
+    fn mapped(
+        worker: &mut ::storage::Client,
+        key: ::storage::Key,
+        at: Location,
+    ) -> (Vec<u8>, Sharing) {
         let (found, descriptors) = worker
             .get(vec![key], ::storage::Mode::Read, vec![at])
             .unwrap();
@@ -1065,7 +1072,9 @@ pub(crate) mod device {
         );
 
         let (derived, spans) = derivation(source, target);
-        let bytes = worker.derive(target, derived.clone(), spans.clone()).unwrap();
+        let bytes = worker
+            .derive(target, derived.clone(), spans.clone())
+            .unwrap();
         assert!(bytes >= derived.bytes, "{bytes}");
         let (held, access) = mapped(&mut worker, key(9), target);
         assert_eq!(access, Sharing::Shared);
@@ -1073,7 +1082,10 @@ pub(crate) mod device {
 
         // The key has a copy at the location now.
         match worker.derive(target, derived.clone(), spans) {
-            Err(::storage::Error::Server { kind: ErrorKind::Invalid, message }) => {
+            Err(::storage::Error::Server {
+                kind: ErrorKind::Invalid,
+                message,
+            }) => {
                 assert!(message.contains("exists"), "{message}")
             }
             other => panic!("a second derivation of the key was not refused: {other:?}"),
@@ -1091,7 +1103,10 @@ pub(crate) mod device {
             at: Some(target),
         };
         match worker.derive(target, elsewhere, unretained) {
-            Err(::storage::Error::Server { kind: ErrorKind::Invalid, message }) => {
+            Err(::storage::Error::Server {
+                kind: ErrorKind::Invalid,
+                message,
+            }) => {
                 assert!(message.contains("source"), "{message}")
             }
             other => panic!("a derivation from an unretained source was not refused: {other:?}"),
@@ -1106,7 +1121,8 @@ pub(crate) mod device {
         let settings = ::storage::Settings::default();
         assert_eq!(settings.server.transfer_calibration, None);
         let server = Running::with_children(Some(
-            storage_server::Children::of(crate::server::helper(), &settings).unwrap(),
+            storage_server::Children::of(crate::server::helper(), crate::server::NODE, &settings)
+                .unwrap(),
         ));
         let [gpu] = gpus::<1>();
         let granularity = DeviceAllocation::granularity(gpu).unwrap();
@@ -1122,7 +1138,10 @@ pub(crate) mod device {
                     && listed.link.destination == LinkEnd::Device { gpu: uuid }
             })
         }) {
-            assert!(Instant::now() < deadline, "no Transfer Server listed {gpu}'s link to itself");
+            assert!(
+                Instant::now() < deadline,
+                "no Transfer Server listed {gpu}'s link to itself"
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
         let claim = head
