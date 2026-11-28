@@ -139,6 +139,13 @@ pub struct Checked {
     pub unwritten: usize,
     /// Every refusal, in the order of the records.
     pub refusals: Vec<Refusal>,
+    /// Device-table findings, in the order of the records: a unit given back while an entry
+    /// names it or before the steps issued while one did ended, or mapped again while an entry
+    /// names it (`NoStaleEntry` of `Device.tla`; checked here, not yet by `DeviceModel`).
+    pub stale: Vec<(Record, &'static str)>,
+    /// Entries written and table-reading steps issued.
+    pub entries: usize,
+    pub readers: usize,
     /// Each rank's reports, `(time, batch)`, by rank.
     pub reports_by_rank: BTreeMap<String, Vec<(u64, u64)>>,
 }
@@ -177,6 +184,8 @@ struct Names {
     ranks: HashMap<String, usize>,
     ranges: HashMap<String, usize>,
     direct: Vec<bool>,
+    /// The arena units the device tables name, by their first address.
+    units: HashSet<String>,
 }
 
 impl Names {
@@ -192,6 +201,12 @@ impl Names {
             {
                 let next = names.ranks.len();
                 names.ranks.entry(rank.to_owned()).or_insert(next);
+            }
+            if record.kind == "entry"
+                && let Ok(unit) = record.field("unit")
+                && unit != "-"
+            {
+                names.units.insert(unit.to_owned());
             }
             if let Ok(range) = record.field("range")
                 && !names.ranges.contains_key(range)
@@ -219,6 +234,12 @@ struct Replay<'a> {
     followed: HashSet<usize>,
     /// The ranges whose contents the trace follows: it placed, mapped or wrote them.
     written: HashSet<usize>,
+    /// Each device-table entry the host wrote, by its stream and name: the unit it names.
+    tbl: HashMap<(String, String), String>,
+    /// Each unit's stamp: the number of uses issued when an entry last stopped naming it.
+    stamp: HashMap<String, usize>,
+    /// The machine's numbers of the steps that read the device tables, in order.
+    readers: Vec<usize>,
     checked: Checked,
     /// Where each input goes, for the model check (`tools/verification/device/scripts/trace.py`).
     steps: Option<&'a mut dyn Write>,
@@ -319,8 +340,62 @@ impl Replay<'_> {
         Ok(())
     }
 
+    /// Checks a give-back (`unmap`) or a grow (`map`) of `unit` against the device tables
+    /// (`GiveBack` and `Grow` of `Device.tla`).
+    fn unit(&mut self, record: &Record, unit: &str, grow: bool) {
+        if self.tbl.values().any(|named| named == unit) {
+            let finding = match grow {
+                true => "a unit mapped again while an entry names it",
+                false => "a unit given back while an entry names it",
+            };
+            self.checked.stale.push((record.clone(), finding));
+            return;
+        }
+        if grow {
+            return;
+        }
+        let stamp = self.stamp.get(unit).copied().unwrap_or(0);
+        if self
+            .readers
+            .iter()
+            .take_while(|reader| **reader < stamp)
+            .any(|reader| !self.model.ended(*reader))
+        {
+            self.checked.stale.push((
+                record.clone(),
+                "a unit given back before a step issued while an entry named it ended",
+            ));
+        }
+    }
+
     /// Replays one record; the rule its input broke when it was refused.
     fn replay(&mut self, record: &Record) -> Result<Option<Rule>, String> {
+        if record.kind == "entry" {
+            let key = (record.field("s")?.to_owned(), record.field("e")?.to_owned());
+            let unit = record.field("unit")?;
+            let previous = match unit {
+                "-" => self.tbl.remove(&key),
+                unit => self.tbl.insert(key, unit.to_owned()),
+            };
+            if let Some(previous) = previous
+                && previous != unit
+            {
+                self.stamp.insert(previous, self.model.counts().2);
+            }
+            self.checked.entries += 1;
+            return Ok(None);
+        }
+        if (record.kind == "unmap" || record.kind == "map")
+            && let Ok(range) = record.field("range")
+            && self.names.units.contains(range)
+        {
+            let unit = range.to_owned();
+            self.unit(record, &unit, record.kind == "map");
+        }
+        if record.kind == "issue" && record.field("tables") == Ok("1") {
+            self.readers.push(self.model.counts().2);
+            self.checked.readers += 1;
+        }
         let input = match record.kind.as_str() {
             "issue" => {
                 let range = self.range(record)?;
@@ -461,6 +536,9 @@ pub fn check(records: &[Record], steps: Option<&mut dyn Write>) -> Result<Checke
         leases: HashMap::new(),
         followed: HashSet::new(),
         written: HashSet::new(),
+        tbl: HashMap::new(),
+        stamp: HashMap::new(),
+        readers: Vec::new(),
         checked: Checked::default(),
         steps,
     };
@@ -585,6 +663,9 @@ pub fn describe(checked: &Checked, first: usize) -> String {
         *by_rule.entry(format!("{:?}", refusal.rule)).or_default() += 1;
     }
     let mut text = String::new();
+    for (record, finding) in checked.stale.iter().take(first) {
+        let _ = write!(text, "line {} `{record}`: {finding}; ", record.line);
+    }
     for (rule, count) in &by_rule {
         let _ = write!(text, "{rule} {count}; ");
     }
@@ -682,6 +763,32 @@ issue t=5 s=0x10 rank=0.0 batch=1 range=page:1:0 w=0 fill=0 move=0 lease=-
         let clear = "issue t=3 s=0x10 rank=- batch=0 range=page:1:0 w=1 fill=1 move=0 lease=-\n";
         let checked = check(&records(&format!("{placed}{clear}{forward}")), None).unwrap();
         assert!(checked.refusals.is_empty(), "{}", describe(&checked, 3));
+    }
+
+    /// A unit an entry named is given back while a step issued against it has not passed: the
+    /// arena fault family's order (a give-back, then the step that read the larger extent).
+    #[test]
+    fn a_unit_given_back_before_the_steps_that_read_it_ended_is_found() {
+        let text = "\
+map t=1 range=addr:0x1000
+grant t=2 l=3 range=addr:0x1000
+entry t=3 s=0x10 e=0.1.0 unit=addr:0x8000
+issue t=4 s=0x10 rank=- batch=0 range=addr:0x1000 w=1 fill=0 move=0 tables=1 lease=3
+entry t=5 s=0x10 e=0.1.0 unit=-
+release t=6 range=addr:0x8000
+unmap t=7 range=addr:0x8000
+";
+        let checked = check(&records(text), None).unwrap();
+        assert_eq!(checked.stale.len(), 1, "{}", describe(&checked, 3));
+        assert_eq!(checked.stale[0].0.line, 7);
+
+        // Once the step's point was observed, the give-back is in order.
+        let observed = text.replace(
+            "release t=6",
+            "record t=5 s=0x10 p=9\nobserve t=5 p=9\nrelease t=6",
+        );
+        let checked = check(&records(&observed), None).unwrap();
+        assert!(checked.stale.is_empty(), "{}", describe(&checked, 3));
     }
 
     #[test]

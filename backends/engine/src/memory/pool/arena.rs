@@ -217,7 +217,7 @@ impl Arena {
             });
             platform::trace::arena(
                 device.0,
-                base,
+                (base, unit_bytes),
                 base + region_bytes,
                 base + region_bytes + step_bytes,
                 &spares,

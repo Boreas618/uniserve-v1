@@ -23,6 +23,8 @@
 //! | `return` | `l` | lease `l` was given back |
 //! | `map`, `release`, `unmap` | `range` | `range` was mapped; its owner gave it up; it was unmapped |
 //! | `place` | `range` | page `range` was given to a new holder, whose bytes it is not until written |
+//! | `entry` | `s`, `e`, `unit` | the host wrote device-table entry `e` (class.slot.position), read by later work on `s`, to name the arena unit at `unit` (`-`: none) |
+//! | `issue … tables=1` | as `issue` | a step that reads the device tables written on its stream |
 //! | `spare` | `op`, `device`, `segment`, `range`, `bytes` | an arena's spare segment was mapped (`op=map`) for a shape's step pages, or given up (`op=drop`) |
 //! | `capture`, `captured` | `g`, `region`, `bucket`, `generation` | graph `g` of a runner over `region` began and ended its capture |
 //! | `view` | `g`, `range`, `bytes`, `offset` | graph `g`'s capture took an arena view of `bytes` from `range`, the arena's byte `offset` |
@@ -284,11 +286,17 @@ pub fn spare(mapped: bool, device: i32, segment: usize, (address, bytes): (u64, 
 
 /// States an arena's reservation on `device`: its first address, where its region's units end,
 /// where its step pages end, and each spare segment's first address and bytes.
-pub fn arena(device: i32, base: u64, region_end: u64, step_end: u64, spares: &[(u64, u64)]) {
+pub fn arena(
+    device: i32,
+    (base, unit_bytes): (u64, u64),
+    region_end: u64,
+    step_end: u64,
+    spares: &[(u64, u64)],
+) {
     append("arena", |_, line| {
         let _ = write!(
             line,
-            " device={device} base={} region_end={} step_end={} spares=",
+            " device={device} base={} unit_bytes={unit_bytes} region_end={} step_end={} spares=",
             Range::Address(base),
             Range::Address(region_end),
             Range::Address(step_end)
@@ -299,6 +307,46 @@ pub fn arena(device: i32, base: u64, region_end: u64, step_end: u64, spares: &[(
         }
         if spares.is_empty() {
             line.push('-');
+        }
+    });
+}
+
+/// States that the host wrote entry `entry` of a device table, on `stream` (whose later work
+/// reads it), to name the arena unit whose storage starts at `unit` (`None`: no unit). Entries
+/// are named `<class>.<slot>.<position>` of a rank's tables.
+pub fn entry(stream: usize, entry: (u8, u32, u32), unit: Option<u64>) {
+    let (class, slot, position) = entry;
+    append("entry", |_, line| {
+        let _ = write!(line, " s={stream:#x} e={class}.{slot}.{position} unit=");
+        match unit {
+            Some(unit) => {
+                let _ = write!(line, "{}", Range::Address(unit));
+            }
+            None => line.push('-'),
+        }
+    });
+}
+
+/// States a step enqueued on `stream` that reads the device tables written on it (a forward of
+/// a runner over its region `range`, holding `lease`), for the thread's batch.
+pub fn step(stream: usize, range: Range, lease: u64) {
+    if !wants("issue") {
+        return;
+    }
+    let batch = BATCH.with(Cell::get);
+    append("issue", |_, line| {
+        let _ = write!(line, " s={stream:#x}");
+        match batch {
+            Some((rank, number)) => {
+                let _ = write!(line, " rank={rank} batch={number}");
+            }
+            None => line.push_str(" rank=- batch=0"),
+        }
+        let _ = write!(line, " range={range} w=1 fill=0 move=0 tables=1");
+        if lease == 0 {
+            line.push_str(" lease=-");
+        } else {
+            let _ = write!(line, " lease={lease}");
         }
     });
 }
