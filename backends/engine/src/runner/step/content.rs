@@ -124,8 +124,7 @@ impl ContentState {
             dims.push(rows);
             dims.extend_from_slice(&field.dims);
             // SAFETY: meta tensor addresses are never dereferenced.
-            let view =
-                unsafe { ops::external(0, tensor::Shape::from(dims), field.dtype, &ops::meta()) }?;
+            let view = ops::meta_at(0, tensor::Shape::from(dims), field.dtype)?;
             field_views.push((field.name.clone(), view));
         }
         let payload = Tensor::from_slice(&[] as &[u8], 0, &Device::Cpu)?;
@@ -186,7 +185,7 @@ impl ContentState {
                 // SAFETY: `storage` is owned by `ContentState` and outlives captured graph replays.
                 Some(storage) => unsafe { storage.external(offset as usize, shape, dtype) },
                 // SAFETY: meta tensor addresses are never dereferenced.
-                None => Ok(unsafe { ops::external(offset, shape, dtype, &ops::meta()) }?),
+                None => Ok(ops::meta_at(offset, shape, dtype)?),
             }
         };
 

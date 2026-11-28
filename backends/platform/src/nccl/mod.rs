@@ -531,6 +531,12 @@ impl Communicator {
     /// graphs that captured it, has retired. On failure the communicator's
     /// remaining resources are leaked.
     pub fn destroy(self) -> Result<()> {
+        // The multicast memory goes with the communicator: not while a lease of it is held.
+        if let Some(multicast) = &self.multicast {
+            multicast
+                .lender
+                .require_idle("a communicator's multicast memory")?;
+        }
         let api = api()?;
         let _guard = self.context.enter()?;
 

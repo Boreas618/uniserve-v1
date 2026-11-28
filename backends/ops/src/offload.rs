@@ -47,7 +47,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use platform::{CaptureStatus, Event, EventFlags, Stream};
+use platform::{CaptureStatus, Event, EventFlags, Lease, Stream};
 
 use crate::abi::Word;
 use crate::base::{Error, Result};
@@ -75,17 +75,22 @@ pub struct Stack {
     extent: u64,
     /// Per layer, in the stack's order, the copies that fill its slot.
     layers: Vec<Vec<Copy>>,
+    /// The leases of the stack's address range and of the host memory its copies read: a
+    /// capture whose segments copy layers holds them ([`crate::context::hold`]).
+    held: Vec<Lease>,
 }
 
 impl Stack {
     /// The stack of `layers`, each the copies that fill its slot, whose address ranges lie
-    /// `extent` bytes apart from `base` and map the [`SLOTS`] physical slots in turn.
+    /// `extent` bytes apart from `base` and map the [`SLOTS`] physical slots in turn. `held` are
+    /// the leases of that address range and of the host memory the copies read.
     ///
     /// # Errors
     ///
     /// [`Error::Unsupported`] when the stack holds fewer layers than slots, its ranges overflow
-    /// the address space, or a copy lies outside its layer's range.
-    pub fn new(base: u64, extent: u64, layers: Vec<Vec<Copy>>) -> Result<Self> {
+    /// the address space or lie outside every lease of `held`, or a copy lies outside its
+    /// layer's range.
+    pub fn new(base: u64, extent: u64, layers: Vec<Vec<Copy>>, held: Vec<Lease>) -> Result<Self> {
         let refuse = |reason: String| Error::Unsupported {
             operation: "an offloaded layer stack",
             reason,
@@ -120,10 +125,19 @@ impl Stack {
             }
         }
 
+        let bytes = layers.len() as u64 * extent;
+        if !held.iter().any(|lease| lease.covers(base, bytes)) {
+            return Err(refuse(format!(
+                "the {bytes} bytes of the stack's address range from {base:#x} lie in no lease \
+                 its owner gave"
+            )));
+        }
+
         Ok(Self {
             base,
             extent,
             layers,
+            held,
         })
     }
 
@@ -250,8 +264,8 @@ pub(crate) fn reads(arguments: &[Arg<'_>]) -> Vec<(Arc<Stack>, usize)> {
     };
     for argument in arguments {
         match argument {
-            Arg::Read(operand) => note(operand.ptr.address()),
-            Arg::Pointer(pointer) => note(pointer.address()),
+            Arg::Read(operand) => note(operand.ptr().address()),
+            Arg::Pointer(pointer) => note(pointer.ptr().address()),
             Arg::Native(call) => call.fold(&mut |word| {
                 if let Word::Address(address) = word {
                     note(address);
@@ -493,6 +507,10 @@ pub(crate) fn before(
     compute: &Stream,
 ) -> Result<()> {
     for (stack, layer) in reads {
+        // A capture's segment replays the copies into the stack's slots from its host memory.
+        for lease in &stack.held {
+            crate::context::hold(lease);
+        }
         state(states, stack, compute)?.before(stack, *layer, compute)?;
     }
     Ok(())
@@ -605,12 +623,28 @@ mod tests {
         assert!(Ring::new(8, 4).acquire(8).is_err());
     }
 
+    /// The lease of the address ranges of stacks of up to sixteen layers of 2 MiB from `1 << 40`,
+    /// which nothing reads.
+    fn held() -> Vec<Lease> {
+        let range =
+            platform::DeviceRange::new(platform::DevicePtr::from_address(1 << 40), 16 << 21);
+        // SAFETY: nothing reads the range: the tests check the stack's bookkeeping alone.
+        vec![unsafe { Lease::new(Arc::new(()), range) }]
+    }
+
+    /// A stack whose address range lies in no lease is refused.
+    #[test]
+    fn a_stack_outside_its_leases_is_refused() {
+        assert!(Stack::new(1 << 41, 1 << 21, vec![vec![]; 8], held()).is_err());
+        assert!(Stack::new(1 << 40, 1 << 21, vec![vec![]; 17], held()).is_err());
+    }
+
     /// A launch's address names its layer by the layer's range; addresses outside every range
     /// name none.
     #[test]
     fn an_address_names_the_layer_whose_range_holds_it() {
         let layers = vec![vec![]; 8];
-        let stack = Stack::new(1 << 40, 1 << 21, layers).unwrap();
+        let stack = Stack::new(1 << 40, 1 << 21, layers, held()).unwrap();
         assert_eq!(stack.layer_of(1 << 40), Some(0));
         assert_eq!(stack.layer_of((1 << 40) + 3 * (1 << 21) + 4096), Some(3));
         assert_eq!(stack.layer_of((1 << 40) + 8 * (1 << 21)), None);
@@ -619,7 +653,7 @@ mod tests {
 
     #[test]
     fn a_stack_of_fewer_layers_than_slots_is_refused() {
-        assert!(Stack::new(1 << 40, 1 << 21, vec![vec![]; SLOTS - 1]).is_err());
+        assert!(Stack::new(1 << 40, 1 << 21, vec![vec![]; SLOTS - 1], held()).is_err());
     }
 
     #[test]
@@ -631,6 +665,6 @@ mod tests {
         };
         let mut layers = vec![vec![]; 8];
         layers[2].push(copy);
-        assert!(Stack::new(1 << 40, 1 << 21, layers).is_err());
+        assert!(Stack::new(1 << 40, 1 << 21, layers, held()).is_err());
     }
 }

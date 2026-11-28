@@ -9,7 +9,7 @@ use ops::breaks::BREAK;
 use ops::collective::Meet;
 use ops::moe::{ExchangeTransport, ExpertLoad};
 use ops::{Context, Generation, Group};
-use platform::{DeviceAllocation, DeviceRange, Event, Stream};
+use platform::{DeviceAllocation, Event, Lease, Stream};
 use proto::report::KernelLaunch;
 use tensor::backend::Recording;
 use tensor::{Device, Tensor};
@@ -29,19 +29,20 @@ type Templates = (Box<dyn Recording>, Vec<Arc<ops::Image>>, ImagePairs);
 /// The rehearsal region of a runner's standing update room (`docs/configuration.md`): device
 /// memory as large as the runner's region, which a rehearsal of a bucket on the capture thread
 /// ([`Graphs::rehearse`]) computes in, its input tensors at its start and its allocations after
-/// them. A rehearsal takes the lease for its whole use and returns it only once the device passed
-/// what it issued there, so no two rehearsals compute in it at once.
+/// them. A rehearsal takes the region's turn for its whole use and returns it only once the device
+/// passed what it issued there, so no two rehearsals compute in it at once.
 pub(crate) struct RehearsalRegion {
-    pub(super) memory: DeviceAllocation,
-    pub(super) lease: std::sync::Mutex<()>,
+    pub(super) memory: Arc<DeviceAllocation>,
+    /// Held by the rehearsal computing in the region, so no two do at once.
+    pub(super) turn: std::sync::Mutex<()>,
 }
 
 impl RehearsalRegion {
     /// A region of `bytes` bytes of `device`'s memory.
     pub(super) fn new(device: platform::DeviceId, bytes: usize) -> Result<Self> {
         Ok(Self {
-            memory: DeviceAllocation::linear(device, bytes)?,
-            lease: std::sync::Mutex::new(()),
+            memory: Arc::new(DeviceAllocation::linear(device, bytes)?),
+            turn: std::sync::Mutex::new(()),
         })
     }
 }
@@ -55,8 +56,9 @@ pub(super) struct Cuda {
     /// The context that launches: a serving runner's eager forwards compute under it, and graphs beside them capture under it. A rehearsal's graphs derive each rehearsal's
     /// context from it.
     pub(super) launching: Context,
-    /// The runner's region: its input tensors, then its allocator's.
-    pub(super) region: DeviceRange,
+    /// The lease of the runner's region: its input tensors, then its allocator's. Every input
+    /// tensor, every tensor a forward allocates and every graph captured over them holds it.
+    pub(super) region: Lease,
     /// Recorded on the stream behind each replay and eager forward: what a reader of the
     /// outputs waits on.
     pub(super) done: Event,
@@ -216,10 +218,6 @@ pub struct Graph {
     /// region ([`Graphs::capture`]): what a later generation's forward of the bucket, a meta
     /// forward over the same region, is compared with ([`needs_generation_capture`]).
     pub(super) prints: Vec<u64>,
-    /// The owners of the tables the captured launches read that a model's load equated with
-    /// another's (`ops::fingerprint`): the graph keeps them, so the memory its kernel nodes
-    /// address outlives the model that loaded it for as long as the graph can replay.
-    pub(super) _retained: Vec<ops::fingerprint::Owner>,
     /// The input copies a replay issues before the launch.
     pub(super) copies: Copies,
     /// The forward's outputs, at the addresses the capture allocated.
@@ -245,7 +243,6 @@ pub struct Graph {
 pub(crate) struct RetargetPlan {
     table: Table,
     prints: Vec<u64>,
-    retained: Vec<ops::fingerprint::Owner>,
     copies: Copies,
     outputs: Vec<Tensor>,
     next: Arc<Generation>,
@@ -277,7 +274,6 @@ impl RetargetPlan {
         let graph = Graph {
             table: self.table,
             prints: self.prints,
-            _retained: self.retained,
             copies: self.copies,
             outputs: self.outputs,
             kernels: self.next,
@@ -356,7 +352,6 @@ impl Graph {
         Ok(RetargetPlan {
             table,
             prints: self.prints.clone(),
-            retained: self._retained.clone(),
             copies: self.copies.clone(),
             outputs: self.outputs.clone(),
             next: Arc::clone(next),
@@ -984,7 +979,7 @@ impl Graphs {
             }
         }
         let rehearsal = match &self.device {
-            Some(cuda) if captures => cuda.region.bytes() as u64,
+            Some(cuda) if captures => cuda.region.bytes(),
             _ => 0,
         };
         Ok(graphs + rehearsal)
@@ -1326,28 +1321,28 @@ impl State {
     }
 }
 
-/// Splits `region`, a runner's region, into the address of its input tensors, at its first
-/// aligned address, and the region of the allocator, which follows them.
+/// Splits `region`, a runner's region, into the lease of its input tensors' block, from its
+/// first aligned address, and the lease of the allocator's region, which follows it.
 ///
 /// # Errors
 ///
 /// When the region cannot hold `inputs` bytes of input tensors.
-pub(super) fn split_region(region: DeviceRange, inputs: u64) -> Result<(u64, DeviceRange)> {
-    let start = region.ptr().address();
+pub(super) fn split_region(region: &Lease, inputs: u64) -> Result<(Lease, Lease)> {
+    let start = region.address();
     let base = start.next_multiple_of(ALIGNMENT);
-    let taken = (base - start) + inputs.next_multiple_of(ALIGNMENT);
-    let rest = (region.bytes() as u64).checked_sub(taken).ok_or_else(|| {
+    let block = inputs.next_multiple_of(ALIGNMENT);
+    let taken = (base - start) + block;
+    let rest = region.bytes().checked_sub(taken).ok_or_else(|| {
         Error::Invalid(format!(
             "a region of {} bytes cannot hold {inputs} bytes of input tensors",
             region.bytes()
         ))
     })?;
 
-    let allocator = DeviceRange::new(
-        platform::DevicePtr::from_address(start + taken),
-        rest as usize,
-    );
-    Ok((base, allocator))
+    Ok((
+        region.narrow(base, block)?,
+        region.narrow(start + taken, rest)?,
+    ))
 }
 
 /// Runs `run`, a step's launches on `stream`, between the step's range markers when the worker

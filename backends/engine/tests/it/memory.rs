@@ -226,7 +226,7 @@ fn device_bytes(tensor: &Tensor, device: DeviceId) -> Vec<u8> {
     unsafe {
         platform::memcpy_async(
             bytes.as_mut_ptr() as u64,
-            operand.ptr.address(),
+            operand.ptr().address(),
             length,
             &stream,
         )
@@ -383,7 +383,7 @@ fn an_offloaded_stack_lies_in_host_storage_once_for_every_store_of_it() {
     assert_eq!(first.published(), 0);
     let addresses: Vec<u64> = tensors
         .iter()
-        .map(|tensor| ops::operand(tensor).unwrap().ptr.address())
+        .map(|tensor| ops::operand(tensor).unwrap().ptr().address())
         .collect();
     let extent = addresses[1] - addresses[0];
     assert!(extent >= (LAYER_ROWS * COLUMNS * 4) as u64, "{extent}");
@@ -698,5 +698,5 @@ fn a_tables_write_resets_the_flags_of_the_placed_pages_alone() {
 
 /// The device address of `tensor`'s first element.
 fn engine_address(tensor: &Tensor) -> u64 {
-    ops::operand(tensor).unwrap().ptr.address()
+    ops::operand(tensor).unwrap().ptr().address()
 }

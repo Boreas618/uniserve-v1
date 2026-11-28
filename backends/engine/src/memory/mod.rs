@@ -26,9 +26,9 @@
 //!
 //! **Retained weights** are read-only and shared: one allocation per weight key and GPU,
 //! mapped by every rank and epoch that loads the weight, with small weights packed into shared
-//! allocations. A weight tensor is `ops::retained` over the mapping's address, so the
-//! modules and graphs of a rank hold addresses that an update in place keeps while it changes
-//! the bytes behind them.
+//! allocations. A weight tensor is `ops::retained` over the lease of the mapping, so the
+//! modules and graphs of a rank hold the mapping, at addresses an update in place keeps while it
+//! changes the bytes behind them, until the last of them is gone.
 //!
 //! **Exclusive storages** are the rank's scope's own: the cache planes, the memory of a buffer
 //! pool region, which every epoch that names the region maps writable while the buffer pool
@@ -60,36 +60,6 @@ pub mod reload;
 pub(crate) mod room;
 pub mod tables;
 pub mod weights;
-
-use platform::DeviceId;
-use tensor::{DType, Shape, Tensor};
-
-use crate::error::Result;
-
-/// The tensor of `shape` elements of `dtype` at `address` of memory execution owns and lends to
-/// a forward: on `device`, or a meta tensor, which has a shape and an element type and no data,
-/// for an owner that holds no device.
-///
-/// # Safety
-///
-/// On a device, `address` is the first of the tensor's elements in memory the caller keeps
-/// mapped, and unwritten by anything but the kernels launched on the tensor, until every tensor
-/// over it is dropped and the stream work issued on them has completed. A meta tensor's address
-/// is never read.
-pub(crate) unsafe fn lend(
-    address: u64,
-    shape: impl Into<Shape>,
-    dtype: DType,
-    device: Option<DeviceId>,
-) -> Result<Tensor> {
-    let device = match device {
-        Some(device) => ops::cuda(device.0 as usize),
-        None => ops::meta(),
-    };
-
-    // SAFETY: forwarded from the caller.
-    Ok(unsafe { ops::external(address, shape, dtype, &device) }?)
-}
 
 /// What the tests of this module's files share.
 #[cfg(test)]

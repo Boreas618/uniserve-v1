@@ -80,8 +80,8 @@ impl Blocks {
     /// The view layer `layer` addresses its pages in.
     fn view(&self, layer: usize) -> Result<View> {
         match self.arena.as_slice() {
-            [view] => Ok(*view),
-            views => views.get(layer).copied().ok_or_else(|| {
+            [view] => Ok(view.clone()),
+            views => views.get(layer).cloned().ok_or_else(|| {
                 Error::Invalid(format!(
                     "the appended context {} is lent views of {} layers, not of layer {layer}",
                     self.layout.name,

@@ -13,7 +13,7 @@ use compile::{Build, Key};
 use platform::nccl::{Communicator, MulticastWindow};
 use platform::{
     Capture, CaptureMode, CaptureStatus, DeviceRange, Event, EventFlags, Function, Graph,
-    GraphExec, GraphNodeKind, Retarget, Stream,
+    GraphExec, GraphNodeKind, Lease, Point, Retarget, Stream,
 };
 use tensor::Tensor;
 use tensor::backend::Recording;
@@ -932,7 +932,9 @@ impl Branch {
         // A launch finished twice leaves the count at zero rather than below it.
         let _ = self
             .outstanding
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| held.checked_sub(1));
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                held.checked_sub(1)
+            });
         Ok(())
     }
 
@@ -1028,9 +1030,6 @@ pub(crate) struct State {
     /// The fingerprint of each active nested call being recorded, matching `reached`: what its
     /// operands and launches put on the device so far ([`crate::fingerprint`]).
     pub(crate) folding: Vec<u64>,
-    /// The owners of the equal ranges the recorded launches addressed ([`crate::fingerprint`]),
-    /// each once: what a graph of the recorded forward keeps alive.
-    pub(crate) referenced: Vec<crate::fingerprint::Owner>,
     /// The paths of the profiler ranges the forward is inside, outermost first. A range adds its
     /// path only while a launch table is being recorded, the table being its one reader.
     pub(crate) paths: Vec<String>,
@@ -1125,19 +1124,13 @@ pub struct ContextGuard<'a> {
 }
 
 impl Context {
-    /// A context that launches: `stream` and `kernels` on GPU `ordinal`, allocating in `region`.
-    ///
-    /// The region is device memory the caller keeps mapped for as long as any tensor of this
-    /// context, or any graph captured under it, is in use.
-    pub fn new(
-        ordinal: usize,
-        stream: Stream,
-        kernels: Arc<Generation>,
-        region: DeviceRange,
-    ) -> Self {
+    /// A context that launches: `stream` and `kernels` on GPU `ordinal`, allocating in the device
+    /// memory `region` lends. Every tensor the context allocates holds the lease, and so does
+    /// every graph captured under it.
+    pub fn new(ordinal: usize, stream: Stream, kernels: Arc<Generation>, region: Lease) -> Self {
         Self {
             device: Some((ordinal, stream)),
-            allocator: Arc::new(allocator(region)),
+            allocator: Arc::new(Allocator::leased(region)),
             state: Arc::new(Mutex::new(State::new(Some(kernels)))),
             rehearsal: false,
             recording: Arc::default(),
@@ -1181,7 +1174,7 @@ impl Context {
                     Some(group) => Some(Arc::new(group.beside()?)),
                     None => None,
                 };
-                beside.push((group, *split, *multicast));
+                beside.push((group, *split, multicast.clone()));
             }
 
             // The first axis is the one a forward's collectives go along outside any other.
@@ -1212,13 +1205,12 @@ impl Context {
     /// break taker, profiler or input buffer, and setting one on either context leaves
     /// the other's as it is.
     ///
-    /// The caller keeps `region` mapped for as long as any tensor of the context, or any graph
-    /// captured under it, is in use.
+    /// The context's tensors, and the graphs captured under it, hold `region`'s lease.
     ///
     /// # Errors
     ///
     /// [`Error::Unsupported`] for a meta context or a rehearsal.
-    pub fn over(&self, region: DeviceRange) -> Result<Self> {
+    pub fn over(&self, region: Lease) -> Result<Self> {
         let device = match &self.device {
             Some(device) if !self.rehearsal => device.clone(),
             _ => {
@@ -1234,7 +1226,7 @@ impl Context {
             let mut state = State::new(held.kernels.clone());
             state.group = held.group.clone();
             state.split = held.split;
-            state.multicast = held.multicast;
+            state.multicast = held.multicast.clone();
             state.axes = held.axes.clone();
             state.exchange = held.exchange;
             state.meet = held.meet.clone();
@@ -1244,7 +1236,7 @@ impl Context {
 
         Ok(Self {
             device: Some(device),
-            allocator: Arc::new(allocator(region)),
+            allocator: Arc::new(Allocator::leased(region)),
             state: Arc::new(Mutex::new(state)),
             rehearsal: false,
             recording: Arc::default(),
@@ -1260,12 +1252,12 @@ impl Context {
     /// happens there, on a stream no serving forward uses, without any rank's device waiting for
     /// another.
     ///
-    /// The caller keeps `region` mapped for as long as a tensor of the rehearsal is in use.
+    /// The rehearsal's tensors hold `region`'s lease.
     ///
     /// # Errors
     ///
     /// [`Error::Unsupported`] for a meta context.
-    pub fn rehearsal(&self, stream: Stream, region: DeviceRange) -> Result<Self> {
+    pub fn rehearsal(&self, stream: Stream, region: Lease) -> Result<Self> {
         let Some((ordinal, _)) = &self.device else {
             return Err(Error::Unsupported {
                 operation: "a rehearsal",
@@ -1279,16 +1271,19 @@ impl Context {
             state.axes = held
                 .axes
                 .iter()
-                .map(|(_, split, multicast)| (None, *split, *multicast))
+                .map(|(_, split, multicast)| (None, *split, multicast.clone()))
                 .collect();
             state.split = state.axes.first().and_then(|(_, split, _)| *split);
-            state.multicast = state.axes.first().and_then(|(_, _, multicast)| *multicast);
+            state.multicast = state
+                .axes
+                .first()
+                .and_then(|(_, _, multicast)| multicast.clone());
             state
         };
 
         Ok(Self {
             device: Some((*ordinal, stream)),
-            allocator: Arc::new(allocator(region)),
+            allocator: Arc::new(Allocator::leased(region)),
             state: Arc::new(Mutex::new(state)),
             rehearsal: true,
             recording: Arc::default(),
@@ -1305,7 +1300,7 @@ impl Context {
         // ([`Context::set_kernels`]): a profile run of a generation sets that generation's.
         Self {
             device: None,
-            allocator: Arc::new(region.map_or_else(Allocator::counting, allocator)),
+            allocator: Arc::new(region.map_or_else(Allocator::counting, addresses)),
             state: Arc::new(Mutex::new(State::new(Some(Arc::new(Generation::new(0)))))),
             rehearsal: false,
             recording: Arc::default(),
@@ -1428,7 +1423,6 @@ impl Context {
         state.written_layouts.clear();
         state.reached.clear();
         state.folding.clear();
-        state.referenced.clear();
         self.recording.store(true, Ordering::Release);
     }
 
@@ -1445,13 +1439,6 @@ impl Context {
     /// this meta context.
     pub fn take_written_layouts(&self) -> std::collections::HashSet<(tensor::DType, usize)> {
         std::mem::take(&mut self.state().written_layouts)
-    }
-
-    /// The owners of the equal ranges ([`crate::fingerprint::equate`]) the launches of the last
-    /// recording addressed, each once: what a graph captured over that recording keeps alive, so
-    /// the memory it reads outlives the model that computed it.
-    pub fn take_referenced(&self) -> Vec<crate::fingerprint::Owner> {
-        std::mem::take(&mut self.state().referenced)
     }
 
     /// The input copies of the forward since the last reset, as
@@ -1586,7 +1573,7 @@ impl Context {
                     group: None,
                     rank,
                     ranks,
-                    multicast: *multicast,
+                    multicast: multicast.clone(),
                 }
             })
             .collect()
@@ -1677,12 +1664,11 @@ impl Context {
         };
         let mut held = self.branch.lock().unwrap_or_else(PoisonError::into_inner);
         if held.is_none() {
-            let device = platform::DeviceId(i32::try_from(*ordinal).map_err(|_| {
-                Error::Unsupported {
+            let device =
+                platform::DeviceId(i32::try_from(*ordinal).map_err(|_| Error::Unsupported {
                     operation: "a branch stream",
                     reason: format!("GPU {ordinal} has no driver ordinal"),
-                }
-            })?);
+                })?);
             *held = Some(Arc::new(Branch::new(device)?));
         }
         Ok(held.clone())
@@ -1752,7 +1738,6 @@ impl State {
             launches: None,
             written_layouts: std::collections::HashSet::new(),
             folding: Vec::new(),
-            referenced: Vec::new(),
             paths: Vec::new(),
             sites: Vec::new(),
             input_memory: None,
@@ -1868,19 +1853,9 @@ impl Folder<'_> {
     }
 
     /// Folds the device address `address` as it folds across equal ranges
-    /// ([`crate::fingerprint::canonical`]), and keeps the owner of the range it lies in.
+    /// ([`crate::fingerprint::canonical`]).
     pub(crate) fn address(&mut self, address: u64) {
-        let (canonical, owner) = crate::fingerprint::canonical(address);
-        self.word(canonical);
-        if let Some(owner) = owner
-            && !self
-                .state
-                .referenced
-                .iter()
-                .any(|held| Arc::ptr_eq(held, &owner))
-        {
-            self.state.referenced.push(owner);
-        }
+        self.word(crate::fingerprint::canonical(address));
     }
 }
 
@@ -1933,13 +1908,12 @@ pub(crate) fn current(operation: &'static str) -> Result<Arc<Context>> {
     installed().ok_or(Error::NoContext { operation })
 }
 
-/// The allocator of `region`.
+/// The allocator of a meta forward over the addresses of `region`, which no memory backs.
 ///
 /// The region's first address is aligned up to [`ALIGNMENT`] and the same bytes are taken off its
-/// size: the allocator hands out offsets at that granularity, so a region that starts at the
-/// pool's own granularity would put every tensor of a forward at the same skew, and kernels
-/// compiled for aligned tensor pointers fault on it.
-fn allocator(region: DeviceRange) -> Allocator {
+/// size, as [`Allocator::leased`] aligns a device region, so a meta forward over a runner's region
+/// gives its tensors the addresses a launching forward over it does.
+fn addresses(region: DeviceRange) -> Allocator {
     let address = region.ptr().address();
     let base = address.next_multiple_of(ALIGNMENT);
     let capacity = (region.bytes() as u64).saturating_sub(base - address);
@@ -2401,13 +2375,75 @@ thread_local! {
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
 }
 
-/// One capture in progress: the segment being captured and the segments already ended.
+/// One capture in progress: the segment being captured, the segments already ended, and the
+/// leases of the memory the captured work addresses.
 struct Session {
     stream: Stream,
     /// The driver's capture of the current segment; `None` once a failure ended it.
     capture: Option<Capture>,
     /// The segments a graph break ended, each with the break's host work.
     ended: Vec<(Graph, HostWork)>,
+    /// The leases held ([`hold`]), one per owner, which the recording keeps.
+    leases: Leases,
+}
+
+/// The leases a capture holds, one per owner: the owner keeps every range it lent alive, so a
+/// second lease of the same owner adds nothing.
+#[derive(Default)]
+struct Leases {
+    held: Vec<Lease>,
+    owners: std::collections::HashSet<usize>,
+}
+
+impl Leases {
+    fn hold(&mut self, lease: &Lease) {
+        if self.owners.insert(lease.id()) {
+            self.held.push(lease.clone());
+        }
+    }
+}
+
+/// Holds `lease` for the capture in progress on this thread, if any: the recording the capture
+/// makes keeps it until its last replay ended ([`CudaRecording`]). Outside a capture it does
+/// nothing. Every device operand a forward makes passes its lease here
+/// (`CudaStorage::operand`), and every launch its operands' ([`hold_operand`]).
+pub(crate) fn hold(lease: &Lease) {
+    SESSION.with(|session| {
+        if let Ok(mut session) = session.try_borrow_mut()
+            && let Some(session) = session.as_mut()
+        {
+            session.leases.hold(lease);
+        }
+    });
+}
+
+/// Whether a capture is in progress on this thread.
+pub(crate) fn capturing() -> bool {
+    SESSION.with(|session| session.try_borrow().is_ok_and(|session| session.is_some()))
+}
+
+/// Holds the lease of `operand`, an argument of a launch, for the capture in progress on this
+/// thread: what keeps a launch from capturing an address no lease covers.
+///
+/// # Errors
+///
+/// [`Error::Unleased`] for an operand of no lease at an address other than zero while a capture
+/// is in progress: an operand over memory no owner lent, whose address the graph would keep
+/// beyond any guarantee that it stays mapped.
+pub(crate) fn hold_operand(operand: &crate::Operand) -> Result<()> {
+    if !capturing() {
+        return Ok(());
+    }
+    match operand.lease() {
+        Some(lease) => {
+            hold(lease);
+            Ok(())
+        }
+        None if operand.ptr().address() == 0 => Ok(()),
+        None => Err(Error::Unleased {
+            address: operand.ptr().address(),
+        }),
+    }
 }
 
 impl Session {
@@ -2454,11 +2490,27 @@ struct Segment {
 }
 
 /// A forward captured on the CUDA device: one graph per stretch between graph breaks, each with
-/// the host work of the break that ends it.
+/// the host work of the break that ends it, and the leases of every range of device memory its
+/// nodes address.
+///
+/// ## Leases
+///
+/// The capture held the lease of every operand its forward made or launched, and of the
+/// context's allocator region (`hold`): the recording keeps them, and so does every copy of its
+/// templates ([`clone_templates`], [`retarget`]), for as long as it can be replayed. Its drop
+/// returns them only after its last replay completed on the device: it records an event on each
+/// stream it was launched on, and the reclaimer waits for those events before it drops the
+/// leases (`platform::reclaim`). A recording never launched returns them at once. An owner whose
+/// release is the drop of its last share therefore releases nothing a replay may still read.
 pub(crate) struct CudaRecording {
     segments: Vec<Segment>,
     /// The kernel nodes of the templates, over every segment: what one replay launches.
     kernel_nodes: u64,
+    /// The leases of the memory the nodes address, one per owner.
+    leases: Vec<Lease>,
+    /// The streams the recording was launched on, each once: what its drop orders the return of
+    /// its leases after.
+    launched: Mutex<Vec<Stream>>,
 }
 
 impl std::fmt::Debug for CudaRecording {
@@ -2467,8 +2519,62 @@ impl std::fmt::Debug for CudaRecording {
             .debug_struct("CudaRecording")
             .field("segments", &self.segments.len())
             .field("kernel_nodes", &self.kernel_nodes)
+            .field("leases", &self.leases.len())
             .finish_non_exhaustive()
     }
+}
+
+impl Drop for CudaRecording {
+    fn drop(&mut self) {
+        // The executables and templates are queued for destruction first; the driver releases an
+        // executable still in flight once it completes.
+        drop(std::mem::take(&mut self.segments));
+
+        let leases = std::mem::take(&mut self.leases);
+        let launched = std::mem::take(
+            &mut *self
+                .launched
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        if leases.is_empty() || launched.is_empty() || platform::reclaim::discarding() {
+            return;
+        }
+
+        // One point per stream marks the recording's last replay there: everything queued on
+        // the stream so far, which every replay of the recording was. A stream on which no point
+        // can be recorded (a context that faulted) is waited for whole instead.
+        let mut marks = Vec::with_capacity(launched.len());
+        for stream in launched {
+            match Point::record(&stream) {
+                Ok(point) => marks.push(Mark::Point(point)),
+                Err(_) => marks.push(Mark::Stream(stream)),
+            }
+        }
+        platform::reclaim::defer(move || {
+            let mut waited = Ok(());
+            for mark in marks {
+                let result = match mark {
+                    Mark::Point(point) => point.wait().map(drop),
+                    Mark::Stream(stream) => stream.synchronize(),
+                };
+                if waited.is_ok() {
+                    waited = result;
+                }
+            }
+            // The leases go whatever the wait reported: a device whose work failed runs none of
+            // it any longer.
+            drop(leases);
+            waited
+        });
+    }
+}
+
+/// What a dropped recording's leases are returned after: a point recorded behind its last
+/// replay on a stream, or the stream itself when no point could be recorded there.
+enum Mark {
+    Point(Point),
+    Stream(Stream),
 }
 
 // SAFETY: the driver's graphs and executables may be used from any thread; host work is `Send`
@@ -2500,10 +2606,17 @@ impl CudaRecording {
                 return false;
             }
 
+            // The context's allocator region is every block a forward's tensors take, and the
+            // destination of the input copies a replay issues before the graph.
+            let mut leases = Leases::default();
+            if let Some(region) = context.allocator.region() {
+                leases.hold(region);
+            }
             *session = Some(Session {
                 stream: stream.clone(),
                 capture: Some(capture),
                 ended: Vec::new(),
+                leases,
             });
             true
         });
@@ -2575,6 +2688,8 @@ impl CudaRecording {
         Ok(Self {
             segments,
             kernel_nodes,
+            leases: session.leases.held,
+            launched: Mutex::default(),
         })
     }
 
@@ -2599,6 +2714,8 @@ impl CudaRecording {
             Self {
                 segments,
                 kernel_nodes: self.kernel_nodes,
+                leases: self.leases.clone(),
+                launched: Mutex::default(),
             },
             replaced,
         ))
@@ -2611,6 +2728,12 @@ impl CudaRecording {
     ///
     /// A recording not instantiated, a launch the driver refuses, or host work that fails.
     pub(crate) fn launch(&self, stream: &Stream) -> Result<()> {
+        {
+            let mut launched = self.launched.lock().unwrap_or_else(PoisonError::into_inner);
+            if !launched.iter().any(|held| held.raw() == stream.raw()) {
+                launched.push(stream.clone());
+            }
+        }
         for segment in &self.segments {
             let exec = segment.exec.as_ref().ok_or(Error::Break(
                 "the recording is replayed before it is instantiated".into(),
@@ -2721,6 +2844,8 @@ pub fn clone_templates(recording: &dyn Recording) -> Result<Box<dyn Recording>> 
     Ok(Box::new(CudaRecording {
         segments,
         kernel_nodes: recording.kernel_nodes,
+        leases: recording.leases.clone(),
+        launched: Mutex::default(),
     }))
 }
 

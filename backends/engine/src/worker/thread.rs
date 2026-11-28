@@ -286,7 +286,6 @@ impl Thread {
             groups,
             capturer,
             sticky,
-            readiness,
             ..
         } = self;
 
@@ -301,9 +300,6 @@ impl Thread {
         // captured; the runners hold the graphs that serve.
         drop(capturer);
         drop(runners);
-        // No graph of the worker serves any longer: every wait for the end of an update here
-        // ends ([`Readiness::ended`]).
-        readiness.forget(u64::MAX);
 
         if let Some(error) = sticky {
             tracing::warn!(
@@ -1285,7 +1281,7 @@ impl Thread {
             return Ok((sent, Some(profiled.instances)));
         }
 
-        let region = reshape.map(|reshape| reshape.regions.get(index).copied().unwrap_or_default());
+        let region = reshape.map(|reshape| reshape.regions.get(index).cloned().unwrap_or_default());
         let shaped = match (reshape, region) {
             (Some(reshape), Some(region)) => runner.reshape(
                 number,

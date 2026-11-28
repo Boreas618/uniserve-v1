@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result, bail};
-use platform::{DevicePtr, DeviceRange, Stream};
+use platform::Stream;
 use proto::config::WorkerGroupConfig;
 use storage::QueuePair;
 use storage::runtime::{Group, GroupId, Open, Opened, Segments};
@@ -289,21 +289,17 @@ fn open_rank(rank: &mut LoadedRank, region: Option<(u32, &Segments)>) -> Result<
         let held = u64::from(slots)
             .saturating_mul(rank.peaks.buffers)
             .saturating_add(rank.peaks.state);
-        let held = usize::try_from(held)
-            .ok()
+        let held = Some(held)
             .filter(|held| *held <= region.bytes())
             .context("the media region holds fewer bytes than its slots' buffers")?;
-        let start = region.ptr().address();
+        let start = region.address();
         let buffers = ops::Context::new(
             device.0 as usize,
             stream.clone(),
             Arc::clone(kernels),
-            DeviceRange::new(DevicePtr::from_address(start), held),
+            region.narrow(start, held)?,
         );
-        let calls = DeviceRange::new(
-            DevicePtr::from_address(start + held as u64),
-            region.bytes() - held,
-        );
+        let calls = region.narrow(start + held, region.bytes() - held)?;
         let graphs = Graphs::new(
             stream.clone(),
             Arc::clone(kernels),
@@ -1113,14 +1109,10 @@ fn open_shadow_rank(rank: &mut LoadedRank, probe: (u32, u32)) -> Result<ShadowRa
         (text.peaks.graph as usize + SHADOW_HEADROOM).next_multiple_of(2 * 1024 * 1024);
     let region = crate::memory::allocation::Storage::linear(device, region_bytes)
         .context("allocating the shadow rank's region")?;
-    let range = platform::DeviceRange::new(
-        platform::DevicePtr::from_address(region.address()),
-        region.bytes(),
-    );
     let graphs = Graphs::new(
         stream.clone(),
         Arc::clone(kernels),
-        range,
+        region.lease(),
         inputs,
         text.peaks.inputs.max(1024 * 1024),
         2,

@@ -313,7 +313,7 @@ impl Slots {
             None => {
                 // SAFETY: a tensor over the meta device has no memory: its address is never
                 // read or written.
-                tables.bans = unsafe { ops::external(0, shape, DType::U32, &ops::meta()) }?;
+                tables.bans = ops::meta_at(0, shape, DType::U32)?;
                 None
             }
         };
@@ -399,10 +399,9 @@ impl Slots {
             None => {
                 // SAFETY: a tensor over the meta device has no memory: its address is never
                 // read or written.
-                tables.future =
-                    unsafe { ops::external(0, shape.clone(), DType::U32, &ops::meta()) }?;
+                tables.future = ops::meta_at(0, shape.clone(), DType::U32)?;
                 // SAFETY: as above.
-                tables.parents = unsafe { ops::external(0, shape, DType::I32, &ops::meta()) }?;
+                tables.parents = ops::meta_at(0, shape, DType::I32)?;
                 None
             }
         };
@@ -598,7 +597,7 @@ impl Slots {
                 },
                 // SAFETY: a tensor over the meta device has no memory: its address is never
                 // read or written.
-                None => Ok(unsafe { ops::external(0, shape, dtype, &ops::meta()) }?),
+                None => Ok(ops::meta_at(0, shape, dtype)?),
             }
         };
 

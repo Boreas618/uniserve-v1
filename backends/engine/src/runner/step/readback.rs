@@ -133,7 +133,7 @@ impl Readback {
                         "output {index} of the step holds more bytes than the address space"
                     ))
                 })?;
-            let source = ops::operand(output)?.ptr.address();
+            let source = ops::operand(output)?.ptr().address();
 
             layout.push((output.dtype(), output.dims().to_vec(), bytes, size));
             sources.push(source);

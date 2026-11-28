@@ -248,9 +248,7 @@ fn a_capture_stamps_the_attached_kernels_and_functions_at_every_replay() {
     meta.record_launches();
     {
         let _guard = meta.enter();
-        let weight = |address, dims: &[usize]| {
-            ops::retained(address, dims, DType::F32, &ops::meta()).unwrap()
-        };
+        let weight = |address, dims: &[usize]| ops::meta_at(address, dims, DType::F32).unwrap();
         forward(
             &weight(1 << 40, &[ROWS, HIDDEN]),
             &weight(2 << 40, &[HIDDEN]),
@@ -270,18 +268,13 @@ fn a_capture_stamps_the_attached_kernels_and_functions_at_every_replay() {
 
     // The capture, on a stream of its own beside the one the graph replays on.
     let beside = Stream::new(device).unwrap();
-    let region = DeviceAllocation::linear(device, 1 << 20).unwrap();
-    let x = DeviceAllocation::linear(device, 4 * ROWS * HIDDEN).unwrap();
-    let gain = DeviceAllocation::linear(device, 4 * HIDDEN).unwrap();
-    let on_device = |allocation: &DeviceAllocation, dims: &[usize]| {
-        ops::retained(allocation.address(), dims, DType::F32, &ops::cuda(0)).unwrap()
+    let region = Arc::new(DeviceAllocation::linear(device, 1 << 20).unwrap());
+    let x = Arc::new(DeviceAllocation::linear(device, 4 * ROWS * HIDDEN).unwrap());
+    let gain = Arc::new(DeviceAllocation::linear(device, 4 * HIDDEN).unwrap());
+    let on_device = |allocation: &Arc<DeviceAllocation>, dims: &[usize]| {
+        ops::retained(&allocation.lease(), dims, DType::F32, &ops::cuda(0)).unwrap()
     };
-    let context = ops::Context::new(
-        0,
-        beside.clone(),
-        generation,
-        platform::DeviceRange::new(DevicePtr::from_address(region.address()), region.len()),
-    );
+    let context = ops::Context::new(0, beside.clone(), generation, region.lease());
     context.record_launches();
     let capture = platform::Capture::begin(&beside, platform::CaptureMode::Relaxed).unwrap();
     assert!(profiler(&beside, &stream, 2).is_none());

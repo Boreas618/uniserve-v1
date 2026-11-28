@@ -145,9 +145,8 @@ impl Drop for LoggingRunner {
 
 impl LoggingRunner {
     fn new(name: &'static str, function: &str, kernels: Arc<Generation>, log: &Log) -> Self {
-        let weight = |address: u64, dims: &[usize]| {
-            ops::retained(address, dims, DType::BF16, &ops::meta()).unwrap()
-        };
+        let weight =
+            |address: u64, dims: &[usize]| ops::meta_at(address, dims, DType::BF16).unwrap();
 
         let runner = Self {
             name,
@@ -2185,7 +2184,7 @@ impl HeldArena {
         )
         .unwrap();
         let arena = cache.view().typed(DType::U8).unwrap();
-        let base = ops::operand(&arena).unwrap().ptr.address();
+        let base = ops::operand(&arena).unwrap().ptr().address();
 
         Self {
             stream,

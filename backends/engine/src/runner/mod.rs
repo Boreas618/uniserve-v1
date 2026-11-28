@@ -328,7 +328,7 @@ pub trait Runner: Forward {
         number: u64,
         options: (&GraphOptions, Option<&model::Model>),
         kernels: std::sync::Arc<ops::Generation>,
-        region: (Option<platform::DeviceRange>, u64),
+        region: (Option<platform::Lease>, u64),
     ) -> Result<bool> {
         let _ = (number, options, kernels, region);
         Ok(false)
@@ -665,7 +665,7 @@ pub(crate) fn refused(message: String) -> CallOutput {
 /// The address of `tensor`'s first element: a device address, or for a meta tensor the address
 /// it was made at, which nothing reads.
 pub(crate) fn address(tensor: &Tensor) -> Result<u64> {
-    Ok(ops::operand(tensor)?.ptr.address())
+    Ok(ops::operand(tensor)?.ptr().address())
 }
 
 /// Issues `copies` on `stream`, behind the work issued on it before; with no stream, for a

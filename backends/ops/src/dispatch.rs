@@ -7,7 +7,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use compile::Key;
 pub use compile::{Constant, File, Source, Value};
-use platform::{CaptureStatus, DevicePtr, Stream};
+use platform::{CaptureStatus, Stream};
 
 use crate::base::{BREAK, HostWork, Profiler};
 use crate::context::{self, Context};
@@ -185,8 +185,9 @@ pub enum Arg<'a> {
     Read(&'a Operand),
     /// A tensor the kernel writes: its address.
     Write(&'a Operand),
-    /// A device address that is no tensor of the call, such as the scratch a kernel is lent.
-    Pointer(DevicePtr),
+    /// A device address that is no tensor of the call, such as the scratch a kernel is lent:
+    /// the address a view starts at, whatever element type the kernel reads there.
+    Pointer(&'a Operand),
     I32(i32),
     U32(u32),
     I64(i64),
@@ -526,8 +527,7 @@ pub fn start(module: &Module, grid: LaunchGrid, arguments: &mut [Arg<'_>]) -> Re
     };
 
     let cut = context.state().order.is_some();
-    let inline =
-        context.is_rehearsal() || cut || !crate::offload::reads(arguments).is_empty();
+    let inline = context.is_rehearsal() || cut || !crate::offload::reads(arguments).is_empty();
     let branch = match inline {
         true => None,
         false => context.branch()?,
@@ -541,6 +541,13 @@ pub fn start(module: &Module, grid: LaunchGrid, arguments: &mut [Arg<'_>]) -> Re
         name: String::new(),
         key: module.key.to_string(),
     })?;
+
+    // A capture keeps the lease of every view the launch takes, and refuses one of no lease.
+    for argument in arguments.iter() {
+        if let Arg::Read(operand) | Arg::Write(operand) | Arg::Pointer(operand) = argument {
+            context::hold_operand(operand)?;
+        }
+    }
     let end = branch.start(stream, |side| launch_image(image, grid, arguments, side))?;
     // The value names the end event one past its index, so it never reads as `INLINE`.
     Ok(end + 1)
@@ -639,7 +646,7 @@ fn launch_image(
                 let name = metadata.parameter_name(position);
                 match argument {
                     Arg::Read(operand) | Arg::Write(operand) => packed.view(name, operand),
-                    Arg::Pointer(pointer) => packed.pointer(name, *pointer),
+                    Arg::Pointer(pointer) => packed.pointer(name, pointer),
                     Arg::I32(value) => packed.i32(name, *value),
                     Arg::U32(value) => packed.u32(name, *value),
                     Arg::I64(value) => packed.i64(name, *value),
@@ -677,7 +684,7 @@ fn fold_argument(folder: &mut context::Folder<'_>, argument: &Arg<'_>) {
     match argument {
         Arg::Read(operand) | Arg::Write(operand) => {
             folder.word(1);
-            folder.address(operand.ptr.address());
+            folder.address(operand.ptr().address());
             folder.text(crate::abi::name(operand.dtype));
             for (dim, stride) in operand.dims().iter().zip(operand.strides()) {
                 folder.word(*dim as u64);
@@ -686,7 +693,7 @@ fn fold_argument(folder: &mut context::Folder<'_>, argument: &Arg<'_>) {
         }
         Arg::Pointer(pointer) => {
             folder.word(2);
-            folder.address(pointer.address());
+            folder.address(pointer.ptr().address());
         }
         Arg::I32(value) => {
             folder.word(3);
@@ -1107,7 +1114,7 @@ pub(crate) mod dispatch_tests {
         let _guard = context.enter();
         let _entered = enter(Arc::new(packages));
 
-        let out = crate::Operand::new(
+        let out = crate::Operand::meta(
             platform::DevicePtr::from_address(0x1000),
             tensor::DType::BF16,
             &[3, 50],
@@ -1434,7 +1441,10 @@ pub fn graph_break(work: HostWork) -> Result<()> {
         return Ok(());
     };
     // A break ends the captured segment, which joins no branch still running.
-    if context.made_branch().is_some_and(|branch| branch.outstanding()) {
+    if context
+        .made_branch()
+        .is_some_and(|branch| branch.outstanding())
+    {
         return Err(Error::Break(
             "a launch started beside the stream is not finished before a graph break".into(),
         ));
@@ -1553,7 +1563,7 @@ mod started_tests {
         context.record_launches();
         let _guard = context.enter();
 
-        let out = Operand::new(
+        let out = Operand::meta(
             platform::DevicePtr::from_address(0x1000),
             tensor::DType::F32,
             &[4, 8],

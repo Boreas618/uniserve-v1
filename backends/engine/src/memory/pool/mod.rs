@@ -63,7 +63,8 @@ mod tables;
 use std::sync::Arc;
 
 use platform::{
-    CopyBatch, DeviceId, Event, EventFlags, SourceOrder, Stream, memset_d8, memset_d32,
+    CopyBatch, DeviceId, DevicePtr, DeviceRange, Event, EventFlags, Lease, SourceOrder, Stream,
+    memset_d8, memset_d32,
 };
 use storage::runtime::Page;
 use tensor::{DType, Tensor};
@@ -83,7 +84,6 @@ use crate::memory::allocation::Storage;
 use crate::memory::client::StorageClient;
 use crate::memory::exclusive::{CachePlaneRun, ExclusiveStorage};
 use crate::memory::host_pages::HostParts;
-use crate::memory::lend;
 use crate::memory::tables::Change;
 
 /// The bytes the trtllm-gen paged-attention kernel takes as its workspace: what
@@ -198,7 +198,7 @@ pub(crate) struct ShapePages {
 impl ShapePages {
     /// The arena's view through the pages: what the shape's forwards address every page by.
     pub(crate) fn view(&self) -> View {
-        self.view
+        self.view.clone()
     }
 
     /// The bytes of storage the pages take.
@@ -375,8 +375,7 @@ impl KvCacheMemory {
             // SAFETY: the arena owns the workspace for as long as it lives, and only the forwards
             // of the runner that holds the arena, one at a time, address it.
             Some(storage) => unsafe { storage.external(0, shape.as_slice(), DType::U8) },
-            // SAFETY: a meta tensor has no data and its address is never read.
-            None => unsafe { lend(0, shape.as_slice(), DType::U8, None) },
+            None => Ok(ops::meta_at(0, shape.as_slice(), DType::U8)?),
         }
     }
 
@@ -391,15 +390,13 @@ impl KvCacheMemory {
     /// The written flags and scales of appended class `class` as a forward is lent them.
     fn per_page_tensors(&self, class: u8) -> Result<(Tensor, Vec<Option<Tensor>>)> {
         let per_page = self.per_page(class)?;
-        let device = self.arena.device_id();
         let tensor = |storage: &Option<Arc<Storage>>, dtype| -> Result<Tensor> {
             let shape = [per_page.indices];
             match storage {
                 // SAFETY: the arena owns the storage for as long as it lives; only `apply` and the
                 // kernels the runner launches write it, in stream order.
                 Some(storage) => unsafe { storage.external(0, shape.as_slice(), dtype) },
-                // SAFETY: a meta tensor has no data and its address is never read.
-                None => unsafe { lend(0, shape.as_slice(), dtype, device) },
+                None => Ok(ops::meta_at(0, shape.as_slice(), dtype)?),
             }
         };
 
@@ -474,12 +471,28 @@ impl KvCacheMemory {
         let spare = self.arena.spare(bytes, map)?;
         let pages = StepPages::new(&self.config.layout, counts, spare.offset());
         let view = self.arena.view_through(spare.offset() + spare.bytes());
+        let spare = Arc::new(spare);
+        // The shape's view is leased from its spare segment, which holds the arena's storage
+        // too: a graph captured over the view keeps the segment mapped while it can replay.
+        let view = match spare.mapped() {
+            true => {
+                let range = DeviceRange::new(
+                    DevicePtr::from_address(self.arena.address(0)),
+                    usize::try_from(view.bytes())
+                        .map_err(|_| Error::Invalid("step pages past the address space".into()))?,
+                );
+                // SAFETY: the spare keeps the arena's storage and its own segment mapped until
+                // it drops, which the lease defers; the view spans no byte past the segment.
+                view.leased(unsafe { Lease::new(Arc::clone(&spare), range) })
+            }
+            false => view,
+        };
 
         Ok(ShapePages {
             pages,
             view,
             layout: Arc::clone(&self.config.layout),
-            spare: Arc::new(spare),
+            spare,
         })
     }
 

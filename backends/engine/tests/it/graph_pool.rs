@@ -90,20 +90,17 @@ fn the_runners_regions_are_mapped_apart_and_reserved_in_the_quota() {
 
     let first = pool.region(RunnerId(0)).unwrap();
     let second = pool.region(RunnerId(1)).unwrap();
-    assert!(first.bytes() as u64 >= 5 * MIB && second.bytes() as u64 >= 3 * MIB);
+    assert!(first.bytes() >= 5 * MIB && second.bytes() >= 3 * MIB);
 
-    let (start, end) = (
-        first.ptr().address(),
-        first.ptr().address() + first.bytes() as u64,
-    );
+    let (start, end) = (first.ptr().address(), first.ptr().address() + first.bytes());
     let other = second.ptr().address();
-    assert!(other >= end || other + second.bytes() as u64 <= start);
+    assert!(other >= end || other + second.bytes() <= start);
 
     // A region's address does not change while the pool lives.
-    assert_eq!(pool.region(RunnerId(0)).unwrap(), first);
+    assert_eq!(pool.region(RunnerId(0)).unwrap().range(), first.range());
     assert!(pool.region(RunnerId(2)).is_err());
 
-    let graph = (first.bytes() + second.bytes()) as u64;
+    let graph = first.bytes() + second.bytes();
     assert_eq!(pool.mapped(), graph);
     assert_eq!(reserved(&client, device), graph);
 
@@ -182,7 +179,7 @@ fn a_suspended_pool_is_restored_at_the_same_addresses_with_its_bytes() {
     assert_eq!(reserved(&client, device), 0);
 
     pool.restore().unwrap();
-    assert_eq!(pool.region(RunnerId(0)).unwrap(), region);
+    assert_eq!(pool.region(RunnerId(0)).unwrap().range(), region.range());
     assert_eq!(pool.mapped(), mapped);
     assert_eq!(reserved(&client, device), mapped);
 

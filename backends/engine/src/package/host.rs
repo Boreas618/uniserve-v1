@@ -955,7 +955,7 @@ impl TensorHost {
         // SAFETY: set by `lend_step` for the duration of the forward in progress.
         let view = self
             .state
-            .map(|view| unsafe { *view })
+            .map(|view| unsafe { &*view })
             .ok_or_else(|| "a forward lent no arena".to_owned())?;
         view.typed(dtype).map_err(|error| error.to_string())
     }
@@ -1185,7 +1185,7 @@ impl TensorHost {
     ///
     /// A device of no backend.
     pub(crate) fn present(device: &tensor::Device) -> Result<Tensor, String> {
-        ops::retained(0, 0usize, DType::U8, device).map_err(|error| error.to_string())
+        ops::unread(DType::U8, device).map_err(|error| error.to_string())
     }
 
     pub(crate) fn lend(
@@ -1680,7 +1680,7 @@ mod tests {
     #[test]
     fn a_view_as_another_element_type_reaches_only_the_bytes_of_its_source() {
         let (mut objects, _host) = rank_objects();
-        let buffer = ops::retained(0x4000, 4usize, DType::U8, &ops::meta()).unwrap();
+        let buffer = ops::meta_at(0x4000, 4usize, DType::U8).unwrap();
         let lent = super::lend_slot(
             objects.handles_mut(),
             super::Slot::Bound(buffer),
@@ -1727,7 +1727,7 @@ mod tests {
     #[test]
     fn a_view_outside_its_source_or_writing_what_it_reads_is_refused() {
         let (mut objects, _host) = rank_objects();
-        let buffer = ops::retained(0x6000, 16usize, DType::U8, &ops::meta()).unwrap();
+        let buffer = ops::meta_at(0x6000, 16usize, DType::U8).unwrap();
         let head = buffer.narrow(0, 0, 4).unwrap();
         let lent = super::lend_slot(
             objects.handles_mut(),
@@ -1774,7 +1774,7 @@ mod tests {
         let _packages = ops::packages::enter(crate::runner::graphs::tests::packages());
 
         let (mut objects, host) = rank_objects();
-        let source = ops::retained(0x5000, 4usize, DType::U8, &ops::meta()).unwrap();
+        let source = ops::meta_at(0x5000, 4usize, DType::U8).unwrap();
         let source = super::lend_slot(
             objects.handles_mut(),
             super::Slot::Bound(source),
@@ -1792,7 +1792,7 @@ mod tests {
         let address = |handle| {
             let host = service::lock(&host);
             let tensor = host.tensor(objects.handles(), handle).unwrap().clone();
-            ops::operand(&tensor).unwrap().ptr.address()
+            ops::operand(&tensor).unwrap().ptr().address()
         };
         assert_ne!(address(declared), address(source));
         let shape: Vec<u64> = call(&mut objects, (declared, TENSOR), 0, &())

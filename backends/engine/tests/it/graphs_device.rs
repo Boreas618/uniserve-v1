@@ -29,7 +29,7 @@ use engine::worker::{Error, Result};
 use nn::functional::WeightOrder;
 use nn::{ExpertExchange, TokenBatch};
 use ops::Generation;
-use platform::{DeviceAllocation, DeviceRange, Stream};
+use platform::{DeviceAllocation, Stream};
 use storage::runtime::GroupId;
 use tensor::{DType, Device, Tensor};
 
@@ -72,15 +72,14 @@ struct Tiny {
     gain: Tensor,
     head: Tensor,
     /// The device memory the weights are over, when they are on a device.
-    _memory: Vec<DeviceAllocation>,
+    _memory: Vec<std::sync::Arc<DeviceAllocation>>,
 }
 
 impl Tiny {
     /// The model over meta weights: what a profile run loads.
     fn meta() -> Self {
-        let weight = |address: u64, dims: &[usize]| {
-            ops::retained(address, dims, DType::F32, &ops::meta()).unwrap()
-        };
+        let weight =
+            |address: u64, dims: &[usize]| ops::meta_at(address, dims, DType::F32).unwrap();
 
         Self {
             table: weight(0x1_0000, &[VOCABULARY, HIDDEN]),
@@ -363,7 +362,10 @@ struct Bench {
     kernels: Kernels,
     /// The native kernels whose first use the bench's rehearsals ran on the device.
     used: FirstUses,
-    _region: DeviceAllocation,
+    /// The runner's region, which its graphs and tensors lease.
+    region: std::sync::Arc<DeviceAllocation>,
+    /// The stream the runner's graphs replay on.
+    stream: Stream,
 }
 
 impl Bench {
@@ -381,11 +383,11 @@ impl Bench {
         let serving = kernels.generation(1, &profiled.graphs.keys())?;
 
         let stream = Stream::new(DEVICE)?;
-        let region = DeviceAllocation::linear(DEVICE, profiled.graphs.peak() as usize)?;
-        let range = DeviceRange::new(
-            platform::DevicePtr::from_address(region.address()),
-            region.len(),
-        );
+        let region = std::sync::Arc::new(DeviceAllocation::linear(
+            DEVICE,
+            profiled.graphs.peak() as usize,
+        )?);
+        let range = region.lease();
 
         let runner = TinyRunner {
             model: Arc::new(Tiny::on_device(&stream)?),
@@ -412,7 +414,8 @@ impl Bench {
             serving,
             kernels,
             used,
-            _region: region,
+            region,
+            stream,
         })
     }
 
@@ -578,11 +581,8 @@ impl Runner for Copies {
 #[ignore = "requires a GPU"]
 fn a_replay_copies_its_columns_and_its_host_values_to_the_device() -> TestResult {
     let stream = Stream::new(DEVICE)?;
-    let region = DeviceAllocation::linear(DEVICE, 1 << 20)?;
-    let range = DeviceRange::new(
-        platform::DevicePtr::from_address(region.address()),
-        region.len(),
-    );
+    let region = std::sync::Arc::new(DeviceAllocation::linear(DEVICE, 1 << 20)?);
+    let range = region.lease();
 
     // Three slots and five replays: a slot is taken again once the stream passed its copies.
     let mut runner = Copies {
@@ -665,6 +665,72 @@ fn a_replay_computes_what_the_eager_forward_and_the_host_formula_compute() -> Te
     }
     assert_eq!(bench.runner.graphs.take_kernels(), launched);
     assert!(bench.runner.graphs.take_kernels().is_empty());
+    Ok(())
+}
+
+/// A graph keeps the memory it captured: once its owner let go of the runner's region, the
+/// region stays allocated while a graph captured over it exists, and after the graphs are
+/// dropped, until the device passed their last replay; then it is freed.
+#[test]
+#[ignore = "requires a GPU"]
+fn a_region_outlives_its_graphs_and_their_last_replay() -> TestResult {
+    let bench = Bench::open()?;
+    let Bench {
+        mut runner,
+        region,
+        stream,
+        ..
+    } = bench;
+    let ids = [3_u32, 7, 11, 2];
+    let bucket = runner.prepare_inputs(&batch(&ids, 32), &tables())?;
+    runner.graphs.replay(&bucket)?;
+    stream.synchronize()?;
+
+    // The owner lets go of the region; the graphs and the tensors over it hold its lease.
+    let weak = std::sync::Arc::downgrade(&region);
+    drop(region);
+    platform::reclaim::flush()?;
+    assert!(weak.upgrade().is_some());
+
+    // A replay queued, host work queued behind it that holds the stream until the test lets it
+    // go, and the graphs dropped while both are queued: the drop's point lies behind them.
+    let (dropped, on_drop) = std::sync::mpsc::channel::<()>();
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let watcher = {
+        let weak = std::sync::Weak::clone(&weak);
+        std::thread::spawn(move || {
+            let seen = on_drop
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .is_ok();
+            // The reclaimer has had time to run anything not ordered behind the replay.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let alive = weak.upgrade().is_some();
+            let _ = release.send(());
+            (seen, alive)
+        })
+    };
+    let bucket = runner.prepare_inputs(&batch(&ids, 32), &tables())?;
+    runner.graphs.replay(&bucket)?;
+    stream.launch_host_fn(move || {
+        let _ = gate.recv();
+    })?;
+    drop(runner);
+    dropped.send(())?;
+
+    let (seen, alive) = watcher.join().expect("the watcher returns");
+    assert!(
+        seen,
+        "the graphs were not dropped while the replay was held"
+    );
+    assert!(
+        alive,
+        "the region was freed before the graphs' last replay ended"
+    );
+
+    // Once the device passed the replay, the graphs' leases return and the region is freed.
+    stream.synchronize()?;
+    platform::reclaim::flush()?;
+    assert!(weak.upgrade().is_none());
     Ok(())
 }
 

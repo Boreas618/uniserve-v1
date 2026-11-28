@@ -19,11 +19,7 @@
 //! the retention of the weights only the replaced model read: the drafter's, when its drafts
 //! stop speculating ([`WeightBinding::commit_models`]). A rollback or a discard ends the
 //! retention of the weights the load added ([`WeightBinding::release_models`]). Either runs once
-//! the workers released the shape whose model read them, so no kernel reads a released weight. A
-//! peer's process learns of the commit or the rollback before its ranks, which the scheduler node
-//! commits or rolls back, released the kept shape: it gives the weights back at its next
-//! preparation, once its ranks ended the update ([`WeightBinding::commit_on_peer`],
-//! [`WeightBinding::release_models_before`]).
+//! the workers released the shape whose model read them, so no kernel reads a released weight.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -34,7 +30,6 @@ use service::lock;
 
 use super::{Target, WeightBinding};
 use crate::memory::reload::MetaWeights;
-use crate::memory::weights::WeightStore;
 use crate::runner::GraphOptions;
 use crate::worker::{Error, Result, Worker};
 
@@ -43,10 +38,6 @@ use crate::worker::{Error, Result, Worker};
 /// ([`crate::memory::weights::WeightStore::added_bytes`]), and every kernel launch recorded during
 /// `Model::open` under the generation's kernel sources ([`WeightBinding::meta_models`]).
 pub(crate) type MetaModel = (Model, u64, crate::modules::kernels::Keys);
-
-/// The weights a commit of a kernel generation gives back: each rank's store, with the weights
-/// only the model the generation replaced read.
-pub(super) type Replaced = Vec<(Arc<WeightStore>, Vec<WeightKey>)>;
 
 /// A model one rank loaded for a kernel generation: its weights in its load's order, and those
 /// of them the rank's serving model does not read, which the load published.
@@ -62,13 +53,6 @@ pub(super) struct Drafting {
     generation: u64,
     target: Target,
     ranks: Vec<Loaded>,
-}
-
-impl Drafting {
-    /// The kernel generation the models were loaded for.
-    pub(super) fn generation(&self) -> u64 {
-        self.generation
-    }
 }
 
 impl WeightBinding {
@@ -327,7 +311,7 @@ impl WeightBinding {
             device.0 as usize,
             load_stream.clone(),
             kernels,
-            platform::DeviceRange::new(platform::DevicePtr::from_address(0), 0),
+            platform::Lease::empty(),
         );
 
         let opened = {
@@ -386,38 +370,18 @@ impl WeightBinding {
     /// The first rank's store that refused to end a retention; every rank serves its new weights
     /// all the same.
     pub(crate) fn commit_models(&self, generation: u64) -> Result<()> {
-        forget_each(self.serve_models(generation))
-    }
-
-    /// Kernel generation `generation` committed on a peer's process: each rank serves the
-    /// weights of the model it loaded for it from here on, as [`Self::commit_models`] has it, and
-    /// the weights only the model it replaced read stay retained. The peer's ranks replay the
-    /// kept generation's graphs, which read them, until the scheduler node's commit reaches
-    /// them, which nothing orders before this; they are given back with the models of the
-    /// generations before a later one, at its preparation ([`Self::release_models_before`]).
-    pub(super) fn adopt_models(&self, generation: u64) {
-        let replaced = self.serve_models(generation);
-        if !replaced.is_empty() {
-            lock(&self.replaced).push((generation, replaced));
-        }
-    }
-
-    /// Has each rank serve the weights of the model it loaded for generation `generation`, and
-    /// returns, for each rank, its store and the weights only the model it replaced read: what
-    /// the commit gives back. Nothing for a generation that loaded no model.
-    fn serve_models(&self, generation: u64) -> Replaced {
         let drafting = {
             let mut held = lock(&self.models);
             match held.take() {
                 Some(drafting) if drafting.generation == generation => drafting,
                 other => {
                     *held = other;
-                    return Vec::new();
+                    return Ok(());
                 }
             }
         };
 
-        let mut replaced = Vec::with_capacity(drafting.ranks.len());
+        let mut first = Ok(());
         for loaded in drafting.ranks {
             let (weights, released) = {
                 let mut rank = lock(&self.ranks[loaded.rank]);
@@ -436,13 +400,14 @@ impl WeightBinding {
                 rank.serving = loaded.order;
                 (Arc::clone(&rank.weights), released)
             };
-            // The writable tables the kept graphs read are held by those graphs
-            // (`Graph::_retained`), so the store lets go of the replaced ones at once.
             weights.commit_tables();
-            replaced.push((weights, released));
+            let result = weights.forget(&released);
+            if first.is_ok() {
+                first = result;
+            }
         }
         *lock(&self.target) = drafting.target;
-        replaced
+        first
     }
 
     /// Gives back the models kernel generation `generation` loaded, which never served or whose
@@ -466,35 +431,20 @@ impl WeightBinding {
     }
 
     /// Gives back the models a kernel generation before `generation` loaded, which a peer's
-    /// process could not give back as its rollback was told since its ranks still served them,
-    /// and the weights the commit of such a generation replaced on a peer's process
-    /// ([`Self::adopt_models`]), which its ranks read until the scheduler node's commit reached
-    /// them.
+    /// process could not give back as its rollback was told since its ranks still served them.
     ///
     /// # Errors
     ///
-    /// As [`Self::release_models`]; every earlier generation's weights are given back all the
-    /// same.
+    /// As [`Self::release_models`].
     pub(crate) fn release_models_before(&self, generation: u64) -> Result<()> {
-        let replaced: Vec<_> = {
-            let mut held = lock(&self.replaced);
-            let (earlier, later) = std::mem::take(&mut *held)
-                .into_iter()
-                .partition(|(number, _)| *number < generation);
-            *held = later;
-            earlier
-        };
-        let replaced = forget_each(replaced.into_iter().flat_map(|(_, stores)| stores));
-
         let earlier = lock(&self.models)
             .as_ref()
             .map(|drafting| drafting.generation)
             .filter(|held| *held < generation);
-        let rolled_back = match earlier {
+        match earlier {
             Some(held) => self.release_models(held),
             None => Ok(()),
-        };
-        replaced.and(rolled_back)
+        }
     }
 
     /// Ends the retention of every weight `drafting`'s loads added, rank by rank.
@@ -510,21 +460,6 @@ impl WeightBinding {
         }
         first
     }
-}
-
-/// Ends the retention of the weights each store of `replaced` names, store by store, and returns
-/// the first refusal once every store was asked.
-fn forget_each(
-    replaced: impl IntoIterator<Item = (Arc<WeightStore>, Vec<WeightKey>)>,
-) -> Result<()> {
-    let mut first = Ok(());
-    for (weights, released) in replaced {
-        let result = weights.forget(&released);
-        if first.is_ok() {
-            first = result;
-        }
-    }
-    first
 }
 
 #[cfg(test)]
