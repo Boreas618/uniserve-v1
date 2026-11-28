@@ -218,7 +218,11 @@ impl CopyBatch {
     /// address no allocation of the process maps (Xid 31, `GR_HOST0
     /// HUBCLIENT_ESC0`, `FAULT_PDE`) once the stream reaches the copies, and
     /// the context is lost; an engine writing its page-table rows that way on
-    /// every step faults within a minute of serving.
+    /// every step faults within a minute of serving. A [`SourceOrder::Stream`]
+    /// batch of page-locked host sources faults the same way (Qwen3.6 at TP4
+    /// writing its table words from a page-locked ring, within minutes), so a
+    /// caller that copies host words on every step issues [`memcpy_async`] per
+    /// range instead.
     ///
     /// With [`SourceOrder::DuringCall`] every source has been read when this
     /// returns.

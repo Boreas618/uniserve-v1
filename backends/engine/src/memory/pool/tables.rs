@@ -29,7 +29,8 @@ use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use platform::{
-    CopyBatch, DeviceId, Event, EventFlags, PinnedBuffer, SourceOrder, Stream, memset_d32,
+    CopyBatch, DeviceId, Event, EventFlags, PinnedBuffer, SourceOrder, Stream, memcpy_async,
+    memset_d32,
 };
 use storage::runtime::Page;
 use tensor::{DType, Tensor};
@@ -48,7 +49,10 @@ pub(crate) const NO_PAGE: u32 = u32::MAX;
 pub(crate) const STAGING_BYTES: usize = 4 << 20;
 
 /// Page-locked host memory the device tables' writes are staged in and the device reads in stream
-/// order (`SourceOrder::Stream`), a ring of regions. A write leases the region it stages its
+/// order, a ring of regions. Each run is its own `cuMemcpyAsync`, which from page-locked memory
+/// returns at once: a batched `cuMemcpyBatchAsync_v2` of host sources, read in stream order or
+/// during the call, has the channel's host interface fault on GB200 with libcuda 580.82.07 once
+/// several devices serve ([`platform::CopyBatch::submit`]). A write leases the region it stages its
 /// words in from the moment it fills it; the lease returns only once the stream is observed past
 /// the event recorded after the region's copies, and a region is filled only where no lease
 /// holds a byte. A write that finds no room waits for the oldest lease's event.
@@ -120,7 +124,6 @@ impl Staging {
         let bytes: usize = runs.iter().map(|(_, words)| words.len() * 4).sum();
         let start = self.region(bytes)?;
 
-        let mut batch = CopyBatch::new(SourceOrder::Stream);
         let mut at = start;
         for &(address, words) in runs {
             let length = words.len() * 4;
@@ -133,12 +136,12 @@ impl Staging {
                     length,
                 );
             }
-            batch.push(address, self.memory.address() + at as u64, length);
+            // SAFETY: the destination is a range of the tables' storage, and the source lies in
+            // the leased region, which is not filled again before the event recorded next is
+            // observed passed.
+            unsafe { memcpy_async(address, self.memory.address() + at as u64, length, stream) }?;
             at += length;
         }
-        // SAFETY: the destinations are ranges of the tables' storage, and the sources lie in the
-        // leased region, which is not filled again before the event recorded next is observed.
-        unsafe { batch.submit(stream) }?;
         let event = Event::new(EventFlags::default());
         event.record(stream)?;
         self.leases.push_back((start, start + bytes, event));
