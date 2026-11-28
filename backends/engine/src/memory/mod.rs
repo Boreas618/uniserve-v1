@@ -51,6 +51,7 @@
 pub(crate) mod allocation;
 pub mod client;
 pub mod context;
+pub(crate) mod convert;
 pub(crate) mod derive;
 pub mod division;
 pub mod exclusive;

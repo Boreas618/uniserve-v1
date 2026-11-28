@@ -293,6 +293,11 @@ pub struct WeightStore {
     /// the device when the store was made: the only weights it maps from the server. `None` for a
     /// store that publishes its weights there.
     readonly: Option<BTreeSet<Key>>,
+    /// The built-in package's kernel sources the store's conversions between layouts compile
+    /// from ([`Self::converter`]); `None` for a store that converts nothing on its device.
+    kernel_sources: Option<ops::compute::Sources>,
+    /// The gather of runs on the store's device, compiled at the first conversion.
+    converter: OnceLock<Arc<super::convert::Converter>>,
     state: Mutex<State>,
 }
 
@@ -322,6 +327,8 @@ impl WeightStore {
             planned_remaining: AtomicU64::new(0),
             offload: OnceLock::new(),
             readonly: None,
+            kernel_sources: None,
+            converter: OnceLock::new(),
             state: Mutex::new(State::default()),
         })
     }
@@ -386,6 +393,116 @@ impl WeightStore {
     pub(crate) fn with_room(mut self, room: Arc<dyn RoomAsk>) -> Self {
         self.room = Some(room);
         self
+    }
+
+    /// The store, converting weights between layouts on its device with the gather of runs of
+    /// `sources`, the built-in package's kernel sources ([`super::convert`]).
+    pub(crate) fn with_kernel_sources(mut self, sources: ops::compute::Sources) -> Self {
+        self.kernel_sources = Some(sources);
+        self
+    }
+
+    /// The gather of runs on the store's device, compiled through the process's compile cache
+    /// at its first use; `None` for a store given no kernel sources or a process that compiles
+    /// nothing (a start onto the meta device).
+    ///
+    /// # Errors
+    ///
+    /// When the gather does not compile or load.
+    pub(crate) fn converter(&self) -> Result<Option<&super::convert::Converter>> {
+        let (Some(sources), Some(compiler)) =
+            (&self.kernel_sources, crate::modules::kernels::compiler())
+        else {
+            return Ok(None);
+        };
+        if let Some(converter) = self.converter.get() {
+            return Ok(Some(converter));
+        }
+        let converter = super::convert::Converter::new(compiler, sources, self.device)?;
+        Ok(Some(self.converter.get_or_init(|| Arc::new(converter))))
+    }
+
+    /// Has the Storage Server derive `tensor` of `bytes` bytes on the store's GPU from the copies
+    /// `spans` ([`storage::Client::derive`]), doing `what`. A refusal for want of the GPU's quota
+    /// asks the store's [`RoomAsk`] for the tensor's bytes, and the derivation is asked again,
+    /// as a publication the quota refuses is ([`Self::allocate`]). Returns the bytes derived.
+    ///
+    /// # Errors
+    ///
+    /// When the server refuses or the derivation fails, or no room was made.
+    pub(crate) fn derive_within_room(
+        &self,
+        what: &str,
+        tensor: TensorRecord,
+        spans: Vec<storage::protocol::Span>,
+    ) -> Result<u64> {
+        let location = Location::Device { gpu: self.gpu };
+        let bytes = tensor.bytes;
+        let derive =
+            |client: &mut storage::Client| client.derive(location, tensor.clone(), spans.clone());
+        let Some(room) = &self.room else {
+            return self.client.call(what, derive);
+        };
+        match self.client.call_within_quota(what, derive)? {
+            Ok(derived) => Ok(derived),
+            Err(refused) => {
+                room.ask(&[(self.gpu, bytes)]).map_err(|reason| {
+                    Error::Unsupported(format!(
+                        "{what}: the GPU's quota refused {bytes} bytes ({refused}), and no room \
+                         was made for them: {reason}"
+                    ))
+                })?;
+                self.client.call(what, derive)
+            }
+        }
+    }
+
+    /// Runs `read` over the device address and length of the record `key` the Storage Server
+    /// retains on the store's GPU, mapped read-only for the call alone, then ends this rank's
+    /// retention of it; `None`, running nothing, when the server retains no such record. The
+    /// caller has observed the completion of every device read `read` issued before it returns,
+    /// since the mapping ends with the call.
+    ///
+    /// # Errors
+    ///
+    /// When the record cannot be mapped, or as `read` fails.
+    pub(crate) fn with_record<T>(
+        &self,
+        key: Key,
+        read: impl FnOnce(u64, u64) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let Some(mapping) = self.fetch(key)? else {
+            return Ok(None);
+        };
+        let read = read(mapping.address(), mapping.length);
+        drop(mapping);
+        self.client
+            .end_retention(&BTreeSet::from([key]), "releasing a record read once")?;
+        read.map(Some)
+    }
+
+    /// Publishes the weight `key` of `length` bytes in an allocation of its own, its bytes
+    /// written on the device by `write` (the allocation's writable address and the store's
+    /// stream), read-only and retained by this rank's epoch, without mapping it: the load maps
+    /// it as any weight its GPU retains. `write` observes the completion of what it issued before
+    /// it returns ([`Self::publish_own`] synchronizes the stream again before the put).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::publish_own`].
+    pub(crate) fn publish_device(
+        &self,
+        key: &WeightKey,
+        length: u64,
+        write: impl FnOnce(u64, &Stream) -> Result<()>,
+    ) -> Result<()> {
+        let record = self.key(key);
+        if lock(&self.state).mapped.contains_key(&record) {
+            return Ok(());
+        }
+        let length = usize::try_from(length)
+            .map_err(|_| Error::Invalid(format!("the weight {key} exceeds the address space")))?;
+        self.publish_own(record, length, write).map(drop)
     }
 
     /// Has the Storage Server create device storage of at least `bytes` on the store's GPU, the

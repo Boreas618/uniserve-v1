@@ -93,12 +93,38 @@ impl StorageServer {
     ///
     /// When the server cannot be started, or no Transfer Server lists a GPU's context within
     /// [`LONG`]: its process failed, or the driver shows the process no GPU.
+    pub fn with_transfer_server(program: storage_server::Program) -> Self {
+        Self::with_transfer_settings(program, settings())
+    }
+
+    /// [`StorageServer::with_transfer_server`] whose Transfer Server copies by the host's
+    /// transfer calibration at `calibration` (`evoserve storage-server calibrate --output`), as a
+    /// daemon's server does whose `storage_config.transfer_calibration` names it: it copies over
+    /// every path the calibration timed, between GPUs among them.
+    ///
+    /// # Panics
+    ///
+    /// As [`StorageServer::with_transfer_server`], and when the calibration cannot be read.
+    pub fn with_calibrated_transfer_server(
+        program: storage_server::Program,
+        calibration: &std::path::Path,
+    ) -> Self {
+        let mut settings = settings();
+        settings.server.transfer_calibration = Some(calibration.to_path_buf());
+        Self::with_transfer_settings(program, settings)
+    }
+
+    /// Starts a server whose Transfer Server runs from `program` under `settings`, once it
+    /// listed the context it measured on each GPU.
     #[expect(
         clippy::unwrap_used,
         reason = "test support fails the test that starts it"
     )]
-    pub fn with_transfer_server(program: storage_server::Program) -> Self {
-        let children = storage_server::Children::of(program, NODE, &settings()).unwrap();
+    fn with_transfer_settings(
+        program: storage_server::Program,
+        settings: ::storage::Settings,
+    ) -> Self {
+        let children = storage_server::Children::of(program, NODE, &settings).unwrap();
         let server = Self::serve(Some(children));
 
         // The Transfer Server connects once it has measured each GPU's bare context, and states
