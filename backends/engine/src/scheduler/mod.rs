@@ -896,9 +896,12 @@ impl Scheduler {
             Message::Cancel(id, reason) => self.cancel(id, reason),
             Message::Consumed(id, events) => self.consumed(id, events),
             Message::Output(batch, output) => {
+                let started = service::span::now();
+                let id = batch.id.0;
                 self.outbox = Some(Vec::new());
                 self.update(batch, output);
                 self.flush_outbox();
+                spans::applied(id, started);
             }
             Message::Submit(requests) => self.pair.stamped(requests),
             Message::Failed(error) => self.fail(error),

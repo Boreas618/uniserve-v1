@@ -195,6 +195,9 @@ stages! {
     /// the question until the answer was submitted, with the bytes of the pages it asks for. The
     /// schedule is served before the allocator is called, within it.
     Answer = 38, "answer", Scheduler, Question;
+    /// The scheduler's application of a batch's outputs: the rows' tokens, commits and events,
+    /// and the requests they submit. The loop reads no completion of the buffer pool meanwhile.
+    Output = 39, "output", Scheduler, Batch;
     /// The worker copied the batch's inputs from the host to the device.
     CopyIn = 64, "copy_in", Worker, Batch;
     /// The worker launched the batch's graph or its eager forward.
