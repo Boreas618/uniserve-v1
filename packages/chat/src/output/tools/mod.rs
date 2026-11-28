@@ -55,7 +55,7 @@ pub trait ToolParser: Send {
 /// Fails with [`Error::Parser`] when a tool's parameter schema is no valid JSON Schema.
 pub fn parser(format: ToolCallFormat, tools: &[Tool]) -> Result<Box<dyn ToolParser>> {
     Ok(match format {
-        ToolCallFormat::Json => Box::new(JsonToolParser::new()),
+        ToolCallFormat::Json | ToolCallFormat::ControlJson => Box::new(JsonToolParser::of(format)),
         ToolCallFormat::Xml => {
             Box::new(XmlToolParser::new(tools).map_err(|error| Error::Parser {
                 kind: "tool",
