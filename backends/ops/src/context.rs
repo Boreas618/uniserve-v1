@@ -13,7 +13,7 @@ use compile::{Build, Key};
 use platform::nccl::{Communicator, MulticastWindow};
 use platform::{
     Capture, CaptureMode, CaptureStatus, DeviceRange, Event, EventFlags, Function, Graph,
-    GraphExec, GraphNodeKind, Lease, Point, Retarget, Stream,
+    GraphExec, GraphNodeKind, Issued, Keeper, Lease, Point, Retarget, Stream,
 };
 use tensor::Tensor;
 use tensor::backend::Recording;
@@ -1038,15 +1038,19 @@ pub(crate) struct State {
     /// takes, `None` for a call that carries no probe.
     pub(crate) sites: Vec<Option<Site>>,
 
-    /// The page-locked host memory lent as the input buffer: its address and size in bytes.
-    pub(crate) input_memory: Option<(u64, u64)>,
+    /// The host memory lent as the input buffer: its address and size in bytes, and the lease of
+    /// those bytes when they are page-locked memory copies may read.
+    pub(crate) input_memory: Option<(u64, u64, Option<Lease>)>,
+    /// The leases of the copies this forward issued eagerly from the input buffer, returned
+    /// behind a point at the next reset ([`Context::reset`]).
+    pub(crate) input_issued: Option<Issued>,
     /// The first byte of the input buffer no host-to-device copy of this forward has taken.
     pub(crate) input_cursor: u64,
     /// The furthest `input_cursor` any forward reached.
     pub(crate) input_peak: u64,
-    /// The input copies of this forward, as `(buffer offset, device address, bytes)`: the
-    /// host-to-device copies made while the stream was being captured, or under a meta context.
-    pub(crate) input_copies: Vec<(u64, u64, u64)>,
+    /// The input copies of this forward: the host-to-device copies made while the stream was
+    /// being captured, or under a meta context.
+    pub(crate) input_copies: Vec<InputCopy>,
 
     /// The order of a cut step's parts while they compute ([`crate::microbatch`]); `None`
     /// outside one.
@@ -1340,6 +1344,8 @@ impl Context {
         state.reached.clear();
         state.input_cursor = 0;
         state.input_copies.clear();
+        // The copies the last forward issued return their leases behind one point.
+        drop(state.input_issued.take());
 
         // A forward starts a stretch of offloaded-layer copies that trusts no slot it did not
         // fill itself ([`crate::offload`]).
@@ -1387,20 +1393,43 @@ impl Context {
         self.state().input_peak
     }
 
-    /// Where host-to-device copies write their bytes: page-locked memory of this replay's slot.
+    /// Where host-to-device copies write their bytes: page-locked memory of this replay's slot,
+    /// whose lease `lease` is, or host memory no copy reads (`lease` is `None`), whose copies are
+    /// only recorded or counted.
     ///
     /// A null `base` withdraws the buffer. The cursor is not moved: [`Context::reset`] starts the
     /// forward that fills the buffer.
     ///
+    /// # Errors
+    ///
+    /// [`Error::Platform`] when `lease` does not lend exactly the `bytes` from `base`.
+    ///
     /// # Safety
     ///
-    /// `base` addresses `bytes` bytes of page-locked host memory that stay valid, and that
-    /// nothing but this context's forwards writes, until another buffer is set and every copy
-    /// issued or recorded from this one has completed. While the buffer is set, the caller
+    /// `base` addresses `bytes` bytes of host memory that stay valid, and that nothing but this
+    /// context's forwards writes, until another buffer is set. While the buffer is set, the caller
     /// resets the context only once the copies issued from the buffer have completed: the
-    /// forward after a reset writes where they read.
-    pub unsafe fn set_input_buffer(&self, base: *mut u8, bytes: u64) {
-        self.state().input_memory = (!base.is_null()).then_some((base as u64, bytes));
+    /// forward after a reset writes where they read. The memory stays mapped for as long as a
+    /// copy reads it by the lease, which the copies hold.
+    pub unsafe fn set_input_buffer(
+        &self,
+        base: *mut u8,
+        bytes: u64,
+        lease: Option<Lease>,
+    ) -> Result<()> {
+        if let Some(lease) = &lease
+            && (lease.address() != base as u64 || lease.bytes() != bytes)
+        {
+            return Err(platform::Error::InvalidArgument(format!(
+                "the lease of {} bytes at {:#x} is not the input buffer's {bytes} bytes at {:#x}",
+                lease.bytes(),
+                lease.address(),
+                base as u64
+            ))
+            .into());
+        }
+        self.state().input_memory = (!base.is_null()).then_some((base as u64, bytes, lease));
+        Ok(())
     }
 
     /// Starts the recording of a launch table: `(operator, key, module path, bytes)` per launch,
@@ -1441,10 +1470,9 @@ impl Context {
         std::mem::take(&mut self.state().written_layouts)
     }
 
-    /// The input copies of the forward since the last reset, as
-    /// `(buffer offset, device address, bytes)` in the order the forward made them: those a
-    /// capture recorded, or those a meta forward states a capture of it records.
-    pub fn take_input_copies(&self) -> Vec<(u64, u64, u64)> {
+    /// The input copies of the forward since the last reset, in the order the forward made them:
+    /// those a capture recorded, or those a meta forward states a capture of it records.
+    pub fn take_input_copies(&self) -> Vec<InputCopy> {
         std::mem::take(&mut self.state().input_copies)
     }
 
@@ -1741,6 +1769,7 @@ impl State {
             paths: Vec::new(),
             sites: Vec::new(),
             input_memory: None,
+            input_issued: None,
             input_cursor: 0,
             input_peak: 0,
             input_copies: Vec::new(),
@@ -2098,7 +2127,54 @@ mod expert_load_tests {
 // Input buffer
 // ---------------------------------------------------------------------------
 
-/// Copies `bytes` to the device address `address` by the context installed on this thread.
+/// One host-to-device copy a forward made through the input buffer: `bytes` from byte `offset` of
+/// a slot's values area to the device memory at `address`.
+///
+/// A copy made while the stream was being captured holds the lease of its destination, which the
+/// graph it belongs to keeps for as long as it replays: the copy a replay issues reaches device
+/// memory only through it ([`InputCopy::destination`]). A meta forward's copy states the address
+/// a capture of it takes, which is compared ([`PartialEq`] compares offset, address and bytes)
+/// and never written.
+#[derive(Clone, Debug)]
+pub struct InputCopy {
+    offset: u64,
+    address: u64,
+    bytes: u64,
+    destination: Option<Lease>,
+}
+
+impl PartialEq for InputCopy {
+    fn eq(&self, other: &Self) -> bool {
+        (self.offset, self.address, self.bytes) == (other.offset, other.address, other.bytes)
+    }
+}
+
+impl Eq for InputCopy {}
+
+impl InputCopy {
+    /// The copy's source: its byte offset in a slot's values area.
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// The bytes copied.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// The destination's address, as a value to compare and report.
+    pub fn address(&self) -> u64 {
+        self.address
+    }
+
+    /// The lease of exactly the destination's bytes; `None` for a meta forward's copy, which no
+    /// replay issues.
+    pub fn destination(&self) -> Option<&Lease> {
+        self.destination.as_ref()
+    }
+}
+
+/// Copies `bytes` to the device storage `to` by the context installed on this thread.
 ///
 /// The caller allocated the destination; this reserves the bytes' place in the input buffer,
 /// writes them there, and issues or records the copy as the module documentation states. An
@@ -2110,96 +2186,130 @@ mod expert_load_tests {
 /// A captured copy, which a replay repeats from its place in the buffer, and a meta context's,
 /// which only measures, still take one place.
 ///
+/// The destination is `to`'s storage: its lease under a launching context (the eager copy holds
+/// it until the device passed the copy, a captured one gives it to the recording), its address
+/// alone under a meta context, which writes nothing.
+///
 /// # Errors
 ///
 /// [`Error::NoContext`]; [`Error::NoInputBuffer`] under a context that launches and has no
-/// input buffer; [`Error::InputBufferExhausted`] when the lent memory cannot hold the bytes of
-/// a captured or measured copy; [`Error::Platform`] when the stream cannot be queried, waited
-/// for or the copy issued.
-///
-/// # Safety
-///
-/// `address` is the first of `bytes.len()` bytes on the context's device that stay valid until
-/// the copy has completed, including the copies execution issues from a recorded input copy.
-/// Under a meta context the address is never written.
-pub(crate) unsafe fn copy_to_device(address: u64, bytes: &[u8]) -> Result<()> {
+/// input buffer, or one no copy may read; [`Error::InputBufferExhausted`] when the lent memory
+/// cannot hold the bytes of a captured or measured copy; [`Error::Unleased`] for a destination
+/// of no lease under a launching context; [`Error::Platform`] when the stream cannot be
+/// queried, waited for or the copy issued.
+pub(crate) fn copy_to_device(to: &crate::backend::CudaStorage, bytes: &[u8]) -> Result<()> {
     let context = current("a host-to-device copy")?;
     if bytes.is_empty() {
         return Ok(());
     }
     let length = bytes.len() as u64;
+    let address = to.address();
 
     // Read before the cursor moves, so a copy that cannot be made leaves the buffer as it was.
     let captured = match context.stream() {
         Some(stream) => Some(stream.capture_status()? != CaptureStatus::None),
         None => None,
     };
-
-    let host = {
-        let mut state = context.state();
-        if captured.is_some() && state.input_memory.is_none() {
-            return Err(Error::NoInputBuffer);
-        }
-
-        let offset = match reserve(&mut state, length) {
-            Ok(offset) => offset,
-            Err(exhausted) => {
-                return match (context.stream(), captured, state.input_memory) {
-                    (Some(stream), Some(false), Some(memory)) => {
-                        // SAFETY: the caller's obligations on `address` hold for every piece,
-                        // and `memory` is the lent buffer `set_input_buffer` states.
-                        unsafe { copy_in_pieces(&mut state, stream, memory, address, bytes) }
-                    }
-                    _ => Err(exhausted),
-                };
-            }
-        };
-
-        // An eager launching forward issues its copies at once and leaves none for a replay.
-        if captured != Some(false) {
-            state.input_copies.push((offset, address, length));
-        }
-        state.input_memory.map(|(base, _)| base + offset)
+    // A launching context reaches the destination only through its lease.
+    let destination = match captured {
+        Some(_) => Some(
+            to.lease()
+                .ok_or(Error::Unleased { address })?
+                .narrow(address, length)?,
+        ),
+        None => None,
     };
 
-    let Some(host) = host else {
+    let mut state = context.state();
+    if captured.is_some() && state.input_memory.is_none() {
+        return Err(Error::NoInputBuffer);
+    }
+
+    let offset = match reserve(&mut state, length) {
+        Ok(offset) => offset,
+        Err(exhausted) => {
+            return match (context.stream(), captured, &destination) {
+                (Some(stream), Some(false), Some(destination)) => {
+                    copy_in_pieces(&mut state, stream, destination, bytes)
+                }
+                _ => Err(exhausted),
+            };
+        }
+    };
+
+    // An eager launching forward issues its copies at once and leaves none for a replay.
+    if captured != Some(false) {
+        if let Some(destination) = &destination {
+            // The capture keeps the destination for as long as its graph replays the copy.
+            hold(destination);
+        }
+        state.input_copies.push(InputCopy {
+            offset,
+            address,
+            bytes: length,
+            destination,
+        });
+        let Some((base, _, _)) = state.input_memory else {
+            return Ok(());
+        };
+        // SAFETY: as below; a captured copy's bytes wait in the buffer for the replay's copy.
+        unsafe { write_input(base + offset, bytes) };
+        return Ok(());
+    }
+
+    let (Some(stream), Some(destination)) = (context.stream(), destination) else {
         return Ok(());
     };
+    let Some((base, _, Some(memory))) = state.input_memory.clone() else {
+        return Err(Error::NoInputBuffer);
+    };
 
-    // SAFETY: `host` is `length` bytes inside the memory lent by `set_input_buffer`, whose caller
-    // keeps it valid and writes it through this context alone; `reserve` gave these bytes to no
-    // other copy since the reset, and `bytes` holds exactly `length` bytes of its own.
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), host as *mut u8, bytes.len());
-    }
-
-    if let (Some(stream), Some(false)) = (context.stream(), captured) {
-        // SAFETY: the source is the page-locked bytes just written, which nothing overwrites
-        // before the next reset, and the caller keeps the destination valid until the copy
-        // completed.
-        unsafe { platform::memcpy_async(address, host, length as usize, stream) }?;
-    }
-    Ok(())
+    // SAFETY: `base + offset` is `length` bytes inside the memory lent by `set_input_buffer`,
+    // whose caller keeps it valid and writes it through this context alone; `reserve` gave these
+    // bytes to no other copy since the reset.
+    unsafe { write_input(base + offset, bytes) };
+    let source = memory.slice(offset, length)?;
+    let issued = platform::copy(&destination, &source, stream)?;
+    keep_issued(&mut state, issued)
 }
 
-/// Copies `bytes` to `address` on `stream` through the input buffer `memory` (its base and size),
-/// a piece of at most the buffer's size at a time from its start: the stream is waited for
-/// before a piece is written, so no copy still reads the bytes it overwrites, the copies this
-/// forward issued earlier included. The cursor is left past the last piece, which is still in
-/// flight. The buffer is the forward's alone ([`Context::set_input_buffer`]), and an eager
-/// forward's earlier copies were issued at once, so none of them reads the buffer afterwards.
+/// Writes `bytes` at the host address `at`.
 ///
 /// # Safety
 ///
-/// As [`copy_to_device`]: `address` is the first of `bytes.len()` device bytes that stay valid
-/// until the copies complete, and `memory` is the page-locked buffer lent to the context.
-unsafe fn copy_in_pieces(
+/// `at` is the first of `bytes.len()` bytes of the lent input buffer that no copy in flight reads
+/// and nothing else writes.
+unsafe fn write_input(at: u64, bytes: &[u8]) {
+    // SAFETY: forwarded from the caller; `bytes` holds exactly its own bytes.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+}
+
+/// Adds the leases of an eager input copy to those the forward returns at its end.
+fn keep_issued(state: &mut State, issued: Issued) -> Result<()> {
+    match &mut state.input_issued {
+        Some(kept) => Ok(kept.join(issued)?),
+        None => {
+            state.input_issued = Some(issued);
+            Ok(())
+        }
+    }
+}
+
+/// Copies `bytes` to `destination` on `stream` through the context's input buffer, a piece of at
+/// most the buffer's size at a time from its start: the stream is waited for before a piece is
+/// written, so no copy still reads the bytes it overwrites, the copies this forward issued
+/// earlier included. The cursor is left past the last piece, which is still in flight. The
+/// buffer is the forward's alone ([`Context::set_input_buffer`]), and an eager forward's earlier
+/// copies were issued at once, so none of them reads the buffer afterwards.
+fn copy_in_pieces(
     state: &mut State,
     stream: &Stream,
-    (base, capacity): (u64, u64),
-    address: u64,
+    destination: &Lease,
     bytes: &[u8],
 ) -> Result<()> {
+    let Some((base, capacity, Some(memory))) = state.input_memory.clone() else {
+        return Err(Error::NoInputBuffer);
+    };
     let piece = usize::try_from(capacity)
         .unwrap_or(usize::MAX)
         .min(bytes.len());
@@ -2217,13 +2327,12 @@ unsafe fn copy_in_pieces(
         stream.synchronize()?;
 
         // SAFETY: `chunk` is at most `capacity` bytes, written at the start of the lent buffer,
-        // which no copy reads any more; `chunk` holds exactly its own bytes.
-        unsafe {
-            std::ptr::copy_nonoverlapping(chunk.as_ptr(), base as *mut u8, chunk.len());
-        }
-        // SAFETY: the source is the page-locked bytes just written, overwritten only after the
-        // stream is waited for again, and the caller keeps the destination valid.
-        unsafe { platform::memcpy_async(address + written as u64, base, chunk.len(), stream) }?;
+        // which no copy reads any more.
+        unsafe { write_input(base, chunk) };
+        let to = destination.slice(written as u64, chunk.len() as u64)?;
+        let from = memory.slice(0, chunk.len() as u64)?;
+        let issued = platform::copy(&to, &from, stream)?;
+        keep_issued(state, issued)?;
         written += chunk.len();
     }
 
@@ -2241,7 +2350,10 @@ unsafe fn copy_in_pieces(
 /// destination block is. Lent memory bounds the cursor; with none the cursor only counts.
 fn reserve(state: &mut State, bytes: u64) -> Result<u64> {
     let at = state.input_cursor.next_multiple_of(ALIGNMENT);
-    let capacity = state.input_memory.map_or(u64::MAX, |(_, bytes)| bytes);
+    let capacity = state
+        .input_memory
+        .as_ref()
+        .map_or(u64::MAX, |(_, bytes, _)| *bytes);
 
     let end = at.checked_add(bytes).filter(|end| *end <= capacity).ok_or(
         Error::InputBufferExhausted {
@@ -2259,22 +2371,25 @@ fn reserve(state: &mut State, bytes: u64) -> Result<u64> {
 #[cfg(test)]
 mod input_tests {
     use super::copy_to_device;
+    use crate::backend::CudaStorage;
     use crate::{Context, Error};
 
     /// A device address no meta context writes.
     const UNREAD: u64 = 0x8000;
+
+    /// A meta storage of `bytes` bytes at [`UNREAD`]: what a meta forward copies to.
+    fn unread(bytes: usize) -> CudaStorage {
+        CudaStorage::meta_at(UNREAD, bytes, tensor::DType::U8).unwrap()
+    }
 
     /// Makes the three host-to-device copies of one forward: 3, 300 and 1 bytes.
     fn forward(context: &Context, value: u8) {
         context.reset();
         let _guard = context.enter();
 
-        // SAFETY: the context is meta, so the destination is never written.
-        unsafe {
-            copy_to_device(UNREAD, &[value; 3]).unwrap();
-            copy_to_device(UNREAD, &[value + 1; 300]).unwrap();
-            copy_to_device(UNREAD, &[value + 2; 1]).unwrap();
-        }
+        copy_to_device(&unread(3), &[value; 3]).unwrap();
+        copy_to_device(&unread(300), &[value + 1; 300]).unwrap();
+        copy_to_device(&unread(1), &[value + 2; 1]).unwrap();
     }
 
     #[test]
@@ -2283,7 +2398,8 @@ mod input_tests {
         let mut memory = vec![0_u8; 1024];
         let context = Context::meta(None);
         // SAFETY: `memory` outlives the context's forwards and nothing else writes it meanwhile.
-        unsafe { context.set_input_buffer(memory.as_mut_ptr(), memory.len() as u64) };
+        unsafe { context.set_input_buffer(memory.as_mut_ptr(), memory.len() as u64, None) }
+            .unwrap();
 
         forward(&context, 10);
 
@@ -2296,9 +2412,25 @@ mod input_tests {
         assert_eq!(context.input_peak(), 769);
 
         // A meta context issues nothing and states the input copies a capture would record.
+        let copies: Vec<_> = context
+            .take_input_copies()
+            .iter()
+            .map(|copy| {
+                (
+                    copy.offset(),
+                    copy.address(),
+                    copy.bytes(),
+                    copy.destination().is_none(),
+                )
+            })
+            .collect();
         assert_eq!(
-            context.take_input_copies(),
-            [(0, UNREAD, 3), (256, UNREAD, 300), (768, UNREAD, 1)]
+            copies,
+            [
+                (0, UNREAD, 3, true),
+                (256, UNREAD, 300, true),
+                (768, UNREAD, 1, true)
+            ]
         );
     }
 
@@ -2307,7 +2439,8 @@ mod input_tests {
         let mut memory = vec![0_u8; 1024];
         let context = Context::meta(None);
         // SAFETY: as above.
-        unsafe { context.set_input_buffer(memory.as_mut_ptr(), memory.len() as u64) };
+        unsafe { context.set_input_buffer(memory.as_mut_ptr(), memory.len() as u64, None) }
+            .unwrap();
 
         forward(&context, 10);
         forward(&context, 20);
@@ -2333,14 +2466,12 @@ mod input_tests {
         let mut memory = vec![0_u8; 512];
         let context = Context::meta(None);
         // SAFETY: as above.
-        unsafe { context.set_input_buffer(memory.as_mut_ptr(), memory.len() as u64) };
+        unsafe { context.set_input_buffer(memory.as_mut_ptr(), memory.len() as u64, None) }
+            .unwrap();
         let _guard = context.enter();
 
-        // SAFETY: the context is meta, so the destination is never written.
-        let refused = unsafe {
-            copy_to_device(UNREAD, &[1; 300]).unwrap();
-            copy_to_device(UNREAD, &[2; 300]).unwrap_err()
-        };
+        copy_to_device(&unread(300), &[1; 300]).unwrap();
+        let refused = copy_to_device(&unread(300), &[2; 300]).unwrap_err();
 
         assert!(matches!(
             refused,
@@ -2355,8 +2486,7 @@ mod input_tests {
 
     #[test]
     fn a_copy_with_no_context_installed_names_what_is_missing() {
-        // SAFETY: no context is installed, so nothing is written.
-        let refused = unsafe { copy_to_device(UNREAD, &[1]) }.unwrap_err();
+        let refused = copy_to_device(&unread(1), &[1]).unwrap_err();
         assert!(matches!(
             refused,
             Error::NoContext {
@@ -2415,6 +2545,50 @@ pub(crate) fn hold(lease: &Lease) {
             session.leases.hold(lease);
         }
     });
+}
+
+/// The keeper of the capture in progress on this thread: what a copy or fill recorded into its
+/// graph gives its leases to ([`platform::Recording`]), which the recording the capture makes
+/// keeps until its last replay ended ([`CudaRecording`]).
+pub(crate) struct Captured(());
+
+impl Captured {
+    /// The keeper of this thread's capture.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Platform`] when no capture is in progress on this thread: a copy recorded on a
+    /// stream another thread captures has no recording here to keep its leases.
+    pub(crate) fn current() -> Result<Self> {
+        if !capturing() {
+            return Err(platform::Error::InvalidArgument(
+                "a copy recorded into a graph needs the capture in progress on its thread".into(),
+            )
+            .into());
+        }
+        Ok(Self(()))
+    }
+}
+
+// SAFETY: the session of this thread's capture keeps every lease it accepts in the recording it
+// makes, which returns them only after its last replay ended.
+unsafe impl Keeper for Captured {
+    fn keep(&mut self, lease: Lease) -> platform::Result<()> {
+        SESSION.with(|session| match session.try_borrow_mut() {
+            Ok(mut session) => match session.as_mut() {
+                Some(session) => {
+                    session.leases.hold(&lease);
+                    Ok(())
+                }
+                None => Err(platform::Error::InvalidArgument(
+                    "a copy recorded into a graph after its thread's capture ended".into(),
+                )),
+            },
+            Err(_) => Err(platform::Error::InvalidArgument(
+                "a copy recorded into a graph while its capture is in use".into(),
+            )),
+        })
+    }
 }
 
 /// Whether a capture is in progress on this thread.

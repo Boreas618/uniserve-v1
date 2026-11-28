@@ -11,7 +11,7 @@ use std::sync::Arc;
 use engine::memory::client::{StorageClient, quota_limit};
 use engine::memory::graph_pool::GraphPool;
 use engine::runner::RunnerId;
-use platform::{DeviceId, DeviceRange, PinnedBuffer, Stream};
+use platform::{DeviceId, DeviceRange, Stream};
 use storage::{Claimant, Client, Item, Role, Scope};
 use testkit::StorageServer;
 
@@ -158,21 +158,11 @@ fn a_suspended_pool_is_restored_at_the_same_addresses_with_its_bytes() {
     // restore.
     let stream = Stream::new(device).unwrap();
     let written: Vec<u8> = (0..=255).collect();
-    let mut host = PinnedBuffer::new(device, written.len()).unwrap();
-    // SAFETY: the buffer is this test's alone, and no copy is in flight.
-    unsafe { host.as_mut_slice() }.copy_from_slice(&written);
-    // SAFETY: the host buffer and the region are mapped and at least as long as the copy,
-    // and the stream is waited for before either is touched again.
-    unsafe {
-        platform::memcpy_async(
-            region.ptr().address(),
-            host.address(),
-            written.len(),
-            &stream,
-        )
-    }
-    .unwrap();
-    stream.synchronize().unwrap();
+    let head = region.slice(0, written.len() as u64).unwrap();
+    platform::copy_from_host(&head, &written, &stream)
+        .unwrap()
+        .wait()
+        .unwrap();
 
     pool.suspend().unwrap();
     assert_eq!(pool.mapped(), 0);
@@ -183,19 +173,7 @@ fn a_suspended_pool_is_restored_at_the_same_addresses_with_its_bytes() {
     assert_eq!(pool.mapped(), mapped);
     assert_eq!(reserved(&client, device), mapped);
 
-    // SAFETY: as above; the copy has ended, so the buffer is this test's alone again.
-    unsafe { host.as_mut_slice() }.fill(0);
-    // SAFETY: as the copy to the device.
-    unsafe {
-        platform::memcpy_async(
-            host.address(),
-            region.ptr().address(),
-            written.len(),
-            &stream,
-        )
-    }
-    .unwrap();
-    stream.synchronize().unwrap();
-    // SAFETY: the copy has ended.
-    assert_eq!(unsafe { host.as_slice() }, written);
+    let mut read = vec![0_u8; written.len()];
+    platform::copy_to_host(&mut read, &head, &stream).unwrap();
+    assert_eq!(read, written);
 }

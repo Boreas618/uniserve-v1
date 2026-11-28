@@ -2143,11 +2143,11 @@ const TARGET: u64 = 5;
 struct HeldArena {
     stream: platform::Stream,
     /// What the stream waits for: it runs on once the flag holds 1.
-    flag: platform::DeviceAllocation,
+    flag: Arc<platform::DeviceAllocation>,
     /// The arena's memory, which the hooks it hands out share.
     cache: Arc<Mutex<crate::memory::pool::KvCacheMemory>>,
-    /// The device address of the arena's first byte.
-    base: u64,
+    /// The lease of the arena's view, from its first byte.
+    base: platform::Lease,
 }
 
 impl HeldArena {
@@ -2187,11 +2187,16 @@ impl HeldArena {
         )
         .unwrap();
         let arena = cache.view().typed(DType::U8).unwrap();
-        let base = ops::operand(&arena).unwrap().ptr().address();
+        let operand = ops::operand(&arena).unwrap();
+        let base = operand
+            .lease()
+            .unwrap()
+            .narrow(operand.ptr().address(), operand.byte_len().unwrap())
+            .unwrap();
 
         Self {
             stream,
-            flag: platform::DeviceAllocation::linear(device, 4).unwrap(),
+            flag: Arc::new(platform::DeviceAllocation::linear(device, 4).unwrap()),
             cache: Arc::new(Mutex::new(cache)),
             base,
         }
@@ -2209,46 +2214,30 @@ impl HeldArena {
     /// Fills page `index` with `byte` on a stream of its own, and waits for it.
     fn fill(&self, index: u64, byte: u8) {
         let side = platform::Stream::new(platform::DeviceId(0)).unwrap();
-        // SAFETY: the page lies inside the arena, which `self` keeps mapped; the fill is waited
-        // for before this returns.
-        unsafe {
-            platform::memset_d8(
-                self.base + index * PAGE_BYTES,
-                byte,
-                PAGE_BYTES as usize,
-                &side,
-            )
+        let page = self.base.slice(index * PAGE_BYTES, PAGE_BYTES).unwrap();
+        platform::fill_u8(&page, byte, &side)
+            .unwrap()
+            .wait()
             .unwrap();
-        }
-        side.synchronize().unwrap();
     }
 
     /// The bytes of page `index`, once the arena's stream has run everything queued on it.
     fn read(&self, index: u64) -> Vec<u8> {
         let mut bytes = vec![0_u8; PAGE_BYTES as usize];
         self.stream.synchronize().unwrap();
-        // SAFETY: the page lies inside the arena, which `self` keeps mapped; the vector holds
-        // its bytes and is read after the synchronization.
-        unsafe {
-            platform::memcpy_async(
-                bytes.as_mut_ptr() as u64,
-                self.base + index * PAGE_BYTES,
-                bytes.len(),
-                &self.stream,
-            )
-            .unwrap();
-        }
-        self.stream.synchronize().unwrap();
+        let page = self.base.slice(index * PAGE_BYTES, PAGE_BYTES).unwrap();
+        platform::copy_to_host(&mut bytes, &page, &self.stream).unwrap();
         bytes
     }
 
     /// Holds the arena's stream: nothing queued on it from now on runs before the release.
     fn hold(&self) {
-        // SAFETY: the flag lies inside its allocation, which `self` keeps until the stream ran
-        // its wait; the fill ends before the wait is queued.
-        unsafe { platform::memset_d32(self.flag.address(), 0, 1, &self.stream) }.unwrap();
-        self.stream.synchronize().unwrap();
-        let flag = platform::DevicePtr::from_address(self.flag.address());
+        // The fill ends before the wait is queued.
+        platform::fill_u32(&self.flag.lease(), 0, &self.stream)
+            .unwrap()
+            .wait()
+            .unwrap();
+        let flag = self.flag.lease().ptr();
         self.stream
             .wait_value32(flag, 1, platform::WaitValue::Equal)
             .unwrap();
@@ -2257,7 +2246,7 @@ impl HeldArena {
     /// Releases the arena's stream from another stream, and waits until it ran what it held.
     fn release(&self) {
         let side = platform::Stream::new(platform::DeviceId(0)).unwrap();
-        let flag = platform::DevicePtr::from_address(self.flag.address());
+        let flag = self.flag.lease().ptr();
         side.write_value32(flag, 1).unwrap();
         side.synchronize().unwrap();
         self.stream.synchronize().unwrap();

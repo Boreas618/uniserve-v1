@@ -105,7 +105,7 @@ impl HostPart {
     /// # Errors
     ///
     /// When the range lies outside the part.
-    pub(crate) fn range(&self, offset: u64, bytes: u64) -> Result<u64> {
+    pub(crate) fn range(&self, offset: u64, bytes: u64) -> Result<platform::Lease> {
         let length = u64::from(self.units) * self.bytes;
         if offset.checked_add(bytes).is_none_or(|end| end > length) {
             return Err(Error::Invalid(format!(
@@ -114,7 +114,7 @@ impl HostPart {
                 self.region
             )));
         }
-        Ok(self.storage.address() + offset)
+        Ok(self.storage.lease().slice(offset, bytes)?)
     }
 }
 

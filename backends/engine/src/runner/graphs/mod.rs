@@ -114,7 +114,7 @@ use ops::Generation;
 use ops::allocator::ALIGNMENT;
 use ops::breaks::BREAK;
 use ops::{Context, ContextGuard};
-use platform::{DeviceRange, Event, EventFlags, Lease, Stream};
+use platform::{DeviceRange, Event, EventFlags, Issued, Lease, Stream};
 use proto::report::KernelLaunch;
 use tensor::{DType, Device, Shape, Tensor};
 
@@ -131,9 +131,9 @@ pub(crate) type Table = Vec<(Cow<'static, str>, String, String)>;
 /// and its fingerprint (`ops::fingerprint`).
 type Recorded = Vec<(Cow<'static, str>, String, String, u64, u64)>;
 
-/// Input copies: `(offset in a slot's values, device address, bytes)` per copy, in the order the
-/// forward makes them.
-type Copies = Vec<(u64, u64, u64)>;
+/// Input copies, in the order the forward makes them: each from its offset in a slot's values to
+/// its destination ([`ops::InputCopy`]).
+type Copies = Vec<ops::InputCopy>;
 
 /// What a profile run found of each bucket it ran ([`Graphs::profile_run`]): its launch table,
 /// the most one compared call of it carves from a shadow region, and the values area its input
@@ -283,7 +283,7 @@ pub struct Graphs {
     /// The page-locked buffer eager forwards stage their host values through
     /// ([`Graphs::run_eager`]): allocated by the first forward that stages and kept for the
     /// later ones, so serving allocates no page-locked memory a call.
-    eager_staging: RefCell<Option<platform::PinnedBuffer>>,
+    eager_staging: RefCell<Option<Arc<platform::PinnedBuffer>>>,
     /// The device arena the forwards address by index, whose held extent each launch leases
     /// until the device ran it ([`Graphs::launch_leases`]); `None` for graphs lent no arena.
     arena: RefCell<Option<crate::memory::pool::Extent>>,
@@ -300,13 +300,14 @@ impl Graphs {
     /// What a launch on `cuda` holds until the device ran it: the region its context allocates
     /// from, which outlives these graphs' drop while the launch runs, and the arena's held
     /// extent, which a give-back of the arena's units waits for. Taken before the launch is
-    /// issued and returned behind it ([`Lease::return_behind`]).
-    fn launch_leases(&self, cuda: &Cuda) -> Vec<Lease> {
-        let mut leases = vec![cuda.region.clone()];
+    /// issued and returned behind a point recorded after it ([`Issued`]).
+    fn launch_leases(&self, cuda: &Cuda) -> Issued {
+        let mut issued = Issued::new(&cuda.stream);
+        issued.hold(cuda.region.clone());
         if let Some(extent) = self.arena.borrow().as_ref() {
-            leases.push(extent.lease());
+            issued.hold(extent.lease());
         }
-        leases
+        issued
     }
 
     /// Graphs that hold no device, serving `kernels`: profile runs, and captures and generation
@@ -329,8 +330,8 @@ impl Graphs {
 
     /// The device address of the runner's input tensors ([`Graphs::input_block`]); zero when
     /// they lie nowhere.
-    fn inputs_at(&self) -> u64 {
-        self.input_block.borrow().as_ref().map_or(0, Lease::address)
+    fn inputs_at(&self) -> Option<Lease> {
+        self.input_block.borrow().clone()
     }
 
     /// Graphs that capture and replay on `stream` with `kernels`.
@@ -1249,7 +1250,7 @@ impl Graphs {
 
     /// The input copies of `bucket`'s serving graph, as
     /// `(offset in the slot's values, device address, bytes)`; `None` for an uncaptured bucket.
-    pub fn input_copies(&self, bucket: &Bucket) -> Option<Vec<(u64, u64, u64)>> {
+    pub fn input_copies(&self, bucket: &Bucket) -> Option<Copies> {
         let state = self.state.borrow();
         state.served(bucket).map(|(_, graph)| graph.copies.clone())
     }
@@ -1444,13 +1445,15 @@ impl Graphs {
         // the commit.
         Self::refresh_executable(cuda.stream.device(), executable, &mut graph.costs)?;
 
-        buffer.issue(
+        // The copies and the launch return their leases behind one point, after the launch.
+        let mut held = self.launch_leases(cuda);
+        held.join(buffer.issue(
             slot,
             &cuda.stream,
-            self.inputs_at(),
+            self.inputs_at().as_ref(),
             copy_bytes,
             &graph.copies,
-        )?;
+        )?)?;
         buffer.release(slot, &cuda.stream)?;
 
         // Align all local ranks of a TP group right before `cuGraphLaunch` so Layer-0
@@ -1468,9 +1471,8 @@ impl Graphs {
         if let Some(step_id) = step {
             cuda.launching.sync_step(step_id);
         }
-        let held = self.launch_leases(cuda);
         let launched = bracket(&cuda.stream, step, || executable.launch(&*backend));
-        Lease::return_behind(held, &cuda.stream);
+        drop(held);
         launched??;
         cuda.traced_forward();
         cuda.done.record(&cuda.stream)?;
@@ -1537,20 +1539,26 @@ impl Graphs {
         };
         Self::refresh_executable(cuda.stream.device(), executable, &mut graph.costs)?;
 
+        let mut held = self.launch_leases(cuda);
         if let Some(slot) = slot {
             let Some(buffer) = buffer.as_mut() else {
                 return Err(Error::State("the graphs hold no input buffer"));
             };
-            buffer.issue(slot, &cuda.stream, self.inputs_at(), 0, &graph.copies)?;
+            held.join(buffer.issue(
+                slot,
+                &cuda.stream,
+                self.inputs_at().as_ref(),
+                0,
+                &graph.copies,
+            )?)?;
             buffer.release(slot, &cuda.stream)?;
         }
 
         let step = step.take();
         let backend = backend(&cuda.stream)?;
         let _guard = cuda.launching.enter();
-        let held = self.launch_leases(cuda);
         let launched = bracket(&cuda.stream, step, || executable.launch(&*backend));
-        Lease::return_behind(held, &cuda.stream);
+        drop(held);
         launched??;
         cuda.traced_forward();
         cuda.done.record(&cuda.stream)?;
@@ -1577,8 +1585,14 @@ impl Graphs {
         let cuda = self.cuda()?;
         let (slot, _, copy_bytes) = self.take_prepared(bucket)?;
 
-        self.with_buffer(|buffer| {
-            buffer.issue(slot, &cuda.stream, self.inputs_at(), copy_bytes, &[])
+        let copied = self.with_buffer(|buffer| {
+            buffer.issue(
+                slot,
+                &cuda.stream,
+                self.inputs_at().as_ref(),
+                copy_bytes,
+                &[],
+            )
         })?;
         self.lend_values(&cuda.launching, slot)?;
 
@@ -1590,12 +1604,13 @@ impl Graphs {
         cuda.launching.reset();
         // The forward's launches hold the region and the arena until the device ran them, not
         // until the host call returns.
-        let held = self.launch_leases(cuda);
+        let mut held = self.launch_leases(cuda);
+        held.join(copied)?;
         let outputs = bracket(&cuda.stream, step, || {
             let _guard = cuda.launching.enter();
             runner.forward(bucket)
         });
-        Lease::return_behind(held, &cuda.stream);
+        drop(held);
         let outputs = outputs?;
 
         // The forward's own copies read the slot, so the slot is free only behind them.
@@ -1630,19 +1645,20 @@ impl Graphs {
         let mut staging = self.eager_staging.borrow_mut();
         if staging_bytes > 0 && staging.as_ref().is_none_or(|held| held.len() < staging_bytes) {
             *staging = None;
-            *staging = Some(platform::PinnedBuffer::new(
+            *staging = Some(Arc::new(platform::PinnedBuffer::new(
                 cuda.stream.device(),
                 staging_bytes,
-            )?);
+            )?));
         }
         let pinned = staging.as_ref().filter(|_| staging_bytes > 0);
         if let Some(buf) = pinned {
             // SAFETY: `buf` stays alive and exclusively owned by this context until the stream
-            // synchronizes below and the buffer pointer is cleared.
+            // synchronizes below and the buffer pointer is cleared; the copies from it hold its
+            // lease.
             unsafe {
                 cuda.launching
-                    .set_input_buffer(buf.as_ptr(), buf.len() as u64)
-            };
+                    .set_input_buffer(buf.as_ptr(), buf.len() as u64, Some(buf.lease()))
+            }?;
         }
         cuda.launching.reset();
         let held = self.launch_leases(cuda);
@@ -1650,13 +1666,16 @@ impl Graphs {
             let _guard = cuda.launching.enter();
             f().map_err(Error::from)
         };
-        Lease::return_behind(held, &cuda.stream);
+        drop(held);
         // The forward is stated before the synchronize below, which observes it.
         cuda.traced_forward();
         if pinned.is_some() {
             let synced = cuda.stream.synchronize();
             // SAFETY: null withdraws the staging buffer once all copies completed.
-            unsafe { cuda.launching.set_input_buffer(std::ptr::null_mut(), 0) };
+            unsafe {
+                cuda.launching
+                    .set_input_buffer(std::ptr::null_mut(), 0, None)
+            }?;
             synced?;
         }
         cuda.done.record(&cuda.stream)?;
@@ -1907,16 +1926,17 @@ impl Graphs {
         // The region is the rehearsal's until the device passed what it issued there, which
         // the wait below covers.
         let _turn = service::lock(&region.turn);
-        let (memory, bytes) = (region.memory.address(), region.memory.len());
-        let (block, allocator) = split_region(&region.memory.lease(), self.inputs)?;
-        let base = block.address();
-        *self.input_block.borrow_mut() = Some(block);
+        let memory = region.memory.lease();
+        let (block, allocator) = split_region(&memory, self.inputs)?;
+        *self.input_block.borrow_mut() = Some(block.clone());
 
-        // SAFETY: the range is the allocation these graphs hold, which nothing else addresses.
-        unsafe { platform::memset_d8(memory, 0, bytes, &cuda.stream) }?;
+        // The rehearsal's fill and copies hold the region until the device passed them.
+        let mut held = platform::fill_u8(&memory, 0, &cuda.stream)?;
 
         let slot = self.fill_slot(|columns| runner.idle_inputs(bucket, columns))?;
-        self.with_buffer(|buffer| buffer.issue(slot, &cuda.stream, base, self.inputs, &[]))?;
+        held.join(self.with_buffer(|buffer| {
+            buffer.issue(slot, &cuda.stream, Some(&block), self.inputs, &[])
+        })?)?;
 
         let rehearsal = cuda.launching.rehearsal(cuda.stream.clone(), allocator)?;
         rehearsal.set_kernels(Arc::clone(kernels));
@@ -2119,8 +2139,15 @@ impl Graphs {
         let cuda = self.cuda()?;
         let serving = Arc::clone(&self.state.borrow().serving);
 
-        self.with_buffer(|buffer| {
-            buffer.issue(slot, &cuda.stream, self.inputs_at(), copy_bytes, &[])
+        // The copies hold the slot and the input tensors until the device passed them.
+        let _copied = self.with_buffer(|buffer| {
+            buffer.issue(
+                slot,
+                &cuda.stream,
+                self.inputs_at().as_ref(),
+                copy_bytes,
+                &[],
+            )
         })?;
         self.lend_values(&cuda.launching, slot)?;
 
@@ -2180,8 +2207,15 @@ impl Graphs {
         let held = Arc::clone(&self.state.borrow().serving);
 
         ops::comparison::lock(comparison).begin(changed.to_vec(), serving, judge);
-        self.with_buffer(|buffer| {
-            buffer.issue(slot, &cuda.stream, self.inputs_at(), copy_bytes, &[])
+        // The copies hold the slot and the input tensors until the device passed them.
+        let _copied = self.with_buffer(|buffer| {
+            buffer.issue(
+                slot,
+                &cuda.stream,
+                self.inputs_at().as_ref(),
+                copy_bytes,
+                &[],
+            )
         })?;
         self.lend_values(&cuda.launching, slot)?;
 
@@ -2306,13 +2340,13 @@ impl Graphs {
 
     /// Lends the values area of `slot` to `context` as its input buffer.
     fn lend_values(&self, context: &Context, slot: usize) -> Result<()> {
-        let (base, bytes) = self.with_buffer(|buffer| Ok(buffer.values_ptr(slot)))?;
+        let (base, bytes, lease) = self.with_buffer(|buffer| buffer.values_ptr(slot))?;
 
         // SAFETY: the area is `bytes` bytes of the ring's memory, which is replaced only by
         // `with_buffer`, before a slot is taken and lent again; nothing but the forwards of
         // this context writes it while the slot is taken, and the slot is taken again only once
-        // the stream has passed the copies that read it.
-        unsafe { context.set_input_buffer(base, bytes) };
+        // the stream has passed the copies that read it. Copies read it through `lease`.
+        unsafe { context.set_input_buffer(base, bytes, lease) }?;
         Ok(())
     }
 

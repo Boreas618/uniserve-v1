@@ -68,7 +68,7 @@ use ::storage::protocol::{
     FabricExport, Link, LinkBandwidth, LinkEnd, Priority, TaskFailure, TaskStatus, Throttle,
 };
 use evoserve::kv::Transport;
-use platform::{DeviceId, Ends, Event, EventFlags, Pitched, PitchedBatch, Stream, memcpy_async};
+use platform::{Behind, DeviceId, DevicePtr, DeviceRange, Pitched, PitchedBatch, Stream};
 
 use super::calibration::{Calibration, Cost, RemotePath, Sizing};
 use super::contexts::{Contexts, Hold};
@@ -155,6 +155,32 @@ impl End {
             }
             _ => Err("a copy's runner does not reach one of its ends".into()),
         }
+    }
+
+    /// A lease of the `bytes` from byte `offset` of the end, as `runner`'s copies reach them:
+    /// page-locked for host storage of this host, device memory otherwise. The lease shares a
+    /// handle of the end, which keeps its allocation mapped (and registered) in the session of
+    /// the GPU it holds for as long as the lease exists.
+    fn lease(&self, runner: Runner, offset: u64, bytes: u64) -> Result<platform::Lease, String> {
+        let first = self
+            .address(runner)?
+            .checked_add(offset)
+            .ok_or("a piece's range runs past the address space")?;
+        let bytes =
+            usize::try_from(bytes).map_err(|_| "a piece's range exceeds the address space")?;
+        let range = DeviceRange::new(DevicePtr::from_address(first), bytes);
+        let owner = Arc::new(self.clone());
+        // SAFETY: the end holds its allocation (`Mapping`, `Fabric`) and the hold of the GPU
+        // session that maps or registers it: the session's mapping or registration of the
+        // allocation is dropped only when the allocation's last handle drops (`forget_hook`)
+        // or the session closes after its last hold, neither of which happens while the lease
+        // shares this end. The server checked the piece's range against its allocation.
+        Ok(unsafe {
+            match self.on_host() {
+                true => platform::Lease::page_locked(owner, range),
+                false => platform::Lease::new(owner, range),
+            }
+        })
     }
 }
 
@@ -1055,67 +1081,55 @@ struct DeviceCopier {
 }
 
 impl Copier for DeviceCopier {
-    /// The blocking event recorded after the chunk's copy.
-    type Flight = Event;
+    /// The leases of the chunk's ends, behind the blocking point recorded after its copy.
+    type Flight = Behind;
 
     const ASYNCHRONOUS: bool = true;
 
-    fn submit(&mut self, piece: &Piece) -> Result<Event, String> {
-        let destination = piece.destination.address(self.runner)?;
-        let source = piece.source.address(self.runner)?;
-        // SAFETY: both ranges lie within allocations the piece holds
-        // mapped (the server checked every span against its allocation),
-        // and the piece is held until the event after the copy completed.
-        // The submitter keeps the source unchanged and the destination
-        // unread until the task ends.
-        let submitted = unsafe {
-            if piece.rows > 1 {
-                // Rows at a pitch run as one pitched copy; one with a host end is submitted on
-                // its own (`Ends`).
-                let ends = match piece.source.on_host() || piece.destination.on_host() {
-                    true => Ends::PageLocked,
-                    false => Ends::Device,
-                };
-                let mut batch = PitchedBatch::new(ends);
-                batch
-                    .push(Pitched {
-                        destination: destination + piece.destination_offset,
-                        destination_pitch: piece.destination_pitch as usize,
-                        destination_layer: 0,
-                        source: source + piece.source_offset,
-                        source_pitch: piece.source_pitch as usize,
-                        source_layer: 0,
-                        width: piece.bytes as usize,
-                        height: piece.rows as usize,
-                        depth: 1,
-                    })
-                    .and_then(|()| batch.submit(&self.stream))
-            } else {
-                memcpy_async(
-                    destination + piece.destination_offset,
-                    source + piece.source_offset,
-                    piece.bytes as usize,
-                    &self.stream,
-                )
-            }
+    fn submit(&mut self, piece: &Piece) -> Result<Behind, String> {
+        // Each end's lease spans the rows the piece copies: the last row starts `rows - 1`
+        // pitches past the first.
+        let span = |pitch: u64| (piece.rows - 1) * pitch + piece.bytes;
+        let destination = piece.destination.lease(
+            self.runner,
+            piece.destination_offset,
+            span(piece.destination_pitch),
+        )?;
+        let source =
+            piece
+                .source
+                .lease(self.runner, piece.source_offset, span(piece.source_pitch))?;
+
+        // The submitter keeps the source unchanged and the destination unread until the task
+        // ends. Rows at a pitch run as one pitched copy, which goes one layer per call when an
+        // end is host storage (the leases' kinds say which).
+        let submitted = if piece.rows > 1 {
+            let mut batch = PitchedBatch::new();
+            batch
+                .push(Pitched {
+                    destination,
+                    destination_pitch: piece.destination_pitch as usize,
+                    destination_layer: 0,
+                    source,
+                    source_pitch: piece.source_pitch as usize,
+                    source_layer: 0,
+                    width: piece.bytes as usize,
+                    height: piece.rows as usize,
+                    depth: 1,
+                })
+                .and_then(|()| batch.submit(&self.stream))
+        } else {
+            platform::copy(&destination, &source, &self.stream)
         };
-        if let Err(error) = submitted {
-            fatal("submitting a copy", &error);
+        // The thread blocks on the point when it waits for the copy, holding no core meanwhile.
+        match submitted.and_then(platform::Issued::behind) {
+            Ok(behind) => Ok(behind),
+            Err(error) => fatal("submitting a copy", &error),
         }
-        // The thread blocks on the event when it waits for the copy, holding
-        // no core meanwhile.
-        let completion = Event::new(EventFlags {
-            blocking: true,
-            ..EventFlags::default()
-        });
-        if let Err(error) = completion.record(&self.stream) {
-            fatal("recording a copy's completion", &error);
-        }
-        Ok(completion)
     }
 
-    fn complete(&mut self, _piece: &Piece, completion: Event) -> Copied {
-        if let Err(error) = completion.synchronize() {
+    fn complete(&mut self, _piece: &Piece, completion: Behind) -> Copied {
+        if let Err(error) = completion.wait() {
             fatal("waiting for a copy", &error);
         }
         Copied::Whole

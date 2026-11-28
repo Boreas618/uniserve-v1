@@ -88,22 +88,11 @@ impl StepRunner {
                 futures.len()
             )));
         }
-        let operand = ops::operand(future)?;
-        let stride = future.stride().first().copied().unwrap_or(width) as u64;
-        let address = operand.ptr().address() + u64::from(row) * stride * 4;
-
-        // SAFETY: `futures` outlives the stream's synchronization below, and `address` is the
-        // first element of the slot's row of the future table, `[slots + 1, width]` U32 on the
-        // stream's device, of which the copy writes the first `futures.len() <= width` elements.
-        unsafe {
-            platform::memcpy_async(
-                address,
-                futures.as_ptr() as u64,
-                std::mem::size_of_val(futures),
-                stream,
-            )?;
-        }
-        stream.synchronize()?;
+        // The copy writes the first `futures.len() <= width` elements of the slot's row of the
+        // future table, `[slots + 1, width]` U32.
+        let to = future_row(future, row, width)?.slice(0, std::mem::size_of_val(futures) as u64)?;
+        let bytes: &[u8] = bytemuck::cast_slice(futures);
+        platform::copy_from_host(&to, bytes, stream)?.wait()?;
         Ok(())
     }
 
@@ -121,18 +110,9 @@ impl StepRunner {
         };
         let future = self.slots.future();
         let width = future.dims().get(1).copied().unwrap_or(1);
-        let operand = ops::operand(future)?;
-        let stride = future.stride().first().copied().unwrap_or(width) as u64;
-        let address = operand.ptr().address() + u64::from(row) * stride * 4;
         let mut words = vec![0_u32; width];
-
-        // SAFETY: `words` outlives the stream's synchronization below, and `address` is the
-        // first element of the slot's row of the future table, `[slots + 1, width]` U32 on the
-        // stream's device, `width` elements long.
-        unsafe {
-            platform::memcpy_async(words.as_mut_ptr() as u64, address, width * 4, stream)?;
-        }
-        stream.synchronize()?;
+        let from = future_row(future, row, width)?;
+        platform::copy_to_host(bytemuck::cast_slice_mut(&mut words), &from, stream)?;
         Ok(words)
     }
 
@@ -256,4 +236,17 @@ impl StepRunner {
         runner.stream = self.stream.clone();
         Ok(runner)
     }
+}
+
+/// The lease of row `row` of `future`, the future table `[slots + 1, width]` U32: its `width`
+/// elements.
+///
+/// # Errors
+///
+/// A table over memory no owner lent, or a row past it.
+fn future_row(future: &Tensor, row: u32, width: usize) -> Result<platform::Lease> {
+    let stride = future.stride().first().copied().unwrap_or(width) as u64;
+    let start = u64::from(row) * stride * 4;
+    let table = crate::runner::span(future, start + width as u64 * 4)?;
+    Ok(table.slice(start, width as u64 * 4)?)
 }

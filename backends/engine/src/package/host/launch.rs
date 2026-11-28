@@ -94,21 +94,49 @@ fn page_copies(
     snapshot: &Tensor,
     keep: bool,
 ) -> Result<platform::CopyBatch, String> {
-    let base = ops::operand(arena).map_err(|error| error.to_string())?;
-    let rows = ops::operand(snapshot).map_err(|error| error.to_string())?;
+    let lease = |tensor: &Tensor| -> Result<platform::Lease, String> {
+        let operand = ops::operand(tensor).map_err(|error| error.to_string())?;
+        operand
+            .lease()
+            .cloned()
+            .ok_or_else(|| "a state over memory no owner lent".to_owned())
+    };
+    let (base, rows) = (lease(arena)?, lease(snapshot)?);
+    let arena_at = ops::operand(arena)
+        .map_err(|error| error.to_string())?
+        .ptr()
+        .address();
+    let rows_at = ops::operand(snapshot)
+        .map_err(|error| error.to_string())?
+        .ptr()
+        .address();
     let element = arena
         .dtype()
         .size_in_bytes()
         .ok_or_else(|| "a state of no whole-byte elements".to_owned())? as u64;
     let bytes = snapshot.dims().get(1).copied().unwrap_or(0) as u64 * element;
-    let mut copies = platform::CopyBatch::new(platform::Ends::Device);
+    let mut copies = platform::CopyBatch::new();
     for (row, &page) in pages.iter().enumerate() {
-        let state = base.ptr().address() + page;
-        let kept = rows.ptr().address() + row as u64 * bytes;
+        let failed = |error: platform::Error| error.to_string();
+        let state = base.narrow(arena_at + page, bytes).map_err(failed)?;
+        let kept = rows
+            .narrow(rows_at + row as u64 * bytes, bytes)
+            .map_err(failed)?;
         let (destination, source) = if keep { (kept, state) } else { (state, kept) };
-        copies.push(destination, source, bytes as usize);
+        copies.push(destination, source).map_err(failed)?;
     }
     Ok(copies)
+}
+
+/// The lease of the `bytes` from byte `offset` of `tensor`'s memory.
+fn tensor_span(tensor: &Tensor, offset: u64, bytes: u64) -> Result<platform::Lease, String> {
+    let operand = ops::operand(tensor).map_err(|error| error.to_string())?;
+    let lease = operand
+        .lease()
+        .ok_or_else(|| "a tensor over memory no owner lent".to_owned())?;
+    lease
+        .narrow(operand.ptr().address() + offset, bytes)
+        .map_err(|error| error.to_string())
 }
 
 /// Keeps the states of `pages` of `arena`, each `elements` wide, on `stream`.
@@ -120,13 +148,11 @@ fn page_snapshot(
 ) -> Result<Tensor, String> {
     let snapshot =
         ops::empty((pages.len(), elements), arena.dtype()).map_err(|error| error.to_string())?;
+    // Every source is one page's state inside the arena and every destination a row of the
+    // snapshot allocated above, disjoint from one another, read and written in stream order
+    // behind the forward's work on `stream`.
     let copies = page_copies(arena, pages, &snapshot, true)?;
-    if !copies.is_empty() {
-        // SAFETY: every source is one page's state inside the arena and every destination a row
-        // of the snapshot allocated above, disjoint from one another, read and written in stream
-        // order behind the forward's work on `stream`.
-        unsafe { copies.submit(stream) }.map_err(|error| error.to_string())?;
-    }
+    drop(copies.submit(stream).map_err(|error| error.to_string())?);
     Ok(snapshot)
 }
 
@@ -137,13 +163,11 @@ fn page_scatter(
     snapshot: &Tensor,
     stream: &platform::Stream,
 ) -> Result<(), String> {
+    // `pages` holds each page once and the base places pages disjoint, so the destinations are
+    // disjoint states of the arena; the sources are the snapshot's rows, written before in
+    // stream order.
     let copies = page_copies(arena, pages, snapshot, false)?;
-    if !copies.is_empty() {
-        // SAFETY: `pages` holds each page once and the base places pages disjoint, so the
-        // destinations are disjoint states of the arena; the sources are the snapshot's rows,
-        // written before in stream order.
-        unsafe { copies.submit(stream) }.map_err(|error| error.to_string())?;
-    }
+    drop(copies.submit(stream).map_err(|error| error.to_string())?);
     Ok(())
 }
 
@@ -158,21 +182,10 @@ fn active_plane_slots(
         return Ok(Vec::new());
     }
     let raw: Vec<u32> = if !matches!(slots.device(), Device::Cpu) {
-        let operand = ops::operand(slots).map_err(|error| error.to_string())?;
         let mut host = vec![0_u32; count];
-        // SAFETY: `host` holds `count` u32 values and the event synchronize below completes before read.
-        unsafe {
-            platform::memcpy_async(
-                host.as_mut_ptr() as u64,
-                operand.ptr().address(),
-                count * std::mem::size_of::<u32>(),
-                stream,
-            )
+        let from = tensor_span(slots, 0, (count * std::mem::size_of::<u32>()) as u64)?;
+        platform::copy_to_host(bytemuck::cast_slice_mut(&mut host), &from, stream)
             .map_err(|error| error.to_string())?;
-        }
-        let copied = platform::Event::new(platform::EventFlags::default());
-        copied.record(stream).map_err(|error| error.to_string())?;
-        copied.synchronize().map_err(|error| error.to_string())?;
         host
     } else {
         slots
@@ -206,27 +219,15 @@ fn gather_plane_rows(
     let width = ops::abi::bytes(plane.dtype())
         .ok_or_else(|| format!("plane dtype {:?} has no whole-byte width", plane.dtype()))?
         as usize;
-    let row_bytes = row_elems * width;
-    let src = ops::operand(plane)
-        .map_err(|error| error.to_string())?
-        .ptr()
-        .address();
-    let dst = ops::operand(&snapshot)
-        .map_err(|error| error.to_string())?
-        .ptr()
-        .address();
+    let row_bytes = (row_elems * width) as u64;
+    // `slot < total_rows` was verified by `active_plane_slots`.
+    let mut copies = platform::CopyBatch::new();
     for (i, &slot) in slots.iter().enumerate() {
-        // SAFETY: `slot < total_rows` was verified by `active_plane_slots`.
-        unsafe {
-            platform::memcpy_async(
-                dst + (i * row_bytes) as u64,
-                src + (slot * row_bytes) as u64,
-                row_bytes,
-                stream,
-            )
-            .map_err(|error| error.to_string())?;
-        }
+        let to = tensor_span(&snapshot, i as u64 * row_bytes, row_bytes)?;
+        let from = tensor_span(plane, slot as u64 * row_bytes, row_bytes)?;
+        copies.push(to, from).map_err(|error| error.to_string())?;
     }
+    drop(copies.submit(stream).map_err(|error| error.to_string())?);
     Ok(snapshot)
 }
 
@@ -243,27 +244,15 @@ fn scatter_plane_rows(
     let width = ops::abi::bytes(plane.dtype())
         .ok_or_else(|| format!("plane dtype {:?} has no whole-byte width", plane.dtype()))?
         as usize;
-    let row_bytes = row_elems * width;
-    let dst = ops::operand(plane)
-        .map_err(|error| error.to_string())?
-        .ptr()
-        .address();
-    let src = ops::operand(snapshot)
-        .map_err(|error| error.to_string())?
-        .ptr()
-        .address();
+    let row_bytes = (row_elems * width) as u64;
+    // `slot < total_rows` and `snapshot` holds `slots.len()` contiguous rows.
+    let mut copies = platform::CopyBatch::new();
     for (i, &slot) in slots.iter().enumerate() {
-        // SAFETY: `slot < total_rows` and `snapshot` holds `slots.len()` contiguous rows.
-        unsafe {
-            platform::memcpy_async(
-                dst + (slot * row_bytes) as u64,
-                src + (i * row_bytes) as u64,
-                row_bytes,
-                stream,
-            )
-            .map_err(|error| error.to_string())?;
-        }
+        let to = tensor_span(plane, slot as u64 * row_bytes, row_bytes)?;
+        let from = tensor_span(snapshot, i as u64 * row_bytes, row_bytes)?;
+        copies.push(to, from).map_err(|error| error.to_string())?;
     }
+    drop(copies.submit(stream).map_err(|error| error.to_string())?);
     Ok(())
 }
 

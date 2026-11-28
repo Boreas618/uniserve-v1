@@ -58,7 +58,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use platform::{DeviceId, DevicePtr, DeviceRange, Lease, Stream, memset_d8};
+use platform::{DeviceId, DevicePtr, DeviceRange, Lease, Stream};
 use tensor::{DType, Tensor};
 
 use super::segments::{self, PlaneSegment};
@@ -125,7 +125,8 @@ struct DeviceArena {
 ///
 /// It also lends the region to the launches that address it by index ([`Extent::lease`]): a
 /// replay or an eager forward leases the held extent as it is issued and returns the lease once
-/// the device ran it ([`Lease::return_behind`]), and a give-back waits for every lease that
+/// the device ran it ([`platform::Issued`]), as does every copy and fill of its pages
+/// ([`Arena::range`]), and a give-back waits for every lease that
 /// reaches the units it gives back ([`Extent::wait_returned`]) before it unmaps them. A graph does
 /// not lease the region for its life: its pages are reached by index, through tables the arena
 /// keeps inside the extent, so a launch, not a graph, is what still reaches a unit after the
@@ -207,7 +208,7 @@ impl Extent {
 
     /// A launch's lease of the region's held extent as it is now, `[0, bytes)` of the arena:
     /// what a replay or an eager forward that addresses the region by index holds until the
-    /// device ran it ([`Lease::return_behind`]). An arena of no device lends a range at address
+    /// device ran it ([`platform::Issued`]). An arena of no device lends a range at address
     /// zero, which no launch reads; an arena whose storage was dropped lends an empty lease.
     pub(crate) fn lease(&self) -> Lease {
         let storage = match &self.0.storage {
@@ -399,12 +400,13 @@ impl Arena {
             );
         }
 
+        // Each range lies in the storage just taken, mapped since it was created for this rank.
+        let mut zeroed = platform::Issued::new(stream);
         for (offset, bytes) in &created {
-            // SAFETY: each range lies in the storage just taken, mapped since it was created for
-            // this rank; the stream is drained below.
-            unsafe { memset_d8(storage.address() + offset, 0, *bytes as usize, stream) }?;
+            let range = storage.lease().slice(*offset, *bytes)?;
+            zeroed.join(platform::fill_u8(&range, 0, stream)?)?;
         }
-        stream.synchronize()?;
+        zeroed.wait()?;
 
         let extent = Extent::new(0, Some(&storage));
         let arena = Self {
@@ -519,15 +521,18 @@ impl Arena {
             .map_or(0, |device| device.storage.address() + offset)
     }
 
-    /// The device address of the `bytes` from byte `offset` of the arena, checked to lie in
-    /// memory the arena maps: the region's held extent or the step pages after the region
-    /// ([`addressable`]), never a unit of a segment the arena gave back.
+    /// A lease of the `bytes` from byte `offset` of the arena, checked to lie in memory the
+    /// arena maps: the region's held extent or the step pages after the region
+    /// ([`addressable`]), never a unit of a segment the arena gave back. A range of the held
+    /// extent is leased from the extent's ledger ([`Extent::lease`]), so a give-back of its units
+    /// waits until the device passed the copy or fill that holds the lease; the step pages, which
+    /// the arena maps for its life, are leased from its storage.
     ///
     /// # Errors
     ///
     /// A range that reaches a given-back unit or past the arena's view, or an arena of no
     /// device.
-    pub(crate) fn range(&self, offset: u64, bytes: u64) -> Result<u64> {
+    pub(crate) fn range(&self, offset: u64, bytes: u64) -> Result<Lease> {
         let device = self.device()?;
         let held = self.held_bytes();
         if !addressable((held, self.region_bytes(), self.bytes()), offset, bytes) {
@@ -538,7 +543,11 @@ impl Arena {
                 self.bytes()
             )));
         }
-        Ok(device.storage.address() + offset)
+        let lease = match offset + bytes <= held {
+            true => self.extent.lease(),
+            false => device.storage.lease(),
+        };
+        Ok(lease.narrow(device.storage.address() + offset, bytes)?)
     }
 
     /// The arena's view: what a kernel addresses its pages through.
@@ -864,12 +873,15 @@ impl SplitRestore {
         owner.restore_segments(&config, &self.storage, &self.indices)?;
 
         let (first, bytes) = self.range;
-        // SAFETY: the range is the segments just created, mapped at their addresses in the
-        // storage this work holds; the stream is drained below.
-        let zeroed =
-            unsafe { memset_d8(self.storage.address() + first, 0, bytes as usize, stream) }
-                .map_err(Error::from)
-                .and_then(|()| stream.synchronize().map_err(Error::from));
+        // The range is the segments just created, mapped at their addresses in the storage this
+        // work holds.
+        let zeroed = self
+            .storage
+            .lease()
+            .slice(first, bytes)
+            .and_then(|range| platform::fill_u8(&range, 0, stream))
+            .and_then(platform::Issued::wait)
+            .map_err(Error::from);
         if let Err(error) = zeroed {
             owner
                 .release_segments(&config, &self.storage, &self.indices)

@@ -97,8 +97,8 @@ mod tests {
         const BYTES: usize = 256 << 20;
         let device = DeviceId(0);
         let stream = Stream::new(device)?;
-        let storage = DeviceAllocation::linear(device, BYTES)?;
-        let host = PinnedBuffer::new(device, BYTES)?;
+        let storage = std::sync::Arc::new(DeviceAllocation::linear(device, BYTES)?);
+        let host = std::sync::Arc::new(PinnedBuffer::new(device, BYTES)?);
         let _ = take_us();
 
         let timing = EventFlags {
@@ -107,19 +107,15 @@ mod tests {
         };
         let (start, end) = (Event::new(timing), Event::new(timing));
         start.record(&stream)?;
-        let mut batch = platform::CopyBatch::new(platform::Ends::PageLocked);
-        batch.push(host.address(), storage.address(), BYTES / 2);
-        batch.push(
-            host.address() + (BYTES / 2) as u64,
-            storage.address() + (BYTES / 2) as u64,
-            BYTES / 2,
-        );
-        // SAFETY: both allocations hold `BYTES` and outlive the copies, which the test waits
-        // for; nothing else reads or writes them.
-        unsafe { batch.submit(&stream)? };
+        let half = (BYTES / 2) as u64;
+        let (host, storage) = (host.lease(), storage.lease());
+        let mut batch = platform::CopyBatch::new();
+        batch.push(host.slice(0, half)?, storage.slice(0, half)?)?;
+        batch.push(host.slice(half, half)?, storage.slice(half, half)?)?;
+        let copied = batch.submit(&stream)?;
         end.record(&stream)?;
         record(start, end);
-        stream.synchronize()?;
+        copied.wait()?;
 
         assert!(take_us() > 0, "the batch's copies were not counted");
         assert_eq!(take_us(), 0, "a batch's copies are counted once");

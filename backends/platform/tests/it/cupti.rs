@@ -5,8 +5,10 @@ use std::ffi::c_void;
 use platform::cupti::activity::{StreamActivity, take};
 use platform::{
     Capture, CaptureMode, Device, DeviceId, HandleType, LaunchConfig, Library, PinnedBuffer,
-    Protection, SegmentedMapping, Stream, memcpy_async,
+    Protection, SegmentedMapping, Stream,
 };
+
+use crate::{at, locked};
 
 use crate::gpu::exclusive_driver;
 
@@ -76,7 +78,15 @@ fn a_graph_traced_whole_replays_after_its_storage_is_remapped() {
         executable.launch(&stream).unwrap();
     }
     // SAFETY: the copy reads the remapped storage into the pinned buffer of its size.
-    unsafe { memcpy_async(host.address(), storage.address(), 32, &stream) }.unwrap();
+    unsafe {
+        platform::copy(
+            &locked(host.address(), 32),
+            &at(storage.address(), 32),
+            &stream,
+        )
+        .map(drop)
+    }
+    .unwrap();
     stream.synchronize().unwrap();
     assert_eq!(words(&host), vec![7; 8]);
 

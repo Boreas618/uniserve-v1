@@ -448,7 +448,7 @@ fn prepared_values(graphs: &Graphs, bytes: usize) -> Vec<u8> {
         panic!("inputs are prepared");
     };
     let slot = *slot;
-    let (base, length) = state.buffer.as_mut().unwrap().values_ptr(slot);
+    let (base, length, _) = state.buffer.as_mut().unwrap().values_ptr(slot).unwrap();
     assert!(bytes as u64 <= length);
 
     // SAFETY: the area is `length` bytes of the ring's host memory, which the borrow keeps.
@@ -620,8 +620,7 @@ fn a_capture_records_the_profile_run_s_launches_and_the_forward_s_input_copies()
         assert_eq!(copies.len(), 1);
 
         // The one host value is the first copy of the forward: offset zero of the values.
-        let (offset, _, length) = copies[0];
-        assert_eq!((offset, length), (0, bytes));
+        assert_eq!((copies[0].offset(), copies[0].bytes()), (0, bytes));
     }
 
     assert_eq!(
@@ -655,7 +654,8 @@ fn a_capture_whose_launches_differ_from_the_profile_run_is_refused() {
 fn prepare_inputs_writes_each_replay_s_host_values_where_the_input_copies_read() {
     let (mut runner, _) = captured();
     let bucket = Bucket::decode(4, true);
-    let (offset, _, bytes) = runner.graphs.input_copies(&bucket).unwrap()[0];
+    let copy = runner.graphs.input_copies(&bucket).unwrap()[0].clone();
+    let (offset, bytes) = (copy.offset(), copy.bytes());
     assert_eq!(offset, 0);
 
     for bound in [32_u32, 48] {
@@ -683,7 +683,7 @@ fn a_matching_step_is_prepared_only_when_it_launches_what_its_graph_captured() {
     // this step's values where the capture's copy reads them.
     runner.bound.set(40);
     assert!(runner.graphs.prepare_matching(&runner, &bucket).unwrap());
-    let (_, _, bytes) = runner.graphs.input_copies(&bucket).unwrap()[0];
+    let bytes = runner.graphs.input_copies(&bucket).unwrap()[0].bytes();
     let expected: Vec<u8> = std::iter::repeat_n(40_f32, ROWS)
         .flat_map(f32::to_ne_bytes)
         .collect();

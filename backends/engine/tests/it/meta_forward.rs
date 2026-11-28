@@ -840,7 +840,7 @@ fn a_host_tensor_moved_to_the_device_writes_its_bytes_into_the_input_buffer() {
     let mut memory = vec![0_u8; 1024];
     let context = meta_context(None);
     // SAFETY: `memory` outlives the context's forwards and nothing else writes it meanwhile.
-    unsafe { context.set_input_buffer(memory.as_mut_ptr(), memory.len() as u64) };
+    unsafe { context.set_input_buffer(memory.as_mut_ptr(), memory.len() as u64, None) }.unwrap();
 
     copy_inputs(&context, 5);
 
@@ -867,7 +867,7 @@ fn a_host_tensor_moved_to_the_device_writes_its_bytes_into_the_input_buffer() {
     let copies: Vec<(u64, u64)> = context
         .take_input_copies()
         .into_iter()
-        .map(|(offset, _, bytes)| (offset, bytes))
+        .map(|copy| (copy.offset(), copy.bytes()))
         .collect();
     assert_eq!(copies, [(0, 12), (256, 300)]);
 }

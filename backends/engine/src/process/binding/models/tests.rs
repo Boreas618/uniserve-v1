@@ -142,18 +142,13 @@ fn device_bytes(tensor: &Tensor, device: DeviceId) -> Vec<u8> {
     let mut bytes = vec![0_u8; length];
     let stream = Stream::new(device).unwrap();
 
-    // SAFETY: the vector holds `length` writable bytes, read only after the stream completed the
-    // copy; the copy fails, and the test with it, when nothing is mapped at the weight's address.
-    unsafe {
-        platform::memcpy_async(
-            bytes.as_mut_ptr() as u64,
-            operand.ptr().address(),
-            length,
-            &stream,
-        )
+    // The copy reads the weight through the tensor's lease.
+    let from = operand
+        .lease()
+        .unwrap()
+        .narrow(operand.ptr().address(), length as u64)
         .unwrap();
-    }
-    stream.synchronize().unwrap();
+    platform::copy_to_host(&mut bytes, &from, &stream).unwrap();
     bytes
 }
 

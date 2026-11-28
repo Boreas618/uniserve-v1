@@ -419,8 +419,8 @@ struct Landed(Mutex<Option<Result<BatchOutput>>>);
 struct Landing {
     flight: Flight,
     batch: Arc<Batch>,
-    /// The event behind the copy of the step's outputs to the host.
-    event: Arc<platform::Event>,
+    /// The point behind the copy of the step's outputs to the host.
+    event: platform::Watch,
     /// Asynchronous copy waits issued with this batch alone, awaited here on the lander thread
     /// rather than on the device worker thread.
     copy_waits: Vec<Arc<CopyWait>>,

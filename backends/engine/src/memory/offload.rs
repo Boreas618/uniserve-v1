@@ -406,14 +406,13 @@ impl HostLayers {
         slots.import_segments(&imports)?;
 
         let stream = platform::Stream::new(device)?;
+        // Each slot's range is mapped above and written by nothing else yet.
+        let mut zeroed = platform::Issued::new(&stream);
         for slot in 0..ops::offload::SLOTS {
-            // SAFETY: the slot's range is mapped above and written by nothing else yet; the fill
-            // completes before the synchronization returns.
-            unsafe {
-                platform::memset_d8(slots.address() + (slot * extent) as u64, 0, extent, &stream)?;
-            }
+            let range = slots.lease().slice((slot * extent) as u64, extent as u64)?;
+            zeroed.join(platform::fill_u8(&range, 0, &stream)?)?;
         }
-        stream.synchronize()?;
+        zeroed.wait()?;
         Ok(slots)
     }
 

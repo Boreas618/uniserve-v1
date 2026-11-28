@@ -73,7 +73,7 @@ use std::sync::{Arc, Mutex};
 use evoserve::model::Decoding;
 use evoserve::processor::{Decoded, Muxing};
 use evoserve::request::Media;
-use platform::{CopyBatch, Ends, Event, EventFlags, Stream};
+use platform::{Event, EventFlags, Stream};
 use proto::MappedMedia;
 use proto::request::ArtifactMedia as _;
 use proto::request::RequestId;
@@ -762,12 +762,9 @@ impl MediaRunner {
                 )));
             }
 
-            let mut batch = CopyBatch::new(Ends::Pageable);
-            batch.push(super::address(buffer)?, bytes.as_ptr() as u64, bytes.len());
-            // SAFETY: the source is `bytes`, alive until the stream synchronizes below; the
-            // destination is the request's buffer just allocated, which no call reads yet.
-            unsafe { batch.submit(stream) }?;
-            stream.synchronize()?;
+            // The destination is the request's buffer just allocated, which no call reads yet.
+            let to = super::span(buffer, bytes.len() as u64)?;
+            platform::copy_from_host(&to, &bytes, stream)?.wait()?;
         }
         Ok(())
     }
@@ -922,10 +919,8 @@ impl MediaRunner {
             };
             let buffer = tensor(name)?;
             let size = bytes(buffer) as usize;
-            let range = platform::DeviceRange::new(
-                platform::DevicePtr::from_address(super::address(buffer)?),
-                size,
-            );
+            // The buffer's range, as its lease lends it.
+            let range = super::span(buffer, size as u64)?.range();
             let peer = i32::try_from(peer)
                 .map_err(|_| Error::Invariant(format!("rank {peer} past what NCCL addresses")))?;
             match sends {
@@ -1328,21 +1323,22 @@ impl MediaRunner {
         let inward = self.state_copies(pages, held, media)?;
         let outward: Vec<super::DeviceCopy> = inward
             .iter()
-            .map(|&(slot, state, bytes)| (state, slot, bytes))
+            .map(|(slot, state)| (state.clone(), slot.clone()))
             .collect();
-        // SAFETY: each run lies in the slot's live page, the request's buffer or the captured
-        // state, which the runner keeps mapped and nothing else writes while its stream passes
-        // the call.
-        unsafe { super::issue(&inward, self.stream.as_ref()) }?;
+        // Each run lies in the slot's live page, the request's buffer or the captured state,
+        // which nothing else writes while the runner's stream passes the call; the copies hold
+        // them until the device passed them.
+        let copied_in = super::issue(&inward, self.stream.as_ref())?;
         self.graphs.replay(bucket)?;
-        // SAFETY: as above.
-        unsafe { super::issue(&outward, self.stream.as_ref()) }?;
+        let copied_out = super::issue(&outward, self.stream.as_ref())?;
+        drop((copied_in, copied_out));
         Ok(())
     }
 
     /// The runs between the slot's contexts a captured call of `media` reads and writes and the
-    /// captured state, `(slot's address, state's address, bytes)`: each overwritten context's
-    /// live page in `pages` and each content context's rows among `held`'s buffers.
+    /// captured state, `(slot's lease, state's lease)`: each overwritten context's live page in
+    /// `pages` and each content context's rows among `held`'s buffers; none for a runner of no
+    /// device, whose contexts are still checked.
     fn state_copies(
         &self,
         pages: &[Option<Tensor>],
@@ -1367,7 +1363,11 @@ impl MediaRunner {
                     media.frames, media.width, media.height, context.name
                 )));
             };
-            copies.push((super::address(lent)?, super::address(state)?, bytes(lent)));
+            // A runner of no device issues no copy, and its meta tensors lend no memory.
+            if self.stream.is_some() {
+                let length = bytes(lent);
+                copies.push((super::span(lent, length)?, super::span(state, length)?));
+            }
         }
         Ok(copies)
     }
@@ -1634,16 +1634,11 @@ impl MediaRunner {
             "a runner that holds no device reads no buffer",
         ))?;
         let mut host = vec![0u8; bytes];
-        let mut batch = CopyBatch::new(Ends::Pageable);
-        batch.push(
-            host.as_mut_ptr() as u64,
-            super::address(tensor)? + offset as u64,
-            bytes,
-        );
-        // SAFETY: the destination is `host`, alive until the stream synchronizes below, and the
-        // source lies in the buffer the runner holds, written by calls the stream ordered before.
-        unsafe { batch.submit(stream) }?;
-        stream.synchronize()?;
+        // The source lies in the buffer the runner holds, written by calls the stream ordered
+        // before.
+        let from =
+            super::span(tensor, (offset + bytes) as u64)?.slice(offset as u64, bytes as u64)?;
+        platform::copy_to_host(&mut host, &from, stream)?;
         Ok(host)
     }
 
@@ -1652,14 +1647,10 @@ impl MediaRunner {
         let stream = self.stream.as_ref().ok_or(Error::State(
             "a runner that holds no device reads no buffer",
         ))?;
-        let size = bytes(tensor) as usize;
-        let mut host = vec![0u8; size];
-        let mut batch = CopyBatch::new(Ends::Pageable);
-        batch.push(host.as_mut_ptr() as u64, super::address(tensor)?, size);
-        // SAFETY: the destination is `host`, alive until the stream synchronizes below, and the
-        // source is the buffer the runner holds, written by calls the stream ordered before.
-        unsafe { batch.submit(stream) }?;
-        stream.synchronize()?;
+        let size = bytes(tensor);
+        let mut host = vec![0u8; size as usize];
+        // The source is the buffer the runner holds, written by calls the stream ordered before.
+        platform::copy_to_host(&mut host, &super::span(tensor, size)?, stream)?;
         Ok(host)
     }
 }
@@ -1830,10 +1821,12 @@ fn allocate(model: &PackageModel, media: &Arc<Media>, stream: Option<&Stream>) -
         let dtype = crate::package::element(buffer.dtype);
         let tensor = ops::empty(buffer.extents.clone(), dtype)?;
         if let Some(stream) = stream {
-            // SAFETY: the range is the tensor just allocated, which nothing else addresses yet.
-            unsafe {
-                platform::memset_d8(super::address(&tensor)?, 0, bytes(&tensor) as usize, stream)?;
-            }
+            // The tensor was just allocated; nothing else addresses it yet.
+            drop(platform::fill_u8(
+                &super::span(&tensor, bytes(&tensor))?,
+                0,
+                stream,
+            )?);
         }
         workspace.push((buffer.name, tensor));
     }
@@ -1855,15 +1848,13 @@ fn allocate(model: &PackageModel, media: &Arc<Media>, stream: Option<&Stream>) -
 fn upload(values: &[u32], stream: Option<&Stream>) -> Result<Tensor> {
     let tensor = ops::empty(vec![values.len()], DType::U32)?;
     if let Some(stream) = stream {
-        let mut batch = CopyBatch::new(Ends::Pageable);
-        batch.push(
-            super::address(&tensor)?,
-            values.as_ptr() as u64,
-            values.len() * 4,
-        );
-        // SAFETY: the source is `values`, read during the call; the destination the tensor just
-        // allocated.
-        unsafe { batch.submit(stream) }?;
+        // The source is read during the call; the destination is the tensor just allocated.
+        let bytes: Vec<u8> = values
+            .iter()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect();
+        let to = super::span(&tensor, bytes.len() as u64)?;
+        drop(platform::copy_from_host(&to, &bytes, stream)?);
     }
     Ok(tensor)
 }
@@ -1881,15 +1872,12 @@ fn allocate_state(captures: &Captures, stream: Option<&Stream>) -> Result<Vec<Op
             };
             let tensor = ops::empty(extents.clone(), *dtype)?;
             if let Some(stream) = stream {
-                // SAFETY: the range is the tensor just allocated, which nothing else addresses.
-                unsafe {
-                    platform::memset_d8(
-                        super::address(&tensor)?,
-                        0,
-                        bytes(&tensor) as usize,
-                        stream,
-                    )?;
-                }
+                // The tensor was just allocated; nothing else addresses it.
+                drop(platform::fill_u8(
+                    &super::span(&tensor, bytes(&tensor))?,
+                    0,
+                    stream,
+                )?);
             }
             Ok(Some(tensor))
         })

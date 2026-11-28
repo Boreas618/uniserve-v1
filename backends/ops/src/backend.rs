@@ -193,10 +193,9 @@ fn from_host(storage: &CpuStorage, asked: Option<usize>) -> Result<CudaStorage> 
     let bytes = host_bytes(storage);
     let device = CudaStorage::allocate_unused(bytes.len() as u64, storage.dtype(), asked)?;
 
-    // SAFETY: the address is the block just allocated for exactly these bytes. The storage that
-    // owns it is returned to the caller's tensor, which the forward keeps for as long as a
-    // kernel or a recorded input copy reads it.
-    unsafe { context::copy_to_device(device.address(), bytes)? };
+    // The block was just allocated for exactly these bytes; the copy reaches it through the
+    // block's lease.
+    context::copy_to_device(&device, bytes)?;
     Ok(device)
 }
 
@@ -350,7 +349,7 @@ impl CudaStorage {
     }
 
     /// A meta storage of `elements` elements of `dtype` stated at `address`.
-    fn meta_at(address: u64, elements: usize, dtype: DType) -> Result<Self> {
+    pub(crate) fn meta_at(address: u64, elements: usize, dtype: DType) -> Result<Self> {
         Ok(Self {
             address,
             bytes: byte_length(dtype, elements as u64)?,
@@ -558,26 +557,29 @@ impl CudaStorage {
     ///
     /// # Safety
     ///
-    /// Any bit pattern is a value of `T`, and the storage's address holds its bytes on the
-    /// stream's device.
+    /// Any bit pattern is a value of `T`.
     unsafe fn read_as<T: Copy>(&self, stream: &Stream) -> Result<Vec<T>> {
         let count = self.bytes as usize / size_of::<T>();
+        let source = self
+            .lease()
+            .ok_or(Error::Unleased {
+                address: self.address,
+            })?
+            .narrow(self.address, (count * size_of::<T>()) as u64)?;
+
         let mut values = Vec::<T>::with_capacity(count);
-
-        // SAFETY: the vector's buffer holds `count` elements of `T`, which are the bytes copied,
-        // and it is not read before the stream has finished the copy.
+        // SAFETY: the buffer holds `count` elements of `T`; zeroing them first makes each a value
+        // of `T` (any bit pattern is one, as the caller states) and its bytes initialized.
         unsafe {
-            platform::memcpy_async(
-                values.as_mut_ptr() as u64,
-                self.address,
-                count * size_of::<T>(),
-                stream,
-            )?;
+            std::ptr::write_bytes(values.as_mut_ptr(), 0, count);
+            values.set_len(count);
         }
-        stream.synchronize()?;
-
-        // SAFETY: the copy wrote every one of the `count` elements.
-        unsafe { values.set_len(count) };
+        // SAFETY: the vector's elements are `count * size_of::<T>()` initialized bytes, borrowed
+        // mutably for the copy, which completes before `copy_to_host` returns.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(values.as_mut_ptr().cast::<u8>(), size_of_val(&*values))
+        };
+        platform::copy_to_host(bytes, &source, stream)?;
         Ok(values)
     }
 }

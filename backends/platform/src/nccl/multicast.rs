@@ -13,10 +13,11 @@ use std::time::{Duration, Instant};
 
 use super::UniqueId;
 use crate::driver::{CuResult, Driver, driver, in_context, reserve_addresses};
+use crate::memory::copy::memset_d8;
 use crate::sys::cuda as sys;
 use crate::{
     DeviceAllocation, DeviceAttribute, DeviceId, DevicePtr, DeviceRange, Error, Lease, Lender,
-    PrimaryContext, Result, Stream, lock, memset_d8, reclaim,
+    PrimaryContext, Result, Stream, lock, reclaim,
 };
 
 /// Upper bound a rank waits for peers in [`MulticastRank::rendezvous`] before
