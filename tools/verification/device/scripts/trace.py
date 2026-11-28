@@ -9,8 +9,9 @@ marked. For each, a module `MC_<name>` in a work directory states the run as the
 `Steps` of `DeviceTrace.tla`, and TLC follows it: the check passes when TLC reaches the run's end
 (it reports `Unfinished` violated), with every taken input an action of `Device.tla` and every
 refused one an input the model cannot take either, and with `TypeOK`, `NoUnmappedUse`,
-`ReportCovers` and `NoRace` holding in every state. A run longer than `--limit` inputs (default
-3000) is checked on its first `--limit` inputs, which the verdict states.
+`ReportCovers`, `NoRace`, `NoUninitRead` and `NoStaleEntry` holding in every state. A run longer
+than `--limit` inputs (default 3000) is checked on its first `--limit` inputs, which the verdict
+states.
 
 Prints one line per run: ok, or FAIL with TLC's verdict; exits non-zero on any FAIL.
 """
@@ -47,6 +48,7 @@ def parse(path, limit):
             "m": False,
             "l": 0,
             "p": 0,
+            "E": frozenset(),
             "refused": refused,
         }
         args = words[1:]
@@ -86,6 +88,8 @@ def value(item):
         return "TRUE" if item else "FALSE"
     if isinstance(item, int):
         return str(item)
+    if isinstance(item, (set, frozenset)):
+        return "{" + ", ".join(str(x) for x in sorted(item)) + "}"
     return f'"{item}"'
 
 
@@ -118,7 +122,7 @@ MCSteps == <<
 """
     (work / f"MC_{name}.tla").write_text(module)
     config = f"""CONSTANTS
-    Streams = {{{", ".join(str(s) for s in range(streams))}}}
+    Streams = {{{", ".join(str(s) for s in range(max(streams, 1)))}}}
     Ranks = {{{", ".join(str(r) for r in range(ranks))}}}
     NoRank = {ranks}
     Ranges = {{{", ".join(str(x) for x in range(len(direct)))}}}
@@ -129,6 +133,11 @@ MCSteps == <<
     MaxItems = {max(items.values(), default=0) + 1}
     MaxLeases = {grants + 1}
     MaxEpoch = {maps + 1}
+    Units = {{}}
+    Entries = {{}}
+    NoUnit = 0
+    TableStream = 0
+    MaxGrow = 0
     Hazards = {{}}
     Steps <- MCSteps
 
@@ -140,6 +149,8 @@ INVARIANTS
     NoUnmappedUse
     ReportCovers
     NoRace
+    NoUninitRead
+    NoStaleEntry
     Unfinished
 
 CHECK_DEADLOCK TRUE
