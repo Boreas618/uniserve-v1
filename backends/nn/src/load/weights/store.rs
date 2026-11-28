@@ -14,11 +14,23 @@
 //!
 //! ## The key
 //!
-//! Retained weights are keyed by exactly four inputs: the identity of every checkpoint file whose
-//! bytes produced the weight, the element type the weight has after conversion, the layout name,
-//! and the weight's region in its logical tensor. No kernel name or revision enters the key: a
-//! kernel update keeps every retained weight. A change of element type, quantization, layout or
-//! checkpoint therefore changes the key, and a change of an operator's kernel does not.
+//! Retained weights are keyed by their logical identity and their region: the identity of every
+//! checkpoint file whose bytes produced the weight, the checkpoint tensors it holds, the element
+//! type the weight has after conversion and the layout name (the identity), and the indices of
+//! each logical tensor it holds ([`Region`]). No kernel name or revision enters the key: a kernel
+//! update keeps every retained weight. A change of element type, quantization, layout or
+//! checkpoint therefore changes the key, and a change of an operator's kernel does not. The region
+//! is the logical one, whatever read produced it, so two reads of the same indices of the same
+//! tensors in the same representation are one weight.
+//!
+//! ## The declared layout
+//!
+//! A weight's bytes are the row-major concatenation of its regions' local tensors, each the
+//! Cartesian product of its runs, arranged in the weight's [`Layout`] over the extents the weight
+//! is read in ([`WeightKey::shape`]). That is the weight's whole layout, so the key alone states
+//! where every logical element lies in the bytes: what each parallel configuration holds of a
+//! tensor is its regions, and a row-major [`Layout`] is the canonical form every other layout
+//! converts from ([`arrange`](super::arrange)) and back ([`canonical`](super::canonical)).
 //!
 //! ## Publishing
 //!
@@ -42,7 +54,7 @@ pub use evoserve::checkpoint::{Layout, Padding, Rows, Tiles};
 use sha2::{Digest, Sha256};
 use tensor::{DType, Shape, Tensor};
 
-use super::super::shards::{FileIdentity, TensorLocation, numel};
+use super::super::shards::{FileIdentity, TensorLocation};
 use crate::error::{Error, Result};
 
 /// Where a weight's bytes come from: one region of one checkpoint tensor, or whole tensors fused
@@ -163,27 +175,219 @@ impl fmt::Display for Provenance {
     }
 }
 
-/// What retained storage files a weight under.
+/// The indices of one logical tensor a weight holds: per axis of the tensor, the runs of indices
+/// in the order the weight holds them. The weight holds their Cartesian product, row-major, so
+/// a run's local positions follow the runs before it on its axis.
+///
+/// A tensor-parallel shard holds one run of its split axis and every index of the others; a
+/// selection of experts in another order holds one run per expert of the expert axis.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Region {
+    /// The logical tensor's name: the checkpoint tensor, or the table a model computes.
+    pub tensor: String,
+    /// The logical tensor's extents.
+    pub extents: Vec<u64>,
+    /// Per axis, the runs `(start, count)` of indices held, in local order.
+    pub runs: Vec<Vec<(u64, u64)>>,
+}
+
+impl Region {
+    /// Every index of the tensor `tensor` of `extents`.
+    pub fn whole(tensor: impl Into<String>, extents: &[u64]) -> Self {
+        Self {
+            tensor: tensor.into(),
+            extents: extents.to_vec(),
+            runs: extents.iter().map(|extent| vec![(0, *extent)]).collect(),
+        }
+    }
+
+    /// The local tensor's extents: per axis, the indices its runs hold.
+    pub fn local(&self) -> Vec<u64> {
+        self.runs
+            .iter()
+            .map(|runs| runs.iter().map(|(_, count)| count).sum())
+            .collect()
+    }
+
+    /// The elements the region holds.
+    pub fn numel(&self) -> u64 {
+        self.local().iter().product()
+    }
+
+    /// The region one box of the tensor `tensor` of `extents` is: `counts` indices from `start`
+    /// along each axis.
+    fn of_box(tensor: &str, extents: &[u64], start: &[u64], counts: &[u64]) -> Self {
+        Self {
+            tensor: tensor.to_owned(),
+            extents: extents.to_vec(),
+            runs: start
+                .iter()
+                .zip(counts)
+                .map(|(start, count)| vec![(*start, *count)])
+                .collect(),
+        }
+    }
+
+    /// Appends `next`, a box of the same tensor the weight holds right after this region,
+    /// when the two are one Cartesian product in row-major order: they differ along one axis
+    /// only, every axis before it holds one index in both, and `next`'s run continues this
+    /// region's runs along it. Returns whether `next` was appended.
+    fn extend(&mut self, next: &Self) -> bool {
+        if next.tensor != self.tensor || next.extents != self.extents {
+            return false;
+        }
+        let Some(axis) = (0..self.runs.len()).find(|&axis| self.runs[axis] != next.runs[axis])
+        else {
+            return false;
+        };
+        let local = self.local();
+        let joins = (0..self.runs.len()).all(|other| {
+            if other == axis {
+                return next.runs[axis].len() == 1;
+            }
+            let one = self.runs[other].len() == 1 && self.runs[other] == next.runs[other];
+            one && (other > axis || local[other] == 1)
+        });
+        if !joins {
+            return false;
+        }
+
+        // A run that continues the last one merges with it.
+        let (start, count) = next.runs[axis][0];
+        let runs = &mut self.runs[axis];
+        match runs.last_mut() {
+            Some((last, held)) if *last + *held == start => *held += count,
+            _ => runs.push((start, count)),
+        }
+        true
+    }
+}
+
+impl fmt::Display for Region {
+    /// `tensor[extents]{runs of axis 0;runs of axis 1;…}`, each run `start+count`.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}{:?}{{", self.tensor, self.extents)?;
+        for (axis, runs) in self.runs.iter().enumerate() {
+            if axis > 0 {
+                formatter.write_str(";")?;
+            }
+            for (index, (start, count)) in runs.iter().enumerate() {
+                if index > 0 {
+                    formatter.write_str(",")?;
+                }
+                write!(formatter, "{start}+{count}")?;
+            }
+        }
+        formatter.write_str("}")
+    }
+}
+
+/// The regions a weight holds, in order, of the contiguous element ranges `ranges` it is read as:
+/// each range `(tensor, extents, elements)` a run of the row-major elements of a tensor of those
+/// extents. Consecutive boxes that are one Cartesian product are one region ([`Region::extend`]),
+/// so a column block read row by row is one region, as the rows of a whole tensor are.
+pub(crate) fn regions(
+    ranges: impl IntoIterator<Item = (String, Vec<u64>, std::ops::Range<u64>)>,
+) -> Vec<Region> {
+    let mut regions: Vec<Region> = Vec::new();
+    for (tensor, extents, elements) in ranges {
+        for (start, counts) in row_major_boxes(&extents, elements.start, elements.end) {
+            let next = Region::of_box(&tensor, &extents, &start, &counts);
+            if let Some(last) = regions.last_mut()
+                && last.extend(&next)
+            {
+                continue;
+            }
+            regions.push(next);
+        }
+    }
+    regions
+}
+
+/// The boxes of a row-major tensor of `extents` whose elements, in row-major order, are
+/// `first..last`, in that order: each its first index and its extents per axis, at most two a
+/// level of the tensor's axes.
+fn row_major_boxes(extents: &[u64], first: u64, last: u64) -> Vec<(Vec<u64>, Vec<u64>)> {
+    fn split(
+        extents: &[u64],
+        first: u64,
+        last: u64,
+        prefix: &mut Vec<u64>,
+        boxes: &mut Vec<(Vec<u64>, Vec<u64>)>,
+    ) {
+        if first >= last {
+            return;
+        }
+        let Some((&outer, inner)) = extents.split_first() else {
+            // A scalar's one element.
+            boxes.push((prefix.clone(), Vec::new()));
+            return;
+        };
+        let size: u64 = inner.iter().product();
+        if size == 0 || outer == 0 {
+            return;
+        }
+
+        // Whole rows of the outer axis between a partial first row and a partial last one.
+        let whole = |row: u64, count: u64, prefix: &[u64], boxes: &mut Vec<_>| {
+            let mut start = prefix.to_vec();
+            start.push(row);
+            start.extend(std::iter::repeat_n(0, inner.len()));
+            let mut counts = vec![1; prefix.len()];
+            counts.push(count);
+            counts.extend_from_slice(inner);
+            boxes.push((start, counts));
+        };
+        let (mut row, offset) = (first / size, first % size);
+        let (end_row, end_offset) = (last / size, last % size);
+        if row == end_row {
+            prefix.push(row);
+            split(inner, offset, end_offset, prefix, boxes);
+            prefix.pop();
+            return;
+        }
+        if offset > 0 {
+            prefix.push(row);
+            split(inner, offset, size, prefix, boxes);
+            prefix.pop();
+            row += 1;
+        }
+        if end_row > row {
+            whole(row, end_row - row, prefix, boxes);
+        }
+        if end_offset > 0 {
+            prefix.push(end_row);
+            split(inner, 0, end_offset, prefix, boxes);
+            prefix.pop();
+        }
+    }
+
+    let mut boxes = Vec::new();
+    split(extents, first, last, &mut Vec::new(), &mut boxes);
+    boxes
+}
+
+/// What retained storage files a weight under: its logical identity (files, tensors, element
+/// type, layout, provenance) and its regions.
 ///
 /// Its text ([`fmt::Display`]) is the name the store keeps the bytes by, so a field's spelling
 /// there is fixed for as long as stored weights are to be found again.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct WeightKey {
-    /// The identity of every checkpoint file the weight was read from, in part order.
+    /// The identity of every checkpoint file the weight was read from, one per tensor of
+    /// [`Self::tensors`] that a file holds, in their order.
     pub files: Vec<FileIdentity>,
     /// The element type of the retained bytes.
     pub dtype: DType,
     /// The layout of the retained bytes.
     pub layout: Layout,
-    /// The checkpoint tensors' names, in fused order (one name for a plain region).
+    /// The checkpoint tensors' names, each once, in the order the weight first holds them.
     pub tensors: Vec<String>,
-    /// The first element of the weight's region in the logical tensor.
-    pub start: u64,
-    /// The extents of the region in the logical tensor.
+    /// The extents the weight is read in, before its layout pads them ([`Layout::extents`]):
+    /// the matrices a layout other than the row-major one arranges are its last two axes.
     pub shape: Shape,
-    /// The source rows' stride in elements, when the region is a strided sub-matrix. Two
-    /// gatherings of one tensor differ in it, so they cannot collide in retained storage.
-    pub stride: Option<u64>,
+    /// The indices of each logical tensor the weight holds, in the order its bytes hold them.
+    pub regions: Vec<Region>,
     /// What produced the bytes, for a weight no checkpoint file names.
     ///
     /// `None` for a weight read from a checkpoint, whose files and region are its provenance,
@@ -202,28 +406,58 @@ impl std::hash::Hash for WeightKey {
         self.dtype.hash(state);
         self.layout.hash(state);
         self.tensors.hash(state);
-        self.start.hash(state);
         self.shape.dims().hash(state);
-        self.stride.hash(state);
+        self.regions.hash(state);
         self.provenance.hash(state);
     }
 }
 
 impl WeightKey {
-    /// The region's text: the tensors, the element range and the extents, as diagnostics name a
-    /// weight.
+    /// The region's text: every region the weight holds and the extents it is read in, as
+    /// diagnostics name a weight.
     pub(super) fn region(&self) -> String {
-        let mut region = format!(
-            "{}[{}..{}]{:?}",
-            self.tensors.join("+"),
-            self.start,
-            self.start + numel(&self.shape),
-            self.shape.dims()
-        );
-        if let Some(stride) = self.stride {
-            region.push_str(&format!("|stride_{stride}"));
+        let regions = self
+            .regions
+            .iter()
+            .map(Region::to_string)
+            .collect::<Vec<_>>()
+            .join("+");
+        format!("{regions}{:?}", self.shape.dims())
+    }
+
+    /// The digest of what determines the values of the logical tensor `tensor` the weight holds,
+    /// in the weight's element type: for a tensor read from a checkpoint, the identity of the
+    /// file that holds it, its name and the element type; for a weight computed from several
+    /// tensors or by a module, the whole identity of the key but its layout and regions.
+    ///
+    /// Two weights whose regions of a tensor have one fingerprint hold the same values at the
+    /// same logical indices, whatever layout and parallel configuration each holds them in.
+    pub fn fingerprint(&self, tensor: &str) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        let mut text = |text: &str| {
+            digest.update((text.len() as u64).to_le_bytes());
+            digest.update(text.as_bytes());
+        };
+        text("evoserve-weight-tensor");
+        text(tensor);
+        text(ops::abi::name(self.dtype));
+
+        let read = self.provenance.is_none() && self.files.len() == self.tensors.len();
+        match self.tensors.iter().position(|name| name == tensor) {
+            Some(index) if read => text(self.files[index].as_str()),
+            _ => {
+                for file in &self.files {
+                    text(file.as_str());
+                }
+                for name in &self.tensors {
+                    text(name);
+                }
+                if let Some(provenance) = &self.provenance {
+                    text(&provenance.to_string());
+                }
+            }
         }
-        region
+        digest.finalize().into()
     }
 }
 
@@ -237,9 +471,10 @@ impl fmt::Display for WeightKey {
             .join("+");
         write!(
             formatter,
-            "{files}|{}|{}|{}",
+            "{files}|{}|{}|{}|{}",
             ops::abi::name(self.dtype),
             self.layout,
+            self.tensors.join("+"),
             self.region()
         )?;
 

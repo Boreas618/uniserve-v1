@@ -1,12 +1,14 @@
 //! The weight manifests ranks retain, and the source epoch they make.
 //!
 //! A rank that retains its weights at its host's Storage Server retains,
-//! beside its chunks, a manifest: host bytes of JSON text under the name
-//! [`NAME`] that state the manifest's [`VERSION`], the digest of what
-//! determines each tensor's bytes (`fingerprints`, by tensor name),
-//! the rank's tensors as its library describes them, and
-//! its storages ([`RetainedStorage`]): each one's device among the rank's
-//! devices, layout and chunks. The worker writes it; the ranks of an epoch
+//! beside them, a manifest for each of its devices: host bytes of JSON text
+//! under the name [`NAME`] that state the manifest's [`VERSION`], the digest
+//! of what determines each tensor's values (`fingerprints`, by the tensor a
+//! field names before its `/`), and its storages ([`RetainedStorage`]):
+//! each one's device, layout and chunks. A weight is one storage of one
+//! chunk, keyed by the record its GPU's copy is retained under, at its
+//! offset in the allocation that holds it. The engine writes it
+//! (`engine::memory::manifest`); the ranks of an epoch
 //! that receives weights and the ranks a daemon prepares it with
 //! read the storages of every manifest an epoch retains as the source epoch
 //! of a copy manifest ([`sources`]), all from the same listing and texts and
@@ -19,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Epoch, Gpu, Rank, Storage};
 use crate::Key;
-use crate::records::{Sharing, Location};
+use crate::records::{Location, Sharing};
 use crate::transfer::{LinkBandwidth, Listing, TensorListing};
 
 /// The name a rank's manifest is retained under, by which the manifests an
@@ -28,13 +30,14 @@ pub const NAME: &str = "weights manifest";
 
 /// The version of the manifest the worker writes and reads; a manifest of
 /// another version names no storage.
-pub const VERSION: u64 = 7;
+pub const VERSION: u64 = 8;
 
 /// One retained storage of a manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetainedStorage {
-    /// The index of the storage's device among the rank's devices; `None`
-    /// for the host region of a stack streamed from host storage.
+    /// The index of the storage's device among the devices the manifest
+    /// describes (one per manifest a rank's device writes); `None` for the
+    /// host region of a stack streamed from host storage.
     pub device: Option<usize>,
     #[serde(flatten)]
     pub storage: Storage,
@@ -50,7 +53,9 @@ struct Read {
 }
 
 /// The weights one epoch retains on a host, as the source epoch of a copy
-/// manifest, and the links its Transfer Server measured between the GPUs.
+/// manifest, and the links its Transfer Server measured between the GPUs:
+/// none on a host whose Transfer Server copies by no calibration, where a
+/// manifest maps what each GPU retains and copies nothing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Sources {
     pub epoch: Epoch,
@@ -80,8 +85,9 @@ pub struct Transfer {
 /// those the reading rank holds: a rank that leaves out tensors another
 /// rank holds selects fewer storages, at other positions. `read` returns
 /// the text of the host bytes of a key (`None` when the server no longer
-/// retains them). Returns `None` when the epoch retains no such storage,
-/// or no Transfer Server runs to copy them.
+/// retains them). Returns `None` when the epoch retains no such storage. A
+/// weight that lies on a GPU is a source there whatever links are measured:
+/// a target maps it in place without a copy.
 ///
 /// # Errors
 ///
@@ -93,14 +99,11 @@ pub fn sources<E>(
     fingerprints: &BTreeMap<String, String>,
     mut read: impl FnMut(Key) -> Result<Option<String>, E>,
 ) -> Result<Option<Sources>, E> {
-    let Some(links) = listing
+    let links = listing
         .transfer
         .as_ref()
         .map(|transfer| transfer.links.clone())
-        .filter(|links| !links.is_empty())
-    else {
-        return Ok(None);
-    };
+        .unwrap_or_default();
     let retains = |tensor: &TensorListing| {
         tensor.access == Sharing::Shared
             && tensor.retainers.iter().any(|retainer| {

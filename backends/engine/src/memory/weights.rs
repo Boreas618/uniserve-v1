@@ -8,16 +8,24 @@
 //!
 //! ## The key
 //!
-//! A weight is filed under the digest of [`nn::WeightKey`]'s text ([`storage_key`]): the
-//! identity of every checkpoint file the weight was read from, the element type the loader
-//! resolved, the layout the reading operator declares, and the region inside the logical
-//! tensor. No kernel's name or revision enters it, so a generation that changes which kernel
-//! reads a weight finds the weight retained; a change of mathematics, precision or format
-//! changes the element type, the layout or the checkpoint, and the key with it.
+//! A weight is filed under the digest of [`nn::WeightKey`]'s text ([`storage_key`]): its logical
+//! identity (the identity of every checkpoint file the weight was read from, the tensors, the
+//! element type the loader resolved and the layout the reading operator declares) and its
+//! regions, the indices of each logical tensor it holds. No kernel's name or revision enters it,
+//! so a generation that changes which kernel reads a weight finds the weight retained; a change
+//! of mathematics, precision or format changes the element type, the layout or the checkpoint,
+//! and the key with it, and another parallel configuration's shard is another region.
 //!
 //! A record names the allocation on the GPU that published it, so each GPU keeps a copy of its
 //! own under the key of that GPU (`storage::key::device_weight`): two ranks of one host never
 //! read one allocation across the link between their devices.
+//!
+//! ## The manifest
+//!
+//! Each load a store finishes retains, beside the weights, the manifest of the weights it maps on
+//! its device ([`manifest`]): every weight's layout in logical tensors and the record it lies
+//! in. The manifests an epoch retains are the source epoch another epoch's copy manifest is
+//! computed from (`storage::manifest::weights::sources`).
 //!
 //! ## The allocations
 //!
@@ -69,6 +77,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -81,6 +90,7 @@ use crate::error::report;
 use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::client::{StorageClient, byte_tensor};
+use crate::memory::manifest;
 use crate::memory::offload::{HostLayers, Plan, Scope};
 use crate::memory::room::RoomAsk;
 use service::lock;
@@ -234,6 +244,9 @@ struct State {
     /// Of the weights published, how many were packed, and the allocations they share.
     packed: usize,
     packed_allocations: usize,
+    /// The key of the weights manifest the store retains for its device's weights
+    /// ([`WeightStore::finish`]).
+    manifest: Option<Key>,
 }
 
 /// A rank's retained weights on one device: the mappings of the weights it serves from, and
@@ -497,8 +510,81 @@ impl WeightStore {
             state.staged_tables = Some(loaded_tables);
         }
 
+        let order = std::mem::take(&mut state.order);
+        self.retain_manifest(&mut state, &order)?;
+
         self.planned_remaining.store(0, Ordering::Relaxed);
-        Ok(std::mem::take(&mut state.order))
+        Ok(order)
+    }
+
+    /// Retains the manifest of the weights `order` names that this store maps on its device
+    /// ([`manifest`]): host bytes beside the weights, under the name the copy manifest reads the
+    /// source epochs of weights by, and ends the retention of the manifest it retained before,
+    /// when that one differs. A weight the model writes after the load or an offloaded layer
+    /// stack holds in host storage lies on no device of a source and is not listed; a read-only
+    /// store publishes nothing.
+    ///
+    /// # Errors
+    ///
+    /// When a weight's layout cannot be stated, or the Storage Server refuses the manifest's
+    /// storage or its put.
+    fn retain_manifest(&self, state: &mut State, order: &[(WeightKey, bool)]) -> Result<()> {
+        if self.readonly.is_some() {
+            return Ok(());
+        }
+
+        let mut listed = BTreeSet::new();
+        let mut retained = Vec::new();
+        for (key, writable) in order {
+            if *writable || self.offloaded(key).is_some() {
+                continue;
+            }
+            let record = self.key(key);
+            let Some(mapping) = state.mapped.get(&record) else {
+                continue;
+            };
+            if listed.insert(record) {
+                retained.push((key, manifest::storage(key, record, mapping.offset)?));
+            }
+        }
+        if retained.is_empty() {
+            return Ok(());
+        }
+
+        let text = manifest::text(&retained)?;
+        let key = manifest::key(&text);
+        if state.manifest == Some(key) {
+            return Ok(());
+        }
+
+        let length = text.len() as u64;
+        let (storage, _, descriptor) = self.client.call(
+            "creating the host storage of the weights manifest",
+            |client| client.allocate(Location::Host { numa_node: None }, length, None),
+        )?;
+        std::fs::File::from(descriptor)
+            .write_all_at(text.as_bytes(), 0)
+            .map_err(|error| Error::Invalid(format!("writing the weights manifest: {error}")))?;
+        let record = byte_tensor(
+            key,
+            storage::manifest::weights::NAME.to_owned(),
+            0,
+            length,
+            Sharing::Shared,
+        );
+        self.client
+            .call("publishing the weights manifest", |client| {
+                client.put(vec![storage], vec![record])
+            })?;
+        self.client.record_retained([key]);
+
+        if let Some(previous) = state.manifest.replace(key) {
+            self.client.end_retention(
+                &BTreeSet::from([previous]),
+                "releasing a superseded weights manifest",
+            )?;
+        }
+        Ok(())
     }
 
     /// Ends a load that will not serve: returns the weights it reached, in its order, for the
@@ -1394,9 +1480,8 @@ mod tests {
             dtype,
             layout: Layout::ROW_MAJOR,
             tensors: vec![tensor.to_owned()],
-            start: 0,
             shape: Shape::from((4, 8)),
-            stride: None,
+            regions: vec![nn::Region::whole(tensor, &[4, 8])],
             provenance: None,
         }
     }
@@ -1434,6 +1519,16 @@ mod tests {
             ..base.clone()
         };
         assert_ne!(storage_key(&base), storage_key(&other));
+        // Other rows of the same tensor: another tensor-parallel rank's shard.
+        let shard = WeightKey {
+            regions: vec![nn::Region {
+                tensor: "model.layers.0.mlp.up".to_owned(),
+                extents: vec![8, 8],
+                runs: vec![vec![(4, 4)], vec![(0, 8)]],
+            }],
+            ..base.clone()
+        };
+        assert_ne!(storage_key(&base), storage_key(&shard));
     }
 
     /// A load beside the weights the server retains takes room for the others alone: a

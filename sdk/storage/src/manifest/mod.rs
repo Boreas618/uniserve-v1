@@ -324,8 +324,10 @@ pub struct Request {
     /// Server reports it from its host's calibration (the listing's `transfer.links`): from
     /// its start for the links within its host, from their first use for the links from
     /// another host's device or host storage (over the NVLink fabric, or READ). A copy within
-    /// one GPU takes the link from it to itself, and every link a block may
-    /// take must be measured.
+    /// one GPU takes the link from it to itself. A block copies only over a
+    /// measured link, which the Transfer Server copies by: a block no source
+    /// reaches over one is [`Missing`], and a chunk the target's GPU retains
+    /// already is mapped whatever is measured.
     pub links: Vec<LinkBandwidth>,
 }
 

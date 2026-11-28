@@ -14,9 +14,9 @@
 //! | [`exclusive`] | [`ExclusiveStorage`](exclusive::ExclusiveStorage): how an owner takes exclusive storage, at the server or local to the process |
 //! | [`host_pages`] | [`HostPart`](host_pages::HostPart): a rank's mapping of its part of one host region |
 //! | [`division`] | How a GPU's quota is divided when a rank starts: the weights, the runners' regions, the storages sized by request slots, and the cache's units from what remains |
-//! | [`latent`] | The host latent region: the size of its units and of the rank's part, and the copy manifest of a trajectory saved under another parallel configuration |
 //! | [`graph_pool`] | [`GraphPool`](graph_pool::GraphPool): the runners' regions and the resident pool of one device, mapped at fixed addresses and reserved in the GPU's quota |
 //! | [`weights`] | [`WeightStore`](weights::WeightStore): the retained weights of one device, which `nn::WeightLoader` publishes to and maps from |
+//! | [`manifest`] | The weights manifest a rank retains beside its weights: each weight's bytes stated as the copy manifest's fields of logical tensors |
 //! | [`offload`] | [`HostLayers`](offload::HostLayers): the layer stack a rank's blocks keep in host storage (`weights = "host"`), its weights' host copies and the device slots its layers stream through |
 //! | [`reload`] | A second load of a serving model: its order compared with the one that serves, and the load that publishes what changed for an update in place |
 //! | [`room`] | [`RoomAsk`](room::RoomAsk): a starting rank's ask for room in its GPU's quota, which the epoch serving beside it gives back, and the figures it asks with |
@@ -54,6 +54,7 @@ pub mod division;
 pub mod exclusive;
 pub mod graph_pool;
 pub(crate) mod host_pages;
+pub(crate) mod manifest;
 pub mod offload;
 pub mod pool;
 pub mod reload;
