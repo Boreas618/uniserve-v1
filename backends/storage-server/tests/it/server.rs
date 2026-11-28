@@ -40,13 +40,23 @@ pub(crate) fn transfer_child(
     settings: &::storage::ServerSettings,
     calibration: storage_server::transfer::Calibration,
 ) -> Children {
+    transfer_child_of(NODE, settings, calibration)
+}
+
+/// [`transfer_child`] of a server that serves the node `node`: an address of this host at
+/// which other hosts reach its Transfer Engine.
+pub(crate) fn transfer_child_of(
+    node: &str,
+    settings: &::storage::ServerSettings,
+    calibration: storage_server::transfer::Calibration,
+) -> Children {
     Children {
         program: helper(),
-        node: NODE.to_owned(),
+        node: node.to_owned(),
         connector: None,
         transfer: Some(storage_server::transfer::Options::of(
             settings,
-            NODE,
+            node,
             Some(calibration),
         )),
     }
@@ -73,9 +83,14 @@ impl Running {
     }
 
     /// A server that serves with `settings`, runs `children` and accepts other hosts on every
-    /// address of this host, which they reach at this host's name ([`Running::tcp`]).
-    pub(crate) fn reachable(settings: ::storage::Settings, children: Option<Children>) -> Self {
-        Self::listening(settings, |_| {}, children, "0.0.0.0:0")
+    /// address of this host, serving the node `node`: an address of this host that they reach,
+    /// which it states as its endpoint ([`Running::tcp`]).
+    pub(crate) fn reachable(
+        settings: ::storage::Settings,
+        children: Option<Children>,
+        node: &str,
+    ) -> Self {
+        Self::listening(settings, |_| {}, children, ("0.0.0.0:0", node))
     }
 
     /// A server that `configure` sets up before it serves, with no children.
@@ -130,16 +145,17 @@ impl Running {
         configure: impl FnOnce(&mut Server) + Send + 'static,
         children: Option<Children>,
     ) -> Self {
-        Self::listening(settings, configure, children, "127.0.0.1:0")
+        Self::listening(settings, configure, children, ("127.0.0.1:0", NODE))
     }
 
-    /// A server that accepts other hosts on `bind`: on the loopback address, or on every address
-    /// of this host, which other hosts reach at its name.
+    /// A server that accepts other hosts on `bind` (the loopback address, or every address of
+    /// this host) and serves the node `node`, the address of this host other hosts reach it at,
+    /// which it states as its endpoint with the port it bound.
     fn listening(
         mut settings: ::storage::Settings,
         configure: impl FnOnce(&mut Server) + Send + 'static,
         children: Option<Children>,
-        bind: &str,
+        (bind, node): (&str, &str),
     ) -> Self {
         settings
             .server
@@ -153,16 +169,12 @@ impl Running {
             .unwrap();
         let tcp = std::net::TcpListener::bind(bind).unwrap();
         let bound = tcp.local_addr().unwrap();
-        let address = if bound.ip().is_unspecified() {
-            let host = rustix::system::uname()
-                .nodename()
-                .to_string_lossy()
-                .into_owned();
-            format!("{host}:{}", bound.port())
-        } else {
-            bound.to_string()
+        // An IPv6 address takes brackets before its port.
+        let address = match node.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V6(_)) => format!("[{node}]:{}", bound.port()),
+            _ => format!("{node}:{}", bound.port()),
         };
-        let mut server = Server::new(listener, NODE.to_owned(), settings, children).unwrap();
+        let mut server = Server::new(listener, node.to_owned(), settings, children).unwrap();
         configure(&mut server);
         server.listen_tcp(tcp).unwrap();
         let record = server.prepare_readiness(&socket, Some(address.parse().unwrap()));
