@@ -1071,6 +1071,152 @@ fn convert_layout(
     Ok(out)
 }
 
+/// A layout conversion of one matrix as a gather of equal runs of bytes, which a device runs as
+/// one kernel over every matrix of a stack: the converted matrix is its runs in order, run `j`
+/// the input matrix's run `index[j]`, or zeros where `index[j]` is [`Runs::ZERO`] (a position the
+/// layout pads). [`arrange_runs`] and [`canonical_runs`] state [`arrange`] and [`canonical`] of
+/// one matrix this way; applying them gives the same bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Runs {
+    /// The bytes of every run of both matrices.
+    pub run: usize,
+    /// The bytes of one input matrix.
+    pub input: usize,
+    /// For each run of the converted matrix, in order, the input run it copies.
+    pub index: Vec<u32>,
+}
+
+impl Runs {
+    /// The index of a run the converted matrix holds zeros in.
+    pub const ZERO: u32 = u32::MAX;
+
+    /// The bytes of one converted matrix.
+    pub fn output(&self) -> usize {
+        self.index.len() * self.run
+    }
+
+    /// The conversion of `matrices` input matrices back to back in `input`, on the host.
+    ///
+    /// # Errors
+    ///
+    /// When `input` is not `matrices` input matrices.
+    pub fn apply(&self, input: &[u8], matrices: usize) -> Result<Vec<u8>> {
+        if input.len() != matrices * self.input {
+            return Err(Error::weight(
+                "",
+                format!(
+                    "a gather of runs received {} bytes, not {matrices} matrices of {}",
+                    input.len(),
+                    self.input
+                ),
+            ));
+        }
+        let mut output = vec![0u8; matrices * self.output()];
+        for matrix in 0..matrices {
+            let from = &input[matrix * self.input..(matrix + 1) * self.input];
+            let into = &mut output[matrix * self.output()..(matrix + 1) * self.output()];
+            for (run, &source) in self.index.iter().enumerate() {
+                if source != Self::ZERO {
+                    let at = source as usize * self.run;
+                    into[run * self.run..(run + 1) * self.run]
+                        .copy_from_slice(&from[at..at + self.run]);
+                }
+            }
+        }
+        Ok(output)
+    }
+}
+
+/// [`arrange`] of one matrix of `rows` x `cols` elements of `element` bytes into `layout`, as a
+/// gather of runs from its row-major bytes.
+///
+/// # Errors
+///
+/// As [`check_arrange`], and when `element` is zero.
+pub fn arrange_runs(rows: usize, cols: usize, element: usize, layout: Layout) -> Result<Runs> {
+    layout_runs(rows, cols, element, layout, Direction::Arrange)
+}
+
+/// [`canonical`] of one matrix of `rows` x `cols` elements of `element` bytes held in `layout`,
+/// as a gather of runs from its held bytes.
+///
+/// # Errors
+///
+/// As [`check_arrange`], and when `element` is zero.
+pub fn canonical_runs(rows: usize, cols: usize, element: usize, layout: Layout) -> Result<Runs> {
+    layout_runs(rows, cols, element, layout, Direction::Canonical)
+}
+
+/// The runs of [`arrange_runs`] or [`canonical_runs`]. A run is the widest stretch of a row that
+/// lies back to back in both forms and divides every row: the layout's tile width, or the row,
+/// whichever divides the other ([`convert_layout`] copies the same stretches).
+fn layout_runs(
+    rows: usize,
+    cols: usize,
+    element: usize,
+    layout: Layout,
+    direction: Direction,
+) -> Result<Runs> {
+    if element == 0 || rows == 0 || cols == 0 {
+        return Err(Error::weight(
+            "",
+            "a gather of runs converts a matrix of whole elements",
+        ));
+    }
+    check_arrange("", &[rows, cols], layout)?;
+
+    let width = match layout.tiles {
+        Tiles::RowMajor => cols,
+        Tiles::BlockMajorK => 64,
+        Tiles::Swizzled => 4,
+    };
+    // The tiles arrange the padded matrix ([`convert_layout`]): a run divides its rows, a tile
+    // and a padded row, so every run starts at a multiple of its length in both forms.
+    let (padded_rows, padded_cols) = layout.padding.whole((rows, cols));
+    let run_elements = gcd(gcd(width, cols), padded_cols);
+    let run = run_elements * element;
+    let plain_runs = rows * cols / run_elements;
+    let held_runs = layout.extents(&[rows, cols]).iter().product::<usize>() / run_elements;
+    let to_index = |value: usize| {
+        u32::try_from(value)
+            .ok()
+            .filter(|value| *value != Runs::ZERO)
+            .ok_or_else(|| Error::weight("", "a matrix of more runs than a gather numbers"))
+    };
+
+    let (input, length) = match direction {
+        Direction::Arrange => (plain_runs, held_runs),
+        Direction::Canonical => (held_runs, plain_runs),
+    };
+    let mut index = vec![Runs::ZERO; length];
+    let dest_rows = held_rows(layout.rows, rows);
+    for (r, &held_row) in dest_rows.iter().enumerate() {
+        for c in (0..cols).step_by(run_elements) {
+            let plain = (r * cols + c) / run_elements;
+            let held =
+                held_position(layout.tiles, padded_rows, padded_cols, held_row, c) / run_elements;
+            match direction {
+                Direction::Arrange => index[held] = to_index(plain)?,
+                Direction::Canonical => index[plain] = to_index(held)?,
+            }
+        }
+    }
+
+    Ok(Runs {
+        run,
+        input: input * run,
+        index,
+    })
+}
+
+/// The greatest common divisor of `a` and `b`.
+fn gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
 /// The row each row of a matrix of `rows` rows is held at under `order`.
 fn held_rows(order: Rows, rows: usize) -> Vec<usize> {
     match order {
@@ -1315,6 +1461,56 @@ mod tests {
     use std::ops::Range;
 
     use super::*;
+
+    /// Every layout a weight is held in: each row order beside each tile packing.
+    fn layouts() -> Vec<Layout> {
+        let rows = [
+            Rows::Stored,
+            Rows::Shuffled { gated: false },
+            Rows::Shuffled { gated: true },
+        ];
+        let tiles = [Tiles::RowMajor, Tiles::BlockMajorK, Tiles::Swizzled];
+        rows.iter()
+            .flat_map(|rows| tiles.iter().map(|tiles| Layout::new(*rows, *tiles)))
+            .flat_map(|layout| [layout, layout.padded(128, 1), layout.padded(1, 64)])
+            .collect()
+    }
+
+    /// A conversion as a gather of runs gives the bytes [`arrange`] and [`canonical`] give, for
+    /// every layout (padded to the products' tiles among them), element width and matrix shape
+    /// a layout holds (padded rows and columns among them), over a stack of matrices: the
+    /// device's conversion is bit-exact with the host's.
+    #[test]
+    fn a_gather_of_runs_converts_every_layout_as_the_host_does() {
+        let matrices = 3;
+        for layout in layouts() {
+            for &(rows, cols) in &[(32, 64), (64, 128), (160, 6), (128, 192), (96, 384)] {
+                if check_arrange("", &[rows, cols], layout).is_err() {
+                    continue;
+                }
+                for element in [1, 2, 4] {
+                    let shape = [matrices, rows, cols];
+                    let plain: Vec<u8> = (0..matrices * rows * cols * element)
+                        .map(|byte| (byte * 7 % 251) as u8)
+                        .collect();
+                    let held = arrange(&plain, &shape, element, layout).unwrap();
+
+                    let runs = arrange_runs(rows, cols, element, layout).unwrap();
+                    assert_eq!(
+                        runs.apply(&plain, matrices).unwrap(),
+                        held,
+                        "{layout} {rows}x{cols}x{element}: arranged"
+                    );
+                    let runs = canonical_runs(rows, cols, element, layout).unwrap();
+                    assert_eq!(
+                        runs.apply(&held, matrices).unwrap(),
+                        canonical(&held, &shape, element, layout).unwrap(),
+                        "{layout} {rows}x{cols}x{element}: canonical"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_key_names_the_checkpoint_the_type_the_layout_and_the_region() {
