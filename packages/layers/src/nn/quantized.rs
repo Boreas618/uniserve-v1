@@ -16,7 +16,7 @@ use evoserve::{Error, Result};
 
 use crate::ops::{
     DequantGemm, DequantGemmArgs, Fp8Gemm, Fp8GemmArgs, Gemm, GemmArgs, Linear as LinearOp,
-    LinearArgs, NVFP4_BLOCK, Nvfp4Gemm, Nvfp4GemmArgs, TensorExt,
+    LinearArgs, NVFP4_BLOCK, Nvfp4Gemm, Nvfp4GemmArgs, TensorExt, WeightOrder,
 };
 use crate::quantization::{Quantization, Scheme};
 
@@ -132,9 +132,29 @@ pub enum Weight {
         scale: Tensor,
         block: (usize, usize),
     },
+    /// A floating-point matrix a checkpoint stores `[input, output]`, contraction first, read
+    /// as stored and multiplied in that order (`WeightOrder::KxN`).
+    Transposed(Tensor),
 }
 
 impl Weight {
+    /// The share `share` of the dense matrix at `position` (the tensor itself) that its
+    /// checkpoint stores transposed, `[input, output]`: the share's columns of its rows and its
+    /// rows of its columns, read as stored.
+    ///
+    /// # Errors
+    ///
+    /// The load's.
+    pub fn transposed(position: &Weights<'_>, share: &Share) -> Result<Self> {
+        let columns = std::slice::from_ref(&share.columns);
+        let selection = [(0, columns), (1, &share.rows[..])];
+        let shape = [share.columns.len(), share.row_count()];
+        Ok(Self::Transposed(Weights::concat(
+            &shape,
+            &[(position.clone(), &selection[..])],
+        )?))
+    }
+
     /// The share `share` of the projection at `module` (whose fields are its leaves: `weight`,
     /// `weight_scale`, …), read in the representation `quantization` states for it.
     ///
@@ -222,24 +242,51 @@ impl Weight {
         match self {
             Self::Dense(weight) | Self::Fp8 { weight, .. } => weight.len(),
             Self::Nvfp4 { values, .. } | Self::Dequant { values, .. } => values.len(),
+            Self::Transposed(weight) => weight.width(),
         }
     }
 
     /// A tensor of the weight, whose device every field lies on.
     pub fn tensor(&self) -> &Tensor {
         match self {
-            Self::Dense(weight) | Self::Fp8 { weight, .. } => weight,
+            Self::Dense(weight) | Self::Fp8 { weight, .. } | Self::Transposed(weight) => weight,
             Self::Nvfp4 { values, .. } | Self::Dequant { values, .. } => values,
         }
     }
 
     /// `x · Wᵀ + bias`, `[rows, features]` in `x`'s element type.
     pub fn forward(&self, x: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
-        let mut out = Tensor::temporary(&[x.len(), self.features()], x.dtype());
+        self.forward_as(x, bias, x.dtype())
+    }
+
+    /// `x · Wᵀ + bias`, `[rows, features]` in `dtype`: a dense product accumulates in FP32 and
+    /// rounds once into it, so an FP32 output keeps the accumulation (a language model head's
+    /// FP32 logits over BF16 operands). An encoded product writes its activations' type alone.
+    ///
+    /// # Errors
+    ///
+    /// Another output type than `x`'s for an encoded weight, or the product's.
+    pub fn forward_as(&self, x: &Tensor, bias: Option<&Tensor>, dtype: DType) -> Result<Tensor> {
+        let mut out = Tensor::temporary(&[x.len(), self.features()], dtype);
         let unbound = Tensor::unbound();
         let bias = bias.unwrap_or(&unbound);
+        if dtype != x.dtype() && !matches!(self, Self::Dense(_) | Self::Transposed(_)) {
+            return Err(Error::new(format!(
+                "an encoded product writes {} rows, not {}",
+                x.dtype().name(),
+                dtype.name()
+            )));
+        }
 
         match self {
+            Self::Transposed(weight) => call::<Gemm>(GemmArgs {
+                input: x,
+                weight,
+                bias: (bias.handle() != 0).then_some(bias),
+                out: &mut out,
+                alpha: 1.0,
+                order: WeightOrder::KxN,
+            })?,
             Self::Dense(weight) if bias.handle() == 0 => {
                 call::<Gemm>(GemmArgs::nxk(x, weight, &mut out))?
             }

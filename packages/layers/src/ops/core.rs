@@ -299,6 +299,39 @@ impl Op for Distribution {
     }
 }
 
+operator! {
+    /// A sublayer's boundary over an FP32 residual stream with sandwich norms and a gated
+    /// residual (Ergo's), per row and in FP32:
+    ///
+    /// ```text
+    /// shared   = bf16(rmsnorm(shared) · shared_weight)         when `shared` is bound
+    /// branch   = bf16(branch + shared)                          when `shared` is bound
+    /// branch   = rmsnorm(branch) · post_weight
+    /// c        = sigmoid(gate)
+    /// residual = c · branch + sqrt(1 − c²) · residual           in place
+    /// next     = rmsnorm(residual) · next_weight                 rounded to next's type
+    /// ```
+    ///
+    /// `rmsnorm(x) = x / sqrt(mean(x²) + eps)`, every weight applied as stored, the residual
+    /// coefficient evaluated without the cancellation of `1 − c²` at large `gate`
+    /// (`c · sqrt(2 e^−gate + e^−2·gate)` from `gate = 1` on). `branch` and `shared` are
+    /// `[rows, width]` BF16 (the sublayer's reduced output, the shared expert's before its norm),
+    /// `residual` `[rows, width]` F32, the weights and `gate` `[width]` F32, `next` `[rows,
+    /// width]` (the next projection's input). With `branch` unbound the operator normalizes the
+    /// residual alone into `next`, the stack's first norm, and leaves the residual as it is.
+    GatedResidualNorm, GatedResidualNormArgs = "gated_residual_norm" {
+        branch: read,
+        shared: read,
+        shared_weight: read,
+        post_weight: read,
+        gate: read,
+        residual: write,
+        next_weight: read,
+        eps: float,
+        next: write,
+    }
+}
+
 /// `residual = x + residual`, then `out = rms_norm(residual) · weight` (or `· (1 + weight)`).
 pub struct AddRmsNorm;
 

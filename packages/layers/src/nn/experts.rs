@@ -401,6 +401,21 @@ impl Held {
         })
     }
 
+    /// Each held expert's row of the per-expert table `field` (`[experts, width]`, such as each
+    /// expert's output norm weight), in slot order: `[held, width]`.
+    ///
+    /// # Errors
+    ///
+    /// The load's.
+    pub fn rows(&self, field: &Weights<'_>, width: usize) -> Result<Tensor> {
+        let whole = 0..width;
+        self.stacked(
+            field,
+            (1, std::slice::from_ref(&whole)),
+            &[self.experts.len(), width],
+        )
+    }
+
     /// The held experts' entries of the stacked tensor `field`, in slot order, each its `runs`
     /// along `axis`, concatenated into `shape`.
     fn stacked(
