@@ -279,6 +279,10 @@ pub enum Output {
     NumericalFault(BatchId, Vec<RequestId>),
     /// A region, by its number, and its units after a shrink of a drain.
     Shrunk(u8, u32),
+    /// The scheduler holds no request (`true`): none waits, runs or is kept until its end is
+    /// forgotten; or it holds one again (`false`). Sent at the end of the step that changed it,
+    /// so the engine reads each change once, in order with the events before it.
+    Idle(bool),
     /// The scheduler stopped.
     Failed(Error),
 }

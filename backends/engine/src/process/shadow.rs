@@ -18,6 +18,18 @@
 //! code as the checkpoint's tokenizer encodes them ([`tokenize_probe_passages`]), so the model
 //! computes on text of the kind it serves.
 //!
+//! The baseline's suite computes only while the engine grants it the GPUs. Without MPS the
+//! engine's and the sandbox's contexts time-slice every device they share, so a suite computed
+//! beside served requests slows their steps. The sandbox's setup (its process, contexts,
+//! communicators, modules and the read-only weights) runs as soon as the engine serves and ends
+//! with [`ShadowFrame::Loaded`]; its baseline then passes each probe step only under the engine's
+//! grant ([`Grant`]): `ShadowRequest::Grant` while every scheduler of the engine holds no request
+//! (`scheduler::Output::Idle`), or once an update needs the baseline ([`ShadowSandbox::verify`]),
+//! which then pays the suite as it pays its candidate's; `ShadowRequest::Hold` once a request
+//! arrives, which stops the suite before its next step. The sandbox is ready
+//! ([`ShadowFrame::Ready`]) only once its baseline exists. What the suite computes does not
+//! depend on when its steps run: a held suite resumes where it stopped.
+//!
 //! To verify a candidate generation ([`ShadowSandbox::verify`]) the sandbox compiles and loads
 //! the modules the candidate's probe steps launch (through the compile cache, which the engine's
 //! preparation then finds them in), runs the suite with them on every rank at once, and judges
@@ -179,6 +191,12 @@ struct ShadowSpec {
 /// A request of the engine to its sandbox.
 #[derive(Debug, Serialize, Deserialize)]
 enum ShadowRequest {
+    /// The GPUs are the sandbox's: no request runs or waits on the engine, or an update needs the
+    /// baseline. A baseline suite computes its next probe step and those after it.
+    Grant,
+    /// Requests run or wait on the engine again: a baseline suite stops before its next probe
+    /// step until the next `Grant`.
+    Hold,
     /// Verify the candidate generation `generation` of graph options `stated` against the
     /// serving generation of `serving`.
     Verify {
@@ -201,8 +219,12 @@ enum ShadowRequest {
 /// A frame the sandbox sends the engine.
 #[derive(Debug, Serialize, Deserialize)]
 enum ShadowFrame {
-    /// The sandbox started and holds its baseline.
-    Ready { init_ms: u64, ranks: usize },
+    /// The sandbox's setup ended in `init_ms` (its process, contexts, communicators, modules and
+    /// read-only weights), over `ranks` ranks: its baseline waits for the engine's `Grant`.
+    Loaded { init_ms: u64, ranks: usize },
+    /// The sandbox holds its baseline and verifies candidates: its suite computed for `suite_ms`
+    /// and stood held at its probe steps for `held_ms`.
+    Ready { suite_ms: u64, held_ms: u64 },
     /// The candidate's modules are loaded and its probe forwards begin: the engine's watch moves
     /// from the compile bound to the forward bound.
     Executing,
@@ -302,8 +324,12 @@ impl ChildState {
 enum Slot {
     /// No sandbox runs: none was started, or the last one failed.
     Empty,
-    /// A sandbox is starting, as process `pid` once it was spawned (zero before).
+    /// A sandbox is starting, as process `pid` once it was spawned (zero before): its setup
+    /// runs.
     Spawning { pid: i32 },
+    /// Sandbox `pid` is set up and computes its baseline whenever the engine grants it the GPUs
+    /// ([`Granting`]); the start's thread holds it until it is ready.
+    Baseline { pid: i32 },
     /// A sandbox serves.
     Ready(ChildState),
     /// The engine ends while a sandbox starts: the start's thread kills and reaps it, releases
@@ -328,6 +354,60 @@ pub(crate) struct ShadowSandbox {
     resolving: Mutex<Option<u64>>,
     /// Signalled when `resolving` clears.
     resolved: Condvar,
+    /// The engine's grant of the GPUs to a sandbox that computes its baseline.
+    granting: Mutex<Granting>,
+}
+
+/// The engine's side of the grant ([`ShadowRequest::Grant`], [`ShadowRequest::Hold`]): the
+/// GPUs are the baseline's while every scheduler of the engine is idle, or while an update waits
+/// for the baseline. Only a sandbox whose baseline is pending is told, on the socket its start's
+/// thread lent ([`ShadowSandbox::attach`]); no other frame is written to that socket until the
+/// sandbox is ready, so a grant is never interleaved with a request.
+#[derive(Default)]
+struct Granting {
+    /// Whether every scheduler of the engine holds no request (`scheduler::Output::Idle`).
+    idle: bool,
+    /// Whether an update waits for the baseline ([`ShadowSandbox::ready`]).
+    forced: bool,
+    /// The socket of the sandbox whose baseline is pending; `None` while none is.
+    writer: Option<UnixStream>,
+    /// Whether that sandbox holds the grant: a sandbox starts held.
+    granted: bool,
+}
+
+impl Granting {
+    /// Tells the sandbox whose baseline is pending of a change of the grant.
+    fn send(&mut self) {
+        let grant = self.idle || self.forced;
+        let Some(writer) = self.writer.as_mut() else {
+            return;
+        };
+        if grant == self.granted {
+            return;
+        }
+        let frame = match grant {
+            true => ShadowRequest::Grant,
+            false => ShadowRequest::Hold,
+        };
+        match write_frame(writer, &frame) {
+            // Only a sandbox whose baseline is pending is told, so a change is logged at most a
+            // few times per sandbox.
+            Ok(()) => {
+                self.granted = grant;
+                tracing::info!(
+                    granted = grant,
+                    idle = self.idle,
+                    forced = self.forced,
+                    "the shadow sandbox's baseline grant changed"
+                );
+            }
+            // A sandbox that ended closed its socket, which the start's thread reads too.
+            Err(error) => {
+                tracing::debug!(error = %format!("{error:#}"), "the shadow sandbox was not told its grant");
+                self.writer = None;
+            }
+        }
+    }
 }
 
 impl ShadowSandbox {
@@ -347,11 +427,13 @@ impl ShadowSandbox {
 
     /// Starts the sandbox of an engine of `launch` on a thread of its own, over the Storage
     /// Server `storage`, computing the serving generation of graph options `serving`: the
-    /// engine serves meanwhile.
+    /// engine serves meanwhile. `idle` states whether every scheduler of the engine holds no
+    /// request now; each change reaches [`Self::serving_idle`].
     pub(crate) fn spawn(
         launch: EngineArgs,
         storage: StorageLaunch,
         serving: GraphOptions,
+        idle: bool,
     ) -> Arc<Self> {
         let sandbox = Arc::new(Self {
             spec: Mutex::new(ShadowSpec {
@@ -366,9 +448,45 @@ impl ShadowSandbox {
             changed: Condvar::new(),
             resolving: Mutex::new(None),
             resolved: Condvar::new(),
+            granting: Mutex::new(Granting {
+                idle,
+                ..Granting::default()
+            }),
         });
         Self::start(Arc::clone(&sandbox));
         sandbox
+    }
+
+    /// Every scheduler of the engine holds no request (`idle`), or one holds a request again: a
+    /// sandbox whose baseline is pending is granted the GPUs, or held at its next probe step.
+    pub(crate) fn serving_idle(&self, idle: bool) {
+        let mut granting = service::lock(&self.granting);
+        granting.idle = idle;
+        granting.send();
+    }
+
+    /// An update waits for the baseline (`forced`), or no longer does: a baseline pending is
+    /// granted the GPUs whatever the load while one waits.
+    fn force(&self, forced: bool) {
+        let mut granting = service::lock(&self.granting);
+        granting.forced = forced;
+        granting.send();
+    }
+
+    /// Lends the grant `writer`, the socket of a sandbox whose baseline is pending, and tells it
+    /// the grant as it stands: the sandbox starts held.
+    fn attach(&self, writer: UnixStream) {
+        let mut granting = service::lock(&self.granting);
+        granting.writer = Some(writer);
+        granting.granted = false;
+        granting.send();
+    }
+
+    /// Ends the grant's hold on the socket it was lent: the sandbox is ready, or ended.
+    fn detach(&self) {
+        let mut granting = service::lock(&self.granting);
+        granting.writer = None;
+        granting.granted = false;
     }
 
     /// Starts a sandbox on a thread of its own, when none runs or starts: at the engine's start,
@@ -386,7 +504,7 @@ impl ShadowSandbox {
                 }
 
                 let spec = service::lock(&sandbox.spec).clone();
-                let mut child = match sandbox.spawn_child(&spec) {
+                let child = match sandbox.spawn_child(&spec) {
                     Ok(child) => child,
                     Err(error) => {
                         tracing::warn!(error = %format!("{error:#}"), "the shadow sandbox did not start");
@@ -408,34 +526,94 @@ impl ShadowSandbox {
                     }
                     *slot = Slot::Spawning { pid: child.pid };
                 }
-
-                let ready = wait_ready(&mut child);
-                let mut slot = service::lock(&sandbox.slot);
-                if matches!(*slot, Slot::Closing | Slot::Closed) {
-                    drop(slot);
-                    sandbox.close_started(child);
-                    return;
-                }
-                match ready {
-                    Ok((init_ms, ranks)) => {
-                        tracing::info!(pid = child.pid, init_ms, ranks, "the shadow sandbox is ready");
-                        *slot = Slot::Ready(child);
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            pid = child.pid,
-                            error = %format!("{error:#}"),
-                            "the shadow sandbox did not become ready"
-                        );
-                        child.kill_and_reap();
-                        *slot = Slot::Empty;
-                    }
-                }
-                sandbox.changed.notify_all();
+                sandbox.attend(child);
             });
         if let Err(error) = started {
             tracing::warn!(%error, "the shadow sandbox's start thread did not start");
         }
+    }
+
+    /// Follows `child`, a sandbox the start's thread spawned, until it is ready or fails: its
+    /// setup within [`COMPILE_TIMEOUT`], then its baseline, which the grant paces
+    /// ([`Self::attach`]) and which has no bound of its own while it waits for idle GPUs. An
+    /// update that waits for it bounds it ([`Self::ready`]); a sandbox that ends meanwhile closes
+    /// its socket, which ends the wait.
+    fn attend(&self, mut child: ChildState) {
+        let pid = child.pid;
+        let loaded = wait_loaded(&mut child).and_then(|loaded| {
+            let writer = child
+                .ipc
+                .try_clone()
+                .context("lending the shadow sandbox's socket to its grant")?;
+            Ok((loaded, writer))
+        });
+        let (init_ms, ranks) = {
+            let mut slot = service::lock(&self.slot);
+            if matches!(*slot, Slot::Closing | Slot::Closed) {
+                drop(slot);
+                self.close_started(child);
+                return;
+            }
+            match loaded {
+                Ok(((init_ms, ranks), writer)) => {
+                    tracing::info!(
+                        pid,
+                        init_ms,
+                        ranks,
+                        "the shadow sandbox is set up: its baseline computes while no request \
+                         runs or waits, or once an update needs it"
+                    );
+                    *slot = Slot::Baseline { pid };
+                    self.changed.notify_all();
+                    drop(slot);
+                    self.attach(writer);
+                    (init_ms, ranks)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        pid,
+                        error = %format!("{error:#}"),
+                        "the shadow sandbox did not become ready"
+                    );
+                    child.kill_and_reap();
+                    *slot = Slot::Empty;
+                    self.changed.notify_all();
+                    return;
+                }
+            }
+        };
+
+        let ready = wait_baseline(&mut child, None);
+        self.detach();
+        let mut slot = service::lock(&self.slot);
+        if matches!(*slot, Slot::Closing | Slot::Closed) {
+            drop(slot);
+            self.close_started(child);
+            return;
+        }
+        match ready {
+            Ok((suite_ms, held_ms)) => {
+                tracing::info!(
+                    pid,
+                    init_ms,
+                    ranks,
+                    suite_ms,
+                    held_ms,
+                    "the shadow sandbox is ready"
+                );
+                *slot = Slot::Ready(child);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    pid,
+                    error = %format!("{error:#}"),
+                    "the shadow sandbox did not become ready"
+                );
+                child.kill_and_reap();
+                *slot = Slot::Empty;
+            }
+        }
+        self.changed.notify_all();
     }
 
     /// Starts a sandbox of `spec` ([`spawn_child`]).
@@ -472,7 +650,7 @@ impl ShadowSandbox {
                 }
                 child.kill_and_reap();
             }
-            Slot::Spawning { pid } => {
+            Slot::Spawning { pid } | Slot::Baseline { pid } => {
                 *slot = Slot::Closing;
                 // The start's thread has not reaped `pid`: it reaps it only once it saw the slot
                 // closing.
@@ -663,34 +841,82 @@ impl ShadowSandbox {
         }
     }
 
-    /// The slot once a sandbox serves: a starting one is waited for, and one is started when
-    /// none runs.
+    /// The slot once a sandbox serves and holds its baseline. The update that asks needs the
+    /// baseline now: a sandbox whose baseline waits for idle GPUs is granted them whatever the
+    /// load ([`Self::force`]), a starting one is waited for, and one is started when none runs.
     ///
     /// # Errors
     ///
-    /// A closed sandbox, or one that does not start.
+    /// A closed sandbox, one that does not start, or one whose baseline the grant does not bring
+    /// within [`COMPILE_TIMEOUT`], which is killed (its start's thread reaps it).
     fn ready(&self) -> Result<std::sync::MutexGuard<'_, Slot>> {
+        self.force(true);
+        let ready = self.baseline();
+        self.force(false);
+        ready
+    }
+
+    /// The slot once a sandbox holds its baseline ([`Self::ready`]), the grant forced.
+    fn baseline(&self) -> Result<std::sync::MutexGuard<'_, Slot>> {
         let mut slot = service::lock(&self.slot);
-        while matches!(*slot, Slot::Spawning { .. }) {
-            slot = self
-                .changed
-                .wait(slot)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut granted_at: Option<Instant> = None;
+        loop {
+            // The sandbox whose baseline is pending; `None` while a sandbox's setup runs.
+            let pending = match *slot {
+                Slot::Spawning { .. } => None,
+                Slot::Baseline { pid } => Some(pid),
+                _ => break,
+            };
+            slot = match pending {
+                // The start's thread bounds the setup.
+                None => self
+                    .changed
+                    .wait(slot)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                // The baseline computes under the forced grant from the first time this
+                // verification finds it pending.
+                Some(pid) => {
+                    let since = *granted_at.get_or_insert_with(Instant::now);
+                    let left = COMPILE_TIMEOUT.saturating_sub(since.elapsed());
+                    if left.is_zero() {
+                        // Its socket ends with it, and the start's thread reaps it.
+                        kill_group(pid, self.section.as_deref());
+                        bail!(
+                            "the shadow sandbox did not compute its baseline within {}s of an \
+                             update's grant",
+                            COMPILE_TIMEOUT.as_secs()
+                        );
+                    }
+                    self.changed
+                        .wait_timeout(slot, left)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .0
+                }
+            };
         }
         match &*slot {
             Slot::Closing | Slot::Closed => bail!("the shadow sandbox is closed"),
             Slot::Ready(_) => Ok(slot),
-            Slot::Empty | Slot::Spawning { .. } => {
+            Slot::Empty | Slot::Spawning { .. } | Slot::Baseline { .. } => {
                 let spec = service::lock(&self.spec).clone();
                 let mut child = self
                     .spawn_child(&spec)
                     .context("starting the shadow sandbox")?;
-                match wait_ready(&mut child) {
-                    Ok((init_ms, ranks)) => {
+                // An update waits: the baseline computes at once, under the same bound.
+                let ready = wait_loaded(&mut child).and_then(|(init_ms, ranks)| {
+                    write_frame(&mut child.ipc, &ShadowRequest::Grant)
+                        .context("granting the shadow sandbox's baseline")?;
+                    let (suite_ms, held_ms) = wait_baseline(&mut child, Some(COMPILE_TIMEOUT))?;
+                    Ok((init_ms, ranks, suite_ms, held_ms))
+                });
+                match ready {
+                    Ok((init_ms, ranks, suite_ms, held_ms)) => {
                         tracing::info!(
                             pid = child.pid,
                             init_ms,
                             ranks,
+                            suite_ms,
+                            held_ms,
                             "the shadow sandbox is ready"
                         );
                         *slot = Slot::Ready(child);
@@ -766,18 +992,40 @@ fn kill_group(pid: i32, section: Option<&ChildSection>) {
     unsafe { libc::kill(-pid, libc::SIGKILL) };
 }
 
-/// Waits for a started sandbox's `Ready`, within [`COMPILE_TIMEOUT`]: the sandbox's ranks
-/// loaded and its baseline computed. Returns its start time and its ranks.
-fn wait_ready(child: &mut ChildState) -> Result<(u64, usize)> {
+/// Waits for a started sandbox's `Loaded`, within [`COMPILE_TIMEOUT`]: the sandbox's ranks
+/// loaded and opened. Returns its setup's time and its ranks.
+fn wait_loaded(child: &mut ChildState) -> Result<(u64, usize)> {
     match read_frame_within(&mut child.ipc, COMPILE_TIMEOUT) {
-        Ok(ShadowFrame::Ready { init_ms, ranks }) => Ok((init_ms, ranks)),
+        Ok(ShadowFrame::Loaded { init_ms, ranks }) => Ok((init_ms, ranks)),
         Ok(ShadowFrame::Failed { reason, .. }) => bail!(
             "the shadow sandbox did not start: {reason}{}",
             child.stderr_tail()
         ),
         Ok(other) => bail!("the shadow sandbox started with {other:?}"),
         Err(error) => bail!(
-            "the shadow sandbox did not become ready: {error:#}{}",
+            "the shadow sandbox was not set up within {}s: {error:#}{}",
+            COMPILE_TIMEOUT.as_secs(),
+            child.stderr_tail()
+        ),
+    }
+}
+
+/// Waits for a set-up sandbox's `Ready`, its baseline computed, within `timeout`, or for as long
+/// as it runs without one. Returns the time its suite computed and the time it stood held.
+fn wait_baseline(child: &mut ChildState, timeout: Option<Duration>) -> Result<(u64, u64)> {
+    let read = match timeout {
+        Some(timeout) => read_frame_within(&mut child.ipc, timeout),
+        None => read_frame(&mut child.ipc),
+    };
+    match read {
+        Ok(ShadowFrame::Ready { suite_ms, held_ms }) => Ok((suite_ms, held_ms)),
+        Ok(ShadowFrame::Failed { reason, .. }) => bail!(
+            "the shadow sandbox's baseline failed: {reason}{}",
+            child.stderr_tail()
+        ),
+        Ok(other) => bail!("the shadow sandbox answered its baseline with {other:?}"),
+        Err(error) => bail!(
+            "the shadow sandbox did not compute its baseline: {error:#}{}",
             child.stderr_tail()
         ),
     }
@@ -1510,13 +1758,14 @@ impl Failure {
 }
 
 /// The sandbox's process (`evoserve engine --shadow-worker SPEC --shadow-ipc IPC`): reads its
-/// specification, starts ([`Session::start`]) and serves the engine's requests until the engine
-/// shuts it down or is gone.
+/// specification, sets up ([`Session::load`], then `Loaded`), computes its baseline under the
+/// engine's grant ([`Session::compute_baseline`], then `Ready`) and serves the engine's requests
+/// until the engine shuts it down or is gone.
 ///
 /// # Errors
 ///
-/// A specification that cannot be read, a start that fails (reported to the engine first), or a
-/// frame that cannot be written.
+/// A specification that cannot be read, a setup or a baseline that fails (reported to the engine
+/// first), or a frame that cannot be written.
 pub(crate) fn run_shadow_worker(spec: RawFd, ipc: RawFd) -> Result<()> {
     // The socket is the engine's way to see this process end: no process this one starts (a
     // compile job) inherits it, so it closes with this process.
@@ -1538,7 +1787,9 @@ pub(crate) fn run_shadow_worker(spec: RawFd, ipc: RawFd) -> Result<()> {
         service::msgpack::decode(&encoded).context("decoding the sandbox's specification")?;
 
     let began = Instant::now();
-    let mut session = match Session::start(&spec) {
+    let grant = Arc::new(Grant::default());
+    let requests = listen(&ipc, &grant)?;
+    let mut session = match Session::load(&spec) {
         Ok(session) => session,
         Err(error) => {
             let _ = write_frame(
@@ -1558,18 +1809,41 @@ pub(crate) fn run_shadow_worker(spec: RawFd, ipc: RawFd) -> Result<()> {
     crate::process::state_shared_memory();
     write_frame(
         &mut ipc,
-        &ShadowFrame::Ready {
+        &ShadowFrame::Loaded {
             init_ms: began.elapsed().as_millis() as u64,
             ranks: session.ranks.len(),
         },
     )?;
 
+    // The baseline computes its probe steps under the engine's grant.
+    match session.compute_baseline(&grant) {
+        Ok((suite, held)) => write_frame(
+            &mut ipc,
+            &ShadowFrame::Ready {
+                suite_ms: suite.as_millis() as u64,
+                held_ms: held.as_millis() as u64,
+            },
+        )?,
+        Err(error) => {
+            let _ = write_frame(
+                &mut ipc,
+                &ShadowFrame::Failed {
+                    reason: format!("{error:#}"),
+                    poisoned: true,
+                },
+            );
+            return Err(error);
+        }
+    }
+
     loop {
-        let Ok(request) = read_frame::<ShadowRequest>(&mut ipc) else {
+        let Ok(request) = requests.recv() else {
             // The engine closed its end: it ends, and the sandbox with it.
             return Ok(());
         };
         let failed = match request {
+            // The reader applies the grant itself (`listen`); a ready sandbox needs none.
+            ShadowRequest::Grant | ShadowRequest::Hold => None,
             ShadowRequest::Verify {
                 generation,
                 stated,
@@ -1612,6 +1886,155 @@ pub(crate) fn run_shadow_worker(spec: RawFd, ipc: RawFd) -> Result<()> {
     }
 }
 
+/// Reads the engine's requests from `ipc` on a thread of its own, so a grant reaches a baseline
+/// suite while it computes: `Grant` and `Hold` set `grant`, and every other request is passed on
+/// in order. The engine's end of the socket closing ends `grant`, which ends a suite held at a
+/// probe step, and the channel.
+///
+/// # Errors
+///
+/// A socket that cannot be shared with the thread, or a thread that does not start.
+fn listen(
+    ipc: &UnixStream,
+    grant: &Arc<Grant>,
+) -> Result<std::sync::mpsc::Receiver<ShadowRequest>> {
+    let mut reader = ipc
+        .try_clone()
+        .context("sharing the sandbox's socket with its reader")?;
+    let grant = Arc::clone(grant);
+    let (sender, requests) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("shadow-requests".to_owned())
+        .spawn(move || {
+            loop {
+                match read_frame::<ShadowRequest>(&mut reader) {
+                    Ok(ShadowRequest::Grant) => grant.set(true),
+                    Ok(ShadowRequest::Hold) => grant.set(false),
+                    Ok(request) => {
+                        if sender.send(request).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            grant.end();
+        })
+        .context("starting the sandbox's reader")?;
+    Ok(requests)
+}
+
+/// The engine's grant of the GPUs to the sandbox's baseline suite, as the sandbox holds it: set
+/// by the engine's `Grant` and `Hold` ([`listen`]), and passed by every rank before each point of
+/// a baseline suite ([`Granted`]): its start, then each probe step.
+///
+/// Every rank computes the same steps, whose collectives meet across the ranks, so whether a
+/// point is passed is decided once for all of them: the first rank to reach a point passes it
+/// only under the grant, and every rank that reaches it later passes it whatever the grant is
+/// by then. A hold therefore stops every rank before the same step, never one rank inside a
+/// collective the others do not join.
+#[derive(Default)]
+struct Grant {
+    state: Mutex<GrantState>,
+    changed: Condvar,
+}
+
+/// What [`Grant`] guards.
+#[derive(Default)]
+struct GrantState {
+    /// Whether the engine grants the GPUs.
+    granted: bool,
+    /// Whether the engine closed its socket: it ended, and no grant comes any more.
+    ended: bool,
+    /// The last point of the running suite the ranks were let compute: 0 its start, `i + 1` its
+    /// step `i`.
+    opened: Option<usize>,
+    /// When the running suite stopped at a point, held.
+    stopped: Option<Instant>,
+    /// How long the running suite stood held.
+    held: Duration,
+}
+
+impl Grant {
+    /// The engine grants the GPUs (`granted`) or holds them.
+    fn set(&self, granted: bool) {
+        service::lock(&self.state).granted = granted;
+        self.changed.notify_all();
+    }
+
+    /// The engine ended.
+    fn end(&self) {
+        service::lock(&self.state).ended = true;
+        self.changed.notify_all();
+    }
+
+    /// Begins a suite: none of its points is passed, and it stood held for no time.
+    fn begin(&self) {
+        let mut state = service::lock(&self.state);
+        state.opened = None;
+        state.stopped = None;
+        state.held = Duration::ZERO;
+    }
+
+    /// How long the running suite, or the last one, stood held.
+    fn held(&self) -> Duration {
+        service::lock(&self.state).held
+    }
+
+    /// Passes `point` of the running suite: at once when another rank passed it, else once the
+    /// engine grants the GPUs.
+    ///
+    /// # Errors
+    ///
+    /// The engine ended while the suite was held.
+    fn pass(&self, point: usize) -> Result<()> {
+        let mut state = service::lock(&self.state);
+        loop {
+            if state.opened.is_some_and(|opened| opened >= point) {
+                return Ok(());
+            }
+            if state.granted {
+                if let Some(stopped) = state.stopped.take() {
+                    state.held += stopped.elapsed();
+                }
+                state.opened = Some(point);
+                return Ok(());
+            }
+            if state.ended {
+                bail!("the engine ended while the shadow sandbox's baseline waited for the GPUs");
+            }
+            state.stopped.get_or_insert_with(Instant::now);
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// A rank's side of a baseline suite that starts and computes each probe step only as `grant`
+/// passes it ([`Grant::pass`]).
+struct Granted<'g, S> {
+    side: S,
+    grant: &'g Grant,
+}
+
+impl<S: ProbeSide> ProbeSide for Granted<'_, S> {
+    fn start(&mut self, plan: &ProbePlan) -> Result<()> {
+        self.grant.pass(0)?;
+        self.side.start(plan)
+    }
+
+    fn step(&mut self, plan: &ProbePlan, index: usize) -> Result<Option<StepOutputs>> {
+        self.grant.pass(index + 1)?;
+        self.side.step(plan, index)
+    }
+
+    fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()> {
+        self.side.force(slot, futures)
+    }
+}
+
 /// The sandbox's state between the engine's requests.
 struct Session {
     compiler: Arc<crate::modules::kernels::Compiler>,
@@ -1621,14 +2044,14 @@ struct Session {
 }
 
 impl Session {
-    /// Starts the sandbox of `spec`: loads and opens every rank of the engine's launch at the
-    /// serving generation's graph options, over the probe suite's buckets and slots, and computes
-    /// the baseline.
+    /// Sets up the sandbox of `spec`: loads and opens every rank of the engine's launch at the
+    /// serving generation's graph options, over the probe suite's buckets and slots. Its
+    /// baseline is computed apart ([`Self::compute_baseline`]).
     ///
     /// # Errors
     ///
-    /// What loading or opening a rank, or the baseline's probe suite, fails with.
-    fn start(spec: &ShadowSpec) -> Result<Self> {
+    /// What loading or opening a rank fails with.
+    fn load(spec: &ShadowSpec) -> Result<Self> {
         let mut launch = spec.launch.clone();
         let config = &mut launch.engine_config;
         config.cuda_graph.clone_from(&spec.serving.cuda_graph);
@@ -1758,16 +2181,28 @@ impl Session {
             });
         }
 
-        let baselines = run_suites(&mut ranks, None, &plan)?;
-        for (rank, baseline) in ranks.iter_mut().zip(baselines) {
-            rank.baseline = baseline;
-        }
         Ok(Self {
             compiler,
             ranks,
             plan,
             staged: None,
         })
+    }
+
+    /// Computes the serving generation's baseline, each probe step as `grant` passes it.
+    /// Returns the time the suite computed and the time it stood held.
+    ///
+    /// # Errors
+    ///
+    /// What the suite fails with, or the engine ending while it was held.
+    fn compute_baseline(&mut self, grant: &Grant) -> Result<(Duration, Duration)> {
+        let began = Instant::now();
+        let baselines = run_suites(&mut self.ranks, None, &self.plan, Some(grant))?;
+        for (rank, baseline) in self.ranks.iter_mut().zip(baselines) {
+            rank.baseline = baseline;
+        }
+        let held = grant.held();
+        Ok((began.elapsed().saturating_sub(held), held))
     }
 
     /// Verifies the candidate `generation` of graph options `stated` against the serving
@@ -1854,8 +2289,13 @@ impl Session {
         let Some(mut staged) = self.staged.take() else {
             return Err(Failure::clean("no candidate is staged"));
         };
-        let outputs = run_suites(&mut self.ranks, Some(&mut staged.candidates), &self.plan)
-            .map_err(|error| Failure::poisoned(format!("{error:#}")));
+        let outputs = run_suites(
+            &mut self.ranks,
+            Some(&mut staged.candidates),
+            &self.plan,
+            None,
+        )
+        .map_err(|error| Failure::poisoned(format!("{error:#}")));
         let outputs = match outputs {
             Ok(outputs) => outputs,
             Err(failure) => {
@@ -2228,9 +2668,11 @@ impl Session {
 
         if refresh {
             let began = Instant::now();
-            let baselines = run_suites(&mut self.ranks, None, &self.plan).map_err(|error| {
-                Failure::poisoned(format!("recomputing the committed baseline: {error:#}"))
-            })?;
+            // Part of the update that committed, as its candidate's suite was: no grant paces it.
+            let baselines =
+                run_suites(&mut self.ranks, None, &self.plan, None).map_err(|error| {
+                    Failure::poisoned(format!("recomputing the committed baseline: {error:#}"))
+                })?;
             for (rank, baseline) in self.ranks.iter_mut().zip(baselines) {
                 rank.baseline = baseline;
             }
@@ -2386,12 +2828,17 @@ impl Drop for Scratch {
 }
 
 /// Runs the probe suite on every rank at once, each on a thread of its own: with the baseline's
-/// generation and runner when `candidates` is `None`, else with each rank's candidate.
+/// generation and runner when `candidates` is `None`, else with each rank's candidate. With
+/// `grant`, the baseline's suite starts and computes each step only as the grant passes it.
 fn run_suites(
     ranks: &mut [ShadowRank],
     candidates: Option<&mut [Candidate]>,
     plan: &ProbePlan,
+    grant: Option<&Grant>,
 ) -> Result<Vec<Option<SuiteOutputs>>> {
+    if let Some(grant) = grant {
+        grant.begin();
+    }
     std::thread::scope(|scope| {
         let handles: Vec<_> = match candidates {
             Some(candidates) => ranks
@@ -2409,7 +2856,7 @@ fn run_suites(
                             (&rank.cache, &rank.tables, &rank.stream),
                             kernels,
                             plan,
-                            rank.baseline.as_ref(),
+                            (rank.baseline.as_ref(), None),
                         )
                     })
                 })
@@ -2424,7 +2871,7 @@ fn run_suites(
                             (&rank.cache, &rank.tables, &rank.stream),
                             kernels,
                             plan,
-                            None,
+                            (None, grant),
                         )
                     })
                 })
@@ -2443,13 +2890,14 @@ fn run_suites(
 
 /// Runs every step of `plan` on one rank under `kernels`, from a reset cache and freshly started
 /// slots, and reads each step's chosen tokens and logits; `None` for a rank that computes no
-/// logits ([`run_steps`]).
+/// logits ([`run_steps`]). With `grant`, the rank starts and computes each step only as the grant
+/// passes it ([`Granted`]).
 fn run_suite(
     runner: &mut StepRunner,
     (cache, tables, stream): (&Mutex<KvCacheMemory>, &BlockTables, &Stream),
     kernels: Arc<ops::Generation>,
     plan: &ProbePlan,
-    baseline: Option<&SuiteOutputs>,
+    (baseline, grant): (Option<&SuiteOutputs>, Option<&Grant>),
 ) -> Result<Option<SuiteOutputs>> {
     let mut side = RankSide {
         runner,
@@ -2458,7 +2906,10 @@ fn run_suite(
         stream,
         kernels,
     };
-    run_steps(&mut side, plan, baseline)
+    match grant {
+        Some(grant) => run_steps(&mut Granted { side, grant }, plan, baseline),
+        None => run_steps(&mut side, plan, baseline),
+    }
 }
 
 /// What computes the probe suite's steps on one rank: the device behind [`run_steps`].
@@ -4034,14 +4485,15 @@ mod tests {
             changed: Condvar::new(),
             resolving: Mutex::new(None),
             resolved: Condvar::new(),
+            granting: Mutex::default(),
         })
     }
 
-    /// An engine's sandbox handle whose sandbox is `ipc`'s other end: a sandbox the test serves
-    /// itself, beside a finished child process that stands for its process.
-    fn served_sandbox(ipc: UnixStream) -> Arc<ShadowSandbox> {
+    /// A sandbox the test serves itself on `ipc`'s other end, beside a finished child process
+    /// that stands for its process.
+    fn served_child(ipc: UnixStream) -> ChildState {
         let (lifeline, _) = UnixStream::pair().unwrap();
-        let child = ChildState {
+        ChildState {
             child: Command::new("true").spawn().unwrap(),
             // No process group of its own to kill (`ChildState::kill_and_reap`).
             pid: 0,
@@ -4049,8 +4501,330 @@ mod tests {
             _lifeline: OwnedFd::from(lifeline),
             stderr: Arc::default(),
             section: None,
+        }
+    }
+
+    /// An engine's sandbox handle whose sandbox is `ipc`'s other end, ready ([`served_child`]).
+    fn served_sandbox(ipc: UnixStream) -> Arc<ShadowSandbox> {
+        sandbox(Slot::Ready(served_child(ipc)), PathBuf::from("true"), None)
+    }
+
+    /// An engine's sandbox handle whose sandbox is `ipc`'s other end and has just started: the
+    /// start's thread follows it ([`ShadowSandbox::attend`]) while the engine's schedulers are
+    /// `idle` or not.
+    fn starting_sandbox(ipc: UnixStream, idle: bool) -> Arc<ShadowSandbox> {
+        let sandbox = sandbox(Slot::Spawning { pid: 0 }, PathBuf::from("true"), None);
+        sandbox.serving_idle(idle);
+        let attending = Arc::clone(&sandbox);
+        std::thread::spawn(move || attending.attend(served_child(ipc)));
+        sandbox
+    }
+
+    /// The next frame the engine sent its sandbox within `within`; `None` when it sent none.
+    fn next_request(ipc: &mut UnixStream, within: Duration) -> Option<ShadowRequest> {
+        read_frame_within(ipc, within).ok()
+    }
+
+    /// Waits up to five seconds for the sandbox handle's slot to satisfy `holds`.
+    fn await_slot(sandbox: &ShadowSandbox, holds: impl Fn(&Slot) -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if holds(&service::lock(&sandbox.slot)) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// How long a test waits to see that the engine sends nothing: far longer than a frame takes
+    /// to cross a socket pair.
+    const QUIET: Duration = Duration::from_millis(300);
+
+    /// A set-up sandbox's baseline is granted the GPUs only while no request runs or waits on
+    /// the engine, and held again once one does: while the engine serves, the sandbox is told
+    /// nothing, so its suite starts no step beside served requests.
+    #[test]
+    fn a_baseline_is_granted_the_gpus_only_while_the_engine_holds_no_request() {
+        let (engine_end, mut sandbox_end) = UnixStream::pair().unwrap();
+        let sandbox = starting_sandbox(engine_end, false);
+        write_frame(
+            &mut sandbox_end,
+            &ShadowFrame::Loaded {
+                init_ms: 1,
+                ranks: 4,
+            },
+        )
+        .unwrap();
+        assert!(await_slot(&sandbox, |slot| matches!(
+            slot,
+            Slot::Baseline { .. }
+        )));
+        assert!(
+            next_request(&mut sandbox_end, QUIET).is_none(),
+            "a sandbox was granted the GPUs while requests ran"
+        );
+
+        sandbox.serving_idle(true);
+        assert!(matches!(
+            next_request(&mut sandbox_end, QUIET),
+            Some(ShadowRequest::Grant)
+        ));
+        sandbox.serving_idle(true);
+        sandbox.serving_idle(false);
+        assert!(matches!(
+            next_request(&mut sandbox_end, QUIET),
+            Some(ShadowRequest::Hold)
+        ));
+        assert!(
+            next_request(&mut sandbox_end, QUIET).is_none(),
+            "the engine told the sandbox of a grant that did not change"
+        );
+        // The sandbox ends: its socket closes, and the start's thread reaps it.
+        drop(sandbox_end);
+        sandbox.close();
+    }
+
+    /// The sandbox is ready only once its baseline exists: a sandbox that is set up but whose
+    /// baseline is pending verifies nothing, and becomes ready at its `Ready`.
+    #[test]
+    fn a_sandbox_is_ready_only_once_its_baseline_exists() {
+        let (engine_end, mut sandbox_end) = UnixStream::pair().unwrap();
+        let sandbox = starting_sandbox(engine_end, true);
+        write_frame(
+            &mut sandbox_end,
+            &ShadowFrame::Loaded {
+                init_ms: 1,
+                ranks: 4,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            next_request(&mut sandbox_end, QUIET),
+            Some(ShadowRequest::Grant)
+        ));
+        assert!(matches!(
+            *service::lock(&sandbox.slot),
+            Slot::Baseline { .. }
+        ));
+
+        write_frame(
+            &mut sandbox_end,
+            &ShadowFrame::Ready {
+                suite_ms: 5000,
+                held_ms: 0,
+            },
+        )
+        .unwrap();
+        assert!(await_slot(&sandbox, |slot| matches!(slot, Slot::Ready(_))));
+
+        // A ready sandbox is told no grant any more: the socket carries the engine's requests.
+        sandbox.serving_idle(false);
+        assert!(next_request(&mut sandbox_end, QUIET).is_none());
+        sandbox.close();
+    }
+
+    /// An update that needs the baseline while requests run grants it the GPUs at once and
+    /// pays its suite: its verification reaches the sandbox only once the baseline exists, and
+    /// a later baseline is again granted only while the engine is idle.
+    #[test]
+    fn an_update_grants_a_pending_baseline_the_gpus_under_load() {
+        let (engine_end, mut sandbox_end) = UnixStream::pair().unwrap();
+        let sandbox = starting_sandbox(engine_end, false);
+        let options = service::lock(&sandbox.spec).serving.clone();
+        write_frame(
+            &mut sandbox_end,
+            &ShadowFrame::Loaded {
+                init_ms: 1,
+                ranks: 4,
+            },
+        )
+        .unwrap();
+        assert!(await_slot(&sandbox, |slot| matches!(
+            slot,
+            Slot::Baseline { .. }
+        )));
+        assert!(next_request(&mut sandbox_end, QUIET).is_none());
+
+        let verifying = {
+            let sandbox = Arc::clone(&sandbox);
+            std::thread::spawn(move || {
+                sandbox.verify(
+                    2,
+                    (options.clone(), options),
+                    (ShadowBounds::default(), MIN_FORWARD_TIMEOUT),
+                )
+            })
         };
-        sandbox(Slot::Ready(child), PathBuf::from("true"), None)
+        assert!(matches!(
+            next_request(&mut sandbox_end, QUIET),
+            Some(ShadowRequest::Grant)
+        ));
+        assert!(
+            next_request(&mut sandbox_end, QUIET).is_none(),
+            "the verification reached the sandbox before its baseline"
+        );
+
+        write_frame(
+            &mut sandbox_end,
+            &ShadowFrame::Ready {
+                suite_ms: 5000,
+                held_ms: 0,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            next_request(&mut sandbox_end, Duration::from_secs(5)),
+            Some(ShadowRequest::Verify { generation: 2, .. })
+        ));
+        let outcome = VerifyOutcome {
+            metrics: ProbeMetrics::default(),
+            operator: None,
+            verdict: Verdict::Strict,
+            rechecked: false,
+            chosen: Vec::new(),
+            candidates: Vec::new(),
+            baseline_chosen: Vec::new(),
+            baseline_candidates: Vec::new(),
+            forward_ms: 0,
+        };
+        write_frame(&mut sandbox_end, &ShadowFrame::Executing).unwrap();
+        write_frame(&mut sandbox_end, &ShadowFrame::Verified(Box::new(outcome))).unwrap();
+        verifying.join().unwrap().unwrap();
+
+        // The update no longer waits: the grant is the engine's load's again.
+        assert!(!service::lock(&sandbox.granting).forced);
+        sandbox.close();
+    }
+
+    /// A rank's side that computes [`ToySide`]'s steps, meets the other ranks inside every step
+    /// as a collective does, and counts its starts and steps; at step `hold_at` the engine's
+    /// `Hold` reaches `grant` while the step computes.
+    struct RankToy {
+        toy: ToySide,
+        meeting: Arc<std::sync::Barrier>,
+        computed: Arc<std::sync::atomic::AtomicUsize>,
+        hold: Option<(usize, Arc<Grant>)>,
+    }
+
+    impl ProbeSide for RankToy {
+        fn start(&mut self, plan: &ProbePlan) -> Result<()> {
+            self.computed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.toy.start(plan)
+        }
+
+        fn step(&mut self, plan: &ProbePlan, index: usize) -> Result<Option<StepOutputs>> {
+            if let Some((at, grant)) = &self.hold
+                && *at == index
+            {
+                grant.set(false);
+            }
+            self.meeting.wait();
+            self.computed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.toy.step(plan, index)
+        }
+
+        fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()> {
+            self.toy.force(slot, futures)
+        }
+    }
+
+    /// A baseline's suite starts nothing while the engine holds the GPUs, and a hold that
+    /// arrives while a step computes stops every rank before the same next step, none inside a
+    /// step the others do not join; granted again, the suite resumes where it stopped and
+    /// computes what an unheld suite computes.
+    #[test]
+    fn a_held_baseline_starts_no_step_and_every_rank_resumes_where_it_stopped() {
+        const RANKS: usize = 2;
+        const HOLD_AT: usize = 3;
+        let plan = Arc::new(ProbePlan::build(
+            &shape(64, 1, 0),
+            (16, &formula(ToySide::VOCABULARY as u32)),
+        ));
+        let unheld = run_steps(&mut ToySide::new(0.0), &plan, None)
+            .unwrap()
+            .unwrap();
+
+        let grant = Arc::new(Grant::default());
+        grant.begin();
+        let meeting = Arc::new(std::sync::Barrier::new(RANKS));
+        let counts: Vec<Arc<std::sync::atomic::AtomicUsize>> =
+            (0..RANKS).map(|_| Arc::default()).collect();
+        let ranks: Vec<_> = counts
+            .iter()
+            .enumerate()
+            .map(|(rank, computed)| {
+                let side = RankToy {
+                    toy: ToySide::new(0.0),
+                    meeting: Arc::clone(&meeting),
+                    computed: Arc::clone(computed),
+                    hold: (rank == 0).then(|| (HOLD_AT, Arc::clone(&grant))),
+                };
+                let (grant, plan) = (Arc::clone(&grant), Arc::clone(&plan));
+                std::thread::spawn(move || {
+                    run_steps(
+                        &mut Granted {
+                            side,
+                            grant: &grant,
+                        },
+                        &plan,
+                        None,
+                    )
+                })
+            })
+            .collect();
+        let computed = || -> Vec<usize> {
+            counts
+                .iter()
+                .map(|count| count.load(std::sync::atomic::Ordering::SeqCst))
+                .collect()
+        };
+
+        std::thread::sleep(QUIET);
+        assert_eq!(computed(), [0; RANKS], "a held suite started");
+
+        // Granted, every rank starts and computes up to the step the hold reached, inclusive.
+        grant.set(true);
+        let held_at = vec![1 + HOLD_AT + 1; RANKS];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while computed() != held_at && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(QUIET);
+        assert_eq!(
+            computed(),
+            held_at,
+            "the ranks did not stop before the same step"
+        );
+
+        grant.set(true);
+        for rank in ranks {
+            let outputs = rank.join().unwrap().unwrap().unwrap();
+            assert_eq!(difference(&unheld, &outputs), 0.0);
+            assert_eq!(outputs.steps.len(), unheld.steps.len());
+        }
+        assert!(grant.held() >= QUIET);
+    }
+
+    /// The engine ending while a baseline is held ends the suite: no rank waits for a grant
+    /// that cannot come.
+    #[test]
+    fn a_held_baseline_ends_with_the_engine() {
+        let plan = ProbePlan::build(&shape(64, 1, 0), (16, &formula(ToySide::VOCABULARY as u32)));
+        let grant = Grant::default();
+        grant.begin();
+        grant.end();
+        let ended = run_steps(
+            &mut Granted {
+                side: ToySide::new(0.0),
+                grant: &grant,
+            },
+            &plan,
+            None,
+        );
+        assert!(ended.is_err());
     }
 
     /// The engine's close ends a sandbox that is still starting, while the start's thread holds
@@ -4158,6 +4932,7 @@ mod tests {
                     Ok(ShadowRequest::Discard { .. }) => {
                         write_frame(&mut sandbox_end, &ShadowFrame::Ack).unwrap();
                     }
+                    Ok(ShadowRequest::Grant | ShadowRequest::Hold) => {}
                     Ok(ShadowRequest::Verify { generation, .. }) => {
                         judged.push((generation, baseline));
                         let outcome = VerifyOutcome {
