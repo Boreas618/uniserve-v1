@@ -1188,7 +1188,9 @@ impl Server {
             let (destination, base, limit) = match target {
                 Some((region, storage)) => {
                     if &span.destination != region {
-                        return Err(invalid("a derivation's span writes its derived tensor alone"));
+                        return Err(invalid(
+                            "a derivation's span writes its derived tensor alone",
+                        ));
                     }
                     self.derived_target(storage)?
                 }
@@ -1284,7 +1286,10 @@ impl Server {
 
     /// The storage a derivation fills, mapped writable for its copies: all of it, from its
     /// first byte.
-    fn derived_target(&self, storage: StorageId) -> Result<(Mapping, u64, u64), (ErrorKind, String)> {
+    fn derived_target(
+        &self,
+        storage: StorageId,
+    ) -> Result<(Mapping, u64, u64), (ErrorKind, String)> {
         let backing = self
             .storages
             .get(&storage)

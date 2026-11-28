@@ -352,12 +352,18 @@ mod device {
                 .links
                 .iter()
                 .all(|listed| listed.link.source == listed.link.destination
-                    && matches!(listed.link.source, ::storage::protocol::LinkEnd::Device { .. })),
+                    && matches!(
+                        listed.link.source,
+                        ::storage::protocol::LinkEnd::Device { .. }
+                    )),
             "{:?}",
             transfer.links
         );
         assert!(
-            transfer.links.iter().any(|listed| listed.link.source == within),
+            transfer
+                .links
+                .iter()
+                .any(|listed| listed.link.source == within),
             "{:?}",
             transfer.links
         );

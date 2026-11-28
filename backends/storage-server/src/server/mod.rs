@@ -1,10 +1,10 @@
 //! The storage server's single-threaded event loop, request dispatch, child coordination, and
 //! serving lifecycle.
 
+mod derives;
 mod exec;
 mod kv_storage;
 mod ledger;
-mod derives;
 mod moves;
 mod peers;
 mod quota;

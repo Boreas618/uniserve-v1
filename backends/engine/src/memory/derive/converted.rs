@@ -130,7 +130,11 @@ fn layout_named(name: &str) -> Option<nn::Layout> {
         nn::Rows::Shuffled { gated: false },
         nn::Rows::Shuffled { gated: true },
     ];
-    let tiles = [nn::Tiles::RowMajor, nn::Tiles::BlockMajorK, nn::Tiles::Swizzled];
+    let tiles = [
+        nn::Tiles::RowMajor,
+        nn::Tiles::BlockMajorK,
+        nn::Tiles::Swizzled,
+    ];
     let layout = rows
         .iter()
         .flat_map(|rows| tiles.iter().map(|tiles| nn::Layout::new(*rows, *tiles)))

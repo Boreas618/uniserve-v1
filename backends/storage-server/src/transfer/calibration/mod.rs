@@ -166,10 +166,7 @@ impl Calibration {
             ))
         })?;
         let document = serde_json::to_vec_pretty(self).map_err(|error| {
-            crate::Error::Calibration(format!(
-                "serializing {}: {error}",
-                path.display()
-            ))
+            crate::Error::Calibration(format!("serializing {}: {error}", path.display()))
         })?;
 
         let parent = path
