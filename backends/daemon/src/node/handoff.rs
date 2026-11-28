@@ -1103,7 +1103,16 @@ async fn restore(
         deployment.clone(),
     )?;
 
-    let replicas = resume_controls(replicas, &mut taken)?;
+    let mut replicas = resume_controls(replicas, &mut taken)?;
+    let leader_host = crate::config::leader_host(&config);
+    if network.is_some() {
+        // When a single-node deployment grows to several nodes, the resumed leader adopts its
+        // `hosts[0]` entry as its host identity. Update the adopted single-node launches so
+        // `serving_nodes_of` and GPU-claim reconstruction match the resumed host name.
+        for (replica, _) in &mut replicas {
+            rename_single_node_launch(&mut replica.served, &leader_host);
+        }
+    }
     let service_fds = service_descriptors
         .into_iter()
         .map(|at| take(&mut taken, at))
@@ -1125,7 +1134,7 @@ async fn restore(
         .map(|(replica, _)| replica.served.clone())
         .collect();
     let daemon = Daemon::resume(
-        crate::config::leader_host(&config),
+        leader_host,
         Some(processes.clone()),
         service,
         service_fds,
@@ -1345,6 +1354,25 @@ fn resume_controls(
             Ok((replica, connection))
         })
         .collect()
+}
+
+/// Rewrites a single-node launch's recorded host identity (`host`, `engine_host`, and matching
+/// worker-group rank hosts) to `leader_host` when a deployment grows from one node to several.
+fn rename_single_node_launch(served: &mut proto::config::EngineArgs, leader_host: &str) {
+    if served.world.is_some() || served.host.is_empty() || served.host == leader_host {
+        return;
+    }
+    let old_host = std::mem::replace(&mut served.host, leader_host.to_owned());
+    if served.engine_config.parallel.engine_host == old_host {
+        served.engine_config.parallel.engine_host = leader_host.to_owned();
+    }
+    for group in &mut served.engine_config.parallel.worker_groups {
+        for rank in &mut group.ranks {
+            if rank.host == old_host {
+                rank.host = leader_host.to_owned();
+            }
+        }
+    }
 }
 
 /// A replica the exec handed over, adopted by this image: its handoff, the options it serves
@@ -1766,5 +1794,26 @@ mod tests {
         let resumed = ConnectionManager::resume(decoded, fds, next_shutdown.clone()).unwrap();
         assert_eq!(resumed.open_count(), 1);
         next_shutdown.cancel();
+    }
+
+    /// Growing a single-node deployment into a multi-node deployment renames the adopted
+    /// single-node launch's host, engine_host, and worker-group rank hosts to the leader's
+    /// `hosts[0]` entry so subsequent updates find the serving engine's ranks.
+    #[test]
+    fn a_single_node_launch_renames_its_host_when_growing_to_several_nodes() {
+        let config = Config {
+            engine_host: Some("rank-0".to_owned()),
+            ..Config::default()
+        };
+        let engine_config = crate::config::engine_config(&config).unwrap();
+        let mut served = proto::config::EngineArgs::new(engine_config);
+        served.host = "rank-0".to_owned();
+
+        rename_single_node_launch(&mut served, "10.0.0.1");
+        assert_eq!(served.host, "10.0.0.1");
+        assert_eq!(served.engine_config.parallel.engine_host, "10.0.0.1");
+        let hosts = crate::engine::control::world_hosts(&served.engine_config).unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].host, "10.0.0.1");
     }
 }

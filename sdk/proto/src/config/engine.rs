@@ -890,6 +890,11 @@ pub struct EngineArgs {
     /// The number of the deployment's ranks, every worker group's on every host: this process's
     /// ranks and those of its peers, the members of the host group they meet in.
     pub world_size: u32,
+    /// TCP endpoints (`host:port`) of the Storage Servers of the deployment's other hosts holding
+    /// retained weights that this target epoch may derive weights from; empty for an in-place
+    /// update on the same host.
+    #[serde(default)]
+    pub weight_peers: Vec<String>,
 }
 
 /// Where the main processes of one epoch meet when its worker group has ranks on several hosts
@@ -952,6 +957,7 @@ impl EngineArgs {
             world: None,
             standby_storage: StandbyStorage::Resident,
             world_size: 0,
+            weight_peers: Vec::new(),
         }
     }
 

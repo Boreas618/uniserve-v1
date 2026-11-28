@@ -140,6 +140,9 @@ message Node {
   // port); empty for a deployment of one node, whose processes reach each
   // other over loopback.
   string address = 3;
+  // The TCP endpoint (`host:port`) other hosts reach this node's Storage Server
+  // at, once claimed and serving peers; empty otherwise.
+  string storage_tcp = 4;
 }
 
 // A request to a daemon. The leader forwards a request for another node to
