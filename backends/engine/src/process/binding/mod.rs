@@ -749,6 +749,21 @@ fn reload(
     serving: &[(WeightKey, bool)],
     target: &Target,
 ) -> Result<Vec<(WeightKey, bool)>> {
+    // The weights of the target that copies of what the host's GPUs retain give whole (an
+    // expert this rank does not hold, from the peer GPU that does) are derived on this rank's
+    // GPU before the load, which then maps them; the rest it rearranges or reads.
+    let meta = MetaWeights::new();
+    model.load(target, &meta).map_err(Error::Invalid)?;
+    let derived = crate::memory::derive::derive(weights, &meta.into_loads())?;
+    if derived.derived > 0 {
+        tracing::info!(
+            device = %weights.device(),
+            derived = derived.derived,
+            derived_bytes = derived.bytes,
+            "the reload derived weights from the copies the host's GPUs retain"
+        );
+    }
+
     let load = Reload::new(weights, serving)?;
     let loaded = match model.load(target, &load) {
         Ok(()) => load.finish(),
