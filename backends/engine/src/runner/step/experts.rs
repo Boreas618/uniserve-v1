@@ -290,18 +290,33 @@ impl Member {
     /// # Errors
     ///
     /// [`Error::Invalid`] with the package's refusal; the transport's memory is then left to
-    /// the process's exit.
+    /// the process's exit. A release refused because a lease of the transport's memory is still
+    /// held (a graph over its views was not dropped) leaves the member's host group and link to
+    /// the process's exit too, since the transport still reaches them; the other members, which
+    /// release in the same collective call, then wait for this one.
     pub(crate) fn release(mut self) -> Result<()> {
         // The member's own tensors over the transport's memory hold its leases: they go first,
         // so the transport's release finds none but those of graphs still to be returned.
         for region in &mut self.regions {
             *region = ops::meta_at(0, region.dims().to_vec(), region.dtype())?;
         }
-        match self.transport.take() {
-            Some(transport) => transport.release().map_err(|error| {
-                Error::Invalid(format!("releasing the expert transport: {error}"))
-            }),
-            None => Ok(()),
+        let Some(transport) = self.transport.take() else {
+            return Ok(());
+        };
+        match transport.release() {
+            Ok(()) => Ok(()),
+            Err(error @ ops::Error::Platform(platform::Error::Leased { .. })) => {
+                // The module still holds the transport, which reaches the member's host group and
+                // the package's link to it: they stay with the transport's memory, until the
+                // process exits.
+                let _kept = std::mem::ManuallyDrop::new(self);
+                Err(Error::Invalid(format!(
+                    "releasing the expert transport: {error}"
+                )))
+            }
+            Err(error) => Err(Error::Invalid(format!(
+                "releasing the expert transport: {error}"
+            ))),
         }
     }
 
