@@ -1652,13 +1652,16 @@ impl Graphs {
 
     /// Constructs the CUDA launching side over `region` with fresh completion and load cells.
     fn build_cuda(launching: Context, stream: Stream, replays_on: Stream, region: Lease) -> Cuda {
+        // The graphs' recordings give back their leases only after their last replay (`ops`),
+        // so the trace's lease of the region returns behind the graphs' stream.
+        let lease =
+            platform::trace::Lease::grant(platform::trace::Range::Address(region.ptr().address()))
+                .behind(stream.clone());
         Cuda {
             launching,
             stream,
             replays_on,
-            lease: platform::trace::Lease::grant(platform::trace::Range::Address(
-                region.ptr().address(),
-            )),
+            lease,
             region,
             done: Event::new(EventFlags::default()),
             rehearsal: RefCell::new(None),
