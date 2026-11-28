@@ -19,7 +19,7 @@ use tensor::{DType, Device, Tensor};
 
 use storage::runtime::GroupId;
 
-use super::{FirstUses, Graphs, Prepared, Probed};
+use super::{FirstUses, Graphs, Prepared, Probed, Sample};
 use crate::error::{Error, Result};
 use crate::memory::tables::BlockTables;
 use crate::runner::buckets::Bucket;
@@ -1194,28 +1194,47 @@ fn an_input_tensor_lies_inside_the_runner_s_input_block() {
     assert!(runner.graphs.input(OFFSETS, 65, DType::U32).is_err());
 }
 
-/// The instantiation the warm-up projects is the measured bytes of the probe's kernel nodes
-/// scaled to the nodes left: graphs of as many nodes as the probe's take what the probe took,
-/// none take nothing, and a probe that covered no node projects nothing rather than dividing by
-/// it. A projection of more nodes than fit in a product of two `u64`s stays exact.
+/// The instantiation the warm-up projects takes a cost per graph and a cost per kernel node
+/// solved from its two samples: graphs like either sample take what it took, a cost of its own
+/// for each graph however few nodes it has is kept, and samples that do not tell the two apart
+/// (graphs of one size, no graph at all) or tell them apart only with a negative cost project
+/// the samples' bytes per node, and nothing from samples of no node.
 #[test]
-fn the_projected_instantiation_scales_the_probe_by_kernel_nodes() {
+fn the_projected_instantiation_counts_a_cost_per_graph_and_per_node() {
+    let sample = |bytes, graphs, nodes| Sample {
+        bytes,
+        graphs,
+        nodes,
+    };
+    // 1 MiB a graph and 4 KiB a node: 4 graphs of 40,000 nodes, 100 graphs of 2,000 nodes.
+    let (graph, node) = (1 << 20, 4 << 10);
     let probed = Probed {
-        bytes: 3 << 30,
-        nodes: 150_000,
+        large: sample(4 * graph + 40_000 * node, 4, 40_000),
+        small: sample(100 * graph + 2_000 * node, 100, 2_000),
     };
-    assert_eq!(probed.projected(150_000), 3 << 30);
-    assert_eq!(probed.projected(450_000), 9 << 30);
-    assert_eq!(probed.projected(0), 0);
-    assert_eq!(probed.projected(50_000), 1 << 30);
+    assert_eq!(probed.projected(4, 40_000), 4 * graph + 40_000 * node);
+    assert_eq!(probed.projected(100, 2_000), 100 * graph + 2_000 * node);
+    assert_eq!(probed.projected(300, 10_000), 300 * graph + 10_000 * node);
+    assert_eq!(probed.projected(0, 0), 0);
 
-    let empty = Probed { bytes: 0, nodes: 0 };
-    assert_eq!(empty.projected(1_000_000), 0);
-
-    let large = Probed {
-        bytes: u64::MAX / 2,
-        nodes: 4,
+    // Graphs of one size: bytes per node.
+    let uniform = Probed {
+        large: sample(3 << 30, 10, 150_000),
+        small: sample(3 << 30, 10, 150_000),
     };
-    assert_eq!(large.projected(4), u64::MAX / 2);
-    assert_eq!(large.projected(8), u64::MAX - 1);
+    assert_eq!(uniform.projected(20, 300_000), 6 << 30);
+
+    // A small sample that cost less than its graphs' share of the large one's per node would
+    // need a negative cost per graph: bytes per node over both samples.
+    let negative = Probed {
+        large: sample(100 << 20, 1, 10_000),
+        small: sample(1 << 20, 10, 1_000),
+    };
+    assert_eq!(negative.projected(0, 11_000), 101 << 20);
+
+    let empty = Probed {
+        large: Sample::default(),
+        small: Sample::default(),
+    };
+    assert_eq!(empty.projected(10, 1_000_000), 0);
 }
