@@ -243,6 +243,7 @@ impl ModelRunner {
         config.speculative.num_draft_tokens = target.drafts;
         (
             config.speculative.rejection_sample_method,
+            config.speculative.draft_sample_method,
             config.speculative.synthetic_acceptance_length,
         ) = target.rejection_sampling;
         config.package.clone_from(&target.package);
@@ -547,13 +548,14 @@ impl ModelRunner {
         } else {
             crate::package::loader(&opened, weights)?
         };
-        // The rates the model's verifications accept its drafts by, one a depth of the drafts it
-        // loads for: the rule of the configuration this rank is aimed at.
-        let acceptance_rates = proto::config::SpeculativeConfig {
+        // How the model's verifications accept its drafts, with the synthetic rule's rate at
+        // each depth of the drafts it loads for: the rule of the configuration this rank is
+        // aimed at.
+        let speculative = proto::config::SpeculativeConfig {
             num_draft_tokens: drafts,
             ..self.engine_config().speculative.clone()
-        }
-        .synthetic_conditional_rates();
+        };
+        let acceptance = crate::package::acceptance(&speculative);
         Ok(crate::package::load_with_format(
             (&built, module.as_ref()),
             &architecture,
@@ -561,7 +563,7 @@ impl ModelRunner {
             &loader,
             &crate::probes::module_functions(builtins, package),
             load_format,
-            (drafts, &acceptance_rates),
+            (drafts, &acceptance),
         )?)
     }
 

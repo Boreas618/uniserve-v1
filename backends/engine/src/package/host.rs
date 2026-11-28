@@ -18,6 +18,7 @@ use std::sync::{Arc, Weak};
 
 use evoserve::abi;
 use evoserve::mesh::{Axis, DeviceMesh, Split};
+use evoserve::progress::Acceptance;
 use nn::family::ExpertOrder;
 use nn::{ExpertExchange, TokenBatch, WeightLoader};
 use registry::{Access, Argument, Extent, Handle, Handles, Koid, ObjectEntry, Objects, Term, koid};
@@ -364,7 +365,7 @@ pub(super) struct Read {
     pub(super) holds: HashMap<String, bool>,
     pub(super) extents: HashMap<String, (Vec<usize>, DType)>,
     pub(super) drafts: u32,
-    pub(super) acceptance_rates: Vec<f32>,
+    pub(super) acceptance: Acceptance,
 }
 
 /// A context lending's tensors in the order `evoserve::context` reads them, each read-only or
@@ -522,9 +523,8 @@ pub(crate) struct TensorHost {
     loader: Option<*const WeightLoader<'static>>,
     opened: HashMap<String, Tensor>,
     drafts: u32,
-    /// The conditional acceptance rate of each draft depth under synthetic rejection sampling,
-    /// empty under the standard method (`Checkpoint::acceptance`).
-    acceptance_rates: Vec<f32>,
+    /// How the deployment's verifications accept drafts (`Checkpoint::acceptance`).
+    acceptance: Acceptance,
     holds: HashMap<String, bool>,
     extents: HashMap<String, (Vec<usize>, DType)>,
     opening: bool,
@@ -580,7 +580,7 @@ impl TensorHost {
             loader: None,
             opened: HashMap::new(),
             drafts: 0,
-            acceptance_rates: Vec::new(),
+            acceptance: Acceptance::default(),
             holds: HashMap::new(),
             extents: HashMap::new(),
             opening: false,
@@ -634,10 +634,10 @@ impl TensorHost {
         self
     }
 
-    /// Binds the acceptance rates exposed through `Checkpoint::acceptance`: the conditional rate
-    /// of each draft depth under synthetic rejection sampling, none under the standard method.
-    pub(crate) fn with_acceptance_rates(mut self, rates: Vec<f32>) -> Self {
-        self.acceptance_rates = rates;
+    /// Binds how the deployment's verifications accept drafts, exposed through
+    /// `Checkpoint::acceptance`.
+    pub(crate) fn with_acceptance(mut self, acceptance: Acceptance) -> Self {
+        self.acceptance = acceptance;
         self
     }
 
@@ -660,7 +660,7 @@ impl TensorHost {
         Self {
             opened: read.tensors,
             drafts: read.drafts,
-            acceptance_rates: read.acceptance_rates,
+            acceptance: read.acceptance,
             holds: read.holds,
             extents: read.extents,
             opening: true,
@@ -674,7 +674,7 @@ impl TensorHost {
             holds: std::mem::take(&mut self.holds),
             extents: std::mem::take(&mut self.extents),
             drafts: self.drafts,
-            acceptance_rates: std::mem::take(&mut self.acceptance_rates),
+            acceptance: std::mem::take(&mut self.acceptance),
         }
     }
 
@@ -684,7 +684,7 @@ impl TensorHost {
             holds: self.holds.clone(),
             extents: self.extents.clone(),
             drafts: self.drafts,
-            acceptance_rates: self.acceptance_rates.clone(),
+            acceptance: self.acceptance.clone(),
         }
     }
 

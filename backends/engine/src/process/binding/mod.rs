@@ -136,10 +136,14 @@ pub(crate) struct Target {
     /// drafter for drafts above zero, and a model whose state holds a window per request sizes
     /// it by them.
     pub drafts: u32,
-    /// The rule by which the model accepts its drafts (`speculative_config.rejection_sample_method`
-    /// and `synthetic_acceptance_length`): the model reads its acceptance rates when it opens, so
-    /// a rule of its own is another load.
-    pub rejection_sampling: (proto::config::RejectionSampleMethod, Option<f32>),
+    /// The rule by which the model accepts its drafts (`speculative_config.rejection_sample_method`,
+    /// `draft_sample_method` and `synthetic_acceptance_length`): the model reads them when it
+    /// opens, so a rule of its own is another load.
+    pub rejection_sampling: (
+        proto::config::RejectionSampleMethod,
+        proto::config::DraftSampleMethod,
+        Option<f32>,
+    ),
     /// The deployment's root package whose module's model the rank loads; `None` for the
     /// engine's own family.
     pub package: Option<proto::config::Package>,
@@ -162,6 +166,7 @@ impl Target {
             drafts: config.speculative.num_draft_tokens,
             rejection_sampling: (
                 config.speculative.rejection_sample_method,
+                config.speculative.draft_sample_method,
                 config.speculative.synthetic_acceptance_length,
             ),
             package: config.package.clone(),

@@ -86,7 +86,7 @@ pub mod process {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, MEDIA_URLS);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, SAMPLED_DRAFTS);
 
 // NAME-PENDING: `FETCH`.
 /// The version of the engine interface in which the handler of an admin request reads the
@@ -237,6 +237,14 @@ pub const HANDLER_SPANS: u32 = 34;
 /// that agreed on an earlier version a reference named by URL is refused `501`, and only `data:`
 /// references are read.
 pub const MEDIA_URLS: u32 = 35;
+
+/// The version of the engine interface in which the graph options state block verification
+/// (`GraphOptions::rejection_sample_method` 2) and how the drafter chooses its drafts
+/// (`GraphOptions::draft_sample_method`). An engine of an earlier version refuses a generation
+/// that states block verification, which rolls the update back, and reads no draft sample
+/// method, so its drafter proposes its argmax, whose verification keeps the target's
+/// distribution.
+pub const SAMPLED_DRAFTS: u32 = 36;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the

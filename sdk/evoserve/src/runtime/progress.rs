@@ -65,6 +65,8 @@
 //! [`Outputs::commit`]: crate::model::Outputs::commit
 //! [`Outputs::propose`]: crate::model::Outputs::propose
 
+use serde::{Deserialize, Serialize};
+
 use crate::Result;
 use crate::compute::Arg;
 use crate::kernel::{Op, listed};
@@ -552,13 +554,131 @@ impl Op for CompactEntries {
     }
 }
 
-/// Judges which proposed tokens of a verification step stand, for chains and trees under either
-/// exact-equality (`rates[0] < 0`) or synthetic (`rates[0] >= 0`) acceptance.
+/// How a verification decides which of its drafts stand (`speculative_config.rejection_sample_method`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Rule {
+    /// The target's own choice: a draft stands when the token the target samples at its parent
+    /// is the draft itself, which keeps the target's distribution for a drafter that proposes its
+    /// argmax. Given the drafter's distributions ([`AcceptArgs::draft`]), speculative sampling
+    /// (Leviathan et al., 2023): a draft `x` stands with probability `min(1, p(x) / q(x))` at its
+    /// parent, and the token after the drafts that stand is drawn from `max(p - q, 0)`
+    /// normalized where a draft was rejected.
+    Standard,
+    /// vLLM's synthetic method: the draft at depth `j + 1` stands when its parent's acceptance
+    /// draw is below `rates[j]`, whatever the tokens.
+    Synthetic,
+    /// Block verification (Sun et al., 2024): the chain's drafts are judged together, keeping the
+    /// longest prefix whose joint acceptance a draw admits, and the token after them is drawn
+    /// from the block residual. The committed tokens are distributed as the target's, and the
+    /// drafts kept are at least as many in expectation as speculative sampling's.
+    Block,
+}
+
+impl Rule {
+    /// The rule's number in [`AcceptArgs::rule`]'s launch argument.
+    pub const fn code(self) -> usize {
+        match self {
+            Self::Standard => 0,
+            Self::Synthetic => 1,
+            Self::Block => 2,
+        }
+    }
+
+    /// The rule numbered `code`.
+    ///
+    /// # Errors
+    ///
+    /// A number no rule has.
+    pub fn of(code: usize) -> Result<Self> {
+        match code {
+            0 => Ok(Self::Standard),
+            1 => Ok(Self::Synthetic),
+            2 => Ok(Self::Block),
+            other => Err(crate::Error::new(format!("no acceptance rule is numbered {other}"))),
+        }
+    }
+
+    /// Whether the rule reads the target's distribution at every position
+    /// ([`AcceptArgs::target`]) when the drafter states its own ([`AcceptArgs::draft`]) or, for
+    /// [`Rule::Block`], always.
+    pub const fn reads_distributions(self, drafted: bool) -> bool {
+        match self {
+            Self::Standard => drafted,
+            Self::Synthetic => false,
+            Self::Block => true,
+        }
+    }
+}
+
+/// How a drafter chooses each draft (`speculative_config.draft_sample_method`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Drafting {
+    /// Its most likely token at every depth: a verification judges the drafts by the target's
+    /// choices ([`Rule::Standard`]) or one-hot draft distributions ([`Rule::Block`]).
+    #[default]
+    Argmax,
+    /// A draw from its own distribution at every depth, under the request's sampling
+    /// temperature: the drafter keeps the distribution each draft was drawn from, which the
+    /// verification reads ([`AcceptArgs::draft`]).
+    Sampled,
+}
+
+/// How the deployment's verifications accept drafts, as a model reads it when it opens
+/// (`Checkpoint::acceptance`): the rule, how the drafter drafts, and the synthetic rule's rates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Acceptance {
+    pub rule: Rule,
+    pub drafting: Drafting,
+    /// The conditional acceptance rate of each draft depth under [`Rule::Synthetic`]; empty
+    /// under every other rule.
+    pub rates: Vec<f32>,
+}
+
+impl Acceptance {
+    /// The rule of a model whose drafter proposes its argmax and whose verification reads the
+    /// target's choices alone, no distribution: the standard or the synthetic rule.
+    ///
+    /// # Errors
+    ///
+    /// The deployment drafts by sampling (`draft_sample_method = "probabilistic"`) or verifies
+    /// by block verification (`rejection_sample_method = "block"`), which read the distributions
+    /// such a model does not compute.
+    pub fn by_choices(&self) -> Result<Rule> {
+        if self.drafting == Drafting::Sampled {
+            return Err(crate::Error::new(
+                "this model's drafter proposes its argmax: speculative_config.draft_sample_method \
+                 = \"probabilistic\" is not served",
+            ));
+        }
+        match self.rule {
+            Rule::Block => Err(crate::Error::new(
+                "this model's verification reads the target's choices, not its distribution: \
+                 speculative_config.rejection_sample_method = \"block\" is not served",
+            )),
+            rule => Ok(rule),
+        }
+    }
+}
+
+impl Default for Acceptance {
+    /// The standard rule over argmax drafts.
+    fn default() -> Self {
+        Self {
+            rule: Rule::Standard,
+            drafting: Drafting::Argmax,
+            rates: Vec::new(),
+        }
+    }
+}
+
+/// Judges which proposed tokens of a verification step stand, by [`AcceptArgs::rule`]: over
+/// chains and trees by the target's choices or the synthetic rates, and over chains by the
+/// target's and the drafter's distributions (speculative sampling, block verification).
 pub struct Accept;
 
-/// The arguments of [`Accept`].
 pub struct AcceptArgs<'a> {
-    /// `[tokens]` U32: the target's chosen token at each position of the step.
+    /// `[tokens]` U32: the target's chosen token at each position of the step; read by the
+    /// equality and synthetic rules, unbound under a rule that reads the distributions.
     pub chosen: &'a Tensor,
     /// `[tokens]` U32: the step's input token ids (`Batch::ids`).
     pub ids: &'a Tensor,
@@ -568,17 +688,29 @@ pub struct AcceptArgs<'a> {
     /// `[rows + 1]` U32: where each row's tokens begin in `ids`/`chosen`/`parents`, with the
     /// total after the last (`Batch::offsets`).
     pub offsets: &'a Tensor,
-    /// `[drafts]` F32: conditional acceptance rates per draft depth (`0..drafts`); `rates[0] < 0`
-    /// selects standard exact-equality acceptance, `rates[0] >= 0` selects synthetic acceptance.
+    /// The rule the drafts are judged by.
+    pub rule: Rule,
+    /// `[drafts]` F32: conditional acceptance rates per draft depth (`0..drafts`), read by
+    /// [`Rule::Synthetic`] alone.
     pub rates: &'a Tensor,
-    /// `[2, tokens]` F32: the step's Philox uniform draws (`Batch::draws`), row 1 used for
-    /// synthetic acceptance.
+    /// `[2, tokens]` F32: the step's Philox uniform draws (`Batch::draws`): row 1 a draft's
+    /// acceptance draw at its parent, row 0 the draw of the token a distribution rule commits
+    /// after the drafts that stand.
     pub draws: &'a Tensor,
+    /// `[tokens, vocabulary]` F32: the target's distribution at each position, the one its
+    /// sampler draws from under the request's sampling parameters; unbound under a rule that
+    /// reads none ([`Rule::reads_distributions`]).
+    pub target: &'a Tensor,
+    /// `[tokens, vocabulary]` F32: at each position, the drafter's distribution its child's
+    /// token was drawn from; unbound for a drafter that proposes its argmax, whose distribution
+    /// is one-hot at the child's token.
+    pub draft: &'a Tensor,
     /// `[tokens]` U32: receives `1` for every standing (committed) position and `0` for every
     /// rejected or padding position.
     pub commit: &'a mut Tensor,
     /// `[tokens]` U32: receives each position's committed token (`ids[start + c]` when position
-    /// `k` has standing child `c`, else `chosen[start + k]`).
+    /// `k` has standing child `c`, else the token `k` commits after it: `chosen[start + k]`, or
+    /// the token a distribution rule draws).
     pub committed: &'a mut Tensor,
 }
 
@@ -588,12 +720,15 @@ impl Op for Accept {
 
     fn arguments<'a>(arguments: &'a mut AcceptArgs<'_>) -> Vec<Arg<'a>> {
         vec![
-            Arg::Read(arguments.chosen),
+            Arg::read_bound(arguments.chosen),
             Arg::Read(arguments.ids),
             Arg::Read(arguments.parents),
             Arg::Read(arguments.offsets),
+            Arg::from(arguments.rule.code()),
             Arg::Read(arguments.rates),
             Arg::Read(arguments.draws),
+            Arg::read_bound(arguments.target),
+            Arg::read_bound(arguments.draft),
             Arg::Write(arguments.commit),
             Arg::Write(arguments.committed),
         ]
@@ -605,18 +740,24 @@ impl Op for Accept {
             ids,
             parents,
             offsets,
+            rule,
             rates,
             draws,
+            target,
+            draft,
             commit,
             committed,
         ] = listed(Self::NAME, arguments)?;
         Ok(AcceptArgs {
-            chosen: chosen.read()?,
+            chosen: chosen.bound()?,
             ids: ids.read()?,
             parents: parents.read()?,
             offsets: offsets.read()?,
+            rule: Rule::of(rule.integer()?)?,
             rates: rates.read()?,
             draws: draws.read()?,
+            target: target.bound()?,
+            draft: draft.bound()?,
             commit: commit.write()?,
             committed: committed.write()?,
         })

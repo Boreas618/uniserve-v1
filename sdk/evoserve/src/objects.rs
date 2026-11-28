@@ -37,9 +37,9 @@ pub trait CheckpointObject: Send {
     fn format(&self) -> String;
     /// Maximum speculative draft tokens configured for the deployment (`0` when disabled).
     fn drafts(&self) -> u32;
-    /// The conditional acceptance rate of each draft depth under synthetic rejection sampling
-    /// (`speculative_config`), empty under the standard method.
-    fn acceptance(&self) -> Vec<f32>;
+    /// How the deployment's verifications accept drafts (`speculative_config`): the rule, how
+    /// the drafter drafts, and the synthetic rule's rates.
+    fn acceptance(&self) -> crate::progress::Acceptance;
 }
 
 /// A tensor handle in the instance's handle table.

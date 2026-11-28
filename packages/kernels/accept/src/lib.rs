@@ -1,14 +1,16 @@
 //! Standalone deployable speculative-acceptance kernel package (`accept.py`).
 //!
-//! Implements [`evoserve::progress::Accept`] as a single Triton program (`accept.py`): the
-//! standard rule (a draft stands when the target's own sample at its parent equals it) or
-//! vLLM 0.34.0's synthetic rule (it stands when its parent's acceptance draw is below its
-//! depth's conditional rate), as `rates[0]` states. Works for both chains and trees via
-//! `parents` and `offsets`, outputting per-token `commit` flags and `committed` tokens.
+//! Implements [`evoserve::progress::Accept`] as a single Triton program (`accept.py`), by the
+//! call's rule ([`Rule`]): the standard rule (a draft stands when the target's own sample at its
+//! parent equals it, or, given the drafter's distributions, by speculative sampling), vLLM
+//! 0.34.0's synthetic rule (it stands when its parent's acceptance draw is below its depth's
+//! conditional rate), or block verification. The equality and synthetic rules work for chains
+//! and trees via `parents` and `offsets`, the distribution rules over each row's chain; every
+//! rule outputs per-token `commit` flags and `committed` tokens.
 
 use evoserve::compute::{self, Arg, Constant, Grid, Source, Value};
 use evoserve::kernel::Kernel;
-use evoserve::progress::{Accept, AcceptArgs};
+use evoserve::progress::{Accept, AcceptArgs, Rule};
 use evoserve::tensor::DType;
 use evoserve::{Error, Result, register};
 
@@ -48,6 +50,9 @@ const I64_ARG: Value = Value::Type {
     aligned: false,
 };
 
+/// The vocabulary tile a distribution rule's program traverses a row in.
+const TILE: usize = 1024;
+
 impl Kernel<Accept> for TritonAccept {
     fn launch(&self, arguments: AcceptArgs<'_>) -> Result<()> {
         let AcceptArgs {
@@ -55,24 +60,27 @@ impl Kernel<Accept> for TritonAccept {
             ids,
             parents,
             offsets,
+            rule,
             rates,
             draws,
+            target,
+            draft,
             commit,
             committed,
         } = arguments;
 
-        let tokens = chosen.len();
+        let tokens = ids.len();
         let rows = offsets.len().saturating_sub(1);
         let rates_len = rates.len();
-        if chosen.dtype() != DType::U32
-            || ids.dtype() != DType::U32
+        let drafted = draft.is_bound();
+        let distributions = rule.reads_distributions(drafted);
+        if ids.dtype() != DType::U32
             || parents.dtype() != DType::I32
             || offsets.dtype() != DType::U32
             || rates.dtype() != DType::F32
             || draws.dtype() != DType::F32
             || commit.dtype() != DType::U32
             || committed.dtype() != DType::U32
-            || ids.len() != tokens
             || parents.len() != tokens
             || commit.len() != tokens
             || committed.len() != tokens
@@ -81,10 +89,9 @@ impl Kernel<Accept> for TritonAccept {
             || draws.shape() != [2, tokens]
         {
             return Err(Error::new(format!(
-                "accept expects U32 [T] chosen/ids/commit/committed, I32 [T] parents, U32 [R+1] \
+                "accept expects U32 [T] ids/commit/committed, I32 [T] parents, U32 [R+1] \
                  offsets, F32 [D] rates and F32 [2, T] draws, got {:?}, {:?}, {:?}, {:?}, {:?}, \
-                 {:?}, {:?} and {:?}",
-                chosen.shape(),
+                 {:?} and {:?}",
                 ids.shape(),
                 parents.shape(),
                 offsets.shape(),
@@ -94,6 +101,33 @@ impl Kernel<Accept> for TritonAccept {
                 committed.shape()
             )));
         }
+
+        // The equality and synthetic rules read the target's choices; the distribution rules
+        // read the target's distribution at every position and, from a drafter that states it,
+        // its own at every parent, both `[T, V]` F32 rows of unit stride.
+        let vocabulary = match distributions {
+            false => {
+                if chosen.dtype() != DType::U32 || chosen.len() != tokens {
+                    return Err(Error::new(format!(
+                        "accept under {rule:?} expects U32 [T] chosen, got {:?} {}",
+                        chosen.shape(),
+                        chosen.dtype().name()
+                    )));
+                }
+                0
+            }
+            true => {
+                let vocabulary = distribution(target, tokens, "target", rule)?;
+                if drafted && distribution(draft, tokens, "draft", rule)? != vocabulary {
+                    return Err(Error::new(format!(
+                        "accept under {rule:?} expects the draft's distributions over the \
+                         target's {vocabulary} tokens, got {:?}",
+                        draft.shape()
+                    )));
+                }
+                vocabulary
+            }
+        };
         if rows == 0 || tokens == 0 {
             return Ok(());
         }
@@ -101,23 +135,42 @@ impl Kernel<Accept> for TritonAccept {
         let per_row = (tokens / rows).max(rates_len + 1);
         let block = per_row.next_power_of_two().max(2);
 
-        let constants: [Constant; 13] = [
+        let constants: [Constant; 21] = [
             ("chosen_ptr", U32),
             ("ids_ptr", U32),
             ("parents_ptr", I32),
             ("offsets_ptr", U32),
             ("rates_ptr", F32),
             ("draws_ptr", F32),
+            ("target_ptr", F32),
+            ("draft_ptr", F32),
             ("commit_ptr", U32),
             ("committed_ptr", U32),
             ("rows", I64_ARG),
             ("tokens", I64_ARG),
+            ("vocabulary", I64_ARG),
+            ("target_stride", I64_ARG),
+            ("draft_stride", I64_ARG),
+            ("RULE", Value::from(rule.code())),
             ("RATES_LEN", Value::from(rates_len)),
             ("BLOCK", Value::from(block)),
-            ("num_warps", Value::Integer(1)),
+            ("TILE", Value::from(TILE)),
+            ("HAS_DRAFT", Value::from(usize::from(drafted && distributions))),
+            ("num_warps", Value::Integer(4)),
         ];
         let module = compute::module(SOURCE, &constants)?;
 
+        // An operand a rule does not read is passed as one it does: the program never
+        // dereferences it.
+        let chosen = match distributions {
+            true => ids,
+            false => chosen,
+        };
+        let (target, draft) = match (distributions, drafted) {
+            (false, _) => (rates, rates),
+            (true, false) => (target, target),
+            (true, true) => (target, draft),
+        };
         compute::launch(
             &module,
             Grid::linear(rows),
@@ -128,12 +181,40 @@ impl Kernel<Accept> for TritonAccept {
                 Arg::Read(offsets),
                 Arg::Read(rates),
                 Arg::Read(draws),
+                Arg::Read(target),
+                Arg::Read(draft),
                 Arg::Write(commit),
                 Arg::Write(committed),
                 Arg::from(rows),
                 Arg::from(tokens),
+                Arg::from(vocabulary),
+                Arg::from(vocabulary),
+                Arg::from(vocabulary),
             ],
         )
+    }
+}
+
+/// The vocabulary of `tensor`, the `[tokens, vocabulary]` F32 distributions a rule reads, named
+/// `what` in a refusal.
+fn distribution(
+    tensor: &evoserve::tensor::Tensor,
+    tokens: usize,
+    what: &str,
+    rule: Rule,
+) -> Result<usize> {
+    if !tensor.is_bound() {
+        return Err(Error::new(format!(
+            "accept under {rule:?} reads the {what}'s distributions, and the call states none"
+        )));
+    }
+    match (&tensor.shape()[..], tensor.dtype()) {
+        (&[rows, vocabulary], DType::F32) if rows == tokens && vocabulary > 0 => Ok(vocabulary),
+        (shape, dtype) => Err(Error::new(format!(
+            "accept under {rule:?} expects the {what}'s distributions as F32 [{tokens}, V], got \
+             {shape:?} {}",
+            dtype.name()
+        ))),
     }
 }
 
@@ -223,6 +304,8 @@ mod tests {
             let mut committed = Tensor::new(&[8], DType::U32);
             let bad_draws = Tensor::new(&[8], DType::F32);
             let bad_parents = Tensor::new(&[7], DType::I32);
+            let target = Tensor::new(&[8, 32], DType::F32);
+            let unbound = Tensor::unbound();
 
             for (parents_t, draws_t) in [(&bad_parents, &draws), (&parents, &bad_draws)] {
                 assert!(
@@ -232,8 +315,11 @@ mod tests {
                             ids: &ids,
                             parents: parents_t,
                             offsets: &offsets,
+                            rule: Rule::Standard,
                             rates: &rates,
                             draws: draws_t,
+                            target: &unbound,
+                            draft: &unbound,
                             commit: &mut commit,
                             committed: &mut committed,
                         })
@@ -241,13 +327,48 @@ mod tests {
                 );
             }
 
+            // Block verification reads the target's distribution, which it refuses without.
+            assert!(
+                TritonAccept
+                    .launch(AcceptArgs {
+                        chosen: &unbound,
+                        ids: &ids,
+                        parents: &parents,
+                        offsets: &offsets,
+                        rule: Rule::Block,
+                        rates: &rates,
+                        draws: &draws,
+                        target: &unbound,
+                        draft: &unbound,
+                        commit: &mut commit,
+                        committed: &mut committed,
+                    })
+                    .is_err()
+            );
+            TritonAccept.launch(AcceptArgs {
+                chosen: &unbound,
+                ids: &ids,
+                parents: &parents,
+                offsets: &offsets,
+                rule: Rule::Block,
+                rates: &rates,
+                draws: &draws,
+                target: &target,
+                draft: &unbound,
+                commit: &mut commit,
+                committed: &mut committed,
+            })?;
+
             TritonAccept.launch(AcceptArgs {
                 chosen: &chosen,
                 ids: &ids,
                 parents: &parents,
                 offsets: &offsets,
+                rule: Rule::Standard,
                 rates: &rates,
                 draws: &draws,
+                target: &unbound,
+                draft: &unbound,
                 commit: &mut commit,
                 committed: &mut committed,
             })

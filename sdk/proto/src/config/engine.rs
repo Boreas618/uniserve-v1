@@ -604,6 +604,7 @@ impl EngineConfig {
         let SpeculativeConfig {
             num_draft_tokens: _,
             rejection_sample_method: _,
+            draft_sample_method: _,
             synthetic_acceptance_length: _,
         } = speculative;
         let ProfilingConfig {
@@ -663,6 +664,7 @@ impl EngineConfig {
             max_logprobs: self.max_logprobs,
             num_draft_tokens: self.speculative.num_draft_tokens,
             rejection_sample_method: self.speculative.rejection_sample_method,
+            draft_sample_method: self.speculative.draft_sample_method,
             synthetic_acceptance_length: self.speculative.synthetic_acceptance_length,
             package: self.package.clone(),
             builtins: self.builtins.clone(),

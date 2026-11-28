@@ -216,7 +216,7 @@ fn loaded_from(
         &loader,
         &[],
         "safetensors",
-        (split.draft_tokens, &[]),
+        (split.draft_tokens, &evoserve::progress::Acceptance::default()),
     )
 }
 
