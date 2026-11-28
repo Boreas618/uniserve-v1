@@ -2,6 +2,13 @@
 //! its path, the generations of kernels a runner serves, and the CUDA and meta devices the tensor
 //! library computes on.
 
+// The device boundary makes device addresses, which the backends past it reach only through
+// leases (`clippy.toml`).
+#![allow(
+    clippy::disallowed_methods,
+    reason = "ops is the device boundary's tensor side, where addresses are made"
+)]
+
 // The derives name `::ops`, which the operator crate's own structures reach as this crate.
 extern crate self as ops;
 

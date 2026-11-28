@@ -901,6 +901,10 @@ impl Graphs {
             Some(cuda) => {
                 let (_, allocator) = split_region(&cuda.region, self.inputs)?;
                 let unbounded = (u64::MAX / 4) as usize;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "a meta context's address space is a value no launch reads"
+                )]
                 Context::meta(Some(DeviceRange::new(allocator.ptr(), unbounded)))
             }
             None => Context::meta(None),

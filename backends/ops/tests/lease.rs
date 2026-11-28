@@ -3,6 +3,11 @@
 //! is in progress.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+// The tests of the device boundary's tensor side make the addresses it takes.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "ops' tests drive the device boundary, where addresses are made"
+)]
 
 use std::sync::{Arc, Weak};
 

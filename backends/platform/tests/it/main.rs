@@ -1,6 +1,11 @@
 //! `platform`'s integration tests.
 
 #![cfg(test)]
+// The device boundary's own tests make the addresses its interface takes.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "platform's tests drive the device boundary, where addresses are made"
+)]
 
 mod allocator;
 mod cupti;
