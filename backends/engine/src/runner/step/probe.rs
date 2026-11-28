@@ -7,9 +7,10 @@
 //! runner's input block ([`StepRunner::probe_inputs`]) and computed by one eager forward that
 //! also projects the logits of every logits row ([`StepRunner::shadow_forward`]). A step commits
 //! as a served step does, so a decode continues from the slots' progress on the device the steps
-//! before it left. When the candidate chooses another token than the serving generation at a
-//! near tie, the sandbox writes the serving generation's token into the slot's next input
-//! ([`StepRunner::set_probe_future`]), so the following steps of both sides read the same tokens.
+//! before it left. When the candidate's next inputs of a slot differ from the serving
+//! generation's (another token chosen at a near tie, or other drafts proposed), the sandbox
+//! writes the serving generation's next inputs into the slot ([`StepRunner::set_probe_futures`]),
+//! so the following steps of both sides read the same tokens.
 //!
 //! A generation of another model is profiled and opened over the same slot state, cache and
 //! communicators ([`StepRunner::profile_shadow_model`], [`StepRunner::remodel_shadow`]).
@@ -65,28 +66,43 @@ impl StepRunner {
         self.slots.start(columns, &new, false)
     }
 
-    /// Writes `token` as the next input of request slot `slot` (the slot's first future token,
-    /// `Slots::future`), on the runner's stream, and waits for the write: the token a decode of
-    /// the slot reads next.
+    /// Writes `futures` as the first next inputs of request slot `slot` (the head of the slot's
+    /// row of the future table, `Slots::future`: the token a decode of the slot reads next, then
+    /// the drafts a verification of it reads after that token), on the runner's stream, and
+    /// waits for the write. The columns past `futures` keep what they hold.
     ///
     /// # Errors
     ///
-    /// A slot the runner holds no state for, or the driver's refusal of the copy.
-    pub(crate) fn set_probe_future(&self, slot: u32, token: u32) -> Result<()> {
+    /// A slot the runner holds no state for, more tokens than the row holds, or the driver's
+    /// refusal of the copy.
+    pub(crate) fn set_probe_futures(&self, slot: u32, futures: &[u32]) -> Result<()> {
         let row = columns::slot_row(slot, self.config.slots)?;
         let Some(stream) = self.stream.as_ref() else {
             return Ok(());
         };
         let future = self.slots.future();
+        let width = future.dims().get(1).copied().unwrap_or(1);
+        if futures.len() > width {
+            return Err(Error::Invalid(format!(
+                "{} next inputs for a slot whose future row holds {width}",
+                futures.len()
+            )));
+        }
         let operand = ops::operand(future)?;
-        let stride = future.stride().first().copied().unwrap_or(1) as u64;
+        let stride = future.stride().first().copied().unwrap_or(width) as u64;
         let address = operand.ptr.address() + u64::from(row) * stride * 4;
-        let bytes = token.to_ne_bytes();
 
-        // SAFETY: `bytes` outlives the stream's synchronization below, and `address` is the first
-        // element of the slot's row of the future table, `[slots + 1, width]` U32 on the stream's
-        // device.
-        unsafe { platform::memcpy_async(address, bytes.as_ptr() as u64, 4, stream)? };
+        // SAFETY: `futures` outlives the stream's synchronization below, and `address` is the
+        // first element of the slot's row of the future table, `[slots + 1, width]` U32 on the
+        // stream's device, of which the copy writes the first `futures.len() <= width` elements.
+        unsafe {
+            platform::memcpy_async(
+                address,
+                futures.as_ptr() as u64,
+                std::mem::size_of_val(futures),
+                stream,
+            )?;
+        }
         stream.synchronize()?;
         Ok(())
     }
