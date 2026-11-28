@@ -478,6 +478,7 @@ impl Server {
         self.start_children();
         self.step_directory();
         self.take_notices();
+        self.drain_pending_pool_transfers();
         self.settle_lost();
         self.send_events();
         self.serve_queues();
@@ -1716,25 +1717,67 @@ impl Server {
                     local,
                     remote,
                 }) => {
-                    let local_ok = match local {
-                        Some(spans) => self
-                            .submit_for(
-                                transfers::Owner::Pool { number },
-                                &session.0,
-                                &spans,
-                                Priority::Request,
-                                None,
-                            )
-                            .map(|_| ())
-                            .map_err(|(_, message)| message),
-                        None => Ok(()),
-                    };
-                    let port = self.tcp.as_ref().map(|(_, address)| address.port());
-                    self.sessions
-                        .finish_transfer_start(session, number, local_ok, remote, port);
+                    if let Some(spans) = local {
+                        if self.transfers.starting() {
+                            self.transfers.pending_pool_transfers.push(
+                                transfers::PendingPoolTransfer {
+                                    session,
+                                    number,
+                                    local: spans,
+                                    remote,
+                                },
+                            );
+                            continue;
+                        }
+                        self.finish_pool_transfer(session, number, Some(spans), remote);
+                    } else {
+                        self.finish_pool_transfer(session, number, None, remote);
+                    }
                 }
             }
         }
+    }
+
+    /// Dispatches buffer pool transfers that arrived while the Transfer Server was starting up,
+    /// once it has either connected or failed to start.
+    fn drain_pending_pool_transfers(&mut self) {
+        if self.transfers.starting() || self.transfers.pending_pool_transfers.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.transfers.pending_pool_transfers);
+        for transfer in pending {
+            self.finish_pool_transfer(
+                transfer.session,
+                transfer.number,
+                Some(transfer.local),
+                transfer.remote,
+            );
+        }
+    }
+
+    fn finish_pool_transfer(
+        &mut self,
+        session: (String, u64),
+        number: u64,
+        local: Option<Vec<::storage::protocol::Span>>,
+        remote: sessions::RemoteTransfers,
+    ) {
+        let local_ok = match local {
+            Some(spans) => self
+                .submit_for(
+                    transfers::Owner::Pool { number },
+                    &session.0,
+                    &spans,
+                    Priority::Request,
+                    None,
+                )
+                .map(|_| ())
+                .map_err(|(_, message)| message),
+            None => Ok(()),
+        };
+        let port = self.tcp.as_ref().map(|(_, address)| address.port());
+        self.sessions
+            .finish_transfer_start(session, number, local_ok, remote, port);
     }
 
     /// Ends the lost tasks whose child process has exited: the pools' tasks and the connector
@@ -1764,6 +1807,11 @@ impl Server {
                 self.transfer_allocations_lost();
                 // The Transfer Server's reservations end with its connection.
                 self.report(Input::TransferServerReset);
+            }
+            None if client.child == Some(Child::TransferServer) => {
+                // The child closed its channel before saying hello: kill it so `reap()` ends the
+                // initial startup window promptly and releases waiting requests with `Unavailable`.
+                self.transfers.process.kill();
             }
             _ => {}
         }

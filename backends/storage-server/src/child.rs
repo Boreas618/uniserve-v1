@@ -583,6 +583,15 @@ impl Process {
         self.connected_at.is_some()
     }
 
+    /// Whether the child is configured and its initial start after server launch or exec is still
+    /// under way: it has not yet connected and no process of it has ended or failed to start.
+    pub(super) fn starting(&self) -> bool {
+        self.launch.is_some()
+            && self.connected_at.is_none()
+            && self.failures == 0
+            && self.ended.is_none()
+    }
+
     /// Records that the running process said hello on its channel. Its failure streak resets only
     /// once it stays alive for [`Backoff::stability`], so post-handshake crash loops still back
     /// off exponentially.
