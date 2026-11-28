@@ -221,8 +221,8 @@ FILLED: dict[str, Any] = {
 #: sampling the base's.
 DUMMY_WEIGHTS_MAIN = "fn main() {\n    mock::weights(42);\n}\n"
 
-#: How long a relaunch takes to serve, in seconds (scaled): it starts as the
-#: deployment's engine did.
+#: How long a request waits for a relaunch to serve, in seconds (scaled): it
+#: starts as the deployment's engine did.
 RELAUNCH_S = 1800.0
 
 
@@ -263,30 +263,25 @@ def test_a_lost_engine_whose_cache_filled_its_quota_is_relaunched(
         before = admin.replica(server)
         os.kill(admin.serving_engine(server)["pid"], signal.SIGKILL)
 
-        def relaunched() -> bool:
-            # A relaunch that ended without serving fails the case at once,
-            # with the reason its process states.
-            for launch in admin.processes(server, group="engine"):
-                if (
-                    launch["generation"] > before.generation
-                    and launch["state"] in admin.ENDED
-                ):
-                    raise AssertionError(f"the relaunch ended: {launch}")
-            after = admin.replica(server)
-            return after.state == "serving" and after.generation not in (
-                None,
-                before.generation,
-            )
+        # The request waits in the leader's hold while the daemon starts
+        # another engine, and is answered once it serves; a relaunch that
+        # fails closes the hold, and the response names why. Nothing of the
+        # deployment's observation store answers until an engine serves.
+        response = httpx.post(
+            f"{server.base_url}/v1/chat/completions",
+            json=chat.body(NAME, "Count from 1 to 10.", 16, **chat.GREEDY),
+            timeout=server.scaled(RELAUNCH_S),
+        )
+        assert response.status_code == httpx.codes.OK, response.text
+        assert response.json()["usage"]["completion_tokens"] > 0, response.text
 
-        server.wait_until(
-            relaunched, RELAUNCH_S, "the relaunched engine did not serve"
+        # Another engine process serves.
+        after = admin.replica(server)
+        assert after.state == "serving", after
+        assert after.generation not in (None, before.generation), (
+            before,
+            after,
         )
-        response = chat.complete(
-            server.base_url,
-            chat.body(NAME, "Count from 1 to 10.", 16, **chat.GREEDY),
-            server.scaled(chat.COMPLETION_S),
-        )
-        assert response["usage"]["completion_tokens"] > 0, response
 
 
 def _expert_epoch(topology: str) -> dict[str, Any]:
