@@ -757,6 +757,24 @@ impl EngineControl {
         }
     }
 
+    /// The Storage Server TCP endpoints (`host:port`) the leader knows for the deployment's nodes,
+    /// keyed by host identity: empty entries (nodes not serving peers or not yet claimed) are
+    /// omitted.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the leader's process socket cannot be reached.
+    pub(crate) fn storage_endpoints(
+        &self,
+    ) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+        let (_, nodes) = self.processes.connect()?;
+        Ok(nodes
+            .into_iter()
+            .filter(|node| !node.storage_tcp.is_empty())
+            .map(|node| (node.host, node.storage_tcp))
+            .collect())
+    }
+
     /// The quotas every node's Storage Server keeps for the deployment, one report per node.
     /// Each node's daemon reads them over its claim, so no engine is asked.
     fn storage_reports(&self) -> anyhow::Result<Vec<NodeUsage>> {

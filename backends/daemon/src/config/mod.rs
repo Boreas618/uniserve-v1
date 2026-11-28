@@ -599,6 +599,15 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
     let engine_host = config
         .engine_host
         .clone()
+        .or_else(|| {
+            config
+                .worker_groups
+                .as_ref()
+                .and_then(|groups| groups.iter().flat_map(|group| group.ranks.iter()).next())
+                .map(|rank| rank.host.trim())
+                .filter(|host| !host.is_empty())
+                .map(str::to_owned)
+        })
         .unwrap_or_else(|| leader_host(config));
     let worker_groups = match &config.worker_groups {
         Some(stated) => proto::config::WorkerGroupConfig::place(stated.clone(), &engine_host)

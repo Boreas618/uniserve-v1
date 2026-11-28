@@ -323,6 +323,26 @@ fn tunes(changes: &[proto::reload::Change]) -> bool {
         .any(|change| change.effect == Effect::Step && !is_daemon_step(&change.path))
 }
 
+/// Returns the sorted, deduplicated Storage Server TCP endpoints of the serving hosts that differ
+/// from `target_host`, which a target process on `target_host` may read retained weights from.
+/// Returns an empty list for an in-place update on the same host.
+pub(crate) fn weight_peers_for(
+    target_host: &str,
+    serving_hosts: &[String],
+    endpoints: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut peers: Vec<String> = serving_hosts
+        .iter()
+        .filter(|host| host.as_str() != target_host)
+        .filter_map(|host| endpoints.get(host.as_str()))
+        .filter(|tcp| !tcp.is_empty())
+        .cloned()
+        .collect();
+    peers.sort();
+    peers.dedup();
+    peers
+}
+
 /// Each of `replicas` as an epoch change sides it ([`Sides::of`]): the launch its engine serves
 /// with and the nodes of that engine ([`serving_nodes_of`]).
 fn serving_of(replicas: &[Arc<Replica>]) -> Result<Vec<Serving>, UpdateError> {
@@ -1112,13 +1132,48 @@ impl Leader {
             .iter()
             .map(|args| args.engine_config.clone())
             .collect();
+        let serving_hosts: Vec<String> = nodes
+            .iter()
+            .chain(bystanders.iter())
+            .map(|node| node.host.clone())
+            .collect();
         let mut worlds = Vec::with_capacity(launches.len());
+        let mut crosses_hosts = false;
         for args in launches {
             let hosts =
                 crate::engine::control::world_hosts(&args.engine_config).map_err(refused)?;
+            if hosts.iter().any(|target_host| {
+                serving_hosts
+                    .iter()
+                    .any(|serving_host| serving_host != &target_host.host)
+            }) {
+                crosses_hosts = true;
+            }
             let numbers: Vec<u64> = hosts.iter().map(|_| control.launch_number()).collect();
             worlds.push((args, hosts, numbers));
         }
+        let storage_endpoints = if crosses_hosts {
+            let query = Arc::clone(&control);
+            match tokio::task::spawn_blocking(move || query.storage_endpoints()).await {
+                Ok(Ok(endpoints)) => endpoints,
+                Ok(Err(error)) => {
+                    warn!(
+                        error = format!("{error:#}"),
+                        "could not read nodes' Storage Server TCP endpoints for cross-host weight peers"
+                    );
+                    BTreeMap::new()
+                }
+                Err(error) => {
+                    warn!(
+                        %error,
+                        "Storage Server endpoint query panicked while preparing cross-host epoch"
+                    );
+                    BTreeMap::new()
+                }
+            }
+        } else {
+            BTreeMap::new()
+        };
         let target_layouts: Vec<_> = configs.iter().map(EngineConfig::layout).collect();
         let mut launches = Vec::new();
         let mut targets = Vec::with_capacity(worlds.len());
@@ -1128,11 +1183,23 @@ impl Leader {
                 epoch: *predecessor,
             });
             let (placing, numbering) = (Arc::clone(&control), numbers.clone());
-            let world =
+            let mut world =
                 tokio::task::spawn_blocking(move || placing.target_world(&parked, &numbering))
                     .await
                     .map_err(|error| UpdateError::Failed(anyhow::anyhow!("{error}")))?
                     .map_err(UpdateError::Failed)?;
+            for (launch, _) in &mut world {
+                launch.weight_peers =
+                    weight_peers_for(&launch.host, &serving_hosts, &storage_endpoints);
+                if !launch.weight_peers.is_empty() {
+                    info!(
+                        host = %launch.host,
+                        epoch = target_epoch,
+                        weight_peers = ?launch.weight_peers,
+                        "target epoch will read retained weights from peer Storage Servers"
+                    );
+                }
+            }
             let processes = world
                 .iter()
                 .map(|(launch, _)| (launch.host.clone(), launch.engine))
@@ -2857,5 +2924,70 @@ mod tests {
             !matches!(applied, Ok(Convergence::Unchanged | Convergence::InPlace)),
             "engines of another build are an epoch: {applied:?}"
         );
+    }
+
+    /// `weight_peers_for` is empty for an in-place update on the same host and lists every other
+    /// serving host's Storage Server TCP endpoint (sorted, deduplicated) for a cross-host target.
+    #[test]
+    fn weight_peers_lists_other_serving_hosts_storage_endpoints() {
+        let endpoints = BTreeMap::from([
+            ("host-a".to_owned(), "10.0.0.1:41001".to_owned()),
+            ("host-b".to_owned(), "10.0.0.2:41002".to_owned()),
+            ("host-c".to_owned(), String::new()),
+        ]);
+        let single = vec!["host-a".to_owned()];
+        assert!(weight_peers_for("host-a", &single, &endpoints).is_empty());
+        assert_eq!(
+            weight_peers_for("host-b", &single, &endpoints),
+            vec!["10.0.0.1:41001".to_owned()]
+        );
+
+        let pair = vec![
+            "host-b".to_owned(),
+            "host-a".to_owned(),
+            "host-a".to_owned(),
+        ];
+        assert_eq!(
+            weight_peers_for("host-d", &pair, &endpoints),
+            vec!["10.0.0.1:41001".to_owned(), "10.0.0.2:41002".to_owned()]
+        );
+        assert_eq!(
+            weight_peers_for("host-b", &pair, &endpoints),
+            vec!["10.0.0.1:41001".to_owned()]
+        );
+    }
+
+    /// When explicit `worker_groups` places its first rank on another host and `engine_host` is
+    /// omitted, `config::engine_config` defaults `engine_host` to that first rank's host so
+    /// `world_hosts` places the target epoch on the new host cleanly.
+    #[test]
+    fn explicit_worker_groups_on_another_host_defaults_engine_host() {
+        let config = Config {
+            hosts: vec!["10.0.0.1".to_owned(), "10.0.0.2".to_owned()],
+            worker_groups: Some(vec![proto::config::WorkerGroupConfig {
+                id: proto::config::WorkerGroupId("engine".to_owned()),
+                role: proto::config::WorkerGroupRole::Model,
+                copies: 1,
+                ranks: (0..4)
+                    .map(|gpu| proto::config::WorkerRank {
+                        host: "10.0.0.2".to_owned(),
+                        device: proto::config::RankDevice::cuda(gpu),
+                    })
+                    .collect(),
+                blocks: proto::config::WorkerGroupConfig::single_block(
+                    proto::config::DEFAULT_BLOCK,
+                    4,
+                ),
+                queue_depth: 1,
+                mem_fraction_static: None,
+            }]),
+            ..Config::default()
+        };
+        let engine = crate::config::engine_config(&config).unwrap();
+        assert_eq!(engine.parallel.engine_host, "10.0.0.2");
+        let hosts = crate::engine::control::world_hosts(&engine).unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].host, "10.0.0.2");
+        assert_eq!(hosts[0].devices, vec![0, 1, 2, 3]);
     }
 }

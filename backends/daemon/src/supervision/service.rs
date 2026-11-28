@@ -389,6 +389,7 @@ impl Membership {
             node_rank: self.node_rank,
             host: self.host.clone(),
             address: self.address.clone(),
+            storage_tcp: String::new(),
         }
     }
 }
@@ -781,12 +782,14 @@ pub(crate) fn serve_leader(
             .address
             .map(|address| address.to_string())
             .unwrap_or_default(),
+        storage_tcp: local.claims.current_endpoint().unwrap_or_default(),
     }];
     nodes.extend(members.iter().map(Membership::node));
     nodes.sort_by_key(|node| node.node_rank);
     run_leader(
         LeaderService {
             host: host.to_owned(),
+            previous_host: None,
             local,
             listener,
             joins,
@@ -833,6 +836,9 @@ fn places(request: &Request) -> bool {
 /// Everything the leader's service holds between two rounds.
 pub(crate) struct LeaderService {
     host: String,
+    /// When a single-node leader grew into a multi-node leader and took its `hosts[0]` name, the
+    /// single-node name its already-running adopted engine still carries in `Shrunk` reports.
+    previous_host: Option<String>,
     local: Local,
     listener: Listener,
     /// Where other nodes join the running deployment, when it names the
@@ -1067,6 +1073,12 @@ impl LeaderService {
                     }
                     // An engine reports on its process link; the updater reads every other report.
                     Role::Process(engine) => {
+                        let mut report = report;
+                        if let Some(proto::process::report::Kind::Shrunk(shrunk)) = &mut report.kind
+                            && self.previous_host.as_deref() == Some(shrunk.host.as_str())
+                        {
+                            shrunk.host.clone_from(&self.host);
+                        }
                         let _ = self.updater.reports.send((engine, report));
                         let _ = self.updater.wake.send(());
                     }
@@ -1205,6 +1217,11 @@ impl LeaderService {
             }
         }
         for (node_rank, asker, reply) in replies {
+            if let Some(reply::Kind::Claimed(claimed)) = &reply.kind
+                && !claimed.tcp.is_empty()
+            {
+                self.record_storage_tcp(node_rank, &claimed.tcp);
+            }
             let key = (asker, reply.id);
             if let Some((spawn, epoch)) = self.spawning.remove(&key) {
                 if matches!(reply.kind, Some(reply::Kind::Spawned(_)))
@@ -1722,7 +1739,18 @@ impl LeaderService {
         };
         match target {
             None => self.stop_everywhere(owner, asker, request, &forwarded),
-            Some(target) if target == self.host => self.local.reply(owner, asker, request),
+            Some(target) if target == self.host => {
+                let reply = self.local.reply(owner, asker, request);
+                if let Some(Reply {
+                    kind: Some(reply::Kind::Claimed(claimed)),
+                    ..
+                }) = &reply
+                    && !claimed.tcp.is_empty()
+                {
+                    self.record_storage_tcp(0, &claimed.tcp);
+                }
+                reply
+            }
             Some(target) => match self.members.iter_mut().find(|member| member.host == target) {
                 Some(member) => {
                     if member.connection.deliver(&forwarded).is_ok() {
@@ -1745,6 +1773,17 @@ impl LeaderService {
                     format!("no daemon of the deployment runs on host {target}"),
                 )),
             },
+        }
+    }
+
+    /// Records the Storage Server TCP endpoint of node `node_rank` in [`Self::nodes`].
+    fn record_storage_tcp(&mut self, node_rank: u32, tcp: &str) {
+        if let Some(node) = self
+            .nodes
+            .iter_mut()
+            .find(|node| node.node_rank == node_rank)
+        {
+            node.storage_tcp = tcp.to_owned();
         }
     }
 }
@@ -1868,7 +1907,7 @@ pub(crate) fn serve_member(
             };
             let leader = leader.hand_over()?;
             let handoff = ServiceHandoff::Member {
-                local,
+                local: Box::new(local),
                 leader: ConnectionHandoff::of(&leader),
                 version,
                 lease,
@@ -1983,6 +2022,10 @@ pub(crate) fn serve_member(
 /// What a daemon's service hands its next image across an exec: its state,
 /// beside the descriptors that travel with it in the order the fields name
 /// them.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "constructed once per exec handoff; keeping inline fields preserves the serde wire format"
+)]
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ServiceHandoff {
     Leader {
@@ -1991,6 +2034,10 @@ pub(crate) enum ServiceHandoff {
         /// ([`resume`]): the same name, unless the change the exec serves made the node the
         /// leader of several, whose entry of `hosts` names it from then on.
         host: String,
+        /// The earlier single-node host name of an adopted engine when this leader grew from one
+        /// node to several (`Shrunk` report normalization).
+        #[serde(default)]
+        previous_host: Option<String>,
         /// The process socket's endpoint; its descriptor comes first.
         listener: ::service::Endpoint,
         /// The members' endpoint, when the deployment names one; its descriptor follows the
@@ -2022,7 +2069,7 @@ pub(crate) enum ServiceHandoff {
         #[serde(default = "super::lease::default_node_lease")]
         node_lease: std::time::Duration,
         /// The claims' and processes' descriptors follow the members'.
-        local: LocalHandoff,
+        local: Box<LocalHandoff>,
     },
     Member {
         /// The leader's connection, whose descriptor comes first.
@@ -2033,7 +2080,7 @@ pub(crate) enum ServiceHandoff {
         /// member that holds none.
         #[serde(default)]
         lease: Option<Lease>,
-        local: LocalHandoff,
+        local: Box<LocalHandoff>,
     },
 }
 
@@ -2195,6 +2242,7 @@ impl LeaderService {
     ) -> anyhow::Result<Passed> {
         let Self {
             host,
+            previous_host,
             local: _,
             listener,
             joins,
@@ -2258,6 +2306,7 @@ impl LeaderService {
         let handoff = (
             ServiceHandoff::Leader {
                 host,
+                previous_host,
                 listener: endpoint,
                 joins,
                 peers: peer_handoffs,
@@ -2293,7 +2342,7 @@ impl LeaderService {
                     .collect(),
                 in_doubt,
                 node_lease,
-                local,
+                local: Box::new(local),
             },
             descriptors,
         );
@@ -2361,7 +2410,8 @@ pub(crate) fn resume(
         ServiceHandoff::Leader {
             // The node's name follows the configuration this image serves with (`host`), which
             // an update that makes it the leader of several nodes changes to its entry of `hosts`.
-            host: _,
+            host: prev_host,
+            previous_host,
             listener: endpoint,
             joins,
             peers,
@@ -2413,7 +2463,7 @@ pub(crate) fn resume(
                 });
             }
             let mut rest: std::vec::IntoIter<OwnedFd> = descriptors.collect::<Vec<_>>().into_iter();
-            let mut local = Local::adopt(host.clone(), local, &mut rest, &adopted_launches)?;
+            let mut local = Local::adopt(host.clone(), *local, &mut rest, &adopted_launches)?;
             let mut next_connection = next_connection;
             if let Some(network) = network {
                 anyhow::ensure!(
@@ -2447,13 +2497,22 @@ pub(crate) fn resume(
                 .iter()
                 .map(|node| Node::decode(node.as_slice()))
                 .collect::<Result<Vec<_>, _>>()?;
+            let previous_host = if prev_host != host {
+                Some(prev_host)
+            } else {
+                previous_host
+            };
             // The leader is node rank 0, named and reached as this image's configuration states.
+            let leader_storage_tcp = local.claims.current_endpoint();
             for node in nodes.iter_mut().filter(|node| node.node_rank == 0) {
                 node.host.clone_from(&host);
                 node.address = local
                     .address
                     .map(|address| address.to_string())
                     .unwrap_or_default();
+                if let Some(tcp) = &leader_storage_tcp {
+                    node.storage_tcp.clone_from(tcp);
+                }
             }
             let stops = stops
                 .into_iter()
@@ -2483,6 +2542,7 @@ pub(crate) fn resume(
             run_leader(
                 LeaderService {
                     host,
+                    previous_host,
                     local,
                     listener,
                     joins,
@@ -2509,7 +2569,7 @@ pub(crate) fn resume(
         } => {
             let leader = leader.resume(next()?)?;
             let mut rest: std::vec::IntoIter<OwnedFd> = descriptors.collect::<Vec<_>>().into_iter();
-            let local = Local::adopt(host, local, &mut rest, &adopted_launches)?;
+            let local = Local::adopt(host, *local, &mut rest, &adopted_launches)?;
             tracing::info!("the service goes on from the previous daemon");
             serve_member(local, leader, version, lease, stop)
         }

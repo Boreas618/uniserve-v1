@@ -273,10 +273,19 @@ impl ClaimHolder {
         Ok((!tcp.is_empty()).then_some(tcp))
     }
 
+    /// The TCP endpoint (`host:port`) other nodes reach this node's already-running Storage Server
+    /// at, without starting one if none serves; `None` when none serves or it accepts no peers.
+    pub(crate) fn current_endpoint(&self) -> Option<String> {
+        let storage = self.storage.as_ref()?;
+        let tcp = self.tcp(storage.record());
+        (!tcp.is_empty()).then_some(tcp)
+    }
+
     /// Has the other nodes reach this node's server at `address` from now on, as a leader that
     /// begins to lead several nodes: the server, passed on to this image with settings that have
-    /// it accept other hosts, is reached there, and the claim held states that endpoint to every
-    /// engine that claims the node from now on.
+    /// it accept other hosts, is reached there, the claim held states that endpoint to every
+    /// engine that claims the node from now on, and the deployment's peer secret is admitted to
+    /// the local Storage Server so newly joined hosts can connect immediately.
     pub(crate) fn reach(&mut self, address: std::net::IpAddr) {
         self.remote_pages = true;
         self.address = Some(address);
@@ -286,6 +295,28 @@ impl ClaimHolder {
             .map(|storage| self.tcp(storage.record()));
         if let (Some((_, endpoint)), Some(tcp)) = (&mut self.claim, tcp) {
             *endpoint = tcp;
+        }
+        if self.claim.is_some() {
+            match self.peer_secret() {
+                Ok(secret) if self.stated != Some(secret) => {
+                    if let Some((client, _)) = &mut self.claim {
+                        match client.admit_peers(secret) {
+                            Ok(()) => self.stated = Some(secret),
+                            Err(error) => tracing::warn!(
+                                deployment = %self.deployment,
+                                %error,
+                                "failed to state peer secret while enabling remote peers"
+                            ),
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(
+                    deployment = %self.deployment,
+                    %error,
+                    "failed to obtain peer secret while enabling remote peers"
+                ),
+            }
         }
     }
 
