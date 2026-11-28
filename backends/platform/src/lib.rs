@@ -33,10 +33,15 @@
 //! | Host storage | [`PinnedBuffer`] (deferred), [`HostRegistration`] (synchronous) | on drop |
 //! | NCCL | [`Communicator`] | explicit `destroy`, and only after every graph that captured one of its collectives is gone |
 //! | NVML | [`Nvml`] | `nvmlShutdown` on drop |
+//! | A share of a range of device memory | [`Lease`], [`Lender`] | the owner's release waits until no lease is held |
+//! | One position of a stream | [`Point`], [`Observed`] | `cuEventDestroy` on drop |
 //!
 //! Device addresses are plain `u64` values (`CUdeviceptr`, unified with host
 //! pointers). Operations that read or write through an address are `unsafe`:
-//! the caller keeps the storage alive until the stream work completes.
+//! the caller keeps the storage alive until the stream work completes. What
+//! a graph captures is kept alive by the graph itself: the owner of a range
+//! lends it as a [`Lease`], which the tensors and operands of `ops` carry and
+//! a capture keeps until its last replay ended (`memory::lease`).
 //! Releasing storage never synchronizes on the dropping thread; see
 //! [`reclaim`].
 
@@ -74,13 +79,14 @@ pub use memory::copy::{
     CopyBatch, Pitched, PitchedBatch, SourceOrder, memcpy_async, memset_2d_d8, memset_2d_d32,
     memset_d8, memset_d16, memset_d32,
 };
+pub use memory::lease::{Lease, Lender, WeakLease};
 pub use memory::pool::{Budget, PoolKind, VirtualPool};
 pub use memory::vmm::{
     HandleType, PhysicalAllocation, Protection, SegmentedMapping, ShareableHandle, created_bytes,
 };
 pub use nccl::{Communicator, DataType, MulticastWindow, UniqueId};
 pub use nvml::{Nvml, NvmlMemory};
-pub use stream::{CaptureStatus, Device, Event, EventFlags, Stream, WaitValue};
+pub use stream::{CaptureStatus, Device, Event, EventFlags, Observed, Point, Stream, WaitValue};
 
 /// Lock `mutex`.
 ///
