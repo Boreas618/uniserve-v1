@@ -78,11 +78,15 @@ impl Engine {
 }
 
 impl Drop for Engine {
+    /// Ends the process as its daemon reaps it: killed when it has not exited, and the shared
+    /// memory files it stated removed once no process maps them, so a test that ends with its
+    /// engine running, or fails, leaves none of NCCL's files in `/dev/shm`.
     fn drop(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+        service::shared_memory::release(&self.shared);
     }
 }
 
@@ -1616,40 +1620,59 @@ fn the_two_host_reference_epoch_serves_and_shuts_down() {
     );
 }
 
-/// The launch of the Qwen3-MoE fixture's main process of epoch `epoch`, engine `epoch`, on GPUs
-/// `0..ranks` at tensor degree `ranks`, each rank's share of its GPU small enough that two epochs
-/// share GPU 0; its daemon's sockets are in `directory`.
-fn fixture_on_gpus(directory: &Path, epoch: u64, ranks: usize) -> EngineArgs {
+/// The launch of the main process of epoch `epoch`, engine `epoch`, serving the released
+/// Qwen3-30B-A3B at tensor degree `devices.len()`, rank `i` on GPU `devices[i]`; its daemon's
+/// sockets are in `directory`.
+fn released_on_gpus(directory: &Path, epoch: u64, devices: &[u32]) -> EngineArgs {
     let mut launch = testkit::serving::launch();
+    launch.engine_config.model.model = testkit::assets::QWEN3_30B_A3B
+        .snapshot()
+        .to_string_lossy()
+        .into_owned();
     launch.epoch = epoch;
     launch.engine = epoch;
     launch.scheduler_node = true;
     launch.requests = format!("unix:{}", directory.join("requests.sock").display());
     launch.processes = format!("unix:{}", directory.join("processes.sock").display());
-    launch.devices = (0..ranks as u32).collect();
-    launch.engine_config.mem_fraction_static = 0.3;
+    launch.devices = devices.to_vec();
+    let ranks = devices.len();
     let parallel = &mut launch.engine_config.parallel;
     parallel.tensor_parallel_size = std::num::NonZeroUsize::new(ranks).unwrap();
-    parallel.worker_groups = vec![WorkerGroupConfig::placed(
+    let mut group = WorkerGroupConfig::placed(
         &["localhost".to_owned()],
         proto::config::DeviceKind::Cuda,
         ranks,
         2,
         WorkerGroupConfig::single_block(proto::config::DEFAULT_BLOCK, ranks),
-    )];
+    );
+    for (rank, device) in group.ranks.iter_mut().zip(devices) {
+        rank.device = proto::config::RankDevice::cuda(*device);
+    }
+    parallel.worker_groups = vec![group];
     launch
 }
 
 /// An engine of a later epoch at another tensor degree takes every weight from the copies the
-/// serving epoch retains on the host's GPUs: epoch 1 serves the Qwen3-MoE fixture at tensor
-/// degree 1 on GPU 0 and is committed; epoch 2 starts beside it at tensor degree 2 on GPUs 0
-/// and 1, and the metrics of its main process state, for each rank, that its load read nothing
-/// from the checkpoint and published nothing from reads, every byte derived on its GPU or mapped
+/// serving epoch retains on the host's GPUs: epoch 1 serves the released Qwen3-30B-A3B at tensor
+/// degree 1 on GPU 0 and is committed; epoch 2 starts beside it at tensor degree 2 on GPUs 1 and
+/// 2, its Storage Server copying between the GPUs by the host's measured calibration, and the
+/// metrics of its main process state, for each rank, that its load read nothing from the
+/// checkpoint and published nothing from reads, every byte derived on its GPU from epoch 1's
 /// (`docs/architecture.md`, Copy manifests).
 #[test]
-#[ignore = "needs GPUs 0 and 1"]
+#[ignore = "needs GPUs 0, 1 and 2 and the released Qwen3-30B-A3B"]
 fn an_epoch_of_another_tensor_degree_reads_no_weight_from_the_checkpoint() {
-    let storage = StorageServer::with_transfer_server(transfer_program());
+    // The host's calibration, measured as an operator measures it for
+    // `storage_config.transfer_calibration`.
+    let calibrated = tempfile::tempdir().unwrap();
+    let calibration = calibrated.path().join("transfer.json");
+    let measured = Command::new(env!("CARGO_BIN_EXE_evoserve"))
+        .args(["storage-server", "calibrate", "--output"])
+        .arg(&calibration)
+        .status()
+        .unwrap();
+    assert!(measured.success(), "the calibration ended with {measured}");
+    let storage = StorageServer::with_calibrated_transfer_server(transfer_program(), &calibration);
     let serving = |requests: &mut Connection| {
         until(requests, DEVICE_BOUND, |kind| match kind {
             from_engine::Kind::State(state) if state.state == wire::EngineState::Serving as i32 => {
@@ -1660,7 +1683,7 @@ fn an_epoch_of_another_tensor_degree_reads_no_weight_from_the_checkpoint() {
     };
 
     let first_directory = tempfile::tempdir().unwrap();
-    let first_launch = fixture_on_gpus(first_directory.path(), 1, 1);
+    let first_launch = released_on_gpus(first_directory.path(), 1, &[0]);
     let Daemon {
         engine: _first,
         requests: mut first_requests,
@@ -1674,7 +1697,7 @@ fn an_epoch_of_another_tensor_degree_reads_no_weight_from_the_checkpoint() {
     claim_client.publish(vec![1]).unwrap();
 
     let second_directory = tempfile::tempdir().unwrap();
-    let second_launch = fixture_on_gpus(second_directory.path(), 2, 2);
+    let second_launch = released_on_gpus(second_directory.path(), 2, &[1, 2]);
     let Daemon {
         engine: _second,
         requests: mut second_requests,

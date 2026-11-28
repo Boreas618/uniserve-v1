@@ -1204,8 +1204,16 @@ fn load_rank(
     // meta load of the model states; a publication the GPU's quota still refuses asks for its
     // own room and is published again. A relaunch of a lost rank loads into the reservations the
     // Storage Server kept for it, which no serving epoch can give back (`division::load_room`).
-    let store =
-        Arc::new(WeightStore::new(Arc::clone(&client), device)?.with_room(Arc::clone(room)));
+    // The store converts weights between layouts on the rank's device with the built-in
+    // package's gather of runs, which a derivation from another epoch's copies may need.
+    let built = &model_runner.launch.engine_config;
+    let sources = crate::modules::sources(&built.builtins, built.package.as_ref(), None)
+        .context("reading the kernel sources of the weights' conversions")?;
+    let store = Arc::new(
+        WeightStore::new(Arc::clone(&client), device)?
+            .with_room(Arc::clone(room))
+            .with_kernel_sources(sources),
+    );
     let available = {
         let (quota, _) = client.usage(device)?;
         client.load_room(&quota, device.memory_info()?.free)?

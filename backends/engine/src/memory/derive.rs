@@ -13,18 +13,29 @@
 //!   Server performs into storage it creates for the weight and publishes, read-only, under the
 //!   weight's record only once every copy landed ([`storage::Client::derive`]); the load then
 //!   maps it as any retained weight;
-//! - anything else (a region no source holds, padding to fill, a conversion through a canonical
-//!   staging space): the load reads the weight from the checkpoint, as it would without a source.
+//! - converted: the weight is an encoding of regions some sources hold in another encoding (its
+//!   partition cuts through their matrices), or holds padding: the rank stages the source bytes
+//!   it reads on its GPU and gathers the weight from them ([`converted`]), publishing it once
+//!   the gather completed;
+//! - missing: a region no source holds (absent) or one no copy path the host's transfer
+//!   calibration states reaches (unreachable): the load reads the weight from the checkpoint,
+//!   as it would without a source, and the rank states how many and how many bytes.
+//!
+//! Nothing else falls back to the checkpoint: a derivation the server refuses, or a conversion
+//! that fails, fails the rank's load with its first error.
 //!
 //! The rank's epoch retains each source record before its derivations (a get), so the copies
 //! read retained bytes, and ends that retention once they ended for the sources it does not map
 //! itself. Every rank computes its own manifest from what the host lists, so ranks need not
 //! agree on anything but the listing.
 
+mod converted;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::FileExt as _;
 
 use nn::WeightKey;
+use platform::{Event, EventFlags};
 use storage::manifest::{Epoch, Manifest, Rank, Reason, Request, Space};
 use storage::protocol::{Region, Sharing, Span};
 use storage::{Key, Location, Mode};
@@ -48,14 +59,14 @@ pub(crate) struct Derived {
 /// host's other epochs hold on GPUs, on `store`'s GPU, before the load asks for them.
 ///
 /// A weight the model writes after its load, one of an offloaded layer stack, one whose layout
-/// the copy manifest cannot state, and every weight of a read-only store are left to the load.
-/// A derivation the server refuses or that fails leaves its weight to the load too: the load
-/// then reads it from the checkpoint, as it would have.
+/// the copy manifest cannot state, one with a missing region, and every weight of a read-only
+/// store are left to the load.
 ///
 /// # Errors
 ///
-/// When the host's listing, a weights manifest or a source cannot be read, or the manifest
-/// cannot be computed.
+/// When the host's listing, a weights manifest or a source cannot be read, the manifest cannot
+/// be computed, a derivation or a conversion fails, or a weight needs a conversion this process
+/// cannot compile.
 pub(crate) fn derive(store: &WeightStore, loads: &[(WeightKey, bool, u64)]) -> Result<Derived> {
     let mut outcome = Derived::default();
     if store.is_readonly() {
@@ -131,52 +142,77 @@ pub(crate) fn derive(store: &WeightStore, loads: &[(WeightKey, bool, u64)]) -> R
     let (derivable, mapped) = derivable(&plan, targets.len());
     outcome.mapped = mapped.len();
 
-    // A region a source retains but no path the host's transfer calibration states reaches: the
-    // load reads that weight from the checkpoint, which the rank states rather than leaving the
-    // migration's absence unseen.
-    let unreachable: BTreeSet<u32> = plan
-        .missing
-        .iter()
-        .filter(|missing| missing.reason == Reason::Unreachable)
-        .map(|missing| missing.storage)
-        .collect();
-    // The rest a derivation cannot produce, by why: a weight copies alone cannot write is read.
-    let staged: BTreeSet<u32> = plan
-        .decodes
-        .iter()
-        .flat_map(|decode| decode.fields.iter().map(|(storage, _)| *storage))
-        .collect();
-    let filled: BTreeSet<u32> = plan.fills.iter().map(|fill| fill.storage).collect();
-    let absent: BTreeSet<u32> = plan
-        .missing
-        .iter()
-        .filter(|missing| missing.reason == Reason::Absent)
-        .map(|missing| missing.storage)
-        .collect();
-    if !(staged.is_empty() && filled.is_empty() && absent.is_empty()) {
-        tracing::info!(
-            device = %store.device(),
-            converted = staged.len(),
-            padded = filled.len(),
-            absent = absent.len(),
-            "weights no copy alone gives are read from the checkpoint: through a conversion \
-             between layouts, with padding, or held by no source"
-        );
-    }
-    if !unreachable.is_empty() {
-        let bytes: u64 = unreachable
+    // The weights the checkpoint gives: those with a region no source holds (absent) or one a
+    // source holds over no path the host's transfer calibration states (unreachable), as the
+    // manifest states them. The rank states both rather than leaving a migration's absence
+    // unseen.
+    let missing = |reason: Reason| -> BTreeSet<u32> {
+        plan.missing
+            .iter()
+            .filter(|missing| missing.reason == reason)
+            .map(|missing| missing.storage)
+            .collect()
+    };
+    let (absent, unreachable) = (missing(Reason::Absent), missing(Reason::Unreachable));
+    let bytes = |storages: &BTreeSet<u32>| -> u64 {
+        storages
             .iter()
             .filter_map(|storage| targets.get(*storage as usize))
             .map(|(.., storage)| storage.layout.bytes)
-            .sum();
+            .sum()
+    };
+    if !absent.is_empty() {
+        tracing::info!(
+            device = %store.device(),
+            weights = absent.len(),
+            bytes = bytes(&absent),
+            "weights no epoch of the host holds are read from the checkpoint"
+        );
+    }
+    if !unreachable.is_empty() {
         tracing::warn!(
             device = %store.device(),
             weights = unreachable.len(),
-            bytes,
+            bytes = bytes(&unreachable),
             "weights the host's GPUs retain are read from the checkpoint: no copy path the host's \
              transfer calibration states reaches them (`storage_config.transfer_calibration`)"
         );
     }
+
+    // Every other weight a copy alone does not give is converted on this rank's GPU: it stages
+    // the encoded copies it reads and gathers itself from them, with the padding its layout
+    // holds ([`converted`]). The manifest gives each of them whole, so one the conversion cannot
+    // state is a defect, which fails the load rather than reading the checkpoint.
+    let wanted: Vec<u32> = (0..targets.len() as u32)
+        .filter(|storage| !derivable[*storage as usize] && !mapped.contains(storage))
+        .filter(|storage| !absent.contains(storage) && !unreachable.contains(storage))
+        .collect();
+    let conversions = if wanted.is_empty() {
+        Vec::new()
+    } else {
+        if store.converter()?.is_none() {
+            return Err(Error::Unsupported(format!(
+                "{} weights convert between layouts on the rank's device, and this process \
+                 compiles no kernel",
+                wanted.len()
+            )));
+        }
+        let conversions = converted::plan(&request, &plan, &wanted);
+        if conversions.len() != wanted.len() {
+            let stated: BTreeSet<u32> = conversions.iter().map(|weight| weight.storage).collect();
+            let unstated: Vec<String> = wanted
+                .iter()
+                .filter(|storage| !stated.contains(storage))
+                .map(|storage| targets[*storage as usize].0.to_string())
+                .collect();
+            return Err(Error::Invariant(format!(
+                "the copy manifest gives {} weights whole that no conversion states: {}",
+                unstated.len(),
+                unstated.join(", ")
+            )));
+        }
+        conversions
+    };
 
     // Each derivable weight's spans, by the record its destination names.
     let index: BTreeMap<Key, usize> = targets
@@ -198,9 +234,14 @@ pub(crate) fn derive(store: &WeightStore, loads: &[(WeightKey, bool, u64)]) -> R
 
     // The rank's epoch retains every source record its copies read, at the source's location.
     let mut read: BTreeMap<Location, BTreeSet<Key>> = BTreeMap::new();
-    for span in spans.values().flatten() {
-        if let Region::Tensor { key, at: Some(at) } = &span.source {
-            read.entry(*at).or_default().insert(*key);
+    let sources = spans.values().flatten().map(|span| &span.source).chain(
+        conversions
+            .iter()
+            .flat_map(|weight| weight.reads.iter().map(|read| &read.source)),
+    );
+    for source in sources {
+        if let Region::Tensor { key, at: Some(at) } = *source {
+            read.entry(at).or_default().insert(key);
         }
     }
     for (at, keys) in &read {
@@ -208,6 +249,9 @@ pub(crate) fn derive(store: &WeightStore, loads: &[(WeightKey, bool, u64)]) -> R
             "retaining the sources of the weights' derivations",
             |client| client.get(keys.iter().copied().collect(), Mode::Read, vec![*at]),
         )?;
+        // The client keeps what the epoch retains: an end of another retention restates it, so
+        // a source it did not record would be released before its copies read it.
+        client.record_retained(keys.iter().copied());
     }
 
     for (position, spans) in spans {
@@ -220,23 +264,30 @@ pub(crate) fn derive(store: &WeightStore, loads: &[(WeightKey, bool, u64)]) -> R
             length,
             Sharing::Shared,
         );
-        match client.call("deriving a weight from another epoch's copies", |client| {
-            client.derive(here, tensor, spans)
-        }) {
-            Ok(_) => {
-                outcome.derived += 1;
-                outcome.bytes += length;
-                store.note_derived(length);
-                client.record_retained([*record]);
-            }
-            Err(error) => {
-                tracing::warn!(
-                    %key,
-                    error = %crate::error::report(&error),
-                    "a weight's derivation failed; the load reads it"
-                );
-            }
-        }
+        client
+            .call("deriving a weight from another epoch's copies", |client| {
+                client.derive(here, tensor, spans)
+            })
+            .map_err(|error| {
+                Error::Invalid(format!("deriving {key}: {}", crate::error::report(&error)))
+            })?;
+        outcome.derived += 1;
+        outcome.bytes += length;
+        store.note_derived(length);
+        client.record_retained([*record]);
+    }
+    for weight in &conversions {
+        let (key, record, storage) = &targets[weight.storage as usize];
+        let length = storage.layout.bytes;
+        convert(store, weight, *record, length, key).map_err(|error| {
+            Error::Invalid(format!(
+                "converting {key} between layouts: {}",
+                crate::error::report(&error)
+            ))
+        })?;
+        outcome.derived += 1;
+        outcome.bytes += length;
+        store.note_derived(length);
     }
     outcome.loaded = targets.len() - outcome.mapped - outcome.derived;
 
@@ -253,6 +304,86 @@ pub(crate) fn derive(store: &WeightStore, loads: &[(WeightKey, bool, u64)]) -> R
         "releasing the sources of the weights' derivations",
     )?;
     Ok(outcome)
+}
+
+/// Gives the weight `key` (retained under `record`, `length` bytes) on the store's GPU by the
+/// conversion `weight`: the Storage Server derives its staging, the encoded copies of the source
+/// ranges it reads, and one gather of runs writes the weight from the staging on the store's
+/// stream before it is published.
+///
+/// The order: the staging is readable once every copy into it landed (a derivation publishes
+/// nothing before); the gather's completion is a point recorded on the stream behind it and
+/// observed before the weight is put read-only and before the staging's retention ends, so no
+/// reader maps partial bytes and no copy reads a staging the server frees.
+fn convert(
+    store: &WeightStore,
+    weight: &converted::Converted,
+    record: Key,
+    length: u64,
+    key: &WeightKey,
+) -> Result<()> {
+    let converter = store.converter()?.ok_or_else(|| {
+        Error::Invariant("a conversion was planned on a store that compiles no kernel".into())
+    })?;
+    let here = Location::Device { gpu: store.gpu() };
+
+    // The staging: a record of the rank's epoch on its GPU, named by the weight it gives.
+    let mut digest = storage::key::Digest::new(b"evoserve/conversion-staging");
+    digest.bytes(&record.0);
+    let staging = Key(digest.finish());
+    let spans: Vec<Span> = weight
+        .reads
+        .iter()
+        .map(|read| Span {
+            source: read.source.clone(),
+            source_offset: read.offset,
+            destination: Region::Tensor {
+                key: staging,
+                at: Some(here),
+            },
+            destination_offset: read.at,
+            bytes: read.bytes,
+            rows: 1,
+            source_pitch: read.bytes,
+            destination_pitch: read.bytes,
+        })
+        .collect();
+    let tensor = byte_tensor(
+        staging,
+        format!("staging-{}", record.hex()),
+        0,
+        weight.staging,
+        Sharing::Shared,
+    );
+    store.derive_within_room(
+        "staging a weight's conversion between layouts",
+        tensor,
+        spans,
+    )?;
+    store.client().record_retained([staging]);
+
+    let converted = store.with_record(staging, |source, bytes| {
+        if bytes < weight.staging {
+            return Err(Error::Interface(format!(
+                "a staging of {bytes} bytes holds less than the {} its conversion reads",
+                weight.staging
+            )));
+        }
+        store.publish_device(key, length, |target, stream| {
+            let runs = converter.upload(&weight.runs, stream)?;
+            // SAFETY: the staging stays mapped until this call returns and the weight's
+            // allocation until its put, both past the observation below; they do not overlap.
+            unsafe { converter.convert(&runs, (source, target), 1, stream)? };
+            // The gather's completion point, observed before the put and the staging's release.
+            let done = Event::new(EventFlags::default());
+            done.record(stream)?;
+            done.synchronize()?;
+            Ok(())
+        })
+    })?;
+    converted.ok_or_else(|| {
+        Error::Interface("the derived staging of a conversion is not retained".into())
+    })
 }
 
 /// Which of the `weights` target storages of the one-rank manifest `plan` a derivation produces:
