@@ -74,7 +74,6 @@ pub(crate) fn derive(store: &WeightStore, loads: &[(WeightKey, bool, u64)]) -> R
     }
     let client = store.client();
     let gpu = store.gpu();
-    let here = Location::Device { gpu };
 
     // The weights a derivation may produce, each once, in the load's order.
     let mut seen = BTreeSet::new();
@@ -245,13 +244,30 @@ pub(crate) fn derive(store: &WeightStore, loads: &[(WeightKey, bool, u64)]) -> R
         }
     }
     for (at, keys) in &read {
-        client.call(
+        let (found, _) = client.call(
             "retaining the sources of the weights' derivations",
             |client| client.get(keys.iter().copied().collect(), Mode::Read, vec![*at]),
         )?;
-        // The client keeps what the epoch retains: an end of another retention restates it, so
-        // a source it did not record would be released before its copies read it.
-        client.record_retained(keys.iter().copied());
+        // Every source is a read-only tensor the server retains there: one the get does not
+        // find is no source, which the manifest named from the host's listing.
+        let got: BTreeSet<Key> = found.tensors.iter().map(|tensor| tensor.key).collect();
+        let lacking: Vec<String> = keys
+            .iter()
+            .filter(|key| !got.contains(key))
+            .map(Key::hex)
+            .collect();
+        if !lacking.is_empty() {
+            return Err(Error::Invalid(format!(
+                "{} of the {} sources at {at:?} are not retained there: {}",
+                lacking.len(),
+                keys.len(),
+                lacking.join(", ")
+            )));
+        }
+        // The client keeps what the epoch retains and where: an end of another retention
+        // restates it, so a source it did not record there would be released before its copies
+        // read it.
+        client.record_retained_at(keys.iter().copied(), *at);
     }
 
     for (position, spans) in spans {
@@ -264,10 +280,14 @@ pub(crate) fn derive(store: &WeightStore, loads: &[(WeightKey, bool, u64)]) -> R
             length,
             Sharing::Shared,
         );
-        client
-            .call("deriving a weight from another epoch's copies", |client| {
-                client.derive(here, tensor, spans)
-            })
+        // A derivation the GPU's quota refuses asks the serving epoch for room, as a publication
+        // of the load does.
+        store
+            .derive_within_room(
+                "deriving a weight from another epoch's copies",
+                tensor,
+                spans,
+            )
             .map_err(|error| {
                 Error::Invalid(format!("deriving {key}: {}", crate::error::report(&error)))
             })?;
@@ -355,11 +375,46 @@ fn convert(
         weight.staging,
         Sharing::Shared,
     );
-    store.derive_within_room(
+    if let Err(error) = store.derive_within_room(
         "staging a weight's conversion between layouts",
         tensor,
         spans,
-    )?;
+    ) {
+        // What the server holds of the staging's sources, beside the refusal: whether each is
+        // listed, read-only, and retained by this rank's epoch.
+        let listing = store
+            .client()
+            .call("listing a refused staging's sources", |client| {
+                client.list()
+            });
+        let held: Vec<String> = weight
+            .reads
+            .iter()
+            .map(|read| match (&read.source, &listing) {
+                (Region::Tensor { key, at }, Ok(listing)) => {
+                    let found = listing
+                        .tensors
+                        .iter()
+                        .find(|tensor| tensor.key == *key && Some(tensor.location) == *at);
+                    match found {
+                        Some(tensor) => format!(
+                            "{} at {at:?}: {:?}, retained by {:?}",
+                            key.hex(),
+                            tensor.access,
+                            tensor.retainers
+                        ),
+                        None => format!("{} at {at:?}: not listed", key.hex()),
+                    }
+                }
+                (source, _) => format!("{source:?}"),
+            })
+            .collect();
+        return Err(Error::Invalid(format!(
+            "{}; its sources: {}",
+            crate::error::report(&error),
+            held.join("; ")
+        )));
+    }
     store.client().record_retained([staging]);
 
     let converted = store.with_record(staging, |source, bytes| {

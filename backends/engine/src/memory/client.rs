@@ -140,6 +140,9 @@ struct State {
     /// full-server `list()` round trip.
     retained: BTreeSet<Key>,
     retained_synced: bool,
+    /// Locations outside the rank's own whose copies it retains: another GPU of the host whose
+    /// retained weights the rank's derivations read ([`StorageClient::record_retained_at`]).
+    elsewhere: BTreeSet<Location>,
 }
 
 impl State {
@@ -154,15 +157,25 @@ impl State {
         Ok(uuid)
     }
 
-    /// Where the rank's retained storage lies: the GPUs it addressed, and host storage. A key
-    /// has a copy at each location that holds it, so the rank retains and releases the copies
-    /// at its own locations and leaves other ranks' copies to them.
+    /// Where the rank's retained storage lies: the GPUs it addressed, host storage, and the
+    /// other locations whose copies it retains. A key has a copy at each location that holds it,
+    /// so the rank retains and releases the copies at its locations and leaves other ranks'
+    /// copies to them. A restatement of what the rank retains ([`Client::retain`]) holds the
+    /// listed copies at these locations and releases every other tensor of the rank's scope, so
+    /// a location left out would release the copies there the rank still reads.
     fn locations(&self) -> Vec<Location> {
-        self.gpus
+        let mut locations: Vec<Location> = self
+            .gpus
             .values()
             .map(|gpu| Location::Device { gpu: *gpu })
             .chain(std::iter::once(Location::Host { numa_node: None }))
-            .collect()
+            .collect();
+        for location in &self.elsewhere {
+            if !locations.contains(location) {
+                locations.push(*location);
+            }
+        }
+        locations
     }
 }
 
@@ -250,6 +263,7 @@ impl StorageClient {
                 taken: BTreeSet::new(),
                 retained: BTreeSet::new(),
                 retained_synced: false,
+                elsewhere: BTreeSet::new(),
             }),
             session: None,
         }
@@ -378,6 +392,19 @@ impl StorageClient {
     /// complete so [`Self::release_keys`] avoids full-server `list()` round trips.
     pub(crate) fn record_retained(&self, keys: impl IntoIterator<Item = Key>) {
         lock(&self.state).retained.extend(keys);
+    }
+
+    /// [`Self::record_retained`] for copies at `location`, which may lie outside the rank's own
+    /// locations (another GPU of the host): every later restatement of what the rank retains
+    /// names that location, so it keeps those copies until the rank releases them.
+    pub(crate) fn record_retained_at(
+        &self,
+        keys: impl IntoIterator<Item = Key>,
+        location: Location,
+    ) {
+        let mut state = lock(&self.state);
+        state.retained.extend(keys);
+        state.elsewhere.insert(location);
     }
 
     /// Ends the epoch's retention of `keys` at the rank's locations, as the rank doing `doing`.
