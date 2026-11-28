@@ -217,6 +217,20 @@ pub trait Forward: Send {
 /// cost per kernel node read from it is not the rounding of a few chunks.
 pub const PROBE_BYTES: u64 = 256 << 20;
 
+/// The order in which a probe instantiates `count` graphs sorted by size ([`Graphs::probe`]):
+/// their positions in the bit-reversed order of their binary numbers, so that every prefix of the
+/// order is spread evenly over the sizes (the first half of any prefix of a power of two's length
+/// takes one position from each half of the sorted graphs, a quarter from each quarter, and so
+/// on). However few graphs the probe instantiates, they are a cross-section of all of them.
+pub(crate) fn spread(count: usize) -> Vec<usize> {
+    let bits = usize::BITS - count.saturating_sub(1).leading_zeros();
+    let mut order: Vec<usize> = (0..count).collect();
+    if bits > 0 {
+        order.sort_by_key(|&position| position.reverse_bits() >> (usize::BITS - bits));
+    }
+    order
+}
+
 /// What one capture cost, as the capture thread measured it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Costs {
@@ -921,9 +935,10 @@ impl Graphs {
         buckets
     }
 
-    /// Instantiates the largest graphs not yet instantiated, both executables of each (the
-    /// graph's own and the copy [`Graphs::instantiate`] makes for the standing update room),
-    /// until the device's free memory fell by at least [`PROBE_BYTES`] or none is left, and
+    /// Instantiates graphs not yet instantiated, spread evenly over their sizes ([`spread`]),
+    /// both executables of each (the graph's own and the copy [`Graphs::instantiate`] makes for
+    /// the standing update room), until the device's free memory fell by at least
+    /// [`PROBE_BYTES`] or none is left, and
     /// keeps what that took with the kernel nodes it covered ([`Probed`]): the measured cost of
     /// a kernel node's instantiation on this device, for this model and these kernels, from which
     /// the warm-up projects what the rest of its instantiation takes
@@ -954,22 +969,27 @@ impl Graphs {
                     .is_some_and(|executable| executable.renewed().is_none())
             })
             .collect();
-        // The largest first: the fewest instantiations reach the probe's bytes.
+        // A cross-section of the graphs, spread evenly over their sizes: what a graph's
+        // instantiation takes a kernel node differs between graphs of different sizes, and the
+        // probe stands for all of them.
         pending.sort_by_key(|graph| {
-            std::cmp::Reverse(
-                graph
-                    .executable
-                    .as_ref()
-                    .map_or(0, Executable::kernel_nodes),
-            )
+            graph
+                .executable
+                .as_ref()
+                .map_or(0, Executable::kernel_nodes)
         });
+        let order = spread(pending.len());
+        let mut pending: Vec<Option<&mut Graph>> = pending.into_iter().map(Some).collect();
 
         let began = device.memory_info()?.free;
         let mut nodes = 0_u64;
         // The copies are held until the figure is read, as `instantiate` holds its own; the
         // driver keeps their memory once they are destroyed, for the instantiations after them.
         let mut copies = Vec::new();
-        for graph in pending {
+        for index in order {
+            let Some(graph) = pending[index].take() else {
+                continue;
+            };
             let Some(executable) = graph.executable.as_mut() else {
                 continue;
             };
