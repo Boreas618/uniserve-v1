@@ -38,6 +38,14 @@ the parked standby's (``evoserve_replica_standby_generation``), which a
 promotion makes the serving one; the ``process`` events name the process of
 each launch generation. Each test's deployment runs a Storage Server of its
 own.
+
+A relaunch starts on what its lost predecessor held. The Storage Server
+keeps a lost process's reservations of its GPU's quota (its graph pool and
+its process storage) for the process that replaces it, and the relaunch
+loads into them: when the predecessor's cache had grown to the quota's
+limit, the tables the relaunch's load allocates in its own process (dummy
+weights, ``load_format = "dummy"``) fit only in that held reservation, and
+no serving epoch is left to give room back.
 """
 
 from __future__ import annotations
@@ -45,6 +53,7 @@ from __future__ import annotations
 import os
 import signal
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -52,7 +61,7 @@ import pytest
 from evoserve_testing import admin, chat, client
 from evoserve_testing.assets import CHECKPOINTS
 from evoserve_testing.deployments import Deployments
-from evoserve_testing.packages import Config, merged
+from evoserve_testing.packages import LOCK, Config, merged, package_dir
 
 pytestmark = [pytest.mark.e2e, pytest.mark.gpu, pytest.mark.model("qwen3")]
 
@@ -193,6 +202,91 @@ def test_a_request_continues_after_its_engine_process_is_lost(
         None,
         killed.before.generation,
     ), (killed.before, killed.after)
+
+
+#: Qwen3 over dummy weights, which the deployment's package registers at
+#: ``load/dummy`` (``tests/packages/mock``): each load fills its weights in
+#: tables of its own process rather than mapping weights the Storage Server
+#: retains, and its cache, of no stated size, grows to what the GPU's quota
+#: leaves.
+FILLED: dict[str, Any] = {
+    "model": CHECKPOINTS["qwen3"].model,
+    "served_model_name": NAME,
+    "load_format": "dummy",
+    "chat_config": {"reasoning_parser": "none"},
+    "cuda_graph_config": OPTIONS["cuda_graph_config"],
+}
+
+#: The package's ``src/main.rs``: dummy weights alone, the model and its
+#: sampling the base's.
+DUMMY_WEIGHTS_MAIN = "fn main() {\n    mock::weights(42);\n}\n"
+
+#: How long a relaunch takes to serve, in seconds (scaled): it starts as the
+#: deployment's engine did.
+RELAUNCH_S = 1800.0
+
+
+def _left(server: Any) -> tuple[float, float]:
+    """What replica 0's GPU quota leaves, and what the process storage of
+    its engine reserves there, in bytes.
+    """  # noqa: D205
+    (limit,) = admin.gauge(server, "evoserve_gpu_quota_bytes")
+    reserved = admin.gauge(
+        server, "evoserve_gpu_reserved_bytes", gpu=limit.labels["gpu"]
+    )
+    process = sum(
+        sample.value
+        for sample in reserved
+        if sample.labels["item"] == "process"
+    )
+    return limit.value - sum(sample.value for sample in reserved), process
+
+
+def test_a_lost_engine_whose_cache_filled_its_quota_is_relaunched(
+    deployments: Deployments, repository: Path
+):
+    dependencies = {
+        "mock": {"path": str(package_dir(repository, "mock"))},
+        "evoserve": {"path": str(package_dir(repository, "evoserve"))},
+    }
+    with deployments.serve(
+        FILLED,
+        dependencies=dependencies,
+        main=DUMMY_WEIGHTS_MAIN,
+        lock=repository / LOCK,
+    ) as server:
+        # The cache took what the quota left: less than the process storage
+        # the relaunch's load allocates again.
+        left, process = _left(server)
+        assert 0 < process and left < process, (left, process)
+
+        before = admin.replica(server)
+        os.kill(admin.serving_engine(server)["pid"], signal.SIGKILL)
+
+        def relaunched() -> bool:
+            # A relaunch that ended without serving fails the case at once,
+            # with the reason its process states.
+            for launch in admin.processes(server, group="engine"):
+                if (
+                    launch["generation"] > before.generation
+                    and launch["state"] in admin.ENDED
+                ):
+                    raise AssertionError(f"the relaunch ended: {launch}")
+            after = admin.replica(server)
+            return after.state == "serving" and after.generation not in (
+                None,
+                before.generation,
+            )
+
+        server.wait_until(
+            relaunched, RELAUNCH_S, "the relaunched engine did not serve"
+        )
+        response = chat.complete(
+            server.base_url,
+            chat.body(NAME, "Count from 1 to 10.", 16, **chat.GREEDY),
+            server.scaled(chat.COMPLETION_S),
+        )
+        assert response["usage"]["completion_tokens"] > 0, response
 
 
 def _expert_epoch(topology: str) -> dict[str, Any]:
