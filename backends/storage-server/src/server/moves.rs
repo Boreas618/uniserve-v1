@@ -116,8 +116,16 @@ impl Server {
             _ => return Err(invalid(&format!("{what}: the ledger answered nothing"))),
         };
 
-        // Without a Transfer Server no copy runs; a host that cannot hold every host copy of an
+        // Without a Transfer Server no copy runs; while the initial Transfer Server after start
+        // or exec is still coming up, roll back the ledger's move records and wait for it to
+        // connect rather than refusing the move. A host that cannot hold every host copy of an
         // offload takes none. Either way every copy fails, and nothing moves.
+        if self.transfers.client.is_none() && self.transfers.starting() {
+            for copy in copies {
+                self.report(copy.failed());
+            }
+            return Ok(Handling::Wait);
+        }
         let refusal = if self.transfers.client.is_none() {
             Some(super::transfers::unavailable())
         } else if to_host {
