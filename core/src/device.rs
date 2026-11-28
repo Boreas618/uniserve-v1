@@ -3215,6 +3215,23 @@ impl DeviceModel {
         Some((stream, self.points[p].pos < self.passed[stream]))
     }
 
+    /// Whether use `u` ended: the host observed a point that covers it.
+    pub fn ended(&self, u: usize) -> (ended: bool)
+        requires
+            self.inv(),
+        ensures
+            ended == (u < self.spec_uses().len() && self.spec_ended(u as int)),
+    {
+        proof {
+            lemma_bounds(*self);
+        }
+        if u >= self.uses.len() {
+            return false;
+        }
+        let use_ = self.uses[u];
+        use_.pos < self.observed[use_.stream]
+    }
+
     /// Whether stream `s` was lost.
     pub fn is_lost(&self, s: usize) -> bool
         requires

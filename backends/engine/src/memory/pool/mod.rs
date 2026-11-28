@@ -759,6 +759,24 @@ impl KvCacheMemory {
                 }
             }
         }
+        // The memory trace states each entry written, naming the unit its block's pages lie in.
+        if let Some(stream) = stream
+            && platform::trace::wants("entry")
+        {
+            let unit_bytes = self.arena.unit_bytes();
+            for change in &held {
+                let unit = change
+                    .pages
+                    .as_ref()
+                    .and_then(|pages| pages.first())
+                    .map(|page| self.arena.address((page.offset / unit_bytes) * unit_bytes));
+                platform::trace::entry(
+                    stream.raw(),
+                    (change.class, change.slot, change.position),
+                    unit,
+                );
+            }
+        }
         self.tables.apply(&held, stream)
     }
 
